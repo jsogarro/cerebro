@@ -24,6 +24,7 @@ from src.agents.critique.model import (
 from src.agents.critique.panel import (
     PRIOR_FINDINGS_MAX_CHARS,
     PanelResult,
+    ReuseEntry,
     claims_reference_verification,
     one_line,
     run_panel,
@@ -32,10 +33,16 @@ from src.agents.critique.panel import (
 from src.agents.critique.roles import ROLES
 from src.core.config import settings
 from src.core.memory_encryption import document_cipher
+from src.core.untrusted_text import sanitize_model_field
 from src.middleware.tenant_context import set_postgres_tenant_context
 from src.repositories.critique_repository import (
     CritiqueRepository,
     CritiqueView,
+)
+from src.repositories.similarity_repository import (
+    MAX_REPORT_MATCHES,
+    CheckView,
+    SimilarityRepository,
 )
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 from src.services.document_jobs import JobLimits, Outcome, SessionFactory
@@ -53,6 +60,10 @@ CRITIQUE_PROMPT_OVERHEAD_CHARS = 8_000
 CRITIQUE_PRIOR_FINDINGS_CHARS = 2 * PRIOR_FINDINGS_MAX_CHARS
 CRITIQUE_ORG_DAILY_CHARS = 60_000_000
 CRITIQUE_GLOBAL_DAILY_CHARS = 300_000_000
+CRITIQUE_REUSE_CONTEXT_CHARS = 27_000
+MAX_REUSE_ENTRIES = 30
+MAX_REUSE_QUOTE_CHARS = 600
+MAX_REUSE_TITLE_CHARS = 200
 CALLS_PER_RUN_MAX = 2 * len(ROLES)
 PROVIDER = "google-gemini"
 PROVIDER_HOSTS = ["generativelanguage.googleapis.com"]
@@ -88,7 +99,18 @@ class Consent:
         return hashlib.sha256(self.text.encode()).hexdigest()
 
 
-CONSENTS = (Consent("critique-consent-v1", CONSENT_TEXT_V1),)
+# The variant a run must echo when it reads a similarity check: it names the extra data sent.
+CONSENT_TEXT_V2 = (
+    CONSENT_TEXT_V1
+    + " This request also sends quotes from this document that matched other sources, "
+    "plus those sources' published titles and years. Titles of your own other uploads "
+    "are not sent."
+)
+
+CONSENTS = (
+    Consent("critique-consent-v1", CONSENT_TEXT_V1),
+    Consent("critique-consent-v2", CONSENT_TEXT_V2),
+)
 
 REPORT_FOOTER = (
     "References were not checked against any registry.",
@@ -118,15 +140,48 @@ REFERENCE_WARNING = (
 )
 
 
-def reserved_units(char_count: int) -> int:
+def reserved_units(char_count: int, with_check: bool = False) -> int:
     """Worst-case input characters one critique can send to the provider."""
-    return (
+    units = (
         char_count + CRITIQUE_PROMPT_OVERHEAD_CHARS
     ) * CRITIQUE_RESERVE_FACTOR + CRITIQUE_PRIOR_FINDINGS_CHARS
+    # The citations reviewer's two possible calls each carry the reuse block.
+    return units + (2 * CRITIQUE_REUSE_CONTEXT_CHARS if with_check else 0)
 
 
-def prompt_versions() -> dict[str, str]:
-    return {role.name: template_sha256(role) for role in ROLES}
+def prompt_versions(with_check: bool = False) -> dict[str, str]:
+    return {role.name: template_sha256(role, with_check) for role in ROLES}
+
+
+def build_reuse_context(text: str, check: CheckView) -> list[ReuseEntry]:
+    """What the citations reviewer may see of a check: no excerpt, no URL, no filename."""
+    eligible = sorted(
+        (m for m in check.matches if m.attribution != "quoted_and_cited"),
+        key=lambda m: (-m.tokens, m.doc_start),
+    )[:MAX_REUSE_ENTRIES]
+    uploads: dict[str, int] = {}
+    entries = []
+    for match in eligible:
+        own = match.source_origin in ("own_upload", "comparison")
+        if own:
+            number = uploads.setdefault(match.source_id, len(uploads) + 1)
+            label = f"own upload #{number}"
+        else:
+            label = (
+                sanitize_model_field(match.source_title, MAX_REUSE_TITLE_CHARS)[0]
+                or "(untitled)"
+            )
+        entries.append(
+            ReuseEntry(
+                doc_quote=text[match.doc_start : match.doc_end][:MAX_REUSE_QUOTE_CHARS],
+                kind=match.kind,
+                attribution=match.attribution,
+                from_user_upload=match.from_user_upload,
+                source_label=label,
+                source_year=None if own else match.source_year,
+            )
+        )
+    return entries
 
 
 def build_review_model() -> ReviewModel:
@@ -147,17 +202,30 @@ def make_work(
     organization_id: uuid.UUID,
     user_id: uuid.UUID,
     model: ReviewModel,
+    similarity_check_id: uuid.UUID | None = None,
 ) -> Callable[[], Awaitable[PanelResult | None]]:
     async def work() -> PanelResult | None:
         async with session_factory() as session:
             await set_postgres_tenant_context(session, str(organization_id))
-            document = await UploadedDocumentRepository(
-                session, document_cipher()
-            ).get_text(document_id, organization_id=organization_id, user_id=user_id)
+            cipher = document_cipher()
+            document = await UploadedDocumentRepository(session, cipher).get_text(
+                document_id, organization_id=organization_id, user_id=user_id
+            )
+            check = None
+            if similarity_check_id is not None:
+                check = await SimilarityRepository(session, cipher).get(
+                    similarity_check_id,
+                    organization_id=organization_id,
+                    user_id=user_id,
+                    limit=MAX_REPORT_MATCHES,
+                )
         if document is None:
             raise LookupError("document unavailable")
+        # A check deleted since admission leaves nothing to read: the run goes ahead
+        # without it, and its report says the check has since been deleted.
+        context = build_reuse_context(document.text, check) if check else None
         try:
-            return await run_panel(document, model=model)
+            return await run_panel(document, model=model, reuse_context=context)
         except TracingEnabledRefusal:
             # Nothing was sent; the run fails with its reason.
             return None
@@ -213,7 +281,31 @@ def _dropped(counts: dict[str, int]) -> str:
     return ", ".join(f"{reason} {n}" for reason, n in sorted(counts.items())) or "none"
 
 
-def render_report(critique: CritiqueView, document_text_sha256: str) -> str:
+def _check_sentence(critique: CritiqueView, check: CheckView | None) -> str:
+    if check is not None:
+        searched = check.coverage.get("sources_searched", {})
+        counts = ", ".join(
+            f"{origin} {row.get('candidates', 0)}"
+            for origin, row in sorted(searched.items())
+        )
+        day = check.completed_at.date().isoformat() if check.completed_at else "n/a"
+        return (
+            f"A similarity check ({check.id}, {day}) was attached. "
+            f"Sources searched: {counts or 'none recorded'}. "
+            "No match means none was found in the sources searched. "
+            "It does not show the text is unique."
+        )
+    if critique.consent_text_version == CONSENTS[1].version:
+        # v2 is accepted only with a check attached, so this can only be a deletion.
+        return "A similarity check was attached and has since been deleted."
+    return REPORT_FOOTER[1]
+
+
+def render_report(
+    critique: CritiqueView,
+    document_text_sha256: str,
+    check: CheckView | None = None,
+) -> str:
     """Plain text only, so a client can never auto-load a URL the model was induced to write."""
     completed = critique.completed_at.isoformat() if critique.completed_at else "n/a"
     versions = ", ".join(
@@ -256,5 +348,10 @@ def render_report(critique: CritiqueView, document_text_sha256: str) -> str:
             finding.fix
         ):
             lines.append(f"   {VERDICT_WARNING}")
-    lines += ["", *REPORT_FOOTER]
+    lines += [
+        "",
+        REPORT_FOOTER[0],
+        _check_sentence(critique, check),
+        *REPORT_FOOTER[2:],
+    ]
     return "\n".join(lines) + "\n"

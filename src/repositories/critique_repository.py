@@ -72,6 +72,7 @@ class CritiqueView:
     started_at: datetime | None
     completed_at: datetime | None
     findings: tuple[FindingView, ...] = ()
+    similarity_check_id: uuid.UUID | None = None
 
 
 async def active_model_jobs(
@@ -140,6 +141,7 @@ class CritiqueRepository:
         consent_text_sha256: str,
         reserved_units: int,
         ledger_id: uuid.UUID | None = None,
+        similarity_check_id: uuid.UUID | None = None,
     ) -> DocumentCritique:
         now = datetime.now(UTC)
         row = DocumentCritique(
@@ -155,6 +157,7 @@ class CritiqueRepository:
             consent_recorded_at=now,
             reserved_units=reserved_units,
             ledger_id=ledger_id,
+            similarity_check_id=similarity_check_id,
             role_outcomes={},
             created_at=now,
         )
@@ -229,6 +232,7 @@ class CritiqueRepository:
             started_at=row.started_at,
             completed_at=row.completed_at,
             findings=tuple(decoded),
+            similarity_check_id=row.similarity_check_id,
         )
 
     def _finding(self, row: CritiqueFinding) -> FindingView:

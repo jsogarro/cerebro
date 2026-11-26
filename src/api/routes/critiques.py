@@ -40,6 +40,7 @@ from src.repositories.critique_repository import (
     FindingView,
     active_model_jobs,
 )
+from src.repositories.similarity_repository import CheckView, SimilarityRepository
 from src.repositories.uploaded_document_repository import (
     DocumentMeta,
     UploadedDocumentRepository,
@@ -67,6 +68,7 @@ class CritiqueRequest(BaseModel):
     hosts: list[Annotated[str, Field(max_length=253)]] = Field(max_length=5)
     consent_text_version: str = Field(max_length=50)
     acknowledged: StrictBool
+    similarity_check_id: uuid.UUID | None = None
 
 
 class FindingOut(BaseModel):
@@ -256,9 +258,11 @@ async def start_critique(
         raise _error(status.HTTP_409_CONFLICT, "provider_terms_unverified")
     if not settings.GEMINI_API_KEY:
         raise _error(status.HTTP_503_SERVICE_UNAVAILABLE, "provider_not_configured")
-    consent = next(
-        (c for c in service.CONSENTS if c.version == body.consent_text_version), None
-    )
+    check = await _completed_check(session, body.similarity_check_id, document_id, ids)
+    # A run that reads a check echoes the variant that names the extra data it sends,
+    # and that variant is accepted only with a check named.
+    required = service.CONSENTS[1] if check else service.CONSENTS[0]
+    consent = required if body.consent_text_version == required.version else None
     if (
         consent is None
         or body.model_id != service.CRITIQUE_MODEL_ID
@@ -270,7 +274,7 @@ async def start_critique(
             {
                 "model_id": service.CRITIQUE_MODEL_ID,
                 "hosts": service.PROVIDER_HOSTS,
-                "consent_text_versions": [c.version for c in service.CONSENTS],
+                "consent_text_versions": [required.version],
             },
         )
     if not body.acknowledged:
@@ -282,7 +286,7 @@ async def start_critique(
     with _queue_slot(state):
         # Built before anything is reserved, so a setup failure leaves no row and no spent quota.
         model = model_factory()
-        units = service.reserved_units(document.char_count)
+        units = service.reserved_units(document.char_count, with_check=bool(check))
         try:
             ledger_id = await admit(
                 session,
@@ -303,11 +307,12 @@ async def start_critique(
             user_id=ids.user_id,
             model_id=service.CRITIQUE_MODEL_ID,
             temperature=service.CRITIQUE_TEMPERATURE,
-            prompt_versions=service.prompt_versions(),
+            prompt_versions=service.prompt_versions(with_check=bool(check)),
             consent_text_version=consent.version,
             consent_text_sha256=consent.sha256,
             reserved_units=units,
             ledger_id=ledger_id,
+            similarity_check_id=check.id if check else None,
         )
         critique_id, created_at = row.id, row.created_at
 
@@ -327,6 +332,7 @@ async def start_critique(
                         organization_id=ids.organization_id,
                         user_id=ids.user_id,
                         model=model,
+                        similarity_check_id=check.id if check else None,
                     ),
                     persist=service.make_persist(
                         critique_id=critique_id,
@@ -373,6 +379,28 @@ async def list_critiques(
     return [CritiqueSummaryOut(**CritiqueSummaryOut.summary_of(v)) for v in rows]
 
 
+async def _completed_check(
+    session: AsyncSession,
+    check_id: uuid.UUID | None,
+    document_id: uuid.UUID,
+    ids: OwnerIds,
+) -> CheckView | None:
+    """The caller's finished check on this document, or the error that says why not."""
+    if check_id is None:
+        return None
+    check = await SimilarityRepository(session, _cipher()).get(
+        check_id,
+        organization_id=ids.organization_id,
+        user_id=ids.user_id,
+        limit=1,
+    )
+    if check is None or check.document_id != document_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    if check.status not in ("succeeded", "partial"):
+        raise _error(status.HTTP_409_CONFLICT, "similarity_check_not_complete")
+    return check
+
+
 async def _owned_critique(
     critique_id: uuid.UUID, session: AsyncSession, tenant: TenantContext
 ) -> tuple[CritiqueView, DocumentMeta]:
@@ -409,8 +437,17 @@ async def get_report(
     view, document = await _owned_critique(critique_id, session, tenant)
     if view.status in ACTIVE_STATUSES:
         raise _error(status.HTTP_409_CONFLICT, "not_finished")
+    check = None
+    if view.similarity_check_id is not None:
+        ids = owner_ids(tenant)
+        check = await SimilarityRepository(session, _cipher()).get(
+            view.similarity_check_id,
+            organization_id=ids.organization_id,
+            user_id=ids.user_id,
+            limit=1,
+        )
     return Response(
-        service.render_report(view, document.text_sha256),
+        service.render_report(view, document.text_sha256, check),
         media_type="text/plain; charset=utf-8",
         headers={
             "Content-Disposition": f'attachment; filename="critique-{critique_id}.txt"',
