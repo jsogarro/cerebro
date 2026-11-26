@@ -1002,3 +1002,44 @@ def test_the_citations_template_hash_differs_when_the_block_is_present() -> None
     assert template_sha256(role_named("methods"), reuse=True) == template_sha256(
         role_named("methods")
     )
+
+
+def test_a_role_other_than_citations_never_renders_a_reuse_block() -> None:
+    for role in ROLES:
+        if role.name == "citations":
+            continue
+        prior = () if role.name == "red_team" else None
+        prompt = build_prompt(role, DOC.text, "abc123", prior, reuse_context=entries(2))
+        assert "REUSE-" not in prompt and "text-reuse" not in prompt
+
+
+def test_the_panel_hands_the_reuse_context_to_the_citations_role_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, Any] = {}
+    real = panel_mod._run_role
+
+    async def spy(role: Any, *args: Any, reuse: Any = None, **kwargs: Any) -> Any:
+        seen[role.name] = reuse
+        return await real(role, *args, reuse=reuse, **kwargs)
+
+    monkeypatch.setattr(panel_mod, "_run_role", spy)
+    context = entries(2)
+    asyncio.run(run_panel(DOC, model=by_role(), reuse_context=context))
+    assert seen["citations"] == context
+    assert {name for name, value in seen.items() if value is not None} == {"citations"}
+
+
+def test_the_delimiter_is_drawn_against_the_reuse_block_in_a_real_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    drawn: list[tuple[str, ...]] = []
+    real = panel_mod.draw_delimiter
+
+    def spy(*texts: str) -> str:
+        drawn.append(texts)
+        return real(*texts)
+
+    monkeypatch.setattr(panel_mod, "draw_delimiter", spy)
+    asyncio.run(run_panel(DOC, model=by_role(), reuse_context=entries(2)))
+    assert any("A Third Party Title 1" in " ".join(texts) for texts in drawn)
