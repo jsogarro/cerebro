@@ -188,16 +188,14 @@ async def test_deleting_the_document_still_removes_the_critique_and_the_check(
     await connection.execute(
         text("DELETE FROM uploaded_documents WHERE id = :id"), {"id": document_id}
     )
-    for table, key in (
-        ("document_critiques", critique_id),
-        ("similarity_checks", check_id),
-    ):
-        assert (
-            await connection.scalar(
-                text(f"SELECT count(*) FROM {table} WHERE id = :id"), {"id": key}
-            )
-            == 0
-        )
+    critiques = await connection.scalar(
+        text("SELECT count(*) FROM document_critiques WHERE id = :id"),
+        {"id": critique_id},
+    )
+    checks = await connection.scalar(
+        text("SELECT count(*) FROM similarity_checks WHERE id = :id"), {"id": check_id}
+    )
+    assert (critiques, checks) == (0, 0)
 
 
 async def test_downgrade_drops_the_column_and_upgrade_restores_it(url: str) -> None:
