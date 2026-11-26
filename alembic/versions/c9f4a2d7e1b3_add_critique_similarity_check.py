@@ -34,9 +34,17 @@ def upgrade() -> None:
         ["id"],
         ondelete="SET NULL",
     )
+    op.create_index(
+        "ix_document_critiques_similarity_check",
+        "document_critiques",
+        ["similarity_check_id"],
+    )
 
 
 def downgrade() -> None:
+    op.drop_index(
+        "ix_document_critiques_similarity_check", table_name="document_critiques"
+    )
     op.drop_constraint(
         "fk_document_critiques_similarity_check_id_similarity_checks",
         "document_critiques",

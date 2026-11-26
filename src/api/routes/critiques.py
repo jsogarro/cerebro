@@ -14,6 +14,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field, StrictBool
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.agents.critique.model import ReviewModel
@@ -286,7 +287,9 @@ async def start_critique(
     with _queue_slot(state):
         # Built before anything is reserved, so a setup failure leaves no row and no spent quota.
         model = model_factory()
-        units = service.reserved_units(document.char_count, with_check=bool(check))
+        units = service.reserved_units(
+            document.char_count, with_check=check is not None
+        )
         try:
             ledger_id = await admit(
                 session,
@@ -301,19 +304,25 @@ async def start_critique(
             )
         except QuotaExceeded as exc:
             raise _error(status.HTTP_429_TOO_MANY_REQUESTS, exc.code) from None
-        row = await _repository(session).create(
-            document_id=document_id,
-            organization_id=ids.organization_id,
-            user_id=ids.user_id,
-            model_id=service.CRITIQUE_MODEL_ID,
-            temperature=service.CRITIQUE_TEMPERATURE,
-            prompt_versions=service.prompt_versions(with_check=bool(check)),
-            consent_text_version=consent.version,
-            consent_text_sha256=consent.sha256,
-            reserved_units=units,
-            ledger_id=ledger_id,
-            similarity_check_id=check.id if check else None,
-        )
+        check_id = check.id if check else None
+        try:
+            row = await _repository(session).create(
+                document_id=document_id,
+                organization_id=ids.organization_id,
+                user_id=ids.user_id,
+                model_id=service.CRITIQUE_MODEL_ID,
+                temperature=service.CRITIQUE_TEMPERATURE,
+                prompt_versions=service.prompt_versions(with_check=check is not None),
+                consent_text_version=consent.version,
+                consent_text_sha256=consent.sha256,
+                reserved_units=units,
+                ledger_id=ledger_id,
+                similarity_check_id=check_id,
+            )
+        except IntegrityError:
+            # The check (or the document) was deleted after validation; the ledger row
+            # rolls back with this request, so nothing is reserved.
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND) from None
         critique_id, created_at = row.id, row.created_at
 
         def schedule() -> None:
@@ -332,7 +341,7 @@ async def start_critique(
                         organization_id=ids.organization_id,
                         user_id=ids.user_id,
                         model=model,
-                        similarity_check_id=check.id if check else None,
+                        similarity_check_id=check_id,
                     ),
                     persist=service.make_persist(
                         critique_id=critique_id,

@@ -898,3 +898,47 @@ def test_a_deleted_check_is_stated_only_for_a_run_that_had_one() -> None:
     plain = service.render_report(never, "d" * 64)
     assert "No text-reuse check was attached to this critique." in plain
     assert "since been deleted" not in plain
+
+
+def test_a_check_that_exists_but_cannot_be_read_is_not_called_deleted() -> None:
+    view = a_view(
+        status="succeeded",
+        status_reason=None,
+        consent_text_version="critique-consent-v2",
+        similarity_check_id=uuid.uuid4(),
+    )
+    text = service.render_report(view, "d" * 64)
+    assert "could not be read" in text
+    assert "since been deleted" not in text
+    assert "No text-reuse check was attached to this critique." not in text
+
+
+def test_a_partial_check_says_so_wherever_the_no_match_wording_appears() -> None:
+    check = a_check(
+        [],
+        status="partial",
+        coverage={
+            "sources_searched": {"openalex": {"candidates": 4}},
+            "partial_reasons": ["arxiv_unavailable", "deadline_reached"],
+        },
+    )
+    view = a_view(
+        status="succeeded",
+        status_reason=None,
+        consent_text_version="critique-consent-v2",
+        similarity_check_id=check.id,
+    )
+    text = service.render_report(view, "d" * 64, check=check)
+    assert "This check was partial: arxiv_unavailable, deadline_reached." in text
+    assert text.index("This check was partial") < text.index("No match means")
+    complete = service.render_report(
+        a_view(
+            status="succeeded",
+            status_reason=None,
+            consent_text_version="critique-consent-v2",
+            similarity_check_id=check.id,
+        ),
+        "d" * 64,
+        check=a_check([]),
+    )
+    assert "was partial" not in complete

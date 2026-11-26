@@ -92,6 +92,8 @@ class DocumentCritique(Base):
         ),
         Index("ix_document_critiques_document", "document_id"),
         Index("ix_document_critiques_org_status", "organization_id", "status"),
+        # Postgres does not index a foreign key: deleting a check clears this column.
+        Index("ix_document_critiques_similarity_check", "similarity_check_id"),
     )
 
 

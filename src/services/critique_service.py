@@ -295,11 +295,22 @@ def _check_sentence(critique: CritiqueView, check: CheckView | None) -> str:
             for origin, row in sorted(searched.items())
         )
         day = check.completed_at.date().isoformat() if check.completed_at else "n/a"
+        reasons = check.coverage.get("partial_reasons") or []
+        partial = (
+            f"This check was partial: {', '.join(map(str, reasons))}. "
+            if check.status == "partial"
+            else ""
+        )
         return (
             f"A similarity check ({check.id}, {day}) was attached. "
-            f"Sources searched: {counts or 'none recorded'}. "
+            f"Sources searched: {counts or 'none recorded'}. {partial}"
             "No match means none was found in the sources searched. "
             "It does not show the text is unique."
+        )
+    if critique.similarity_check_id is not None:
+        return (
+            "A similarity check was attached to this critique but could not be read, "
+            "so its coverage is not shown."
         )
     if critique.consent_text_version == CONSENTS[1].version:
         # v2 is accepted only with a check attached, so this can only be a deletion.

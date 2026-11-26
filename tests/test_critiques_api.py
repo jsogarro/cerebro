@@ -1338,6 +1338,9 @@ async def test_a_check_deleted_after_the_request_reads_as_deleted_in_the_report(
     await drain()
     async with factory() as session:
         await session.delete(await session.get(SimilarityCheck, check_id))
+        # SQLite does not enforce the FK's SET NULL; Postgres does it on this delete.
+        row = (await session.execute(select(DocumentCritique))).scalar_one()
+        row.similarity_check_id = None
         await session.commit()
     text = (await client.get(f"/api/v1/critiques/{response.json()['id']}/report")).text
     assert "A similarity check was attached and has since been deleted." in text
@@ -1365,6 +1368,26 @@ async def test_a_check_deleted_before_the_run_starts_records_the_prompts_that_ra
     async with factory() as session:
         row = (await session.execute(select(DocumentCritique))).scalar_one()
     assert row.prompt_versions == service.prompt_versions()
+
+
+async def test_a_check_deleted_between_validation_and_insert_is_404_and_reserves_nothing(
+    client: httpx.AsyncClient,
+    factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    from src.repositories.critique_repository import CritiqueRepository
+
+    async def vanished(self: Any, **kwargs: Any) -> Any:
+        raise IntegrityError("insert", {}, Exception("fk"))
+
+    document_id = await make_document(factory)
+    check_id = await make_check(factory, document_id)
+    monkeypatch.setattr(CritiqueRepository, "create", vanished)
+    response = await start(client, document_id, similarity_check_id=str(check_id), **V2)
+    assert response.status_code == 404
+    assert await count(factory, UsageLedger) == 0
 
 
 # ---- lifespan -------------------------------------------------------------------------

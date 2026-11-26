@@ -215,3 +215,15 @@ async def test_downgrade_drops_the_column_and_upgrade_restores_it(url: str) -> N
     finally:
         await engine.dispose()
         _alembic(url, "upgrade", "head")
+
+
+async def test_the_link_is_indexed_so_deleting_a_check_does_not_scan_critiques(
+    connection: AsyncConnection,
+) -> None:
+    definition = await connection.scalar(
+        text(
+            "SELECT indexdef FROM pg_indexes WHERE "
+            "indexname = 'ix_document_critiques_similarity_check'"
+        )
+    )
+    assert definition is not None and "(similarity_check_id)" in definition
