@@ -173,7 +173,9 @@ def build_reuse_context(text: str, check: CheckView) -> list[ReuseEntry]:
             )
         entries.append(
             ReuseEntry(
-                doc_quote=text[match.doc_start : match.doc_end][:MAX_REUSE_QUOTE_CHARS],
+                doc_quote=one_line(text[match.doc_start : match.doc_end])[
+                    :MAX_REUSE_QUOTE_CHARS
+                ],
                 kind=match.kind,
                 attribution=match.attribution,
                 from_user_upload=match.from_user_upload,
@@ -269,7 +271,11 @@ def make_persist(
             issues=[issue for r in panel.roles for issue in r.issues],
         )
         status = final_status(panel)
-        fields: dict[str, Any] = {"role_outcomes": role_outcomes(panel)}
+        fields: dict[str, Any] = {
+            "role_outcomes": role_outcomes(panel),
+            # What actually ran: a check deleted before the run leaves no reuse block.
+            "prompt_versions": {r.role: r.template_sha256 for r in panel.roles},
+        }
         if status == "failed":
             fields["status_reason"] = "all_roles_failed"
         return status, fields

@@ -212,11 +212,11 @@ def build_prompt(
     prior_findings: Sequence[KeptIssue] | None = None,
     reuse_context: Sequence[ReuseEntry] | None = None,
 ) -> str:
-    reuse = reuse_context is not None and role.name == "citations"
+    reuse = reuse_context if role.name == "citations" else None
     parts = [
         f"Role: {role.name}",
         role.focus,
-        *([_REUSE_TASK] if reuse else []),
+        *([_REUSE_TASK] if reuse is not None else []),
         "The document's type is unknown; judge it as what it claims to be.",
         f"Report at most {MAX_ISSUES_PER_ROLE} issues, most consequential first.",
         "For each issue give: `quote` (verbatim from the document, 5 to 60 words), "
@@ -228,10 +228,10 @@ def build_prompt(
         f"<<<DOC-{delimiter}\n{text}\nDOC-{delimiter}>>>",
         _DATA_RULE,
     ]
-    if reuse_context is not None and reuse:
+    if reuse is not None:
         parts += [
             _REUSE_LABEL,
-            f"<<<REUSE-{delimiter}\n{_render_reuse(reuse_context)}\nREUSE-{delimiter}>>>",
+            f"<<<REUSE-{delimiter}\n{_render_reuse(reuse)}\nREUSE-{delimiter}>>>",
             _DATA_RULE,
         ]
     if prior_findings is not None:

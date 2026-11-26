@@ -812,6 +812,20 @@ def test_a_quote_is_capped_and_a_title_is_capped_and_stripped_of_urls() -> None:
     assert "http" not in entry.source_label and "evil.example" not in entry.source_label
 
 
+def test_the_rendered_block_stays_inside_the_reserved_budget_even_for_line_heavy_text() -> (
+    None
+):
+    from src.agents.critique.panel import _render_reuse
+
+    text = "a\n" * 3000
+    matches = [
+        a_match(i, doc_start=i, doc_end=i + 2000, source_title="t\n" * 150)
+        for i in range(40)
+    ]
+    block = _render_reuse(service.build_reuse_context(text, a_check(matches)))
+    assert len(block) <= service.CRITIQUE_REUSE_CONTEXT_CHARS
+
+
 def test_an_empty_title_gets_a_label_rather_than_nothing() -> None:
     (entry,) = service.build_reuse_context(
         TEXT_FOR_CONTEXT, a_check([a_match(0, source_title="https://only.example/x")])
