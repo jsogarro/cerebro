@@ -393,6 +393,7 @@ async def _run_literature_worker(
     output_schema: dict[str, Any] | None = None,
     task_timeout_seconds: int = 60,
     deadline_seconds: float = 600.0,
+    pre_dispatch_target_remaining: float | None = None,
 ) -> tuple[DirectExecutionService, str, str, list[str]]:
     captured_prompts: list[str] = []
 
@@ -442,6 +443,22 @@ async def _run_literature_worker(
     )
     service.durable_write_max_attempts = 2
     service.durable_write_retry_seconds = 0
+    if pre_dispatch_target_remaining is not None:
+        real_execute_plan = service.supervisor_bridge.execute_execution_plan
+
+        async def _delayed_execute_plan(execution_plan: Any, plan_task: Any) -> Any:
+            delay = (
+                execution_plan.deadline - datetime.now(UTC)
+            ).total_seconds() - pre_dispatch_target_remaining
+            if delay > 0:
+                await asyncio.sleep(delay)
+            return await real_execute_plan(execution_plan, plan_task)
+
+        monkeypatch.setattr(
+            service.supervisor_bridge,
+            "execute_execution_plan",
+            _delayed_execute_plan,
+        )
     project = ResearchProject(
         title="Runtime qualification",
         query=ResearchQuery(
@@ -958,12 +975,18 @@ async def test_changed_prompt_source_and_evaluator_invalidate_pinned_results(
         (ev_source,) = pre_source["evidence"]
         assert ev_source.content_sha256 != ev_base.content_sha256
 
+        # Pin the revised run's claims to the prior evidence digest so
+        # containment rejects the stale digest binding instead of abstaining
+        # on per-run report metadata differences.
+        stale_digest_manifest = _build_manifest_for_report(
+            report_source, ev_base.content_sha256
+        )
         written_source = await _evaluate_run_with_manifest(
             session_factory,
             store,
             run_id=run_source,
             report_artifact_id=report_source.artifact_id,
-            manifest=baseline_manifest,
+            manifest=stale_digest_manifest,
         )
         assert written_source == 2
         rec_source = await _collect_run_records(session_factory, run_source)
@@ -986,7 +1009,7 @@ async def test_changed_prompt_source_and_evaluator_invalidate_pinned_results(
                 session,
                 run_id=run_source,
                 organization_id=ORG_A,
-                metadata_source=baseline_manifest.metadata_candidates,
+                metadata_source=stale_digest_manifest.metadata_candidates,
             )
         assert stale_bound is not None
         assert stale_bound.minted == ()
@@ -1039,10 +1062,19 @@ async def test_failed_worker_records_honest_failure_never_fabricated_success(
 
 
 @pytest.mark.parametrize(
-    ("run_id", "task_timeout_seconds", "deadline_seconds", "expected_code"),
+    (
+        "run_id",
+        "task_timeout_seconds",
+        "deadline_seconds",
+        "pre_dispatch_target_remaining",
+        "expected_code",
+    ),
     [
-        ("qual-expired-task-timeout", 1, 120.0, "TASK_TIMEOUT"),
-        ("qual-expired-run-deadline", 60, 1.5, "DEADLINE_EXCEEDED"),
+        ("qual-expired-task-timeout", 1, 120.0, None, "TASK_TIMEOUT"),
+        # Capability admission requires grant TTL <= plan deadline; queueing
+        # before dispatch leaves remaining < task_timeout_seconds so the run
+        # deadline expires ahead of the per-task timeout.
+        ("qual-expired-run-deadline", 4, 5.5, 2.5, "DEADLINE_EXCEEDED"),
     ],
 )
 async def test_expired_deadline_records_timeout_outcome_with_provenance(
@@ -1052,10 +1084,11 @@ async def test_expired_deadline_records_timeout_outcome_with_provenance(
     run_id: str,
     task_timeout_seconds: int,
     deadline_seconds: float,
+    pre_dispatch_target_remaining: float | None,
     expected_code: str,
 ) -> None:
     async def slow_model(self: Any, prompt: str, task: Any) -> tuple[str, float]:
-        await asyncio.sleep(5.0)
+        await asyncio.sleep(10.0)
         return GROUNDED_ANALYSIS_JSON, 0.9
 
     service, execution_id, resolved_run_id, _ = await _run_literature_worker(
@@ -1067,6 +1100,7 @@ async def test_expired_deadline_records_timeout_outcome_with_provenance(
         run_id=run_id,
         task_timeout_seconds=task_timeout_seconds,
         deadline_seconds=deadline_seconds,
+        pre_dispatch_target_remaining=pre_dispatch_target_remaining,
     )
     try:
         records = await _collect_run_records(session_factory, resolved_run_id)
