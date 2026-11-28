@@ -9,18 +9,25 @@ Optimizes model selection based on cost-performance trade-offs, analyzing:
 - Fallback strategies and error handling costs
 - Multi-model ensemble cost optimization
 
-Now supports dynamic model configuration instead of hard-coded specifications.
+Supports immutable YAML-backed catalog snapshots and atomic runtime reloads.
 """
 
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Optional
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any
 
 import yaml  # type: ignore[import-untyped]
 from structlog import get_logger
 
 if TYPE_CHECKING:
     from ..config.model_config_manager import ModelConfigManager
+    from ..config.model_schemas import ModelConfiguration, ModelSpecification
 
 logger = get_logger()
 
@@ -43,6 +50,7 @@ class ModelTier(Enum):
     STANDARD = "standard"  # General purpose, balanced
     PREMIUM = "premium"  # Complex reasoning, highest quality
     SPECIALIZED = "specialized"  # Domain-specific models
+    TESTING = "testing"  # Synthetic / test models
 
 
 @dataclass
@@ -61,6 +69,8 @@ class ModelSpec:
     rate_limit: int = 1000  # requests per minute
     supports_streaming: bool = False
     quality_score: float = 0.8  # Overall quality rating 0-1
+    capabilities: tuple[str, ...] = ()
+    optimal_domains: tuple[str, ...] = ()
 
     def __hash__(self) -> int:
         return hash((self.name, self.provider))
@@ -69,6 +79,77 @@ class ModelSpec:
         if not isinstance(other, ModelSpec):
             return NotImplemented
         return self.name == other.name and self.provider == other.provider
+
+
+@dataclass(frozen=True)
+class RouterCatalogSnapshot:
+    """Immutable model catalog snapshot pinned per routing decision."""
+
+    catalog_hash: str
+    models: Mapping[str, ModelSpec]
+    source: str = "legacy"
+
+
+def _compute_models_hash(models: Mapping[str, ModelSpec], source: str) -> str:
+    payload = {
+        "source": source,
+        "models": {
+            name: {
+                "name": spec.name,
+                "provider": spec.provider,
+                "tier": spec.tier.value,
+                "cost_per_1k_tokens": spec.cost_per_1k_tokens,
+                "avg_latency_ms": spec.avg_latency_ms,
+                "context_window": spec.context_window,
+                "strengths": list(spec.strengths),
+                "weaknesses": list(spec.weaknesses),
+                "availability": spec.availability,
+                "rate_limit": spec.rate_limit,
+                "supports_streaming": spec.supports_streaming,
+                "quality_score": spec.quality_score,
+                "capabilities": list(spec.capabilities),
+                "optimal_domains": list(spec.optimal_domains),
+            }
+            for name, spec in sorted(models.items())
+        },
+    }
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _spec_from_model_specification(
+    model_name: str, model_spec: ModelSpecification
+) -> ModelSpec:
+    optimal_domains: tuple[str, ...] = ()
+    if isinstance(model_spec.optimal_for, dict):
+        raw_domains = model_spec.optimal_for.get("domains")
+        if isinstance(raw_domains, list):
+            optimal_domains = tuple(str(d) for d in raw_domains)
+    capabilities = tuple(
+        cap.value if hasattr(cap, "value") else str(cap)
+        for cap in model_spec.capabilities
+    )
+    return ModelSpec(
+        name=model_name,
+        provider=model_spec.provider,
+        tier=ModelTier(model_spec.tier.value),
+        cost_per_1k_tokens=model_spec.cost_per_1k_tokens,
+        avg_latency_ms=model_spec.avg_latency_ms,
+        context_window=model_spec.context_window,
+        strengths=list(model_spec.strengths),
+        weaknesses=list(model_spec.weaknesses),
+        availability=model_spec.availability,
+        rate_limit=model_spec.rate_limit,
+        supports_streaming=model_spec.supports_streaming,
+        quality_score=model_spec.quality_score,
+        capabilities=capabilities,
+        optimal_domains=optimal_domains,
+    )
 
 
 @dataclass
@@ -96,6 +177,7 @@ class OptimizationResult:
     reasoning: str = ""
     alternatives: list[tuple[ModelSpec, CostEstimate]] = field(default_factory=list)
     risk_factors: list[str] = field(default_factory=list)
+    catalog_hash: str | None = None
 
 
 class CostOptimizer:
@@ -105,14 +187,12 @@ class CostOptimizer:
 
     Integrates with the complexity analyzer to make informed routing
     decisions based on query requirements and cost constraints.
-
-    Now uses dynamic model configuration instead of hard-coded specifications.
     """
 
     def __init__(
         self,
         config: dict[str, Any] | None = None,
-        model_config_manager: Optional["ModelConfigManager"] = None,
+        model_config_manager: ModelConfigManager | None = None,
     ):
         """Initialize cost optimizer with dynamic model configuration."""
         self.config = config or {}
@@ -135,6 +215,85 @@ class CostOptimizer:
             self.config.get("default_strategy", "balanced")
         )
 
+        # Initialize an immutable snapshot immediately so callers always observe
+        # a valid catalog hash without performing I/O in __init__.
+        from ..config.model_config_manager import ModelCatalogSnapshot
+
+        initial_manager_snapshot = (
+            getattr(model_config_manager, "current_snapshot", None)
+            if model_config_manager is not None
+            else None
+        )
+        if isinstance(initial_manager_snapshot, ModelCatalogSnapshot):
+            self._active_snapshot = self.build_snapshot_from_config(
+                initial_manager_snapshot.config,
+                catalog_hash=initial_manager_snapshot.catalog_hash,
+            )
+            self.models = dict(self._active_snapshot.models)
+            self._models_loaded = True
+        else:
+            legacy_models = self._initialize_models_legacy()
+            self._active_snapshot = RouterCatalogSnapshot(
+                catalog_hash=_compute_models_hash(legacy_models, source="legacy"),
+                models=MappingProxyType(legacy_models),
+                source="legacy",
+            )
+            if model_config_manager is None:
+                self.models = dict(legacy_models)
+                self._models_loaded = True
+
+    @property
+    def active_snapshot(self) -> RouterCatalogSnapshot:
+        """Return the active immutable catalog snapshot."""
+        return self._active_snapshot
+
+    @property
+    def catalog_hash(self) -> str:
+        """Return the SHA-256 hash of the active catalog snapshot."""
+        return self._active_snapshot.catalog_hash
+
+    def build_snapshot_from_config(
+        self,
+        config: ModelConfiguration,
+        *,
+        catalog_hash: str | None = None,
+    ) -> RouterCatalogSnapshot:
+        """Build and validate an immutable catalog snapshot without mutating state."""
+        from ..config.model_config_manager import compute_catalog_hash
+
+        enabled_models = config.get_enabled_models()
+        enabled_providers = config.get_enabled_providers() if config.providers else None
+        converted: dict[str, ModelSpec] = {}
+        for model_name, model_spec in enabled_models.items():
+            if (
+                enabled_providers is not None
+                and model_spec.provider not in enabled_providers
+            ):
+                continue
+            converted[model_name] = _spec_from_model_specification(
+                model_name, model_spec
+            )
+
+        if not converted:
+            raise ValueError(
+                "Model catalog must contain at least one enabled routable model"
+            )
+
+        resolved_hash = catalog_hash or compute_catalog_hash(config)
+        return RouterCatalogSnapshot(
+            catalog_hash=resolved_hash,
+            models=MappingProxyType(converted),
+            source="yaml",
+        )
+
+    def apply_snapshot(self, snapshot: RouterCatalogSnapshot) -> None:
+        """Atomically swap the active catalog snapshot without mutating old views."""
+        if not snapshot.models:
+            raise ValueError("Cannot apply an empty model catalog snapshot")
+        self._active_snapshot = snapshot
+        self.models = dict(snapshot.models)
+        self._models_loaded = True
+
     async def load_models(self) -> bool:
         """Load model specifications from configuration manager."""
 
@@ -142,54 +301,81 @@ class CostOptimizer:
             logger.warning(
                 "No model configuration manager available, using legacy models"
             )
-            self.models = self._initialize_models_legacy()
-            self._models_loaded = True
+            legacy_models = self._initialize_models_legacy()
+            self.apply_snapshot(
+                RouterCatalogSnapshot(
+                    catalog_hash=_compute_models_hash(legacy_models, source="legacy"),
+                    models=MappingProxyType(legacy_models),
+                    source="legacy",
+                )
+            )
             return True
 
         try:
             enabled_models = await self.model_config_manager.get_enabled_models()
 
-            self.models = {}
+            loaded_models: dict[str, ModelSpec] = {}
             for model_name, model_spec in enabled_models.items():
-                # Convert ModelSpecification to ModelSpec for compatibility
-                model_spec_obj = ModelSpec(
-                    name=model_name,
-                    provider=model_spec.provider,
-                    tier=ModelTier(model_spec.tier.value),
-                    cost_per_1k_tokens=model_spec.cost_per_1k_tokens,
-                    avg_latency_ms=model_spec.avg_latency_ms,
-                    context_window=model_spec.context_window,
-                    strengths=model_spec.strengths,
-                    weaknesses=model_spec.weaknesses,
-                    availability=model_spec.availability,
-                    rate_limit=model_spec.rate_limit,
-                    supports_streaming=model_spec.supports_streaming,
-                    quality_score=model_spec.quality_score,
+                loaded_models[model_name] = _spec_from_model_specification(
+                    model_name, model_spec
                 )
 
-                self.models[model_name] = model_spec_obj
+            if not loaded_models:
+                raise ValueError(
+                    "Model configuration manager returned zero enabled models"
+                )
 
-            self._models_loaded = True
-            logger.info(f"Loaded {len(self.models)} models from configuration")
+            manager_hash = getattr(self.model_config_manager, "catalog_hash", None)
+            snapshot_hash = (
+                manager_hash
+                if isinstance(manager_hash, str) and len(manager_hash) == 64
+                else _compute_models_hash(loaded_models, source="yaml")
+            )
+            self.apply_snapshot(
+                RouterCatalogSnapshot(
+                    catalog_hash=snapshot_hash,
+                    models=MappingProxyType(loaded_models),
+                    source="yaml",
+                )
+            )
+            logger.info(
+                "Loaded models from configuration",
+                model_count=len(self.models),
+                catalog_hash=snapshot_hash,
+            )
             return True
 
         except (OSError, ValueError, yaml.YAMLError, RuntimeError) as e:
             logger.error(f"Failed to load models from configuration: {e}")
-            # Fallback to legacy models
-            self.models = self._initialize_models_legacy()
-            self._models_loaded = True
+            if not self.models:
+                legacy_models = self._initialize_models_legacy()
+                self.apply_snapshot(
+                    RouterCatalogSnapshot(
+                        catalog_hash=_compute_models_hash(
+                            legacy_models, source="legacy"
+                        ),
+                        models=MappingProxyType(legacy_models),
+                        source="legacy",
+                    )
+                )
             return False
 
     async def reload_models(self) -> None:
         """Reload models from configuration (for hot-reload support)."""
-        self._models_loaded = False
-        await self.load_models()
+        if not self.model_config_manager:
+            await self.load_models()
+            return
+        snapshot = await self.model_config_manager.get_snapshot()
+        new_snapshot = self.build_snapshot_from_config(
+            snapshot.config,
+            catalog_hash=snapshot.catalog_hash,
+        )
+        self.apply_snapshot(new_snapshot)
 
     def _initialize_models_legacy(self) -> dict[str, ModelSpec]:
         """Initialize available model specifications."""
         models = {}
 
-        # Basic tier models
         models["llama3.3:70b"] = ModelSpec(
             name="llama3.3:70b",
             provider="llama",
@@ -251,29 +437,31 @@ class CostOptimizer:
         complexity_analysis: Any,  # ComplexityAnalysis from query analyzer
         strategy: OptimizationStrategy | None = None,
         constraints: dict[str, Any] | None = None,
+        *,
+        catalog_snapshot: RouterCatalogSnapshot | None = None,
     ) -> OptimizationResult:
         """
         Optimize model selection based on complexity analysis and constraints.
 
-        Args:
-            complexity_analysis: Result from QueryComplexityAnalyzer
-            strategy: Optimization strategy to use
-            constraints: Additional constraints (budget, latency, etc.)
-
-        Returns:
-            OptimizationResult with recommended model configuration
+        When ``catalog_snapshot`` is provided, optimization runs strictly
+        against that pinned immutable snapshot so concurrent reloads cannot
+        affect in-flight routing decisions.
         """
         strategy = strategy or self.default_strategy
         constraints = constraints or {}
 
         logger.info(f"Optimizing model selection with {strategy.value} strategy")
 
-        # Ensure model specifications are loaded
-        await self.ensure_models_loaded()
+        if catalog_snapshot is None:
+            await self.ensure_models_loaded()
+            pinned_snapshot = self._active_snapshot
+        else:
+            pinned_snapshot = catalog_snapshot
 
-        # Filter models based on basic requirements
         candidate_models = await self._filter_candidates(
-            complexity_analysis, constraints
+            complexity_analysis,
+            constraints,
+            models=pinned_snapshot.models,
         )
 
         if not candidate_models:
@@ -283,29 +471,24 @@ class CostOptimizer:
             candidate_models, complexity_analysis
         )
 
-        # Select optimal model based on strategy
         primary_model, primary_estimate = await self._select_optimal_model(
             cost_estimates, strategy, constraints
         )
 
-        # Select fallback models
         fallback_models = await self._select_fallback_models(
             candidate_models, primary_model, cost_estimates
         )
 
-        # Generate alternatives for comparison
         alternatives = [
             (model, est)
             for model, est in cost_estimates.items()
             if model != primary_model
         ][:3]
 
-        # Assess risk factors
         risk_factors = self._assess_risk_factors(
             primary_model, complexity_analysis, constraints
         )
 
-        # Generate reasoning
         reasoning = self._generate_reasoning(
             primary_model, primary_estimate, strategy, alternatives
         )
@@ -318,6 +501,7 @@ class CostOptimizer:
             reasoning=reasoning,
             alternatives=alternatives,
             risk_factors=risk_factors,
+            catalog_hash=pinned_snapshot.catalog_hash,
         )
 
         logger.info(
@@ -328,7 +512,11 @@ class CostOptimizer:
         return result
 
     async def _filter_candidates(
-        self, complexity_analysis: Any, constraints: dict[str, Any]
+        self,
+        complexity_analysis: Any,
+        constraints: dict[str, Any],
+        *,
+        models: Mapping[str, ModelSpec] | None = None,
     ) -> list[ModelSpec]:
         """Filter models based on basic requirements."""
         candidates = []
@@ -341,8 +529,9 @@ class CostOptimizer:
         )
 
         allowed_providers = constraints.get("provider_allowlist")
+        source_models = models if models is not None else self.models
 
-        for model in self.models.values():
+        for model in source_models.values():
             if allowed_providers and model.provider not in allowed_providers:
                 continue
             estimated_cost = (
@@ -362,29 +551,33 @@ class CostOptimizer:
 
     def _is_domain_compatible(self, model: ModelSpec, domains: Any) -> bool:
         """Check if model is compatible with query domains."""
-        # If it's a general query or model has general strengths, it's compatible
-        if not domains or "general_purpose" in model.strengths:
+        if (
+            not domains
+            or "general_purpose" in model.strengths
+            or "general" in model.optimal_domains
+        ):
             return True
 
         domain_compatibility = {
             "research": ["reasoning", "analysis", "general_purpose"],
-            "content": ["creative_writing", "general_purpose"],
+            "content": ["creative_writing", "general_purpose", "text_generation"],
             "analytics": ["reasoning", "math", "analysis"],
-            "service": ["general_purpose", "concise"],
-            "multimodal": ["multimodal"],
+            "service": ["general_purpose", "concise", "chat"],
+            "multimodal": ["multimodal", "vision"],
         }
+
+        model_traits = set(model.strengths) | set(model.capabilities)
 
         for domain in domains:
             domain_name = domain.value if hasattr(domain, "value") else str(domain)
+            if domain_name in model.optimal_domains:
+                continue
             required_strengths = domain_compatibility.get(
                 domain_name, ["general_purpose"]
             )
-
-            # Check if model has any required strengths for this domain
-            if any(strength in model.strengths for strength in required_strengths):
+            if any(strength in model_traits for strength in required_strengths):
                 continue
-            else:
-                return False
+            return False
 
         return True
 
@@ -395,14 +588,11 @@ class CostOptimizer:
         estimates = {}
 
         for model in candidates:
-            # Base cost calculation
             estimated_tokens = complexity_analysis.estimated_tokens
             cost_per_request = (model.cost_per_1k_tokens * estimated_tokens) / 1000
 
-            # Monthly cost projection
             monthly_cost = cost_per_request * self.projected_monthly_requests
 
-            # Adjust for complexity and potential retries
             retry_factor = 1.1  # 10% retry rate assumption
             if complexity_analysis.uncertainty > 0.5:
                 retry_factor = 1.2
@@ -410,7 +600,6 @@ class CostOptimizer:
             cost_per_request *= retry_factor
             monthly_cost *= retry_factor
 
-            # Quality score adjustment based on domain fit
             quality_score = model.quality_score
             if self._is_perfect_domain_fit(model, complexity_analysis):
                 quality_score = min(quality_score + 0.1, 1.0)
@@ -423,7 +612,7 @@ class CostOptimizer:
                 latency_estimate_ms=model.avg_latency_ms,
                 quality_score=quality_score,
                 confidence=1.0 - complexity_analysis.uncertainty,
-                fallback_costs=cost_per_request * 0.05,  # 5% fallback assumption
+                fallback_costs=cost_per_request * 0.05,
             )
 
             estimates[model] = estimate
@@ -455,22 +644,18 @@ class CostOptimizer:
         """Select the optimal model based on strategy."""
 
         if strategy == OptimizationStrategy.COST_MINIMIZED:
-            # Select cheapest model that meets quality threshold
             return min(cost_estimates.items(), key=lambda x: x[1].cost_per_request)
 
         elif strategy == OptimizationStrategy.PERFORMANCE_OPTIMIZED:
-            # Select highest quality model regardless of cost
             return max(cost_estimates.items(), key=lambda x: x[1].quality_score)
 
         elif strategy == OptimizationStrategy.LATENCY_OPTIMIZED:
-            # Select fastest model
             return min(cost_estimates.items(), key=lambda x: x[1].latency_estimate_ms)
 
         else:  # BALANCED
-            # Select model with best cost-quality-latency balance
+
             def score_model(item: tuple[ModelSpec, CostEstimate]) -> float:
                 _model, estimate = item
-                # Normalize factors (0-1 scale)
                 cost_score = 1 - min(
                     estimate.cost_per_request / self.max_cost_per_request, 1.0
                 )
@@ -479,7 +664,6 @@ class CostOptimizer:
                     estimate.latency_estimate_ms / self.latency_threshold_ms, 1.0
                 )
 
-                # Weighted combination
                 weights = constraints.get(
                     "balance_weights", {"cost": 0.4, "quality": 0.4, "latency": 0.2}
                 )
@@ -499,18 +683,15 @@ class CostOptimizer:
         cost_estimates: dict[ModelSpec, CostEstimate],
     ) -> list[ModelSpec]:
         """Select appropriate fallback models."""
-        # Remove primary from candidates
         remaining = [m for m in candidates if m != primary_model]
 
-        # Sort by reliability and cost
         remaining.sort(
             key=lambda m: (
-                -m.availability,  # Higher availability first
-                cost_estimates[m].cost_per_request,  # Then lower cost
+                -m.availability,
+                cost_estimates[m].cost_per_request,
             )
         )
 
-        # Select up to 2 fallback models
         return remaining[:2]
 
     def _assess_risk_factors(
@@ -519,23 +700,18 @@ class CostOptimizer:
         """Assess risk factors for the selected model."""
         risks = []
 
-        # Availability risk
         if model.availability < 0.98:
             risks.append(f"Low availability SLA ({model.availability:.1%})")
 
-        # Rate limiting risk
         if model.rate_limit < 1000:
             risks.append("Restrictive rate limits may cause delays")
 
-        # Quality risk for complex queries
         if complexity_analysis.score > 0.7 and model.quality_score < 0.85:
             risks.append("Model quality may not meet complex query requirements")
 
-        # Cost volatility risk
         if model.cost_per_1k_tokens > 0.0015:
             risks.append("Higher cost model - monitor usage carefully")
 
-        # Context window risk
         if model.context_window < complexity_analysis.estimated_tokens * 3:
             risks.append("Limited context window for complex queries")
 
@@ -551,22 +727,17 @@ class CostOptimizer:
         """Generate human-readable reasoning for the selection."""
         reasoning_parts = []
 
-        # Primary selection reason
         reasoning_parts.append(f"Selected {model.name} for {strategy.value} strategy")
 
-        # Cost justification
         reasoning_parts.append(
             f"Estimated cost: ${estimate.cost_per_request:.4f} per request "
             f"(${estimate.total_monthly_cost:.2f} monthly)"
         )
 
-        # Quality justification
         reasoning_parts.append(f"Quality score: {estimate.quality_score:.2f}")
 
-        # Performance justification
         reasoning_parts.append(f"Expected latency: {estimate.latency_estimate_ms}ms")
 
-        # Comparison with alternatives
         if alternatives:
             alt_model, alt_estimate = alternatives[0]
             cost_diff = alt_estimate.cost_per_request - estimate.cost_per_request
@@ -590,4 +761,5 @@ __all__ = [
     "ModelTier",
     "OptimizationResult",
     "OptimizationStrategy",
+    "RouterCatalogSnapshot",
 ]

@@ -2,29 +2,26 @@
 Model Configuration Manager
 
 Central manager for loading, validating, and managing model configurations.
-Supports environment-specific overrides, and runtime
-configuration updates without system restart.
-
-Features:
-- YAML configuration loading with inheritance
-- Environment-specific overrides
-- Hot-reloading with file system watching
-- Configuration validation and error handling
-- Thread-safe configuration updates
-- Configuration change notifications
+Supports environment-specific overrides, deterministic catalog hashing, and
+atomic runtime configuration reloads without provider network calls.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import os
+import re
 import threading
-from collections.abc import Callable
-from datetime import datetime
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import yaml  # type: ignore[import-untyped]
+from pydantic import ValidationError
 from structlog import get_logger
 
 logger = get_logger()
@@ -37,6 +34,51 @@ from .model_schemas import (  # noqa: E402
     ProviderConfiguration,
 )
 
+DEFAULT_MODEL_CONFIG_DIR = Path(__file__).resolve().parents[3] / "configs" / "models"
+_POSIX_ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?)-([^}]*))?\}")
+
+
+class ConfigurationReloadError(ValueError):
+    """Raised when an atomic YAML model catalog reload is rejected."""
+
+
+def compute_catalog_hash(config: ModelConfiguration) -> str:
+    """Compute a deterministic 64-hex SHA-256 hash of a validated model catalog."""
+    payload = config.model_dump(mode="json")
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _expand_env_vars(content: str) -> str:
+    """Expand ``${VAR:-default}``, ``${VAR-default}``, and standard env vars."""
+
+    def _replace(match: re.Match[str]) -> str:
+        var_name, colon, default = match.group(1), match.group(2), match.group(3)
+        value = os.environ.get(var_name)
+        if default is not None:
+            if colon == ":":
+                return value if value else default
+            return value if value is not None else default
+        return value if value is not None else match.group(0)
+
+    expanded = _POSIX_ENV_PATTERN.sub(_replace, content)
+    return os.path.expandvars(expanded)
+
+
+@dataclass(frozen=True)
+class ModelCatalogSnapshot:
+    """Immutable validated model catalog snapshot with its deterministic hash."""
+
+    config: ModelConfiguration
+    catalog_hash: str
+    environment: str
+    loaded_at: datetime
+
 
 class ConfigurationChangeEvent:
     def __init__(
@@ -45,102 +87,210 @@ class ConfigurationChangeEvent:
         config_path: str,
         old_config: ModelConfiguration | None = None,
         new_config: ModelConfiguration | None = None,
+        old_hash: str | None = None,
+        new_hash: str | None = None,
+        snapshot: ModelCatalogSnapshot | None = None,
     ):
         self.change_type = change_type  # created, modified, deleted
         self.config_path = config_path
         self.old_config = old_config
         self.new_config = new_config
-        self.timestamp = datetime.now()
+        self.old_hash = old_hash
+        self.new_hash = new_hash
+        self.snapshot = snapshot
+        self.timestamp = datetime.now(UTC)
+
+
+ConfigChangeListener = Callable[[ConfigurationChangeEvent], Awaitable[None] | None]
 
 
 class ModelConfigManager:
     """
     Central manager for model configurations.
 
-    Provides thread-safe access to model configurations with support for
-    validation, and environment-specific overrides.
+    Provides thread-safe access to immutable model catalog snapshots with
+    deterministic SHA-256 hashing, schema validation, and atomic reload.
     """
 
     def __init__(self, config: dict[str, Any]):
         """Initialize model configuration manager."""
-        self.config = config
+        self.config = dict(config)
 
-        # Configuration paths
-        self.config_dir = Path(config.get("config_dir", "configs/models"))
+        raw_dir = self.config.get("config_dir")
+        self.config_dir = (
+            Path(raw_dir) if raw_dir is not None else DEFAULT_MODEL_CONFIG_DIR
+        )
         self.base_config_path = self.config_dir / "base.yaml"
-        self.environment = config.get("environment", "development")
+        self.environment = str(self.config.get("environment", "development"))
         self.env_config_path = self.config_dir / f"{self.environment}.yaml"
+        self.enable_hot_reload = bool(self.config.get("enable_hot_reload", False))
 
-        # Current configuration
+        # Current configuration snapshot (swapped atomically under _lock)
         self._lock = threading.RLock()
+        self._reload_lock = asyncio.Lock()
+        self._current_snapshot: ModelCatalogSnapshot | None = None
         self._current_config: ModelConfiguration | None = None
         self._config_timestamp: datetime | None = None
 
         # Change notifications
-        self._change_listeners: list[Callable[[ConfigurationChangeEvent], None]] = []
+        self._change_listeners: list[ConfigChangeListener] = []
 
         # Performance tracking
         self.load_count = 0
         self.error_count = 0
 
+    @property
+    def current_snapshot(self) -> ModelCatalogSnapshot | None:
+        """Return the currently active immutable catalog snapshot without I/O."""
+        with self._lock:
+            return self._current_snapshot
+
+    @property
+    def current_config(self) -> ModelConfiguration | None:
+        """Return the currently active validated configuration without I/O."""
+        with self._lock:
+            return self._current_config
+
+    @property
+    def catalog_hash(self) -> str | None:
+        """Return the SHA-256 hash of the active catalog snapshot."""
+        with self._lock:
+            return (
+                self._current_snapshot.catalog_hash
+                if self._current_snapshot is not None
+                else None
+            )
+
     async def initialize(self) -> None:
-        """Initialize the configuration manager."""
+        """Initialize the configuration manager from YAML files (no network calls)."""
 
         logger.info("Initializing model configuration manager...")
 
         await self.load_configuration()
 
-        if self._current_config is not None:
+        snapshot = self.current_snapshot
+        if snapshot is not None:
             logger.info(
-                f"Model configuration manager initialized with {len(self._current_config.models)} models"
+                "Model configuration manager initialized",
+                model_count=len(snapshot.config.models),
+                catalog_hash=snapshot.catalog_hash,
+                environment=self.environment,
             )
 
-    async def load_configuration(self) -> ModelConfiguration:
-        """Load and validate configuration from files."""
+    async def _build_validated_snapshot(self) -> ModelCatalogSnapshot:
+        """Read, merge, validate, and hash YAML configuration without mutating state."""
+        base_config = await self._load_yaml_file(self.base_config_path)
 
-        try:
+        env_config: dict[str, Any] = {}
+        if self.env_config_path.exists():
+            env_config = await self._load_yaml_file(self.env_config_path)
+
+        merged_config = self._merge_configurations(base_config, env_config)
+        validated_config = ModelConfiguration(**merged_config)
+
+        enabled_models = validated_config.get_enabled_models()
+        if not enabled_models:
+            raise ValueError("Model catalog must enable at least one model")
+
+        if validated_config.providers:
+            enabled_providers = validated_config.get_enabled_providers()
+            routable_models = [
+                name
+                for name, spec in enabled_models.items()
+                if spec.provider in enabled_providers
+            ]
+            if not routable_models:
+                raise ValueError(
+                    "Model catalog must have at least one enabled model on an enabled provider"
+                )
+
+        catalog_hash = compute_catalog_hash(validated_config)
+        return ModelCatalogSnapshot(
+            config=validated_config,
+            catalog_hash=catalog_hash,
+            environment=self.environment,
+            loaded_at=datetime.now(UTC),
+        )
+
+    async def reload_configuration(self) -> ModelCatalogSnapshot:
+        """Atomically reload and validate YAML catalog; reject invalid configs cleanly.
+
+        On any I/O, YAML syntax, or schema validation failure, the previously
+        active snapshot and ``catalog_hash`` remain completely untouched and
+        ``ConfigurationReloadError`` is raised.
+        """
+        async with self._reload_lock:
+            try:
+                new_snapshot = await self._build_validated_snapshot()
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                ValidationError,
+                yaml.YAMLError,
+            ) as exc:
+                self.error_count += 1
+                logger.error(
+                    "Model catalog reload rejected; preserving active catalog",
+                    error=str(exc),
+                    active_catalog_hash=self.catalog_hash,
+                )
+                raise ConfigurationReloadError(
+                    f"Failed to reload model configuration: {exc}"
+                ) from exc
+
             with self._lock:
-                base_config = await self._load_yaml_file(self.base_config_path)
-
-                env_config = {}
-                if self.env_config_path.exists():
-                    env_config = await self._load_yaml_file(self.env_config_path)
-
-                # Merge configurations
-                merged_config = self._merge_configurations(base_config, env_config)
-
-                validated_config = ModelConfiguration(**merged_config)
-
-                old_config = self._current_config
-                self._current_config = validated_config
-                self._config_timestamp = datetime.now()
-
-                # Notify listeners of change
-                if old_config != self._current_config:
-                    await self._notify_change_listeners(
-                        "modified", old_config, self._current_config
-                    )
-
+                old_snapshot = self._current_snapshot
+                self._current_snapshot = new_snapshot
+                self._current_config = new_snapshot.config
+                self._config_timestamp = new_snapshot.loaded_at
                 self.load_count += 1
-                logger.info("Model configuration loaded successfully")
 
-                return self._current_config
+            old_hash = old_snapshot.catalog_hash if old_snapshot is not None else None
+            if old_hash != new_snapshot.catalog_hash:
+                await self._notify_change_listeners(
+                    "created" if old_snapshot is None else "modified",
+                    old_snapshot.config if old_snapshot is not None else None,
+                    new_snapshot.config,
+                    old_hash=old_hash,
+                    new_hash=new_snapshot.catalog_hash,
+                    snapshot=new_snapshot,
+                )
 
-        except Exception as e:
-            self.error_count += 1
-            logger.error(f"Failed to load configuration: {e}")
+            logger.info(
+                "Model configuration loaded successfully",
+                catalog_hash=new_snapshot.catalog_hash,
+            )
+            return new_snapshot
 
-            # Return current config if available, otherwise raise
-            if self._current_config:
+    async def load_configuration(self) -> ModelConfiguration:
+        """Load and validate configuration from files.
+
+        Raises on initial load failure. If a previously valid configuration is
+        already active, preserves it on failure and logs a warning. Use
+        :meth:`reload_configuration` when callers require an explicit error on
+        rejected reloads.
+        """
+        try:
+            snapshot = await self.reload_configuration()
+            return snapshot.config
+        except ConfigurationReloadError:
+            if self._current_config is not None:
                 logger.warning("Using previous configuration due to load failure")
                 return self._current_config
-
             raise
+
+    async def get_snapshot(self) -> ModelCatalogSnapshot:
+        """Return the active immutable catalog snapshot, loading if needed."""
+        snapshot = self.current_snapshot
+        if snapshot is None:
+            snapshot = await self.reload_configuration()
+        return snapshot
 
     async def get_configuration(self) -> ModelConfiguration:
         """Get current model configuration."""
 
-        if not self._current_config:
+        if self._current_config is None:
             await self.load_configuration()
 
         if self._current_config is None:
@@ -196,15 +346,12 @@ class ModelConfigManager:
         config = await self.get_configuration()
         return config.get_enabled_providers()
 
-    def add_change_listener(
-        self, listener: Callable[[ConfigurationChangeEvent], None]
-    ) -> None:
+    def add_change_listener(self, listener: ConfigChangeListener) -> None:
         """Add a listener for configuration changes."""
-        self._change_listeners.append(listener)
+        if listener not in self._change_listeners:
+            self._change_listeners.append(listener)
 
-    def remove_change_listener(
-        self, listener: Callable[[ConfigurationChangeEvent], None]
-    ) -> None:
+    def remove_change_listener(self, listener: ConfigChangeListener) -> None:
         """Remove a configuration change listener."""
         if listener in self._change_listeners:
             self._change_listeners.remove(listener)
@@ -219,19 +366,21 @@ class ModelConfigManager:
             ModelConfiguration(**config_data)
             return True
 
-        except (OSError, TypeError, ValueError, yaml.YAMLError) as e:
+        except (OSError, TypeError, ValueError, ValidationError, yaml.YAMLError) as e:
             logger.error(f"Configuration validation failed: {e}")
             return False
 
     async def get_configuration_stats(self) -> dict[str, Any]:
         """Get configuration manager statistics."""
 
-        config = await self.get_configuration()
+        snapshot = await self.get_snapshot()
+        config = snapshot.config
 
         stats: dict[str, Any] = {
             "config_manager": {
                 "load_count": self.load_count,
                 "error_count": self.error_count,
+                "catalog_hash": snapshot.catalog_hash,
                 "last_loaded": (
                     self._config_timestamp.isoformat()
                     if self._config_timestamp
@@ -245,6 +394,7 @@ class ModelConfigManager:
                 "enabled_providers": len(config.get_enabled_providers()),
                 "environment": self.environment,
                 "version": config.version,
+                "catalog_hash": snapshot.catalog_hash,
             },
             "models_by_tier": {
                 tier.value: len(config.get_models_by_tier(tier)) for tier in ModelTier
@@ -265,11 +415,11 @@ class ModelConfigManager:
         if not path.exists():
             raise FileNotFoundError(f"Configuration file not found: {path}")
 
-        content = await asyncio.get_event_loop().run_in_executor(
+        content = await asyncio.get_running_loop().run_in_executor(
             None, path.read_text, "utf-8"
         )
 
-        content_with_env = os.path.expandvars(content)
+        content_with_env = _expand_env_vars(content)
 
         config_data = yaml.safe_load(content_with_env)
 
@@ -288,7 +438,6 @@ class ModelConfigManager:
     ) -> dict[str, Any]:
         """Merge base configuration with environment overrides."""
 
-        # Deep merge function
         def deep_merge(
             base: dict[str, Any], override: dict[str, Any]
         ) -> dict[str, Any]:
@@ -300,14 +449,12 @@ class ModelConfigManager:
                     and isinstance(result[key], dict)
                     and isinstance(value, dict)
                 ):
-                    # Recursively merge nested dictionaries
                     result[key] = deep_merge(result[key], value)
                 else:
                     result[key] = value
 
             return result
 
-        # Skip merging if no override config
         if not override_config:
             return base_config
 
@@ -316,7 +463,6 @@ class ModelConfigManager:
 
         merged = deep_merge(base_config, override_config)
 
-        # Debug: log the merged providers to see what's happening
         logger.debug(f"Base providers: {list(base_config.get('providers', {}).keys())}")
         logger.debug(
             f"Override providers: {list(override_config.get('providers', {}).keys())}"
@@ -330,6 +476,10 @@ class ModelConfigManager:
         change_type: str,
         old_config: ModelConfiguration | None,
         new_config: ModelConfiguration | None,
+        *,
+        old_hash: str | None = None,
+        new_hash: str | None = None,
+        snapshot: ModelCatalogSnapshot | None = None,
     ) -> None:
         """Notify all change listeners of configuration updates."""
 
@@ -338,20 +488,22 @@ class ModelConfigManager:
             config_path=str(self.base_config_path),
             old_config=old_config,
             new_config=new_config,
+            old_hash=old_hash,
+            new_hash=new_hash,
+            snapshot=snapshot,
         )
 
-        for listener in self._change_listeners:
+        for listener in list(self._change_listeners):
             try:
-                if asyncio.iscoroutinefunction(listener):
-                    await listener(event)
-                else:
-                    listener(event)
+                result = listener(event)
+                if result is not None and asyncio.iscoroutine(result):
+                    await result
             except Exception as e:
                 logger.error(f"Configuration change listener failed: {e}")
 
     async def close(self) -> None:
         """Close the configuration manager and cleanup resources."""
-
+        self._change_listeners.clear()
         logger.info("Model configuration manager closed")
 
 
@@ -376,7 +528,6 @@ class ConfigurationCache:
                 ):
                     return self._cache[key]
                 else:
-                    # Expired - remove from cache
                     del self._cache[key]
                     del self._timestamps[key]
 
@@ -453,9 +604,13 @@ async def get_models_by_capability(
 
 
 __all__ = [
+    "DEFAULT_MODEL_CONFIG_DIR",
     "ConfigurationCache",
     "ConfigurationChangeEvent",
+    "ConfigurationReloadError",
+    "ModelCatalogSnapshot",
     "ModelConfigManager",
+    "compute_catalog_hash",
     "get_enabled_models",
     "get_model_config_manager",
     "get_model_specification",

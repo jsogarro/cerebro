@@ -9,10 +9,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import redis.asyncio as redis
 from structlog import get_logger
+
+if TYPE_CHECKING:
+    from src.ai_brain.config.model_config_manager import ModelConfigManager
 
 from .adaptive_state_store import (
     AdaptiveStateStore,
@@ -147,6 +150,7 @@ def create_masr_router(
     *,
     fixture_mode: bool = False,
     adaptive_state_store: AdaptiveStateStore | None = None,
+    model_config_manager: ModelConfigManager | None = None,
 ) -> MASRouter:
     """Create a settings-backed router without performing I/O."""
 
@@ -166,6 +170,7 @@ def create_masr_router(
     )
     return MASRouter(
         config=settings_to_router_config(settings, fixture_mode=fixture_mode),
+        model_config_manager=model_config_manager,
         adaptive_state_store=adaptive_state_store,
         outcome_eligibility_policy=policy,
     )
@@ -195,6 +200,7 @@ class MASRRuntime:
         *,
         fixture_mode: bool = False,
         redis_client_factory: RedisClientFactory = _default_redis_client_factory,
+        model_config_manager: ModelConfigManager | None = None,
     ) -> MASRRuntime:
         """Build the runtime and restore durable state when Thompson is enabled."""
 
@@ -215,6 +221,7 @@ class MASRRuntime:
                 settings,
                 fixture_mode=fixture_mode,
                 adaptive_state_store=state_store,
+                model_config_manager=model_config_manager,
             )
             state_status = await router.initialize_adaptive_state()
             return cls(

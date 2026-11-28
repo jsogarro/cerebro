@@ -6,11 +6,10 @@ and routing rules. Ensures type safety and validation for all configuration
 loaded from YAML files.
 """
 
-from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ModelTier(StrEnum):
@@ -237,7 +236,7 @@ class ConfigurationMetadata(BaseModel):
 
     # Maintenance information
     maintainer: str = "Cerebro Development Team"
-    last_updated: str = Field(default_factory=lambda: datetime.now().isoformat())
+    last_updated: str | None = None
     last_validated: str | None = None
     validation_required: bool = True
 
@@ -271,24 +270,19 @@ class ModelConfiguration(BaseModel):
     security: dict[str, Any] | None = None
     disaster_recovery: dict[str, Any] | None = None
 
-    @field_validator("models")
-    @classmethod
-    def validate_models_have_providers(
-        cls, v: dict[str, ModelSpecification], info: ValidationInfo
-    ) -> dict[str, ModelSpecification]:
+    @model_validator(mode="after")
+    def validate_models_have_providers(self) -> "ModelConfiguration":
         """Ensure all models reference valid providers."""
-        # Skip validation if providers haven't been processed yet
-        providers = info.data.get("providers")
-        if not providers:
-            return v
+        if not self.providers:
+            return self
 
-        for model_name, model_spec in v.items():
-            if model_spec.provider not in providers:
+        for model_name, model_spec in self.models.items():
+            if model_spec.provider not in self.providers:
                 raise ValueError(
                     f"Model '{model_name}' references unknown provider '{model_spec.provider}'"
                 )
 
-        return v
+        return self
 
     def get_enabled_models(self) -> dict[str, ModelSpecification]:
         """Get only enabled models."""

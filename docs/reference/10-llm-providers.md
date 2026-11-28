@@ -12,6 +12,7 @@ Language-model calls go through two layers. `GeminiService` is the default clien
 | Plan-backed provider route | Active | tasks that carry `provider_model_policy` | `src/agents/llm_worker_base.py` (`_build_plan_route`) |
 | Multi-provider OpenRouter route | Off by default | `MULTI_PROVIDER_ROUTING_ENABLED=true` with `OPENROUTER_API_KEY` | `src/agents/llm_worker_base.py` (`_build_legacy_openrouter_route`) |
 | `ModelRouter` provider registry | Active | plan-backed and OpenRouter routes | `src/ai_brain/providers/model_router.py` (`ModelRouter`) |
+| YAML model catalog (`configs/models`) | Active | `src/api/main.py` lifespan (`app.state.model_config_service`) | `configs/models/*.yaml`, `src/ai_brain/config/` (`ModelConfigManager`, `ConfigurationIntegrationService`) |
 | DeepSeek, Llama and OpenRouter providers | Active | `ModelRouter` on plan-backed routes | `src/ai_brain/providers/` (`DeepSeekProvider`, `LlamaProvider`, `OpenRouterProvider`) |
 | Gemini provider | Not wired | `ModelRouter` (plan-backed route naming `gemini`) | `src/ai_brain/providers/gemini_provider.py` (`GeminiProvider`) |
 | OpenRouter slug validation | Active | `OpenRouterProvider.load_configuration` | `src/ai_brain/providers/openrouter_provider.py` (`validate_model_slugs`) |
@@ -72,7 +73,7 @@ Behaviour specific to each provider:
 - `OpenRouterProvider` picks the model from `request.metadata["tier"]` through `tier_mapping` when no model name is given, and falls back to the `balanced` tier. Plan-backed calls always name a model.
 - `DeepSeekProvider` and `LlamaProvider` return `Unsupported model: ...` for any model name outside their table; only `OpenRouterProvider` accepts the slugs in its tier mapping. A plan-backed route that names a model must name one the provider lists.
 - `GeminiProvider` declares `model_specs`, but `supported_models` is never populated: its `_get_supported_models` has no caller and the provider never loads configuration. `supports_model` therefore returns false for every name, and `generate` returns an error response (`error_type="model_error"`, message `Unsupported model: ...`) for every request.
-- `DeepSeekProvider`, `LlamaProvider` and `OpenRouterProvider` load their model tables on the first request. Without a configuration manager they use the legacy tables in each class, which hold the context windows and per-1k-token costs used for cost estimates.
+- `DeepSeekProvider`, `LlamaProvider` and `OpenRouterProvider` load their model tables on the first request. Without a configuration manager they use the legacy tables in each class, which hold the context windows and per-1k-token costs used for cost estimates. Application startup loads `configs/models/base.yaml` merged with `configs/models/{ENVIRONMENT}.yaml` through `ConfigurationIntegrationService` and `ModelConfigManager` with zero provider network calls, pinning a SHA-256 `catalog_hash` onto `MASRouter` and supporting atomic runtime reloads via `MASRouter.reload_configuration(...)`.
 
 ## How a worker picks a provider
 

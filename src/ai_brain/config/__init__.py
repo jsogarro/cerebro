@@ -11,20 +11,32 @@ Key Components:
 - Environment-specific configuration support
 """
 
-from .model_config_manager import ModelConfigManager
+from .model_config_manager import (
+    DEFAULT_MODEL_CONFIG_DIR,
+    ConfigurationReloadError,
+    ModelCatalogSnapshot,
+    ModelConfigManager,
+    compute_catalog_hash,
+)
 from .model_schemas import (
     ConfigurationMetadata,
     ModelCapability,
+    ModelConfiguration,
     ModelSpecification,
     ProviderConfiguration,
     RoutingConfiguration,
 )
 
 __all__ = [
+    "DEFAULT_MODEL_CONFIG_DIR",
     "ConfigurationMetadata",
+    "ConfigurationReloadError",
     "ModelCapability",
+    "ModelCatalogSnapshot",
     "ModelConfigManager",
+    "ModelConfiguration",
     "ModelSpecification",
     "ProviderConfiguration",
     "RoutingConfiguration",
+    "compute_catalog_hash",
 ]

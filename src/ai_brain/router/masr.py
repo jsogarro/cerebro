@@ -30,7 +30,11 @@ from src.core.tracing import trace_masr_routing
 from src.core.types import HealthCheckDict
 
 if TYPE_CHECKING:
-    from src.ai_brain.config.model_config_manager import ModelConfigManager
+    from src.ai_brain.config.model_config_manager import (
+        ModelCatalogSnapshot,
+        ModelConfigManager,
+    )
+    from src.ai_brain.config.model_schemas import ModelConfiguration
     from src.ai_brain.memory.episodic_memory import EpisodicMemoryManager
     from src.ai_brain.memory.procedural_memory import ProceduralMemoryManager
 
@@ -63,7 +67,12 @@ from .adaptive_state_store import (
     StateWriteStatus,
     empty_adaptive_snapshot,
 )
-from .cost_optimizer import CostOptimizer, OptimizationResult, OptimizationStrategy
+from .cost_optimizer import (
+    CostOptimizer,
+    OptimizationResult,
+    OptimizationStrategy,
+    RouterCatalogSnapshot,
+)
 from .query_analyzer import (
     ComplexityAnalysis,
     ComplexityLevel,
@@ -134,6 +143,8 @@ class RoutingDecision:
     context_requirements: dict[str, Any] = field(default_factory=dict)
     memory_allocation: dict[str, int] = field(default_factory=dict)
     adaptive_metadata: AdaptiveDecisionMetadata | None = None
+    # Pinned model catalog hash active when this routing decision was made.
+    catalog_hash: str | None = None
 
 
 class MASRouter:
@@ -182,6 +193,10 @@ class MASRouter:
         )
         cost_opt_config = config.get("cost_optimizer", {}) if config else {}
         self.cost_optimizer = CostOptimizer(cost_opt_config, model_config_manager)
+        self._catalog_lock = asyncio.Lock()
+        self._catalog_snapshot: RouterCatalogSnapshot = (
+            self.cost_optimizer.active_snapshot
+        )
 
         cache_config = self.config.get("cache", {})
         self.cache_manager = RoutingCacheManager(
@@ -314,6 +329,101 @@ class MASRouter:
         self._observe_adaptive_effective_state()
 
     @property
+    def catalog_hash(self) -> str:
+        """SHA-256 hash of the active model catalog snapshot."""
+        return self._catalog_snapshot.catalog_hash
+
+    def get_catalog_hash(self) -> str:
+        """Return the active model catalog SHA-256 hash."""
+        return self._catalog_snapshot.catalog_hash
+
+    def get_catalog_snapshot(self) -> RouterCatalogSnapshot:
+        """Return the active immutable catalog snapshot for pinning in-flight runs."""
+        return self._catalog_snapshot
+
+    async def reload_configuration(
+        self,
+        new_config_or_manager: (
+            ModelConfiguration
+            | ModelCatalogSnapshot
+            | ModelConfigManager
+            | dict[str, Any]
+            | None
+        ) = None,
+    ) -> str:
+        """Atomically validate and swap the active model catalog snapshot.
+
+        In-flight routing passes and runs holding a previously pinned snapshot
+        continue seeing the old catalog and hash; the next routing admission
+        immediately observes and pins the new catalog hash.
+
+        Any invalid YAML, schema error, or empty routable catalog raises a
+        ``ValueError`` (or subclass) while leaving the previously active
+        catalog, hash, and cache completely unchanged. Zero provider calls are
+        performed.
+        """
+        from src.ai_brain.config.model_config_manager import (
+            ModelCatalogSnapshot,
+            ModelConfigManager,
+            compute_catalog_hash,
+        )
+        from src.ai_brain.config.model_schemas import ModelConfiguration
+
+        async with self._catalog_lock:
+            target = (
+                self.model_config_manager
+                if new_config_or_manager is None
+                else new_config_or_manager
+            )
+            if target is None:
+                raise ValueError(
+                    "No model configuration or manager available to reload"
+                )
+
+            new_manager: ModelConfigManager | None = None
+            if isinstance(target, ModelConfigManager):
+                manager_snapshot = await target.reload_configuration()
+                validated_config = manager_snapshot.config
+                new_hash = manager_snapshot.catalog_hash
+                new_manager = target
+            elif isinstance(target, ModelCatalogSnapshot):
+                validated_config = target.config
+                new_hash = target.catalog_hash
+            elif isinstance(target, ModelConfiguration):
+                validated_config = target
+                new_hash = compute_catalog_hash(validated_config)
+            elif isinstance(target, dict):
+                validated_config = ModelConfiguration.model_validate(target)
+                new_hash = compute_catalog_hash(validated_config)
+            else:
+                raise ValueError(
+                    f"Unsupported configuration reload target: {type(target).__name__}"
+                )
+
+            # Build and validate the new immutable snapshot completely BEFORE
+            # mutating any router or optimizer state.
+            candidate_snapshot = self.cost_optimizer.build_snapshot_from_config(
+                validated_config,
+                catalog_hash=new_hash,
+            )
+
+            # Atomic pointer swap: in-flight coroutines keep their local
+            # reference to the previous frozen RouterCatalogSnapshot.
+            self.cost_optimizer.apply_snapshot(candidate_snapshot)
+            self._catalog_snapshot = candidate_snapshot
+            if new_manager is not None:
+                self.model_config_manager = new_manager
+                self.cost_optimizer.model_config_manager = new_manager
+            self.cache_manager.clear()
+
+            logger.info(
+                "masr_catalog_reloaded",
+                catalog_hash=candidate_snapshot.catalog_hash,
+                model_count=len(candidate_snapshot.models),
+            )
+            return candidate_snapshot.catalog_hash
+
+    @property
     def routing_circuit_breaker(self) -> CircuitBreaker:
         """Circuit breaker guarding MASR routing analysis and optimization."""
         return self._routing_circuit_breaker
@@ -354,6 +464,8 @@ class MASRouter:
         constraints: dict[str, Any] | None = None,
         execution_policy: RoutingExecutionPolicy | None = None,
         shape: WorkflowShape | None = None,
+        *,
+        catalog_snapshot: RouterCatalogSnapshot | None = None,
     ) -> RoutingDecision:
         """
         Route a query through intelligent analysis and optimization.
@@ -374,6 +486,9 @@ class MASRouter:
         """
         start_time = datetime.now()
         query_id = str(uuid.uuid4())
+        # Pin the active immutable catalog snapshot at admission so concurrent
+        # reloads cannot mutate models or hashes observed by this in-flight pass.
+        pinned_snapshot = catalog_snapshot or self._catalog_snapshot
         if shape is not None:
             strategy = RoutingStrategy(shape.strategy)
             constraints = {
@@ -428,7 +543,10 @@ class MASRouter:
                             query, context, strategy, constraints
                         )
                     )
-                    if cached_decision:
+                    if (
+                        cached_decision
+                        and cached_decision.catalog_hash == pinned_snapshot.catalog_hash
+                    ):
                         logger.info("routing_cache_hit", query_id=query_id)
                         if trace is not None:
                             try:
@@ -473,7 +591,10 @@ class MASRouter:
                     )
 
                     optimization_result = await self.cost_optimizer.optimize(
-                        complexity_analysis, optimization_strategy, constraints
+                        complexity_analysis,
+                        optimization_strategy,
+                        constraints,
+                        catalog_snapshot=pinned_snapshot,
                     )
 
                     # Step 3: Determine collaboration mode
@@ -564,6 +685,7 @@ class MASRouter:
                         ),
                         memory_allocation=self._allocate_memory(complexity_analysis),
                         adaptive_metadata=adaptive_metadata,
+                        catalog_hash=pinned_snapshot.catalog_hash,
                     )
 
                     # Cache decision
@@ -1942,6 +2064,7 @@ class MASRouter:
             reasoning="Fallback routing due to analysis failure",
         )
 
+        fallback_snapshot = getattr(self, "_catalog_snapshot", None)
         return RoutingDecision(
             query_id=query_id,
             timestamp=datetime.now(),
@@ -1958,6 +2081,11 @@ class MASRouter:
             confidence_score=0.3,
             fallback_strategy="error_recovery",
             monitoring_level="detailed",
+            catalog_hash=(
+                fallback_snapshot.catalog_hash
+                if fallback_snapshot is not None
+                else None
+            ),
         )
 
     async def get_metrics(self) -> RoutingMetrics:
