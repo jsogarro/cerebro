@@ -28,7 +28,7 @@ from src.core.telemetry import count_tokens_capped, telemetry_enabled
 from src.core.types import SupervisionStatsDict
 from src.qa.mast import MASTLabeler, format_mast_labels_for_metadata
 
-from ...prompts.manager import get_prompt_manager
+from .refinement_prompts import render_refinement_round_prompt
 from ..base import BaseAgent
 from ..communication.communication_protocol import (
     CommunicationProtocol,
@@ -689,19 +689,15 @@ class BaseSupervisor(BaseAgent, ABC):
         )
 
         try:
-            prompt_manager = await get_prompt_manager()
-
-            refinement_variables = {
-                "round": round_number,
-                "previous_outputs": state.worker_results,
-                "consensus_score": state.consensus_score,
-                "target_threshold": self.quality_threshold,
-            }
-
-            refinement_prompt = await prompt_manager.get_prompt(
-                f"refinement/round_{round_number}",
-                refinement_variables,
+            rendered = render_refinement_round_prompt(
+                round_number=round_number,
+                initial_query=state.original_query,
+                domain_context=state.domain,
+                previous_outputs=state.worker_results,
+                consensus_score=state.consensus_score,
+                target_threshold=self.quality_threshold,
             )
+            refinement_prompt = rendered.text
 
             refinement_content = TalkHierContent(
                 content=refinement_prompt,
