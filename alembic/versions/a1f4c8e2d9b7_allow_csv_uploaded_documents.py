@@ -1,7 +1,7 @@
 """Allow CSV media_type on uploaded_documents.
 
 Revision ID: a1f4c8e2d9b7
-Revises: c9d4a7e2b6f1
+Revises: d8f2a9c4b6e1
 Create Date: 2026-11-28
 """
 
@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from alembic import op
 
 revision: str = "a1f4c8e2d9b7"
-down_revision: str | Sequence[str] | None = "c9d4a7e2b6f1"
+down_revision: str | Sequence[str] | None = "d8f2a9c4b6e1"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
