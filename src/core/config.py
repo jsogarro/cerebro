@@ -115,6 +115,9 @@ class Settings(BaseSettings):
     # it stays dark until the owner records the date the provider's terms were checked.
     DOCUMENT_CRITIQUE_ENABLED: bool = False
     PROVIDER_TERMS_VERIFIED_ON: str = ""
+    # Self-hosted LanguageTool HTTP endpoint (empty string keeps grammar routes dark).
+    GRAMMAR_CHECK_URL: str = ""
+    GRAMMAR_MAX_CHARS: int = 400_000
     MAX_REQUESTS_PER_MINUTE: int = 100
     ENABLE_CONTEXT_COMPACTION_TELEMETRY: bool = False
 
