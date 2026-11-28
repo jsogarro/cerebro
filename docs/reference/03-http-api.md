@@ -20,6 +20,7 @@ The FastAPI application in `src/api/main.py` serves the HTTP and WebSocket API u
 | TalkHier sessions | Active | `/api/v1/talkhier/*` | `src/api/routes/talkhier_api.py` (`router`) |
 | Workflow catalogue | Active | `GET /api/v1/workflows`, `GET /api/v1/workflows/{workflow_id}` | `src/api/routes/workflows.py` (`list_workflows`, `get_workflow`) |
 | Runs | Active | `POST /api/v1/runs`, `POST /api/v1/runs/{run_id}/cancel`, `GET /api/v1/runs`, `/runs/{run_id}` and its `/tasks`, `/artifacts`, `/evaluations`, `/event-history` | `src/api/routes/runs.py` (`router`) |
+| Costs | Active | `GET /api/v1/costs` | `src/api/routes/costs.py` (`router`) |
 | Run evidence | Active | `GET /api/v1/runs/{run_id}/evidence`, `GET /api/v1/runs/{run_id}/evidence/{evidence_id}/excerpt` | `src/api/routes/run_evidence.py` (`router`) |
 | Run event stream (SSE) | Active | `GET /api/v1/runs/{run_id}/events` | `src/api/routes/run_stream.py` (`stream_run_events`) |
 | WebSockets | Active | `/ws`, `/ws/projects/{project_id}`, `/ws/cli/{project_id}`, `/ws/runs/{run_id}` | `src/api/routes/websocket.py` (`router`) |
@@ -86,6 +87,7 @@ The domain routers add `get_current_token` as a router-level or route-level depe
 | `/api/v1/talkhier` | `src/api/routes/talkhier_api.py` | none; `get_current_token` on each HTTP route | per route | [TalkHier](#talkhier) |
 | `/api/v1` (`/workflows`) | `src/api/routes/workflows.py` | none; route uses `get_current_token` | no | [Workflows](#workflows) |
 | `/api/v1/runs` | `src/api/routes/runs.py` | none; `get_tenant_context` on each route | yes | [Run reads](#run-reads) |
+| `/api/v1/costs` | `src/api/routes/costs.py` | none; `get_tenant_context` on route | yes | [Costs](#costs) |
 | `/api/v1` (`/runs/{run_id}/evidence`) | `src/api/routes/run_evidence.py` | `get_current_token`; route uses `get_tenant_context` | yes | [Run reads](#run-reads) |
 | `/api/v1` (`/runs/{run_id}/events`) | `src/api/routes/run_stream.py` | none; route uses `get_current_token` | yes | [Run events](#run-events) |
 | none (`/ws...`) | `src/api/routes/websocket.py` | none; query-token dependency on WebSocket routes | per route | [WebSockets](#websockets) |
@@ -385,6 +387,14 @@ All routes in `src/api/routes/runs.py` are scoped to the caller's organization t
 
 Each frame carries the cursor as the SSE `id`, the event type as `event` and the message as JSON `data`. Delivery is at least once; clients deduplicate on the frame's `idempotency_key`. Event semantics are in [durable runs and events](08-durable-runs-and-events.md).
 
+## Costs
+
+Mounted at `/api/v1/costs`; tenant-scoped via `get_tenant_context`.
+
+| Method | Path | Purpose | Success status | Notable errors |
+|---|---|---|---|---|
+| `GET` | `/api/v1/costs` | Return the caller organization's UTC-day spend summary from `model_call_reservations`, including settled spend, unsettled/unknown reserved spend, total counted against `COST_DAILY_BUDGET_LIMIT`, remaining headroom, alert status, and per-run spend breakdown (`limit` 1–200, default 50). | 200 | 401, 403 token has no organization claim |
+
 ## WebSockets
 
 Every mounted WebSocket route runs `require_authenticated_websocket`, which reads only the `token` query parameter (a `Bearer ` prefix is stripped). An `Authorization` header alone does not authenticate a WebSocket. Authentication failures close the connection with code 1008; an unavailable authentication service closes with 1011.
@@ -434,6 +444,7 @@ Message contracts, cursors and delivery guarantees are in [durable runs and even
 | `AUTHENTICATION_REQUIRED` | 401 | `AuthMiddleware`, and any `401` raised by a route |
 | `AUTHENTICATION_SERVICE_UNAVAILABLE` | 503 | `AuthMiddleware` when the key store or revocation store cannot be reached |
 | `RATE_LIMIT_EXCEEDED` | 429 | `RateLimitMiddleware`; the login lockout in `/api/v1/auth/login` |
+| `DAILY_SPEND_CAP_EXCEEDED` | 429 | Run launch admission routes when organization daily spend (including unknown/open reservations) meets or exceeds `COST_DAILY_BUDGET_LIMIT` |
 | `IDEMPOTENCY_KEY_IN_PROGRESS` | 409 | `IdempotencyMiddleware` on `/api/v1/query` |
 | `VALIDATION_ERROR` | 422 | request validation on every route |
 | `EXECUTION_AUTHORITY_REQUIRED` | 422 | `/api/v1/agents` execution routes; the authority error raised by `/api/v1/query` routes |
@@ -475,7 +486,7 @@ These routes return values that do not come from live computation.
 ## Source map
 
 - `src/api/main.py`: application, middleware registration, router mounts, exception handlers, `docs_url`.
-- `src/api/routes/`: one module per router: `health.py`, `users.py`, `research.py`, `reports.py`, `grammar.py`, `query_api.py`, `agent_api.py`, `masr_api.py`, `supervisor_api.py`, `talkhier_api.py`, `runs.py`, `run_evidence.py`, `run_stream.py`, `workflows.py`, `websocket.py`.
+- `src/api/routes/`: one module per router: `health.py`, `users.py`, `research.py`, `reports.py`, `grammar.py`, `query_api.py`, `agent_api.py`, `masr_api.py`, `supervisor_api.py`, `talkhier_api.py`, `runs.py`, `costs.py`, `run_evidence.py`, `run_stream.py`, `workflows.py`, `websocket.py`.
 - `src/api/auth/auth_router.py`: `/api/v1/auth` routes.
 - `src/api/middleware/error_envelope.py`: error envelope, status-to-code map, handlers.
 - `src/api/middleware/idempotency.py`: `Idempotency-Key` handling and stores.
