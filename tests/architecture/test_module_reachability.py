@@ -32,13 +32,7 @@ ENTRY_POINTS = (
     "src.evals.pilot_runner",
 )
 
-KNOWN_UNREACHABLE: frozenset[str] = frozenset(
-    {
-        # Its production callers are the run-recovery and evaluator-lease owners
-        # (P03-B, P10-A, P12); delete this line when the first one lands.
-        "src.services.evaluation_regression",
-    }
-)
+KNOWN_UNREACHABLE: frozenset[str] = frozenset()
 
 
 def _module_index() -> dict[str, Path]:

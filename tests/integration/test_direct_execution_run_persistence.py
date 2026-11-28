@@ -103,6 +103,7 @@ def register_stub_gemini(monkeypatch: pytest.MonkeyPatch) -> None:
     A plan whose provider never registers (no key in CI) is refused before the
     call; tests that replace ``route_and_generate`` still need the call made.
     """
+    from src.agents import llm_worker_base
     from src.ai_brain.providers import ModelRouter
 
     original = ModelRouter._initialize_providers
@@ -113,6 +114,8 @@ def register_stub_gemini(monkeypatch: pytest.MonkeyPatch) -> None:
             "gemini", SimpleNamespace(estimate_cost=lambda *_: 0.0)
         )
 
+    # Evict routers cached earlier in the same test before the stub was active.
+    llm_worker_base._PLAN_ROUTERS.clear()
     monkeypatch.setattr(ModelRouter, "_initialize_providers", initialize)
 
 

@@ -94,11 +94,7 @@ A report without a `run_id` keeps its project or caller citations as supplied an
 
 ## Orphan modules
 
-> **Not wired.** No production path imports these modules. Tests import most of them.
-
-| Module | What it holds | Imported by |
-|---|---|---|
-| `src/services/evaluation_regression.py` | Golden-dataset regression scoring | `tests/regression/` |
+No remaining orphan modules.
 
 ## Dead execution attributes
 

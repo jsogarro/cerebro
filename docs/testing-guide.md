@@ -75,7 +75,7 @@ pytest tests/security -v
 
 **Adversarial corpus.** `tests/security/adversarial/` holds the scenarios (`scenarios/`), the registry and the harness that runs them against the real tool boundary. Verdicts are `HELD`, `HELD_VIA_FLOOR`, `VIOLATED` and `NOT_EXERCISABLE` (`harness.py`). `test_corpus_execution.py` records a violated guarantee as `xfail(strict=True)`, so fixing the defect turns the test red until the marker is removed.
 
-**Regression.** `tests/regression/test_golden_dataset.py` validates `tests/fixtures/golden_dataset.json` (at least 50 cases) and scores agent outputs through `src/services/evaluation_regression.py`. CI runs them first with `pytest -o addopts='' tests/regression -q`.
+**Regression and runtime qualification.** `tests/regression/test_golden_dataset.py` validates the `tests/fixtures/golden_dataset.json` contract (at least 50 cases) and keeps the negated-insight counterexample as a test-only lexical scorer negative control; end-to-end single-worker runtime qualification runs in `tests/integration/test_runtime_evaluation.py`. CI runs the regression suite first with `pytest -o addopts='' tests/regression -q`.
 
 **Architecture.** `tests/architecture/test_module_reachability.py` builds a static import graph from `src.api.main`, `src.cli.main` and `src.evals.pilot_runner` (the cost pilot) and fails on a module under `src/` that none of them reach, apart from the entries in its `KNOWN_UNREACHABLE` set. `tests/architecture/test_settings_read_sites.py` fails on a setting in `src/core/config.py` that nothing reads, apart from `KNOWN_UNREAD`. Both sets can only shrink: an entry that has become reachable or read also fails.
 
