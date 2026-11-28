@@ -156,7 +156,7 @@ test.describe('real-backend Golden Run', () => {
 
       // 4. Launch a controlled dry-run workflow from /app/workflows.
       await expect(
-        page.getByRole('heading', { name: 'Workflow catalog' }),
+        page.getByRole('heading', { name: 'Workflow catalog', exact: true }),
       ).toBeVisible();
       const startButton = page.getByRole('button', { name: 'Start controlled run' });
       await expect(startButton).toBeEnabled({ timeout: 15_000 });
@@ -261,10 +261,12 @@ test.describe('real-backend Golden Run', () => {
       // 7. Launch a held fixture run and verify cancellation transitions cleanly to cancelled.
       await page.goto('/app/workflows');
       await expect(
-        page.getByRole('heading', { name: 'Workflow catalog' }),
+        page.getByRole('heading', { name: 'Workflow catalog', exact: true }),
       ).toBeVisible();
+      const holdStartButton = page.getByRole('button', { name: 'Start controlled run' });
+      await expect(holdStartButton).toBeEnabled({ timeout: 15_000 });
       await page.getByLabel('Research objective').fill(FIXTURE_HOLD_OBJECTIVE);
-      await page.getByRole('button', { name: 'Start controlled run' }).click();
+      await holdStartButton.click();
       await expect(page).toHaveURL(/\/app\/runs\/[^/]+$/, { timeout: 15_000 });
 
       const cancelButton = page.getByRole('button', { name: 'Cancel run' });
