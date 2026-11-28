@@ -176,5 +176,76 @@ class TestCLIConnectionContract:
             patch("src.cli.websocket_client.asyncio.sleep", new=AsyncMock()),
             patch("src.cli.websocket_client.config.max_retries", 2),
         ):
-            await client.stream_progress(uuid4(), OutputFormatter("table"))
+            ok = await client.stream_progress(uuid4(), OutputFormatter("table"))
         assert connect.await_count == 3  # first connect + 2 retries
+        assert ok is False
+
+    @pytest.mark.asyncio
+    async def test_progress_stream_zero_retries_stops_without_promising_reconnect(
+        self,
+    ) -> None:
+        class DroppedSocket:
+            def __aiter__(self) -> "DroppedSocket":
+                return self
+
+            async def __anext__(self) -> str:
+                raise ConnectionClosed(None, None)
+
+            async def close(self) -> None:
+                return None
+
+        connect = AsyncMock(return_value=DroppedSocket())
+        warnings: list[str] = []
+        errors: list[str] = []
+        client = CLIWebSocketClient(base_url="ws://localhost:8000")
+        with (
+            patch("src.cli.websocket_client.websockets.connect", new=connect),
+            patch("src.cli.websocket_client.config.max_retries", 0),
+            patch("src.cli.websocket_client.print_warning", side_effect=warnings.append),
+            patch("src.cli.websocket_client.print_error", side_effect=errors.append),
+        ):
+            ok = await client.stream_progress(uuid4(), OutputFormatter("table"))
+
+        assert ok is False
+        assert connect.await_count == 1
+        assert not any("reconnect" in msg.lower() for msg in warnings)
+        assert any("stopped" in msg.lower() for msg in errors)
+
+    @pytest.mark.asyncio
+    async def test_log_stream_stops_honestly_on_disconnect(self) -> None:
+        class DroppedSocket:
+            def __aiter__(self) -> "DroppedSocket":
+                return self
+
+            async def __anext__(self) -> str:
+                raise ConnectionClosed(None, None)
+
+            async def close(self) -> None:
+                return None
+
+        connect = AsyncMock(return_value=DroppedSocket())
+        warnings: list[str] = []
+        client = CLIWebSocketClient(base_url="ws://localhost:8000")
+        with (
+            patch("src.cli.websocket_client.websockets.connect", new=connect),
+            patch("src.cli.websocket_client.print_warning", side_effect=warnings.append),
+        ):
+            ok = await client.stream_logs(uuid4())
+
+        assert ok is False
+        assert any("stopped" in msg.lower() for msg in warnings)
+        assert not any("reconnect" in msg.lower() for msg in warnings)
+
+    @pytest.mark.asyncio
+    async def test_ws_health_endpoint_generates_dynamic_utc_timestamp(self) -> None:
+        from datetime import datetime
+
+        from src.api.routes.websocket import websocket_health
+
+        first = await websocket_health()
+        second = await websocket_health()
+        t1 = datetime.fromisoformat(first["timestamp"])
+        t2 = datetime.fromisoformat(second["timestamp"])
+        assert first["status"] == "healthy"
+        assert t1.tzinfo is not None and t2.tzinfo is not None
+        assert t2 >= t1
