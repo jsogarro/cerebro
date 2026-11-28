@@ -163,9 +163,7 @@ class ResearchAPIClient:
 
     def _ensure_supported_credentials(self) -> None:
         """Reject legacy API-key-only config locally without making a network call."""
-        has_bearer = bool(
-            self._auth_token or self.client.headers.get("Authorization")
-        )
+        has_bearer = bool(self._auth_token or self.client.headers.get("Authorization"))
         api_key_present = bool(
             config.api_key_configured or os.getenv("RESEARCH_API_KEY")
         )

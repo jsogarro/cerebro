@@ -452,7 +452,9 @@ class TestAPIClient:
     ) -> None:
         monkeypatch.delenv("RESEARCH_API_KEY", raising=False)
         monkeypatch.setenv("RESEARCH_AUTH_TOKEN", "bearer-tok")
-        cfg = CLIConfig(api_url="http://test-api.local", auth_token="bearer-tok", max_retries=0)
+        cfg = CLIConfig(
+            api_url="http://test-api.local", auth_token="bearer-tok", max_retries=0
+        )
         with (
             patch("src.cli.client.config", cfg),
             patch("src.cli.client._retry_wait", return_value=lambda _state: 0),

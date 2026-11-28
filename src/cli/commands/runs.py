@@ -463,9 +463,7 @@ def history_run_command(
             return
 
         if not items:
-            print_info(
-                f"No events found (next cursor: {page.get('next_cursor', '')})."
-            )
+            print_info(f"No events found (next cursor: {page.get('next_cursor', '')}).")
             return
 
         table = Table(title=f"Event History ({run_id})")

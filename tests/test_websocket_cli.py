@@ -201,7 +201,9 @@ class TestCLIConnectionContract:
         with (
             patch("src.cli.websocket_client.websockets.connect", new=connect),
             patch("src.cli.websocket_client.config.max_retries", 0),
-            patch("src.cli.websocket_client.print_warning", side_effect=warnings.append),
+            patch(
+                "src.cli.websocket_client.print_warning", side_effect=warnings.append
+            ),
             patch("src.cli.websocket_client.print_error", side_effect=errors.append),
         ):
             ok = await client.stream_progress(uuid4(), OutputFormatter("table"))
@@ -228,7 +230,9 @@ class TestCLIConnectionContract:
         client = CLIWebSocketClient(base_url="ws://localhost:8000")
         with (
             patch("src.cli.websocket_client.websockets.connect", new=connect),
-            patch("src.cli.websocket_client.print_warning", side_effect=warnings.append),
+            patch(
+                "src.cli.websocket_client.print_warning", side_effect=warnings.append
+            ),
         ):
             ok = await client.stream_logs(uuid4())
 

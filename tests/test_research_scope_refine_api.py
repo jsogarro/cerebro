@@ -175,7 +175,9 @@ async def _insert_linked_run(
                 idempotency_key=task_id,
                 dependency_ids=[],
                 input={"project_id": project_id},
-                status="running" if status in ("queued", "running", "cancelling") else "succeeded",
+                status="running"
+                if status in ("queued", "running", "cancelling")
+                else "succeeded",
                 created_at=now,
                 updated_at=now,
             )

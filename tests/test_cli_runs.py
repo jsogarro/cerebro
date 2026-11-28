@@ -222,9 +222,7 @@ def test_runs_list_get_detail_history_evaluations_cancel(
     fake_client.get_run_event_history.return_value = _sample_history()
     fake_client.cancel_run.return_value = _sample_run(status="cancelling")
 
-    monkeypatch.setattr(
-        runs_module, "ResearchAPIClient", lambda **_kwargs: fake_client
-    )
+    monkeypatch.setattr(runs_module, "ResearchAPIClient", lambda **_kwargs: fake_client)
 
     runner = CliRunner()
 
@@ -261,7 +259,6 @@ def test_runs_list_get_detail_history_evaluations_cancel(
     rows = list(csv.DictReader(io.StringIO(res_list_csv.output.strip())))
     assert rows[0]["run_id"] == "run-001"
 
-    # get
     res_get = runner.invoke(cli, ["--no-color", "-f", "json", "runs", "get", "run-001"])
     assert res_get.exit_code == 0, res_get.output
     assert json.loads(res_get.output)["status"] == "succeeded"
@@ -325,9 +322,7 @@ def test_runs_evaluations_empty_states_shows_not_attempted(
         "truncated": False,
         "evaluator_states": [],
     }
-    monkeypatch.setattr(
-        runs_module, "ResearchAPIClient", lambda **_kwargs: fake_client
-    )
+    monkeypatch.setattr(runs_module, "ResearchAPIClient", lambda **_kwargs: fake_client)
 
     res = CliRunner().invoke(cli, ["--no-color", "runs", "evaluations", "run-001"])
     assert res.exit_code == 0, res.output
@@ -341,9 +336,7 @@ def test_runs_get_404_exits_nonzero(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_client.__aenter__.return_value = fake_client
     fake_client.__aexit__.return_value = None
     fake_client.get_run.side_effect = APIError(404, "Run not found")
-    monkeypatch.setattr(
-        runs_module, "ResearchAPIClient", lambda **_kwargs: fake_client
-    )
+    monkeypatch.setattr(runs_module, "ResearchAPIClient", lambda **_kwargs: fake_client)
 
     res = CliRunner().invoke(cli, ["--no-color", "runs", "get", "missing-run"])
     assert res.exit_code == 1
@@ -412,7 +405,9 @@ async def test_client_sse_follow_resumes_with_cursor_and_deduplicates() -> None:
             stream=_FlakyStream(attempt),
         )
 
-    cfg = CLIConfig(api_url="http://test-api.local", auth_token="tok-secret", max_retries=2)
+    cfg = CLIConfig(
+        api_url="http://test-api.local", auth_token="tok-secret", max_retries=2
+    )
     with (
         patch("src.cli.client.config", cfg),
         patch("src.cli.client.asyncio.sleep", new_callable=AsyncMock),
@@ -445,7 +440,9 @@ async def test_client_sse_follow_exhausts_bounded_reconnects() -> None:
         calls += 1
         raise httpx.ConnectError("stream unreachable")
 
-    cfg = CLIConfig(api_url="http://test-api.local", auth_token="tok-secret", max_retries=1)
+    cfg = CLIConfig(
+        api_url="http://test-api.local", auth_token="tok-secret", max_retries=1
+    )
     with (
         patch("src.cli.client.config", cfg),
         patch("src.cli.client.asyncio.sleep", new_callable=AsyncMock),
