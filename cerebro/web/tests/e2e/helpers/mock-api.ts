@@ -65,6 +65,40 @@ export async function mockApi(page: Page) {
             return;
         }
 
+        if (path.endsWith('/costs')) {
+            await route.fulfill({
+                json: {
+                    window_start: '2026-11-28T00:00:00Z',
+                    window_end: '2026-11-29T00:00:00Z',
+                    daily_budget_limit_usd: '100.00000000',
+                    settled_cost_usd: '0.00000000',
+                    unknown_cost_usd: '0.00000000',
+                    open_reserved_cost_usd: '0.00000000',
+                    unsettled_cost_usd: '0.00000000',
+                    total_counted_cost_usd: '0.00000000',
+                    remaining_budget_usd: '100.00000000',
+                    utilization_ratio: 0,
+                    cap_exceeded: false,
+                    settled_tokens: 0,
+                    unknown_tokens: 0,
+                    open_reserved_tokens: 0,
+                    total_counted_tokens: 0,
+                    known_calls: 0,
+                    unknown_calls: 0,
+                    open_calls: 0,
+                    released_unsent_calls: 0,
+                    alert_enabled: true,
+                    alert_threshold_ratio: 0.8,
+                    alert_threshold_usd: '80.00000000',
+                    alert_triggered: false,
+                    alert_emitted_today: false,
+                    cost_optimization_enabled: true,
+                    runs: [],
+                },
+            });
+            return;
+        }
+
         if (path === '/api/v1/memory' && method === 'GET') {
             const tierFilter = url.searchParams.get('tier');
             const queryFilter = url.searchParams.get('q')?.trim().toLowerCase();
