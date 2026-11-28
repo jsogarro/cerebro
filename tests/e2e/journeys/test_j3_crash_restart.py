@@ -60,7 +60,7 @@ async def test_interrupted_run_restarts_as_a_linked_new_run(client, db, new_acco
                    VALUES (gen_random_uuid(), $1, $2, $3::uuid,
                      'research.single-worker', '1',
                      'research.single-worker.policy', '1', $1, $4, $5, $6,
-                     now(), CASE WHEN $5 = 'failed' THEN now() ELSE NULL END,
+                     now(), CASE WHEN $7 THEN now() ELSE NULL END,
                      now(), now())""",
                 run_id,
                 org_id,
@@ -68,6 +68,7 @@ async def test_interrupted_run_restarts_as_a_linked_new_run(client, db, new_acco
                 user_id,
                 run_status,
                 reason,
+                run_status == "failed",
             )
 
     base_payload = {
