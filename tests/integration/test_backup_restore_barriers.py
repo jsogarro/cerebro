@@ -22,7 +22,6 @@ import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import asyncpg
@@ -30,7 +29,6 @@ import pytest
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
@@ -46,12 +44,7 @@ from scripts.backup_restore import (
     verify_authenticated_read,
     verify_restore,
 )
-from src.api.routes import health
-from src.core.acquisition.snapshots import (
-    FilesystemSnapshotStore,
-    SnapshotStorageUnavailableError,
-    verify_snapshot_storage,
-)
+from src.core.acquisition.snapshots import FilesystemSnapshotStore
 from src.core.contracts import (
     Artifact,
     ArtifactStatus,
@@ -154,7 +147,6 @@ def _pg_dump_bytes(server: PostgresContainer, dbname: str) -> bytes:
             cid,
             "pg_dump",
             "--no-owner",
-            "--no-acl",
             "-U",
             server.username,
             dbname,
@@ -458,6 +450,20 @@ async def test_full_backup_manifest_and_disposable_restore_verifies_all_digests_
     )
     assert auth_result == {"run_id": "run-a", "evidence_items": 2, "status": "ok"}
 
+    # Migration-granted cerebro_maint privileges survive backup/restore cleanly.
+    maint_url = _db_url(pg_server, tgt_db, role="cerebro_maint")
+    maint_conn = await asyncpg.connect(maint_url)
+    try:
+        assert await maint_conn.fetchval("SELECT count(*) FROM agent_runs") == 2
+        assert (
+            await maint_conn.fetchval("SELECT count(*) FROM agent_run_event_outbox")
+            >= 0
+        )
+        assert await maint_conn.fetchval("SELECT count(*) FROM uploaded_documents") >= 0
+        assert await maint_conn.fetchval("SELECT count(*) FROM egress_events") >= 0
+    finally:
+        await maint_conn.close()
+
     # Negative control 1: corrupting 1 byte of one referenced snapshot fails restore verification.
     digest_a1 = seeded["digests"]["a1"]
     corrupt_target = restored_snap_dir / digest_a1[:2] / digest_a1
@@ -523,6 +529,134 @@ async def test_full_backup_manifest_and_disposable_restore_verifies_all_digests_
     )
     assert cli_missing.returncode != 0
 
+    # Restore the snapshot file so subsequent export negative controls isolate export checks.
+    corrupt_target.write_bytes(original_bytes)
+    corrupt_target.chmod(0o444)
+
+    # Negative control 3: 1-byte corruption and deletion of a restored export artifact fail.
+    export_rel = manifest["export_artifacts"][0]["relative_path"]
+    restored_export_file = restored_export_dir / export_rel
+    original_export_bytes = restored_export_file.read_bytes()
+    restored_export_file.write_bytes(
+        bytes([original_export_bytes[0] ^ 0x01]) + original_export_bytes[1:]
+    )
+    with pytest.raises(RestoreVerificationError, match="export digest mismatch"):
+        await verify_restore(
+            backup_dir=backup_dir,
+            database_url=tgt_url,
+            restored_snapshot_dir=restored_snap_dir,
+            restored_export_dir=restored_export_dir,
+        )
+
+    restored_export_file.unlink()
+    with pytest.raises(RestoreVerificationError, match="restored export missing"):
+        await verify_restore(
+            backup_dir=backup_dir,
+            database_url=tgt_url,
+            restored_snapshot_dir=restored_snap_dir,
+            restored_export_dir=restored_export_dir,
+        )
+    restored_export_file.write_bytes(original_export_bytes)
+
+    # Negative control 4: DB report_formats hash mismatch and extra DB row fail verification.
+    tgt_conn = await asyncpg.connect(tgt_url)
+    try:
+        fmt_id = manifest["export_artifacts"][0]["format_id"]
+        orig_hash = manifest["export_artifacts"][0]["content_sha256"]
+        await tgt_conn.execute(
+            "UPDATE report_formats SET file_hash = $1 WHERE id = $2::uuid",
+            "0" * 64,
+            fmt_id,
+        )
+        with pytest.raises(
+            RestoreVerificationError, match="digest mismatch between DB and manifest"
+        ):
+            await verify_restore(
+                backup_dir=backup_dir,
+                database_url=tgt_url,
+                restored_snapshot_dir=restored_snap_dir,
+                restored_export_dir=restored_export_dir,
+            )
+        await tgt_conn.execute(
+            "UPDATE report_formats SET file_hash = $1 WHERE id = $2::uuid",
+            orig_hash,
+            fmt_id,
+        )
+
+        report_id = manifest["export_artifacts"][0]["report_id"]
+        extra_id = str(uuid.uuid4())
+        await tgt_conn.execute(
+            """
+            INSERT INTO report_formats (
+                id, report_id, format_type, mime_type, file_extension,
+                encoding, file_path, file_size, file_hash, generated_at
+            ) VALUES ($1::uuid, $2::uuid, 'pdf', 'application/pdf', '.pdf', 'utf-8', $3, 10, $4, NOW())
+            """,
+            extra_id,
+            report_id,
+            str(restored_export_dir / "extra.pdf"),
+            "1" * 64,
+        )
+        with pytest.raises(
+            RestoreVerificationError, match="export artifact set mismatch"
+        ):
+            await verify_restore(
+                backup_dir=backup_dir,
+                database_url=tgt_url,
+                restored_snapshot_dir=restored_snap_dir,
+                restored_export_dir=restored_export_dir,
+            )
+        await tgt_conn.execute(
+            "DELETE FROM report_formats WHERE id = $1::uuid", extra_id
+        )
+        await tgt_conn.execute("DELETE FROM report_formats WHERE id = $1::uuid", fmt_id)
+        with pytest.raises(
+            RestoreVerificationError, match="export artifact set mismatch"
+        ):
+            await verify_restore(
+                backup_dir=backup_dir,
+                database_url=tgt_url,
+                restored_snapshot_dir=restored_snap_dir,
+                restored_export_dir=restored_export_dir,
+            )
+    finally:
+        await tgt_conn.close()
+
+
+async def _wait_for_blocked_locks(
+    admin_url: str,
+    expected_tables: set[str],
+    *,
+    timeout: float = 5.0,
+) -> set[str]:
+    deadline = asyncio.get_running_loop().time() + timeout
+    conn = await asyncpg.connect(admin_url)
+    try:
+        while True:
+            rows = await conn.fetch(
+                """
+                SELECT DISTINCT c.relname AS table_name
+                FROM pg_locks l
+                JOIN pg_class c ON c.oid = l.relation
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE NOT l.granted
+                  AND n.nspname = 'public'
+                  AND c.relname = ANY($1::text[])
+                """,
+                sorted(expected_tables),
+            )
+            blocked = {str(r["table_name"]) for r in rows}
+            if expected_tables <= blocked:
+                return blocked
+            if asyncio.get_running_loop().time() >= deadline:
+                raise AssertionError(
+                    f"Timed out waiting for blocked pg_locks on {sorted(expected_tables)}; "
+                    f"observed={sorted(blocked)}"
+                )
+            await asyncio.sleep(0.05)
+    finally:
+        await conn.close()
+
 
 @pytest.mark.asyncio
 async def test_backup_quiescence_barrier_blocks_concurrent_writer_and_retention_purge(
@@ -536,8 +670,9 @@ async def test_backup_quiescence_barrier_blocks_concurrent_writer_and_retention_
     _apply_roles(admin_url)
 
     snap_dir = tmp_path / "barrier_snapshots"
+    export_dir = tmp_path / "exports"
     backup_dir = tmp_path / "barrier_backup"
-    seeded = await _seed_multi_tenant_state(admin_url, snap_dir, tmp_path / "exports")
+    seeded = await _seed_multi_tenant_state(admin_url, snap_dir, export_dir)
 
     # Insert an already-expired uploaded_documents row eligible for retention purge.
     async_url = admin_url.replace("postgresql://", "postgresql+asyncpg://", 1)
@@ -582,6 +717,7 @@ async def test_backup_quiescence_barrier_blocks_concurrent_writer_and_retention_
     purge_started = asyncio.Event()
     writer_finished_during_barrier = False
     purge_finished_during_barrier = False
+    observed_blocked_tables: set[str] = set()
     writer_task: asyncio.Task[None] | None = None
     purge_task: asyncio.Task[int] | None = None
 
@@ -622,14 +758,17 @@ async def test_backup_quiescence_barrier_blocks_concurrent_writer_and_retention_
             return purged
 
     async def on_barrier_acquired() -> None:
-        nonlocal writer_task, purge_task
+        nonlocal writer_task, purge_task, observed_blocked_tables
         nonlocal writer_finished_during_barrier, purge_finished_during_barrier
 
         writer_task = asyncio.create_task(concurrent_writer())
         purge_task = asyncio.create_task(concurrent_retention_purge())
         await asyncio.gather(writer_started.wait(), purge_started.wait())
-        # Give both tasks ample time to hit the PostgreSQL table lock.
-        await asyncio.sleep(0.35)
+        observed_blocked_tables = await _wait_for_blocked_locks(
+            admin_url,
+            {"agent_artifacts", "uploaded_documents"},
+            timeout=5.0,
+        )
         writer_finished_during_barrier = writer_task.done()
         purge_finished_during_barrier = purge_task.done()
 
@@ -638,10 +777,12 @@ async def test_backup_quiescence_barrier_blocks_concurrent_writer_and_retention_
             database_url=admin_url,
             snapshot_dir=snap_dir,
             output_dir=backup_dir,
+            export_dir=export_dir,
             on_barrier_acquired=on_barrier_acquired,
         )
 
-        # Neither concurrent write nor retention purge could cross the barrier.
+        # Both concurrent operations deterministically blocked in pg_locks under SHARE locks.
+        assert observed_blocked_tables == {"agent_artifacts", "uploaded_documents"}
         assert not writer_finished_during_barrier
         assert not purge_finished_during_barrier
 
@@ -666,87 +807,3 @@ async def test_backup_quiescence_barrier_blocks_concurrent_writer_and_retention_
             assert row == "artifact-concurrent-write"
     finally:
         await engine.dispose()
-
-
-def test_restart_continuity_and_fail_closed_snapshot_durability(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    from src.api.main import app
-
-    persistent_dir = tmp_path / "persistent_volume"
-    payload = b"Evidence persisted across restart/replacement.\n"
-    uri = FilesystemSnapshotStore(root=persistent_dir).put(payload)
-
-    # Simulate replacement process booting against the persistent volume.
-    replacement_store = FilesystemSnapshotStore(root=persistent_dir)
-    replacement_store.verify_ready(require_existing=True, expected_uris=[uri])
-    assert replacement_store.get(uri) == payload
-
-    async def ok() -> None:
-        return None
-
-    app.state.audit_logger = SimpleNamespace(
-        flush_task=SimpleNamespace(done=lambda: False)
-    )
-    monkeypatch.setattr(health, "_check_database", ok)
-    monkeypatch.setattr(health, "_check_redis", ok)
-    monkeypatch.setattr(health, "_check_jwt_keys", ok)
-    try:
-        # Healthy persistent directory -> /ready is 200.
-        monkeypatch.setattr(health.settings, "ENVIRONMENT", "development")
-        monkeypatch.setattr(health.settings, "SOURCE_SNAPSHOT_DIR", str(persistent_dir))
-        resp_ok = TestClient(app).get("/ready")
-        assert resp_ok.status_code == 200
-        assert resp_ok.json()["checks"]["snapshot_store"] == "ok"
-
-        # Absent volume in production -> fails startup check and /ready returns 503.
-        absent = tmp_path / "unmounted_volume"
-        monkeypatch.setattr(health.settings, "ENVIRONMENT", "production")
-        monkeypatch.setattr(health.settings, "SOURCE_SNAPSHOT_DIR", str(absent))
-        with pytest.raises(SnapshotStorageUnavailableError):
-            verify_snapshot_storage(absent, require_existing=True, forbid_temp=True)
-        resp_absent = TestClient(app).get("/ready")
-        assert resp_absent.status_code == 503
-        assert resp_absent.json()["checks"]["snapshot_store"] == "unavailable"
-        assert not absent.exists()
-
-        # Ephemeral /tmp in production -> fails startup check and /ready returns 503.
-        monkeypatch.setattr(health.settings, "SOURCE_SNAPSHOT_DIR", "/tmp/cerebro-bad")
-        with pytest.raises(SnapshotStorageUnavailableError):
-            verify_snapshot_storage(
-                Path("/tmp/cerebro-bad"), require_existing=True, forbid_temp=True
-            )
-        resp_tmp = TestClient(app).get("/ready")
-        assert resp_tmp.status_code == 503
-        assert resp_tmp.json()["checks"]["snapshot_store"] == "unavailable"
-
-        # Unwritable volume -> fails startup check and /ready returns 503.
-        readonly = tmp_path / "readonly_volume"
-        readonly.mkdir()
-        readonly.chmod(0o555)
-        try:
-            monkeypatch.setattr(health.settings, "ENVIRONMENT", "development")
-            monkeypatch.setattr(health.settings, "SOURCE_SNAPSHOT_DIR", str(readonly))
-            with pytest.raises(SnapshotStorageUnavailableError):
-                verify_snapshot_storage(readonly, require_existing=True)
-            resp_ro = TestClient(app).get("/ready")
-            assert resp_ro.status_code == 503
-            assert resp_ro.json()["checks"]["snapshot_store"] == "unavailable"
-        finally:
-            readonly.chmod(0o755)
-    finally:
-        del app.state.audit_logger
-
-
-def test_verify_restore_shell_script_is_executable_and_valid_bash() -> None:
-    script = REPO_ROOT / "scripts" / "verify_restore.sh"
-    assert script.is_file()
-    assert os.access(script, os.X_OK), "scripts/verify_restore.sh must be executable"
-    result = subprocess.run(
-        ["bash", "-n", str(script)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr

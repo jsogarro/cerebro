@@ -156,6 +156,30 @@ MUTATIONS = {
         lambda d: d["data"].update(SOURCE_SNAPSHOT_DIR="/tmp"),
         "must be a non-ephemeral absolute path",
     ),
+    "ephemeral snapshot tmp subpath": (
+        "ConfigMap",
+        lambda d: d["data"].update(SOURCE_SNAPSHOT_DIR="/tmp/foo"),
+        "must be a non-ephemeral absolute path",
+    ),
+    "ephemeral snapshot var-tmp subpath": (
+        "ConfigMap",
+        lambda d: d["data"].update(SOURCE_SNAPSHOT_DIR="/var/tmp/cerebro"),
+        "must be a non-ephemeral absolute path",
+    ),
+    "read-only snapshot volumeMount": (
+        "Deployment",
+        lambda d: next(
+            m
+            for m in d["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+            if m["name"] == "source-snapshots"
+        ).update(readOnly=True),
+        "must not be readOnly",
+    ),
+    "missing SOURCE_SNAPSHOT_DIR": (
+        "ConfigMap",
+        lambda d: d["data"].pop("SOURCE_SNAPSHOT_DIR", None),
+        "missing SOURCE_SNAPSHOT_DIR",
+    ),
 }
 
 

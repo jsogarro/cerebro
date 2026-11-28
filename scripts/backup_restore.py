@@ -18,6 +18,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess  # nosec B404 - invokes pinned pg_dump only when requested
 import sys
@@ -26,6 +27,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -115,25 +117,110 @@ def _copy_file_atomic(src: Path, dst: Path, *, mode: int | None = None) -> None:
         raise
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 def _relative_snapshot_path(digest: str) -> str:
+    if not _SHA256_HEX_RE.fullmatch(digest):
+        raise ValueError(f"invalid sha256 digest: {digest!r}")
     return f"{digest[:2]}/{digest}"
 
 
-def _run_pg_dump(database_url: str, dump_path: Path) -> None:
+def _resolve_contained_export_path(
+    root: Path,
+    raw: str,
+    *,
+    format_id: str,
+    error_cls: type[Exception],
+    allow_absolute: bool,
+) -> Path:
+    base = root.expanduser().resolve()
+    candidate = Path(raw)
+    if not allow_absolute and (candidate.is_absolute() or ".." in candidate.parts):
+        raise error_cls(
+            f"export format {format_id!r} has unsafe relative path: {raw!r}"
+        )
+    resolved = (
+        candidate.resolve() if candidate.is_absolute() else (base / candidate).resolve()
+    )
+    if not resolved.is_relative_to(base) or resolved == base:
+        raise error_cls(
+            f"export format {format_id!r} path escapes export root: {raw!r}"
+        )
+    return resolved
+
+
+def _strip_url_password(database_url: str) -> tuple[str, str | None]:
+    normalized = _asyncpg_url(database_url)
+    parts = urlsplit(normalized)
+    password: str | None = (
+        unquote(parts.password) if parts.password is not None else None
+    )
+
+    netloc = parts.netloc
+    if parts.password is not None:
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = host
+        if parts.username is not None:
+            netloc = f"{parts.username}@{netloc}"
+        if parts.port is not None:
+            netloc = f"{netloc}:{parts.port}"
+
+    query = parts.query
+    if query:
+        filtered: list[tuple[str, str]] = []
+        for key, value in parse_qsl(query, keep_blank_values=True):
+            if key == "password":
+                if password is None:
+                    password = value
+                continue
+            filtered.append((key, value))
+        query = urlencode(filtered)
+
+    sanitized = urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+    return sanitized, password
+
+
+def _run_pg_dump(
+    database_url: str,
+    dump_path: Path,
+    *,
+    snapshot_id: str | None = None,
+) -> None:
     pg_dump = shutil.which("pg_dump")
     if pg_dump is None:
         raise BackupIntegrityError("pg_dump executable not found on PATH")
     dump_path.parent.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(  # nosec B603
-        [pg_dump, "--no-owner", "--no-acl", _asyncpg_url(database_url)],
-        capture_output=True,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise BackupIntegrityError(
-            f"pg_dump failed ({result.returncode}): {result.stderr.decode('utf-8', errors='replace')}"
-        )
-    dump_path.write_bytes(result.stdout)
+    sanitized_url, password = _strip_url_password(database_url)
+    env = os.environ.copy()
+    if password is not None:
+        env["PGPASSWORD"] = password
+    cmd = [pg_dump, "--no-owner"]
+    if snapshot_id is not None:
+        cmd.extend(["--snapshot", snapshot_id])
+    cmd.extend(["--dbname", sanitized_url])
+
+    tmp_path = dump_path.parent / f".tmp-{uuid.uuid4().hex}"
+    try:
+        with tmp_path.open("wb") as fh:
+            result = subprocess.run(  # nosec B603
+                cmd,
+                stdout=fh,
+                stderr=subprocess.PIPE,
+                env=env,
+                check=False,
+            )
+        if result.returncode != 0:
+            raise BackupIntegrityError(
+                f"pg_dump failed ({result.returncode}): "
+                f"{result.stderr.decode('utf-8', errors='replace')}"
+            )
+        os.replace(tmp_path, dump_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 async def _existing_barrier_tables(conn: asyncpg.Connection) -> list[str]:
@@ -170,11 +257,17 @@ async def create_backup(
             "SELECT pg_advisory_lock($1, $2)", BACKUP_LOCK_NAMESPACE, BACKUP_LOCK_ID
         )
         try:
+            tables = await _existing_barrier_tables(conn)
             async with conn.transaction(isolation="repeatable_read"):
-                tables = await _existing_barrier_tables(conn)
                 if tables:
                     table_list = ", ".join(tables)
                     await conn.execute(f"LOCK TABLE {table_list} IN SHARE MODE")
+
+                snapshot_id: str | None = None
+                if dump_sql_path is not None:
+                    snapshot_id = str(
+                        await conn.fetchval("SELECT pg_export_snapshot()")
+                    )
 
                 if on_barrier_acquired is not None:
                     await on_barrier_acquired()
@@ -217,6 +310,13 @@ async def create_backup(
 
                     artifact_id = str(row["artifact_id"])
                     expected_digest = str(row["content_sha256"])
+                    try:
+                        rel_snapshot = _relative_snapshot_path(expected_digest)
+                    except ValueError as exc:
+                        raise BackupIntegrityError(
+                            f"artifact {artifact_id!r} has invalid digest: {exc}"
+                        ) from exc
+
                     entry: dict[str, Any] = {
                         "artifact_id": artifact_id,
                         "organization_id": row["organization_id"],
@@ -224,7 +324,6 @@ async def create_backup(
                         "storage_uri": storage_uri,
                         "content_sha256": expected_digest,
                         "status": status,
-                        "relative_path": _relative_snapshot_path(expected_digest),
                     }
 
                     if status == "final":
@@ -240,14 +339,16 @@ async def create_backup(
                                 f"artifact {artifact_id!r} digest mismatch: "
                                 f"db={expected_digest} disk={actual_digest}"
                             )
-                        src_path = snapshot_root / _relative_snapshot_path(
-                            expected_digest
-                        )
-                        dst_path = backup_snapshots_dir / _relative_snapshot_path(
-                            expected_digest
-                        )
+                        src_path = snapshot_root / rel_snapshot
+                        dst_path = backup_snapshots_dir / rel_snapshot
                         if not dst_path.exists():
-                            _copy_file_atomic(src_path, dst_path, mode=0o444)
+                            try:
+                                _copy_file_atomic(src_path, dst_path, mode=0o444)
+                            except FileNotFoundError as exc:
+                                raise BackupIntegrityError(
+                                    f"artifact {artifact_id!r} vanished during backup copy: {src_path}"
+                                ) from exc
+                        entry["relative_path"] = rel_snapshot
                         entry["byte_length"] = len(data)
                         live_file_digests[artifact_id] = expected_digest
 
@@ -289,12 +390,24 @@ async def create_backup(
                         ORDER BY id
                         """
                     )
+                    if export_rows and export_dir is None:
+                        raise BackupIntegrityError(
+                            "report_formats contains filesystem exports; --export-dir is required"
+                        )
+                    export_root = (
+                        Path(export_dir).expanduser().resolve()
+                        if export_dir is not None
+                        else None
+                    )
                     for exp in export_rows:
-                        raw_path = Path(str(exp["file_path"]))
-                        if not raw_path.is_absolute() and export_dir is not None:
-                            resolved_exp = (export_dir / raw_path).resolve()
-                        else:
-                            resolved_exp = raw_path.resolve()
+                        assert export_root is not None
+                        resolved_exp = _resolve_contained_export_path(
+                            export_root,
+                            str(exp["file_path"]),
+                            format_id=str(exp["format_id"]),
+                            error_cls=BackupIntegrityError,
+                            allow_absolute=True,
+                        )
                         if not resolved_exp.is_file():
                             raise BackupIntegrityError(
                                 f"export format {exp['format_id']!r} missing file {resolved_exp}"
@@ -307,7 +420,14 @@ async def create_backup(
                                 f"db={exp['file_hash']} disk={exp_digest}"
                             )
                         rel_name = f"{exp['format_id']}-{resolved_exp.name}"
-                        _copy_file_atomic(resolved_exp, backup_exports_dir / rel_name)
+                        dst_exp = _resolve_contained_export_path(
+                            backup_exports_dir,
+                            rel_name,
+                            format_id=str(exp["format_id"]),
+                            error_cls=BackupIntegrityError,
+                            allow_absolute=False,
+                        )
+                        _copy_file_atomic(resolved_exp, dst_exp)
                         export_manifest.append(
                             {
                                 "format_id": str(exp["format_id"]),
@@ -321,7 +441,12 @@ async def create_backup(
                         )
 
                 if dump_sql_path is not None:
-                    await asyncio.to_thread(_run_pg_dump, database_url, dump_sql_path)
+                    await asyncio.to_thread(
+                        _run_pg_dump,
+                        database_url,
+                        dump_sql_path,
+                        snapshot_id=snapshot_id,
+                    )
 
                 manifest: dict[str, Any] = {
                     "manifest_version": MANIFEST_VERSION,
@@ -454,7 +579,13 @@ async def verify_restore(
             if str(row["status"]) != "final":
                 continue
 
-            restored_path = restored_root / _relative_snapshot_path(expected_digest)
+            try:
+                rel_snapshot = _relative_snapshot_path(expected_digest)
+            except ValueError as exc:
+                raise RestoreVerificationError(
+                    f"artifact {artifact_id!r} has invalid digest: {exc}"
+                ) from exc
+            restored_path = restored_root / rel_snapshot
             restored_uri = f"file://{restored_path}"
             try:
                 data = store.get(restored_uri)
@@ -496,22 +627,89 @@ async def verify_restore(
                 ) from exc
             verified_evidence += 1
 
+        has_report_formats = bool(
+            await conn.fetchval(
+                "SELECT to_regclass('public.report_formats') IS NOT NULL"
+            )
+        )
+        manifest_exports = manifest.get("export_artifacts", [])
+        manifest_exports_by_id: dict[str, dict[str, Any]] = {}
+        for exp in manifest_exports:
+            fid = str(exp["format_id"])
+            if fid in manifest_exports_by_id:
+                raise RestoreVerificationError(
+                    f"duplicate export format_id in manifest: {fid!r}"
+                )
+            manifest_exports_by_id[fid] = exp
+
+        if not has_report_formats:
+            if manifest_exports_by_id:
+                raise RestoreVerificationError(
+                    "manifest lists export_artifacts but report_formats table is missing in restored DB"
+                )
+            export_db_rows: list[Any] = []
+        else:
+            export_db_rows = await conn.fetch(
+                """
+                SELECT id::text AS format_id,
+                       report_id::text AS report_id,
+                       format_type,
+                       file_path,
+                       file_hash,
+                       file_size
+                FROM report_formats
+                WHERE deleted_at IS NULL
+                  AND file_path IS NOT NULL
+                  AND file_path <> ''
+                ORDER BY id
+                """
+            )
+
+        db_exports_by_id = {str(r["format_id"]): r for r in export_db_rows}
+        missing_exports_from_db = sorted(
+            set(manifest_exports_by_id) - set(db_exports_by_id)
+        )
+        extra_exports_in_db = sorted(
+            set(db_exports_by_id) - set(manifest_exports_by_id)
+        )
+        if missing_exports_from_db or extra_exports_in_db:
+            raise RestoreVerificationError(
+                "export artifact set mismatch between manifest and restored DB: "
+                f"missing_from_db={missing_exports_from_db} "
+                f"extra_in_db={extra_exports_in_db}"
+            )
+
+        exp_base = (
+            Path(restored_export_dir).expanduser().resolve()
+            if restored_export_dir is not None
+            else (b_root / "exports").resolve()
+        )
         verified_exports = 0
-        for exp in manifest.get("export_artifacts", []):
+        for format_id, db_exp in db_exports_by_id.items():
+            exp = manifest_exports_by_id[format_id]
+            expected_hash = str(exp["content_sha256"])
+            if db_exp["file_hash"] and str(db_exp["file_hash"]) != expected_hash:
+                raise RestoreVerificationError(
+                    f"export {format_id!r} digest mismatch between DB and manifest: "
+                    f"db={db_exp['file_hash']} manifest={expected_hash}"
+                )
             rel = str(exp["relative_path"])
-            if restored_export_dir is not None:
-                exp_path = Path(restored_export_dir).expanduser().resolve() / rel
-            else:
-                exp_path = b_root / "exports" / rel
+            exp_path = _resolve_contained_export_path(
+                exp_base,
+                rel,
+                format_id=format_id,
+                error_cls=RestoreVerificationError,
+                allow_absolute=False,
+            )
             if not exp_path.is_file():
                 raise RestoreVerificationError(
-                    f"restored export missing: {exp['format_id']!r} ({exp_path})"
+                    f"restored export missing: {format_id!r} ({exp_path})"
                 )
             actual_hash = hashlib.sha256(exp_path.read_bytes()).hexdigest()
-            if actual_hash != exp["content_sha256"]:
+            if actual_hash != expected_hash:
                 raise RestoreVerificationError(
-                    f"restored export digest mismatch for {exp['format_id']!r}: "
-                    f"expected={exp['content_sha256']} actual={actual_hash}"
+                    f"restored export digest mismatch for {format_id!r}: "
+                    f"expected={expected_hash} actual={actual_hash}"
                 )
             verified_exports += 1
 
@@ -642,7 +840,13 @@ async def verify_authenticated_read(
             )
             for item in items:
                 digest = item["content_sha256"]
-                uri = f"file://{store.root / _relative_snapshot_path(digest)}"
+                try:
+                    rel_snapshot = _relative_snapshot_path(digest)
+                except ValueError as exc:
+                    raise RestoreVerificationError(
+                        f"evidence {item['evidence_id']!r} has invalid digest: {exc}"
+                    ) from exc
+                uri = f"file://{store.root / rel_snapshot}"
                 data = store.get(uri)
                 if snapshot_digest(data) != digest:
                     raise RestoreVerificationError(

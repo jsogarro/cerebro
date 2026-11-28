@@ -6,11 +6,12 @@ nonzero on any problem; an unrenderable kustomization is a problem, never a
 skip. Usage: verify_deployment_assets.py [--allow-placeholder-digest] [K8S_DIR]
 """
 
+import posixpath
 import re
 import subprocess  # nosec B404 - runs the pinned kustomize binary only
 import sys
 from collections.abc import Iterable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
@@ -144,6 +145,22 @@ def _configmap_data(docs: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
     }
 
 
+_EPHEMERAL_POSIX_DIRS = (PurePosixPath("/tmp"), PurePosixPath("/var/tmp"))
+
+
+def _normalize_posix_path(raw: str) -> PurePosixPath:
+    return PurePosixPath(posixpath.normpath(raw))
+
+
+def _is_ephemeral_snapshot_path(raw: str) -> bool:
+    if not raw.startswith("/"):
+        return True
+    normalized = _normalize_posix_path(raw)
+    return any(
+        normalized.is_relative_to(ephemeral) for ephemeral in _EPHEMERAL_POSIX_DIRS
+    )
+
+
 def _check_snapshot_storage(docs: list[dict[str, Any]]) -> Iterable[str]:
     configmaps = _configmap_data(docs)
     for dep in (d for d in docs if d["kind"] == "Deployment"):
@@ -156,31 +173,35 @@ def _check_snapshot_storage(docs: list[dict[str, Any]]) -> Iterable[str]:
                 cm_ref = src.get("configMapRef")
                 if cm_ref:
                     val = configmaps.get(cm_ref["name"], {}).get("SOURCE_SNAPSHOT_DIR")
-                    if val:
+                    if val is not None:
                         snapshot_dir = val
             for env_item in c.get("env", []):
-                if env_item.get("name") == "SOURCE_SNAPSHOT_DIR" and env_item.get(
-                    "value"
-                ):
-                    snapshot_dir = env_item["value"]
-            if snapshot_dir is None:
+                if env_item.get("name") == "SOURCE_SNAPSHOT_DIR":
+                    val = env_item.get("value")
+                    if val is not None:
+                        snapshot_dir = val
+            if not snapshot_dir:
+                yield f"{who}: container {c['name']!r} is missing SOURCE_SNAPSHOT_DIR"
                 continue
-            if not snapshot_dir.startswith("/") or snapshot_dir.rstrip("/") in {
-                "/tmp",
-                "/var/tmp",
-            }:
+            if _is_ephemeral_snapshot_path(snapshot_dir):
                 yield f"{who}: SOURCE_SNAPSHOT_DIR {snapshot_dir!r} must be a non-ephemeral absolute path"
                 continue
+            normalized_dir = _normalize_posix_path(snapshot_dir)
             mount = next(
                 (
                     m
                     for m in c.get("volumeMounts", [])
-                    if m.get("mountPath") == snapshot_dir
+                    if isinstance(m.get("mountPath"), str)
+                    and m["mountPath"].startswith("/")
+                    and _normalize_posix_path(m["mountPath"]) == normalized_dir
                 ),
                 None,
             )
             if mount is None:
                 yield f"{who}: SOURCE_SNAPSHOT_DIR {snapshot_dir!r} has no matching volumeMount"
+                continue
+            if mount.get("readOnly") is True:
+                yield f"{who}: volumeMount {mount['name']!r} for SOURCE_SNAPSHOT_DIR must not be readOnly"
                 continue
             vol = volumes.get(mount["name"])
             if vol is None or "persistentVolumeClaim" not in vol:

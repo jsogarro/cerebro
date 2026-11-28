@@ -1,6 +1,6 @@
 # Backup and recovery
 
-The repository ships no backup scripts beyond two Make targets, `make db-backup` and `make backup-all`. This guide lists what holds state, the commands that back it up and restore it and what losing each store costs. Commands use the development stack (`docker compose`); for the production stack add `-f docker-compose.production.yml`, and supply the passwords it requires.
+The repository ships `scripts/backup_restore.py` (quiesced backup manifest, snapshot/export copy, and restore verification) and `scripts/verify_restore.sh` (disposable container restore drill), alongside the `make db-backup` and `make backup-all` Make targets. This guide lists what holds state, the commands that back it up and restore it, and what losing each store costs. Commands use the development stack (`docker compose`); for the production stack add `-f docker-compose.production.yml`, and supply the passwords it requires.
 
 ## What holds state
 

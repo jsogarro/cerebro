@@ -61,7 +61,7 @@ CREATED_CONTAINERS=()
 # Isolate the disposable drill from any host .env or live credentials.
 export CEREBRO_DISABLE_DOTENV="true"
 export ENVIRONMENT="test"
-export SECRET_KEY="${SECRET_KEY:-disposable-restore-drill-secret-key-32-chars}"
+export SECRET_KEY="disposable-restore-drill-secret-key-32-chars"
 export ENABLE_RATE_LIMITING="false"
 
 cleanup() {
@@ -148,12 +148,29 @@ if [ -z "$BACKUP_DIR" ]; then
         --database-url "$SRC_ADMIN_URL" \
         --snapshot-dir "$SRC_SNAP_DIR" \
         --output-dir "$BACKUP_DIR" >/dev/null
-    docker exec "$SRC_CID" pg_dump --no-owner --no-acl -U research research_db > "${BACKUP_DIR}/dump.sql"
+    docker exec "$SRC_CID" pg_dump --no-owner -U research research_db > "${BACKUP_DIR}/dump.sql"
 fi
 
 if [ ! -f "${BACKUP_DIR}/manifest.json" ] || [ ! -f "${BACKUP_DIR}/dump.sql" ]; then
     echo "ERROR: backup directory ${BACKUP_DIR} must contain manifest.json and dump.sql" >&2
     exit 1
+fi
+
+if [ -z "$VERIFY_RUN_ID" ] && [ -z "$VERIFY_ORG_ID" ]; then
+    FIRST_SNAPSHOT="$("$PYTHON_BIN" -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    manifest = json.load(fh)
+for entry in manifest.get("snapshots", []):
+    if entry.get("status") == "final" and entry.get("run_id") and entry.get("organization_id"):
+        print(entry["run_id"])
+        print(entry["organization_id"])
+        break
+' "${BACKUP_DIR}/manifest.json")"
+    if [ -n "$FIRST_SNAPSHOT" ]; then
+        VERIFY_RUN_ID="$(printf '%s\n' "$FIRST_SNAPSHOT" | sed -n '1p')"
+        VERIFY_ORG_ID="$(printf '%s\n' "$FIRST_SNAPSHOT" | sed -n '2p')"
+    fi
 fi
 
 RESTORE_SNAP_DIR="${WORK_DIR}/restored_snapshots"
@@ -165,10 +182,24 @@ CREATED_CONTAINERS+=("$TGT_CID")
 TGT_PORT="$(container_host_port "$TGT_CID")"
 TGT_ADMIN_URL="postgresql://research:drill-only-pw@127.0.0.1:${TGT_PORT}/research_db"
 TGT_APP_URL="postgresql://cerebro_app:app-drill-pw@127.0.0.1:${TGT_PORT}/research_db"
+TGT_MAINT_URL="postgresql://cerebro_maint:maint-drill-pw@127.0.0.1:${TGT_PORT}/research_db"
 
 apply_roles "$TGT_ADMIN_URL"
 docker exec -i "$TGT_CID" psql -v ON_ERROR_STOP=1 -U research -d research_db < "${BACKUP_DIR}/dump.sql" >/dev/null
 apply_roles "$TGT_ADMIN_URL"
+
+# Confirm migration-granted cerebro_maint privileges survived restore.
+"$PYTHON_BIN" -c '
+import asyncio, sys, asyncpg
+async def check(url: str) -> None:
+    conn = await asyncpg.connect(url)
+    try:
+        for table in ("agent_runs", "agent_run_event_outbox", "uploaded_documents", "egress_events"):
+            await conn.fetchval(f"SELECT count(*) FROM {table}")
+    finally:
+        await conn.close()
+asyncio.run(check(sys.argv[1]))
+' "$TGT_MAINT_URL"
 
 "$PYTHON_BIN" "${REPO_ROOT}/scripts/backup_restore.py" stage \
     --backup-dir "$BACKUP_DIR" \

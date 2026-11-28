@@ -114,6 +114,8 @@ def test_managed_postgres_attaches_session_label_and_stops_on_error(
             events.append(("stop", None))
 
     monkeypatch.setattr(cl, "PostgresContainer", _FakePostgres)
+    monkeypatch.setattr(cl, "_session_used_containers", False)
+    monkeypatch.setattr(cl, "_atexit_registered", True)
 
     with (
         pytest.raises(RuntimeError, match="boom"),
@@ -145,6 +147,8 @@ def test_managed_redis_attaches_session_label_and_stops_on_start_failure(
             stopped = True
 
     monkeypatch.setattr(cl, "RedisContainer", _FailingRedis)
+    monkeypatch.setattr(cl, "_session_used_containers", False)
+    monkeypatch.setattr(cl, "_atexit_registered", True)
 
     with (
         pytest.raises(TimeoutError, match="wait timed out"),
