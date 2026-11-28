@@ -17,14 +17,23 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol, cast
 
-from sqlalchemy import ColumnElement, CursorResult, func, select, update
+from sqlalchemy import ColumnElement, CursorResult, case, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.budget import BudgetDimension, BudgetExceededError
+from src.core.budget import (
+    BudgetDimension,
+    BudgetExceededError,
+    DailyBudgetAlertTracker,
+    DailySpendSnapshot,
+    check_daily_spend_cap,
+    get_daily_budget_alert_tracker,
+)
+from src.core.config import settings
 from src.models.db.model_call_reservation import OWNER_KINDS, ModelCallReservation
 from src.models.db.session import tenant_session
 from src.repositories.tenant_scope import normalize_organization_id
@@ -99,6 +108,281 @@ class Reconciliation:
     settled_unknown: int
 
 
+@dataclass(frozen=True)
+class DailySpendSummary:
+    """Organization daily spend aggregated from the durable call journal."""
+
+    organization_id: uuid.UUID
+    window_start: datetime
+    window_end: datetime
+    settled_known_cost_usd: Decimal
+    settled_known_tokens: int
+    settled_unknown_cost_usd: Decimal
+    settled_unknown_tokens: int
+    open_reserved_cost_usd: Decimal
+    open_reserved_tokens: int
+    known_calls: int
+    unknown_calls: int
+    open_calls: int
+    released_unsent_calls: int
+
+    @property
+    def unsettled_and_unknown_cost_usd(self) -> Decimal:
+        return self.settled_unknown_cost_usd + self.open_reserved_cost_usd
+
+    @property
+    def total_counted_cost_usd(self) -> Decimal:
+        return (
+            self.settled_known_cost_usd
+            + self.settled_unknown_cost_usd
+            + self.open_reserved_cost_usd
+        )
+
+    @property
+    def total_counted_tokens(self) -> int:
+        return (
+            self.settled_known_tokens
+            + self.settled_unknown_tokens
+            + self.open_reserved_tokens
+        )
+
+    def as_snapshot(self) -> DailySpendSnapshot:
+        return DailySpendSnapshot(
+            known_cost_usd=self.settled_known_cost_usd,
+            unknown_cost_usd=self.settled_unknown_cost_usd,
+            open_cost_usd=self.open_reserved_cost_usd,
+        )
+
+
+@dataclass(frozen=True)
+class RunSpendSummary:
+    """Per-owner spend summary within a tenant's journal window."""
+
+    owner_kind: str
+    owner_id: str
+    settled_known_cost_usd: Decimal
+    settled_unknown_cost_usd: Decimal
+    open_reserved_cost_usd: Decimal
+    settled_known_tokens: int
+    settled_unknown_tokens: int
+    open_reserved_tokens: int
+    call_count: int
+    unknown_call_count: int
+    open_call_count: int
+    last_call_at: datetime
+
+    @property
+    def total_counted_cost_usd(self) -> Decimal:
+        return (
+            self.settled_known_cost_usd
+            + self.settled_unknown_cost_usd
+            + self.open_reserved_cost_usd
+        )
+
+    @property
+    def total_counted_tokens(self) -> int:
+        return (
+            self.settled_known_tokens
+            + self.settled_unknown_tokens
+            + self.open_reserved_tokens
+        )
+
+
+def utc_day_bounds(now: datetime | None = None) -> tuple[datetime, datetime]:
+    """Return half-open UTC calendar day bounds ``[start, end)`` for ``now``."""
+    current = (now or datetime.now(UTC)).astimezone(UTC)
+    start = current.replace(hour=0, minute=0, second=0, microsecond=0)
+    return start, start + timedelta(days=1)
+
+
+async def get_org_daily_spend(
+    session: AsyncSession,
+    organization_id: uuid.UUID | str | None,
+    *,
+    now: datetime | None = None,
+) -> DailySpendSummary:
+    """Compute an organization's UTC-day spend from ``model_call_reservations``.
+
+    Unknown (``settled_unknown``) and in-flight (``open``) calls contribute
+    their reserved upper bound, never zero. ``released_unsent`` calls provably
+    never left the process and contribute zero.
+    """
+    org = normalize_organization_id(organization_id)
+    window_start, window_end = utc_day_bounds(now)
+    rows = await session.execute(
+        select(
+            ModelCallReservation.settlement_state,
+            func.count(ModelCallReservation.id),
+            func.coalesce(func.sum(ModelCallReservation.reserved_tokens), 0),
+            func.coalesce(func.sum(ModelCallReservation.reserved_cost_usd), 0),
+            func.coalesce(func.sum(ModelCallReservation.actual_tokens), 0),
+            func.coalesce(func.sum(ModelCallReservation.actual_cost_usd), 0),
+        )
+        .where(
+            ModelCallReservation.organization_id == org,
+            ModelCallReservation.created_at >= window_start,
+            ModelCallReservation.created_at < window_end,
+        )
+        .group_by(ModelCallReservation.settlement_state)
+    )
+    by_state = {r[0]: r[1:] for r in rows}
+    zero = (0, 0, Decimal(0), 0, Decimal(0))
+    known = by_state.get("settled_known", zero)
+    unknown = by_state.get("settled_unknown", zero)
+    open_ = by_state.get(_OPEN, zero)
+    released = by_state.get("released_unsent", zero)
+    return DailySpendSummary(
+        organization_id=org,
+        window_start=window_start,
+        window_end=window_end,
+        settled_known_cost_usd=Decimal(str(known[4] or 0)),
+        settled_known_tokens=int(known[3] or 0),
+        settled_unknown_cost_usd=Decimal(str(unknown[2] or 0)),
+        settled_unknown_tokens=int(unknown[1] or 0),
+        open_reserved_cost_usd=Decimal(str(open_[2] or 0)),
+        open_reserved_tokens=int(open_[1] or 0),
+        known_calls=int(known[0] or 0),
+        unknown_calls=int(unknown[0] or 0),
+        open_calls=int(open_[0] or 0),
+        released_unsent_calls=int(released[0] or 0),
+    )
+
+
+async def list_org_run_spend_breakdown(
+    session: AsyncSession,
+    organization_id: uuid.UUID | str | None,
+    *,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    limit: int = 50,
+) -> list[RunSpendSummary]:
+    """Return per-owner cost breakdown for one organization ordered by recency."""
+    org = normalize_organization_id(organization_id)
+    conditions: list[ColumnElement[bool]] = [
+        ModelCallReservation.organization_id == org,
+    ]
+    if window_start is not None:
+        conditions.append(ModelCallReservation.created_at >= window_start)
+    if window_end is not None:
+        conditions.append(ModelCallReservation.created_at < window_end)
+
+    state = ModelCallReservation.settlement_state
+    known_cost = func.coalesce(
+        func.sum(
+            case(
+                (state == "settled_known", ModelCallReservation.actual_cost_usd),
+                else_=0,
+            )
+        ),
+        0,
+    )
+    unknown_cost = func.coalesce(
+        func.sum(
+            case(
+                (state == "settled_unknown", ModelCallReservation.reserved_cost_usd),
+                else_=0,
+            )
+        ),
+        0,
+    )
+    open_cost = func.coalesce(
+        func.sum(
+            case(
+                (state == _OPEN, ModelCallReservation.reserved_cost_usd),
+                else_=0,
+            )
+        ),
+        0,
+    )
+    known_tokens = func.coalesce(
+        func.sum(
+            case(
+                (state == "settled_known", ModelCallReservation.actual_tokens),
+                else_=0,
+            )
+        ),
+        0,
+    )
+    unknown_tokens = func.coalesce(
+        func.sum(
+            case(
+                (state == "settled_unknown", ModelCallReservation.reserved_tokens),
+                else_=0,
+            )
+        ),
+        0,
+    )
+    open_tokens = func.coalesce(
+        func.sum(
+            case(
+                (state == _OPEN, ModelCallReservation.reserved_tokens),
+                else_=0,
+            )
+        ),
+        0,
+    )
+    unknown_calls = func.coalesce(
+        func.sum(case((state == "settled_unknown", 1), else_=0)),
+        0,
+    )
+    open_calls = func.coalesce(
+        func.sum(case((state == _OPEN, 1), else_=0)),
+        0,
+    )
+    last_call = func.max(ModelCallReservation.created_at).label("last_call_at")
+
+    rows = (
+        await session.execute(
+            select(
+                ModelCallReservation.owner_kind,
+                ModelCallReservation.owner_id,
+                known_cost,
+                unknown_cost,
+                open_cost,
+                known_tokens,
+                unknown_tokens,
+                open_tokens,
+                func.count(ModelCallReservation.id),
+                unknown_calls,
+                open_calls,
+                last_call,
+            )
+            .where(*conditions)
+            .group_by(ModelCallReservation.owner_kind, ModelCallReservation.owner_id)
+            .order_by(last_call.desc())
+            .limit(max(limit, 1))
+        )
+    ).all()
+
+    results: list[RunSpendSummary] = []
+    for row in rows:
+        raw_ts = row[11]
+        ts = (
+            raw_ts
+            if isinstance(raw_ts, datetime) and raw_ts.tzinfo is not None
+            else raw_ts.replace(tzinfo=UTC)
+            if isinstance(raw_ts, datetime)
+            else datetime.now(UTC)
+        )
+        results.append(
+            RunSpendSummary(
+                owner_kind=str(row[0]),
+                owner_id=str(row[1]),
+                settled_known_cost_usd=Decimal(str(row[2] or 0)),
+                settled_unknown_cost_usd=Decimal(str(row[3] or 0)),
+                open_reserved_cost_usd=Decimal(str(row[4] or 0)),
+                settled_known_tokens=int(row[5] or 0),
+                settled_unknown_tokens=int(row[6] or 0),
+                open_reserved_tokens=int(row[7] or 0),
+                call_count=int(row[8] or 0),
+                unknown_call_count=int(row[9] or 0),
+                open_call_count=int(row[10] or 0),
+                last_call_at=ts,
+            )
+        )
+    return results
+
+
 class ModelCallReservationRepository:
     def __init__(
         self,
@@ -106,12 +390,16 @@ class ModelCallReservationRepository:
         *,
         organization_id: uuid.UUID | str | None,
         owner: JournalOwner,
+        daily_limit_usd: Decimal | None = None,
+        alert_tracker: DailyBudgetAlertTracker | None = None,
     ) -> None:
         if owner.kind not in OWNER_KINDS or not owner.owner_id:
             raise ValueError(f"unsupported journal owner {owner.kind!r}")
         self._factory = session_factory
         self._org = normalize_organization_id(organization_id)
         self._owner = owner
+        self._daily_limit_usd = daily_limit_usd
+        self._alert_tracker = alert_tracker
 
     @asynccontextmanager
     async def _tx(self, session: AsyncSession | None) -> AsyncIterator[AsyncSession]:
@@ -212,6 +500,22 @@ class ModelCallReservationRepository:
                     used=used_cost,
                     requested=cost_usd,
                 )
+            if tx.get_bind().dialect.name == "postgresql":
+                await tx.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                    {"key": f"daily-spend:{self._org}"},
+                )
+            daily_limit = (
+                self._daily_limit_usd
+                if self._daily_limit_usd is not None
+                else Decimal(str(settings.COST_DAILY_BUDGET_LIMIT))
+            )
+            daily_summary = await get_org_daily_spend(tx, self._org)
+            check_daily_spend_cap(
+                daily_summary.as_snapshot(),
+                daily_limit_usd=daily_limit,
+                requested_cost_usd=cost_usd,
+            )
             tx.add(
                 ModelCallReservation(
                     organization_id=self._org,
@@ -231,6 +535,13 @@ class ModelCallReservationRepository:
                 await tx.flush()
             except IntegrityError as error:
                 raise DuplicateCallError(call_id) from error
+            tracker = self._alert_tracker or get_daily_budget_alert_tracker()
+            tracker.maybe_emit(
+                organization_id=str(self._org),
+                counted_cost_usd=daily_summary.total_counted_cost_usd + cost_usd,
+                daily_limit_usd=daily_limit,
+                enabled=settings.COST_ENABLE_BUDGET_ALERTS,
+            )
 
     async def mark_may_have_sent(
         self,

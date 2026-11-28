@@ -203,6 +203,7 @@ class CostOptimizer:
         self._models_loaded = False
 
         # Optimization parameters
+        self.cost_optimization_enabled = bool(self.config.get("enabled", True))
         self.max_cost_per_request = self.config.get("max_cost_per_request", 0.10)
         self.quality_threshold = self.config.get("min_quality_score", 0.7)
         self.latency_threshold_ms = self.config.get("max_latency_ms", 5000)
@@ -419,8 +420,16 @@ class CostOptimizer:
         """
         strategy = strategy or self.default_strategy
         constraints = constraints or {}
+        effective_strategy = strategy
+        if not self.cost_optimization_enabled and strategy in {
+            OptimizationStrategy.COST_MINIMIZED,
+            OptimizationStrategy.BALANCED,
+        }:
+            effective_strategy = OptimizationStrategy.PERFORMANCE_OPTIMIZED
 
-        logger.info(f"Optimizing model selection with {strategy.value} strategy")
+        logger.info(
+            f"Optimizing model selection with {effective_strategy.value} strategy"
+        )
 
         if catalog_snapshot is None:
             await self.ensure_models_loaded()
@@ -442,7 +451,7 @@ class CostOptimizer:
         )
 
         primary_model, primary_estimate = await self._select_optimal_model(
-            cost_estimates, strategy, constraints
+            cost_estimates, effective_strategy, constraints
         )
 
         fallback_models = await self._select_fallback_models(
@@ -460,14 +469,16 @@ class CostOptimizer:
         )
 
         reasoning = self._generate_reasoning(
-            primary_model, primary_estimate, strategy, alternatives
+            primary_model, primary_estimate, effective_strategy, alternatives
         )
+        if not self.cost_optimization_enabled and effective_strategy != strategy:
+            reasoning = f"Cost optimization disabled; {reasoning}"
 
         result = OptimizationResult(
             primary_model=primary_model,
             fallback_models=fallback_models,
             estimated_cost=primary_estimate,
-            strategy_used=strategy,
+            strategy_used=effective_strategy,
             reasoning=reasoning,
             alternatives=alternatives,
             risk_factors=risk_factors,

@@ -29,7 +29,7 @@ from src.api.services.execution_authority_resolver import (
     ExecutionAuthorityUnavailableError,
 )
 from src.api.services.workflow_launch_service import WorkflowLaunchRejectedError
-from src.core.budget import BudgetExceededError
+from src.core.budget import BudgetExceededError, DailySpendCapExceededError
 from src.repositories.run_lifecycle_repository import RunCapExceededError
 
 logger = get_logger()
@@ -82,6 +82,15 @@ def map_launch_error(
         return HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={"code": exc.code},
+        )
+
+    if isinstance(exc, DailySpendCapExceededError):
+        return HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "code": exc.code,
+                "message": "Organization daily spend cap exceeded",
+            },
         )
 
     if isinstance(exc, PlanProviderUnavailableError):

@@ -1,0 +1,249 @@
+"""Unit tests for per-org daily spend cap, budget alerts, and COST_OPTIMIZATION_ENABLED."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+
+from src.ai_brain.router.cost_optimizer import CostOptimizer, OptimizationStrategy
+from src.ai_brain.router.factory import settings_to_router_config
+from src.ai_brain.router.masr import MASRouter
+from src.core.budget import (
+    DAILY_BUDGET_ALERT_THRESHOLD_RATIO,
+    BudgetDimension,
+    BudgetLedger,
+    DailyBudgetAlert,
+    DailyBudgetAlertTracker,
+    DailySpendCapExceededError,
+    DailySpendSnapshot,
+    ReportedUsage,
+    check_daily_spend_cap,
+)
+from src.core.config import Settings
+from src.core.contracts import ExecutionBudget
+
+
+def _budget(
+    *, cost: str = "50.00", tokens: int = 100_000, tools: int = 10
+) -> ExecutionBudget:
+    return ExecutionBudget(
+        max_cost_usd=Decimal(cost),
+        max_total_tokens=tokens,
+        max_tool_invocations=tools,
+        max_parallel_tasks=2,
+        max_attempts_per_task=1,
+        task_timeout_seconds=30,
+    )
+
+
+class TestDailySpendCapPolicy:
+    def test_unknown_and_open_spend_count_conservatively_against_daily_cap(
+        self,
+    ) -> None:
+        snapshot = DailySpendSnapshot(
+            known_cost_usd=Decimal("4.00"),
+            unknown_cost_usd=Decimal("3.50"),
+            open_cost_usd=Decimal("2.00"),
+        )
+        assert snapshot.counted_cost_usd == Decimal("9.50")
+
+        # Settled alone (4.00) is well under 10.00, but 9.50 + 0.60 > 10.00 must fail closed.
+        with pytest.raises(DailySpendCapExceededError) as caught:
+            check_daily_spend_cap(
+                snapshot,
+                daily_limit_usd=Decimal("10.00"),
+                requested_cost_usd=Decimal("0.60"),
+            )
+        assert caught.value.code == "DAILY_SPEND_CAP_EXCEEDED"
+        assert caught.value.dimension is BudgetDimension.DAILY_COST
+        assert caught.value.used == Decimal("9.50")
+        assert caught.value.limit == Decimal("10.00")
+
+    def test_exact_daily_cap_refuses_new_admission_with_zero_request(self) -> None:
+        snapshot = DailySpendSnapshot(
+            known_cost_usd=Decimal("6.00"),
+            unknown_cost_usd=Decimal("4.00"),
+            open_cost_usd=Decimal("0.00"),
+        )
+        with pytest.raises(DailySpendCapExceededError):
+            check_daily_spend_cap(
+                snapshot,
+                daily_limit_usd=Decimal("10.00"),
+                requested_cost_usd=Decimal("0"),
+            )
+
+    def test_budget_ledger_enforces_daily_cap_including_prior_unknown_spend(
+        self,
+    ) -> None:
+        prior = DailySpendSnapshot(
+            known_cost_usd=Decimal("2.00"),
+            unknown_cost_usd=Decimal("7.50"),
+            open_cost_usd=Decimal("0.00"),
+        )
+        ledger = BudgetLedger(
+            _budget(cost="50.00"),
+            daily_limit_usd=Decimal("10.00"),
+            initial_daily_spend=prior,
+        )
+        # 9.50 + 0.40 <= 10.00 succeeds.
+        res = ledger.reserve_call(100, estimated_cost=Decimal("0.40"))
+        # 9.50 + 0.40 (open) + 0.20 > 10.00 is refused before dispatch.
+        with pytest.raises(DailySpendCapExceededError) as caught:
+            ledger.reserve_call(100, estimated_cost=Decimal("0.20"))
+        assert caught.value.code == "DAILY_SPEND_CAP_EXCEEDED"
+        ledger.settle(res, ReportedUsage(total_tokens=50, cost_usd=Decimal("0.40")))
+        assert ledger.daily_counted_cost_usd == Decimal("9.90")
+
+    def test_budget_ledger_unknown_settlement_counts_reserved_cost_toward_daily_spend(
+        self,
+    ) -> None:
+        ledger = BudgetLedger(
+            _budget(cost="50.00"),
+            daily_limit_usd=Decimal("10.00"),
+            initial_daily_spend=DailySpendSnapshot(
+                known_cost_usd=Decimal("0"),
+                unknown_cost_usd=Decimal("0"),
+                open_cost_usd=Decimal("0"),
+            ),
+        )
+        res = ledger.reserve_call(100, estimated_cost=Decimal("4.25"))
+        ledger.settle(res, None)
+        assert ledger.unknown_cost_usd == Decimal("4.25")
+        assert ledger.daily_counted_cost_usd == Decimal("4.25")
+
+
+class TestDailyBudgetAlertTracker:
+    def test_emits_once_per_org_per_utc_day_when_threshold_crossed(self) -> None:
+        emitted: list[DailyBudgetAlert] = []
+        tracker = DailyBudgetAlertTracker(
+            threshold_ratio=DAILY_BUDGET_ALERT_THRESHOLD_RATIO,
+            sink=emitted.append,
+        )
+        day_one = datetime(2026, 11, 28, 10, 0, tzinfo=UTC)
+        day_two = day_one + timedelta(days=1)
+
+        # Below 80% threshold -> no alert.
+        assert (
+            tracker.maybe_emit(
+                organization_id="org-a",
+                counted_cost_usd=Decimal("7.99"),
+                daily_limit_usd=Decimal("10.00"),
+                enabled=True,
+                now=day_one,
+            )
+            is None
+        )
+        assert len(emitted) == 0
+
+        # Crosses 80% -> emits once.
+        first = tracker.maybe_emit(
+            organization_id="org-a",
+            counted_cost_usd=Decimal("8.00"),
+            daily_limit_usd=Decimal("10.00"),
+            enabled=True,
+            now=day_one,
+        )
+        assert first is not None
+        assert first.organization_id == "org-a"
+        assert first.day == "2026-11-28"
+        assert len(emitted) == 1
+
+        # Second call on the same org and UTC day -> deduplicated.
+        assert (
+            tracker.maybe_emit(
+                organization_id="org-a",
+                counted_cost_usd=Decimal("9.50"),
+                daily_limit_usd=Decimal("10.00"),
+                enabled=True,
+                now=day_one + timedelta(hours=2),
+            )
+            is None
+        )
+        assert len(emitted) == 1
+
+        # Different org on the same day -> emits once for org-b.
+        org_b_alert = tracker.maybe_emit(
+            organization_id="org-b",
+            counted_cost_usd=Decimal("8.50"),
+            daily_limit_usd=Decimal("10.00"),
+            enabled=True,
+            now=day_one,
+        )
+        assert org_b_alert is not None
+        assert org_b_alert.organization_id == "org-b"
+        assert len(emitted) == 2
+
+        # Same org on the next UTC day -> emits again.
+        next_day_alert = tracker.maybe_emit(
+            organization_id="org-a",
+            counted_cost_usd=Decimal("8.20"),
+            daily_limit_usd=Decimal("10.00"),
+            enabled=True,
+            now=day_two,
+        )
+        assert next_day_alert is not None
+        assert next_day_alert.day == "2026-11-29"
+        assert len(emitted) == 3
+
+    def test_disabled_flag_suppresses_alert_emission(self) -> None:
+        emitted: list[DailyBudgetAlert] = []
+        tracker = DailyBudgetAlertTracker(sink=emitted.append)
+        result = tracker.maybe_emit(
+            organization_id="org-a",
+            counted_cost_usd=Decimal("10.00"),
+            daily_limit_usd=Decimal("10.00"),
+            enabled=False,
+            now=datetime(2026, 11, 28, 12, 0, tzinfo=UTC),
+        )
+        assert result is None
+        assert emitted == []
+
+
+class TestCostOptimizationEnabledSetting:
+    @pytest.mark.asyncio
+    async def test_cost_optimization_enabled_changes_model_selection(self) -> None:
+        complexity = SimpleNamespace(
+            estimated_tokens=1000,
+            domains=["research"],
+            uncertainty=0.2,
+            reasoning_types=["analytical"],
+            score=0.5,
+        )
+
+        opt_enabled = CostOptimizer({"enabled": True, "max_cost_per_request": 0.10})
+        opt_disabled = CostOptimizer({"enabled": False, "max_cost_per_request": 0.10})
+
+        res_enabled = await opt_enabled.optimize(
+            complexity, strategy=OptimizationStrategy.COST_MINIMIZED
+        )
+        res_disabled = await opt_disabled.optimize(
+            complexity, strategy=OptimizationStrategy.COST_MINIMIZED
+        )
+
+        # With optimization enabled, COST_MINIMIZED picks cheapest model (llama3.3:70b).
+        assert res_enabled.primary_model.name == "llama3.3:70b"
+        assert res_enabled.strategy_used is OptimizationStrategy.COST_MINIMIZED
+
+        # With optimization disabled, optimizer bypasses cost minimization for quality-first.
+        assert res_disabled.primary_model.name == "deepseek-v3"
+        assert res_disabled.strategy_used is OptimizationStrategy.PERFORMANCE_OPTIMIZED
+        assert "cost optimization disabled" in res_disabled.reasoning.lower()
+
+    def test_settings_to_router_config_forwards_cost_optimization_enabled(self) -> None:
+        base = Settings(_env_file=None)
+        cfg_off = settings_to_router_config(
+            base.model_copy(update={"COST_OPTIMIZATION_ENABLED": False})
+        )
+        cfg_on = settings_to_router_config(
+            base.model_copy(update={"COST_OPTIMIZATION_ENABLED": True})
+        )
+        assert cfg_off["cost_optimizer"]["enabled"] is False
+        assert cfg_on["cost_optimizer"]["enabled"] is True
+
+        router_off = MASRouter(config=cfg_off)
+        router_on = MASRouter(config=cfg_on)
+        assert router_off.cost_optimizer.cost_optimization_enabled is False
+        assert router_on.cost_optimizer.cost_optimization_enabled is True

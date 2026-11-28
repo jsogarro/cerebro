@@ -70,6 +70,7 @@ from src.models.db.capability import AgentCapabilityGrant
 from src.models.db.claim_support import AgentClaimSupport
 from src.models.db.evidence import AgentEvidence
 from src.models.db.execution_authority import AgentExecutionAuthority
+from src.models.db.model_call_reservation import ModelCallReservation
 from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
 from src.models.db.run_event import AgentRunEvent, AgentRunEventOutbox
 from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
@@ -101,6 +102,7 @@ _TABLES = [
     AgentArtifact.__table__,
     AgentEvidence.__table__,
     AgentClaimSupport.__table__,
+    ModelCallReservation.__table__,
 ]
 
 ARXIV_XML = """<?xml version="1.0" encoding="UTF-8"?>

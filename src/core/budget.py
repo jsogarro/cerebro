@@ -26,13 +26,20 @@ Policy, stated once:
 
 from __future__ import annotations
 
+import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
+from structlog import get_logger
+
 from src.core.contracts import ExecutionBudget
+
+logger = get_logger()
 
 BUDGET_LEDGER_CONTEXT_KEY = "budget_ledger"
 
@@ -41,10 +48,12 @@ BUDGET_LEDGER_CONTEXT_KEY = "budget_ledger"
 MIN_WORKER_CALL_TOKENS = 2000
 
 _CHARS_PER_TOKEN = 3  # deliberately below the usual ~4 so the estimate runs high
+DAILY_BUDGET_ALERT_THRESHOLD_RATIO = Decimal("0.80")
 
 
 class BudgetDimension(StrEnum):
     COST = "cost"
+    DAILY_COST = "daily_cost"
     TOKENS = "tokens"
     TOOL_INVOCATIONS = "tool_invocations"
 
@@ -83,6 +92,158 @@ class BudgetExceededError(RuntimeError):
         }
 
 
+class DailySpendCapExceededError(BudgetExceededError):
+    """An organization's daily spend cap would be, or was, exceeded."""
+
+    code = "DAILY_SPEND_CAP_EXCEEDED"
+
+    def __init__(
+        self,
+        *,
+        limit: Decimal,
+        used: Decimal,
+        requested: Decimal = Decimal(0),
+        detail: str = "",
+    ) -> None:
+        super().__init__(
+            BudgetDimension.DAILY_COST,
+            limit=limit,
+            used=used,
+            requested=requested,
+            detail=detail,
+        )
+
+
+@dataclass(frozen=True)
+class DailySpendSnapshot:
+    """Organization daily spend components; unknown and open spend never count as zero."""
+
+    known_cost_usd: Decimal = Decimal(0)
+    unknown_cost_usd: Decimal = Decimal(0)
+    open_cost_usd: Decimal = Decimal(0)
+
+    @property
+    def unsettled_cost_usd(self) -> Decimal:
+        return self.unknown_cost_usd + self.open_cost_usd
+
+    @property
+    def counted_cost_usd(self) -> Decimal:
+        return self.known_cost_usd + self.unknown_cost_usd + self.open_cost_usd
+
+
+def check_daily_spend_cap(
+    snapshot: DailySpendSnapshot,
+    *,
+    daily_limit_usd: Decimal,
+    requested_cost_usd: Decimal = Decimal(0),
+) -> None:
+    """Refuse admission or reservation when counted daily spend would exceed the cap."""
+    counted = snapshot.counted_cost_usd
+    if daily_limit_usd <= 0 or counted >= daily_limit_usd:
+        raise DailySpendCapExceededError(
+            limit=daily_limit_usd,
+            used=counted,
+            requested=requested_cost_usd,
+            detail="organization daily spend cap reached",
+        )
+    if requested_cost_usd > 0 and counted + requested_cost_usd > daily_limit_usd:
+        raise DailySpendCapExceededError(
+            limit=daily_limit_usd,
+            used=counted,
+            requested=requested_cost_usd,
+            detail="reservation would exceed organization daily spend cap",
+        )
+
+
+@dataclass(frozen=True)
+class DailyBudgetAlert:
+    """Structured alert emitted once per organization and UTC day at threshold."""
+
+    organization_id: str
+    day: str
+    counted_cost_usd: Decimal
+    daily_limit_usd: Decimal
+    threshold_ratio: Decimal
+    emitted_at: datetime
+
+
+class DailyBudgetAlertTracker:
+    """Emit at most one daily budget threshold alert per (organization_id, utc_day)."""
+
+    def __init__(
+        self,
+        *,
+        threshold_ratio: Decimal = DAILY_BUDGET_ALERT_THRESHOLD_RATIO,
+        sink: Callable[[DailyBudgetAlert], None] | None = None,
+    ) -> None:
+        self.threshold_ratio = threshold_ratio
+        self._sink = sink
+        self._lock = threading.Lock()
+        self._emitted_keys: set[tuple[str, str]] = set()
+
+    def maybe_emit(
+        self,
+        *,
+        organization_id: str,
+        counted_cost_usd: Decimal,
+        daily_limit_usd: Decimal,
+        enabled: bool,
+        now: datetime | None = None,
+    ) -> DailyBudgetAlert | None:
+        if not enabled or daily_limit_usd <= 0:
+            return None
+        threshold_usd = daily_limit_usd * self.threshold_ratio
+        if counted_cost_usd < threshold_usd:
+            return None
+        timestamp = (now or datetime.now(UTC)).astimezone(UTC)
+        day_key = timestamp.date().isoformat()
+        dedup_key = (str(organization_id), day_key)
+        with self._lock:
+            if dedup_key in self._emitted_keys:
+                return None
+            # Keep memory bounded across long-running processes by dropping prior days.
+            if len(self._emitted_keys) >= 10_000:
+                self._emitted_keys = {
+                    item for item in self._emitted_keys if item[1] == day_key
+                }
+            self._emitted_keys.add(dedup_key)
+
+        alert = DailyBudgetAlert(
+            organization_id=str(organization_id),
+            day=day_key,
+            counted_cost_usd=counted_cost_usd,
+            daily_limit_usd=daily_limit_usd,
+            threshold_ratio=self.threshold_ratio,
+            emitted_at=timestamp,
+        )
+        logger.warning(
+            "daily_budget_threshold_alert",
+            organization_id=alert.organization_id,
+            day=alert.day,
+            counted_cost_usd=str(alert.counted_cost_usd),
+            daily_limit_usd=str(alert.daily_limit_usd),
+            threshold_ratio=str(alert.threshold_ratio),
+        )
+        if self._sink is not None:
+            self._sink(alert)
+        return alert
+
+    def was_emitted(self, organization_id: str, day: str) -> bool:
+        with self._lock:
+            return (str(organization_id), day) in self._emitted_keys
+
+    def reset(self) -> None:
+        with self._lock:
+            self._emitted_keys.clear()
+
+
+_DEFAULT_DAILY_BUDGET_ALERT_TRACKER = DailyBudgetAlertTracker()
+
+
+def get_daily_budget_alert_tracker() -> DailyBudgetAlertTracker:
+    return _DEFAULT_DAILY_BUDGET_ALERT_TRACKER
+
+
 @dataclass(frozen=True)
 class CallReservation:
     tokens: int
@@ -113,10 +274,22 @@ def estimate_prompt_tokens(prompt: str) -> int:
 class BudgetLedger:
     """Counts spend against one budget. Methods never await, so each is atomic."""
 
-    def __init__(self, budget: ExecutionBudget) -> None:
+    def __init__(
+        self,
+        budget: ExecutionBudget,
+        *,
+        daily_limit_usd: Decimal | None = None,
+        initial_daily_spend: DailySpendSnapshot | None = None,
+        organization_id: str | None = None,
+        alert_tracker: DailyBudgetAlertTracker | None = None,
+    ) -> None:
         self._max_cost = budget.max_cost_usd
         self._max_tokens = budget.max_total_tokens
         self._max_tools = budget.max_tool_invocations
+        self._daily_limit_usd = daily_limit_usd
+        self._initial_daily_spend = initial_daily_spend or DailySpendSnapshot()
+        self._organization_id = organization_id
+        self._alert_tracker = alert_tracker
         self.tokens_used = 0
         self.cost_used = Decimal(0)
         self.tool_invocations = 0
@@ -124,9 +297,45 @@ class BudgetLedger:
         self.exceeded: BudgetExceededError | None = None
         self._reserved_tokens = 0
         self._reserved_cost = Decimal(0)
+        self._unknown_reserved_cost = Decimal(0)
         self._open: set[str] = set()
         self._max_call_cost = Decimal(0)
         self._cost_unverified = False
+
+    @property
+    def unknown_cost_usd(self) -> Decimal:
+        return self._unknown_reserved_cost
+
+    @property
+    def daily_counted_cost_usd(self) -> Decimal:
+        return (
+            self._initial_daily_spend.counted_cost_usd
+            + self.cost_used
+            + self._unknown_reserved_cost
+            + self._reserved_cost
+        )
+
+    def _current_daily_snapshot(self) -> DailySpendSnapshot:
+        return DailySpendSnapshot(
+            known_cost_usd=self._initial_daily_spend.known_cost_usd + self.cost_used,
+            unknown_cost_usd=(
+                self._initial_daily_spend.unknown_cost_usd + self._unknown_reserved_cost
+            ),
+            open_cost_usd=self._initial_daily_spend.open_cost_usd + self._reserved_cost,
+        )
+
+    def _maybe_emit_daily_alert(self) -> None:
+        if self._daily_limit_usd is None or not self._organization_id:
+            return
+        from src.core.config import settings
+
+        tracker = self._alert_tracker or get_daily_budget_alert_tracker()
+        tracker.maybe_emit(
+            organization_id=self._organization_id,
+            counted_cost_usd=self.daily_counted_cost_usd,
+            daily_limit_usd=self._daily_limit_usd,
+            enabled=settings.COST_ENABLE_BUDGET_ALERTS,
+        )
 
     def usage_payload(self) -> dict[str, Any]:
         return {
@@ -174,10 +383,22 @@ class BudgetLedger:
                 used=self.cost_used,
                 requested=held_cost,
             )
+        if self._daily_limit_usd is not None:
+            try:
+                check_daily_spend_cap(
+                    self._current_daily_snapshot(),
+                    daily_limit_usd=self._daily_limit_usd,
+                    requested_cost_usd=call_cost,
+                )
+            except DailySpendCapExceededError as error:
+                if self.exceeded is None:
+                    self.exceeded = error
+                raise
         self._reserved_tokens += estimated_tokens
         self._reserved_cost += call_cost
         reservation = CallReservation(tokens=estimated_tokens, cost=call_cost)
         self._open.add(reservation.call_id)
+        self._maybe_emit_daily_alert()
         return reservation
 
     def release(self, reservation: CallReservation) -> None:
@@ -203,6 +424,7 @@ class BudgetLedger:
             usage = None
         if usage is None:
             self.tokens_used += reservation.tokens
+            self._unknown_reserved_cost += reservation.cost
             self.unknown_usage_calls += 1
             # ponytail: one unknown-usage call (including a timeout or
             # cancellation) stops all later calls; a per-call price bound
@@ -212,6 +434,7 @@ class BudgetLedger:
             self.tokens_used += usage.total_tokens
             self.cost_used += usage.cost_usd
             self._max_call_cost = max(self._max_call_cost, usage.cost_usd)
+        self._maybe_emit_daily_alert()
         if self.tokens_used > self._max_tokens:
             self._exceeded(
                 BudgetDimension.TOKENS,
