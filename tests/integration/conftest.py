@@ -21,8 +21,6 @@ from httpx_ws.transport import ASGIWebSocketTransport
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 from testcontainers.compose import DockerCompose
-from testcontainers.postgres import PostgresContainer
-from testcontainers.redis import RedisContainer
 
 from src.api.main import app
 from src.api.services.direct_execution_service import (
@@ -41,8 +39,19 @@ from src.models.db.research_result import ResearchResult  # noqa: F401
 from src.models.db.session import SessionDep
 from src.models.db.user import User
 from src.models.db.workflow_checkpoint import WorkflowCheckpoint  # noqa: F401
+from tests.integration.container_lifecycle import (
+    managed_postgres_container,
+    managed_redis_container,
+    sweep_session_containers,
+)
 
 fake = Faker()
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Remove any testcontainers leaked by this pytest process's own session."""
+    del session, exitstatus
+    sweep_session_containers()
 
 
 class IntegrationTestConfig:
@@ -83,34 +92,32 @@ def docker_compose(docker_compose_file):
         compose_file_name=os.path.basename(docker_compose_file),
         pull=True,
     )
-    compose.start()
-    compose.wait_for("postgres")
-    compose.wait_for("redis")
-    yield compose
-    compose.stop()
+    try:
+        compose.start()
+        compose.wait_for("postgres")
+        compose.wait_for("redis")
+        yield compose
+    finally:
+        compose.stop()
 
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def postgres_container():
     """Start PostgreSQL container for integration tests."""
-    container = PostgresContainer(
+    with managed_postgres_container(
         image="postgres:16-alpine",
         username=IntegrationTestConfig.TEST_DB_USER,
         password=IntegrationTestConfig.TEST_DB_PASSWORD,
         dbname=IntegrationTestConfig.TEST_DB_NAME,
-    )
-    container.start()
-    yield container
-    container.stop()
+    ) as container:
+        yield container
 
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def redis_container():
     """Start Redis container for integration tests."""
-    container = RedisContainer(image="redis:7-alpine")
-    container.start()
-    yield container
-    container.stop()
+    with managed_redis_container(image="redis:7-alpine") as container:
+        yield container
 
 
 @pytest_asyncio.fixture

@@ -58,6 +58,7 @@ from src.core.contracts import Evidence, ProducerKind, TrustClassification
 from src.models.db.base import Base
 from src.repositories.evidence_repository import EvidenceRepository
 from src.repositories.tenant_scope import TenantMismatchError
+from tests.integration.container_lifecycle import managed_postgres_container
 from tests.integration.wave4_helpers import seed_artifact, seed_run_task_attempt
 
 pytestmark = [pytest.mark.integration]
@@ -78,15 +79,13 @@ pytestmark = [pytest.mark.integration]
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
 async def _postgres() -> AsyncGenerator[PostgresContainer, None]:
-    container = PostgresContainer(
+    with managed_postgres_container(
         image="postgres:16-alpine",
         username="test_user",
         password="test_password",
         dbname="test_research_db",
-    )
-    container.start()
-    yield container
-    container.stop()
+    ) as container:
+        yield container
 
 
 @pytest_asyncio.fixture

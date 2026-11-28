@@ -25,6 +25,7 @@ from src.services.document_jobs import (
     admit,
     run_job,
 )
+from tests.integration.container_lifecycle import managed_postgres_container
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
@@ -35,7 +36,7 @@ USERS = {ORG: uuid.uuid4(), OTHER_ORG: uuid.uuid4()}
 
 @pytest.fixture(name="server", scope="module")
 def server_fixture() -> Iterator[PostgresContainer]:
-    with PostgresContainer(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="postgres:16-alpine") as container:
         yield container
 
 

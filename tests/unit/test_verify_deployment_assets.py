@@ -141,6 +141,45 @@ MUTATIONS = {
         lambda d: d["spec"]["template"]["spec"]["containers"][0].pop("resources"),
         "lacks resource requests and limits",
     ),
+    "ephemeral snapshot volume": (
+        "Deployment",
+        lambda d: (
+            d["spec"]["template"]["spec"]["volumes"][-1].clear()
+            or d["spec"]["template"]["spec"]["volumes"][-1].update(
+                name="source-snapshots", emptyDir={}
+            )
+        ),
+        "must be a PersistentVolumeClaim",
+    ),
+    "ephemeral snapshot configmap path": (
+        "ConfigMap",
+        lambda d: d["data"].update(SOURCE_SNAPSHOT_DIR="/tmp"),
+        "must be a non-ephemeral absolute path",
+    ),
+    "ephemeral snapshot tmp subpath": (
+        "ConfigMap",
+        lambda d: d["data"].update(SOURCE_SNAPSHOT_DIR="/tmp/foo"),
+        "must be a non-ephemeral absolute path",
+    ),
+    "ephemeral snapshot var-tmp subpath": (
+        "ConfigMap",
+        lambda d: d["data"].update(SOURCE_SNAPSHOT_DIR="/var/tmp/cerebro"),
+        "must be a non-ephemeral absolute path",
+    ),
+    "read-only snapshot volumeMount": (
+        "Deployment",
+        lambda d: next(
+            m
+            for m in d["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+            if m["name"] == "source-snapshots"
+        ).update(readOnly=True),
+        "must not be readOnly",
+    ),
+    "missing SOURCE_SNAPSHOT_DIR": (
+        "ConfigMap",
+        lambda d: d["data"].pop("SOURCE_SNAPSHOT_DIR", None),
+        "missing SOURCE_SNAPSHOT_DIR",
+    ),
 }
 
 

@@ -14,6 +14,7 @@ from src.models.db.base import Base
 from src.models.db.uploaded_document import UsageLedger
 from src.models.db.user import User
 from src.repositories.uploaded_document_repository import UsageLedgerRepository
+from tests.integration.container_lifecycle import managed_postgres_container
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
@@ -22,7 +23,7 @@ ORG, USER = uuid.uuid4(), uuid.uuid4()
 
 @pytest.fixture(name="server", scope="module")
 def server_fixture() -> Iterator[PostgresContainer]:
-    with PostgresContainer(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="postgres:16-alpine") as container:
         yield container
 
 

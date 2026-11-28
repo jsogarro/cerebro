@@ -46,6 +46,7 @@ from src.models.db.session import tenant_session
 from src.models.execution_authority import ExecutionAuthorityReference
 from src.repositories.execution_authority_repository import ExecutionAuthorityRepository
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+from tests.integration.container_lifecycle import managed_postgres_container
 from tests.integration.crash_fixtures import (
     _RoutingDecisionStub,
     make_binding,
@@ -126,7 +127,7 @@ def _apply_roles(url: str) -> None:
 
 @pytest.fixture(name="pg_server", scope="module")
 def pg_server_fixture() -> Iterator[PostgresContainer]:
-    with PostgresContainer(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="postgres:16-alpine") as container:
         yield container
 
 

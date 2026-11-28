@@ -5,6 +5,7 @@ Main FastAPI application for Research Platform.
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 from typing import cast
 
 from fastapi import FastAPI, HTTPException, Request
@@ -59,6 +60,7 @@ from src.api.routes import (
 from src.api.services.event_publisher import event_publisher
 from src.api.services.workflow_catalog import get_workflow_catalog
 from src.api.websocket.connection_manager import websocket_manager
+from src.core.acquisition.snapshots import verify_snapshot_storage
 from src.core.config import settings
 from src.core.observability import configure_logging
 from src.core.process_hardening import make_non_dumpable
@@ -161,6 +163,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Startup
     logger.info("Starting Research Platform API", environment=settings.ENVIRONMENT)
     require_document_key(settings)
+    verify_snapshot_storage(
+        Path(settings.SOURCE_SNAPSHOT_DIR),
+        require_existing=settings.ENVIRONMENT == "production",
+        forbid_temp=settings.ENVIRONMENT == "production",
+    )
     # An invalid enabled catalogue entry must stop startup, not the first request.
     workflow_catalog = get_workflow_catalog()
 

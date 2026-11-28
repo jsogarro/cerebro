@@ -17,6 +17,8 @@ from src.core.acquisition.snapshots import (
     FilesystemSnapshotStore,
     SnapshotIntegrityError,
     SnapshotNotFoundError,
+    SnapshotStorageUnavailableError,
+    verify_snapshot_storage,
 )
 from src.core.contracts.redaction import snapshot_digest
 
@@ -129,3 +131,35 @@ class TestRefusals:
         # evidence rather than a failed acquisition.
         with pytest.raises(ValueError, match="empty"):
             store.put(b"")
+
+
+class TestStorageDurabilityChecks:
+    def test_missing_directory_fails_when_require_existing_is_true(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(SnapshotStorageUnavailableError, match="does not exist"):
+            verify_snapshot_storage(tmp_path / "missing", require_existing=True)
+
+    def test_temp_directory_fails_when_forbid_temp_is_true(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(SnapshotStorageUnavailableError, match="temporary storage"):
+            verify_snapshot_storage(tmp_path, forbid_temp=True)
+
+    def test_read_only_directory_fails_writability_probe(self, tmp_path: Path) -> None:
+        readonly = tmp_path / "readonly"
+        readonly.mkdir()
+        readonly.chmod(0o555)
+        try:
+            with pytest.raises(SnapshotStorageUnavailableError, match="not writable"):
+                verify_snapshot_storage(readonly, require_existing=True)
+        finally:
+            readonly.chmod(0o755)
+
+    def test_verify_ready_confirms_existing_snapshot_bytes(
+        self, tmp_path: Path
+    ) -> None:
+        root = tmp_path / "durable"
+        uri = FilesystemSnapshotStore(root=root).put(CONTENT)
+        restarted = FilesystemSnapshotStore(root=root)
+        restarted.verify_ready(require_existing=True, expected_uris=[uri])

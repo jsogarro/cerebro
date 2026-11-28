@@ -31,6 +31,7 @@ them.
 
 import os
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Protocol, final, runtime_checkable
 from urllib.parse import unquote, urlparse
@@ -41,11 +42,72 @@ __all__ = [
     "FilesystemSnapshotStore",
     "SnapshotIntegrityError",
     "SnapshotNotFoundError",
+    "SnapshotStorageUnavailableError",
     "SnapshotStore",
+    "verify_snapshot_storage",
 ]
 
 _READ_ONLY = 0o444
 _DIRECTORY = 0o755
+
+
+class SnapshotStorageUnavailableError(RuntimeError):
+    """Raised when snapshot storage is missing, ephemeral in production, or unwritable."""
+
+
+def _is_temp_path(resolved: Path) -> bool:
+    temp_roots = {
+        Path("/tmp").resolve(),  # nosec B108 - checking to forbid ephemeral temp storage
+        Path("/var/tmp").resolve(),  # nosec B108
+        Path(tempfile.gettempdir()).resolve(),
+    }
+    return any(
+        resolved == temp_root or resolved.is_relative_to(temp_root)
+        for temp_root in temp_roots
+    )
+
+
+def verify_snapshot_storage(
+    root: Path,
+    *,
+    require_existing: bool = False,
+    forbid_temp: bool = False,
+) -> Path:
+    """Verify ``root`` is a readable, writable, non-ephemeral snapshot directory."""
+    resolved = Path(root).expanduser().resolve()
+    if forbid_temp and _is_temp_path(resolved):
+        raise SnapshotStorageUnavailableError(
+            f"snapshot storage {resolved} points to temporary storage; "
+            "mount a persistent volume for SOURCE_SNAPSHOT_DIR"
+        )
+    if require_existing:
+        if not resolved.exists() or not resolved.is_dir():
+            raise SnapshotStorageUnavailableError(
+                f"snapshot storage directory {resolved} does not exist"
+            )
+    else:
+        try:
+            resolved.mkdir(parents=True, exist_ok=True, mode=_DIRECTORY)
+        except OSError as error:
+            raise SnapshotStorageUnavailableError(
+                f"snapshot storage directory {resolved} cannot be created: {error}"
+            ) from error
+        if not resolved.is_dir():
+            raise SnapshotStorageUnavailableError(
+                f"snapshot storage path {resolved} is not a directory"
+            )
+
+    try:
+        os.listdir(resolved)
+        with tempfile.NamedTemporaryFile(
+            dir=resolved, prefix=".probe-", delete=True
+        ) as probe:
+            probe.flush()
+    except OSError as error:
+        raise SnapshotStorageUnavailableError(
+            f"snapshot storage directory {resolved} is not writable: {error}"
+        ) from error
+    return resolved
 
 
 class SnapshotIntegrityError(ValueError):
@@ -93,6 +155,22 @@ class FilesystemSnapshotStore:
     @property
     def root(self) -> Path:
         return self._root
+
+    def verify_ready(
+        self,
+        *,
+        require_existing: bool = False,
+        forbid_temp: bool = False,
+        expected_uris: Iterable[str] = (),
+    ) -> None:
+        """Verify storage writability and optional expected snapshot URIs."""
+        verify_snapshot_storage(
+            self._root,
+            require_existing=require_existing,
+            forbid_temp=forbid_temp,
+        )
+        for uri in expected_uris:
+            self.get(uri)
 
     def put(self, data: bytes) -> str:
         """Store ``data`` under its own digest and return its ``storage_uri``.
