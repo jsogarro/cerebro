@@ -15,6 +15,7 @@ admission time and deserialized back out of it on resolve, keyed by the
 import hashlib
 import json
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import select
@@ -128,6 +129,21 @@ class RunConfigSnapshotRepository:
             )
         result = await self.session.execute(query)
         return result.scalar_one_or_none()
+
+    async def get_by_runs(
+        self, run_ids: Sequence[str], *, organization_id: OrganizationId
+    ) -> dict[str, AgentRunConfigSnapshot]:
+        """Fetch snapshots for a batch of runs scoped to one organization."""
+        if not run_ids:
+            return {}
+        normalized_organization_id = normalize_organization_id(organization_id)
+        result = await self.session.execute(
+            select(AgentRunConfigSnapshot).where(
+                AgentRunConfigSnapshot.organization_id == normalized_organization_id,
+                AgentRunConfigSnapshot.run_id.in_(run_ids),
+            )
+        )
+        return {row.run_id: row for row in result.scalars().all()}
 
     async def find_by_authority(
         self,

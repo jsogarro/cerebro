@@ -252,8 +252,9 @@ async def test_unavailable_store_fails_the_delivery_not_the_relay(
 
 @pytest.mark.asyncio
 async def test_missing_row_reads_not_attempted_when_dispatch_is_off(
-    factory: async_sessionmaker[AsyncSession],
+    factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(settings, "EVALUATION_DISPATCH_ENABLED", False)
     await _seed(factory, run_id="e-off", destinations=("redis",))
     await _relay(factory, {}).run_once()
     async with factory() as session:

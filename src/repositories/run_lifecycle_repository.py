@@ -339,6 +339,35 @@ class RunLifecycleRepository:
         )
         return dict(rows.all())
 
+    async def find_latest_run_ids_for_project(
+        self,
+        project_id: str,
+        *,
+        organization_id: uuid.UUID | str,
+        execution_id: str | None = None,
+        limit: int = 10,
+    ) -> list[str]:
+        """Return recent tenant-scoped run IDs linked to a project, newest first."""
+        predicates = [AgentRunTask.input["project_id"].as_string() == project_id]
+        if execution_id:
+            predicates.append(AgentRunTask.task_key == execution_id)
+        query = scope_to_organization(
+            select(AgentRunTask.run_id)
+            .where(or_(*predicates))
+            .order_by(AgentRunTask.created_at.desc(), AgentRunTask.id.desc())
+            .limit(max(limit, 1)),
+            AgentRunTask.organization_id,
+            normalize_organization_id(organization_id),
+        )
+        rows = (await self.session.execute(query)).scalars().all()
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for run_id in rows:
+            if run_id not in seen:
+                seen.add(run_id)
+                ordered.append(run_id)
+        return ordered
+
     async def get_attempts_for_run(
         self,
         run_id: str,
@@ -875,6 +904,11 @@ class ResearchRunJournalOwner:
     async def lock(
         self, session: AsyncSession, organization_id: uuid.UUID
     ) -> OwnerBudget:
+        now_expr: Any = (
+            func.clock_timestamp()
+            if session.get_bind().dialect.name == "postgresql"
+            else datetime.now(UTC)
+        )
         row = (
             await session.execute(
                 select(
@@ -882,7 +916,7 @@ class ResearchRunJournalOwner:
                     (
                         AgentRun.status.notin_(_TERMINAL_RUN_VALUES)
                         & AgentRun.lease_expires_at.is_not(None)
-                        & (AgentRun.lease_expires_at > func.clock_timestamp())
+                        & (AgentRun.lease_expires_at > now_expr)
                     ).label("live"),
                 )
                 .where(

@@ -5,13 +5,14 @@ failing on the assertion that checks the missing feature.
 """
 
 import asyncio
+import json
+import uuid
 
 import pytest
 
 from tests.e2e.journeys.harness import (
     create_project,
     openapi,
-    require_operation,
     seed_run_with_evidence,
 )
 
@@ -97,10 +98,46 @@ async def test_workflow_catalogue_is_served(client, new_account):
     assert workflow["supports_dry_run"] is True
 
 
-@_missing("P08", "POST /api/v1/runs missing (start a dry run)")
-async def test_dry_run_can_be_started(client, new_account):
-    await require_operation(client, await new_account("alice"), "POST", "/api/v1/runs")
-    pytest.fail("runs landed: start a dry run and assert the run row records dry_run")
+async def test_dry_run_can_be_started(client, db, new_account):
+    alice = await new_account("alice")
+    idem_key = f"j1-dry-run-{uuid.uuid4().hex[:12]}"
+    payload = {
+        "workflow_id": "research.single-worker",
+        "objective": "Summarize recent literature on sleep and memory",
+        "dry_run": True,
+    }
+    headers = {**alice.headers, "Idempotency-Key": idem_key}
+
+    response = await client.post("/api/v1/runs", headers=headers, json=payload)
+    assert response.status_code == 201, response.text
+    body = response.json()
+    run_id = body["run_id"]
+    assert body["workflow_id"] == "research.single-worker"
+    assert body["dry_run"] is True
+    assert body["replayed"] is False
+    assert body["correlation_id"]
+
+    row = await db.fetchrow(
+        """SELECT organization_id::text, workflow_definition_id, requested_by
+           FROM agent_runs WHERE run_id = $1""",
+        run_id,
+    )
+    assert row is not None, "POST /api/v1/runs did not persist an agent_runs row"
+    assert row["organization_id"] == alice.org_id
+    assert row["workflow_definition_id"] == "research.single-worker"
+    assert row["requested_by"] == alice.user_id
+
+    snap_config = await db.fetchval(
+        "SELECT configuration FROM agent_run_config_snapshots WHERE run_id = $1",
+        run_id,
+    )
+    config = json.loads(snap_config) if isinstance(snap_config, str) else snap_config
+    assert config["launch"]["dry_run"] is True
+
+    replay = await client.post("/api/v1/runs", headers=headers, json=payload)
+    assert replay.status_code == 201, replay.text
+    assert replay.json()["run_id"] == run_id
+    assert replay.json()["replayed"] is True
 
 
 async def test_run_evidence_lists_stored_evidence_metadata(client, db, new_account):

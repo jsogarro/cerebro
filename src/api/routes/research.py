@@ -21,7 +21,9 @@ from src.api.services.direct_execution_service import (
     get_application_direct_execution_service,
     get_direct_execution_service,
 )
+from src.api.services.execution_authority_resolver import tenant_owns_authority
 from src.api.services.launch_errors import raise_launch_http_error
+from src.api.services.run_read_service import RunReadService
 from src.api.services.workflow_catalog import DEFAULT_RESEARCH_WORKFLOW_ID
 from src.api.services.workflow_launch_service import (
     BudgetHint,
@@ -1025,16 +1027,55 @@ async def get_research_results(
             "results": annotate_legacy_results(jsonable_encoder(db_project.results)),
         }
 
-    # Fall back to in-memory execution results
-    execution_service = _resolved_execution_service(execution_service)
-    for execution in execution_service.active_executions.values():
-        if execution.project_id == str(project_id) and execution.status == "completed":
-            return {
-                "project_id": str(project_id),
-                "results": execution.agent_results or execution.final_output or {},
-                "quality_scores": execution.quality_scores,
-                "execution_time_seconds": execution.execution_time_seconds,
-            }
+    # Prefer the durable persisted ``research_report`` artifact so results survive
+    # API restarts when process memory is empty.
+    session = getattr(repo, "session", None)
+    if session is not None:
+        try:
+            UUID(tenant_context.organization_id)
+        except (ValueError, TypeError):
+            pass
+        else:
+            project_meta = getattr(db_project, "project_metadata", None)
+            linked_run_id = (
+                project_meta.get("run_id") if isinstance(project_meta, dict) else None
+            )
+            durable_report = await RunReadService(
+                session, tenant_context.organization_id
+            ).latest_research_report_for_project(
+                str(project_id),
+                run_id=linked_run_id if isinstance(linked_run_id, str) else None,
+                execution_id=getattr(db_project, "workflow_id", None),
+            )
+            if durable_report is not None:
+                return {
+                    "project_id": str(project_id),
+                    "run_id": durable_report["run_id"],
+                    "artifact_id": durable_report["artifact_id"],
+                    "content_sha256": durable_report["content_sha256"],
+                    "results": durable_report["results"],
+                }
+
+    # Fall back to in-memory execution results for non-durable / pre-artifact runs.
+    if execution_service is not None:
+        execution_service = _resolved_execution_service(execution_service)
+        for execution in execution_service.active_executions.values():
+            if (
+                execution.project_id == str(project_id)
+                and execution.status == "completed"
+                and (
+                    execution.organization_id is None
+                    or tenant_owns_authority(
+                        execution.organization_id, tenant_context.organization_id
+                    )
+                )
+            ):
+                return {
+                    "project_id": str(project_id),
+                    "results": execution.agent_results or execution.final_output or {},
+                    "quality_scores": execution.quality_scores,
+                    "execution_time_seconds": execution.execution_time_seconds,
+                }
 
     raise HTTPException(
         status_code=http_status.HTTP_404_NOT_FOUND,
