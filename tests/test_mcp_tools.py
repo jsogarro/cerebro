@@ -395,12 +395,23 @@ class TestStatisticsTool:
         tool = StatisticsTool()
 
         result = await tool.execute(
-            operation="correlation", x=[1, 2, 3, 4, 5], y=[2, 4, 6, 8, 10]
+            operation="correlation",
+            x=list(range(1, 11)),
+            y=[i * 2 for i in range(1, 11)],
         )
 
         assert result["success"]
         assert "correlation" in result
+        assert result["n"] == 10
         assert result["correlation"] > 0.99  # Perfect correlation
+
+        too_short = await tool.execute(
+            operation="correlation",
+            x=list(range(1, 10)),
+            y=[i * 2 for i in range(1, 10)],
+        )
+        assert too_short["success"] is False
+        assert "10" in too_short["error"]
 
     @pytest.mark.asyncio
     async def test_generate_plot(self):

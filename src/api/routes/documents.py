@@ -4,6 +4,7 @@ No route returns document text. Every read is scoped to the caller's
 organization and user; a miss is always 404.
 """
 
+import asyncio
 import json
 import uuid
 from typing import Annotated, Any, Literal
@@ -23,7 +24,11 @@ from src.core.acquisition.tabular import (
 )
 from src.core.config import settings
 from src.core.memory_encryption import MemoryEncryption
-from src.mcp.tools.statistics_tool import CORRELATION_DISCLAIMER, MIN_CORRELATION_N
+from src.mcp.tools.statistics_tool import (
+    CORRELATION_DISCLAIMER,
+    MAX_CORRELATION_COLUMNS,
+    MIN_CORRELATION_N,
+)
 from src.middleware.tenant_context import (
     TenantContext,
     get_tenant_context,
@@ -415,9 +420,19 @@ async def correlate_document_table(
     )
     if extracted is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    # Release the pooled DB connection before CPU-bound parsing and correlation.
+    await session.rollback()
+
+    if body.columns is not None:
+        if len(set(body.columns)) != len(body.columns):
+            raise _error(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid_columns")
+        if len(body.columns) > MAX_CORRELATION_COLUMNS:
+            raise _error(status.HTTP_422_UNPROCESSABLE_CONTENT, "too_many_columns")
 
     try:
-        datasets = extract_tabular_from_document(extracted.text, meta.media_type)
+        datasets = await asyncio.to_thread(
+            extract_tabular_from_document, extracted.text, meta.media_type
+        )
     except TabularExtractionError as error:
         raise _error(status.HTTP_422_UNPROCESSABLE_CONTENT, error.code) from None
 
@@ -438,17 +453,8 @@ async def correlate_document_table(
         raise _error(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "insufficient_numeric_columns"
         )
-
-    for idx_a in range(len(selected_cols)):
-        for idx_b in range(idx_a + 1, len(selected_cols)):
-            paired_x, _, _ = dataset.aligned_pair(
-                selected_cols[idx_a], selected_cols[idx_b]
-            )
-            if len(paired_x) < MIN_CORRELATION_N:
-                raise _error(
-                    status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    "insufficient_sample_size",
-                )
+    if len(selected_cols) > MAX_CORRELATION_COLUMNS:
+        raise _error(status.HTTP_422_UNPROCESSABLE_CONTENT, "too_many_columns")
 
     agent = ComparativeAnalysisAgent(
         config={"mcp_integration": MCPIntegration(enable_fallback=False)}
@@ -466,8 +472,12 @@ async def correlate_document_table(
         code = (
             "constant_series"
             if "constant" in msg
+            else "too_many_columns"
+            if "at most" in msg
+            else "invalid_columns"
+            if "duplicate" in msg
             else "insufficient_sample_size"
-            if "at least" in msg
+            if "paired observations" in msg
             else "correlation_failed"
         )
         raise _error(status.HTTP_422_UNPROCESSABLE_CONTENT, code) from None

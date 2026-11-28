@@ -24,6 +24,7 @@ from src.core.acquisition.tabular import TabularDataset
 from src.core.constants import LONG_TERM_CACHE_TTL
 from src.mcp.tools.statistics_tool import (
     CORRELATION_DISCLAIMER,
+    MAX_CORRELATION_COLUMNS,
     MIN_CORRELATION_N,
     SUPPORTED_CORRELATION_METHODS,
     format_correlation_narrative,
@@ -539,6 +540,13 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
                 )
         if len(criteria) < 2:
             return None
+        if len(set(criteria)) != len(criteria):
+            raise ValueError("Duplicate criteria are not allowed for correlation")
+        if len(criteria) > MAX_CORRELATION_COLUMNS:
+            raise ValueError(
+                f"At most {MAX_CORRELATION_COLUMNS} criteria may be correlated "
+                f"per request, got {len(criteria)}"
+            )
         missing = [c for c in criteria if c not in comparison_data]
         if missing:
             raise ValueError(f"comparison_data has no series for criteria {missing}")
@@ -578,20 +586,18 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
             if columns is not None
             else list(dataset.numeric_series.keys())
         )
+        if len(set(selected_cols)) != len(selected_cols):
+            raise ValueError("Duplicate column names are not allowed for correlation")
         if len(selected_cols) < 2:
             raise ValueError(
                 "Tabular correlation requires at least two numeric columns"
             )
+        if len(selected_cols) > MAX_CORRELATION_COLUMNS:
+            raise ValueError(
+                f"At most {MAX_CORRELATION_COLUMNS} columns may be correlated "
+                f"per request, got {len(selected_cols)}"
+            )
         series_map = dataset.as_series_map(selected_cols)
-        for idx_a in range(len(selected_cols)):
-            for idx_b in range(idx_a + 1, len(selected_cols)):
-                col_a, col_b = selected_cols[idx_a], selected_cols[idx_b]
-                paired_x, _, _ = dataset.aligned_pair(col_a, col_b)
-                if len(paired_x) < MIN_CORRELATION_N:
-                    raise ValueError(
-                        f"Pair ({col_a!r}, {col_b!r}) has {len(paired_x)} paired "
-                        f"observations; correlation requires at least {MIN_CORRELATION_N}"
-                    )
 
         integration = self.mcp_integration or MCPIntegration(enable_fallback=False)
         result = await integration.analyze_statistics(

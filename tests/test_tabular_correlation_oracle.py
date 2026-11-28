@@ -563,3 +563,167 @@ async def test_constant_series_unknown_columns_and_non_tabular_docs_are_refused(
     )
     assert res_txt.status_code == 422
     assert res_txt.json()["error"]["code"] == "unsupported_tabular_media_type"
+
+
+@pytest.mark.asyncio
+async def test_xy_and_series_paths_enforce_min_n_and_alpha_bounds() -> None:
+    tool = StatisticsTool()
+    nine_x = list(range(1, 10))
+    nine_y = [i * 2 for i in range(1, 10)]
+
+    # Default min_n=10 must refuse n=9 on the legacy x/y path and through MCPIntegration.
+    xy_nine = await tool.execute(operation="correlation", x=nine_x, y=nine_y)
+    assert xy_nine["success"] is False
+    assert "10" in xy_nine["error"]
+
+    integration = MCPIntegration(enable_fallback=False)
+    mcp_nine = await integration.analyze_statistics(
+        operation="correlation", x=nine_x, y=nine_y
+    )
+    assert mcp_nine["success"] is False
+
+    # Caller-supplied min_n < 10 must be refused on both x/y and series paths.
+    low_min_xy = await tool.execute(
+        operation="correlation", x=[1, 2, 3], y=[2, 4, 6], min_n=2
+    )
+    assert low_min_xy["success"] is False
+    assert "10" in low_min_xy["error"]
+
+    ten_x = list(range(1, 11))
+    ten_y = [i * 2 for i in range(1, 11)]
+    low_min_series = await tool.execute(
+        operation="correlation", series={"a": ten_x, "b": ten_y}, min_n=5
+    )
+    assert low_min_series["success"] is False
+    assert "10" in low_min_series["error"]
+
+    # Invalid alpha must be refused on both x/y and series paths.
+    for bad_alpha in (0.0, -0.1, 1.0, 2.0, float("nan")):
+        bad_xy = await tool.execute(
+            operation="correlation", x=ten_x, y=ten_y, alpha=bad_alpha
+        )
+        assert bad_xy["success"] is False
+        assert "alpha" in bad_xy["error"].lower()
+
+        bad_series = await tool.execute(
+            operation="correlation",
+            series={"a": ten_x, "b": ten_y},
+            alpha=bad_alpha,
+        )
+        assert bad_series["success"] is False
+        assert "alpha" in bad_series["error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_columns_are_rejected_with_invalid_columns_not_deduped(
+    client: httpx.AsyncClient,
+) -> None:
+    upload = await client.post(
+        "/api/v1/documents",
+        files={"file": ("metrics.csv", _oracle_csv_bytes(), "text/csv")},
+    )
+    assert upload.status_code == 201
+    doc_id = upload.json()["id"]
+
+    dup_pair = await client.post(
+        f"/api/v1/documents/{doc_id}/correlations",
+        json={"columns": ["x", "x"]},
+    )
+    assert dup_pair.status_code == 422
+    assert dup_pair.json()["error"]["code"] == "invalid_columns"
+
+    dup_triple = await client.post(
+        f"/api/v1/documents/{doc_id}/correlations",
+        json={"columns": ["x", "x", "y_exp"]},
+    )
+    assert dup_triple.status_code == 422
+    assert dup_triple.json()["error"]["code"] == "invalid_columns"
+
+    from src.core.acquisition.tabular import parse_csv_tabular
+
+    dataset = parse_csv_tabular(_oracle_csv_bytes().decode("utf-8"))
+    agent = ComparativeAnalysisAgent(
+        config={"mcp_integration": MCPIntegration(enable_fallback=False)}
+    )
+    for bad_cols in (["x", "x"], ["x", "x", "y_exp"]):
+        with pytest.raises(ValueError, match=r"(?i)duplicate"):
+            await agent.analyze_tabular_correlation(dataset, columns=bad_cols)
+
+
+@pytest.mark.asyncio
+async def test_correlation_bounds_columns_and_offloads_cpu_without_holding_db_connection(
+    client: httpx.AsyncClient,
+    factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from src.api.routes import documents as doc_routes
+    from src.mcp.tools import statistics_tool as stats_mod
+
+    # 30 numeric columns x 12 rows exceeds the per-request correlation column cap (25).
+    cols = [f"c{i}" for i in range(30)]
+    wide_lines = [",".join(cols)]
+    for r in range(1, 13):
+        wide_lines.append(",".join(str(r * (i + 1) + (r % 3)) for i in range(30)))
+    wide_csv = ("\n".join(wide_lines) + "\n").encode("utf-8")
+
+    upload = await client.post(
+        "/api/v1/documents",
+        files={"file": ("wide.csv", wide_csv, "text/csv")},
+    )
+    assert upload.status_code == 201
+    doc_id = upload.json()["id"]
+
+    too_many_all = await client.post(
+        f"/api/v1/documents/{doc_id}/correlations", json={}
+    )
+    assert too_many_all.status_code == 422
+    assert too_many_all.json()["error"]["code"] == "too_many_columns"
+
+    too_many_explicit = await client.post(
+        f"/api/v1/documents/{doc_id}/correlations",
+        json={"columns": cols[:26]},
+    )
+    assert too_many_explicit.status_code == 422
+    assert too_many_explicit.json()["error"]["code"] == "too_many_columns"
+
+    # Direct StatisticsTool also enforces MAX_CORRELATION_COLUMNS.
+    tool = StatisticsTool()
+    too_many_tool = await tool.execute(
+        operation="correlation",
+        series={f"c{i}": list(range(1, 12)) for i in range(26)},
+    )
+    assert too_many_tool["success"] is False
+
+    # Selecting a bounded subset succeeds, offloads parsing & correlation off the
+    # event-loop thread, and holds 0 checked-out DB connections while doing CPU work.
+    loop_thread = threading.get_ident()
+    pool = factory.kw["bind"].pool
+    extract_obs: list[tuple[int, int]] = []
+    corr_obs: list[tuple[int, int]] = []
+
+    real_extract = doc_routes.extract_tabular_from_document
+    real_corr = stats_mod.StatisticsTool._correlation_analysis
+
+    def spy_extract(*args: Any, **kwargs: Any) -> Any:
+        extract_obs.append((threading.get_ident(), pool.checkedout()))
+        return real_extract(*args, **kwargs)
+
+    def spy_corr(self: Any, *args: Any, **kwargs: Any) -> Any:
+        corr_obs.append((threading.get_ident(), pool.checkedout()))
+        return real_corr(self, *args, **kwargs)
+
+    monkeypatch.setattr(doc_routes, "extract_tabular_from_document", spy_extract)
+    monkeypatch.setattr(stats_mod.StatisticsTool, "_correlation_analysis", spy_corr)
+
+    ok = await client.post(
+        f"/api/v1/documents/{doc_id}/correlations",
+        json={"columns": ["c0", "c1", "c2"]},
+    )
+    assert ok.status_code == 200
+    assert len(ok.json()["pairs"]) == 3
+    assert extract_obs and extract_obs[0][0] != loop_thread
+    assert extract_obs[0][1] == 0
+    assert corr_obs and corr_obs[0][0] != loop_thread
+    assert corr_obs[0][1] == 0

@@ -6,6 +6,7 @@ Holm-Bonferroni multiple-testing correction and confidence intervals, and plots.
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
@@ -18,6 +19,10 @@ from structlog import get_logger
 logger = get_logger()
 
 MIN_CORRELATION_N: Final[int] = 10
+MAX_CORRELATION_COLUMNS: Final[int] = 25
+MAX_CORRELATION_PAIRS: Final[int] = (
+    MAX_CORRELATION_COLUMNS * (MAX_CORRELATION_COLUMNS - 1) // 2
+)
 CORRELATION_DISCLAIMER: Final[str] = "association, not causation"
 SUPPORTED_CORRELATION_METHODS: Final[frozenset[str]] = frozenset(
     {"spearman", "pearson"}
@@ -176,15 +181,21 @@ def compute_pairwise_correlations(
         raise ValueError("alpha must lie strictly between 0 and 1")
     if not 0.0 < confidence_level < 1.0:
         raise ValueError("confidence_level must lie strictly between 0 and 1")
-    if min_n < MIN_CORRELATION_N:
+    if isinstance(min_n, bool) or min_n < MIN_CORRELATION_N:
         raise ValueError(f"min_n must be at least {MIN_CORRELATION_N}")
 
     names = list(series.keys())
     if len(names) < 2:
         raise ValueError("At least two numeric series are required for correlation")
+    if len(names) > MAX_CORRELATION_COLUMNS:
+        raise ValueError(
+            f"At most {MAX_CORRELATION_COLUMNS} series may be correlated per request, "
+            f"got {len(names)}"
+        )
 
     raw_pairs: list[dict[str, Any]] = []
     raw_p_values: list[float] = []
+    only_arrays: tuple[np.ndarray, np.ndarray] | None = None
     for idx_a in range(len(names)):
         for idx_b in range(idx_a + 1, len(names)):
             x_name, y_name = names[idx_a], names[idx_b]
@@ -197,6 +208,8 @@ def compute_pairwise_correlations(
                     f"Pair ({x_name!r}, {y_name!r}) has {n} paired observations; "
                     f"correlation requires at least {min_n}"
                 )
+            if len(names) == 2:
+                only_arrays = (arr_x, arr_y)
             r_val, p_val, ci_low, ci_high, ci_method = _compute_single_pair(
                 arr_x, arr_y, method=method, confidence_level=confidence_level
             )
@@ -236,11 +249,9 @@ def compute_pairwise_correlations(
         "pairs": raw_pairs,
         "disclaimer": CORRELATION_DISCLAIMER,
     }
-    if len(raw_pairs) == 1:
+    if len(raw_pairs) == 1 and only_arrays is not None:
         only = raw_pairs[0]
-        arr_x, arr_y, _ = _aligned_finite_pair(
-            series[names[0]], series[names[1]], x_name=names[0], y_name=names[1]
-        )
+        arr_x, arr_y = only_arrays
         pearson_res = stats.pearsonr(arr_x, arr_y)
         spearman_res = stats.spearmanr(arr_x, arr_y)
         result.update(
@@ -279,7 +290,8 @@ class StatisticsTool:
         if operation == "t_test":
             return self._t_test(kwargs.get("group1", []), kwargs.get("group2", []))
         if operation == "correlation":
-            return self._correlation_analysis(
+            return await asyncio.to_thread(
+                self._correlation_analysis,
                 kwargs.get("x", []),
                 kwargs.get("y", []),
                 series=kwargs.get("series"),
@@ -355,8 +367,8 @@ class StatisticsTool:
         min_n: int | None = None,
     ) -> dict[str, Any]:
         """Perform Spearman (default) or Pearson correlation with CI and Holm correction."""
+        effective_min_n = MIN_CORRELATION_N if min_n is None else min_n
         if series is not None:
-            effective_min_n = MIN_CORRELATION_N if min_n is None else min_n
             try:
                 return compute_pairwise_correlations(
                     series,
@@ -375,88 +387,27 @@ class StatisticsTool:
             }
         if len(x) != len(y):
             return {"success": False, "error": "x and y must have same length"}
-        if method not in SUPPORTED_CORRELATION_METHODS:
-            return {
-                "success": False,
-                "error": f"Unsupported correlation method {method!r}",
-            }
-        if min_n is not None and len(x) < min_n:
-            return {
-                "success": False,
-                "error": f"Correlation requires at least {min_n} paired observations, got {len(x)}",
-            }
 
         try:
-            arr_x, arr_y, excluded = _aligned_finite_pair(x, y, x_name="x", y_name="y")
-            if min_n is not None and len(arr_x) < min_n:
-                return {
-                    "success": False,
-                    "error": (
-                        f"Correlation requires at least {min_n} finite paired "
-                        f"observations, got {len(arr_x)}"
-                    ),
-                }
-            r_val, p_val, ci_low, ci_high, ci_method = _compute_single_pair(
-                arr_x, arr_y, method=method, confidence_level=confidence_level
+            payload = compute_pairwise_correlations(
+                {"x": x, "y": y},
+                method=method,
+                alpha=alpha,
+                confidence_level=confidence_level,
+                min_n=effective_min_n,
             )
-            pearson_res = stats.pearsonr(arr_x, arr_y)
-            spearman_res = stats.spearmanr(arr_x, arr_y)
+            arr_x, arr_y, _ = _aligned_finite_pair(x, y, x_name="x", y_name="y")
             slope, intercept, r_value, reg_p, std_err = stats.linregress(arr_x, arr_y)
         except ValueError as error:
             return {"success": False, "error": str(error)}
 
-        p_adjusted = holm_bonferroni_adjust([p_val])[0]
-        interpretation = _interpret_correlation(r_val, method)
-        pair = {
-            "x_column": "x",
-            "y_column": "y",
-            "n": len(arr_x),
-            "excluded_pairs": excluded,
-            "method": method,
-            "r": r_val,
-            "p_value": p_val,
-            "p_adjusted": p_adjusted,
-            "ci_low": ci_low,
-            "ci_high": ci_high,
-            "confidence_level": confidence_level,
-            "ci_method": ci_method,
-            "alpha": alpha,
-            "significant": bool(p_adjusted < alpha),
-            "disclaimer": CORRELATION_DISCLAIMER,
-            "interpretation": interpretation,
+        payload["regression"] = {
+            "slope": float(slope),
+            "intercept": float(intercept),
+            "r_squared": float(r_value**2),
+            "p_value": float(reg_p),
+            "std_error": float(std_err),
         }
-        payload: dict[str, Any] = {
-            "success": True,
-            "method": method,
-            "correction": "holm_bonferroni",
-            "alpha": alpha,
-            "confidence_level": confidence_level,
-            "correlation": r_val,
-            "r": r_val,
-            "p_value": p_val,
-            "p_adjusted": p_adjusted,
-            "ci_low": ci_low,
-            "ci_high": ci_high,
-            "ci_method": ci_method,
-            "n": len(arr_x),
-            "significant": bool(p_adjusted < alpha),
-            "pearson_r": float(pearson_res.statistic),
-            "pearson_p": float(pearson_res.pvalue),
-            "spearman_r": float(spearman_res.statistic),
-            "spearman_p": float(spearman_res.pvalue),
-            "regression": {
-                "slope": float(slope),
-                "intercept": float(intercept),
-                "r_squared": float(r_value**2),
-                "p_value": float(reg_p),
-                "std_error": float(std_err),
-            },
-            "pair_count": 1,
-            "pairs": [pair],
-            "disclaimer": CORRELATION_DISCLAIMER,
-            "interpretation": interpretation,
-        }
-        payload["narrative"] = format_correlation_narrative(payload)
         return payload
 
     def _generate_plot(self, data: list[float], plot_type: str) -> dict[str, Any]:
