@@ -117,7 +117,7 @@ A report without a `run_id` keeps its project or caller citations as supplied an
 
 ## Unbacked web pages
 
-The web workbench's run form on the workflows page and the cancel button on the runs page call API routes that are not mounted (`GET /api/v1/workflows` and the run read routes are). Its dashboard, memory, QA, costs and benchmarks pages call no API and show a "not available" notice, and the memory page has no sidebar link. No route launches or cancels a run. The page-by-page table is in [CLI and web clients](13-cli-and-web-clients.md).
+The web workbench's run form on the workflows page and the cancel button on the runs page call API routes that are not mounted (`GET /api/v1/workflows` and the run read routes are). Its dashboard, memory, QA, costs and benchmarks pages call no API and show a "not available" notice, and the memory page has no sidebar link. The run read routes return no `mode`, `inputs` or child id lists, because the run row stores none of them; the adapters show a placeholder objective, event summary and evaluation explanation where the API has none. No route launches or cancels a run. `DirectExecutionService` still writes `str(exception)` (up to 500 characters) as a run's `status_reason` and the exception text under `error` in `run.attempt_failed` event payloads; the read routes replace anything outside a fixed set of reasons with `execution failed`, but the stored rows, the SSE stream and the WebSocket stream still carry the raw text until the writer records a typed code. The page-by-page table is in [CLI and web clients](13-cli-and-web-clients.md).
 
 ## MCP server
 
