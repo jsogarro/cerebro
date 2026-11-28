@@ -2943,6 +2943,7 @@ class DirectExecutionService:
 
         routing_decision = await self._propose_routing(
             project,
+            binding=binding,
             context=context,
             execution_policy=execution_policy,
         )
