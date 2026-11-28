@@ -172,8 +172,16 @@ class ConfigurationIntegrationService:
                 catalog_hash=snapshot.catalog_hash,
             )
 
-        except Exception as e:
-            logger.error(f"Failed to initialize configuration integration service: {e}")
+        except BaseException as e:
+            if self._listener_registered and self.model_config_manager is not None:
+                self.model_config_manager.remove_change_listener(
+                    self._on_configuration_change
+                )
+                self._listener_registered = False
+            if isinstance(e, Exception):
+                logger.error(
+                    f"Failed to initialize configuration integration service: {e}"
+                )
             raise
 
     async def reload_configuration(self) -> ModelCatalogSnapshot:
@@ -233,7 +241,16 @@ class ConfigurationIntegrationService:
 
         try:
             if self.masr_router is not None:
-                target = event.snapshot or event.new_config or self.model_config_manager
+                latest_snapshot = (
+                    self.model_config_manager.current_snapshot
+                    if self.model_config_manager is not None
+                    else None
+                )
+                target = (
+                    latest_snapshot
+                    if isinstance(latest_snapshot, ModelCatalogSnapshot)
+                    else event.snapshot or event.new_config or self.model_config_manager
+                )
                 await self.masr_router.reload_configuration(target)
         except Exception as e:
             logger.error(f"Failed to update MASR router: {e}")

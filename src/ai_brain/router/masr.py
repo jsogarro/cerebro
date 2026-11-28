@@ -369,36 +369,47 @@ class MASRouter:
         )
         from src.ai_brain.config.model_schemas import ModelConfiguration
 
-        async with self._catalog_lock:
-            target = (
-                self.model_config_manager
-                if new_config_or_manager is None
-                else new_config_or_manager
-            )
-            if target is None:
-                raise ValueError(
-                    "No model configuration or manager available to reload"
-                )
+        target = (
+            self.model_config_manager
+            if new_config_or_manager is None
+            else new_config_or_manager
+        )
+        if target is None:
+            raise ValueError("No model configuration or manager available to reload")
 
-            new_manager: ModelConfigManager | None = None
-            if isinstance(target, ModelConfigManager):
-                manager_snapshot = await target.reload_configuration()
-                validated_config = manager_snapshot.config
-                new_hash = manager_snapshot.catalog_hash
-                new_manager = target
-            elif isinstance(target, ModelCatalogSnapshot):
-                validated_config = target.config
-                new_hash = target.catalog_hash
-            elif isinstance(target, ModelConfiguration):
-                validated_config = target
-                new_hash = compute_catalog_hash(validated_config)
-            elif isinstance(target, dict):
-                validated_config = ModelConfiguration.model_validate(target)
-                new_hash = compute_catalog_hash(validated_config)
-            else:
-                raise ValueError(
-                    f"Unsupported configuration reload target: {type(target).__name__}"
-                )
+        new_manager: ModelConfigManager | None = None
+        if isinstance(target, ModelConfigManager):
+            # Do not hold self._catalog_lock across target.reload_configuration(),
+            # which may invoke change listeners (such as ConfigurationIntegrationService)
+            # that re-enter router.reload_configuration(snapshot).
+            manager_snapshot = await target.reload_configuration()
+            latest_snapshot = target.current_snapshot or manager_snapshot
+            validated_config = latest_snapshot.config
+            new_hash = latest_snapshot.catalog_hash
+            new_manager = target
+        elif isinstance(target, ModelCatalogSnapshot):
+            validated_config = target.config
+            new_hash = target.catalog_hash
+        elif isinstance(target, ModelConfiguration):
+            validated_config = target
+            new_hash = compute_catalog_hash(validated_config)
+        elif isinstance(target, dict):
+            validated_config = ModelConfiguration.model_validate(target)
+            new_hash = compute_catalog_hash(validated_config)
+        else:
+            raise ValueError(
+                f"Unsupported configuration reload target: {type(target).__name__}"
+            )
+
+        async with self._catalog_lock:
+            if (
+                self._catalog_snapshot.source == "yaml"
+                and self._catalog_snapshot.catalog_hash == new_hash
+            ):
+                if new_manager is not None:
+                    self.model_config_manager = new_manager
+                    self.cost_optimizer.model_config_manager = new_manager
+                return self._catalog_snapshot.catalog_hash
 
             # Build and validate the new immutable snapshot completely BEFORE
             # mutating any router or optimizer state.
@@ -422,6 +433,15 @@ class MASRouter:
                 model_count=len(candidate_snapshot.models),
             )
             return candidate_snapshot.catalog_hash
+
+    async def _ensure_catalog_loaded(self) -> None:
+        """Load and apply the YAML snapshot when an uninitialized manager is attached."""
+        if (
+            self.model_config_manager is not None
+            and self._catalog_snapshot.source == "legacy"
+        ):
+            snapshot = await self.model_config_manager.get_snapshot()
+            await self.reload_configuration(snapshot)
 
     @property
     def routing_circuit_breaker(self) -> CircuitBreaker:
@@ -486,6 +506,8 @@ class MASRouter:
         """
         start_time = datetime.now()
         query_id = str(uuid.uuid4())
+        if catalog_snapshot is None:
+            await self._ensure_catalog_loaded()
         # Pin the active immutable catalog snapshot at admission so concurrent
         # reloads cannot mutate models or hashes observed by this in-flight pass.
         pinned_snapshot = catalog_snapshot or self._catalog_snapshot
@@ -688,11 +710,13 @@ class MASRouter:
                         catalog_hash=pinned_snapshot.catalog_hash,
                     )
 
-                    # Cache decision
+                    # Cache decision (never overwrite cache with a pre-reload snapshot)
                     if (
                         shape is None
                         and not self.adaptive_routing_enabled
                         and not effective_policy.fixture_mode
+                        and pinned_snapshot.catalog_hash
+                        == self._catalog_snapshot.catalog_hash
                     ):
                         self.cache_manager.cache_decision(
                             query, context, decision, strategy, constraints
@@ -771,7 +795,9 @@ class MASRouter:
                     raise WorkflowShapeUnsupportedError(
                         f"no route satisfies the workflow shape: {type(e).__name__}"
                     ) from e
-                return self._create_fallback_decision(query_id, query, e)
+                return self._create_fallback_decision(
+                    query_id, query, e, catalog_snapshot=pinned_snapshot
+                )
 
     def _select_routing_strategy(
         self, complexity_analysis: ComplexityAnalysis, context: dict[str, Any] | None
@@ -2006,7 +2032,12 @@ class MASRouter:
         return allocation
 
     def _create_fallback_decision(
-        self, query_id: str, query: str, error: Exception
+        self,
+        query_id: str,
+        query: str,
+        error: Exception,
+        *,
+        catalog_snapshot: RouterCatalogSnapshot | None = None,
     ) -> RoutingDecision:
         """Create a safe fallback routing decision when routing fails."""
         logger.warning(f"Creating fallback decision for {query_id} due to: {error}")
@@ -2058,13 +2089,21 @@ class MASRouter:
             confidence=0.5,
         )
 
+        fallback_snapshot = (
+            catalog_snapshot
+            if catalog_snapshot is not None
+            else getattr(self, "_catalog_snapshot", None)
+        )
+        fallback_hash = (
+            fallback_snapshot.catalog_hash if fallback_snapshot is not None else None
+        )
         fallback_optimization = OptimizationResult(
             primary_model=fallback_model,
             estimated_cost=fallback_estimate,
             reasoning="Fallback routing due to analysis failure",
+            catalog_hash=fallback_hash,
         )
 
-        fallback_snapshot = getattr(self, "_catalog_snapshot", None)
         return RoutingDecision(
             query_id=query_id,
             timestamp=datetime.now(),
@@ -2081,11 +2120,7 @@ class MASRouter:
             confidence_score=0.3,
             fallback_strategy="error_recovery",
             monitoring_level="detailed",
-            catalog_hash=(
-                fallback_snapshot.catalog_hash
-                if fallback_snapshot is not None
-                else None
-            ),
+            catalog_hash=fallback_hash,
         )
 
     async def get_metrics(self) -> RoutingMetrics:

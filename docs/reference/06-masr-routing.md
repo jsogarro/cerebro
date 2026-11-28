@@ -161,7 +161,7 @@ The models are in `src/models/masr_api_models.py`. The handlers are in `src/api/
 - `routing_id` is a new UUID, stored with the decision in an in-memory dictionary used by `/feedback`. It is not the router's internal `query_id`.
 - `domain` is the first detected domain, or `general`.
 - `supervisor_allocations` is always an empty list: the code reads a `supervisors` attribute that `AgentAllocation` does not have.
-- `selected_models` is the entries of a fixed three-model table (`deepseek-v3` premium, `llama3.3:70b` standard, `gemini-pro` standard) whose tier matches the chosen primary model's tier.
+- `selected_models` is the entries of the router's active `RouterCatalogSnapshot` (falling back to a three-model table when the router exposes no snapshot) whose tier matches the chosen primary model's tier.
 - `alternatives` lists up to three other strategies with the current decision's cost and latency multiplied by 0.9 and a rejection reason; they are not separate routing runs.
 
 ### `POST /estimate-cost`

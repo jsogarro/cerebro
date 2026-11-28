@@ -217,6 +217,11 @@ class MASRRuntime:
             state_store = InMemoryAdaptiveStateStore()
 
         try:
+            if (
+                model_config_manager is not None
+                and model_config_manager.current_snapshot is None
+            ):
+                await model_config_manager.initialize()
             router = create_masr_router(
                 settings,
                 fixture_mode=fixture_mode,

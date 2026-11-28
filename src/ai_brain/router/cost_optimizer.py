@@ -262,13 +262,10 @@ class CostOptimizer:
         from ..config.model_config_manager import compute_catalog_hash
 
         enabled_models = config.get_enabled_models()
-        enabled_providers = config.get_enabled_providers() if config.providers else None
+        enabled_providers = config.get_enabled_providers()
         converted: dict[str, ModelSpec] = {}
         for model_name, model_spec in enabled_models.items():
-            if (
-                enabled_providers is not None
-                and model_spec.provider not in enabled_providers
-            ):
+            if model_spec.provider not in enabled_providers:
                 continue
             converted[model_name] = _spec_from_model_specification(
                 model_name, model_spec
@@ -312,52 +309,21 @@ class CostOptimizer:
             return True
 
         try:
-            enabled_models = await self.model_config_manager.get_enabled_models()
-
-            loaded_models: dict[str, ModelSpec] = {}
-            for model_name, model_spec in enabled_models.items():
-                loaded_models[model_name] = _spec_from_model_specification(
-                    model_name, model_spec
-                )
-
-            if not loaded_models:
-                raise ValueError(
-                    "Model configuration manager returned zero enabled models"
-                )
-
-            manager_hash = getattr(self.model_config_manager, "catalog_hash", None)
-            snapshot_hash = (
-                manager_hash
-                if isinstance(manager_hash, str) and len(manager_hash) == 64
-                else _compute_models_hash(loaded_models, source="yaml")
+            snapshot = await self.model_config_manager.get_snapshot()
+            new_snapshot = self.build_snapshot_from_config(
+                snapshot.config,
+                catalog_hash=snapshot.catalog_hash,
             )
-            self.apply_snapshot(
-                RouterCatalogSnapshot(
-                    catalog_hash=snapshot_hash,
-                    models=MappingProxyType(loaded_models),
-                    source="yaml",
-                )
-            )
+            self.apply_snapshot(new_snapshot)
             logger.info(
                 "Loaded models from configuration",
                 model_count=len(self.models),
-                catalog_hash=snapshot_hash,
+                catalog_hash=new_snapshot.catalog_hash,
             )
             return True
 
         except (OSError, ValueError, yaml.YAMLError, RuntimeError) as e:
             logger.error(f"Failed to load models from configuration: {e}")
-            if not self.models:
-                legacy_models = self._initialize_models_legacy()
-                self.apply_snapshot(
-                    RouterCatalogSnapshot(
-                        catalog_hash=_compute_models_hash(
-                            legacy_models, source="legacy"
-                        ),
-                        models=MappingProxyType(legacy_models),
-                        source="legacy",
-                    )
-                )
             return False
 
     async def reload_models(self) -> None:
@@ -430,7 +396,11 @@ class CostOptimizer:
     async def ensure_models_loaded(self) -> None:
         """Ensure model specifications are loaded."""
         if not self._models_loaded:
-            await self.load_models()
+            loaded = await self.load_models()
+            if not loaded:
+                raise RuntimeError(
+                    "Failed to load model catalog from configuration manager"
+                )
 
     async def optimize(
         self,

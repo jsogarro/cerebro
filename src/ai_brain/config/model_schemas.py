@@ -273,9 +273,6 @@ class ModelConfiguration(BaseModel):
     @model_validator(mode="after")
     def validate_models_have_providers(self) -> "ModelConfiguration":
         """Ensure all models reference valid providers."""
-        if not self.providers:
-            return self
-
         for model_name, model_spec in self.models.items():
             if model_spec.provider not in self.providers:
                 raise ValueError(

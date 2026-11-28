@@ -192,17 +192,16 @@ class ModelConfigManager:
         if not enabled_models:
             raise ValueError("Model catalog must enable at least one model")
 
-        if validated_config.providers:
-            enabled_providers = validated_config.get_enabled_providers()
-            routable_models = [
-                name
-                for name, spec in enabled_models.items()
-                if spec.provider in enabled_providers
-            ]
-            if not routable_models:
-                raise ValueError(
-                    "Model catalog must have at least one enabled model on an enabled provider"
-                )
+        enabled_providers = validated_config.get_enabled_providers()
+        routable_models = [
+            name
+            for name, spec in enabled_models.items()
+            if spec.provider in enabled_providers
+        ]
+        if not routable_models:
+            raise ValueError(
+                "Model catalog must have at least one enabled model on an enabled provider"
+            )
 
         catalog_hash = compute_catalog_hash(validated_config)
         return ModelCatalogSnapshot(
@@ -246,22 +245,26 @@ class ModelConfigManager:
                 self._config_timestamp = new_snapshot.loaded_at
                 self.load_count += 1
 
-            old_hash = old_snapshot.catalog_hash if old_snapshot is not None else None
-            if old_hash != new_snapshot.catalog_hash:
-                await self._notify_change_listeners(
-                    "created" if old_snapshot is None else "modified",
-                    old_snapshot.config if old_snapshot is not None else None,
-                    new_snapshot.config,
-                    old_hash=old_hash,
-                    new_hash=new_snapshot.catalog_hash,
-                    snapshot=new_snapshot,
-                )
-
-            logger.info(
-                "Model configuration loaded successfully",
-                catalog_hash=new_snapshot.catalog_hash,
+        # Release _reload_lock before invoking external change listeners to
+        # avoid re-entrant / AB-BA lock inversion with downstream routers.
+        old_hash = old_snapshot.catalog_hash if old_snapshot is not None else None
+        with self._lock:
+            is_latest = self._current_snapshot is new_snapshot
+        if old_hash != new_snapshot.catalog_hash and is_latest:
+            await self._notify_change_listeners(
+                "created" if old_snapshot is None else "modified",
+                old_snapshot.config if old_snapshot is not None else None,
+                new_snapshot.config,
+                old_hash=old_hash,
+                new_hash=new_snapshot.catalog_hash,
+                snapshot=new_snapshot,
             )
-            return new_snapshot
+
+        logger.info(
+            "Model configuration loaded successfully",
+            catalog_hash=new_snapshot.catalog_hash,
+        )
+        return new_snapshot
 
     async def load_configuration(self) -> ModelConfiguration:
         """Load and validate configuration from files.
