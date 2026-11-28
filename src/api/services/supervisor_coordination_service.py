@@ -19,6 +19,7 @@ from structlog import get_logger
 from src.api.services.supervisor_registry import SupervisorMetrics, SupervisorRegistry
 from src.api.services.supervisor_result_aggregator import ResultAggregator
 from src.api.services.supervisor_worker_dispatcher import WorkerDispatcher
+from src.core.config import settings
 from src.core.kernel import TypedRegistry
 from src.core.kernel.component_keys import SUPERVISOR_KEYS
 from src.models.supervisor_api_models import (
@@ -534,6 +535,11 @@ class SupervisorCoordinationService:
         self, request: MultiSupervisorOrchestrationRequest
     ) -> MultiSupervisorOrchestrationResponse:
         """Orchestrate multiple supervisors for cross-domain tasks"""
+        if len(request.supervisor_types) > settings.AGENTS_MAX_SUPERVISORS:
+            raise ValueError(
+                f"Requested {len(request.supervisor_types)} supervisors, "
+                f"maximum allowed is {settings.AGENTS_MAX_SUPERVISORS}"
+            )
         orchestration_id = str(uuid.uuid4())
         start_time = time.time()
 

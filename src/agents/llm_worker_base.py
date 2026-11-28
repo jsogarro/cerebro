@@ -422,7 +422,12 @@ class LLMWorkerAgentBase(BaseAgent):
         # on every worker call; one per (provider, config, registry) is enough.
         # Hashed so the cache never holds the provider credential itself.
         fingerprint = hashlib.sha256(
-            repr(sorted(provider_config.items())).encode()
+            repr(
+                (
+                    sorted(provider_config.items()),
+                    settings.MODEL_ROUTER_HEALTH_CHECK_INTERVAL,
+                )
+            ).encode()
         ).hexdigest()
         cache_key = (provider_name, fingerprint, id(registry))
         router = _PLAN_ROUTERS.get(cache_key)
@@ -431,6 +436,7 @@ class LLMWorkerAgentBase(BaseAgent):
                 {
                     "providers": {provider_name: provider_config},
                     "enable_fallback": False,
+                    "health_check_interval": settings.MODEL_ROUTER_HEALTH_CHECK_INTERVAL,
                 },
                 component_registry=registry,
             )
@@ -465,6 +471,7 @@ class LLMWorkerAgentBase(BaseAgent):
                     }
                 },
                 "enable_fallback": True,
+                "health_check_interval": settings.MODEL_ROUTER_HEALTH_CHECK_INTERVAL,
             }
             self._model_router = ModelRouter(
                 router_config,

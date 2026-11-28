@@ -7,9 +7,6 @@ This page lists code and settings present in the repository that no production p
 | Feature | Status | Entry point | Source |
 |---|---|---|---|
 | A/B experimentation tables | Not wired | none | `src/models/db/experiment.py` |
-| Learning and self-improvement settings | Not wired | none | `src/core/config.py` |
-| Dead execution attributes | Not wired | none | `src/core/config.py` |
-| Settings with no effect | Not wired | none | `src/core/config.py` (`Settings`) |
 | Unbacked web pages | Not wired | none | `cerebro/web/src/api/` |
 | MCP server | Wired | `src/api/main.py` mount `/mcp` (`MCP_SERVER_ENABLED`) | `src/mcp/server.py` |
 | Model-call journal owner | Not wired | none | `src/repositories/model_call_reservation_repository.py`, `src/services/model_invocation.py` |
@@ -20,10 +17,6 @@ This page lists code and settings present in the repository that no production p
 > **Not wired.** The five tables `experiments`, `experiment_variants`, `experiment_assignments`, `experiment_results` and `experiment_analyses` are defined in `src/models/db/experiment.py` and created by Alembic migrations. No repository and no route reads or writes them.
 
 The remaining experimentation modules are active: `MultiBanditOptimizer` and `BanditAlgorithm` in `src/ai_brain/experimentation/statistical/enhanced_statistical_engine.py` back `AdaptiveAllocationEngine`, which `MASRouter` updates in dark mode while `ADAPTIVE_ROUTING_ENABLED` defaults to `false`, and `scripts/run_adaptive_routing_eval.py` and `scripts/evaluate_adaptive_routing_promotion.py` invoke `src/ai_brain/experimentation/eval/`. See [MASR routing](06-masr-routing.md).
-
-## Learning and self-improvement settings
-
-> **Not wired.** `SELF_IMPROVEMENT_REFLECTION_FREQUENCY`, `SELF_IMPROVEMENT_PERFORMANCE_THRESHOLD`, `SELF_IMPROVEMENT_ENABLE_PROMPT_OPTIMIZATION`, `FINE_TUNING_ENABLED`, `FINE_TUNING_MIN_EXAMPLES`, `FINE_TUNING_QUALITY_THRESHOLD` and `FINE_TUNING_AUTO_TRIGGER` are read only by `Settings.get_ai_brain_config`.
 
 ## Delegation brief and prompt identity
 
@@ -50,13 +43,11 @@ A report without a `run_id` keeps its project or caller citations as supplied an
 
 ## Dead execution attributes
 
-> **Not wired.** One setting in `Settings` is declared without an active reader under `src/`. The live execution path is described in [research execution](05-research-execution.md).
-
-- `Settings.TEMPORAL_HOST` has no reader under `src/` outside `get_ai_brain_config` (`config/production.py` and `config/staging.py` read their own copies).
+No remaining dead execution attributes.
 
 ## Settings with no effect
 
-93 of the 168 `Settings` fields are declared and read by no code that acts on them, apart from `get_ai_brain_config`. The full list, split from the settings that code does read, is in [configuration](02-configuration.md).
+No remaining unread settings. Every field declared on `Settings` is read by production code; see [configuration](02-configuration.md).
 
 ## Unbacked web pages
 

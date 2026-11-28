@@ -434,7 +434,6 @@ def test_settings() -> Settings:
         REDIS_URL="redis://localhost:6379/15",
         SECRET_KEY="test-secret-key-for-integration-tests",
         GEMINI_API_KEY="test-gemini-key",
-        TEMPORAL_HOST="localhost:7233",
     )
 
 

@@ -311,7 +311,9 @@ class ResourcePool:
         self.component_registry = component_registry
 
         # Pool configuration
-        self.max_pool_size = self.config.get("max_pool_size", 10)
+        self.max_pool_size = self.config.get(
+            "max_pool_size", settings.AGENTS_MAX_SUPERVISORS
+        )
         self.idle_timeout = self.config.get("idle_timeout_seconds", 300)  # 5 minutes
 
         # Supervisor pools by type
@@ -497,7 +499,10 @@ class SupervisorExecutor:
                 f"Executing task {task.id} with {config.supervisor_type} supervisor"
             )
 
-            agent_result = await supervisor.execute(task)
+            agent_result = await asyncio.wait_for(
+                supervisor.execute(task),
+                timeout=config.timeout_seconds,
+            )
 
             # Process result
             result.agent_result = agent_result

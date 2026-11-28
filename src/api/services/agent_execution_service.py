@@ -24,6 +24,7 @@ from structlog import get_logger
 from ...agents.base import BaseAgent
 from ...agents.factory import AgentFactory
 from ...agents.models import AgentTask
+from ...core.config import settings
 from ...core.kernel import BoundedTaskRunner, TypedRegistry
 from ...core.kernel.component_keys import API_AGENT_KEYS
 from ...models.agent_api_models import (
@@ -113,8 +114,8 @@ class AgentExecutionService:
         self._org_metrics: dict[str, dict[AgentType, dict[str, Any]]] = {}
 
         # Service configuration
-        self.max_concurrent_executions = 100
-        self.default_timeout_seconds = 300
+        self.max_concurrent_executions = settings.AGENTS_MAX_CONCURRENT
+        self.default_timeout_seconds = settings.AGENTS_DEFAULT_TIMEOUT
         self.enable_performance_tracking = True
 
     @property
@@ -181,12 +182,20 @@ class AgentExecutionService:
                 },
             )
 
+            effective_timeout = (
+                timeout_seconds
+                if timeout_seconds is not None
+                else (
+                    request.timeout_seconds
+                    if "timeout_seconds" in request.model_fields_set
+                    else self.default_timeout_seconds
+                )
+            )
+
             # Execute with timeout
             agent_result = await asyncio.wait_for(
                 agent.execute(task),
-                timeout=timeout_seconds
-                if timeout_seconds is not None
-                else request.timeout_seconds,
+                timeout=effective_timeout,
             )
 
             execution_time = (datetime.now() - start_time).total_seconds()
@@ -222,7 +231,7 @@ class AgentExecutionService:
 
         except TimeoutError:
             logger.error(
-                f"Agent execution timed out: {agent_type.value} after {request.timeout_seconds}s"
+                f"Agent execution timed out: {agent_type.value} after {effective_timeout}s"
             )
 
             response = AgentExecutionResponse(
@@ -235,7 +244,7 @@ class AgentExecutionService:
                 execution_time_seconds=(datetime.now() - start_time).total_seconds(),
                 started_at=start_time,
                 completed_at=datetime.now(),
-                errors=[f"Execution timed out after {request.timeout_seconds} seconds"],
+                errors=[f"Execution timed out after {effective_timeout} seconds"],
             )
 
             await self._update_agent_metrics(

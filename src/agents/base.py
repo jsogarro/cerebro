@@ -13,7 +13,7 @@ from typing import Any
 from redis.exceptions import RedisError
 from structlog import get_logger
 from tenacity import (
-    retry,
+    AsyncRetrying,
     retry_if_exception_type,
     stop_after_attempt,
     wait_exponential,
@@ -26,6 +26,7 @@ from src.agents.models import (
     AgentState,
     AgentTask,
 )
+from src.core.config import settings
 from src.services.prompts.agent_prompts import get_agent_prompt_version
 
 logger = get_logger()
@@ -221,23 +222,18 @@ class BaseAgent(ABC):
         """Clear the message queue."""
         self._message_queue.clear()
 
-    @retry(
-        retry=retry_if_exception_type((ConnectionError, TimeoutError)),
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=1, max=10),
-    )
     async def execute_with_retry(self, task: AgentTask) -> AgentResult:
-        """
-        Execute a task with retry logic.
+        """Execute a task with retry logic bounded by ``AGENTS_MAX_RETRIES``."""
+        async for attempt in AsyncRetrying(
+            retry=retry_if_exception_type((ConnectionError, TimeoutError)),
+            stop=stop_after_attempt(max(1, settings.AGENTS_MAX_RETRIES)),
+            wait=wait_exponential(multiplier=1, min=1, max=10),
+        ):
+            with attempt:
+                return await self._execute_single_attempt(task)
+        raise AssertionError("unreachable")  # pragma: no cover
 
-        Retries on connection errors and timeouts.
-
-        Args:
-            task: The task to execute
-
-        Returns:
-            The execution result
-        """
+    async def _execute_single_attempt(self, task: AgentTask) -> AgentResult:
         start_time = time.time()
 
         self._state = self._state.with_new_status("processing", task.id)

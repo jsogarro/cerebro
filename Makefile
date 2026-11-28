@@ -249,7 +249,6 @@ env-help: ## Show required environment variables
 	@echo "  GEMINI_API_KEY=your-gemini-api-key"
 	@echo "  DATABASE_URL=postgresql+asyncpg://research:research123@localhost:5432/research_db"
 	@echo "  REDIS_URL=redis://localhost:6379/0"
-	@echo "  TEMPORAL_HOST=localhost:7233"
 	@echo ""
 	@echo "Production (exported environment, project .env, or ~/.env):"
 	@echo "  DB_PASSWORD=secure-db-password"
