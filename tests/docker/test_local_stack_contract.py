@@ -139,6 +139,22 @@ def test_api_uses_the_migration_entrypoint_and_explicit_uvicorn_command() -> Non
     ]
 
 
+def test_api_publishes_port_on_loopback_only() -> None:
+    """Local Compose must bind the API (and /mcp) to loopback, not 0.0.0.0."""
+
+    api = _compose_services()["api"]
+    ports = api.get("ports") or []
+
+    assert ports, "api service must publish a host port"
+    for entry in ports:
+        if isinstance(entry, dict):
+            assert entry.get("host_ip") == "127.0.0.1"
+        else:
+            assert str(entry).startswith("127.0.0.1:"), (
+                f"api port mapping {entry!r} must bind to 127.0.0.1"
+            )
+
+
 def test_development_image_installs_the_mcp_extra_at_build_time() -> None:
     """The development image supplies MCP dependencies before container start."""
 
