@@ -1,0 +1,17 @@
+{
+  "manifest_id": "cerebro.workbench-fixture.v1",
+  "entries": [
+    {
+      "claim_text": "Synthetic ST-GNN benchmark cohorts reduced quarterly revenue forecast error by 14 percent across five controlled filings.",
+      "status": "supported",
+      "evidence_sha256": "159ab45e1e424c602dcf4283bac544590f8d77a9304aa84a7b64be92161d581c",
+      "quote": "reduced quarterly revenue forecast error by 14 percent",
+      "explanation": "Verified by deterministic fixture containment against the controlled benchmark snapshot.",
+      "authors": [
+        "Fixture Researcher"
+      ],
+      "year": "2026",
+      "doi": "10.5555/cerebro-fixture-001"
+    }
+  ]
+}

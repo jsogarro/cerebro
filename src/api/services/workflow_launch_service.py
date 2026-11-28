@@ -1124,8 +1124,9 @@ class WorkflowLaunchService:
                 worker_type=worker_type,
                 objective=objective[:2000],
                 output_schema=output_schema,
-                permission_scopes=(),
-                tool_allowlist=(),
+                permission_scopes=entry.permission_scopes,
+                tool_allowlist=entry.tool_allowlist,
+                allowed_outbound_hosts=entry.allowed_outbound_hosts,
             )
             for worker_id, worker_type in zip(
                 worker_ids, policy.worker_types, strict=True
@@ -1171,7 +1172,7 @@ class WorkflowLaunchService:
             updated_at=now,
         )
         deadline_seconds = max(
-            selection.budget.task_timeout_seconds * max(len(workers), 1), 60
+            selection.budget.task_timeout_seconds * max(len(workers), 1) + 30, 60
         )
         return ExecutionAuthorityBinding(
             authority_id=f"catalog:{workflow.workflow_definition_id}:{workflow.workflow_version}",
