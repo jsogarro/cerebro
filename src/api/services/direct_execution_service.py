@@ -3336,13 +3336,18 @@ class DirectExecutionService:
                 dispatch=True,
             )
         except RunAlreadyAdmittedError as exc:
-            if exc.run_id == binding.run.run_id:
-                # Another replica's write already won this exact run durably.
-                # Coalesce onto the winner without scheduling a second task.
-                return exc.execution_id
-            raise RunIdempotencyConflictError(
-                "idempotency key is already bound to a different run"
-            ) from exc
+            if exc.run_id is not None and exc.run_id != binding.run.run_id:
+                raise RunIdempotencyConflictError(
+                    "idempotency key is already bound to a different run"
+                ) from exc
+            # Another replica's write already won this exact run durably.
+            # Verify the winning run's parameters match before coalescing.
+            self._check_replay_params(
+                self.active_executions.get(exc.execution_id),
+                expected_query_sha256=research_query_sha256(project.query.text),
+                expected_domains=normalize_research_domains(project.query.domains),
+            )
+            return exc.execution_id
         return admitted.execution_id
 
     def _resolve_execution_authority(
