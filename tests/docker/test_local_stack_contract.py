@@ -265,3 +265,46 @@ def test_migration_entrypoint_logs_completion_before_starting_application(
     assert events == ["migration", "server"]
     assert "Database migrations completed" in result.stdout
     assert "Starting application" in result.stdout
+
+
+def test_languagetool_compose_service_contract() -> None:
+    """LanguageTool is an opt-in digest-pinned internal sidecar with no host ports."""
+    digest_re = re.compile(r"@sha256:[0-9a-f]{64}$")
+    placeholder = "@sha256:" + "0" * 64
+
+    for name in ("docker-compose.yml", "docker-compose.production.yml"):
+        compose = yaml.safe_load((REPO_ROOT / name).read_text(encoding="utf-8"))
+        services = compose["services"]
+        assert "languagetool" in services, name
+        lt = services["languagetool"]
+
+        image = lt["image"]
+        assert digest_re.search(image), f"{name}: {image!r} must be pinned by digest"
+        assert not image.endswith(placeholder), f"{name}: placeholder digest forbidden"
+        assert lt.get("profiles") == ["grammar"], name
+        assert not lt.get("ports"), f"{name}: languagetool must publish no host ports"
+        assert lt.get("networks") == ["grammar-net"], name
+
+        lt_env = "\n".join(lt.get("environment") or [])
+        assert "Java_Xms=256m" in lt_env, name
+        assert "Java_Xmx=1g" in lt_env, name
+
+        healthcheck = lt.get("healthcheck")
+        assert healthcheck, name
+        hc_text = _command_text(healthcheck["test"])
+        assert "8010" in hc_text and "/v2/languages" in hc_text, name
+
+        grammar_net = compose["networks"]["grammar-net"]
+        assert grammar_net.get("internal") is True, name
+
+        api = services["api"]
+        assert "grammar-net" in api.get("networks", []), name
+        api_env = "\n".join(api.get("environment") or [])
+        assert "GRAMMAR_CHECK_URL=${GRAMMAR_CHECK_URL:-}" in api_env, name
+
+    prod = yaml.safe_load(
+        (REPO_ROOT / "docker-compose.production.yml").read_text(encoding="utf-8")
+    )
+    limits = prod["services"]["languagetool"]["deploy"]["resources"]["limits"]
+    assert limits["memory"] == "1536M"
+    assert str(limits["cpus"]) == "1.0"
