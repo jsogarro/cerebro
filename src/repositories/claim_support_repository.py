@@ -180,6 +180,7 @@ class ClaimSupportRepository:
                 AgentClaimSupport.artifact_id,
                 AgentClaimSupport.claim_id,
                 AgentClaimSupport.recorded_at,
+                AgentClaimSupport.evaluated_at,
                 AgentClaimSupport.id,
             )
         )

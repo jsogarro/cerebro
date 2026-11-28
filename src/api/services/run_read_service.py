@@ -292,7 +292,10 @@ def _verified_report_content(artifact: Any) -> Any | None:
     raw_content = metadata.get("content")
     if not isinstance(raw_content, str):
         return None
-    if hashlib.sha256(raw_content.encode("utf-8")).hexdigest() != artifact.content_sha256:
+    if (
+        hashlib.sha256(raw_content.encode("utf-8")).hexdigest()
+        != artifact.content_sha256
+    ):
         return None
     try:
         return json.loads(raw_content)

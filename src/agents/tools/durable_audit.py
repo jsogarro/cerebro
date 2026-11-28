@@ -39,6 +39,7 @@ from src.repositories.tenant_scope import (
 )
 from src.repositories.tool_invocation_repository import ToolInvocationRepository
 
+
 def _utc(value: datetime | None) -> datetime | None:
     """Stamp UTC on naive timestamps returned by SQLite timezone-aware columns."""
     if value is None or value.tzinfo is not None:

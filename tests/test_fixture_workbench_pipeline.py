@@ -155,9 +155,7 @@ async def fixture_workbench_stack(
     monkeypatch.setattr(
         settings, "CLAIM_SUPPORT_FIXTURE_MANIFEST", str(FIXTURE_MANIFEST_PATH)
     )
-    monkeypatch.setattr(
-        settings, "CLAIM_SUPPORT_FIXTURE_MANIFEST_SHA256", manifest_sha
-    )
+    monkeypatch.setattr(settings, "CLAIM_SUPPORT_FIXTURE_MANIFEST_SHA256", manifest_sha)
     monkeypatch.setattr(settings, "MCP_TOOL_PATH_ENABLED", True)
 
     orig_deepseek = component_catalog._PROVIDER_COMPONENTS["deepseek"]
@@ -262,10 +260,16 @@ async def test_fixture_workbench_full_pipeline_containment_restart_and_cancel(
     # 2. Verify real tool invocation, snapshot artifact, evidence, and research_report were persisted.
     async with factory() as session:
         invocations = (
-            await session.execute(
-                select(AgentToolInvocation).where(AgentToolInvocation.run_id == run_id)
+            (
+                await session.execute(
+                    select(AgentToolInvocation).where(
+                        AgentToolInvocation.run_id == run_id
+                    )
+                )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         report_artifact = (
             await session.execute(
                 select(AgentArtifact).where(
@@ -304,9 +308,7 @@ async def test_fixture_workbench_full_pipeline_containment_restart_and_cancel(
     assert fixture_eval["method"] == "deterministic"
 
     supported_claims = [
-        c
-        for c in evals["claim_supports"]
-        if c["claim_text"] == FIXTURE_SUPPORTED_CLAIM
+        c for c in evals["claim_supports"] if c["claim_text"] == FIXTURE_SUPPORTED_CLAIM
     ]
     assert len(supported_claims) == 1
     verdict = supported_claims[0]
@@ -321,9 +323,7 @@ async def test_fixture_workbench_full_pipeline_containment_restart_and_cancel(
             f"/api/v1/runs/{run_id}/artifacts", headers=_auth(ORG_A, USER_A)
         )
     ).json()
-    report_view = next(
-        a for a in artifacts["items"] if a["type"] == "research_report"
-    )
+    report_view = next(a for a in artifacts["items"] if a["type"] == "research_report")
     assert report_view["content"] is not None
     assert evidence_id in report_view["evidence_ids"]
     assert any(

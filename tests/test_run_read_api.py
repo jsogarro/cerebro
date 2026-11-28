@@ -841,8 +841,7 @@ async def test_openapi_exposes_claim_support_and_run_event_schema_families(
     from src.api.main import app
 
     schemas = {
-        name.lower().replace("_", "")
-        for name in app.openapi()["components"]["schemas"]
+        name.lower().replace("_", "") for name in app.openapi()["components"]["schemas"]
     }
     for family in (
         "workflow",

@@ -188,17 +188,61 @@ async def test_run_detail_shows_verifier_rounds(client, db, new_account):
     ]
 
 
-@_missing("P06", "no ClaimSupport schema is served, so claim verdicts cannot be read")
-async def test_claim_verdicts_are_exposed(client, new_account):
-    schemas = (await openapi(client, await new_account("alice")))["components"][
-        "schemas"
-    ]
+async def test_claim_verdicts_are_exposed(client, db, new_account):
+    alice, bob = await new_account("alice"), await new_account("bob")
+    schemas = (await openapi(client, alice))["components"]["schemas"]
     assert any("claimsupport" in name.lower().replace("_", "") for name in schemas), (
         sorted(schemas)
     )
-    pytest.fail(
-        "verdicts landed: assert each claim carries a verdict bound to stored evidence"
+
+    run_id, evidence_id = await seed_run_with_evidence(db, alice.org_id)
+    artifact_id = await db.fetchval(
+        "SELECT snapshot_artifact_id FROM agent_evidence WHERE evidence_id = $1",
+        evidence_id,
     )
+    claim_support_id = f"p23-cs-{uuid.uuid4().hex[:12]}"
+    await db.execute(
+        """INSERT INTO agent_claim_supports (
+             id, claim_support_id, run_id, artifact_id, claim_id,
+             organization_id, claim_text, status, evidence_ids, evidence_count,
+             absent_evidence_reason, evaluator_id, evaluator_version,
+             producer_kind, explanation, evaluated_at, recorded_at)
+           VALUES (
+             gen_random_uuid(), $1, $2, $3, 'char:0-24', $4::uuid,
+             'Fixture claim supported by stored evidence.', 'supported',
+             $5::json, 1, NULL, 'fixture.claim_support', '1', 'system',
+             'method=containment fixture=p23: labelled supported.', now(), now())""",
+        claim_support_id,
+        run_id,
+        artifact_id,
+        alice.org_id,
+        json.dumps([evidence_id]),
+    )
+
+    evals = await client.get(
+        f"/api/v1/runs/{run_id}/evaluations", headers=alice.headers
+    )
+    assert evals.status_code == 200, evals.text
+    claim_supports = evals.json()["claim_supports"]
+    assert len(claim_supports) == 1
+    assert claim_supports[0]["claim_support_id"] == claim_support_id
+    assert claim_supports[0]["status"] == "supported"
+    assert claim_supports[0]["evidence_ids"] == [evidence_id]
+    assert claim_supports[0]["producer_kind"] == "system"
+
+    artifacts = await client.get(
+        f"/api/v1/runs/{run_id}/artifacts", headers=alice.headers
+    )
+    assert artifacts.status_code == 200, artifacts.text
+    assert any(
+        c["claim_support_id"] == claim_support_id and c["evidence_ids"] == [evidence_id]
+        for artifact in artifacts.json()["items"]
+        for c in artifact["claims"]
+    )
+
+    assert (
+        await client.get(f"/api/v1/runs/{run_id}/evaluations", headers=bob.headers)
+    ).status_code == 404
 
 
 @_missing("P06", "the report exposes no citations bound to stored evidence")
