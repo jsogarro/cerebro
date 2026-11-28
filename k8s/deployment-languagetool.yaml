@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: languagetool
+  namespace: research-platform
+  labels:
+    app: languagetool
+    component: grammar
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: languagetool
+  template:
+    metadata:
+      labels:
+        app: languagetool
+        component: grammar
+    spec:
+      serviceAccountName: research-platform-sa
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 783
+        runAsGroup: 783
+        fsGroup: 783
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: languagetool
+        image: erikvl87/languagetool
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        ports:
+        - containerPort: 8010
+          name: http
+          protocol: TCP
+        env:
+        - name: Java_Xms
+          value: "256m"
+        - name: Java_Xmx
+          value: "1g"
+        resources:
+          requests:
+            cpu: "250m"
+            memory: "768Mi"
+          limits:
+            cpu: "1"
+            memory: "1536Mi"
+        livenessProbe:
+          httpGet:
+            path: /v2/languages
+            port: 8010
+          initialDelaySeconds: 60
+          periodSeconds: 15
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /v2/languages
+            port: 8010
+          initialDelaySeconds: 60
+          periodSeconds: 15
+          timeoutSeconds: 5
+          failureThreshold: 3
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: tmp
+        emptyDir: {}

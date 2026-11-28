@@ -32,7 +32,14 @@ def rendered() -> list[dict[str, Any]]:
 
 
 def _kind(docs: list[dict[str, Any]], kind: str) -> dict[str, Any]:
-    return next(d for d in docs if d["kind"] == kind)
+    matches = [d for d in docs if d["kind"] == kind]
+    # Kustomize sorts resources alphabetically; target the primary API resource
+    # for API-specific mutations (PVC, volumeMounts, Ingress Service).
+    for preferred in ("research-api", "research-api-service"):
+        for doc in matches:
+            if doc["metadata"]["name"] == preferred:
+                return doc
+    return matches[0]
 
 
 def test_committed_manifests_are_valid(rendered: list[dict[str, Any]]) -> None:
@@ -45,6 +52,7 @@ def test_placeholder_digest_is_refused_unless_allowed(
     problems = verify.validate(rendered)
     assert any("placeholder digest" in p for p in problems), problems
     assert not any("StatefulSet/qdrant" in p for p in problems), problems
+    assert not any("languagetool" in p for p in problems), problems
 
 
 def test_cd_replacing_only_api_digest_passes_without_allow_placeholder(

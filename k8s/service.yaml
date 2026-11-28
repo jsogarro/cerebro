@@ -14,3 +14,20 @@ spec:
     targetPort: 8000
     protocol: TCP
     name: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: languagetool
+  namespace: research-platform
+  labels:
+    app: languagetool
+spec:
+  type: ClusterIP
+  selector:
+    app: languagetool
+  ports:
+  - port: 8010
+    targetPort: 8010
+    protocol: TCP
+    name: http

@@ -118,3 +118,57 @@ def test_kustomization_builds() -> None:
     config = next(d for d in rendered if d and d["kind"] == "ConfigMap")
     assert config["metadata"]["namespace"] == "research-platform"
     assert config["data"]["ENVIRONMENT"] == "production"
+
+
+def test_languagetool_k8s_manifests_contract() -> None:
+    """LanguageTool is non-root, digest-pinned, and network-isolated to research-api."""
+    (deployment,) = _docs(K8S / "deployment-languagetool.yaml")
+    assert deployment["metadata"]["name"] == "languagetool"
+    pod_spec = deployment["spec"]["template"]["spec"]
+    assert pod_spec["securityContext"]["runAsNonRoot"] is True
+    assert pod_spec["automountServiceAccountToken"] is False
+
+    (container,) = pod_spec["containers"]
+    assert container["securityContext"]["allowPrivilegeEscalation"] is False
+    assert container["resources"]["requests"] == {"cpu": "250m", "memory": "768Mi"}
+    assert container["resources"]["limits"] == {"cpu": "1", "memory": "1536Mi"}
+    for probe_name in ("livenessProbe", "readinessProbe"):
+        probe = container[probe_name]
+        assert probe["httpGet"] == {"path": "/v2/languages", "port": 8010}
+        assert probe["initialDelaySeconds"] == 60
+
+    services = {d["metadata"]["name"]: d for d in _docs(K8S / "service.yaml")}
+    assert "languagetool" in services
+    assert services["languagetool"]["spec"]["selector"] == {"app": "languagetool"}
+    assert services["languagetool"]["spec"]["ports"][0]["port"] == 8010
+    assert services["languagetool"]["spec"]["ports"][0]["targetPort"] == 8010
+
+    netpols = {d["metadata"]["name"]: d for d in _docs(K8S / "networkpolicy.yaml")}
+    lt_netpol = netpols["languagetool-netpol"]["spec"]
+    assert lt_netpol["podSelector"] == {"matchLabels": {"app": "languagetool"}}
+    assert lt_netpol["policyTypes"] == ["Ingress", "Egress"]
+    assert lt_netpol["egress"] == []
+    assert lt_netpol["ingress"] == [
+        {
+            "from": [{"podSelector": {"matchLabels": {"app": "research-api"}}}],
+            "ports": [{"protocol": "TCP", "port": 8010}],
+        }
+    ]
+
+    api_egress = netpols["research-platform-netpol"]["spec"]["egress"]
+    assert any(
+        rule.get("to") == [{"podSelector": {"matchLabels": {"app": "languagetool"}}}]
+        and rule.get("ports") == [{"protocol": "TCP", "port": 8010}]
+        for rule in api_egress
+    )
+
+    (configmap,) = _docs(K8S / "configmap.yaml")
+    assert configmap["data"]["GRAMMAR_CHECK_URL"] == "http://languagetool:8010"
+
+    kustomization = yaml.safe_load((K8S / "kustomization.yaml").read_text())
+    assert "deployment-languagetool.yaml" in kustomization["resources"]
+    lt_image = next(
+        img for img in kustomization["images"] if img["name"] == "erikvl87/languagetool"
+    )
+    assert lt_image["digest"].startswith("sha256:")
+    assert lt_image["digest"] != "sha256:" + "0" * 64

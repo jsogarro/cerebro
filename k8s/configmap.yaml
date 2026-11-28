@@ -19,4 +19,5 @@ data:
   SOURCE_SNAPSHOT_DIR: "/var/lib/cerebro/source_snapshots"
   PROCEDURAL_MEMORY_STORAGE_PATH: "/var/lib/cerebro/procedural/procedural_memory.json"
   SEMANTIC_MEMORY_VECTOR_DB_URL: "http://qdrant:6333"
+  GRAMMAR_CHECK_URL: "http://languagetool:8010"
   OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4318"
