@@ -391,42 +391,50 @@ If a paper exists but with slightly different details, mark exists=true and prov
         round_reason: str | None = None
         engine_version: str | None = grammar_meta.get("engine_version")
 
-        for section in _GRAMMAR_SECTIONS:
-            text = paper_dict.get(section)
-            if not isinstance(text, str) or not text:
-                continue
-            digest = _section_sha256(text)
-            section_hashes[section] = digest
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                round_status = "not_checked"
-                round_reason = "timeout"
-                break
+        if not settings.GRAMMAR_CHECK_URL.strip():
+            round_status = "disabled"
+        else:
+            try:
+                for section in _GRAMMAR_SECTIONS:
+                    text = paper_dict.get(section)
+                    if not isinstance(text, str) or not text:
+                        continue
+                    digest = _section_sha256(text)
+                    section_hashes[section] = digest
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        round_status = "not_checked"
+                        round_reason = "timeout"
+                        break
 
-            result = await check_text(
-                text,
-                annotate_markdown,
-                "en-US",
-                timeout_s=remaining,
-            )
-            if result.engine_version is not None:
-                engine_version = result.engine_version
-            if result.status == "disabled":
-                round_status = "disabled"
-                round_reason = None
-                break
-            if result.status != "checked":
-                round_status = "not_checked"
-                round_reason = result.reason or "unavailable"
-                break
+                    result = await check_text(
+                        text,
+                        annotate_markdown,
+                        "en-US",
+                        timeout_s=remaining,
+                    )
+                    if result.engine_version is not None:
+                        engine_version = result.engine_version
+                    if result.status == "disabled":
+                        round_status = "disabled"
+                        round_reason = None
+                        break
+                    if result.status != "checked":
+                        round_status = "not_checked"
+                        round_reason = result.reason or "unavailable"
+                        break
 
-            cached[section] = (digest, result.findings)
-            for finding in result.findings:
-                if finding.severity == "major":
-                    major += 1
-                else:
-                    minor += 1
-                round_findings.append(_serialize_finding(section, finding))
+                    cached[section] = (digest, result.findings)
+                    for finding in result.findings:
+                        if finding.severity == "major":
+                            major += 1
+                        else:
+                            minor += 1
+                        round_findings.append(_serialize_finding(section, finding))
+            except Exception as exc:
+                logger.error("grammar_check_failed", round=round_num, error=str(exc))
+                round_status = "not_checked"
+                round_reason = "unexpected_error"
 
         grammar_meta["rounds"].append(
             {
@@ -634,12 +642,17 @@ If a paper exists but with slightly different details, mark exists=true and prov
                 confidence_score=paper_data.confidence_score,
             )
 
-        # 7. Re-check patched sections once to produce final grammar summary.
+        # 7. Re-check patched sections once with a fresh budget after the LLM call.
         final_status = "checked"
         final_reason: str | None = None
+        recheck_deadline = time.monotonic() + _GRAMMAR_ROUND_BUDGET_S
         for section in patched_sections:
             text = updated_paper[section]
-            remaining = max(1.0, deadline - time.monotonic())
+            remaining = recheck_deadline - time.monotonic()
+            if remaining <= 0:
+                final_status = "not_checked"
+                final_reason = "timeout"
+                break
             recheck = await check_text(
                 text, annotate_markdown, "en-US", timeout_s=remaining
             )

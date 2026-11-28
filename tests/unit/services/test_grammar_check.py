@@ -35,6 +35,14 @@ def _reconstruct(annotated: Any) -> str:
     )
 
 
+def _interpreted(annotated: Any) -> str:
+    return "".join(
+        item["text"] if "text" in item else item.get("interpretAs", "")
+        for chunk in annotated.chunks
+        for item in chunk.items
+    )
+
+
 def _utf16_offset(text: str, py_index: int) -> int:
     return len(text[:py_index].encode("utf-16-le")) // 2
 
@@ -253,12 +261,77 @@ def test_annotate_markdown_checks_link_text_while_skipping_url_and_inline_code()
     )
     annotated = annotate_markdown(text)
     assert _reconstruct(annotated) == text
+    interpreted = _interpreted(annotated)
+    assert "](" not in interpreted
+    assert "https://example.org/x" not in interpreted
+    assert interpreted == "Read the results was and run X with bold."
     link_text_pos = text.index("the results was")
     url_pos = text.index("https://example.org/x")
     code_pos = text.index("`foo_bar`")
     assert not any(s <= link_text_pos < e for s, e in annotated.skipped_spans)
     assert any(s <= url_pos < e for s, e in annotated.skipped_spans)
     assert any(s <= code_pos < e for s, e in annotated.skipped_spans)
+
+
+@pytest.mark.asyncio
+async def test_annotate_markdown_link_followed_by_grammar_issue_preserves_exact_offsets() -> (
+    None
+):
+    text = (
+        "See [label](https://example.com/path) and the results was clearly reported, "
+        "unlike `[raw](https://ignored.example)` and [`code`](https://example.com/c)."
+    )
+    annotated = annotate_markdown(text)
+    assert _reconstruct(annotated) == text
+    interpreted = _interpreted(annotated)
+    assert "](" not in interpreted
+    assert (
+        interpreted == "See label and the results was clearly reported, unlike X and X."
+    )
+
+    was_start = text.index("was")
+    was_end = was_start + 3
+    match = _lt_match(text, was_start, was_end)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"software": {"version": "6.8"}, "matches": [match]}
+        )
+
+    async with _mock_client(handler) as client:
+        res = await check_text(
+            text, annotate_markdown, "en-US", base_url="http://lt.local", client=client
+        )
+
+    assert res.status == "checked"
+    assert len(res.findings) == 1
+    finding = res.findings[0]
+    assert (finding.raw_start, finding.raw_end) == (was_start, was_end)
+    assert finding.text == text[finding.raw_start : finding.raw_end] == "was"
+
+
+def test_annotate_plain_and_markdown_handle_crlf_line_endings() -> None:
+    plain = (
+        "First line\r\nwrapped.\r\n\r\nSecond para.\r\n\r\nReferences\r\nSmith (2020)."
+    )
+    annotated_plain = annotate_plain(plain)
+    assert _reconstruct(annotated_plain) == plain
+    assert annotated_plain.skipped.get("references", 0) == 1
+    assert (
+        _interpreted(annotated_plain)
+        == "First line wrapped.\r\n\r\nSecond para.\r\n\r\n"
+    )
+
+    md = (
+        "## Results\r\n\r\n"
+        "The results was clear.\r\n\r\n"
+        "## References\r\n\r\n"
+        "- Smith (2020).\r\n"
+    )
+    annotated_md = annotate_markdown(md)
+    assert _reconstruct(annotated_md) == md
+    assert annotated_md.skipped.get("references", 0) == 1
+    assert annotated_md.section_at(md.index("was")) == "Results"
 
 
 def test_annotate_markdown_preserves_newlines_without_pdf_layout_joins() -> None:
@@ -461,6 +534,9 @@ async def test_grounding_drops_unsafe_rule_category_or_issue_type() -> None:
         _lt_match(text, s, s + 3, rule_id="bad-rule!"),
         _lt_match(text, s, s + 3, category_id="bad cat"),
         _lt_match(text, s, s + 3, issue_type="GRAMMAR_CAPS"),
+        _lt_match(text, s, s + 3, rule_id="AGREEMENT\n"),
+        _lt_match(text, s, s + 3, category_id="GRAMMAR\n"),
+        _lt_match(text, s, s + 3, issue_type="grammar\n"),
     ]
 
     def handler(_request: httpx.Request) -> httpx.Response:
@@ -474,7 +550,7 @@ async def test_grounding_drops_unsafe_rule_category_or_issue_type() -> None:
         )
 
     assert res.findings == ()
-    assert res.dropped["unsafe_field"] == 3
+    assert res.dropped["unsafe_field"] == 6
 
 
 @pytest.mark.asyncio
@@ -658,6 +734,35 @@ async def test_unavailable_returns_not_checked() -> None:
 
 
 @pytest.mark.asyncio
+async def test_invalid_url_and_closed_client_return_not_checked() -> None:
+    res_bad_url = await check_text(
+        "The results was clear.",
+        annotate_plain,
+        "en-US",
+        base_url="http://[::1",
+    )
+    assert res_bad_url.status == "not_checked"
+    assert res_bad_url.reason == "unavailable"
+    assert res_bad_url.findings == ()
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"matches": []})
+
+    client = _mock_client(handler)
+    await client.aclose()
+    res_closed = await check_text(
+        "The results was clear.",
+        annotate_plain,
+        "en-US",
+        base_url="http://lt.local",
+        client=client,
+    )
+    assert res_closed.status == "not_checked"
+    assert res_closed.reason == "unavailable"
+    assert res_closed.findings == ()
+
+
+@pytest.mark.asyncio
 async def test_timeout_returns_not_checked() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("timed out", request=request)
@@ -794,3 +899,22 @@ def test_postcondition_reverts_section_when_protected_text_changes() -> None:
     updated, ok = apply_patches(text, [(pct_start, pct_start + 5, "fifty percent")])
     assert ok is False
     assert updated == text
+
+
+def test_protected_spans_include_signed_numbers_and_leading_dot_decimals() -> None:
+    text = (
+        "Effect was -3.14 (p < .05, r = -.34), gain +2.5%, drop \u221242.7%, "
+        "during COVID-19."
+    )
+    texts = protected_span_texts(text)
+    assert "-3.14" in texts
+    assert ".05" in texts
+    assert "-.34" in texts
+    assert "+2.5%" in texts
+    assert "\u221242.7%" in texts
+    assert "19" in texts
+    assert "-19" not in texts
+    assert protected_span_texts("Effect was -0.05.") != protected_span_texts(
+        "Effect was 0.05."
+    )
+    assert protected_span_texts("p < .05") != protected_span_texts("p < 05")

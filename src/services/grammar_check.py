@@ -40,16 +40,16 @@ MAX_REPLACEMENTS = 5
 JARGON_MIN_OCCURRENCES = 3
 CHUNK_MAX_CHARS = 18_000
 
-_RULE_ID_RE = re.compile(r"^[A-Z0-9_]{1,100}$")
-_ISSUE_TYPE_RE = re.compile(r"^[a-z-]{1,40}$")
+_RULE_ID_RE = re.compile(r"\A[A-Z0-9_]{1,100}\Z")
+_ISSUE_TYPE_RE = re.compile(r"\A[a-z-]{1,40}\Z")
 _WORD_RE = re.compile(r"\b\w+\b")
 
 # Shared non-prose patterns
 _CODE_FENCE_RE = re.compile(r"```[\s\S]*?```")
-_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_INLINE_CODE_RE = re.compile(r"`[^`\r\n]+`")
 _DISPLAY_MATH_RE = re.compile(r"\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]")
 _INLINE_MATH_RE = re.compile(
-    r"(?<!\$)\$(?!\$)(?!\s)([^$\n]+?)(?<!\s)\$(?![\$\d])|\\\((?:[^\\\n]|\\[^)])+\\\)"
+    r"(?<!\$)\$(?!\$)(?!\s)([^$\r\n]+?)(?<!\s)\$(?![\$\d])|\\\((?:[^\\\r\n]|\\[^)])+\\\)"
 )
 _LATEX_CMD_RE = re.compile(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?(?:\{[^}]*\})?")
 _UNICODE_MATH_RE = re.compile(r"[\U0001D400-\U0001D7FF]+")
@@ -60,29 +60,29 @@ _TRAILING_URL_PUNCT = ".,;:)]"
 
 # Plain-text layout patterns
 _PLAIN_REFS_RE = re.compile(
-    r"(?im)^[ \t]*(?:references|bibliography|works cited|literature cited)[ \t]*$"
+    r"(?im)^[ \t]*(?:references|bibliography|works cited|literature cited)[ \t]*\r?$"
 )
 _LINEBREAK_HYPHEN_RE = re.compile(r"-[ \t]*\r?\n[ \t]*")
-_SINGLE_NEWLINE_RE = re.compile(r"(?<!\n)\n(?!\n)")
+_SINGLE_NEWLINE_RE = re.compile(r"(?<![\r\n])\r?\n(?!\r?\n)")
 
 # Markdown patterns
 _MD_REFS_RE = re.compile(
-    r"(?im)^#{1,6}[ \t]+(?:references|bibliography|works cited|literature cited)[ \t]*#*$"
+    r"(?im)^#{1,6}[ \t]+(?:references|bibliography|works cited|literature cited)[ \t]*#*[ \t]*\r?$"
 )
-_MD_HEADING_RE = re.compile(r"(?m)^(#{1,6})[ \t]+(.+?)[ \t]*#*$")
-_MD_METADATA_RE = re.compile(r"(?m)^\*\*[^*\n]+:\*\*.*$")
-_MD_CONFIDENCE_LINE_RE = re.compile(r"(?m)^[ \t]*\(Confidence:[^)\n]*\)[ \t]*$")
-_MD_CONFIDENCE_INLINE_RE = re.compile(r"[ \t]*\(Confidence:[^)\n]*\)")
-_MD_TABLE_LINE_RE = re.compile(r"(?m)^[ \t]*\|.*\|[ \t]*$")
-_MD_IMAGE_RE = re.compile(r"!\[[^\]\n]*\]\([^)\n]*\)")
-_MD_FOOTNOTE_RE = re.compile(r"\[\^[^\]\n]+\]")
-_MD_LINK_RE = re.compile(r"(?<!!)\[([^\]\n]+)\]\(([^)\n]*)\)")
+_MD_HEADING_RE = re.compile(r"(?m)^(#{1,6})[ \t]+([^\r\n]+?)[ \t]*#*[ \t]*\r?$")
+_MD_METADATA_RE = re.compile(r"(?m)^\*\*[^*\r\n]+:\*\*[^\r\n]*\r?$")
+_MD_CONFIDENCE_LINE_RE = re.compile(r"(?m)^[ \t]*\(Confidence:[^)\r\n]*\)[ \t]*\r?$")
+_MD_CONFIDENCE_INLINE_RE = re.compile(r"[ \t]*\(Confidence:[^)\r\n]*\)")
+_MD_TABLE_LINE_RE = re.compile(r"(?m)^[ \t]*\|[^\r\n]*\|[ \t]*\r?$")
+_MD_IMAGE_RE = re.compile(r"!\[[^\]\r\n]*\]\([^)\r\n]*\)")
+_MD_FOOTNOTE_RE = re.compile(r"\[\^[^\]\r\n]+\]")
+_MD_LINK_RE = re.compile(r"(?<!!)\[([^\]\r\n]+)\]\(([^)\r\n]*)\)")
 _MD_LIST_MARKER_RE = re.compile(r"(?m)^[ \t]*(?:[-*+]|\d+\.)[ \t]+")
-_MD_STRONG_RE = re.compile(r"(?<!\w)(\*\*|__|~~)(?!\s)([^\n]+?)(?<!\s)\1(?!\w)")
-_MD_EM_RE = re.compile(r"(?<!\w)(\*|_)(?!\s)([^\n*_]+?)(?<!\s)\1(?!\w)")
+_MD_STRONG_RE = re.compile(r"(?<!\w)(\*\*|__|~~)(?!\s)([^\r\n]+?)(?<!\s)\1(?!\w)")
+_MD_EM_RE = re.compile(r"(?<!\w)(\*|_)(?!\s)([^\r\n*_]+?)(?<!\s)\1(?!\w)")
 
 # Protected-span patterns (beyond citations, URLs, DOIs, math, code)
-_NUMBER_RE = re.compile(r"\b\d(?:[\d.,:%/-]*[\d%])?")
+_NUMBER_RE = re.compile(r"(?<!\w)[+\-\u2212]?(?:\d|\.\d)(?:[\d.,:%/-]*[\d%])?")
 _QUOTE_RE = re.compile(r'"[^"\n]{1,500}"|\u201c[^\u201d\n]{1,500}\u201d')
 _FORBIDDEN_PATCH_CHARS = frozenset('"\u201c\u201d[]\n\r')
 
@@ -417,13 +417,23 @@ def annotate_markdown(
     for m in _MD_FOOTNOTE_RE.finditer(text):
         _add_non_overlapping(spans, occupied, m.start(), m.end(), "", "footnotes")
 
-    _collect_shared_skips(text, spans, occupied, include_inline_code=True)
+    # Inline code precedes links so `[a](url)` inside backticks stays code while
+    # ``[`code`](url)`` still strips its link brackets and destination cleanly.
+    for m in _INLINE_CODE_RE.finditer(text):
+        _add_non_overlapping(spans, occupied, m.start(), m.end(), "X", "code")
 
-    # Links: check link text, skip only the brackets and URL destination.
+    # Links precede shared skips so bare URL detection does not claim the link
+    # destination and leave literal `](` / `)` tokens in prose.
     for m in _MD_LINK_RE.finditer(text):
         text_start, text_end = m.span(1)
+        if _overlaps(m.start(), text_start, occupied) or _overlaps(
+            text_end, m.end(), occupied
+        ):
+            continue
         _add_non_overlapping(spans, occupied, m.start(), text_start, "", None)
         _add_non_overlapping(spans, occupied, text_end, m.end(), "", "urls")
+
+    _collect_shared_skips(text, spans, occupied, include_inline_code=False)
 
     for m in _MD_LIST_MARKER_RE.finditer(text):
         _add_non_overlapping(spans, occupied, m.start(), m.end(), "\n\n", None)
@@ -694,7 +704,7 @@ async def check_text(
                 dropped=dropped,
                 checked_chars=annotated.checked_chars,
             )
-        except (httpx.HTTPError, ValueError, OSError):
+        except (httpx.HTTPError, httpx.InvalidURL, RuntimeError, ValueError, OSError):
             return CheckResult(
                 status="not_checked",
                 reason="unavailable",

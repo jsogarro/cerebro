@@ -315,6 +315,49 @@ async def test_graduate_review_records_disabled_when_url_blank(
     await validator.graduate_review({"supervision_state": state})
     assert state.supervision_metadata["grammar"]["status"] == "disabled"
 
+    empty_state = SupervisionState(
+        worker_results={"draft_paper": TalkHierContent(intermediate_outputs={})}
+    )
+    await validator.graduate_review({"supervision_state": empty_state})
+    assert empty_state.supervision_metadata["grammar"]["status"] == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_graduate_review_degrades_cleanly_on_unexpected_grammar_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "GRAMMAR_CHECK_URL", "http://lt.local")
+
+    async def exploding_check(*args: Any, **kwargs: Any) -> CheckResult:
+        raise RuntimeError("unexpected grammar failure")
+
+    monkeypatch.setattr(
+        "src.agents.supervisors.research_quality_validator.check_text", exploding_check
+    )
+    gemini = _FakeGemini(
+        reviews=[
+            PaperReview(
+                overall_score=9.3,
+                meets_graduate_standard=True,
+                general_feedback="Solid paper.",
+            )
+        ]
+    )
+    validator = _make_validator(gemini)
+    state = SupervisionState(
+        worker_results={
+            "draft_paper": TalkHierContent(intermediate_outputs=_paper_dict())
+        }
+    )
+
+    await validator.graduate_review({"supervision_state": state})
+    assert (
+        state.worker_results["graduate_review"].intermediate_outputs["overall_score"]
+        == 9.3
+    )
+    assert state.supervision_metadata["grammar"]["status"] == "not_checked"
+    assert state.supervision_metadata["grammar"]["reason"] == "unexpected_error"
+
 
 @pytest.mark.asyncio
 async def test_supervisor_result_and_real_executor_expose_grammar_metadata() -> None:
@@ -789,6 +832,44 @@ async def test_revise_paper_reverts_section_when_quote_url_or_math_changes() -> 
         "findings"
         in state.supervision_metadata["grammar"]["revision_reverted_sections"]
     )
+
+
+@pytest.mark.asyncio
+async def test_revise_paper_reverts_on_number_sign_flip_or_dropped_leading_dot() -> (
+    None
+):
+    orig_findings = "Mean effect was -0.05 with p < .05 across cohorts."
+    orig_discussion = "Reduction was \u221242.7% relative to baseline."
+    gemini = _FakeGemini(
+        revised_sections={
+            "findings": "Mean effect was 0.05 with p < 05 across cohorts.",
+            "discussion": "Reduction was 42.7% relative to baseline.",
+        }
+    )
+    validator = _make_validator(gemini)
+    paper = _paper_dict()
+    paper["findings"] = orig_findings
+    paper["discussion"] = orig_discussion
+    state = SupervisionState(
+        worker_results={
+            "draft_paper": TalkHierContent(intermediate_outputs=paper),
+            "graduate_review": TalkHierContent(
+                intermediate_outputs={
+                    "overall_score": 7.0,
+                    "critical_issues": [],
+                    "section_reviews": [],
+                }
+            ),
+        }
+    )
+
+    await validator.revise_paper({"supervision_state": state})
+    revised = state.worker_results["draft_paper"].intermediate_outputs
+    assert revised["findings"] == orig_findings
+    assert revised["discussion"] == orig_discussion
+    reverted = state.supervision_metadata["grammar"]["revision_reverted_sections"]
+    assert "findings" in reverted
+    assert "discussion" in reverted
 
 
 # ---------------------------------------------------------------------------

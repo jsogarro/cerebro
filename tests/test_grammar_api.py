@@ -259,24 +259,31 @@ async def test_document_grammar_enforces_ownership_expiry_language_and_length(
     factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    other_doc = await _seed_document(factory, "Other org text.", org=ORG_B, user=USER_B)
+    other_org_doc = await _seed_document(
+        factory, "Other org text.", org=ORG_B, user=USER_B
+    )
+    same_org_other_user_doc = await _seed_document(
+        factory, "Same org other user text.", org=ORG_A, user=USER_B
+    )
     expired_doc = await _seed_document(factory, "Expired text.", expired=True)
     long_doc = await _seed_document(factory, "x" * 100)
 
-    assert (
-        await client.get(f"/api/v1/documents/{other_doc}/grammar")
-    ).status_code == 404
-    assert (
-        await client.get(f"/api/v1/documents/{expired_doc}/grammar")
-    ).status_code == 404
-    assert (
-        await client.get(f"/api/v1/documents/{long_doc}/grammar?language=auto")
-    ).status_code == 422
+    for doc_id in (other_org_doc, same_org_other_user_doc, expired_doc):
+        resp_404 = await client.get(f"/api/v1/documents/{doc_id}/grammar")
+        assert resp_404.status_code == 404
+        assert resp_404.headers.get("cache-control") == "no-store"
+
+    for bad_lang in ("auto", "de-DE"):
+        resp_lang = await client.get(
+            f"/api/v1/documents/{long_doc}/grammar?language={bad_lang}"
+        )
+        assert resp_lang.status_code == 422
+        assert resp_lang.headers.get("cache-control") == "no-store"
 
     monkeypatch.setattr(settings, "GRAMMAR_MAX_CHARS", 50)
-    assert (
-        await client.get(f"/api/v1/documents/{long_doc}/grammar")
-    ).status_code == 422
+    resp_long = await client.get(f"/api/v1/documents/{long_doc}/grammar")
+    assert resp_long.status_code == 422
+    assert resp_long.headers.get("cache-control") == "no-store"
 
 
 @pytest.mark.asyncio
@@ -293,12 +300,14 @@ async def test_document_grammar_returns_503_when_checker_unavailable_and_429_whe
     monkeypatch.setattr("src.api.routes.grammar.check_text", fake_down)
     resp = await client.get(f"/api/v1/documents/{doc_id}/grammar")
     assert resp.status_code == 503
+    assert resp.headers.get("cache-control") == "no-store"
     assert "grammar_checker_unavailable" in resp.text
 
     # Exhaust semaphore -> 429 grammar_busy
     app.state.grammar_semaphore = asyncio.Semaphore(0)
     resp_busy = await client.get(f"/api/v1/documents/{doc_id}/grammar")
     assert resp_busy.status_code == 429
+    assert resp_busy.headers.get("cache-control") == "no-store"
     assert "grammar_busy" in resp_busy.text
 
 
@@ -350,9 +359,104 @@ async def test_report_grammar_returns_findings_with_section_and_handles_missing_
     # Missing markdown format -> 409 markdown_format_missing
     resp_missing_md = await client.get(f"/api/v1/reports/{html_only_id}/grammar")
     assert resp_missing_md.status_code == 409
+    assert resp_missing_md.headers.get("cache-control") == "no-store"
     assert "markdown_format_missing" in resp_missing_md.text
 
-    # Other tenant -> 404
-    assert (
-        await client.get(f"/api/v1/reports/{other_report_id}/grammar")
-    ).status_code == 404
+    # Other tenant and same-org non-owner -> 404
+    same_org_other_user_report = await _seed_report(factory, md, org=ORG_A, user=USER_B)
+    for forbidden_id in (other_report_id, same_org_other_user_report):
+        resp_forbidden = await client.get(f"/api/v1/reports/{forbidden_id}/grammar")
+        assert resp_forbidden.status_code == 404
+        assert resp_forbidden.headers.get("cache-control") == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_grammar_endpoints_release_db_session_before_external_io(
+    client: httpx.AsyncClient,
+    factory: async_sessionmaker[AsyncSession],
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    doc_id = await _seed_document(factory, "The results was clear.")
+    md_file = tmp_path / "report.md"
+    md_file.write_bytes(b"# Report\n\nThe results was clear.\n")
+    async with factory() as seed_session:
+        report = await ReportRepository(seed_session).create_report(
+            title="File Report",
+            report_type="comprehensive",
+            query="Q",
+            user_id=USER_A,
+            organization_id=ORG_A,
+            formats_generated=["markdown"],
+            generation_status="completed",
+        )
+        await ReportFormatRepository(seed_session).create(
+            report_id=report.id,
+            format_type="markdown",
+            mime_type="text/markdown",
+            file_extension=".md",
+            file_path=str(md_file),
+            encoding="binary",
+        )
+        unknown_codec_report = await ReportRepository(seed_session).create_report(
+            title="Unknown Codec Report",
+            report_type="comprehensive",
+            query="Q",
+            user_id=USER_A,
+            organization_id=ORG_A,
+            formats_generated=["markdown"],
+            generation_status="completed",
+        )
+        await ReportFormatRepository(seed_session).create(
+            report_id=unknown_codec_report.id,
+            format_type="markdown",
+            mime_type="text/markdown",
+            file_extension=".md",
+            content_binary=b"# Report\n\nFallback decode works.\n",
+            encoding="not-a-real-codec",
+        )
+        await seed_session.commit()
+        report_id = report.id
+        unknown_codec_report_id = unknown_codec_report.id
+
+    observed: list[tuple[bool, int]] = []
+    current_session: list[AsyncSession] = []
+    rollback_count = 0
+
+    async def tracked_session() -> AsyncIterator[AsyncSession]:
+        nonlocal rollback_count
+        async with factory() as session:
+            real_rollback = session.rollback
+
+            async def counting_rollback() -> None:
+                nonlocal rollback_count
+                rollback_count += 1
+                await real_rollback()
+
+            session.rollback = counting_rollback  # type: ignore[method-assign]
+            current_session.append(session)
+            yield session
+            await session.commit()
+
+    async def fake_check_text(*args: Any, **kwargs: Any) -> CheckResult:
+        sess = current_session[-1]
+        observed.append((sess.in_transaction(), rollback_count))
+        return CheckResult(status="checked", engine_version="6.8", checked_chars=10)
+
+    app.dependency_overrides[get_session] = tracked_session
+    monkeypatch.setattr("src.api.routes.grammar.check_text", fake_check_text)
+
+    doc_resp = await client.get(f"/api/v1/documents/{doc_id}/grammar")
+    assert doc_resp.status_code == 200
+    assert observed[-1][0] is False
+    assert observed[-1][1] >= 1
+
+    prev_rollbacks = rollback_count
+    rep_resp = await client.get(f"/api/v1/reports/{report_id}/grammar")
+    assert rep_resp.status_code == 200
+    assert observed[-1][0] is False
+    assert observed[-1][1] > prev_rollbacks
+
+    codec_resp = await client.get(f"/api/v1/reports/{unknown_codec_report_id}/grammar")
+    assert codec_resp.status_code == 200
+    assert observed[-1][0] is False

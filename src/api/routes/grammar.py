@@ -107,7 +107,33 @@ class GrammarCheckOut(BaseModel):
 
 
 def _error(code: int, name: str) -> HTTPException:
-    return HTTPException(status_code=code, detail={"code": name})
+    return HTTPException(
+        status_code=code,
+        detail={"code": name},
+        headers={"Cache-Control": NO_STORE},
+    )
+
+
+def _missing() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        headers={"Cache-Control": NO_STORE},
+    )
+
+
+def _read_file_bytes(file_path: str) -> bytes:
+    with open(file_path, "rb") as handle:
+        return handle.read()
+
+
+def _decode_markdown(raw_bytes: bytes, encoding: str | None) -> str:
+    codec = (encoding or "").strip()
+    if not codec or codec.lower() == "binary":
+        return raw_bytes.decode("utf-8", errors="replace")
+    try:
+        return raw_bytes.decode(codec, errors="replace")
+    except LookupError:
+        return raw_bytes.decode("utf-8", errors="replace")
 
 
 def _require_enabled(
@@ -115,7 +141,7 @@ def _require_enabled(
     _: TenantContext = Depends(get_tenant_context),
 ) -> None:
     if not settings.GRAMMAR_CHECK_URL.strip():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        raise _missing()
     response.headers["Cache-Control"] = NO_STORE
 
 
@@ -168,7 +194,7 @@ async def _run_checked(
         )
 
     if result.status == "disabled":
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        raise _missing()
     if result.status != "checked":
         if result.reason == "too_long":
             raise _error(status.HTTP_422_UNPROCESSABLE_CONTENT, "too_long")
@@ -196,8 +222,11 @@ async def check_document_grammar(
         organization_id=ids.organization_id,
         user_id=ids.user_id,
     )
+    # Release the read-only transaction before external LanguageTool HTTP I/O
+    # so no pooled DB connection stays idle-in-transaction.
+    await session.rollback()
     if extracted is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        raise _missing()
 
     return await _run_checked(
         request,
@@ -223,14 +252,6 @@ async def check_report_grammar(
 ) -> GrammarCheckOut:
     _validate_language(language)
     ids = owner_ids(tenant)
-    report = await ReportRepository(session).get_report_with_formats(
-        report_id,
-        organization_id=ids.organization_id,
-        user_id=ids.user_id,
-    )
-    if report is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-
     fmt = await ReportFormatRepository(session).get_by_report_and_format(
         report_id,
         "markdown",
@@ -238,14 +259,37 @@ async def check_report_grammar(
         user_id=ids.user_id,
     )
     if fmt is None:
+        report_exists = await ReportRepository(session).exists(
+            id=report_id,
+            filters={"user_id": ids.user_id},
+            organization_id=ids.organization_id,
+        )
+        await session.rollback()
+        if not report_exists:
+            raise _missing()
         raise _error(status.HTTP_409_CONFLICT, "markdown_format_missing")
 
-    try:
-        raw_bytes = await asyncio.to_thread(fmt.get_content)
-    except OSError:
-        raise _error(status.HTTP_409_CONFLICT, "markdown_format_missing") from None
+    # Copy plain fields before ending the transaction so rollback expiration
+    # cannot trigger lazy loads and no DB connection is held across disk/HTTP I/O.
+    content_binary = fmt.content_binary
+    content_text = fmt.content_text
+    file_path = fmt.file_path
+    encoding = fmt.encoding
+    await session.rollback()
 
-    markdown_text = raw_bytes.decode(fmt.encoding or "utf-8", errors="replace")
+    if content_binary:
+        markdown_text = _decode_markdown(content_binary, encoding)
+    elif content_text:
+        markdown_text = content_text
+    elif file_path:
+        try:
+            raw_bytes = await asyncio.to_thread(_read_file_bytes, file_path)
+        except OSError:
+            raise _error(status.HTTP_409_CONFLICT, "markdown_format_missing") from None
+        markdown_text = _decode_markdown(raw_bytes, encoding)
+    else:
+        raise _error(status.HTTP_409_CONFLICT, "markdown_format_missing")
+
     text_sha256 = hashlib.sha256(markdown_text.encode("utf-8")).hexdigest()
     return await _run_checked(
         request,
