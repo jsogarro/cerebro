@@ -34,6 +34,39 @@ class APIError(Exception):
         super().__init__(f"API Error ({status_code}): {detail}")
 
 
+_RESEARCH_SCOPE_LIST_FIELDS = frozenset({"domains", "languages", "geographic_scope"})
+_RESEARCH_SCOPE_FIELDS = frozenset(
+    {
+        "depth_level",
+        "domains",
+        "time_period_start",
+        "time_period_end",
+        "languages",
+        "geographic_scope",
+        "max_sources",
+        "parameters",
+    }
+)
+
+
+def _normalize_scope_payload(scope: dict[str, Any]) -> dict[str, Any]:
+    """Map CLI ``key=value`` pairs onto ``ResearchScope`` fields plus ``parameters``."""
+    payload: dict[str, Any] = {}
+    extra_params: dict[str, Any] = {}
+    for key, value in scope.items():
+        if key == "parameters" and isinstance(value, dict):
+            extra_params.update(value)
+        elif key in _RESEARCH_SCOPE_LIST_FIELDS:
+            payload[key] = value if isinstance(value, list) else [str(value)]
+        elif key in _RESEARCH_SCOPE_FIELDS:
+            payload[key] = value
+        else:
+            extra_params[key] = value
+    if extra_params:
+        payload["parameters"] = extra_params
+    return payload
+
+
 def _token_subject(token: str | None) -> str | None:
     """Return the ``sub`` claim of a JWT without verifying it (the API does)."""
     if not token:
@@ -180,7 +213,7 @@ class ResearchAPIClient:
         }
 
         if scope:
-            request_data["scope"] = scope
+            request_data["scope"] = _normalize_scope_payload(scope)
 
         response = await self._request(
             "POST",
@@ -248,7 +281,7 @@ class ResearchAPIClient:
         response = await self._request(
             "POST",
             f"/api/v1/research/projects/{project_id}/refine",
-            json_data={"scope": scope},
+            json_data=_normalize_scope_payload(scope),
         )
         return ResearchProject(**response.json())
 
