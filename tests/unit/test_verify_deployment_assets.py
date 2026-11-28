@@ -141,6 +141,21 @@ MUTATIONS = {
         lambda d: d["spec"]["template"]["spec"]["containers"][0].pop("resources"),
         "lacks resource requests and limits",
     ),
+    "ephemeral snapshot volume": (
+        "Deployment",
+        lambda d: (
+            d["spec"]["template"]["spec"]["volumes"][-1].clear()
+            or d["spec"]["template"]["spec"]["volumes"][-1].update(
+                name="source-snapshots", emptyDir={}
+            )
+        ),
+        "must be a PersistentVolumeClaim",
+    ),
+    "ephemeral snapshot configmap path": (
+        "ConfigMap",
+        lambda d: d["data"].update(SOURCE_SNAPSHOT_DIR="/tmp"),
+        "must be a non-ephemeral absolute path",
+    ),
 }
 
 

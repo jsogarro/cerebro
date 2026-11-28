@@ -26,6 +26,7 @@ from src.models.db.document_critique import (  # noqa: F401
 from src.models.db.job_constants import JOB_STATUSES
 from src.models.db.uploaded_document import UploadedDocument
 from src.models.db.user import User
+from tests.integration.container_lifecycle import managed_postgres_container
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
@@ -50,7 +51,7 @@ def _alembic(url: str, *args: str) -> str:
 
 @pytest.fixture(name="server", scope="module")
 def server_fixture() -> Iterator[PostgresContainer]:
-    with PostgresContainer(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="postgres:16-alpine") as container:
         yield container
 
 

@@ -136,6 +136,57 @@ def _check_networking(docs: list[dict[str, Any]]) -> Iterable[str]:
             yield f"HPA/{hpa['metadata']['name']}: target {ref['kind']}/{ref['name']} not rendered"
 
 
+def _configmap_data(docs: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+    return {
+        d["metadata"]["name"]: d.get("data") or {}
+        for d in docs
+        if d["kind"] == "ConfigMap"
+    }
+
+
+def _check_snapshot_storage(docs: list[dict[str, Any]]) -> Iterable[str]:
+    configmaps = _configmap_data(docs)
+    for dep in (d for d in docs if d["kind"] == "Deployment"):
+        who = f"Deployment/{dep['metadata']['name']}"
+        spec = _pod_spec(dep)
+        volumes = {v["name"]: v for v in spec.get("volumes", [])}
+        for c in spec["containers"]:
+            snapshot_dir: str | None = None
+            for src in c.get("envFrom", []):
+                cm_ref = src.get("configMapRef")
+                if cm_ref:
+                    val = configmaps.get(cm_ref["name"], {}).get("SOURCE_SNAPSHOT_DIR")
+                    if val:
+                        snapshot_dir = val
+            for env_item in c.get("env", []):
+                if env_item.get("name") == "SOURCE_SNAPSHOT_DIR" and env_item.get(
+                    "value"
+                ):
+                    snapshot_dir = env_item["value"]
+            if snapshot_dir is None:
+                continue
+            if not snapshot_dir.startswith("/") or snapshot_dir.rstrip("/") in {
+                "/tmp",
+                "/var/tmp",
+            }:
+                yield f"{who}: SOURCE_SNAPSHOT_DIR {snapshot_dir!r} must be a non-ephemeral absolute path"
+                continue
+            mount = next(
+                (
+                    m
+                    for m in c.get("volumeMounts", [])
+                    if m.get("mountPath") == snapshot_dir
+                ),
+                None,
+            )
+            if mount is None:
+                yield f"{who}: SOURCE_SNAPSHOT_DIR {snapshot_dir!r} has no matching volumeMount"
+                continue
+            vol = volumes.get(mount["name"])
+            if vol is None or "persistentVolumeClaim" not in vol:
+                yield f"{who}: volume {mount['name']!r} for SOURCE_SNAPSHOT_DIR must be a PersistentVolumeClaim"
+
+
 def _check_workloads(
     docs: list[dict[str, Any]], allow_placeholder_digest: bool
 ) -> Iterable[str]:
@@ -149,6 +200,7 @@ def _check_workloads(
                 yield f"{who}: image {image!r} carries the placeholder digest"
             if not {"requests", "limits"} <= set(c.get("resources", {})):
                 yield f"{who}: container {c['name']} lacks resource requests and limits"
+    yield from _check_snapshot_storage(docs)
 
 
 def _check_identity(docs: list[dict[str, Any]]) -> Iterable[str]:

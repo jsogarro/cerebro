@@ -106,6 +106,7 @@ def test_ready_when_both_dependencies_answer(probe: Any) -> None:
         "redis": "ok",
         "audit_logger": "ok",
         "jwt_keys": "ok",
+        "snapshot_store": "ok",
     }
     assert clients[0].closed
 
@@ -118,6 +119,7 @@ def test_database_failure_is_503(probe: Any) -> None:
         "redis": "ok",
         "audit_logger": "ok",
         "jwt_keys": "ok",
+        "snapshot_store": "ok",
     }
 
 
@@ -129,8 +131,33 @@ def test_redis_failure_is_503(probe: Any) -> None:
         "redis": "unavailable",
         "audit_logger": "ok",
         "jwt_keys": "ok",
+        "snapshot_store": "ok",
     }
     assert clients[0].closed
+
+
+def test_missing_production_snapshot_dir_is_503(
+    probe: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    monkeypatch.setattr(health.settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(
+        health.settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path / "missing-snapshots")
+    )
+    response, _ = probe()
+    assert response.status_code == 503
+    assert response.json()["checks"]["snapshot_store"] == "unavailable"
+
+
+def test_ephemeral_tmp_snapshot_dir_in_production_is_503(
+    probe: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(health.settings, "ENVIRONMENT", "production")
+    monkeypatch.setattr(
+        health.settings, "SOURCE_SNAPSHOT_DIR", "/tmp/cerebro-ephemeral"
+    )
+    response, _ = probe()
+    assert response.status_code == 503
+    assert response.json()["checks"]["snapshot_store"] == "unavailable"
 
 
 def test_stopped_audit_logger_is_503(probe: Any) -> None:

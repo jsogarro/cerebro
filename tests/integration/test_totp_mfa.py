@@ -23,7 +23,6 @@ from httpx import ASGITransport
 from jose import jwt as jose_jwt
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from testcontainers.postgres import PostgresContainer
 
 from src.api.auth import auth_router
 from src.api.middleware.rate_limiter import InMemoryRateLimitStore
@@ -34,6 +33,7 @@ from src.models.db.session import get_session
 from src.models.db.user import User
 from src.security.audit_middleware import AuditTrailMiddleware
 from src.security.login_throttle import LoginThrottle
+from tests.integration.container_lifecycle import managed_postgres_container
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
@@ -87,7 +87,7 @@ class _AuditSpy:
 
 @pytest.fixture(name="url", scope="module")
 def url_fixture() -> Iterator[str]:
-    with PostgresContainer(image="postgres:16-alpine") as server:
+    with managed_postgres_container(image="postgres:16-alpine") as server:
         host, port = server.get_container_host_ip(), server.get_exposed_port(5432)
         url = f"postgresql://{server.username}:{server.password}@{host}:{port}/{server.dbname}"
         result = subprocess.run(

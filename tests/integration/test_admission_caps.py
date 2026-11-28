@@ -34,6 +34,7 @@ from src.repositories.run_lifecycle_repository import (
     RunCapExceededError,
     RunLifecycleRepository,
 )
+from tests.integration.container_lifecycle import managed_postgres_container
 from tests.integration.crash_fixtures import (
     ORG_ID,
     _RoutingDecisionStub,
@@ -308,7 +309,7 @@ def _apply_roles(url: str) -> None:
 
 @pytest.fixture(name="rls_server", scope="module")
 def rls_server_fixture() -> Iterator[PostgresContainer]:
-    with PostgresContainer(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="postgres:16-alpine") as container:
         yield container
 
 

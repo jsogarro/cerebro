@@ -22,6 +22,8 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from testcontainers.postgres import PostgresContainer
 
+from tests.integration.container_lifecycle import managed_postgres_container
+
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -143,7 +145,7 @@ async def _table_names(database_url: str) -> set[str]:
 @pytest.fixture(name="postgres_server", scope="module")
 def postgres_server_fixture() -> Iterator[PostgresContainer]:
     """A dedicated, empty PostgreSQL server for migration runs."""
-    with PostgresContainer(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="postgres:16-alpine") as container:
         yield container
 
 

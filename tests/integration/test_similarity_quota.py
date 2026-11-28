@@ -18,6 +18,7 @@ from src.models.db.user import User
 from src.repositories.similarity_repository import active_similarity_checks
 from src.services import similarity_service as service
 from src.services.document_jobs import JobLimits, QuotaExceeded, admit
+from tests.integration.container_lifecycle import managed_postgres_container
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
@@ -27,7 +28,7 @@ USERS = {i: uuid.uuid4() for i in range(1, 5)}
 
 @pytest.fixture(name="server", scope="module")
 def server_fixture() -> Iterator[PostgresContainer]:
-    with PostgresContainer(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="postgres:16-alpine") as container:
         yield container
 
 

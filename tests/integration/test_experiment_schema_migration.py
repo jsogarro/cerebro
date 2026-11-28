@@ -38,9 +38,9 @@ def database_url() -> Iterator[str]:
     if url:
         yield url
         return
-    from testcontainers.postgres import PostgresContainer
+    from tests.integration.container_lifecycle import managed_postgres_container
 
-    with PostgresContainer(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="postgres:16-alpine") as container:
         yield (
             f"postgresql://{container.username}:{container.password}"
             f"@{container.get_container_host_ip()}:{container.get_exposed_port(5432)}"

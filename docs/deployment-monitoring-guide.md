@@ -61,7 +61,9 @@ Several files the production compose file mounts are not in the repository: `doc
 
 `docker/nginx/nginx.conf` rate-limits `/api/` (10 requests per second per client address, burst 20) and `/ws` (5 per second, burst 10), proxies `/api/` and `/ws` to `api:8000`, answers `/health` with a fixed `200 healthy` that never reaches the API, serves `/docs` from its own static root (404 there, so FastAPI's `/docs` is not reachable through the proxy even with `DEBUG=true`) and sends everything else to `web:8080`. The `/ws` location keeps connections open for up to 86400 seconds.
 
-The `api` service mounts the named volume `source_snapshots_prod` at `/var/lib/cerebro/source_snapshots`. The production image sets that path as the default `SOURCE_SNAPSHOT_DIR` and creates it owned by the `app` user, so the volume is writable under `read_only: true` and the snapshots survive container replacement.
+The `api` service mounts the named volume `source_snapshots_prod` at `/var/lib/cerebro/source_snapshots` and sets `SOURCE_SNAPSHOT_DIR=/var/lib/cerebro/source_snapshots`. The production image creates that path owned by the `app` user, so the volume is writable under `read_only: true` and snapshots survive container replacement. Startup and `/ready` verify that `SOURCE_SNAPSHOT_DIR` exists, is writable, and does not point to temporary storage (`/tmp` or `/var/tmp`) when `ENVIRONMENT=production`.
+
+Run a disposable backup and restore drill without modifying live volumes with `./scripts/verify_restore.sh` (or `./scripts/verify_restore.sh --backup-dir <dir>` to verify an existing backup created by `python scripts/backup_restore.py backup`).
 
 ## Kubernetes
 
@@ -99,7 +101,7 @@ No manifest in `k8s/` deploys a web image, so the workflow builds none. The veri
 
 ## Health and readiness
 
-The probes `GET /health`, `GET /live`, `GET /ready` and `GET /ws/health` are unauthenticated; their bodies and the public-route allowlist are in [HTTP API](reference/03-http-api.md#health-and-metrics), and what `/ready` checks is in [security, audit and observability](reference/12-security-audit-observability.md#health-probes). The Dockerfile healthcheck calls `/health`; the `api` service healthcheck in both compose files calls `/ready`, and the `nginx` service healthchecks call nginx's proxied `/health`; the Kubernetes deployment uses `/health` for liveness and `/ready` for readiness. `/health` checks no dependency, so use `/ready` to confirm Postgres, Redis, the audit logger and the JWT keys. The rate limiter skips these paths.
+The probes `GET /health`, `GET /live`, `GET /ready` and `GET /ws/health` are unauthenticated; their bodies and the public-route allowlist are in [HTTP API](reference/03-http-api.md#health-and-metrics), and what `/ready` checks is in [security, audit and observability](reference/12-security-audit-observability.md#health-probes). The Dockerfile healthcheck calls `/health`; the `api` service healthcheck in both compose files calls `/ready`, and the `nginx` service healthchecks call nginx's proxied `/health`; the Kubernetes deployment uses `/health` for liveness and `/ready` for readiness. `/health` checks no dependency, so use `/ready` to confirm Postgres, Redis, the audit logger, the JWT keys and `snapshot_store` (`SOURCE_SNAPSHOT_DIR` readability/writability and non-ephemeral production mount). The rate limiter skips these paths.
 
 ## Monitoring
 

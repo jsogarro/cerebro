@@ -26,6 +26,7 @@ from testcontainers.postgres import PostgresContainer
 
 from src.models.db import *  # noqa: F403  (register every table on Base.metadata)
 from src.models.db.base import Base
+from tests.integration.container_lifecycle import managed_postgres_container
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
@@ -150,7 +151,7 @@ async def _table_names(database_url: str) -> set[str]:
 @pytest.fixture(name="postgres_server", scope="module")
 def postgres_server_fixture() -> Iterator[PostgresContainer]:
     """A dedicated, empty PostgreSQL server for migration runs."""
-    with PostgresContainer(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="postgres:16-alpine") as container:
         yield container
 
 

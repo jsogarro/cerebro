@@ -5,6 +5,7 @@ Health check endpoints for Research Platform.
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 import redis.asyncio as redis
 from fastapi import APIRouter, Request, status
@@ -13,6 +14,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from src.core.acquisition.snapshots import verify_snapshot_storage
 from src.core.config import settings
 from src.core.provider_readiness import observed_provider_state
 from src.middleware.auth_middleware import get_jwt_service
@@ -53,6 +55,15 @@ async def _check_jwt_keys() -> None:
     await get_jwt_service()
 
 
+async def _check_snapshot_store() -> None:
+    await asyncio.to_thread(
+        verify_snapshot_storage,
+        Path(settings.SOURCE_SNAPSHOT_DIR),
+        require_existing=settings.ENVIRONMENT == "production",
+        forbid_temp=settings.ENVIRONMENT == "production",
+    )
+
+
 async def _probe(name: str, check: Callable[[], Awaitable[None]]) -> str:
     try:
         await asyncio.wait_for(check(), timeout=_PROBE_TIMEOUT_SECONDS)
@@ -72,6 +83,7 @@ async def readiness_check(request: Request) -> JSONResponse:
             "audit_logger", lambda: _check_audit_logger(request)
         ),
         "jwt_keys": await _probe("jwt_keys", _check_jwt_keys),
+        "snapshot_store": await _probe("snapshot_store", _check_snapshot_store),
     }
     ready = all(v == "ok" for v in checks.values())
     # Informational: readiness never probes a provider (a probe spends tokens) and

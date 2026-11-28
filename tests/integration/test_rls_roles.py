@@ -31,6 +31,7 @@ from src.models.db.execution_authority import AgentExecutionAuthority
 from src.models.db.run_event import AgentRunEvent, AgentRunEventOutbox
 from src.models.db.run_lifecycle import AgentRun
 from src.models.db.user import User
+from tests.integration.container_lifecycle import managed_postgres_container
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
@@ -98,7 +99,7 @@ def _apply_roles(url: str) -> None:
 
 @pytest.fixture(name="server", scope="module")
 def server_fixture() -> Iterator[PostgresContainer]:
-    with PostgresContainer(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="postgres:16-alpine") as container:
         yield container
 
 

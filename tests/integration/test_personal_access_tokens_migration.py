@@ -20,6 +20,7 @@ from testcontainers.postgres import PostgresContainer
 from src.models.db.base import Base
 from src.models.db.personal_access_token import PersonalAccessToken  # noqa: F401
 from src.models.db.user import User
+from tests.integration.container_lifecycle import managed_postgres_container
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
@@ -48,7 +49,7 @@ def _alembic(url: str, *args: str) -> str:
 
 @pytest.fixture(name="server", scope="module")
 def server_fixture() -> Iterator[PostgresContainer]:
-    with PostgresContainer(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="postgres:16-alpine") as container:
         yield container
 
 

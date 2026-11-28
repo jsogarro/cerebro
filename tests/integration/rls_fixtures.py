@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import (
 )
 from testcontainers.postgres import PostgresContainer
 
+from tests.integration.container_lifecycle import managed_postgres_container
 from tests.integration.test_rls_roles import ALEMBIC, _apply_roles, _role_url, _run
 
 Factory = Callable[[], AsyncSession]
@@ -24,7 +25,7 @@ Factory = Callable[[], AsyncSession]
 
 @pytest.fixture(name="server", scope="module")
 def server_fixture() -> Iterator[PostgresContainer]:
-    with PostgresContainer(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="postgres:16-alpine") as container:
         yield container
 
 

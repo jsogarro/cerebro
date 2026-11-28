@@ -10,10 +10,10 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import CheckConstraint, UniqueConstraint, text
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
-from testcontainers.postgres import PostgresContainer
 
 from src.models.db.base import Base
 from src.models.db.execution_authority import AgentExecutionAuthority  # noqa: F401
+from tests.integration.container_lifecycle import managed_postgres_container
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
@@ -40,7 +40,7 @@ def _alembic(url: str, *args: str) -> str:
 
 @pytest.fixture(name="url", scope="module")
 def url_fixture() -> Iterator[str]:
-    with PostgresContainer(image="postgres:16-alpine") as server:
+    with managed_postgres_container(image="postgres:16-alpine") as server:
         host, port = server.get_container_host_ip(), server.get_exposed_port(5432)
         yield (
             f"postgresql://{server.username}:{server.password}"

@@ -28,7 +28,28 @@ The blacklist, user-revocation and refresh keys are security state: restore Redi
 - `REPORT_STORAGE_PATH` (default `./reports`): generated report files.
 - The JWT key pair at `JWT_PRIVATE_KEY_PATH` and `JWT_PUBLIC_KEY_PATH` (default `/secrets/jwt_private.pem` and `/secrets/jwt_public.pem`). The pair signs and verifies tokens; replacing it invalidates every issued token.
 
-In the development compose file, `source_snapshots` is a named volume mounted at `/var/lib/cerebro/source_snapshots`. In the production compose file the `source_snapshots_prod` volume is mounted at the same path, which the production image sets as the default `SOURCE_SNAPSHOT_DIR`. The Kubernetes manifests declare no volume for it; see [deployment and monitoring](deployment-monitoring-guide.md).
+In the development compose file, `source_snapshots` is a named volume mounted at `/var/lib/cerebro/source_snapshots`. In the production compose file `source_snapshots_prod` is mounted at the same path with `SOURCE_SNAPSHOT_DIR=/var/lib/cerebro/source_snapshots`. In Kubernetes, `k8s/pvc-source-snapshots.yaml` declares the `ReadWriteMany` claim `research-platform-source-snapshots` mounted at `/var/lib/cerebro/source_snapshots`, matching `k8s/configmap.yaml`. See [deployment and monitoring](deployment-monitoring-guide.md).
+
+## Backup manifest and disposable restore drill
+
+`scripts/backup_restore.py` captures a quiesced backup manifest (`manifest.json`) and copies all referenced `file://` snapshot bytes and filesystem-backed `report_formats` exports while holding a PostgreSQL advisory lock and `SHARE` table locks inside a `REPEATABLE READ` transaction (blocking concurrent artifact writes and retention purges across the snapshot boundary). The manifest records the Alembic schema revision, every live `file://` snapshot artifact and digest (skipping `invalidated` upload refs), filesystem export digests, and non-secret key-version identifiers; raw encryption and signing keys are never written to the backup.
+
+```bash
+python scripts/backup_restore.py backup \
+  --database-url "$DATABASE_URL" \
+  --snapshot-dir /var/lib/cerebro/source_snapshots \
+  --output-dir ./backups/run-2026-11-28 \
+  --dump-sql ./backups/run-2026-11-28/dump.sql
+```
+
+Verify any backup (or run a self-contained disposable drill with no arguments) using `./scripts/verify_restore.sh`:
+
+```bash
+./scripts/verify_restore.sh
+./scripts/verify_restore.sh --backup-dir ./backups/run-2026-11-28
+```
+
+`scripts/verify_restore.sh` restores only into disposable containers tagged with a unique run-scoped label and removes only containers created by that invocation on exit. It fails non-zero if any manifest or database-referenced snapshot or export is missing or altered by a single byte, or if the authenticated `GET /api/v1/runs/{run_id}/evidence` read fails against the restored state.
 
 ## Back up Postgres
 
