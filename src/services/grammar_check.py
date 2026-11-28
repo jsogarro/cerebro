@@ -237,7 +237,6 @@ def _build_chunks(
     chunk_size: int,
 ) -> tuple[tuple[AnnotatedChunk, ...], int]:
     ordered = sorted(markup_spans, key=lambda s: s.start)
-    # Build flat sequence of (raw_start, raw_end, item_dict).
     segments: list[tuple[int, int, dict[str, str]]] = []
     cursor = 0
     checked_chars = 0
@@ -246,11 +245,10 @@ def _build_chunks(
             seg = text[cursor : span.start]
             checked_chars += len(seg)
             segments.append((cursor, span.start, {"text": seg}))
-        item: dict[str, str] = {"markup": text[span.start : span.end]}
-        if span.interpret_as != "":
-            item["interpretAs"] = span.interpret_as
-        else:
-            item["interpretAs"] = ""
+        item: dict[str, str] = {
+            "markup": text[span.start : span.end],
+            "interpretAs": span.interpret_as,
+        }
         segments.append((span.start, span.end, item))
         cursor = span.end
     if cursor < len(text):
@@ -696,7 +694,7 @@ async def check_text(
                 dropped=dropped,
                 checked_chars=annotated.checked_chars,
             )
-        except Exception:
+        except (httpx.HTTPError, ValueError, OSError):
             return CheckResult(
                 status="not_checked",
                 reason="unavailable",
