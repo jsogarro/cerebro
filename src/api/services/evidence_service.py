@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import uuid
@@ -17,7 +18,11 @@ from src.core.acquisition.resolution import resolve as resolve_locator
 from src.core.acquisition.snapshots import FilesystemSnapshotStore
 from src.core.config import settings
 from src.core.contracts import ArtifactStatus
-from src.core.contracts.redaction import snapshot_digest
+from src.core.contracts.redaction import (
+    MIN_REDACTABLE_SECRET_LENGTH,
+    redact,
+    snapshot_digest,
+)
 from src.models.db.session import tenant_session
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.evidence_repository import EvidenceRepository
@@ -29,6 +34,22 @@ from src.repositories.tenant_scope import (
 DEFAULT_EVIDENCE_LIMIT: Final[int] = 100
 MAX_EVIDENCE_LIMIT: Final[int] = 500
 MAX_EXCERPT_CHARS: Final[int] = 4096
+MAX_SNAPSHOT_BYTES: Final[int] = 10 * 1024 * 1024
+
+_SECRET_SETTING_NAMES: Final[tuple[str, ...]] = (
+    "SECRET_KEY",
+    "JWT_SECRET_KEY",
+    "DOCUMENT_ENCRYPTION_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GOOGLE_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "TAVILY_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "OPENALEX_API_KEY",
+    "LANGFUSE_SECRET_KEY",
+)
 
 
 class RunNotFoundError(LookupError):
@@ -168,6 +189,34 @@ async def list_run_evidence_with_factory(
         )
 
 
+def _configured_secret_values() -> frozenset[str]:
+    values: set[str] = set()
+    for name in _SECRET_SETTING_NAMES:
+        candidate = getattr(settings, name, None)
+        if (
+            isinstance(candidate, str)
+            and len(candidate) >= MIN_REDACTABLE_SECRET_LENGTH
+        ):
+            values.add(candidate)
+    return frozenset(values)
+
+
+def _read_redacted_excerpt(
+    store: FilesystemSnapshotStore,
+    storage_uri: str,
+    expected_sha256: str,
+    locator: str,
+    known_secret_values: frozenset[str],
+) -> str | None:
+    raw = store.get(storage_uri, max_bytes=MAX_SNAPSHOT_BYTES)
+    if snapshot_digest(raw) != expected_sha256:
+        return None
+    resolved = resolve_locator(locator, raw).decode("utf-8", errors="replace")
+    redacted = redact(resolved, known_secret_values=known_secret_values)
+    text = redacted if isinstance(redacted, str) else resolved
+    return text[:MAX_EXCERPT_CHARS]
+
+
 async def read_run_evidence_excerpt(
     session: AsyncSession,
     run_id: str,
@@ -194,6 +243,8 @@ async def read_run_evidence_excerpt(
     excerpt: str | None = None
     if (
         snapshot is not None
+        and snapshot.run_id == run_id
+        and snapshot.content_sha256 == evidence.content_sha256
         and snapshot.status != ArtifactStatus.INVALIDATED.value
         and snapshot.storage_uri
     ):
@@ -201,12 +252,14 @@ async def read_run_evidence_excerpt(
             root=snapshot_root or Path(settings.SOURCE_SNAPSHOT_DIR)
         )
         try:
-            raw = store.get(snapshot.storage_uri)
-            if snapshot_digest(raw) == evidence.content_sha256:
-                resolved = resolve_locator(evidence.locator, raw).decode(
-                    "utf-8", errors="replace"
-                )
-                excerpt = resolved[:MAX_EXCERPT_CHARS]
+            excerpt = await asyncio.to_thread(
+                _read_redacted_excerpt,
+                store,
+                snapshot.storage_uri,
+                evidence.content_sha256,
+                evidence.locator,
+                _configured_secret_values(),
+            )
         except (OSError, LookupError, ValueError):
             excerpt = None
 
@@ -224,6 +277,7 @@ __all__ = [
     "DEFAULT_EVIDENCE_LIMIT",
     "MAX_EVIDENCE_LIMIT",
     "MAX_EXCERPT_CHARS",
+    "MAX_SNAPSHOT_BYTES",
     "EvidenceNotFoundError",
     "InvalidEvidenceCursorError",
     "RunEvidenceExcerpt",

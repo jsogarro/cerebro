@@ -6,6 +6,7 @@ cannot be probed across tenants. Projections carry what a client may see; they
 never hand back ORM rows, storage locations or an unscoped id.
 """
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -18,7 +19,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.contracts import ArtifactStatus, RunEventCursor
-from src.core.evaluation.registry import build_default_registry, evaluation_states
+from src.core.evaluation.registry import cached_default_registry, evaluation_states
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.claim_support_repository import ClaimSupportRepository
 from src.repositories.evaluation_result_repository import EvaluationResultRepository
@@ -31,6 +32,7 @@ DEFAULT_PAGE = 50
 # ponytail: states are computed over at most this many canonical rows; a run
 # with more per-claim rows than this needs a SQL aggregate instead.
 MAX_STATE_ROWS = 5000
+MAX_INLINE_ARTIFACT_CONTENT_BYTES = 512 * 1024
 RESEARCH_REPORT_ARTIFACT_KIND = "research_report"
 
 # The writers record fixed reasons and, on one failure path, ``str(exception)``,
@@ -292,10 +294,10 @@ def _verified_report_content(artifact: Any) -> Any | None:
     raw_content = metadata.get("content")
     if not isinstance(raw_content, str):
         return None
-    if (
-        hashlib.sha256(raw_content.encode("utf-8")).hexdigest()
-        != artifact.content_sha256
-    ):
+    raw_bytes = raw_content.encode("utf-8")
+    if len(raw_bytes) > MAX_INLINE_ARTIFACT_CONTENT_BYTES:
+        return None
+    if hashlib.sha256(raw_bytes).hexdigest() != artifact.content_sha256:
         return None
     try:
         return json.loads(raw_content)
@@ -441,7 +443,10 @@ class RunReadService:
             run_id, organization_id=self._org, limit=size + 1
         )
         claim_rows = await self._claim_supports.list_claim_supports_for_run(
-            run_id, organization_id=self._org, latest_per_claim=True
+            run_id,
+            organization_id=self._org,
+            latest_per_claim=True,
+            limit=MAX_STATE_ROWS,
         )
         claims_by_artifact: dict[str, list[ClaimSupportView]] = {}
         for claim_row in claim_rows:
@@ -490,10 +495,14 @@ class RunReadService:
             limit=MAX_STATE_ROWS,
         )
         claim_rows = await self._claim_supports.list_claim_supports_for_run(
-            run_id, organization_id=self._org, latest_per_claim=True
+            run_id,
+            organization_id=self._org,
+            latest_per_claim=True,
+            limit=MAX_STATE_ROWS,
         )
         rows = canonical[:size]
-        states = evaluation_states(build_default_registry(), canonical)
+        registry = await asyncio.to_thread(cached_default_registry)
+        states = evaluation_states(registry, canonical)
         return EvaluationCollection(
             items=[
                 EvaluationView(

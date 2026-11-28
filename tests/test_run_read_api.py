@@ -1081,3 +1081,213 @@ async def test_evidence_excerpt_verifies_snapshot_digest_and_isolates_tenants(
     assert tampered.status_code == 200, tampered.text
     assert tampered.json()["availability"] == "unavailable"
     assert tampered.json()["excerpt"] is None
+
+
+async def test_evidence_excerpt_redacts_secrets_and_enforces_run_and_size_bounds(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from src.api.services import evidence_service
+    from src.core.acquisition.snapshots import FilesystemSnapshotStore
+    from src.core.config import settings
+    from src.core.contracts.redaction import REDACTION_MARKER, snapshot_digest
+
+    client, factory = seeded
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+    store = FilesystemSnapshotStore(root=tmp_path)
+    secret_payload = (
+        b"Benchmark note with key sk-live-secret999999 and "
+        b"Authorization: Bearer tok-abcdef1234567890 in source."
+    )
+    secret_uri = store.put(secret_payload)
+    secret_digest = snapshot_digest(secret_payload)
+
+    other_payload = b"Evidence from a different run in the same org."
+    other_uri = store.put(other_payload)
+    other_digest = snapshot_digest(other_payload)
+
+    async with factory() as db:
+        await _seed_run(db, ORG_A, "run-a")
+        await _seed_run(db, ORG_A, "run-other")
+        org_a = uuid.UUID(ORG_A)
+        db.add(
+            AgentArtifact(
+                artifact_id="snap-secret",
+                run_id="run-a",
+                task_id="run-a-task",
+                organization_id=org_a,
+                kind="source_snapshot",
+                media_type="text/plain",
+                storage_uri=secret_uri,
+                content_sha256=secret_digest,
+                status="final",
+                trust="external_untrusted",
+                producer="search-evidence-recorder",
+                producer_kind="system",
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+        db.add(
+            AgentEvidence(
+                evidence_id="ev-secret",
+                run_id="run-a",
+                task_id="run-a-task",
+                organization_id=org_a,
+                source_type="search_result",
+                source_uri="https://example.test/secret-source",
+                snapshot_artifact_id="snap-secret",
+                content_sha256=secret_digest,
+                locator=f"bytes:0-{len(secret_payload)}",
+                locator_scheme="bytes",
+                locator_start=0,
+                locator_end=len(secret_payload),
+                trust="external_untrusted",
+                producer_kind="system",
+                parent_evidence_ids=[],
+                acquired_at=T0,
+            )
+        )
+        # Cross-run snapshot artifact within the same org must be rejected.
+        db.add(
+            AgentArtifact(
+                artifact_id="snap-other-run",
+                run_id="run-other",
+                task_id="run-other-task",
+                organization_id=org_a,
+                kind="source_snapshot",
+                media_type="text/plain",
+                storage_uri=other_uri,
+                content_sha256=other_digest,
+                status="final",
+                trust="external_untrusted",
+                producer="search-evidence-recorder",
+                producer_kind="system",
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+        db.add(
+            AgentEvidence(
+                evidence_id="ev-cross-run",
+                run_id="run-a",
+                task_id="run-a-task",
+                organization_id=org_a,
+                source_type="search_result",
+                source_uri="https://example.test/cross-run",
+                snapshot_artifact_id="snap-other-run",
+                content_sha256=other_digest,
+                locator=f"bytes:0-{len(other_payload)}",
+                locator_scheme="bytes",
+                locator_start=0,
+                locator_end=len(other_payload),
+                trust="external_untrusted",
+                producer_kind="system",
+                parent_evidence_ids=[],
+                acquired_at=T0,
+            )
+        )
+        await db.commit()
+
+    redacted_resp = await client.get(
+        "/api/v1/runs/run-a/evidence/ev-secret/excerpt", headers=_as(ORG_A)
+    )
+    assert redacted_resp.status_code == 200, redacted_resp.text
+    redacted_body = redacted_resp.json()
+    assert redacted_body["availability"] == "available"
+    assert redacted_body["content_sha256"] == secret_digest
+    assert REDACTION_MARKER in redacted_body["excerpt"]
+    assert "sk-live-secret999999" not in redacted_resp.text
+    assert "tok-abcdef1234567890" not in redacted_resp.text
+
+    cross_run = await client.get(
+        "/api/v1/runs/run-a/evidence/ev-cross-run/excerpt", headers=_as(ORG_A)
+    )
+    assert cross_run.status_code == 200, cross_run.text
+    assert cross_run.json()["availability"] == "unavailable"
+    assert cross_run.json()["excerpt"] is None
+
+    monkeypatch.setattr(evidence_service, "MAX_SNAPSHOT_BYTES", 16)
+    oversized = await client.get(
+        "/api/v1/runs/run-a/evidence/ev-secret/excerpt", headers=_as(ORG_A)
+    )
+    assert oversized.status_code == 200, oversized.text
+    assert oversized.json()["availability"] == "unavailable"
+    assert oversized.json()["excerpt"] is None
+
+
+async def test_run_read_bounds_inline_report_content_and_caches_registry(
+    seeded, monkeypatch
+) -> None:
+    import hashlib
+    import json
+
+    from src.api.services import run_read_service
+    from src.core.evaluation import registry as eval_registry
+    from src.repositories.claim_support_repository import ClaimSupportRepository
+
+    client, factory = seeded
+    monkeypatch.setattr(run_read_service, "MAX_INLINE_ARTIFACT_CONTENT_BYTES", 64)
+    large_report = json.dumps({"summary": "x" * 200}, sort_keys=True)
+    large_digest = hashlib.sha256(large_report.encode("utf-8")).hexdigest()
+
+    async with factory() as db:
+        await _seed_run(db, ORG_A, "run-a", evaluate="passed")
+        org_a = uuid.UUID(ORG_A)
+        db.add(
+            AgentArtifact(
+                artifact_id="run-a-large-report",
+                run_id="run-a",
+                task_id="run-a-task",
+                organization_id=org_a,
+                kind="research_report",
+                media_type="application/json",
+                storage_uri="inline://run-a-large-report",
+                content_sha256=large_digest,
+                status="final",
+                trust="derived_untrusted",
+                producer="direct_execution_service",
+                producer_kind="system",
+                metadata_={"content": large_report},
+                created_at=T0 + timedelta(seconds=5),
+                updated_at=T0 + timedelta(seconds=5),
+            )
+        )
+        for idx in range(3):
+            db.add(
+                AgentClaimSupport(
+                    claim_support_id=f"cs-bound-{idx}",
+                    run_id="run-a",
+                    artifact_id="run-a-large-report",
+                    claim_id=f"char:{idx}-{idx + 5}",
+                    organization_id=org_a,
+                    claim_text=f"Bounded claim {idx}.",
+                    status="unsupported",
+                    evidence_ids=[],
+                    evidence_count=0,
+                    absent_evidence_reason="not_attempted",
+                    evaluator_id="claim_support_resolver",
+                    evaluator_version="1",
+                    producer_kind="system",
+                    explanation="Initial pass.",
+                    evaluated_at=T0 + timedelta(seconds=idx),
+                    recorded_at=T0 + timedelta(seconds=idx),
+                )
+            )
+        await db.commit()
+
+        limited = await ClaimSupportRepository(db).list_claim_supports_for_run(
+            "run-a", organization_id=org_a, limit=2
+        )
+        assert len(limited) == 2
+
+    artifacts = await client.get("/api/v1/runs/run-a/artifacts", headers=_as(ORG_A))
+    assert artifacts.status_code == 200, artifacts.text
+    report_view = next(
+        a for a in artifacts.json()["items"] if a["artifact_id"] == "run-a-large-report"
+    )
+    assert report_view["content"] is None
+
+    eval_registry._REGISTRY_CACHE.clear()
+    first = eval_registry.cached_default_registry()
+    second = eval_registry.cached_default_registry()
+    assert first is second

@@ -11,8 +11,8 @@ set -euo pipefail
 
 # Never leak operator provider credentials or load local .env files.
 unset OPENAI_API_KEY ANTHROPIC_API_KEY GOOGLE_API_KEY GEMINI_API_KEY \
-      OPENROUTER_API_KEY TAVILY_API_KEY PERPLEXITY_API_KEY \
-      LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY
+      DEEPSEEK_API_KEY OPENROUTER_API_KEY TAVILY_API_KEY PERPLEXITY_API_KEY \
+      OPENALEX_API_KEY HF_TOKEN LANGFUSE_PUBLIC_KEY LANGFUSE_SECRET_KEY
 export CEREBRO_DISABLE_DOTENV=true
 export ENABLE_LIVE_EVAL=0
 export LANGFUSE_ENABLED=false
@@ -20,9 +20,12 @@ export ENVIRONMENT=development
 export LOG_LEVEL=INFO
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PYTHON_BIN="${PYTHON_BIN:-python3}"
-if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
-    PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
+if [[ -z "${PYTHON_BIN:-}" ]]; then
+    if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
+        PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
+    else
+        PYTHON_BIN="python3"
+    fi
 fi
 
 RUN_SUFFIX="$$-$(date +%s)"
@@ -42,15 +45,33 @@ RESTART_HELPER="${TMP_DIR}/restart_api.sh"
 
 mkdir -p "${SNAPSHOT_DIR}" "${ARTIFACT_DIR}"
 
+stop_pid() {
+    local pid="$1"
+    if [[ -z "${pid}" ]] || ! kill -0 "${pid}" 2>/dev/null; then
+        return 0
+    fi
+    kill "${pid}" 2>/dev/null || true
+    for _ in $(seq 1 75); do
+        if ! kill -0 "${pid}" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.2
+    done
+    kill -9 "${pid}" 2>/dev/null || true
+    for _ in $(seq 1 25); do
+        if ! kill -0 "${pid}" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.2
+    done
+}
+
 cleanup() {
     local exit_code=$?
     if [[ -f "${API_PID_FILE}" ]]; then
         local api_pid
         api_pid="$(cat "${API_PID_FILE}" 2>/dev/null || true)"
-        if [[ -n "${api_pid}" ]] && kill -0 "${api_pid}" 2>/dev/null; then
-            kill "${api_pid}" 2>/dev/null || true
-            wait "${api_pid}" 2>/dev/null || true
-        fi
+        stop_pid "${api_pid}"
     fi
     docker rm -f "${PG_CONTAINER}" "${REDIS_CONTAINER}" >/dev/null 2>&1 || true
     rm -rf "${TMP_DIR}"
@@ -136,7 +157,14 @@ echo "Applying database roles and running Alembic migrations..."
 
 wait_for_api() {
     local url="http://127.0.0.1:${API_PORT}/ready"
+    local api_pid
+    api_pid="$(cat "${API_PID_FILE}" 2>/dev/null || true)"
     for _ in $(seq 1 45); do
+        if [[ -n "${api_pid}" ]] && ! kill -0 "${api_pid}" 2>/dev/null; then
+            echo "ERROR: fixture API (pid ${api_pid}) exited before becoming ready" >&2
+            tail -n 60 "${API_LOG_FILE}" >&2 || true
+            return 1
+        fi
         if curl -fsS "${url}" >/dev/null 2>&1; then
             return 0
         fi
@@ -165,8 +193,26 @@ set -euo pipefail
 if [[ -f "${API_PID_FILE}" ]]; then
     pid="\$(cat "${API_PID_FILE}" 2>/dev/null || true)"
     if [[ -n "\${pid}" ]] && kill -0 "\${pid}" 2>/dev/null; then
-        kill "\${pid}"
-        wait "\${pid}" 2>/dev/null || true
+        kill "\${pid}" 2>/dev/null || true
+        for _ in \$(seq 1 75); do
+            if ! kill -0 "\${pid}" 2>/dev/null; then
+                break
+            fi
+            sleep 0.2
+        done
+        if kill -0 "\${pid}" 2>/dev/null; then
+            kill -9 "\${pid}" 2>/dev/null || true
+            for _ in \$(seq 1 25); do
+                if ! kill -0 "\${pid}" 2>/dev/null; then
+                    break
+                fi
+                sleep 0.2
+            done
+        fi
+        if kill -0 "\${pid}" 2>/dev/null; then
+            echo "ERROR: previous fixture API (pid \${pid}) did not exit" >&2
+            exit 1
+        fi
     fi
 fi
 cd "${REPO_ROOT}"
@@ -174,14 +220,21 @@ cd "${REPO_ROOT}"
     --host 127.0.0.1 \
     --port "${API_PORT}" \
     >>"${API_LOG_FILE}" 2>&1 &
-echo \$! >"${API_PID_FILE}"
+new_pid=\$!
+echo "\${new_pid}" >"${API_PID_FILE}"
 for _ in \$(seq 1 45); do
+    if ! kill -0 "\${new_pid}" 2>/dev/null; then
+        echo "ERROR: restarted fixture API (pid \${new_pid}) exited before becoming ready" >&2
+        tail -n 60 "${API_LOG_FILE}" >&2 || true
+        exit 1
+    fi
     if curl -fsS "http://127.0.0.1:${API_PORT}/ready" >/dev/null 2>&1; then
         exit 0
     fi
     sleep 1
 done
 echo "ERROR: restarted fixture API did not become ready" >&2
+tail -n 60 "${API_LOG_FILE}" >&2 || true
 exit 1
 EOF
 chmod +x "${RESTART_HELPER}"

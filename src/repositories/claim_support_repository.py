@@ -164,14 +164,16 @@ class ClaimSupportRepository:
         *,
         organization_id: OrganizationId,
         latest_per_claim: bool = False,
+        limit: int | None = None,
     ) -> list[AgentClaimSupport]:
         """Return a run's judgments ordered ``(artifact_id, claim_id,
-        recorded_at, id)``, or only the last one per claim.
+        recorded_at, evaluated_at, id)``, or only the last one per claim.
 
-        ``recorded_at`` is the database's clock; the evaluator-supplied
-        ``evaluated_at`` is never an ordering key, because a pod with a fast
-        clock would make an older verdict look newest. ``id`` breaks ties
-        between rows written in one transaction.
+        ``recorded_at`` (the database clock) is the primary time key so a pod
+        with a fast clock cannot make an older write outrank a newer one.
+        ``evaluated_at`` and ``id`` break ties only when two rows share the
+        same ``recorded_at`` timestamp (for example within a single tick or
+        under one-second timestamp granularity).
         """
         query = (
             select(AgentClaimSupport)
@@ -189,6 +191,8 @@ class ClaimSupportRepository:
             AgentClaimSupport.organization_id,
             normalize_organization_id(organization_id),
         )
+        if limit is not None:
+            query = query.limit(limit)
         rows = list((await self.session.execute(query)).scalars().all())
         if not latest_per_claim:
             return rows

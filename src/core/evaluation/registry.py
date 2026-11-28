@@ -145,6 +145,58 @@ def build_default_registry() -> EvaluatorRegistry:
     return registry
 
 
+_REGISTRY_CACHE: dict[
+    tuple[
+        str | None,
+        str | None,
+        tuple[int, int] | None,
+        str | None,
+        str | None,
+        tuple[int, int] | None,
+        str,
+    ],
+    EvaluatorRegistry,
+] = {}
+
+
+def _file_signature(path_value: str | None) -> tuple[int, int] | None:
+    if not path_value:
+        return None
+    try:
+        stat = Path(path_value).stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def cached_default_registry() -> EvaluatorRegistry:
+    """Return ``build_default_registry()`` cached by settings and file stat.
+
+    Avoids re-reading and SHA-256 hashing pinned manifest/corpus files on every
+    HTTP read while still invalidating immediately if configuration or on-disk
+    files change.
+    """
+    from src.core.config import settings
+
+    key = (
+        settings.CLAIM_SUPPORT_FIXTURE_MANIFEST,
+        settings.CLAIM_SUPPORT_FIXTURE_MANIFEST_SHA256,
+        _file_signature(settings.CLAIM_SUPPORT_FIXTURE_MANIFEST),
+        settings.CITATION_CORPUS,
+        settings.CITATION_CORPUS_SHA256,
+        _file_signature(settings.CITATION_CORPUS),
+        str(settings.SOURCE_SNAPSHOT_DIR),
+    )
+    cached = _REGISTRY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    registry = build_default_registry()
+    if len(_REGISTRY_CACHE) >= 16:
+        _REGISTRY_CACHE.clear()
+    _REGISTRY_CACHE[key] = registry
+    return registry
+
+
 def evaluation_states(
     registry: EvaluatorRegistry, canonical_rows: Iterable[object]
 ) -> Mapping[tuple[str, str, str], str]:

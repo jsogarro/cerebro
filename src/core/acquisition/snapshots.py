@@ -213,23 +213,33 @@ class FilesystemSnapshotStore:
         self._write_once(path, bytes(data))
         return _to_uri(path)
 
-    def get(self, storage_uri: str) -> bytes:
+    def get(self, storage_uri: str, *, max_bytes: int | None = None) -> bytes:
         """Return the verbatim bytes at ``storage_uri``, or refuse.
 
         Raises:
             SnapshotIntegrityError: The URI is not a ``file://`` location
-                inside this store, or the stored bytes do not hash to the
-                address they are stored at.
+                inside this store, the stored file exceeds ``max_bytes``, or
+                the stored bytes do not hash to the address they are stored at.
             SnapshotNotFoundError: Nothing is stored at that address.
         """
 
         path = self._resolve_uri(storage_uri)
         try:
+            if max_bytes is not None and path.stat().st_size > max_bytes:
+                raise SnapshotIntegrityError(
+                    f"snapshot at {storage_uri!r} exceeds the {max_bytes}-byte "
+                    "read limit; refusing to load it into memory"
+                )
             data = path.read_bytes()
         except FileNotFoundError as error:
             raise SnapshotNotFoundError(
                 f"no snapshot is stored at {storage_uri!r}"
             ) from error
+        if max_bytes is not None and len(data) > max_bytes:
+            raise SnapshotIntegrityError(
+                f"snapshot at {storage_uri!r} exceeds the {max_bytes}-byte "
+                "read limit; refusing to resolve it"
+            )
 
         digest = snapshot_digest(data)
         if digest != path.name:
