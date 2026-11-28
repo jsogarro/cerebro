@@ -73,9 +73,9 @@ No remaining orphan modules.
 
 ## Dead execution attributes
 
-> **Not wired.** Two settings in `Settings` are declared without active readers under `src/`. The live execution path is described in [research execution](05-research-execution.md).
+> **Not wired.** One setting in `Settings` is declared without an active reader under `src/`. The live execution path is described in [research execution](05-research-execution.md).
 
-- `Settings.TEMPORAL_HOST` and `Settings.OTEL_EXPORTER_OTLP_ENDPOINT` have no reader under `src/` outside `get_ai_brain_config` (`config/production.py` and `config/staging.py` read their own copies).
+- `Settings.TEMPORAL_HOST` has no reader under `src/` outside `get_ai_brain_config` (`config/production.py` and `config/staging.py` read their own copies).
 
 ## Settings with no effect
 
