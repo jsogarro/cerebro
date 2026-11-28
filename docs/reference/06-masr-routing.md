@@ -44,7 +44,7 @@ MASR (Multi-Agent System Router) turns a query into a routing decision: a comple
 
 ## Collaboration modes
 
-`CollaborationMode` (`src/core/contracts/execution_plan.py`) has six values. `COLLABORATION_MODE_SUPPORT` marks four as implemented and two as explicitly rejected:
+`CollaborationMode` (`src/core/contracts/execution_plan.py`) has six values. `COLLABORATION_MODE_SUPPORT` marks five as implemented and one as explicitly rejected:
 
 | Mode | Plan compilation | Notes |
 |---|---|---|
@@ -52,19 +52,18 @@ MASR (Multi-Agent System Router) turns a query into a routing decision: a comple
 | `direct` | Implemented | One worker |
 | `parallel` | Implemented | Workers run side by side |
 | `hierarchical` | Implemented | Supervisor-style layout |
-| `debate` | Explicitly rejected | `ExecutionPlanCompiler.compile` raises `ValueError("unsupported collaboration mode")` |
-| `ensemble` | Explicitly rejected | Same rejection |
+| `debate` | Implemented | Proponent, critic, and synthesis adjudication DAG |
+| `ensemble` | Explicitly rejected | `ExecutionPlanCompiler.compile` raises `ValueError("unsupported collaboration mode")` |
 
 `MASRouter._determine_collaboration_mode` chooses a mode in this order:
 
 1. `fast_path` when `_should_use_fast_path` is true: the setting `MASR_FAST_PATH_ENABLED` (default `true`, read at call time) is on, complexity is `simple`, exactly one domain and one subtask were found, `uncertainty` is at most 0.3 and the priority is not `critical`.
 2. `direct` for any other `simple` query.
 3. `parallel` when more than two domains were found.
-4. `debate` when `uncertainty` is above 0.7.
-5. `hierarchical` for a `complex` query.
-6. `parallel` otherwise.
+4. `hierarchical` for a `complex` query.
+5. `parallel` otherwise.
 
-Rule 4 can return `debate` for a `moderate` or `complex` query with at most two domains, and a `debate` decision does not compile into an execution plan. No rule returns `ensemble`.
+Uncatalogued routing does not auto-select `debate` or `ensemble`; `debate` is selected when pinned by a workflow catalogue shape (`WorkflowShape`).
 
 ## Strategies
 
@@ -109,7 +108,7 @@ The strategy budget caps `parallel` and `hierarchical` counts (`_get_strategy_bu
 | `quality_focused` | 4 | 10 | 3 | 5 |
 | `balanced`, `adaptive` | 3 | 6 | 3 | 3 |
 
-The supervisor type comes from the first detected domain: `research`, `content`, `analytics`, `finance` and `service` map to themselves, `multimodal` maps to `content` and an unknown or missing domain maps to `research`. The worker type names are the strings in `MASRouter._get_domain_worker_types` (for example `research_specialist` and `financial_analysis`); they are routing labels and are not keys of the agent catalogue described in [agents and supervisors](07-agents-and-supervisors.md).
+The supervisor type comes from the first detected domain: `research`, `content`, `analytics` and `finance` map to themselves, `multimodal` maps to `content`, and any unbacked or missing domain (including `service`) falls back to `research`. The worker type names are the strings in `MASRouter._get_domain_worker_types` (for example `research_specialist` and `financial_analysis`); they are routing labels and are not keys of the agent catalogue described in [agents and supervisors](07-agents-and-supervisors.md).
 
 ## Cost model and limits
 

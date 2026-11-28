@@ -45,9 +45,9 @@ Cerebro has 17 worker agents, four domain supervisors, a direct agent API and a 
 | `financial_calculator` | `FinancialCalculatorAgent` | `src/agents/financial_calculator_agent.py` | finance | none (deterministic wrapper around `finance_math`) |
 | `verification` | `VerificationAgent` | `src/agents/verification_agent.py` | cross-cutting | every supervisor (QA gate) |
 
-The `content` supervisor registers `content_planning` and its `plan_content` node builds a task payload for it, but no node sends that worker a message, so `content_planning` never produces a result inside the supervisor workflow.
+The `content` supervisor executes `content_planning` during `plan_content` via the shared verification loop and passes its output as `background` into the `drafting` phase.
 
-`SUPERVISOR_KEYS` has four supervisors: `analytics`, `content`, `finance` and `research`. `DOMAIN_KEYS` has seven domain keys: `analytics`, `content`, `finance`, `general`, `multimodal`, `research` and `service`. The domain registry maps each to a supervisor name: `analytics`, `content` and `research` to themselves, `finance` to `research`, `general` to `research`, `multimodal` to `content` and `service` to `service`. The registry has no supervisor registered under `service`, and `MASRSupervisorBridge` resolves a domain through this map only when MASR proposes a generic supervisor type (`general`, `parallel_coordinator` or `hierarchical_supervisor`). The `QueryDomain` values that MASR produces are in [MASR routing](06-masr-routing.md).
+`SUPERVISOR_KEYS` has four supervisors: `analytics`, `content`, `finance` and `research`. `DOMAIN_KEYS` has six domain keys: `analytics`, `content`, `finance`, `general`, `multimodal` and `research`. Every domain key resolves to a registered supervisor: `analytics`, `content` and `research` map to themselves, `finance` and `general` map to `research`, and `multimodal` maps to `content` (`service` is not registered because no service supervisor backs it). `MASRSupervisorBridge` resolves a domain through this map when MASR proposes a generic supervisor type (`general`, `parallel_coordinator` or `hierarchical_supervisor`). The `QueryDomain` values that MASR produces are in [MASR routing](06-masr-routing.md).
 
 ### Agent types exposed by the direct API
 

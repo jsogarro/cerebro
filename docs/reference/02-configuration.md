@@ -253,8 +253,6 @@ The table lists 67 rows: 66 fields of `Settings` and `OTEL_EXPORTER_OTLP_ENDPOIN
 | `HIERARCHICAL_ENABLE_AUTO_SCALING` | `true` | Agent system |
 | `HIERARCHICAL_SCALE_UP_THRESHOLD` | `0.8` | Agent system |
 | `HIERARCHICAL_SCALE_DOWN_THRESHOLD` | `0.3` | Agent system |
-| `MULTI_DOMAIN_MERGE_STRATEGY` | `concat` | Agent system |
-| `MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT` | `4000` | Agent system |
 | `SELF_IMPROVEMENT_REFLECTION_FREQUENCY` | `100` | Learning and fine-tuning |
 | `SELF_IMPROVEMENT_PERFORMANCE_THRESHOLD` | `0.8` | Learning and fine-tuning |
 | `SELF_IMPROVEMENT_ENABLE_PROMPT_OPTIMIZATION` | `true` | Learning and fine-tuning |

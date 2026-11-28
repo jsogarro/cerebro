@@ -18,7 +18,7 @@ Research execution is the plan path: a research request is bound to a stored exe
 | Startup rehydration | Active | `restore_active_executions` during `lifespan` | `DirectExecutionService.restore_active_executions` |
 | Terminal-outcome reconciliation | Active | `reconcile_pending_terminal_transitions` | `DirectExecutionService.reconcile_pending_terminal_transitions` |
 | Fixture mode | Not wired | `execution_policy.fixture_mode` argument | `DirectExecutionService.start_research_execution`, `src/ai_brain/router/routing_types.py` (`RoutingExecutionPolicy`) |
-| Multi-domain fan-out and provider fast path | Not wired | none | `DirectExecutionService` (`_fast_path_provider`), `src/core/config.py` (`Settings.MULTI_DOMAIN_MERGE_STRATEGY`) |
+| Shared verification QA loop, multi-domain merge, and debate topology | Active (test-only catalogue variants) | `get_test_workflow_catalog()` | `src/agents/supervisors/verification_loop.py`, `src/ai_brain/integration/multi_domain_merge.py`, `src/ai_brain/integration/execution_plan_topology.py`, `src/api/services/workflow_catalog.py` |
 
 ## Entry points
 
@@ -67,7 +67,7 @@ The 422 responses carry `{"code": ...}` in the error detail. `intelligent_resear
 
 `ExecutionPlanCompiler.compile(proposal, binding)` returns an `ExecutionPlan` built entirely from the binding and raises `ValueError` when the proposal drifts from it:
 
-- The proposal's collaboration mode must be a `CollaborationMode` whose entry in `COLLABORATION_MODE_SUPPORT` is `IMPLEMENTED`. `FAST_PATH`, `DIRECT`, `PARALLEL` and `HIERARCHICAL` are implemented; `DEBATE` and `ENSEMBLE` are `EXPLICITLY_REJECTED` (`src/core/contracts/execution_plan.py`).
+- The proposal's collaboration mode must be a `CollaborationMode` whose entry in `COLLABORATION_MODE_SUPPORT` is `IMPLEMENTED`. `FAST_PATH`, `DIRECT`, `PARALLEL`, `HIERARCHICAL` and `DEBATE` are implemented; `ENSEMBLE` is `EXPLICITLY_REJECTED` (`src/core/contracts/execution_plan.py`).
 - The proposal's routing strategy and collaboration mode must equal `binding.routing_policy`.
 - The proposal's worker types, supervisor type, complexity-analysis domains and primary and fallback provider/model routes must equal the binding's.
 
@@ -91,13 +91,15 @@ See [durable runs and events](08-durable-runs-and-events.md) for the tables and 
 
 `ExecutionPlanTopologyExecutor.admit` accepts a plan only when all of these hold, and otherwise raises `ExecutionTopologyUnsupportedError` (`EXECUTION_TOPOLOGY_UNSUPPORTED`):
 
-- The plan has exactly one domain.
-- `evaluator_requirements` is empty and `stop_conditions` is exactly `("complete",)`.
+- Single-worker modes (`DIRECT`, `FAST_PATH`) require exactly one domain. Multi-domain plans (`len(domains) > 1`) are admitted for `HIERARCHICAL` and `PARALLEL` modes with at least one worker per domain and valid `MULTI_DOMAIN_MERGE_STRATEGY` (`concat` or `llm`) and `MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT` settings.
+- `evaluator_requirements` may contain only supported entries (`verification_loop`, which requires a configured verifier on `ExecutionPlanTopologyExecutor`) and `stop_conditions` is exactly `("complete",)`.
 - `budget.max_attempts_per_task` is at most 1.
 - `fallback_mode` is `FAIL_CLOSED` with no fallback routes.
-- The mode is `DIRECT`, `FAST_PATH`, `PARALLEL` or `HIERARCHICAL`. `DIRECT`, `FAST_PATH` and `PARALLEL` plans declare no supervisor and no edges. A `HIERARCHICAL` plan has edges whose relation is `delegates` or `depends_on`, a supervisor root with no incoming edge, every worker reachable from it and no cycle.
+- The mode is `DIRECT`, `FAST_PATH`, `PARALLEL`, `HIERARCHICAL` or `DEBATE`. `DIRECT`, `FAST_PATH` and `PARALLEL` plans declare no supervisor and no edges. A `HIERARCHICAL` plan has edges whose relation is `delegates` or `depends_on`, a supervisor root with no incoming edge, every worker reachable from it and no cycle. A `DEBATE` plan has a supervisor root, at least three workers, valid DAG edges (`delegates`, `depends_on`, `critiques`, `adjudicates`), at least one critique edge between workers and an adjudication node combining at least two prior worker outputs.
 - Every worker type is registered as an agent in the component registry.
 - `check_plan_fits`: `max_total_tokens` is at least the worker count times `MIN_WORKER_CALL_TOKENS` (2000), otherwise `BudgetExceededError` is raised.
+
+When `verification_loop` is declared in `evaluator_requirements`, each worker runs through the shared bounded verification loop (`src/agents/supervisors/verification_loop.py`, PASS/REVISE, up to 2 rounds) with `<REVISION_FEEDBACK>` delimiters on REVISE and per-round records surfaced on `PlanExecutionResult.verification_rounds`, `ExecutionStatus.verification_rounds`, terminal run events, and final report artifact metadata. Multi-domain `synthesis` merge nodes honor `MULTI_DOMAIN_MERGE_STRATEGY` (`concat` or `llm`) and bound each parent domain output to `MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT` characters. The production catalogue (`default_workflow_entries()`) keeps the single-worker `research.single-worker` variant as the only default entry; `get_test_workflow_catalog()` exposes trusted test-only variants (`research.verified-synthesis`, `research.multi-domain`, `research.debate`).
 
 `FAST_PATH` is executed exactly like `DIRECT`: one worker, no separate call. A `HIERARCHICAL` plan's supervisor node is the root of the worker graph only; no supervisor object runs.
 

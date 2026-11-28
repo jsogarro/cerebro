@@ -153,11 +153,11 @@ flowchart TD
 | `AGENT_KEYS` | 17 agent keys, with underscores in names mapped to hyphens (`literature_review`, `comparative_analysis`, `methodology`, `synthesis`, `citation`, `financial_calculator`, `content_planning`, `drafting`, `editing`, `optimization`, `data_analysis`, `statistical_modeling`, `insight_synthesis`, `financial_analysis`, `valuation`, `risk_assessment`, `verification`) |
 | `API_AGENT_KEYS` | one key per `AgentType` value, mapped onto `AGENT_KEYS` |
 | `SUPERVISOR_KEYS` | `analytics`, `content`, `finance`, `research` |
-| `DOMAIN_KEYS` | `analytics`, `content`, `finance`, `general`, `multimodal`, `research`, `service` |
+| `DOMAIN_KEYS` | `analytics`, `content`, `finance`, `general`, `multimodal`, `research` |
 | `PROVIDER_KEYS` | `deepseek`, `gemini`, `llama`, `openrouter` |
 | workflow keys | `ROUTED_RESEARCH_WORKFLOW_KEY`, `DIRECT_AGENT_WORKFLOW_KEY`, `AGENT_CHAIN_WORKFLOW_KEY`, `AGENT_MIXTURE_WORKFLOW_KEY`, `COLLABORATION_MODE_WORKFLOW_KEY` |
 
-`build_application_component_registry()` in `src/api/services/component_catalog.py` registers 17 agents, 4 supervisors, 7 domains, 4 providers and 5 workflows, 37 entries in all. Each domain entry maps a domain name to a supervisor name: `finance` and `general` map to `research`, `multimodal` maps to `content` and `service` maps to `service`. `DirectExecutionService` validates that `SUPERVISOR_KEYS["research"]` resolves and that every registered supervisor is a `BaseSupervisor` subclass (`_validate_supervisor_registry`).
+`build_application_component_registry()` in `src/api/services/component_catalog.py` registers 17 agents, 4 supervisors, 6 domains, 4 providers and 5 workflows, 36 entries in all. Each domain entry maps a domain name to a registered supervisor name: `analytics`, `content` and `research` map to themselves, `finance` and `general` map to `research`, and `multimodal` maps to `content`. `DirectExecutionService` validates that `SUPERVISOR_KEYS["research"]` resolves and that every registered supervisor is a `BaseSupervisor` subclass (`_validate_supervisor_registry`).
 
 `src/api/services/research_kernel.py` wraps the registry in a `ResearchKernel`, whose `execute` delegates to one executor callable. `compose_application_research_kernel` builds the adapter the query and agent routes call; for routed research the adapter resolves `ROUTED_RESEARCH_WORKFLOW_KEY` and calls it, and the registered workflow (`execute_routed_research`) calls `DirectExecutionService.start_research_execution`. The kernel package also holds `BoundedTaskRunner` (`src/core/kernel/bounded_concurrency.py`), used by `BaseSupervisor.execute_workers_parallel` and by the agent mixture path of `AgentExecutionService`.
 
