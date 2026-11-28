@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import axios from 'axios';
 import { apiClient } from './client';
 import {
   adaptOperationalMetrics,
@@ -23,6 +24,7 @@ import {
   type Evaluation,
   type EvaluationSeverity,
   type EvaluationState,
+  type EvaluatorStateSummary,
   type Event,
   type Evidence,
   type LifecycleState,
@@ -685,13 +687,17 @@ function parseEvaluationState(value: unknown): {
     warning: 'warning',
     failed: 'failed',
     fail: 'failed',
-    error: 'failed',
+    error: 'error',
+    abstained: 'abstained',
+    'not-attempted': 'not-attempted',
     'not-run': 'not-run',
-    'not-attempted': 'not-run',
-    abstained: 'not-run',
     skipped: 'not-run',
   };
-  return { state: aliases[normalized] ?? 'unknown', raw: aliases[normalized] ? null : value };
+  const state = aliases[normalized] ?? 'unknown';
+  return {
+    state,
+    raw: state === 'unknown' || normalized !== state ? value : null,
+  };
 }
 
 function parseEvaluationSeverity(value: unknown): {
@@ -740,7 +746,7 @@ export function adaptEvaluation(value: unknown): ResourceContract<Evaluation> {
   }
   const status = parseEvaluationState(value.status);
   const derivedSeverity: EvaluationSeverity =
-    status.state === 'failed'
+    status.state === 'failed' || status.state === 'error'
       ? 'error'
       : status.state === 'warning'
         ? 'warning'
@@ -798,6 +804,7 @@ export function adaptEvaluation(value: unknown): ResourceContract<Evaluation> {
 
 export interface EvaluationCollectionContract extends CollectionContract<Evaluation> {
   hasPendingEvaluations?: boolean;
+  evaluatorStates?: readonly EvaluatorStateSummary[];
   claimSupports?: readonly ClaimSupport[];
 }
 
@@ -810,14 +817,30 @@ export function adaptEvaluationCollection(value: unknown): EvaluationCollectionC
   );
   if (!isRecord(value)) return base;
   const states = Array.isArray(value.evaluator_states) ? value.evaluator_states : null;
+  const evaluatorStates: EvaluatorStateSummary[] =
+    states === null
+      ? []
+      : states.flatMap((entry) => {
+          if (!isRecord(entry)) return [];
+          const evaluatorId = readString(entry, 'evaluator_id');
+          const evaluatorVersion = readString(entry, 'evaluator_version');
+          const dimension = readString(entry, 'dimension');
+          if (evaluatorId === null || evaluatorVersion === null || dimension === null) {
+            return [];
+          }
+          const parsed = parseEvaluationState(entry.status);
+          return [
+            {
+              evaluatorId,
+              evaluatorVersion,
+              dimension,
+              status: parsed.state,
+              rawStatus: parsed.raw,
+            },
+          ];
+        });
   const hasPendingEvaluations =
-    states !== null &&
-    states.some(
-      (entry) =>
-        isRecord(entry) &&
-        typeof entry.status === 'string' &&
-        normalizeToken(entry.status) === 'not-attempted',
-    );
+    states !== null && evaluatorStates.some((entry) => entry.status === 'not-attempted');
   const rawClaimSupports = Array.isArray(value.claim_supports) ? value.claim_supports : [];
   const claimSupports = rawClaimSupports.flatMap((item) => {
     const adapted = adaptClaimSupport(item);
@@ -825,7 +848,7 @@ export function adaptEvaluationCollection(value: unknown): EvaluationCollectionC
   });
   return {
     ...base,
-    ...(states !== null ? { hasPendingEvaluations } : {}),
+    ...(states !== null ? { hasPendingEvaluations, evaluatorStates } : {}),
     ...(rawClaimSupports.length > 0 ? { claimSupports } : {}),
   };
 }
@@ -956,11 +979,39 @@ async function fetchRunCollection<T, C extends CollectionContract<T> = Collectio
   return adapter({ ...lastData, items });
 }
 
+const EXCERPT_CACHE_LIMIT = 500;
+const EXCERPT_FETCH_CONCURRENCY = 4;
+const resolvedExcerptCache = new Map<
+  string,
+  { availability: string; excerpt: string | null }
+>();
+
+function rememberResolvedExcerpt(
+  cacheKey: string,
+  value: { availability: string; excerpt: string | null },
+): void {
+  if (resolvedExcerptCache.size >= EXCERPT_CACHE_LIMIT) {
+    const oldestKey = resolvedExcerptCache.keys().next().value;
+    if (oldestKey !== undefined) resolvedExcerptCache.delete(oldestKey);
+  }
+  resolvedExcerptCache.set(cacheKey, value);
+}
+
+function isAbortLikeError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted || axios.isCancel(error)) return true;
+  return error instanceof Error && (error.name === 'AbortError' || error.name === 'CanceledError');
+}
+
 async function fetchEvidenceExcerpt(
   runId: string,
   evidenceId: string,
+  contentSha256: string | null,
   signal?: AbortSignal,
 ): Promise<{ availability: string; excerpt: string | null } | null> {
+  const cacheKey = `${runId}:${evidenceId}:${contentSha256 ?? ''}`;
+  const cached = resolvedExcerptCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
   try {
     const { data } = await apiClient.get<unknown>(
       `/runs/${encodeURIComponent(runId)}/evidence/${encodeURIComponent(evidenceId)}/excerpt`,
@@ -969,10 +1020,38 @@ async function fetchEvidenceExcerpt(
     if (!isRecord(data)) return null;
     const availability = readString(data, 'availability') ?? 'unavailable';
     const excerpt = typeof data.excerpt === 'string' ? data.excerpt : null;
-    return { availability, excerpt };
-  } catch {
-    return null;
+    const resolved = { availability, excerpt };
+    if (availability === 'available' && excerpt !== null) {
+      rememberResolvedExcerpt(cacheKey, resolved);
+    }
+    return resolved;
+  } catch (error) {
+    if (isAbortLikeError(error, signal)) throw error;
+    if (axios.isAxiosError(error)) {
+      return { availability: 'unavailable', excerpt: null };
+    }
+    throw error;
   }
+}
+
+async function mapWithConcurrency<T, R>(
+  values: readonly T[],
+  concurrency: number,
+  worker: (value: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(values.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(concurrency, 1), values.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < values.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await worker(values[index]!);
+      }
+    }),
+  );
+  return results;
 }
 
 export const fetchRunTasks = (runId: string, signal?: AbortSignal) =>
@@ -1004,21 +1083,25 @@ export async function fetchRunEvidence(
     if (data.has_more !== true || typeof data.next_cursor !== 'string') break;
     cursor = data.next_cursor;
   }
-  const enriched = await Promise.all(
-    items.map(async (item) => {
+  const enriched = await mapWithConcurrency(
+    items,
+    EXCERPT_FETCH_CONCURRENCY,
+    async (item) => {
       if (!isRecord(item)) return item;
       const hasAvailability = 'availability' in item || 'availability_status' in item;
       const hasExcerpt = 'excerpt' in item;
       const evidenceId = readString(item, 'evidence_id') ?? readString(item, 'id');
       if (hasAvailability || hasExcerpt || evidenceId === null) return item;
-      const resolved = await fetchEvidenceExcerpt(runId, evidenceId, signal);
+      const contentSha256 =
+        readString(item, 'content_sha256') ?? readString(item, 'content_hash');
+      const resolved = await fetchEvidenceExcerpt(runId, evidenceId, contentSha256, signal);
       if (resolved === null) return item;
       return {
         ...item,
         availability: resolved.availability,
         excerpt: resolved.excerpt,
       };
-    }),
+    },
   );
   return adaptEvidenceCollection({ ...lastData, items: enriched });
 }

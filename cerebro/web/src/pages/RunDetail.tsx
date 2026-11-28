@@ -247,11 +247,19 @@ export function RunDetail() {
   const evidenceState = resolveState(evidenceQuery);
   const artifactsState = resolveState(artifactsQuery);
   const evaluationsState = resolveState(evaluationsQuery);
+  const previousAwaitingPostTerminalEval = useRef(false);
   const previousLifecycle = useRef<{
     runId: string;
     status: NonNullable<typeof run>['status'];
   } | null>(null);
   const lifecycleAnnouncer = useRef<HTMLParagraphElement>(null);
+
+  useEffect(() => {
+    if (previousAwaitingPostTerminalEval.current && !awaitingPostTerminalEval) {
+      void Promise.all([artifactsQuery.refetch(), evidenceQuery.refetch()]);
+    }
+    previousAwaitingPostTerminalEval.current = awaitingPostTerminalEval;
+  }, [artifactsQuery, awaitingPostTerminalEval, evidenceQuery]);
 
   useEffect(() => {
     if (!run) return;
@@ -391,21 +399,43 @@ export function RunDetail() {
     ownedArtifacts.find((artifact) => artifact.claims.length > 0 || artifact.content !== null) ??
     ownedArtifacts[0] ??
     null;
-  const fallbackClaims =
-    rawPrimaryArtifact !== null && rawPrimaryArtifact.claims.length === 0
+  const liveClaimsForPrimaryArtifact =
+    rawPrimaryArtifact !== null
       ? (evaluationsQuery.data?.claimSupports ?? []).filter(
           (claim) => claim.artifactId === rawPrimaryArtifact.id,
         )
       : [];
+  const shouldOverlayLiveClaims =
+    rawPrimaryArtifact !== null &&
+    liveClaimsForPrimaryArtifact.length > 0 &&
+    (rawPrimaryArtifact.claims.length === 0 ||
+      evaluationsQuery.dataUpdatedAt >= artifactsQuery.dataUpdatedAt);
+  const mergedPrimaryClaims = shouldOverlayLiveClaims
+    ? (() => {
+        const liveById = new Map(
+          liveClaimsForPrimaryArtifact.map((claim) => [claim.claimId, claim]),
+        );
+        const updated = rawPrimaryArtifact.claims.map(
+          (claim) => liveById.get(claim.claimId) ?? claim,
+        );
+        const existingIds = new Set(rawPrimaryArtifact.claims.map((claim) => claim.claimId));
+        const appended = liveClaimsForPrimaryArtifact.filter(
+          (claim) => !existingIds.has(claim.claimId),
+        );
+        return [...updated, ...appended];
+      })()
+    : (rawPrimaryArtifact?.claims ?? []);
   const primaryArtifact =
-    rawPrimaryArtifact !== null && fallbackClaims.length > 0
+    rawPrimaryArtifact !== null && shouldOverlayLiveClaims
       ? {
           ...rawPrimaryArtifact,
-          claims: fallbackClaims,
-          evidenceIds:
-            rawPrimaryArtifact.evidenceIds.length > 0
-              ? rawPrimaryArtifact.evidenceIds
-              : Array.from(new Set(fallbackClaims.flatMap((claim) => claim.evidenceIds))),
+          claims: mergedPrimaryClaims,
+          evidenceIds: Array.from(
+            new Set([
+              ...rawPrimaryArtifact.evidenceIds,
+              ...mergedPrimaryClaims.flatMap((claim) => claim.evidenceIds),
+            ]),
+          ),
         }
       : rawPrimaryArtifact;
   const referencedEvidenceIds = new Set([
@@ -607,10 +637,26 @@ export function RunDetail() {
           <p className="workbench-kicker">Independent assessment</p>
           <h3 id="run-evaluation-heading" className="mt-1 font-editorial text-2xl">Evaluation ledger</h3>
           <div className="mt-4">
-            {evaluationStateNotice}
+            {evaluationsState === 'empty' &&
+            (evaluationsQuery.data?.evaluatorStates ?? []).some(
+              (entry) => entry.status === 'not-attempted',
+            ) ? null : (
+              evaluationStateNotice
+            )}
             {evaluationsState === 'partial' ? <IssuesBanner heading="Some evaluation fields could not be interpreted." issues={evaluationsQuery.data?.presentation.issues ?? []} className="mb-4" /> : null}
             <IssuesBanner heading="Some evaluation records failed run-integrity checks." issues={evaluationIntegrityIssues} className="mb-4" />
-            {(evaluationsState === 'ready' || evaluationsState === 'partial') && evaluationsQuery.data ? <RunEvaluationPanel evaluations={inspectableEvaluations} /> : null}
+            {(evaluationsState === 'ready' ||
+              evaluationsState === 'partial' ||
+              (evaluationsState === 'empty' &&
+                (evaluationsQuery.data?.evaluatorStates ?? []).some(
+                  (entry) => entry.status === 'not-attempted',
+                ))) &&
+            evaluationsQuery.data ? (
+              <RunEvaluationPanel
+                evaluations={inspectableEvaluations}
+                evaluatorStates={evaluationsQuery.data.evaluatorStates}
+              />
+            ) : null}
           </div>
         </section>
 

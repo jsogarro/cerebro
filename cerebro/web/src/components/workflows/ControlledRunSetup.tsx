@@ -128,7 +128,7 @@ export function ControlledRunSetup({
       },
       {
         id: 'source-pack',
-        label: 'Approved source pack',
+        label: isCanonicalCorpusWorkflow ? 'Approved source pack' : 'Fixture evidence boundary',
         detail: isCanonicalCorpusWorkflow
           ? isCanonicalWorkflow
             ? `${APPROVED_SOURCE_COUNT} controlled sources are identified by the pinned corpus manifest.`
@@ -261,19 +261,25 @@ export function ControlledRunSetup({
           <div className="grid gap-4 sm:grid-cols-2">
             <div>
               <label htmlFor="source-pack" className="workbench-kicker">
-                Approved source pack
+                {isCanonicalCorpusWorkflow ? 'Approved source pack' : 'Evidence source'}
               </label>
               <div className="relative mt-2">
                 <Database aria-hidden="true" className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
                 <Input
                   id="source-pack"
                   readOnly
-                  value={APPROVED_SOURCE_PACK}
+                  value={
+                    isCanonicalCorpusWorkflow
+                      ? APPROVED_SOURCE_PACK
+                      : `${workflow.id}@${workflow.version} fixture profile`
+                  }
                   className="pl-9 font-mono text-xs"
                 />
               </div>
               <p className="mt-1.5 text-xs text-muted-foreground">
-                Pinned manifest · {APPROVED_SOURCE_COUNT} approved sources
+                {isCanonicalCorpusWorkflow
+                  ? `Pinned manifest · ${APPROVED_SOURCE_COUNT} approved sources`
+                  : 'Server tool boundary · deterministic fixture evidence'}
               </p>
             </div>
 
