@@ -220,8 +220,12 @@ test.describe('real-backend Golden Run', () => {
       const excerpt = page.getByRole('blockquote', { name: /Exact evidence excerpt/ }).first();
       await expect(excerpt).toBeFocused();
       await expect(excerpt).toContainText(FIXTURE_EXPECTED_QUOTE);
-      await expect(page.getByText(boundEvidence!.content_sha256, { exact: true })).toBeVisible();
-      await expect(page.getByText(boundEvidence!.locator, { exact: true })).toBeVisible();
+      await expect(
+        page.getByRole('definition').getByText(boundEvidence!.content_sha256, { exact: true }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole('definition').getByText(boundEvidence!.locator, { exact: true }),
+      ).toBeVisible();
       await expect(page.getByRole('heading', { name: 'Evaluation ledger' })).toBeVisible();
       await expect(page.getByRole('heading', { name: 'Provider and cost ledger' })).toBeVisible();
 
@@ -245,10 +249,14 @@ test.describe('real-backend Golden Run', () => {
       await expect(page.getByText('Supported', { exact: true }).first()).toBeVisible({
         timeout: 30_000,
       });
-      await expect(page.getByText(boundEvidence!.content_sha256)).toBeVisible({
+      await expect(
+        page.getByRole('definition').getByText(boundEvidence!.content_sha256, { exact: true }),
+      ).toBeVisible({
         timeout: 30_000,
       });
-      await expect(page.getByText(boundEvidence!.locator)).toBeVisible();
+      await expect(
+        page.getByRole('definition').getByText(boundEvidence!.locator, { exact: true }),
+      ).toBeVisible();
 
       // 7. Launch a held fixture run and verify cancellation transitions cleanly to cancelled.
       await page.goto('/app/workflows');
