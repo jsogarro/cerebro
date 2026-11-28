@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -155,6 +156,15 @@ def check_daily_spend_cap(
         )
 
 
+def require_utc(now: datetime | None = None) -> datetime:
+    """Return a UTC-aware datetime; reject naive caller timestamps."""
+    if now is None:
+        return datetime.now(UTC)
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    return now.astimezone(UTC)
+
+
 @dataclass(frozen=True)
 class DailyBudgetAlert:
     """Structured alert emitted once per organization and UTC day at threshold."""
@@ -175,11 +185,14 @@ class DailyBudgetAlertTracker:
         *,
         threshold_ratio: Decimal = DAILY_BUDGET_ALERT_THRESHOLD_RATIO,
         sink: Callable[[DailyBudgetAlert], None] | None = None,
+        max_entries: int = 10_000,
     ) -> None:
         self.threshold_ratio = threshold_ratio
         self._sink = sink
+        self._max_entries = max(max_entries, 1)
         self._lock = threading.Lock()
-        self._emitted_keys: set[tuple[str, str]] = set()
+        self._emitted_keys: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._last_pruned_day: str | None = None
 
     def maybe_emit(
         self,
@@ -195,18 +208,21 @@ class DailyBudgetAlertTracker:
         threshold_usd = daily_limit_usd * self.threshold_ratio
         if counted_cost_usd < threshold_usd:
             return None
-        timestamp = (now or datetime.now(UTC)).astimezone(UTC)
+        timestamp = require_utc(now)
         day_key = timestamp.date().isoformat()
         dedup_key = (str(organization_id), day_key)
         with self._lock:
             if dedup_key in self._emitted_keys:
                 return None
-            # Keep memory bounded across long-running processes by dropping prior days.
-            if len(self._emitted_keys) >= 10_000:
-                self._emitted_keys = {
-                    item for item in self._emitted_keys if item[1] == day_key
-                }
-            self._emitted_keys.add(dedup_key)
+            if self._last_pruned_day != day_key:
+                for stale_key in [
+                    key for key in self._emitted_keys if key[1] != day_key
+                ]:
+                    self._emitted_keys.pop(stale_key, None)
+                self._last_pruned_day = day_key
+            while len(self._emitted_keys) >= self._max_entries:
+                self._emitted_keys.popitem(last=False)
+            self._emitted_keys[dedup_key] = None
 
         alert = DailyBudgetAlert(
             organization_id=str(organization_id),
@@ -225,7 +241,14 @@ class DailyBudgetAlertTracker:
             threshold_ratio=str(alert.threshold_ratio),
         )
         if self._sink is not None:
-            self._sink(alert)
+            try:
+                self._sink(alert)
+            except Exception:
+                logger.exception(
+                    "daily_budget_alert_sink_failed",
+                    organization_id=alert.organization_id,
+                    day=alert.day,
+                )
         return alert
 
     def was_emitted(self, organization_id: str, day: str) -> bool:
@@ -235,6 +258,7 @@ class DailyBudgetAlertTracker:
     def reset(self) -> None:
         with self._lock:
             self._emitted_keys.clear()
+            self._last_pruned_day = None
 
 
 _DEFAULT_DAILY_BUDGET_ALERT_TRACKER = DailyBudgetAlertTracker()
@@ -434,7 +458,6 @@ class BudgetLedger:
             self.tokens_used += usage.total_tokens
             self.cost_used += usage.cost_usd
             self._max_call_cost = max(self._max_call_cost, usage.cost_usd)
-        self._maybe_emit_daily_alert()
         if self.tokens_used > self._max_tokens:
             self._exceeded(
                 BudgetDimension.TOKENS,
@@ -447,6 +470,18 @@ class BudgetLedger:
                 limit=self._max_cost,
                 used=self.cost_used,
             )
+        elif (
+            self._daily_limit_usd is not None
+            and self.daily_counted_cost_usd > self._daily_limit_usd
+        ):
+            error = DailySpendCapExceededError(
+                limit=self._daily_limit_usd,
+                used=self.daily_counted_cost_usd,
+                detail="settled spend exceeded organization daily spend cap",
+            )
+            if self.exceeded is None:
+                self.exceeded = error
+        self._maybe_emit_daily_alert()
 
     def charge_tool_invocation(self) -> None:
         """Count one tool invocation, or raise if it would exceed the ceiling."""

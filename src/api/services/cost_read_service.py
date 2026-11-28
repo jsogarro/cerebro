@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime
 from decimal import Decimal
 
 from pydantic import BaseModel
@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.budget import (
     DAILY_BUDGET_ALERT_THRESHOLD_RATIO,
     get_daily_budget_alert_tracker,
+    require_utc,
 )
 from src.core.config import settings
 from src.repositories.model_call_reservation_repository import (
@@ -85,7 +86,7 @@ class CostReadService:
         self, *, limit: int = DEFAULT_COST_RUN_LIMIT, now: datetime | None = None
     ) -> CostsOverviewResponse:
         size = min(max(limit, 1), MAX_COST_RUN_LIMIT)
-        current = (now or datetime.now(UTC)).astimezone(UTC)
+        current = require_utc(now)
         summary = await get_org_daily_spend(self._session, self._org, now=current)
         runs = await list_org_run_spend_breakdown(
             self._session,
@@ -98,7 +99,7 @@ class CostReadService:
         daily_limit = Decimal(str(settings.COST_DAILY_BUDGET_LIMIT))
         counted = summary.total_counted_cost_usd
         remaining = max(daily_limit - counted, Decimal(0))
-        utilization = float(counted / daily_limit) if daily_limit > 0 else 0.0
+        utilization = 1.0 if daily_limit <= 0 else float(counted / daily_limit)
         cap_exceeded = daily_limit <= 0 or counted >= daily_limit
         alert_enabled = bool(settings.COST_ENABLE_BUDGET_ALERTS)
         alert_threshold_usd = (

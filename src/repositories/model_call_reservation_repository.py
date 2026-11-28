@@ -32,6 +32,7 @@ from src.core.budget import (
     DailySpendSnapshot,
     check_daily_spend_cap,
     get_daily_budget_alert_tracker,
+    require_utc,
 )
 from src.core.config import settings
 from src.models.db.model_call_reservation import OWNER_KINDS, ModelCallReservation
@@ -190,7 +191,7 @@ class RunSpendSummary:
 
 def utc_day_bounds(now: datetime | None = None) -> tuple[datetime, datetime]:
     """Return half-open UTC calendar day bounds ``[start, end)`` for ``now``."""
-    current = (now or datetime.now(UTC)).astimezone(UTC)
+    current = require_utc(now)
     start = current.replace(hour=0, minute=0, second=0, microsecond=0)
     return start, start + timedelta(days=1)
 
@@ -260,6 +261,7 @@ async def list_org_run_spend_breakdown(
     org = normalize_organization_id(organization_id)
     conditions: list[ColumnElement[bool]] = [
         ModelCallReservation.organization_id == org,
+        ModelCallReservation.settlement_state != "released_unsent",
     ]
     if window_start is not None:
         conditions.append(ModelCallReservation.created_at >= window_start)
@@ -535,13 +537,14 @@ class ModelCallReservationRepository:
                 await tx.flush()
             except IntegrityError as error:
                 raise DuplicateCallError(call_id) from error
-            tracker = self._alert_tracker or get_daily_budget_alert_tracker()
-            tracker.maybe_emit(
-                organization_id=str(self._org),
-                counted_cost_usd=daily_summary.total_counted_cost_usd + cost_usd,
-                daily_limit_usd=daily_limit,
-                enabled=settings.COST_ENABLE_BUDGET_ALERTS,
-            )
+            post_reserve_spend = daily_summary.total_counted_cost_usd + cost_usd
+        tracker = self._alert_tracker or get_daily_budget_alert_tracker()
+        tracker.maybe_emit(
+            organization_id=str(self._org),
+            counted_cost_usd=post_reserve_spend,
+            daily_limit_usd=daily_limit,
+            enabled=settings.COST_ENABLE_BUDGET_ALERTS,
+        )
 
     async def mark_may_have_sent(
         self,

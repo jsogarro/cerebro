@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -21,9 +21,11 @@ from src.core.budget import (
     DailySpendSnapshot,
     ReportedUsage,
     check_daily_spend_cap,
+    require_utc,
 )
 from src.core.config import Settings
 from src.core.contracts import ExecutionBudget
+from src.repositories.model_call_reservation_repository import utc_day_bounds
 
 
 def _budget(
@@ -114,6 +116,49 @@ class TestDailySpendCapPolicy:
         assert ledger.unknown_cost_usd == Decimal("4.25")
         assert ledger.daily_counted_cost_usd == Decimal("4.25")
 
+    def test_settle_overshooting_daily_cap_records_exceeded_and_blocks_tools(
+        self,
+    ) -> None:
+        ledger = BudgetLedger(
+            _budget(cost="50.00"),
+            daily_limit_usd=Decimal("10.00"),
+            initial_daily_spend=DailySpendSnapshot(known_cost_usd=Decimal("8.00")),
+        )
+        res = ledger.reserve_call(100, estimated_cost=Decimal("1.00"))
+        # Provider actual cost ($3.00) stays under per-run $50 cap, but pushes daily to $11.00 > $10.00.
+        ledger.settle(res, ReportedUsage(total_tokens=100, cost_usd=Decimal("3.00")))
+        assert isinstance(ledger.exceeded, DailySpendCapExceededError)
+        with pytest.raises(DailySpendCapExceededError):
+            ledger.ensure_not_exceeded()
+        with pytest.raises(DailySpendCapExceededError):
+            ledger.charge_tool_invocation()
+
+    def test_raising_alert_sink_never_leaks_reservation_or_skips_overshoot(
+        self,
+    ) -> None:
+        def _broken_sink(_alert: DailyBudgetAlert) -> None:
+            raise RuntimeError("alert downstream failed")
+
+        tracker = DailyBudgetAlertTracker(sink=_broken_sink)
+        ledger = BudgetLedger(
+            _budget(cost="50.00"),
+            daily_limit_usd=Decimal("10.00"),
+            initial_daily_spend=DailySpendSnapshot(known_cost_usd=Decimal("7.50")),
+            organization_id="org-broken-sink",
+            alert_tracker=tracker,
+        )
+        # Crosses 80% threshold during reserve_call; must return reservation cleanly.
+        res = ledger.reserve_call(100, estimated_cost=Decimal("1.00"))
+        assert res.cost == Decimal("1.00")
+        assert tracker.was_emitted(
+            "org-broken-sink", datetime.now(UTC).date().isoformat()
+        )
+
+        # Overshooting daily cap during settle still records exceeded even with a broken sink.
+        ledger.settle(res, ReportedUsage(total_tokens=100, cost_usd=Decimal("3.00")))
+        assert isinstance(ledger.exceeded, DailySpendCapExceededError)
+        assert ledger.daily_counted_cost_usd == Decimal("10.50")
+
 
 class TestDailyBudgetAlertTracker:
     def test_emits_once_per_org_per_utc_day_when_threshold_crossed(self) -> None:
@@ -200,6 +245,59 @@ class TestDailyBudgetAlertTracker:
         )
         assert result is None
         assert emitted == []
+
+    def test_naive_datetime_rejected_and_aware_offset_normalizes_to_utc_day(
+        self,
+    ) -> None:
+        naive = datetime(2026, 11, 28, 22, 0)
+        with pytest.raises(ValueError, match="timezone-aware"):
+            require_utc(naive)
+        with pytest.raises(ValueError, match="timezone-aware"):
+            utc_day_bounds(naive)
+        tracker = DailyBudgetAlertTracker()
+        with pytest.raises(ValueError, match="timezone-aware"):
+            tracker.maybe_emit(
+                organization_id="org-naive",
+                counted_cost_usd=Decimal("9.00"),
+                daily_limit_usd=Decimal("10.00"),
+                enabled=True,
+                now=naive,
+            )
+
+        # 2026-11-28 22:00 at UTC-5 is 2026-11-29 03:00 UTC regardless of host timezone.
+        est = timezone(timedelta(hours=-5))
+        aware_est = datetime(2026, 11, 28, 22, 0, tzinfo=est)
+        start, end = utc_day_bounds(aware_est)
+        assert start == datetime(2026, 11, 29, 0, 0, tzinfo=UTC)
+        assert end == datetime(2026, 11, 30, 0, 0, tzinfo=UTC)
+
+    def test_tracker_bounds_intraday_entries_and_prunes_on_day_rollover(self) -> None:
+        tracker = DailyBudgetAlertTracker(max_entries=3)
+        day_one = datetime(2026, 11, 28, 10, 0, tzinfo=UTC)
+        day_two = datetime(2026, 11, 29, 10, 0, tzinfo=UTC)
+
+        for idx in range(5):
+            tracker.maybe_emit(
+                organization_id=f"org-{idx}",
+                counted_cost_usd=Decimal("9.00"),
+                daily_limit_usd=Decimal("10.00"),
+                enabled=True,
+                now=day_one,
+            )
+        assert len(tracker._emitted_keys) == 3
+        assert not tracker.was_emitted("org-0", "2026-11-28")
+        assert tracker.was_emitted("org-4", "2026-11-28")
+
+        # Day rollover prunes prior-day entries once.
+        tracker.maybe_emit(
+            organization_id="org-new",
+            counted_cost_usd=Decimal("9.00"),
+            daily_limit_usd=Decimal("10.00"),
+            enabled=True,
+            now=day_two,
+        )
+        assert len(tracker._emitted_keys) == 1
+        assert tracker.was_emitted("org-new", "2026-11-29")
 
 
 class TestCostOptimizationEnabledSetting:

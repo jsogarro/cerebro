@@ -559,3 +559,120 @@ async def test_invoke_model_refuses_dispatch_before_provider_call_at_daily_cap(
     assert provider_called is False
     # COST_ENABLE_BUDGET_ALERTS=False suppressed alerts even though spend >= 80%.
     assert alerts == []
+
+
+@pytest.mark.asyncio
+async def test_raising_alert_sink_does_not_abort_admission_or_journal_reserve(
+    mounted_app: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client: httpx.AsyncClient = mounted_app["client"]
+    factory: async_sessionmaker[AsyncSession] = mounted_app["factory"]
+
+    monkeypatch.setattr(settings, "COST_DAILY_BUDGET_LIMIT", 10.0)
+    monkeypatch.setattr(settings, "COST_ENABLE_BUDGET_ALERTS", True)
+
+    def _broken_sink(_alert: DailyBudgetAlert) -> None:
+        raise RuntimeError("broken alert webhook")
+
+    broken_tracker = DailyBudgetAlertTracker(sink=_broken_sink)
+    monkeypatch.setattr(
+        "src.api.services.direct_execution_service.get_daily_budget_alert_tracker",
+        lambda: broken_tracker,
+    )
+
+    # Seed $8.50 (above 80% alert threshold, below $10.00 cap).
+    await _seed_reservation(
+        factory,
+        org_id=ORG_A,
+        owner_id="run-pre-alert",
+        settlement_state="settled_known",
+        reserved_cost="8.50",
+        actual_cost="8.50",
+        actual_tokens=500,
+    )
+
+    # Admission must succeed (201) rather than failing 503 when alert sink raises.
+    resp = await client.post(
+        "/api/v1/runs",
+        headers=_headers(ORG_A, USER_A1, idem=f"sink-admit-{uuid.uuid4().hex[:8]}"),
+        json={
+            "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+            "objective": "Verify resilient alert sink during run admission",
+            "dry_run": True,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+
+    # Journal reserve must also commit cleanly with a raising alert sink.
+    repo_tracker = DailyBudgetAlertTracker(sink=_broken_sink)
+    repo = ModelCallReservationRepository(
+        factory,
+        organization_id=ORG_A,
+        owner=_AlwaysLiveOwner("run-sink-reserve"),
+        alert_tracker=repo_tracker,
+    )
+    await repo.reserve(
+        "c-sink-ok",
+        tokens=100,
+        cost_usd=Decimal("0.50"),
+        price_digest="e" * 64,
+        fencing_token=1,
+    )
+    assert await repo.entry("c-sink-ok") is not None
+
+
+@pytest.mark.asyncio
+async def test_costs_overview_zero_limit_and_excludes_released_unsent_from_run_breakdown(
+    mounted_app: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client: httpx.AsyncClient = mounted_app["client"]
+    factory: async_sessionmaker[AsyncSession] = mounted_app["factory"]
+
+    monkeypatch.setattr(settings, "COST_DAILY_BUDGET_LIMIT", 0.0)
+
+    # Seed a released-unsent-only run and a settled run.
+    await _seed_reservation(
+        factory,
+        org_id=ORG_A,
+        owner_id="run-released-only",
+        settlement_state="released_unsent",
+        reserved_cost="5.00",
+    )
+    await _seed_reservation(
+        factory,
+        org_id=ORG_A,
+        owner_id="run-billed",
+        settlement_state="settled_known",
+        reserved_cost="0.25",
+        actual_cost="0.25",
+        actual_tokens=100,
+    )
+    await _seed_reservation(
+        factory,
+        org_id=ORG_A,
+        owner_id="run-billed",
+        settlement_state="released_unsent",
+        reserved_cost="1.00",
+    )
+
+    resp = await client.get("/api/v1/costs", headers=_headers(ORG_A, USER_A1))
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["cap_exceeded"] is True
+    assert body["utilization_ratio"] == 1.0
+    assert body["released_unsent_calls"] == 2
+    assert [r["owner_id"] for r in body["runs"]] == ["run-billed"]
+    assert body["runs"][0]["call_count"] == 1
+    assert sum(r["call_count"] for r in body["runs"]) == (
+        body["known_calls"] + body["unknown_calls"] + body["open_calls"]
+    )
+
+    from src.api.services.cost_read_service import CostReadService
+
+    async with factory() as session:
+        with pytest.raises(ValueError, match="timezone-aware"):
+            await CostReadService(session, ORG_A).overview(
+                now=datetime(2026, 11, 28, 12, 0)
+            )

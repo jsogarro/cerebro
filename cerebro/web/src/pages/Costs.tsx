@@ -89,7 +89,9 @@ export function Costs() {
   }
 
   const overview = contract.value;
-  const pctUsed = Math.min(Math.max(overview.utilizationRatio * 100, 0), 100);
+  const pctUsed = overview.capExceeded
+    ? 100
+    : Math.min(Math.max(overview.utilizationRatio * 100, 0), 100);
   const thresholdPct = Math.round(overview.alertThresholdRatio * 100);
   const totalCalls = overview.knownCalls + overview.unknownCalls + overview.openCalls;
 
