@@ -290,15 +290,15 @@ async def test_router_skips_providers_whose_config_is_invalid_only():
 # --- cost optimizer -----------------------------------------------------------
 
 
-async def test_cost_optimizer_falls_back_to_legacy_on_config_errors_only():
+async def test_cost_optimizer_reports_config_errors_without_legacy_fallback():
     manager = MagicMock()
     optimizer = CostOptimizer({}, model_config_manager=manager)
 
-    manager.get_enabled_models = AsyncMock(side_effect=FileNotFoundError("base.yaml"))
+    manager.get_snapshot = AsyncMock(side_effect=FileNotFoundError("base.yaml"))
     assert await optimizer.load_models() is False
-    assert optimizer.models
+    assert optimizer.models == {}
 
-    manager.get_enabled_models = AsyncMock(side_effect=AttributeError("bug"))
+    manager.get_snapshot = AsyncMock(side_effect=AttributeError("bug"))
     with pytest.raises(AttributeError):
         await optimizer.load_models()
 

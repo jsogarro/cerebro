@@ -19,7 +19,9 @@ from starlette.responses import Response
 from starlette.routing import Route
 from structlog import get_logger
 
+from src.ai_brain.config.integration_service import ConfigurationIntegrationService
 from src.ai_brain.router.factory import MASRRuntime
+from src.ai_brain.router.masr import MASRouter
 from src.api.auth import router as auth_router
 from src.api.middleware.cost_drift import LLMCostDriftMiddleware
 from src.api.middleware.error_envelope import (
@@ -196,6 +198,34 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             app,
             "masr_runtime",
             masr_runtime,
+        )
+
+        model_config_service = ConfigurationIntegrationService(
+            {
+                "model_config_manager": {
+                    "environment": settings.ENVIRONMENT,
+                    "enable_hot_reload": False,
+                },
+                "create_default_components": False,
+            },
+            masr_router=(
+                masr_runtime.router
+                if isinstance(masr_runtime.router, MASRouter)
+                else None
+            ),
+        )
+        await model_config_service.initialize()
+        resources.push_async_callback(
+            _close_lifespan_resource,
+            "model_config_service",
+            model_config_service.close,
+        )
+        app.state.model_config_service = model_config_service
+        resources.callback(
+            _remove_app_state_if_owned,
+            app,
+            "model_config_service",
+            model_config_service,
         )
 
         await event_publisher.initialize()
@@ -527,6 +557,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         masr_routing_service = MASRRoutingService(
             router=masr_runtime.router,
             component_registry=component_registry,
+            model_config_service=model_config_service,
         )
         resources.push_async_callback(
             _close_lifespan_resource,

@@ -14,6 +14,15 @@ class BackgroundTaskTracker:
         return task
 
     def cancel_all(self) -> None:
-        for task in self._tasks:
+        for task in list(self._tasks):
             task.cancel()
+        self._tasks.clear()
+
+    async def aclose(self) -> None:
+        """Cancel and await all tracked background tasks."""
+        tasks = tuple(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()

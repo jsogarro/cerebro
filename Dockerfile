@@ -37,6 +37,7 @@ RUN scripts/install-locked.sh --extra dev --extra mcp
 
 # Copy application code
 COPY src/ ./src/
+COPY configs/ ./configs/
 COPY tests/ ./tests/
 COPY alembic/ ./alembic/
 COPY alembic.ini .
@@ -92,6 +93,7 @@ COPY --from=builder /usr/local/lib/python3.13/site-packages /usr/local/lib/pytho
 COPY --from=builder /usr/local/bin/alembic /usr/local/bin/alembic
 COPY --from=builder /usr/local/bin/uvicorn /usr/local/bin/uvicorn
 COPY --from=builder /app/src ./src
+COPY configs/ ./configs/
 COPY alembic/ ./alembic/
 COPY alembic.ini .
 COPY docker/entrypoint.sh /entrypoint.sh

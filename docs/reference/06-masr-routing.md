@@ -12,6 +12,7 @@ MASR (Multi-Agent System Router) turns a query into a routing decision: a comple
 | Collaboration mode selection and fast path | Active | `MASRouter.route` | `src/ai_brain/router/masr.py` (`MASRouter._determine_collaboration_mode`) |
 | Routing strategies | Active | `MASRouter.route`, `POST /api/v1/masr/route` | `src/ai_brain/router/routing_types.py` (`RoutingStrategy`) |
 | Model selection and cost estimate | Active | `MASRouter.route` | `src/ai_brain/router/cost_optimizer.py` (`CostOptimizer`) |
+| YAML model catalog and atomic reload | Active | `src/api/main.py` lifespan, `MASRouter.reload_configuration` | `configs/models/*.yaml`, `src/ai_brain/config/` (`ModelConfigManager`, `ConfigurationIntegrationService`) |
 | `COST_MAX_PER_REQUEST` | Active | `settings_to_router_config` | `src/ai_brain/router/cost_optimizer.py` (`CostOptimizer.max_cost_per_request`) |
 | Hierarchical cost model | Active | `POST /api/v1/masr/estimate-cost`, `GET /api/v1/query/routing/recommend` | `src/ai_brain/router/hierarchical_cost_model.py`, `src/api/services/workflow_launch_service.py` (`compute_hierarchical_catalog_cost`) |
 | Routing decision cache | Active | `MASRouter.route` | `src/ai_brain/router/routing_cache.py` (`RoutingCacheManager`) |
@@ -118,7 +119,7 @@ The supervisor type comes from the first detected domain: `research`, `content`,
 - Pick: `cost_minimized` takes the cheapest, `performance_optimized` the highest quality, `latency_optimized` the lowest latency and `balanced` the best weighted score (cost 0.4, quality 0.4, latency 0.2).
 - Up to two fallback models are chosen by availability and then cost.
 
-The application constructs `MASRouter` with `model_config_manager=None` (`create_masr_router`), so the optimizer uses `_initialize_models_legacy`, a fixed set of three model specifications (`llama3.3:70b`, `deepseek-v3` and `gemini-pro`) whose `provider` values are the dispatchable adapter names `llama`, `deepseek` and `gemini`. The optimizer's thresholds are constructor defaults; no setting feeds them.
+In application startup (`src/api/main.py` lifespan), `ConfigurationIntegrationService` initializes `ModelConfigManager` against `configs/models/base.yaml` plus `configs/models/{ENVIRONMENT}.yaml` (with file-watching disabled by default and zero provider network calls), computes a deterministic SHA-256 `catalog_hash` over canonical JSON of the validated `ModelConfiguration`, attaches `app.state.model_config_service`, and loads the resulting immutable `RouterCatalogSnapshot` into `MASRouter` via `MASRouter.reload_configuration(...)`. Calling `MASRouter.reload_configuration(...)` (directly or through `ConfigurationIntegrationService.reload_configuration()`) validates the new catalog before swapping: invalid YAML, schema errors, or an empty enabled catalog are rejected atomically while preserving the previous catalog and hash. Every `MASRouter.route(...)` call pins the active `RouterCatalogSnapshot` at admission and records `catalog_hash` on `RoutingDecision` and `OptimizationResult`, so in-flight calls keep their pinned snapshot while subsequent admissions see the new hash and cleared decision cache. Standalone `MASRouter` instances constructed without a `ModelConfigManager` fall back to `_initialize_models_legacy` (`llama3.3:70b`, `deepseek-v3`, `gemini-pro`) with a deterministic legacy `catalog_hash`.
 
 `MAX_PARALLEL_WORKERS` (default 5) and `AGENTS_MAX_WORKERS_PER_SUPERVISOR` (default 10) are mapped by `settings_to_router_config` to `max_parallel` and `max_agents`, which bound `parallel` and `hierarchical` allocations.
 
@@ -160,7 +161,7 @@ The models are in `src/models/masr_api_models.py`. The handlers are in `src/api/
 - `routing_id` is a new UUID, stored with the decision in an in-memory dictionary used by `/feedback`. It is not the router's internal `query_id`.
 - `domain` is the first detected domain, or `general`.
 - `supervisor_allocations` is always an empty list: the code reads a `supervisors` attribute that `AgentAllocation` does not have.
-- `selected_models` is the entries of a fixed three-model table (`deepseek-v3` premium, `llama3.3:70b` standard, `gemini-pro` standard) whose tier matches the chosen primary model's tier.
+- `selected_models` is the entries of the router's active `RouterCatalogSnapshot` (falling back to a three-model table when the router exposes no snapshot) whose tier matches the chosen primary model's tier.
 - `alternatives` lists up to three other strategies with the current decision's cost and latency multiplied by 0.9 and a rejection reason; they are not separate routing runs.
 
 ### `POST /estimate-cost`
@@ -179,7 +180,7 @@ The models are in `src/models/masr_api_models.py`. The handlers are in `src/api/
 
 `StrategiesListResponse` fields: `strategies` (`AvailableStrategy`: `strategy`, `name`, `description`, `optimization_focus`, `use_cases`, `trade_offs`), `default_strategy` and `total_count`. `default_strategy` is the constant `balanced`, not the `MASR_DEFAULT_STRATEGY` setting.
 
-`ModelsListResponse` fields: `models`, `tiers`, `total_count` and `providers`. Each `ModelInfo` has `provider`, `model_id`, `tier`, `cost_per_token`, `max_tokens`, `capabilities`, `average_latency_ms` and `quality_score`. `tier` is a `ModelTier` value from `src/ai_brain/config/model_schemas.py`: `basic`, `standard`, `premium`, `specialized` or `testing`. The list is the fixed three-model table above, independent of the optimizer's model set.
+`ModelsListResponse` fields: `models`, `tiers`, `total_count` and `providers`. Each `ModelInfo` has `provider`, `model_id`, `tier`, `cost_per_token`, `max_tokens`, `capabilities`, `average_latency_ms` and `quality_score`. `tier` is a `ModelTier` value from `src/ai_brain/config/model_schemas.py`: `basic`, `standard`, `premium`, `specialized` or `testing`. The list reflects the router's active `RouterCatalogSnapshot` (loaded from `configs/models/*.yaml` during application startup and updated on atomic catalog reload).
 
 ### `POST /feedback`
 
@@ -273,5 +274,8 @@ Two offline scripts evaluate the allocation policy without enabling it; see the 
 - `src/api/routes/masr_api.py`: HTTP routes
 - `src/models/masr_api_models.py`: request and response models
 - `src/api/services/masr_routing_service.py`: `MASRRoutingService`
-- `src/ai_brain/config/model_schemas.py`: `ModelTier`
+- `src/ai_brain/config/model_schemas.py`: `ModelConfiguration`, `ModelSpecification`, `ProviderConfiguration`, `ModelTier`
+- `src/ai_brain/config/model_config_manager.py`: `ModelConfigManager`, `ModelCatalogSnapshot`, `compute_catalog_hash`, `ConfigurationReloadError`
+- `src/ai_brain/config/integration_service.py`: `ConfigurationIntegrationService`
+- `configs/models/`: `base.yaml`, `development.yaml`, `production.yaml`
 - `config/adaptive_routing_promotion_criteria.example.json`: promotion criteria template

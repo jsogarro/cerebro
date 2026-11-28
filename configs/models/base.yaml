@@ -1,5 +1,5 @@
 # Cerebro AI Brain - Base Model Configuration
-# Simplified version for initial testing
+# Canonical foundation model catalog loaded by ModelConfigManager.
 
 version: "2.0.0"
 last_updated: "2025-09-07"
@@ -20,20 +20,20 @@ models:
   deepseek-v3:
     provider: "deepseek"
     tier: "premium"
-    enabled: false  # Disabled by default, enable with API key
-    
+    enabled: true
+
     # Cost and performance
     cost_per_1k_tokens: 0.002
     avg_latency_ms: 50
     context_window: 200000
     max_output_tokens: 8000
-    
+
     # Quality and reliability
     quality_score: 0.92
     availability: 0.95
     rate_limit: 1000
     supports_streaming: true
-    
+
     # Capabilities - only valid enum values
     capabilities:
       - "reasoning"
@@ -41,27 +41,27 @@ models:
       - "code_generation"
       - "text_generation"
       - "chat"
-    
+
     strengths:
-      - "Complex reasoning tasks"
-      - "Mathematical computations"
-      - "Code analysis and generation"
-    
+      - "reasoning"
+      - "math"
+      - "analysis"
+      - "code"
+
     weaknesses:
-      - "Creative writing"
-    
-    # Use cases as dictionary
+      - "creative_writing"
+
     optimal_for:
       complexity_score_min: 0.7
       domains: ["analytics", "research", "technical"]
       reasoning_types: ["analytical", "logical"]
 
-  # Llama Models
-  llama-3.3-70b:
+  # Llama Models (Ollama canonical tags)
+  llama3.3:70b:
     provider: "llama"
     tier: "standard"
-    enabled: false  # Disabled by default, enable when Ollama available
-    
+    enabled: true
+
     cost_per_1k_tokens: 0.0008
     avg_latency_ms: 30
     context_window: 128000
@@ -70,26 +70,58 @@ models:
     availability: 0.99
     rate_limit: 10000
     supports_streaming: true
-    
+
     capabilities:
       - "text_generation"
       - "chat"
-    
+
     strengths:
-      - "General conversation"
-      - "Cost effectiveness"
-      - "Fast response times"
-    
+      - "general_purpose"
+      - "cost_effective"
+      - "fast"
+
+    weaknesses:
+      - "basic_reasoning"
+
     optimal_for:
       complexity_score_max: 0.5
+      domains: ["general", "content"]
+
+  llama3.3:8b:
+    provider: "llama"
+    tier: "basic"
+    enabled: false
+
+    cost_per_1k_tokens: 0.0002
+    avg_latency_ms: 20
+    context_window: 128000
+    max_output_tokens: 4000
+    quality_score: 0.70
+    availability: 0.99
+    rate_limit: 15000
+    supports_streaming: true
+
+    capabilities:
+      - "text_generation"
+      - "chat"
+
+    strengths:
+      - "general_purpose"
+      - "fast"
+
+    weaknesses:
+      - "complex_reasoning"
+
+    optimal_for:
+      complexity_score_max: 0.3
       domains: ["general", "content"]
 
   # Gemini Models
   gemini-pro:
     provider: "gemini"
     tier: "standard"
-    enabled: true  # Default enabled for existing integration
-    
+    enabled: true
+
     cost_per_1k_tokens: 0.001
     avg_latency_ms: 100
     context_window: 100000
@@ -98,45 +130,78 @@ models:
     availability: 0.99
     rate_limit: 5000
     supports_streaming: false
-    
+
     capabilities:
       - "text_generation"
       - "chat"
       - "reasoning"
       - "analysis"
-    
+      - "multimodal"
+
     strengths:
-      - "Reliable performance"
-      - "Balanced cost/quality"
-    
+      - "general_purpose"
+      - "multimodal"
+      - "reliable"
+
+    weaknesses:
+      - "math"
+      - "code"
+
     optimal_for:
       complexity_score_min: 0.3
       complexity_score_max: 0.8
-      domains: ["general", "research"]
+      domains: ["general", "research", "content"]
+
+  gemini-pro-vision:
+    provider: "gemini"
+    tier: "specialized"
+    enabled: false
+
+    cost_per_1k_tokens: 0.0015
+    avg_latency_ms: 120
+    context_window: 100000
+    max_output_tokens: 8000
+    quality_score: 0.85
+    availability: 0.99
+    rate_limit: 3000
+    supports_streaming: false
+
+    capabilities:
+      - "text_generation"
+      - "multimodal"
+      - "vision"
+
+    strengths:
+      - "multimodal"
+      - "vision"
+      - "general_purpose"
+
+    optimal_for:
+      domains: ["multimodal"]
 
 # Provider configurations
 providers:
   deepseek:
     name: "DeepSeek"
-    enabled: false  # Disabled by default
+    enabled: true
     api_endpoint: "https://api.deepseek.com/v1"
     api_key_env: "DEEPSEEK_API_KEY"
     health_check_endpoint: "/health"
     timeout_ms: 60000
     max_retries: 3
-    
+
   llama:
     name: "Llama (Ollama)"
-    enabled: false  # Disabled by default
+    enabled: true
     api_endpoint: "http://localhost:11434"
     api_key_env: null
     health_check_endpoint: "/api/tags"
     timeout_ms: 120000
     max_retries: 2
-    
+
   gemini:
     name: "Google Gemini"
-    enabled: true  # Default enabled
+    enabled: true
     api_endpoint: "https://generativelanguage.googleapis.com/v1"
     api_key_env: "GEMINI_API_KEY"
     health_check_endpoint: null
@@ -146,13 +211,13 @@ providers:
 # Routing configuration
 routing_config:
   default_strategy: "balanced"
-  
+
   cost_optimization:
     enabled: true
-    max_cost_per_request: 0.05
+    max_cost_per_request: 0.10
     daily_budget_limit: 100.0
     cost_alert_threshold: 0.8
-  
+
   performance_optimization:
     target_latency_ms: 1000
     quality_threshold: 0.8

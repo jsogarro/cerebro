@@ -10,9 +10,12 @@ import uuid
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from structlog import get_logger
+
+if TYPE_CHECKING:
+    from src.ai_brain.config.integration_service import ConfigurationIntegrationService
 
 from src.ai_brain.config.model_schemas import ModelTier, RoutingStrategy
 from src.ai_brain.config.supervisor_config import SupervisorConfigurationManager
@@ -92,6 +95,7 @@ class MASRRoutingService:
         router: MASRouter | None = None,
         component_registry: TypedRegistry | None = None,
         bridge: MASRSupervisorBridge | None = None,
+        model_config_service: "ConfigurationIntegrationService | None" = None,
     ) -> None:
         """Initialize MASR routing service with all components"""
         from src.ai_brain.router.cost_optimizer import CostOptimizer
@@ -99,6 +103,7 @@ class MASRRoutingService:
 
         # Core routing components
         self.router = router or MASRouter()
+        self.model_config_service = model_config_service
         self.component_registry = (
             component_registry
             if component_registry is not None
@@ -803,7 +808,38 @@ class MASRRoutingService:
         )
 
     def _get_model_configurations(self) -> list[dict[str, Any]]:
-        configs: list[dict[str, Any]] = [
+        get_snapshot = getattr(self.router, "get_catalog_snapshot", None)
+        if callable(get_snapshot):
+            snapshot = get_snapshot()
+            models = getattr(snapshot, "models", None)
+            if models:
+                configs: list[dict[str, Any]] = []
+                for spec in models.values():
+                    try:
+                        tier = ModelTier(spec.tier.value)
+                    except ValueError:
+                        tier = ModelTier.STANDARD
+                    caps = (
+                        list(spec.capabilities)
+                        if spec.capabilities
+                        else list(spec.strengths)
+                    )
+                    configs.append(
+                        {
+                            "provider": spec.provider,
+                            "model_id": spec.name,
+                            "tier": tier,
+                            "cost_per_token": spec.cost_per_1k_tokens,
+                            "max_tokens": spec.context_window,
+                            "capabilities": caps,
+                            "average_latency_ms": spec.avg_latency_ms,
+                            "quality_score": spec.quality_score,
+                        }
+                    )
+                if configs:
+                    return configs
+
+        fallback_configs: list[dict[str, Any]] = [
             {
                 "provider": "deepseek",
                 "model_id": "deepseek-v3",
@@ -835,7 +871,7 @@ class MASRRoutingService:
                 "quality_score": 0.90,
             },
         ]
-        return configs
+        return fallback_configs
 
     def _generate_cost_recommendations(self, decision: RoutingDecision) -> list[str]:
         """Generate cost optimization recommendations"""

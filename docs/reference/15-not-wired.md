@@ -9,7 +9,7 @@ This page lists code and settings present in the repository that no production p
 | Multi-tier memory | Not wired | none | `src/ai_brain/memory/` |
 | A/B experimentation framework | Not wired | none | `src/ai_brain/experimentation/statistical/`, `src/models/db/experiment.py` |
 | Learning and self-improvement | Not wired | none | `src/ai_brain/learning/supervision_feedback.py` |
-| Model configuration manager | Not wired | none | `src/ai_brain/config/`, `configs/models/` |
+| Supervisor configuration manager | Not wired | none | `src/ai_brain/config/supervisor_config.py` |
 | Prompt manager and versioning | Not wired | none | `src/prompts/` |
 | Stub packages | Not wired | none | `src/research_platform/` |
 | Orphan modules | Not wired | none | see [Orphan modules](#orphan-modules) |
@@ -49,11 +49,9 @@ Tests that exercise it: `tests/unit/ai_brain/experimentation/test_continuous_bet
 
 `SELF_IMPROVEMENT_REFLECTION_FREQUENCY`, `SELF_IMPROVEMENT_PERFORMANCE_THRESHOLD`, `SELF_IMPROVEMENT_ENABLE_PROMPT_OPTIMIZATION`, `FINE_TUNING_ENABLED`, `FINE_TUNING_MIN_EXAMPLES`, `FINE_TUNING_QUALITY_THRESHOLD` and `FINE_TUNING_AUTO_TRIGGER` are read only by `Settings.get_ai_brain_config`.
 
-## Model configuration manager
+## Supervisor configuration manager
 
-> **Not wired.** `ModelConfigManager` in `src/ai_brain/config/model_config_manager.py` loads `configs/models/base.yaml` and an environment file (`development.yaml` or `production.yaml`). It is constructed only by `ConfigurationIntegrationService` (`integration_service.py`) and by the module-level `get_model_config_manager`, and no production code calls either. `MASRouter`, `CostOptimizer` and the providers accept an optional `model_config_manager` argument that production code never passes, so the YAML files are never loaded.
-
-Other modules in the group: `model_schemas.py` is in use: `ModelTier` and `RoutingStrategy` are imported by `MASRRoutingService` and `src/models/masr_api_models.py`. `supervisor_config.py` is imported by `MASRRoutingService`, which stores a `SupervisorConfigurationManager` in `self.config_manager`; nothing reads that attribute.
+> **Not wired.** `src/ai_brain/config/supervisor_config.py` is imported by `MASRRoutingService`, which stores a `SupervisorConfigurationManager` in `self.config_manager`; nothing reads that attribute. The YAML model catalog (`configs/models/`, `ModelConfigManager`, and `ConfigurationIntegrationService`) is wired into application startup and `MASRouter` — see [MASR routing](06-masr-routing.md).
 
 ## Prompt manager and versioning
 
@@ -134,7 +132,7 @@ With no `trace_parent` supplied, `invoke_model` opens no provider span even with
 - `src/ai_brain/experimentation/`: the adaptive allocation engine `MASRouter` uses, its statistical engine and the offline `eval/` gate
 - `src/models/db/experiment.py`: the five experiment tables
 - `src/ai_brain/learning/supervision_feedback.py`: `SupervisionFeedbackLearner`
-- `src/ai_brain/config/`, `configs/models/`: model configuration manager and YAML files
+- `src/ai_brain/config/supervisor_config.py`: `SupervisorConfigurationManager` (stored on `MASRRoutingService.config_manager`, never read)
 - `src/prompts/`: `PromptManager`, versioning, templates
 - `src/research_platform/`: stub packages
 - `tests/architecture/test_module_reachability.py`: import-graph test that lists the modules no entry point reaches

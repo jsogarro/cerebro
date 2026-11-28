@@ -34,7 +34,6 @@ ENTRY_POINTS = (
 
 KNOWN_UNREACHABLE: frozenset[str] = frozenset(
     {
-        "src.ai_brain.config.integration_service",
         # Its production callers are the run-recovery and evaluator-lease owners
         # (P03-B, P10-A, P12); delete this line when the first one lands.
         "src.services.evaluation_regression",

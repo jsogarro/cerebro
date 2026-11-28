@@ -1,18 +1,16 @@
 """
 Configuration Integration Service
 
-Provides integration between the model configuration system and the rest of
-the Cerebro AI Brain components. Handles initialization, configuration updates,
-and coordination between different system components.
-
-This service acts as the glue between:
-- ModelConfigManager (configuration loading)
-- Model Providers (dynamic model specifications)
-- MASR Router (cost optimization and routing)
-- Memory System (configuration for different memory tiers)
+Provides integration between the YAML model catalog (`configs/models`) and the
+Cerebro AI Brain components (`ModelConfigManager`, `MASRouter`, `CostOptimizer`,
+and optional `ModelRouter`). Coordinates startup loading, deterministic catalog
+hashing, atomic runtime reloads, and clean resource shutdown with zero provider
+network calls during load or reload.
 """
 
-from datetime import datetime
+from __future__ import annotations
+
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -23,7 +21,11 @@ from ...utils.async_helpers import BackgroundTaskTracker
 from ..providers.model_router import ModelRouter
 from ..router.cost_optimizer import CostOptimizer
 from ..router.masr import MASRouter
-from .model_config_manager import ConfigurationChangeEvent, ModelConfigManager
+from .model_config_manager import (
+    ConfigurationChangeEvent,
+    ModelCatalogSnapshot,
+    ModelConfigManager,
+)
 from .model_schemas import ModelConfiguration, ModelSpecification, ProviderConfiguration
 
 logger = get_logger()
@@ -31,81 +33,171 @@ logger = get_logger()
 
 class ConfigurationIntegrationService:
     """
-    Integrates configuration management across all AI Brain components.
+    Integrates YAML model catalog management across AI Brain components.
 
     Responsibilities:
-    - Initialize configuration manager and components
-    - Coordinate configuration updates across system
-    - Handle hot-reload and configuration changes
-    - Maintain component health and consistency
+    - Initialize ModelConfigManager and synchronize configuration-dependent components
+    - Propagate atomic catalog reloads into MASRouter.reload_configuration(...)
+    - Drain background tasks and close owned components cleanly on shutdown
     """
 
-    def __init__(self, config: dict[str, Any]):
+    def __init__(
+        self,
+        config: dict[str, Any] | None = None,
+        *,
+        model_config_manager: ModelConfigManager | None = None,
+        masr_router: MASRouter | None = None,
+        cost_optimizer: CostOptimizer | None = None,
+        model_router: ModelRouter | None = None,
+    ):
         """Initialize configuration integration service."""
-        self.config = config
+        self.config = dict(config or {})
 
-        # Core components
-        self.model_config_manager: ModelConfigManager | None = None
-        self.masr_router: MASRouter | None = None
-        self.cost_optimizer: CostOptimizer | None = None
-        self.model_router: ModelRouter | None = None
+        # Core components (caller-injected instances remain caller-owned)
+        self.model_config_manager: ModelConfigManager | None = model_config_manager
+        self.masr_router: MASRouter | None = masr_router
+        self.cost_optimizer: CostOptimizer | None = cost_optimizer
+        self.model_router: ModelRouter | None = model_router
 
-        # Background tasks
+        self._owns_model_config_manager = model_config_manager is None
+        self._owns_masr_router = False
+        self._owns_cost_optimizer = False
+        self._owns_model_router = False
+        self._create_default_components = bool(
+            self.config.get("create_default_components", True)
+        )
+
+        # Background tasks (drained on close/shutdown)
         self._bg_tasks = BackgroundTaskTracker()
 
         # Component registry
         self._components: dict[str, Any] = {}
         self._configuration_dependent_components: set[str] = set()
+        self._owned_components: set[str] = set()
+        self._listener_registered = False
 
         # Status tracking
         self.initialized = False
+        self.closed = False
         self.last_update: datetime | None = None
         self.update_count = 0
 
+    @property
+    def catalog_hash(self) -> str | None:
+        """Return the active YAML catalog SHA-256 hash."""
+        if self.model_config_manager is None:
+            return None
+        return self.model_config_manager.catalog_hash
+
     async def initialize(self) -> None:
-        """Initialize all configuration-dependent components."""
+        """Initialize the model catalog manager and synchronize dependent components."""
 
         logger.info("Initializing configuration integration service...")
 
         try:
-            self.model_config_manager = ModelConfigManager(
-                self.config.get("model_config_manager", {})
-            )
-            await self.model_config_manager.initialize()
+            if self.model_config_manager is None:
+                manager_cfg = dict(self.config.get("model_config_manager", {}))
+                manager_cfg.setdefault("enable_hot_reload", False)
+                self.model_config_manager = ModelConfigManager(manager_cfg)
+                self._owns_model_config_manager = True
+
+            if self.model_config_manager.current_snapshot is None:
+                await self.model_config_manager.initialize()
+
             self._components["model_config_manager"] = self.model_config_manager
+            if self._owns_model_config_manager:
+                self._owned_components.add("model_config_manager")
 
-            # Register for configuration change notifications
-            def listener(event: "ConfigurationChangeEvent") -> None:
-                self._bg_tasks.create_task(self._on_configuration_change(event))
+            snapshot = await self.model_config_manager.get_snapshot()
 
-            self.model_config_manager.add_change_listener(listener)
+            # Register async listener so reload_configuration() awaits updates
+            # directly instead of leaking unawaited background tasks.
+            self.model_config_manager.add_change_listener(self._on_configuration_change)
+            self._listener_registered = True
 
-            masr_config = self.config.get("masr", {})
-            masr_config["model_config_manager"] = self.model_config_manager
-            self.masr_router = MASRouter(masr_config)
-            self._components["masr_router"] = self.masr_router
-            self._configuration_dependent_components.add("masr_router")
+            if self.masr_router is None and self._create_default_components:
+                masr_config = dict(self.config.get("masr", {}))
+                self.masr_router = MASRouter(
+                    config=masr_config,
+                    model_config_manager=self.model_config_manager,
+                )
+                self._owns_masr_router = True
 
-            cost_config = self.config.get("cost_optimizer", {})
-            cost_config["model_config_manager"] = self.model_config_manager
-            self.cost_optimizer = CostOptimizer(cost_config)
-            self._components["cost_optimizer"] = self.cost_optimizer
-            self._configuration_dependent_components.add("cost_optimizer")
+            if self.masr_router is not None:
+                self.masr_router.model_config_manager = self.model_config_manager
+                self.masr_router.cost_optimizer.model_config_manager = (
+                    self.model_config_manager
+                )
+                await self.masr_router.reload_configuration(snapshot)
+                self._components["masr_router"] = self.masr_router
+                self._configuration_dependent_components.add("masr_router")
+                if self._owns_masr_router:
+                    self._owned_components.add("masr_router")
 
-            router_config = self.config.get("model_router", {})
-            router_config["model_config_manager"] = self.model_config_manager
-            self.model_router = ModelRouter(router_config)
-            self._components["model_router"] = self.model_router
-            self._configuration_dependent_components.add("model_router")
+            if self.cost_optimizer is None and self._create_default_components:
+                if self.masr_router is not None:
+                    self.cost_optimizer = self.masr_router.cost_optimizer
+                    self._owns_cost_optimizer = False
+                else:
+                    cost_config = dict(self.config.get("cost_optimizer", {}))
+                    self.cost_optimizer = CostOptimizer(
+                        cost_config,
+                        model_config_manager=self.model_config_manager,
+                    )
+                    self._owns_cost_optimizer = True
+
+            if self.cost_optimizer is not None:
+                self._components["cost_optimizer"] = self.cost_optimizer
+                self._configuration_dependent_components.add("cost_optimizer")
+                if self._owns_cost_optimizer:
+                    self._owned_components.add("cost_optimizer")
+
+            if self.model_router is None and self._create_default_components:
+                router_config = dict(self.config.get("model_router", {}))
+                self.model_router = ModelRouter(router_config)
+                self._owns_model_router = True
+
+            if self.model_router is not None:
+                self._components["model_router"] = self.model_router
+                self._configuration_dependent_components.add("model_router")
+                if self._owns_model_router:
+                    self._owned_components.add("model_router")
 
             self.initialized = True
-            self.last_update = datetime.now()
+            self.closed = False
+            self.last_update = datetime.now(UTC)
 
-            logger.info("Configuration integration service initialized successfully")
+            logger.info(
+                "Configuration integration service initialized successfully",
+                catalog_hash=snapshot.catalog_hash,
+            )
 
-        except Exception as e:
-            logger.error(f"Failed to initialize configuration integration service: {e}")
+        except BaseException as e:
+            if self._listener_registered and self.model_config_manager is not None:
+                self.model_config_manager.remove_change_listener(
+                    self._on_configuration_change
+                )
+                self._listener_registered = False
+            if isinstance(e, Exception):
+                logger.error(
+                    f"Failed to initialize configuration integration service: {e}"
+                )
             raise
+
+    async def reload_configuration(self) -> ModelCatalogSnapshot:
+        """Atomically reload the YAML catalog and swap connected router snapshots."""
+        if self.model_config_manager is None:
+            raise RuntimeError("Configuration manager not initialized")
+
+        snapshot = await self.model_config_manager.reload_configuration()
+        # Ensure connected router reflects the active snapshot even when the
+        # YAML contents hashed identically to the previous load.
+        if (
+            self.masr_router is not None
+            and self.masr_router.catalog_hash != snapshot.catalog_hash
+        ):
+            await self.masr_router.reload_configuration(snapshot)
+        return snapshot
 
     async def _on_configuration_change(self, event: ConfigurationChangeEvent) -> None:
         """Handle configuration change events."""
@@ -115,7 +207,7 @@ class ConfigurationIntegrationService:
         await self._update_components(event)
 
         self.update_count += 1
-        self.last_update = datetime.now()
+        self.last_update = datetime.now(UTC)
 
         logger.info("Configuration update completed successfully")
 
@@ -131,6 +223,10 @@ class ConfigurationIntegrationService:
         if (
             self.cost_optimizer
             and "cost_optimizer" in self._configuration_dependent_components
+            and (
+                self.masr_router is None
+                or self.cost_optimizer is not self.masr_router.cost_optimizer
+            )
         ):
             await self._update_cost_optimizer(event)
 
@@ -141,30 +237,37 @@ class ConfigurationIntegrationService:
             await self._update_model_router(event)
 
     async def _update_masr_router(self, event: ConfigurationChangeEvent) -> None:
-        """Update MASR router with new configuration."""
+        """Update MASR router with new configuration via atomic swap."""
 
         try:
-            # MASR router needs to know about model changes for routing decisions
-            if self.masr_router and hasattr(self.masr_router, "reload_configuration"):
-                await self.masr_router.reload_configuration()
-            else:
-                logger.info(
-                    "MASR router doesn't support hot-reload, restart may be needed"
+            if self.masr_router is not None:
+                latest_snapshot = (
+                    self.model_config_manager.current_snapshot
+                    if self.model_config_manager is not None
+                    else None
                 )
+                target = (
+                    latest_snapshot
+                    if isinstance(latest_snapshot, ModelCatalogSnapshot)
+                    else event.snapshot or event.new_config or self.model_config_manager
+                )
+                await self.masr_router.reload_configuration(target)
         except Exception as e:
             logger.error(f"Failed to update MASR router: {e}")
 
     async def _update_cost_optimizer(self, event: ConfigurationChangeEvent) -> None:
-        """Update cost optimizer with new model specifications."""
+        """Update standalone cost optimizer with new model specifications."""
 
         try:
-            # Cost optimizer needs fresh model specifications for accurate cost calculation
-            if self.cost_optimizer and hasattr(self.cost_optimizer, "reload_models"):
-                await self.cost_optimizer.reload_models()
-            else:
-                logger.info(
-                    "Cost optimizer doesn't support hot-reload, restart may be needed"
-                )
+            if self.cost_optimizer is not None:
+                if event.snapshot is not None:
+                    snapshot = self.cost_optimizer.build_snapshot_from_config(
+                        event.snapshot.config,
+                        catalog_hash=event.snapshot.catalog_hash,
+                    )
+                    self.cost_optimizer.apply_snapshot(snapshot)
+                elif hasattr(self.cost_optimizer, "reload_models"):
+                    await self.cost_optimizer.reload_models()
         except Exception as e:
             logger.error(f"Failed to update cost optimizer: {e}")
 
@@ -172,12 +275,11 @@ class ConfigurationIntegrationService:
         """Update model router with new provider configurations."""
 
         try:
-            # Model router needs to refresh provider registry
             if self.model_router and hasattr(self.model_router, "reload_providers"):
                 await self.model_router.reload_providers()
             else:
-                logger.info(
-                    "Model router doesn't support hot-reload, restart may be needed"
+                logger.debug(
+                    "Model router has no reload_providers hook; skipping provider reload"
                 )
         except Exception as e:
             logger.error(f"Failed to update model router: {e}")
@@ -206,14 +308,17 @@ class ConfigurationIntegrationService:
 
         return await self.model_config_manager.get_enabled_providers()
 
-    async def validate_system_configuration(self) -> dict[str, Any]:
-        """Validate the entire system configuration."""
+    async def validate_system_configuration(
+        self, *, probe_providers: bool = False
+    ) -> dict[str, Any]:
+        """Validate the active catalog configuration without live probes by default."""
 
         validation_results: dict[str, Any] = {
             "valid": True,
             "errors": [],
             "warnings": [],
             "component_status": {},
+            "catalog_hash": self.catalog_hash,
         }
 
         try:
@@ -235,14 +340,17 @@ class ConfigurationIntegrationService:
                     )
                     validation_results["valid"] = False
 
-            for provider_name, provider_config in enabled_providers.items():
-                component_status = await self._validate_provider_connectivity(
-                    provider_name, provider_config
-                )
-                component_status_dict[provider_name] = component_status
+            if probe_providers:
+                for provider_name, provider_config in enabled_providers.items():
+                    component_status = await self._validate_provider_connectivity(
+                        provider_name, provider_config
+                    )
+                    component_status_dict[provider_name] = component_status
 
-                if not component_status["reachable"]:
-                    warnings_list.append(f"Provider '{provider_name}' is not reachable")
+                    if not component_status["reachable"]:
+                        warnings_list.append(
+                            f"Provider '{provider_name}' is not reachable"
+                        )
 
             for component_name, component in self._components.items():
                 if hasattr(component, "health_check"):
@@ -271,10 +379,9 @@ class ConfigurationIntegrationService:
     async def _validate_provider_connectivity(
         self, provider_name: str, provider_config: ProviderConfiguration
     ) -> dict[str, Any]:
-        """Validate that a provider is reachable."""
+        """Validate that a provider is reachable (opt-in only, never called on reload)."""
 
         try:
-            # Simple connectivity check
             health_endpoint = provider_config.health_check_endpoint
             if health_endpoint:
                 full_url = f"{provider_config.api_endpoint.rstrip('/')}/{health_endpoint.lstrip('/')}"
@@ -287,7 +394,7 @@ class ConfigurationIntegrationService:
                 return {
                     "reachable": response.status_code < 500,
                     "status_code": response.status_code,
-                    "response_time_ms": 0,  # Would measure actual response time
+                    "response_time_ms": 0,
                 }
 
         except (httpx.HTTPError, httpx.InvalidURL) as e:
@@ -299,6 +406,7 @@ class ConfigurationIntegrationService:
         stats: dict[str, Any] = {
             "service": {
                 "initialized": self.initialized,
+                "catalog_hash": self.catalog_hash,
                 "last_update": (
                     self.last_update.isoformat() if self.last_update else None
                 ),
@@ -326,20 +434,38 @@ class ConfigurationIntegrationService:
 
         return stats
 
+    async def shutdown(self) -> None:
+        """Alias for :meth:`close`."""
+        await self.close()
+
     async def close(self) -> None:
-        """Close the integration service and all components."""
+        """Close owned components, detach listeners, and cancel/drain background tasks."""
+
+        if self.closed:
+            return
+        self.closed = True
+        self.initialized = False
 
         logger.info("Closing configuration integration service...")
 
-        # Close all components
-        for component_name, component in self._components.items():
-            if hasattr(component, "close"):
+        if self.model_config_manager is not None and self._listener_registered:
+            self.model_config_manager.remove_change_listener(
+                self._on_configuration_change
+            )
+            self._listener_registered = False
+
+        await self._bg_tasks.aclose()
+
+        for component_name in list(self._owned_components):
+            component = self._components.get(component_name)
+            if component is not None and hasattr(component, "close"):
                 try:
                     await component.close()
                     logger.debug(f"Closed component: {component_name}")
                 except Exception as e:
                     logger.error(f"Failed to close component {component_name}: {e}")
 
+        self._owned_components.clear()
         self._components.clear()
         self._configuration_dependent_components.clear()
 
