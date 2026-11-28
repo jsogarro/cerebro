@@ -22,14 +22,15 @@ resources:
   - hpa.yaml
   - networkpolicy.yaml
 
-# CD replaces this placeholder digest with the digest of the image built from
+# CD replaces the API placeholder digest with the digest of the image built from
 # the commit under deployment (`kustomize edit set image NAME=NAME@sha256:...`).
-# A tag is never deployed.
+# Third-party images (qdrant/qdrant) are pinned directly to their immutable
+# upstream multi-arch manifest digest (`qdrant/qdrant:v1.13.4`).
 images:
   - name: gcr.io/PROJECT_ID/research-platform-api
     digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
   - name: qdrant/qdrant
-    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+    digest: sha256:318c11b72aaab96b36e9662ad244de3cabd0653a1b942d4e8191f18296c81af0
 
 configMapGenerator:
   - name: research-platform-config

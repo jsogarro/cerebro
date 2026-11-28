@@ -80,6 +80,8 @@ spec:
         volumeMounts:
         - name: tmp
           mountPath: /tmp
+        - name: procedural-memory
+          mountPath: /var/lib/cerebro/procedural
         - name: jwt-keys
           mountPath: /secrets
           readOnly: true
@@ -87,6 +89,8 @@ spec:
           mountPath: /var/lib/cerebro/source_snapshots
       volumes:
       - name: tmp
+        emptyDir: {}
+      - name: procedural-memory
         emptyDir: {}
       - name: jwt-keys
         secret:

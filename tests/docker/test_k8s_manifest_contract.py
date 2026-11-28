@@ -53,9 +53,13 @@ def test_jwt_secret_provides_the_files_config_names_without_real_keys() -> None:
 
 def test_no_manifest_references_a_missing_dockerfile_or_image() -> None:
     kustomization = yaml.safe_load((K8S / "kustomization.yaml").read_text())
+    workload_manifests = [
+        *K8S.glob("deployment-*.yaml"),
+        *K8S.glob("statefulset-*.yaml"),
+    ]
     deployed_images = {
         c["image"].rsplit(":", 1)[0]
-        for path in K8S.glob("deployment-*.yaml")
+        for path in workload_manifests
         for d in _docs(path)
         for c in d["spec"]["template"]["spec"]["containers"]
     }
@@ -85,6 +89,20 @@ def test_configmap_leaves_its_namespace_to_the_kustomization() -> None:
     # name and namespace; an explicit namespace here makes it unmatchable.
     (configmap,) = _docs(K8S / "configmap.yaml")
     assert "namespace" not in configmap["metadata"]
+
+
+def test_procedural_memory_storage_path_uses_writable_mount() -> None:
+    (configmap,) = _docs(K8S / "configmap.yaml")
+    (deployment,) = _docs(K8S / "deployment-api.yaml")
+    storage_path = Path(configmap["data"]["PROCEDURAL_MEMORY_STORAGE_PATH"])
+    mounts = deployment["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+    writable_mounts = [
+        Path(m["mountPath"]) for m in mounts if not m.get("readOnly", False)
+    ]
+    assert any(storage_path.is_relative_to(mount) for mount in writable_mounts), (
+        storage_path,
+        writable_mounts,
+    )
 
 
 @pytest.mark.skipif(shutil.which("kubectl") is None, reason="kubectl not installed")

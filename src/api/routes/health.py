@@ -93,25 +93,24 @@ async def _probe(name: str, check: Callable[[], Awaitable[None]]) -> str:
 
 @router.get("/ready", status_code=status.HTTP_200_OK)
 async def readiness_check(request: Request) -> JSONResponse:
-    """Readiness check endpoint for Kubernetes: 503 unless every dependency answers."""
-    qdrant_status = (
-        await _probe("qdrant", _check_qdrant)
-        if settings.SEMANTIC_MEMORY_ENABLED
-        else "disabled"
-    )
-    checks = {
+    """Readiness check endpoint for Kubernetes: 503 unless core dependencies answer."""
+    checks: dict[str, str] = {
         "database": await _probe("database", _check_database),
         "redis": await _probe("redis", _check_redis),
-        "qdrant": qdrant_status,
         "audit_logger": await _probe(
             "audit_logger", lambda: _check_audit_logger(request)
         ),
         "jwt_keys": await _probe("jwt_keys", _check_jwt_keys),
         "snapshot_store": await _probe("snapshot_store", _check_snapshot_store),
     }
-    ready = all(v in {"ok", "disabled"} for v in checks.values())
-    # Informational: readiness never probes a provider (a probe spends tokens) and
-    # a provider outage must not take the pod out of rotation.
+    ready = all(v == "ok" for v in checks.values())
+    # Informational checks: neither Qdrant nor LLM providers gate pod rotation
+    # (core runs degrade gracefully without Qdrant; memory CRUD fails closed with 503).
+    checks["qdrant"] = (
+        await _probe("qdrant", _check_qdrant)
+        if settings.SEMANTIC_MEMORY_ENABLED
+        else "disabled"
+    )
     checks["providers"] = observed_provider_state(
         getattr(request.app.state, "gemini_service", None)
     )

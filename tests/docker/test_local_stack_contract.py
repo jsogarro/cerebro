@@ -26,6 +26,7 @@ ONE_SHOT_SERVICES = {"db-roles", "migrate"}
 EXPECTED_DEFAULT_SERVICES = {
     "postgres",
     "redis",
+    "qdrant",
     "api",
     "web",
     "nginx",
@@ -105,6 +106,7 @@ def test_default_services_have_real_process_or_endpoint_healthchecks() -> None:
     expected_checks = {
         "postgres": ("pg_isready", "research_db"),
         "redis": ("redis-cli", "ping"),
+        "qdrant": ("/readyz", "6333"),
         "api": ("curl", "http://localhost:8000/ready"),
         "web": ("wget", "http://127.0.0.1:8080/"),
         "nginx": ("wget", "http://localhost/health"),
@@ -127,6 +129,12 @@ def test_production_api_healthcheck_targets_readiness() -> None:
     )
     check = _command_text(compose["services"]["api"]["healthcheck"]["test"])
     assert "http://localhost:8000/ready" in check
+
+
+def test_qdrant_binds_loopback_only_in_compose() -> None:
+    ports = _compose_services()["qdrant"]["ports"]
+    assert ports
+    assert all(str(binding).startswith("127.0.0.1:") for binding in ports), ports
 
 
 def test_nginx_proxies_health_and_ready_to_the_api() -> None:

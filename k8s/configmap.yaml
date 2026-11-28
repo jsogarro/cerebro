@@ -17,5 +17,6 @@ data:
   MAX_REQUESTS_PER_MINUTE: "100"
   MCP_SERVER_ENABLED: "true"
   SOURCE_SNAPSHOT_DIR: "/var/lib/cerebro/source_snapshots"
+  PROCEDURAL_MEMORY_STORAGE_PATH: "/var/lib/cerebro/procedural/procedural_memory.json"
   SEMANTIC_MEMORY_VECTOR_DB_URL: "http://qdrant:6333"
   OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"

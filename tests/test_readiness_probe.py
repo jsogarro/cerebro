@@ -145,9 +145,10 @@ def test_redis_failure_is_503(probe: Any) -> None:
     assert clients[0].closed
 
 
-def test_qdrant_failure_is_503(probe: Any) -> None:
+def test_qdrant_failure_reports_unavailable_and_stays_200(probe: Any) -> None:
     response, _ = probe(qdrant_error=ConnectionError("qdrant down"))
-    assert response.status_code == 503
+    assert response.status_code == 200
+    assert response.json()["status"] == "ready"
     assert _dependency_checks(response) == {
         "database": "ok",
         "redis": "ok",
