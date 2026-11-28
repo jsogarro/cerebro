@@ -239,6 +239,7 @@ Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DA
 | `c9d4a7e2b6f1` | `users.totp_secret_enc`, `totp_enabled`, `totp_last_step`; `mfa_recovery_codes` |
 | `a9c3e5f7b1d2` | `server_default now()` on `created_at` and `updated_at` of `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_capability_grants`, `agent_capability_approvals`, `agent_artifacts` and `agent_tool_invocations`, which the ORM omits from its INSERTs; also `oauth_accounts.first_connected_at`, whose default had been frozen to the migration's own timestamp |
 | `b2d6f9a1c4e8` | drops `cerebro_maint`'s policies and grants on `agent_run_tasks` and `agent_task_attempts`; recovery reads only run rows as that role |
+| `c9f4a2d7e1b3` | `similarity_checks.document_text_sha256`; `document_critiques.similarity_check_id` (`ON DELETE SET NULL`, indexed) |
 
 Migrations that create row-level security or triggers do so inside an `_is_postgresql()` guard; on another dialect they create tables and indexes only.
 

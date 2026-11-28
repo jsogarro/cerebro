@@ -101,7 +101,6 @@ A report without a `run_id` keeps its project or caller citations as supplied an
 | Module | What it holds | Imported by |
 |---|---|---|
 | `src/services/evaluation_regression.py` | Golden-dataset regression scoring | `tests/regression/` |
-| `src/services/text_alignment/` | Deterministic span alignment over source text | `tests/unit/services/test_text_alignment.py` |
 
 ## Dead execution attributes
 
