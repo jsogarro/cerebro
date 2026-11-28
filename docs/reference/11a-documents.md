@@ -12,6 +12,7 @@ Mounted at `/api/v1/documents` in `src/api/main.py` (`src/api/routes/documents.p
 | `GET /api/v1/documents` | the caller's newest documents (`limit` 1 to 50) | 200, a list of `DocumentOut` | 404 when uploads are off; 503 `document_storage_unavailable` |
 | `GET /api/v1/documents/{document_id}` | one document's metadata | 200, `DocumentOut` | 404; 503 `document_storage_unavailable` |
 | `POST /api/v1/documents/{document_id}/evidence` | attach an owner's live document as zero-copy run evidence (`run_id`, optional `task_id`, optional canonical `locator` defaulting to `char:0-<char_count>`) | 201 (`AttachDocumentEvidenceOut`), or 200 on idempotent replay | 404 when uploads are off or document/run/task is missing or foreign; 409 `run_not_accepting_evidence` for terminal/cancelling runs; 422 `invalid_locator` or `unresolvable_locator`; 503 `retention_unavailable` or `document_storage_unavailable` |
+| `POST /api/v1/documents/{document_id}/correlations` | extract typed numeric series from an uploaded CSV or PDF table and compute pairwise correlation (Spearman default, optional Pearson, `n >= 10`, Holm-Bonferroni correction, confidence interval, and `association, not causation` disclaimer) | 200, `TabularCorrelationOut` | 404 when uploads are off or the document is not owned/found; 422 (`unsupported_tabular_media_type`, `no_tabular_data`, `invalid_columns`, `insufficient_numeric_columns`, `insufficient_sample_size`, `constant_series`, `correlation_failed`); 503 `document_storage_unavailable` |
 | `DELETE /api/v1/documents/{document_id}` | delete the document and invalidate linked upload-evidence snapshot artifacts | 204 | 404 |
 
 `DocumentOut` carries `id`, `filename`, `media_type`, `char_count`, `page_count`, `text_sha256` (the SHA-256 of the extracted text as UTF-8), `invisible_chars_removed` and `expires_at`. `DELETE` works whether or not uploads are enabled, so data stored earlier can always be removed.
@@ -22,7 +23,7 @@ Attaching an uploaded document as run evidence (`POST /api/v1/documents/{documen
 
 Deleting a document, letting it expire (`expires_at <= now()`), or erasing the user under GDPR removes the sole ciphertext copy in `uploaded_documents` and transitions linked `agent_artifacts` rows to `status = "invalidated"` (`metadata.invalidation_reason = "source_purged"`). Append-only `agent_evidence` and `agent_claim_supports` rows remain intact; `GET /api/v1/runs/{run_id}/evidence` reports `source_status = "source_purged"` fail-closed (even before the background sweep runs), and `SourceAcquisitionService.read_excerpt` raises `SourcePurgedError`.
 
-Accepted types are `application/pdf`, `text/markdown` and `text/plain`. The declared type must agree with the content: a PDF declared as text, or text declared as PDF, is a 415. The request body is cut off at `DOCUMENT_MAX_BYTES` plus 64 KiB whatever the headers claim. A PDF is extracted in a child process with its own deadline (`DOCUMENT_EXTRACT_TIMEOUT_S`), which also covers the wait for an extraction slot; plain text and Markdown are decoded in a thread, not a child process.
+Accepted types are `application/pdf`, `text/markdown`, `text/plain`, and `text/csv` (`application/csv`). The declared type must agree with the content: a PDF declared as text or CSV, or text declared as PDF, is a 415. The request body is cut off at `DOCUMENT_MAX_BYTES` plus 64 KiB whatever the headers claim. A PDF is extracted in a child process with its own deadline (`DOCUMENT_EXTRACT_TIMEOUT_S`), which also covers the wait for an extraction slot; plain text, Markdown, and CSV uploads are decoded and validated in a thread, not a child process. CSV uploads and structured tables extracted from PDF text are parsed into bounded, row-aligned numeric series with per-column exclusion diagnostics (`src/core/acquisition/tabular.py`).
 
 ## Settings
 
@@ -99,4 +100,5 @@ Routes in `src/api/routes/revisions.py`, all under authentication, `SessionDep` 
 - `src/repositories/revision_repository.py`: owner-scoped revision and item persistence
 - `src/models/db/uploaded_document.py`, `document_critique.py`, `similarity_check.py`, `document_revision.py`: ORM tables
 - `src/core/acquisition/extract_child.py`: the extraction child process
+- `src/core/acquisition/tabular.py`: bounded CSV and PDF-table extraction into typed numeric series with exclusion diagnostics
 - `src/core/memory_encryption.py`: `document_cipher`
