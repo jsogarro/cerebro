@@ -1,7 +1,7 @@
 """Let a critique name the similarity check it consumed and bind check digests.
 
 Revision ID: c9f4a2d7e1b3
-Revises: c9d4a7e2b6f1
+Revises: b2d6f9a1c4e8
 Create Date: 2026-11-26
 
 ``ON DELETE SET NULL``: deleting a check later leaves the critique intact; the
@@ -18,7 +18,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision: str = "c9f4a2d7e1b3"
-down_revision: str | Sequence[str] | None = "c9d4a7e2b6f1"
+down_revision: str | Sequence[str] | None = "b2d6f9a1c4e8"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
