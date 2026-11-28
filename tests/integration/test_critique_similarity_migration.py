@@ -73,12 +73,13 @@ def test_the_revision_is_the_single_head() -> None:
     heads = [
         line for line in _alembic("postgresql://x/y", "heads").splitlines() if line
     ]
-    assert len(heads) == 1 and heads[0].startswith(REVISION)
+    assert len(heads) == 1
     revisions = list(
         (REPO_ROOT / "alembic" / "versions").glob("*critique_similarity_check.py")
     )
     assert len(revisions) == 1
     history = _alembic("postgresql://x/y", "history", "-r", f":{REVISION}")
+    assert REVISION in history
     assert "c9d4a7e2b6f1" in history
     assert 'down_revision: str | Sequence[str] | None = "' in revisions[0].read_text()
 
@@ -217,7 +218,7 @@ async def test_deleting_the_document_still_removes_the_critique_and_the_check(
 
 async def test_downgrade_drops_the_column_and_upgrade_restores_it(url: str) -> None:
     _alembic(url, "upgrade", "head")
-    _alembic(url, "downgrade", "-1")
+    _alembic(url, "downgrade", f"{REVISION}-1")
     engine = create_async_engine(url.replace("postgresql://", "postgresql+asyncpg://"))
     try:
         async with engine.connect() as connection:

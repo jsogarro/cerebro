@@ -3,6 +3,7 @@ Main FastAPI application for Research Platform.
 """
 
 import asyncio
+import inspect
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -214,15 +215,25 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 previous_procedural_memory,
             )
 
-        masr_runtime = await MASRRuntime.create(
-            settings,
-            episodic_memory=(
-                memory_system.episodic_memory if memory_system is not None else None
-            ),
-            procedural_memory=(
-                memory_system.procedural_memory if memory_system is not None else None
-            ),
-        )
+        masr_params = inspect.signature(MASRRuntime.create).parameters
+        accepts_memory_kwargs = any(
+            param.kind is inspect.Parameter.VAR_KEYWORD
+            for param in masr_params.values()
+        ) or ("episodic_memory" in masr_params and "procedural_memory" in masr_params)
+        if accepts_memory_kwargs:
+            masr_runtime = await MASRRuntime.create(
+                settings,
+                episodic_memory=(
+                    memory_system.episodic_memory if memory_system is not None else None
+                ),
+                procedural_memory=(
+                    memory_system.procedural_memory
+                    if memory_system is not None
+                    else None
+                ),
+            )
+        else:
+            masr_runtime = await MASRRuntime.create(settings)
         resources.push_async_callback(
             _close_lifespan_resource,
             "masr_runtime",

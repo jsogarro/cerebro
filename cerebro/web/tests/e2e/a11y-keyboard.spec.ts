@@ -22,7 +22,7 @@ test.describe('accessibility and keyboard navigation', () => {
 
         await expect(page).toHaveURL(/\/app\/workflows$/);
         const primaryNavigation = page.getByRole('navigation', { name: 'Primary navigation' });
-        await expect(primaryNavigation.getByRole('link')).toHaveText([/Workflows/, /Runs/]);
+        await expect(primaryNavigation.getByRole('link')).toHaveText([/Workflows/, /Runs/, /Memory/]);
         await expect(primaryNavigation.getByRole('link', { name: 'Workflows' })).toHaveAttribute('aria-current', 'page');
     });
 

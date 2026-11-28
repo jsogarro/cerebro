@@ -1089,8 +1089,12 @@ async def test_memory_api_routes_enforce_strict_tenant_isolation(
     await qclient.close()
 
 
-def test_app_lifespan_constructs_and_tears_down_memory_system() -> None:
+def test_app_lifespan_constructs_and_tears_down_memory_system(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from src.api.main import app
+
+    monkeypatch.setattr(LLMWorkerAgentBase, "procedural_memory", None)
 
     with TestClient(app):
         memory_system = getattr(app.state, "memory_system", None)
