@@ -14,6 +14,7 @@ from sqlalchemy.orm import selectinload
 
 from src.models.db.research_project import ProjectStatus, ResearchProject
 from src.repositories.base import BaseRepository
+from src.repositories.tenant_scope import normalize_organization_id
 
 
 class ResearchRepository(BaseRepository[ResearchProject]):
@@ -92,6 +93,22 @@ class ResearchRepository(BaseRepository[ResearchProject]):
                 query = query.options(selectinload(getattr(ResearchProject, rel)))
 
         result = await self.session.execute(query)
+        return result.scalar_one_or_none()
+
+    async def get_by_creation_idempotency_key(
+        self,
+        creation_idempotency_key: str,
+        *,
+        organization_id: str | UUID,
+    ) -> ResearchProject | None:
+        """Fetch a project by its tenant-scoped creation idempotency key."""
+        normalized_org = normalize_organization_id(organization_id)
+        result = await self.session.execute(
+            select(ResearchProject).where(
+                ResearchProject.organization_id == normalized_org,
+                ResearchProject.creation_idempotency_key == creation_idempotency_key,
+            )
+        )
         return result.scalar_one_or_none()
 
     async def get_in_progress(

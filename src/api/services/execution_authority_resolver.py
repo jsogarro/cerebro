@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
+from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 
 from src.core.contracts import (
@@ -242,6 +243,14 @@ class MappingExecutionAuthorityResolver:
             ) from exc
         return enforce_authority_tenant(binding, organization_id)
 
+    async def resolve_async(
+        self,
+        reference: ExecutionAuthorityReference,
+        *,
+        organization_id: str | None,
+    ) -> ExecutionAuthorityBinding:
+        return self.resolve(reference, organization_id=organization_id)
+
 
 def serialize_execution_authority_binding(
     binding: ExecutionAuthorityBinding,
@@ -316,29 +325,17 @@ def deserialize_execution_authority_binding(
 
 
 class PersistedExecutionAuthorityResolver:
-    """Durable resolver backed by the config-snapshot table.
+    """Durable resolver backed by authority and config-snapshot tables.
 
-    ``resolve`` must stay synchronous to satisfy the frozen
-    ``ExecutionAuthorityResolver`` protocol, so it can only ever read an
-    in-process cache — it never touches the database itself. Two async
-    methods keep that cache truthful against persistence:
+    ``resolve_async`` performs tenant-scoped database lookup when a
+    ``session_factory`` is configured so revoked, deleted, inaccessible, or
+    ``is_template=True`` rows are never revived from stale cache state and
+    cross-process registrations are visible without warming every historical
+    snapshot at startup.
 
-    - :meth:`register` persists a newly admitted binding's config snapshot
-      and caches it, for the write path at admission time.
-    - :meth:`warm_from_snapshots` loads every persisted binding into the
-      cache in one pass, for a cold start (a fresh process has an empty
-      cache and no other way to learn what's durable).
-
-    ``resolve`` itself never queries: a miss raises
-    ``ExecutionAuthorityUnavailableError`` even if the binding exists in the
-    database. Async callers that should see rows written after startup (by
-    another replica) call :meth:`load_authority` first when a
-    ``session_factory`` was supplied.
-
-    The cache spans every tenant, because a cold start has to load whatever
-    is durable without a caller to scope it to. The tenant boundary is
-    therefore applied on the way *out*: ``resolve`` returns a binding only to
-    a caller whose organization owns it.
+    ``resolve`` remains synchronous for compatibility with callers that read
+    only the tenant-keyed in-process cache. Only committed non-minted bindings
+    are cached, keyed by ``(organization_id, authority_id, authority_version)``.
     """
 
     def __init__(
@@ -357,10 +354,20 @@ class PersistedExecutionAuthorityResolver:
             if write_session_factory is not None
             else session_factory
         )
-        self._bindings: dict[tuple[str, str], ExecutionAuthorityBinding] = {}
+        self._bindings: dict[tuple[str, str, str], ExecutionAuthorityBinding] = {}
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
         self._plan_id_factory: Callable[[], str] = plan_id_factory or (
             lambda: str(uuid.uuid4())
+        )
+
+    @staticmethod
+    def _cache_key(
+        organization_id: str, authority_id: str, authority_version: str
+    ) -> tuple[str, str, str]:
+        return (
+            _normalize_org_for_mint(organization_id),
+            authority_id,
+            authority_version,
         )
 
     def resolve(
@@ -369,19 +376,38 @@ class PersistedExecutionAuthorityResolver:
         *,
         organization_id: str | None,
     ) -> ExecutionAuthorityBinding:
-        try:
-            binding = self._bindings[
-                (reference.authority_id, reference.authority_version)
-            ]
-        except KeyError as exc:
+        if organization_id is None:
             raise ExecutionAuthorityUnavailableError(
                 "execution authority is unavailable"
-            ) from exc
+            )
+        key = self._cache_key(
+            organization_id, reference.authority_id, reference.authority_version
+        )
+        binding = self._bindings.get(key)
+        if binding is None:
+            raise ExecutionAuthorityUnavailableError(
+                "execution authority is unavailable"
+            )
         return enforce_authority_tenant(binding, organization_id)
 
     def cache_binding(self, binding: ExecutionAuthorityBinding) -> None:
-        """Populate the in-process cache without touching persistence."""
-        self._bindings[(binding.authority_id, binding.authority_version)] = binding
+        """Populate the tenant-scoped in-process cache without touching persistence."""
+        key = self._cache_key(
+            binding.run.tenant_id, binding.authority_id, binding.authority_version
+        )
+        self._bindings[key] = binding
+
+    def invalidate(
+        self,
+        reference: ExecutionAuthorityReference,
+        *,
+        organization_id: str,
+    ) -> None:
+        """Evict one tenant-scoped binding from the in-process cache."""
+        key = self._cache_key(
+            organization_id, reference.authority_id, reference.authority_version
+        )
+        self._bindings.pop(key, None)
 
     def _deserialize_row(self, row: Any) -> ExecutionAuthorityBinding:
         return deserialize_execution_authority_binding(
@@ -392,6 +418,77 @@ class PersistedExecutionAuthorityResolver:
             plan_id_factory=self._plan_id_factory,
         )
 
+    async def _load_from_db(
+        self,
+        reference: ExecutionAuthorityReference,
+        *,
+        organization_id: str | None,
+    ) -> ExecutionAuthorityBinding | None:
+        if self._session_factory is None or organization_id is None:
+            return None
+        from src.middleware.tenant_context import set_postgres_tenant_context
+        from src.repositories.execution_authority_repository import (
+            ExecutionAuthorityRepository,
+        )
+        from src.repositories.tenant_scope import normalize_organization_id
+
+        try:
+            normalized_org_str = str(normalize_organization_id(organization_id))
+        except (ValueError, TypeError):
+            return None
+
+        async with self._session_factory() as session:
+            if hasattr(session, "get_bind"):
+                await set_postgres_tenant_context(session, normalized_org_str)
+            row = await ExecutionAuthorityRepository(session).get(
+                authority_id=reference.authority_id,
+                authority_version=reference.authority_version,
+                organization_id=normalized_org_str,
+                is_template=False,
+            )
+        if row is None:
+            return None
+        binding = self._deserialize_row(row)
+        if not tenant_owns_authority(binding.run.tenant_id, organization_id):
+            return None
+        return binding
+
+    async def resolve_async(
+        self,
+        reference: ExecutionAuthorityReference,
+        *,
+        organization_id: str | None,
+    ) -> ExecutionAuthorityBinding:
+        """Resolve an authority binding within the caller's tenant.
+
+        When a ``session_factory`` is configured, verifies against tenant-scoped
+        persistence so deleted, revoked, inaccessible, or ``is_template=True``
+        authorities cannot be revived from stale cache state, while enabling
+        cross-process registration visibility.
+        """
+        if organization_id is None:
+            raise ExecutionAuthorityUnavailableError(
+                "execution authority is unavailable"
+            )
+        if self._session_factory is not None:
+            binding = await self._load_from_db(
+                reference, organization_id=organization_id
+            )
+            if binding is None:
+                self.invalidate(reference, organization_id=organization_id)
+                raise ExecutionAuthorityUnavailableError(
+                    "execution authority is unavailable"
+                )
+            checked = enforce_authority_tenant(binding, organization_id)
+            if not is_minted_authority_version(checked.authority_version):
+                self.cache_binding(checked)
+            return checked
+
+        loaded = await self.load_authority(reference, organization_id=organization_id)
+        if loaded is not None:
+            return enforce_authority_tenant(loaded, organization_id)
+        return self.resolve(reference, organization_id=organization_id)
+
     async def load_authority(
         self,
         reference: ExecutionAuthorityReference,
@@ -400,46 +497,27 @@ class PersistedExecutionAuthorityResolver:
     ) -> ExecutionAuthorityBinding | None:
         """Load the referenced authority from the database on a cache miss.
 
-        Operator-registered authorities are cached in-process; minted per-run
+        Operator-registered authorities are cached in-process keyed by
+        ``(organization_id, authority_id, authority_version)``; minted per-run
         bindings are returned directly without populating ``_bindings`` so
-        memory does not grow O(runs) per replica. Tenant scoping still happens
-        on resolution.
+        memory does not grow O(runs) per replica.
         """
-        key = (reference.authority_id, reference.authority_version)
-        if key in self._bindings:
-            return self._bindings[key]
-        if self._session_factory is None:
+        if organization_id is not None:
+            key = self._cache_key(
+                organization_id, reference.authority_id, reference.authority_version
+            )
+            if key in self._bindings:
+                return self._bindings[key]
+        else:
+            for (_, cached_id, cached_ver), cached in self._bindings.items():
+                if (
+                    cached_id == reference.authority_id
+                    and cached_ver == reference.authority_version
+                ):
+                    return cached
+        binding = await self._load_from_db(reference, organization_id=organization_id)
+        if binding is None:
             return None
-        from src.middleware.tenant_context import set_postgres_tenant_context
-        from src.repositories.execution_authority_repository import (
-            ExecutionAuthorityRepository,
-        )
-        from src.repositories.run_config_snapshot_repository import (
-            RunConfigSnapshotRepository,
-        )
-
-        async with self._session_factory() as session:
-            row: Any = None
-            if organization_id is not None:
-                if hasattr(session, "get_bind"):
-                    await set_postgres_tenant_context(session, organization_id)
-                row = await ExecutionAuthorityRepository(session).get(
-                    authority_id=reference.authority_id,
-                    authority_version=reference.authority_version,
-                    organization_id=organization_id,
-                    is_template=False,
-                )
-            if row is None:
-                snapshots = await RunConfigSnapshotRepository(
-                    session
-                ).find_by_authority(
-                    authority_id=reference.authority_id,
-                    authority_version=reference.authority_version,
-                )
-                row = snapshots[0] if snapshots else None
-        if row is None:
-            return None
-        binding = self._deserialize_row(row)
         if not is_minted_authority_version(binding.authority_version):
             self.cache_binding(binding)
         return binding
@@ -538,6 +616,62 @@ class PersistedExecutionAuthorityResolver:
                     )
             return reloaded
 
+    @staticmethod
+    def _tx_in_subtree(tx: Any, ancestor: Any) -> bool:
+        cursor = tx
+        while cursor is not None:
+            if cursor is ancestor:
+                return True
+            cursor = getattr(cursor, "parent", None)
+        return False
+
+    def _cache_on_commit(
+        self, session: AsyncSession, binding: ExecutionAuthorityBinding
+    ) -> None:
+        """Cache ``binding`` only after ``session`` commits; discard on rollback or savepoint rollback."""
+        sync_session = getattr(session, "sync_session", None)
+        if sync_session is None:
+            return
+        current_tx = (
+            sync_session.get_nested_transaction() or sync_session.get_transaction()
+        )
+        pending: list[
+            tuple[PersistedExecutionAuthorityResolver, ExecutionAuthorityBinding, Any]
+        ] = sync_session.info.setdefault("_pending_authority_bindings", [])
+        pending.append((self, binding, current_tx))
+        if sync_session.info.get("_authority_cache_listeners_attached"):
+            return
+        sync_session.info["_authority_cache_listeners_attached"] = True
+
+        def _on_commit(committed_session: Any) -> None:
+            entries = committed_session.info.pop("_pending_authority_bindings", ())
+            for resolver, committed_binding, _tx in entries:
+                resolver.cache_binding(committed_binding)
+
+        def _on_soft_rollback(
+            rolled_back_session: Any, previous_transaction: Any
+        ) -> None:
+            entries = rolled_back_session.info.get("_pending_authority_bindings")
+            if not entries:
+                return
+            if not getattr(previous_transaction, "nested", False):
+                rolled_back_session.info.pop("_pending_authority_bindings", None)
+                return
+            remaining = [
+                entry
+                for entry in entries
+                if not PersistedExecutionAuthorityResolver._tx_in_subtree(
+                    entry[2], previous_transaction
+                )
+            ]
+            if remaining:
+                rolled_back_session.info["_pending_authority_bindings"] = remaining
+            else:
+                rolled_back_session.info.pop("_pending_authority_bindings", None)
+
+        event.listen(sync_session, "after_commit", _on_commit)
+        event.listen(sync_session, "after_soft_rollback", _on_soft_rollback)
+
     async def register(
         self,
         session: AsyncSession,
@@ -546,8 +680,9 @@ class PersistedExecutionAuthorityResolver:
         organization_id: uuid.UUID | str,
         config_snapshot_id: str,
         pinned_versions: PinnedVersions,
+        extra_configuration: Mapping[str, Any] | None = None,
     ) -> AgentRunConfigSnapshot:
-        """Persist a binding's config snapshot and warm the cache if non-minted.
+        """Persist a binding's config snapshot and cache it once committed.
 
         Args:
             session: The active database session; this method flushes but
@@ -558,6 +693,9 @@ class PersistedExecutionAuthorityResolver:
                 under; must agree with ``binding.run.tenant_id``.
             config_snapshot_id: A stable identifier for the snapshot row.
             pinned_versions: The ``PinnedVersions`` contract for this run.
+            extra_configuration: Optional additive snapshot metadata (such as
+                launch fingerprint/lineage and prompt pins) hashed inside the
+                immutable configuration blob.
 
         Returns:
             The persisted, immutable snapshot row.
@@ -567,6 +705,13 @@ class PersistedExecutionAuthorityResolver:
         )
 
         configuration = serialize_execution_authority_binding(binding)
+        if extra_configuration:
+            for key, value in extra_configuration.items():
+                if key in configuration:
+                    raise ValueError(
+                        f"extra_configuration cannot overwrite binding key {key!r}"
+                    )
+                configuration[key] = value
         snapshot = await RunConfigSnapshotRepository(session).create_snapshot(
             run=binding.run,
             organization_id=organization_id,
@@ -577,7 +722,7 @@ class PersistedExecutionAuthorityResolver:
             configuration=configuration,
         )
         if not is_minted_authority_version(binding.authority_version):
-            self.cache_binding(binding)
+            self._cache_on_commit(session, binding)
         return snapshot
 
     async def warm_from_snapshots(

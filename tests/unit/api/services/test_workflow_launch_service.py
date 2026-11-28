@@ -173,6 +173,16 @@ def test_digest_binds_inputs_budget_workflow_and_mode_hint():
         {"provider": "anthropic"},
         {"model": "gpt-5"},
         {"fixture_mode": True},
+        {"objective": "evil"},
+        {"query": "evil"},
+        {"domains": ["forged"]},
+        {"project_id": "forged"},
+        {"dry_run": True},
+        {"workflow_id": "forged"},
+        {"workflow_version": "99"},
+        {"run_id": "forged"},
+        {"task_id": "forged"},
+        {"attempt_id": "forged"},
     ],
 )
 def test_reserved_keys_are_rejected_at_any_depth_and_in_any_case(inputs):
@@ -180,6 +190,53 @@ def test_reserved_keys_are_rejected_at_any_depth_and_in_any_case(inputs):
         _request(inputs=inputs)
 
 
+@pytest.mark.parametrize("bad_number", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_floats_are_rejected_in_inputs_and_digest(bad_number):
+    from src.api.services.workflow_launch_service import compute_launch_digest
+
+    with pytest.raises(ValidationError, match="finite JSON"):
+        _request(inputs={"threshold": bad_number})
+
+    selection = _select()
+    with pytest.raises(ValueError):
+        compute_launch_digest(
+            requester="u1",
+            workflow_key=selection.entry.key,
+            objective="why is the sky blue",
+            inputs={"threshold": bad_number},
+            dry_run=False,
+            mode=None,
+            budget=selection.budget,
+            provider_policy_id=selection.entry.routing_policy.routing_policy_id,
+            parent_run_id=None,
+        )
+
+
 def test_inputs_are_validated_against_the_entrys_input_schema():
-    rejection = _rejection(request=_request(inputs={"objective": 5}))
-    assert (rejection.code, rejection.http_status) == ("INPUTS_INVALID", 422)
+    (entry,) = default_workflow_entries()
+    typed_entry = entry.model_copy(
+        update={
+            "workflow": entry.workflow.model_copy(
+                update={
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "objective": {"type": "string", "minLength": 1},
+                            "max_sources": {"type": "integer", "minimum": 1},
+                        },
+                        "required": ["objective"],
+                    }
+                }
+            )
+        }
+    )
+    typed_service = WorkflowLaunchService(
+        ExecutableWorkflowCatalog([typed_entry], registered_workers=tuple(AGENT_KEYS))
+    )
+    with pytest.raises(WorkflowLaunchRejectedError) as caught:
+        typed_service.select(
+            _request(inputs={"max_sources": "not-an-integer"}),
+            requester="u1",
+            idempotency_key="k1",
+        )
+    assert (caught.value.code, caught.value.http_status) == ("INPUTS_INVALID", 422)

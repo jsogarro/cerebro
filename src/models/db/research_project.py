@@ -14,6 +14,7 @@ from sqlalchemy import (
     Index,
     String,
     Text,
+    text,
 )
 from sqlalchemy import (
     Enum as SQLEnum,
@@ -84,6 +85,18 @@ class ResearchProject(BaseModel):
         comment="Additional project metadata",
     )
 
+    creation_idempotency_key: Mapped[str | None] = mapped_column(
+        String(512),
+        nullable=True,
+        comment="Tenant-scoped idempotency key for project creation",
+    )
+
+    creation_request_digest: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        comment="SHA-256 digest of normalized project creation request",
+    )
+
     # Relationships
     results = relationship(
         "ResearchResult",
@@ -112,6 +125,14 @@ class ResearchProject(BaseModel):
         Index("idx_project_org_status", "organization_id", "status", "created_at"),
         Index("idx_project_workflow", "workflow_id"),
         Index("idx_project_quality", "quality_score", "status"),
+        Index(
+            "uq_research_project_org_creation_idempotency",
+            "organization_id",
+            "creation_idempotency_key",
+            unique=True,
+            postgresql_where=text("creation_idempotency_key IS NOT NULL"),
+            sqlite_where=text("creation_idempotency_key IS NOT NULL"),
+        ),
     )
 
     def update_status(self, new_status: ProjectStatus) -> None:

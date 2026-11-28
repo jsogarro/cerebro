@@ -144,6 +144,16 @@ async def test_register_persists_and_caches_so_resolve_succeeds(
         config_snapshot_id="snapshot-1",
         pinned_versions=PINNED_VERSIONS,
     )
+    # Uncommitted registration must not populate the in-process cache.
+    with pytest.raises(ExecutionAuthorityUnavailableError):
+        resolver.resolve(
+            ExecutionAuthorityReference(
+                authority_id="authority-1", authority_version="1"
+            ),
+            organization_id=str(ORG_ID),
+        )
+
+    await db_session.commit()
 
     resolved = resolver.resolve(
         ExecutionAuthorityReference(authority_id="authority-1", authority_version="1"),

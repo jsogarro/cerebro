@@ -47,6 +47,7 @@ from src.models.execution_authority import (
     ExecutionAuthorityBinding,
     ExecutionAuthorityReference,
 )
+from src.repositories.execution_authority_repository import ExecutionAuthorityRepository
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 
 pytestmark = [pytest.mark.integration]
@@ -159,6 +160,9 @@ async def _seed_pre_restart_state(
             attempt, run_id=run_id, organization_id=ORG_ID
         )
 
+        await ExecutionAuthorityRepository(session).create(
+            binding, organization_id=ORG_ID, is_template=False
+        )
         resolver = PersistedExecutionAuthorityResolver(clock=lambda: now)
         await resolver.register(
             session,
@@ -255,25 +259,27 @@ async def test_main_lifespan_warms_authority_and_restores_active_executions(
     test_app = FastAPI(lifespan=main.lifespan)
     # Deliberately do NOT set ``test_app.state.execution_authority_resolver``
     # — that override branch is what every other lifespan test exercises.
-    # Leaving it unset forces the real
-    # ``PersistedExecutionAuthorityResolver`` + ``warm_from_snapshots`` path.
+    # Leaving it unset forces the real ``PersistedExecutionAuthorityResolver``
+    # path, which must NOT warm all historical snapshots at startup and instead
+    # resolves persisted authorities on demand via ``resolve_async``.
 
     try:
-        with TestClient(test_app) as client:  # noqa: F841 — triggers lifespan
+        with TestClient(test_app) as client:  # triggers lifespan
             service = test_app.state.direct_execution_service
             assert isinstance(service, DirectExecutionService)
             resolver = service.execution_authority_resolver
             assert isinstance(resolver, PersistedExecutionAuthorityResolver)
+            assert resolver._bindings == {}
 
-            # ``resolve`` is synchronous and reads only the in-process cache
-            # this assertion is safe to call directly (no coroutine, no
-            # cross-event-loop DB access) — it is the same call production
-            # code makes at authority-resolution time.
-            resolved = resolver.resolve(
-                ExecutionAuthorityReference(
-                    authority_id="lifespan-restart-authority", authority_version="1"
-                ),
-                organization_id=ORG_ID,
+            assert client.portal is not None
+            resolved = client.portal.call(
+                lambda: resolver.resolve_async(
+                    ExecutionAuthorityReference(
+                        authority_id="lifespan-restart-authority",
+                        authority_version="1",
+                    ),
+                    organization_id=ORG_ID,
+                )
             )
             assert resolved.run.run_id == run_id
 

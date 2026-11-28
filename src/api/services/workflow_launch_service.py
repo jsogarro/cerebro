@@ -1,4 +1,4 @@
-"""Launch request contract and workflow selection.
+"""Launch request contract, workflow selection, and durable launch orchestration.
 
 One canonical request serves every launch adapter. Identity never comes from
 it: the requester is the authenticated token subject, so ownership fields are
@@ -6,31 +6,75 @@ reserved and rejected. Selection only picks among catalogue entries and checks
 the request against them; it makes no provider call and writes nothing.
 
 HTTP mapping for ``WorkflowLaunchRejectedError.http_status``:
-400 missing idempotency key, 404 unknown or disabled workflow, 422 anything
-the catalogue does not allow (mode, provider policy, budget, reserved keys).
+400 missing idempotency key, 403 missing/invalid tenant organization context,
+404 unknown/disabled workflow or inaccessible/missing parent run, 409
+idempotency digest conflict or active parent run, 422 anything the catalogue
+or topology does not allow (mode, provider policy, budget, reserved keys,
+unsupported domain/shape).
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import uuid
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from src.ai_brain.integration.execution_plan_topology import (
+    ExecutionTopologyUnsupportedError,
+)
+from src.ai_brain.router.routing_types import (
+    RoutingExecutionPolicy,
+    WorkflowShapeUnsupportedError,
+)
+from src.api.services.direct_execution_service import (
+    AdmittedExecution,
+    DirectExecutionService,
+    RunAdmissionError,
+    RunAlreadyAdmittedError,
+)
+from src.api.services.execution_authority_resolver import (
+    MINTED_AUTHORITY_VERSION_PREFIX,
+    tenant_owns_authority,
+)
 from src.api.services.workflow_catalog import (
     ExecutableWorkflowCatalog,
     WorkflowCatalogEntry,
 )
+from src.core.budget import BudgetExceededError
 from src.core.contracts import (
     COLLABORATION_MODE_SUPPORT,
     CollaborationMode,
     CollaborationModeSupport,
     ExecutionBudget,
+    FallbackMode,
+    ProviderModelPolicy,
+    ProviderModelRoute,
+    Run,
+    RunStatus,
+    WorkerAssignment,
 )
 from src.core.contracts.base import IdempotencyKey
+from src.core.contracts.states import TERMINAL_RUN_STATUSES
+from src.middleware.tenant_context import TenantContext
+from src.models.db.session import tenant_session
+from src.models.execution_authority import ExecutionAuthorityBinding
+from src.models.research_project import ResearchProject, ResearchQuery
+from src.repositories.run_config_snapshot_repository import RunConfigSnapshotRepository
+from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+from src.repositories.tenant_scope import normalize_organization_id
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 # Keys a caller could use to claim identity, authority or capability.
 RESERVED_LAUNCH_KEYS = frozenset(
@@ -57,10 +101,21 @@ RESERVED_LAUNCH_KEYS = frozenset(
         "tool_allowlist",
         "permission_scopes",
         "fixtures",
+        "objective",
+        "query",
+        "domains",
+        "project_id",
+        "dry_run",
+        "workflow_id",
+        "workflow_version",
+        "run_id",
+        "task_id",
+        "attempt_id",
     }
 )
 
 _MAX_INPUT_BYTES = 64 * 1024
+_TERMINAL_EXECUTION_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
 
 def _reserved_keys(node: object) -> set[str]:
@@ -77,6 +132,13 @@ def _reserved_keys(node: object) -> set[str]:
     return found
 
 
+def _canonical_parent_run_id(parent_run_id: str | None) -> str | None:
+    if parent_run_id is None:
+        return None
+    stripped = parent_run_id.strip()
+    return stripped or None
+
+
 class WorkflowLaunchRejectedError(Exception):
     """A launch refused before any run, provider call or write."""
 
@@ -85,6 +147,33 @@ class WorkflowLaunchRejectedError(Exception):
         self.code = code
         self.http_status = http_status
         self.message = message
+
+
+class WorkflowIdempotencyConflictError(WorkflowLaunchRejectedError):
+    """Idempotency key collided with a different or unreadable launch request."""
+
+    def __init__(
+        self,
+        message: str = "idempotency key was already used for a different launch request",
+    ) -> None:
+        super().__init__("IDEMPOTENCY_CONFLICT", 409, message)
+
+
+class WorkflowParentNotFoundError(WorkflowLaunchRejectedError):
+    """Parent run does not exist or belongs to another organization."""
+
+    def __init__(self, message: str = "parent run was not found") -> None:
+        super().__init__("PARENT_RUN_NOT_FOUND", 404, message)
+
+
+class WorkflowParentActiveError(WorkflowLaunchRejectedError):
+    """Parent run is still active and cannot be restarted yet."""
+
+    def __init__(
+        self,
+        message: str = "parent run is still active; wait for it to finish before restarting",
+    ) -> None:
+        super().__init__("PARENT_RUN_ACTIVE", 409, message)
 
 
 class BudgetHint(BaseModel):
@@ -118,7 +207,11 @@ class WorkflowLaunchRequest(BaseModel):
         reserved = _reserved_keys(self.inputs)
         if reserved:
             raise ValueError(f"reserved launch keys: {sorted(reserved)}")
-        if len(json.dumps(self.inputs, default=str)) > _MAX_INPUT_BYTES:
+        try:
+            serialized = json.dumps(self.inputs, default=str, allow_nan=False)
+        except ValueError as exc:
+            raise ValueError("inputs must contain only finite JSON values") from exc
+        if len(serialized) > _MAX_INPUT_BYTES:
             raise ValueError("inputs exceed the size limit")
         return self
 
@@ -136,15 +229,94 @@ class WorkflowLaunchSelection(BaseModel):
     catalog_hash: str
 
 
+@dataclass(frozen=True)
+class WorkflowLaunchResult:
+    """Durable handle returned for a newly admitted or replayed launch."""
+
+    run_id: str
+    execution_id: str
+    project_id: str
+    workflow_id: str
+    workflow_version: str
+    status: str
+    dry_run: bool
+    idempotency_key: str
+    launch_digest: str
+    catalog_hash: str
+    parent_run_id: str | None = None
+    replayed: bool = False
+    admitted: AdmittedExecution | None = field(default=None, repr=False)
+
+
 def _reject(code: str, status: int, message: str) -> WorkflowLaunchRejectedError:
     return WorkflowLaunchRejectedError(code, status, message)
 
 
-class WorkflowLaunchService:
-    """Resolve a launch request against the trusted catalogue."""
+def compute_launch_digest(
+    *,
+    requester: str,
+    workflow_key: tuple[str, str],
+    objective: str,
+    inputs: dict[str, object],
+    dry_run: bool,
+    mode: str | None,
+    budget: ExecutionBudget,
+    provider_policy_id: str,
+    parent_run_id: str | None,
+) -> str:
+    """Hash canonical caller-supplied launch inputs without IDs or timestamps."""
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "requester": requester,
+                "workflow": workflow_key,
+                "objective": objective.strip(),
+                "inputs": inputs,
+                "dry_run": dry_run,
+                "mode": mode,
+                "budget": budget.model_dump(mode="json"),
+                "provider_policy_id": provider_policy_id,
+                "parent_run_id": _canonical_parent_run_id(parent_run_id),
+            },
+            sort_keys=True,
+            default=str,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
 
-    def __init__(self, catalog: ExecutableWorkflowCatalog) -> None:
+
+class WorkflowLaunchService:
+    """Resolve, authorize, and durably launch governed workflows."""
+
+    def __init__(
+        self,
+        catalog: ExecutableWorkflowCatalog,
+        *,
+        execution_service: DirectExecutionService | None = None,
+        session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]]
+        | None = None,
+        clock: Callable[[], datetime] | None = None,
+        run_id_factory: Callable[[], str] | None = None,
+    ) -> None:
         self._catalog = catalog
+        self._execution_service = execution_service
+        self._session_factory = (
+            session_factory
+            if session_factory is not None
+            else (
+                execution_service.session_factory
+                if execution_service is not None
+                else None
+            )
+        )
+        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
+        self._run_id_factory: Callable[[], str] = run_id_factory or (
+            lambda: str(uuid.uuid4())
+        )
+
+    @property
+    def catalog(self) -> ExecutableWorkflowCatalog:
+        return self._catalog
 
     def select(
         self,
@@ -153,10 +325,13 @@ class WorkflowLaunchService:
         requester: str,
         idempotency_key: IdempotencyKey | None,
     ) -> WorkflowLaunchSelection:
-        if not idempotency_key:
+        if not idempotency_key or not idempotency_key.strip():
             raise _reject(
                 "IDEMPOTENCY_KEY_REQUIRED", 400, "Idempotency-Key header is required"
             )
+        normalized_objective = request.objective.strip()
+        if not normalized_objective:
+            raise _reject("INPUTS_INVALID", 422, "objective must not be blank")
         entry = self._catalog.resolve(request.workflow_id, request.workflow_version)
         if entry is None:
             raise _reject("WORKFLOW_NOT_FOUND", 404, "workflow is not available")
@@ -170,33 +345,483 @@ class WorkflowLaunchService:
         budget = self._narrow(entry.budget_ceiling, request.budget)
         schema = entry.workflow.model_dump(mode="json")["input_schema"]
         if not Draft202012Validator(schema).is_valid(
-            {"objective": request.objective, **request.inputs}
+            {**request.inputs, "objective": normalized_objective}
         ):
             raise _reject("INPUTS_INVALID", 422, "inputs do not match the workflow")
-        digest = hashlib.sha256(
-            json.dumps(
-                {
-                    "requester": requester,
-                    "workflow": entry.key,
-                    "objective": request.objective,
-                    "inputs": request.inputs,
-                    "dry_run": request.dry_run,
-                    "mode": request.mode,
-                    "budget": budget.model_dump(mode="json"),
-                    "provider_policy_id": policy.routing_policy_id,
-                    "parent_run_id": request.parent_run_id,
-                },
-                sort_keys=True,
-                default=str,
-            ).encode()
-        ).hexdigest()
+        digest = compute_launch_digest(
+            requester=requester,
+            workflow_key=entry.key,
+            objective=normalized_objective,
+            inputs=request.inputs,
+            dry_run=request.dry_run,
+            mode=request.mode,
+            budget=budget,
+            provider_policy_id=policy.routing_policy_id,
+            parent_run_id=request.parent_run_id,
+        )
         return WorkflowLaunchSelection(
             entry=entry,
             budget=budget,
             dry_run=request.dry_run,
-            idempotency_key=idempotency_key,
+            idempotency_key=idempotency_key.strip(),
             launch_digest=digest,
             catalog_hash=self._catalog.catalog_hash,
+        )
+
+    async def launch(
+        self,
+        request: WorkflowLaunchRequest,
+        *,
+        tenant_context: TenantContext,
+        idempotency_key: IdempotencyKey | None,
+        project: ResearchProject | None = None,
+        context: dict[str, Any] | None = None,
+        execution_policy: RoutingExecutionPolicy | None = None,
+        fixture_result: dict[str, Any] | None = None,
+        session: AsyncSession | None = None,
+    ) -> WorkflowLaunchResult:
+        """Validate, route once, and durably admit a governed workflow run.
+
+        Reuses ``agent_runs`` tenant/idempotency uniqueness as the race arbiter:
+        pre-checks ``(organization_id, idempotency_key)`` and on uniqueness
+        collision rolls back, reads the winning snapshot, and compares the
+        canonical launch digest (matching returns the winning handle without
+        scheduling; mismatch or missing/unreadable fingerprint fails closed
+        with 409).
+
+        When ``session`` is provided, all writes flush inside the caller's
+        transaction without committing or dispatching; the caller commits and
+        then calls ``execution_service.schedule_admitted_execution(result.admitted)``
+        when ``result.admitted is not None and not result.replayed``. On a
+        concurrent uniqueness conflict inside a caller-owned ``session``, the
+        raw ``sqlalchemy.exc.IntegrityError`` propagates intentionally so the
+        caller can roll back its entire surrounding transaction (for example, a
+        paired ``ResearchProject`` insert) before resolving or retrying.
+        """
+        if not tenant_context.user_id or not tenant_context.user_id.strip():
+            raise _reject(
+                "AUTHENTICATION_REQUIRED", 401, "authenticated requester is required"
+            )
+        if (
+            not tenant_context.organization_id
+            or not tenant_context.organization_id.strip()
+        ):
+            raise _reject(
+                "TENANT_CONTEXT_REQUIRED",
+                403,
+                "authenticated tenant organization is required",
+            )
+
+        selection = self.select(
+            request,
+            requester=tenant_context.user_id,
+            idempotency_key=idempotency_key,
+        )
+
+        if self._execution_service is None:
+            raise RuntimeError("WorkflowLaunchService requires an execution_service")
+
+        parent_run_id = _canonical_parent_run_id(request.parent_run_id)
+        has_db = session is not None or self._session_factory is not None
+        normalized_org_str = tenant_context.organization_id
+        if has_db:
+            try:
+                normalized_org_str = str(
+                    normalize_organization_id(tenant_context.organization_id)
+                )
+            except (ValueError, TypeError) as exc:
+                raise _reject(
+                    "TENANT_CONTEXT_INVALID",
+                    403,
+                    "authenticated tenant organization is invalid",
+                ) from exc
+
+        # 1. Scoped idempotency pre-check and optional parent eligibility check.
+        if session is not None:
+            existing = await self._precheck_in_session(
+                session,
+                selection=selection,
+                organization_id=normalized_org_str,
+                parent_run_id=parent_run_id,
+            )
+            if existing is not None:
+                return existing
+        elif self._session_factory is not None:
+            factory = cast("Callable[[], AsyncSession]", self._session_factory)
+            async with tenant_session(factory, normalized_org_str) as read_session:
+                existing = await self._precheck_in_session(
+                    read_session,
+                    selection=selection,
+                    organization_id=normalized_org_str,
+                    parent_run_id=parent_run_id,
+                )
+            if existing is not None:
+                return existing
+        elif parent_run_id is not None:
+            self._check_in_memory_parent(
+                parent_run_id, organization_id=normalized_org_str
+            )
+
+        # 2. Propose routing ONCE constrained to the catalog entry's shape.
+        entry = selection.entry
+        normalized_objective = request.objective.strip()
+        effective_project = project or ResearchProject(
+            title=normalized_objective[:200],
+            query=ResearchQuery(
+                text=normalized_objective,
+                domains=list(entry.domains),
+            ),
+            user_id=tenant_context.user_id,
+        )
+        launch_context: dict[str, Any] = {
+            **dict(request.inputs),
+            **(context or {}),
+            "objective": normalized_objective,
+            "query": normalized_objective,
+            "domains": list(entry.domains),
+            "project_id": effective_project.id,
+            "user_id": tenant_context.user_id,
+            "dry_run": selection.dry_run,
+            "workflow_id": entry.workflow.workflow_definition_id,
+            "workflow_version": entry.workflow.workflow_version,
+        }
+        routing_context = dict(launch_context)
+        try:
+            proposal = await self._execution_service.masr_router.route(
+                query=normalized_objective,
+                context=routing_context,
+                execution_policy=execution_policy,
+                shape=entry.shape(),
+            )
+        except WorkflowShapeUnsupportedError as exc:
+            raise _reject(
+                "WORKFLOW_SHAPE_UNSUPPORTED",
+                422,
+                "query does not fit the selected workflow",
+            ) from exc
+
+        # 3. Build a run-specific trusted binding from the catalog + proposal.
+        binding = self._build_binding(
+            entry=entry,
+            selection=selection,
+            proposal=proposal,
+            tenant_id=normalized_org_str,
+            requester=tenant_context.user_id,
+            objective=normalized_objective,
+        )
+        snapshot_metadata: dict[str, Any] = {
+            "launch": {
+                "launch_digest": selection.launch_digest,
+                "catalog_hash": selection.catalog_hash,
+                "dry_run": selection.dry_run,
+                "parent_run_id": parent_run_id,
+                "workflow_id": entry.workflow.workflow_definition_id,
+                "workflow_version": entry.workflow.workflow_version,
+            }
+        }
+
+        # 4. Converge on DirectExecutionService's trusted admission path.
+        caller_owned_session = session is not None
+        try:
+            admitted = await self._execution_service.admit_trusted_execution(
+                effective_project,
+                binding,
+                proposal,
+                context=launch_context,
+                execution_policy=execution_policy,
+                fixture_result=fixture_result,
+                snapshot_metadata=snapshot_metadata,
+                session=session,
+                dispatch=not caller_owned_session,
+            )
+        except RunAlreadyAdmittedError:
+            # Cross-process or concurrent collision on (tenant_id, idempotency_key).
+            # Read the committed winning row & snapshot in a fresh session and
+            # compare launch_digest; fail closed with 409 on any mismatch or
+            # unreadable fingerprint.
+            return await self._resolve_collision(
+                selection=selection,
+                organization_id=normalized_org_str,
+            )
+        except (BudgetExceededError, ExecutionTopologyUnsupportedError) as exc:
+            raise _reject(
+                getattr(exc, "code", "ADMISSION_REJECTED"),
+                422,
+                str(exc),
+            ) from exc
+        except ValueError as exc:
+            raise _reject(
+                "plan_compile_failed",
+                422,
+                "execution plan could not be compiled for the selected workflow",
+            ) from exc
+
+        return WorkflowLaunchResult(
+            run_id=admitted.run_id,
+            execution_id=admitted.execution_id,
+            project_id=admitted.project_id,
+            workflow_id=entry.workflow.workflow_definition_id,
+            workflow_version=entry.workflow.workflow_version,
+            status=admitted.status,
+            dry_run=selection.dry_run,
+            idempotency_key=selection.idempotency_key,
+            launch_digest=selection.launch_digest,
+            catalog_hash=selection.catalog_hash,
+            parent_run_id=parent_run_id,
+            replayed=False,
+            admitted=admitted if caller_owned_session else None,
+        )
+
+    async def _precheck_in_session(
+        self,
+        session: AsyncSession,
+        *,
+        selection: WorkflowLaunchSelection,
+        organization_id: str,
+        parent_run_id: str | None,
+    ) -> WorkflowLaunchResult | None:
+        lifecycle_repo = RunLifecycleRepository(session)
+        existing_run = await lifecycle_repo.get_run_by_idempotency_key(
+            selection.idempotency_key,
+            organization_id=organization_id,
+        )
+        if existing_run is not None:
+            return await self._resolve_existing_launch(
+                session,
+                existing_run,
+                selection=selection,
+                organization_id=organization_id,
+            )
+        if parent_run_id is not None:
+            await self._validate_parent_in_session(
+                lifecycle_repo,
+                parent_run_id=parent_run_id,
+                organization_id=organization_id,
+            )
+        return None
+
+    async def _validate_parent_in_session(
+        self,
+        lifecycle_repo: RunLifecycleRepository,
+        *,
+        parent_run_id: str,
+        organization_id: str,
+    ) -> None:
+        parent_row = await lifecycle_repo.get_run(
+            parent_run_id, organization_id=organization_id
+        )
+        if parent_row is None:
+            raise WorkflowParentNotFoundError()
+        try:
+            parent_status = RunStatus(parent_row.status)
+        except ValueError as exc:
+            raise WorkflowParentActiveError() from exc
+        if parent_status not in TERMINAL_RUN_STATUSES:
+            raise WorkflowParentActiveError()
+
+    def _check_in_memory_parent(
+        self, parent_run_id: str, *, organization_id: str
+    ) -> None:
+        assert self._execution_service is not None
+        for execution in self._execution_service.active_executions.values():
+            if execution.run_id != parent_run_id:
+                continue
+            if execution.organization_id is None or not tenant_owns_authority(
+                execution.organization_id, organization_id
+            ):
+                continue
+            if execution.status not in _TERMINAL_EXECUTION_STATUSES:
+                raise WorkflowParentActiveError()
+            return
+        raise WorkflowParentNotFoundError()
+
+    async def _resolve_collision(
+        self,
+        *,
+        selection: WorkflowLaunchSelection,
+        organization_id: str,
+    ) -> WorkflowLaunchResult:
+        if self._session_factory is None:
+            raise WorkflowIdempotencyConflictError()
+        factory = cast("Callable[[], AsyncSession]", self._session_factory)
+        async with tenant_session(factory, organization_id) as read_session:
+            existing_run = await RunLifecycleRepository(
+                read_session
+            ).get_run_by_idempotency_key(
+                selection.idempotency_key,
+                organization_id=organization_id,
+            )
+            if existing_run is None:
+                raise RunAdmissionError(
+                    "idempotency collision could not locate winning run"
+                )
+            return await self._resolve_existing_launch(
+                read_session,
+                existing_run,
+                selection=selection,
+                organization_id=organization_id,
+            )
+
+    async def _resolve_existing_launch(
+        self,
+        session: AsyncSession,
+        existing_run: Any,
+        *,
+        selection: WorkflowLaunchSelection,
+        organization_id: str,
+    ) -> WorkflowLaunchResult:
+        snapshot = await RunConfigSnapshotRepository(session).get_by_run(
+            existing_run.run_id,
+            organization_id=organization_id,
+        )
+        if snapshot is None or not isinstance(snapshot.configuration, dict):
+            raise WorkflowIdempotencyConflictError()
+        launch_meta = snapshot.configuration.get("launch")
+        if not isinstance(launch_meta, dict):
+            raise WorkflowIdempotencyConflictError()
+        stored_digest = launch_meta.get("launch_digest")
+        if not isinstance(stored_digest, str) or not hmac.compare_digest(
+            stored_digest, selection.launch_digest
+        ):
+            raise WorkflowIdempotencyConflictError()
+
+        tasks = await RunLifecycleRepository(session).get_tasks_for_run(
+            existing_run.run_id,
+            organization_id=organization_id,
+        )
+        if not tasks:
+            raise WorkflowIdempotencyConflictError()
+        task_row = tasks[0]
+        task_input = task_row.input if isinstance(task_row.input, dict) else {}
+        stored_parent = launch_meta.get("parent_run_id")
+        return WorkflowLaunchResult(
+            run_id=existing_run.run_id,
+            execution_id=task_row.task_key,
+            project_id=str(task_input.get("project_id") or ""),
+            workflow_id=existing_run.workflow_definition_id,
+            workflow_version=existing_run.workflow_definition_version,
+            status=existing_run.status,
+            dry_run=bool(launch_meta.get("dry_run", False)),
+            idempotency_key=selection.idempotency_key,
+            launch_digest=selection.launch_digest,
+            catalog_hash=str(launch_meta.get("catalog_hash") or selection.catalog_hash),
+            parent_run_id=stored_parent if isinstance(stored_parent, str) else None,
+            replayed=True,
+            admitted=None,
+        )
+
+    def _build_binding(
+        self,
+        *,
+        entry: WorkflowCatalogEntry,
+        selection: WorkflowLaunchSelection,
+        proposal: Any,
+        tenant_id: str,
+        requester: str,
+        objective: str,
+    ) -> ExecutionAuthorityBinding:
+        now = self._clock()
+        run_id = self._run_id_factory()
+        policy = entry.routing_policy
+        workflow = entry.workflow
+        mode = CollaborationMode(policy.collaboration_mode)
+
+        optimization = proposal.optimization_result
+        primary_model = optimization.primary_model
+        provider_name = getattr(primary_model, "provider", None)
+        model_name = getattr(
+            primary_model,
+            "model_name",
+            getattr(primary_model, "name", getattr(primary_model, "model", None)),
+        )
+        if not isinstance(provider_name, str) or not isinstance(model_name, str):
+            raise _reject(
+                "ROUTING_UNAVAILABLE", 422, "router returned an incomplete model route"
+            )
+        if provider_name not in policy.provider_allowlist:
+            raise _reject(
+                "PROVIDER_POLICY_NOT_ALLOWED",
+                422,
+                "selected provider is outside workflow policy",
+            )
+        if policy.model_allowlist and model_name not in policy.model_allowlist:
+            raise _reject(
+                "PROVIDER_POLICY_NOT_ALLOWED",
+                422,
+                "selected model is outside workflow policy",
+            )
+        if getattr(optimization, "fallback_models", ()):
+            raise _reject(
+                "ROUTING_UNAVAILABLE",
+                422,
+                "fallback routes are not allowed under fail-closed policy",
+            )
+
+        output_schema = workflow.model_dump(mode="json")["output_schema"]
+        workers = tuple(
+            WorkerAssignment(
+                worker_id=f"worker-{idx}",
+                worker_type=worker_type,
+                objective=objective[:2000],
+                output_schema=output_schema,
+                permission_scopes=(),
+                tool_allowlist=(),
+            )
+            for idx, worker_type in enumerate(policy.worker_types, start=1)
+        )
+        single_worker_mode = mode in {
+            CollaborationMode.FAST_PATH,
+            CollaborationMode.DIRECT,
+        }
+        supervisor_id = None if single_worker_mode else f"supervisor-{entry.domains[0]}"
+        supervisor_type = (
+            None
+            if single_worker_mode
+            else getattr(proposal.agent_allocation, "supervisor_type", None)
+        )
+        provider_model_policy = ProviderModelPolicy(
+            primary=ProviderModelRoute(provider=provider_name, model=model_name),
+            fallback_mode=FallbackMode.FAIL_CLOSED,
+            fallbacks=(),
+            provider_allowlist=policy.provider_allowlist,
+            model_allowlist=(
+                policy.model_allowlist if policy.model_allowlist else (model_name,)
+            ),
+        )
+        run = Run(
+            run_id=run_id,
+            tenant_id=tenant_id,
+            workflow_definition_id=workflow.workflow_definition_id,
+            workflow_definition_version=workflow.workflow_version,
+            routing_policy_id=policy.routing_policy_id,
+            routing_policy_version=policy.routing_policy_version,
+            idempotency_key=selection.idempotency_key,
+            requested_by=requester,
+            status=RunStatus.CREATED,
+            created_at=now,
+            updated_at=now,
+        )
+        deadline_seconds = max(
+            selection.budget.task_timeout_seconds * max(len(workers), 1), 60
+        )
+        return ExecutionAuthorityBinding(
+            authority_id=f"catalog:{workflow.workflow_definition_id}:{workflow.workflow_version}",
+            authority_version=f"{MINTED_AUTHORITY_VERSION_PREFIX}{run_id}",
+            run=run,
+            workflow_definition=workflow,
+            routing_policy=policy,
+            domains=tuple(entry.domains),
+            supervisor_id=supervisor_id,
+            supervisor_type=supervisor_type,
+            workers=workers,
+            edges=(),
+            provider_model_policy=provider_model_policy,
+            budget=selection.budget,
+            stop_conditions=("complete",),
+            evaluator_requirements=(),
+            deadline=now + timedelta(seconds=deadline_seconds),
+            plan_id_factory=lambda: str(uuid.uuid4()),
+            clock=self._clock,
         )
 
     @staticmethod
