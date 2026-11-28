@@ -104,7 +104,13 @@ def config_command(
             click.echo("Usage: research-cli config set <key> <value>")
             raise Exit(1)
 
-        if not hasattr(cli_config, key):
+        if key == "api_key":
+            click.echo(
+                "RESEARCH_API_KEY / api_key is no longer supported; set auth_token (RESEARCH_AUTH_TOKEN) instead."
+            )
+            raise Exit(1)
+
+        if not hasattr(cli_config, key) or key == "api_key_configured":
             click.echo(f"Unknown configuration key: {key}")
             raise Exit(1)
 
@@ -114,6 +120,8 @@ def config_command(
                 value_to_set = value.lower() in ["true", "1", "yes"]
             elif key in ["api_timeout", "max_retries"]:
                 value_to_set = int(value)
+                if key == "max_retries" and value_to_set < 0:
+                    raise ValueError("max_retries must be >= 0")
             else:
                 value_to_set = value
 

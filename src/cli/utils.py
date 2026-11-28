@@ -158,7 +158,9 @@ def save_results_to_file(
         elif format_type == "yaml":
             yaml.dump(results, f, default_flow_style=False, default=str)
         elif format_type == "csv":
-            f.write(results)
+            from src.cli.formatters import format_results_csv
+
+            f.write(format_results_csv(results) + "\n")
         else:
             f.write(str(results))
 

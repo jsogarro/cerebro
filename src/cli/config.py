@@ -35,6 +35,7 @@ class CLIConfig(BaseModel):
     )
     max_retries: int = Field(
         default=3,
+        ge=0,
         description="Maximum number of retries for failed requests",
     )
 
@@ -42,6 +43,11 @@ class CLIConfig(BaseModel):
     auth_token: str | None = Field(
         default=None,
         description="JWT authentication token",
+    )
+    api_key_configured: bool = Field(
+        default=False,
+        exclude=True,
+        description="Whether deprecated RESEARCH_API_KEY was detected in environment",
     )
 
     @field_validator("output_format")
@@ -93,6 +99,9 @@ class CLIConfig(BaseModel):
 
         if auth_token := os.getenv("RESEARCH_AUTH_TOKEN"):
             config_dict["auth_token"] = auth_token
+
+        if os.getenv("RESEARCH_API_KEY"):
+            config_dict["api_key_configured"] = True
 
         return cls(**config_dict)
 

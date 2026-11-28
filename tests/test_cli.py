@@ -2,10 +2,13 @@
 Tests for Research Platform CLI.
 """
 
+import csv
+import io
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
+import httpx
 import pytest
 import yaml
 from click.testing import CliRunner
@@ -392,3 +395,168 @@ class TestAPIClient:
 
             assert exc_info.value.status_code == 404
             assert "Not found" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_client_bearer_token_sends_authorization_header(
+        self, monkeypatch
+    ) -> None:
+        monkeypatch.delenv("RESEARCH_API_KEY", raising=False)
+        monkeypatch.setenv("RESEARCH_AUTH_TOKEN", "bearer-tok-123")
+        with patch("src.cli.client.config", CLIConfig.from_env()):
+            client = ResearchAPIClient()
+        assert client.client.headers.get("Authorization") == "Bearer bearer-tok-123"
+        assert "X-API-Key" not in client.client.headers
+
+    @pytest.mark.asyncio
+    async def test_client_api_key_only_fails_locally_without_network_call(
+        self, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("RESEARCH_API_KEY", "legacy-key")
+        monkeypatch.setenv("RESEARCH_AUTH_TOKEN", "")
+        with (
+            patch("src.cli.client.config", CLIConfig.from_env()),
+            patch("httpx.AsyncClient.request", new_callable=AsyncMock) as mock_req,
+        ):
+            client = ResearchAPIClient()
+            assert "Authorization" not in client.client.headers
+            assert "X-API-Key" not in client.client.headers
+            with pytest.raises(APIError, match="RESEARCH_API_KEY"):
+                await client._request("GET", "/api/v1/research/projects")
+        mock_req.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_health_works_without_credentials_even_when_api_key_set(
+        self, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("RESEARCH_API_KEY", "legacy-key")
+        monkeypatch.setenv("RESEARCH_AUTH_TOKEN", "")
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"status": "healthy"}
+        with (
+            patch("src.cli.client.config", CLIConfig.from_env()),
+            patch(
+                "httpx.AsyncClient.request",
+                new_callable=AsyncMock,
+                return_value=mock_response,
+            ) as mock_req,
+        ):
+            client = ResearchAPIClient()
+            result = await client.health_check()
+        assert result == {"status": "healthy"}
+        mock_req.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_client_max_retries_controls_transport_retry_attempts(
+        self, monkeypatch
+    ) -> None:
+        monkeypatch.delenv("RESEARCH_API_KEY", raising=False)
+        monkeypatch.setenv("RESEARCH_AUTH_TOKEN", "bearer-tok")
+        cfg = CLIConfig(api_url="http://test-api.local", auth_token="bearer-tok", max_retries=0)
+        with (
+            patch("src.cli.client.config", cfg),
+            patch("src.cli.client._retry_wait", return_value=lambda _state: 0),
+        ):
+            client = ResearchAPIClient()
+            with (
+                patch.object(
+                    client.client,
+                    "request",
+                    new_callable=AsyncMock,
+                    side_effect=httpx.ConnectError("down"),
+                ) as mock_req,
+                pytest.raises(httpx.ConnectError),
+            ):
+                await client._request("GET", "/api/v1/runs")
+            assert mock_req.await_count == 1
+
+            # Changing config.max_retries after import takes effect immediately.
+            cfg.max_retries = 2
+            with (
+                patch.object(
+                    client.client,
+                    "request",
+                    new_callable=AsyncMock,
+                    side_effect=httpx.ConnectError("down"),
+                ) as mock_req_retry,
+                pytest.raises(httpx.ConnectError),
+            ):
+                await client._request("GET", "/api/v1/runs")
+            assert mock_req_retry.await_count == 3
+
+
+class TestResultsCSVExport:
+    """Test G29 CSV formatting for project results (stdout and --output)."""
+
+    @patch("src.cli.commands.projects.ResearchAPIClient")
+    def test_results_csv_stdout_outputs_valid_csv(
+        self, mock_client_class, runner
+    ) -> None:
+        mock_client = AsyncMock()
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.get_project_results.return_value = {
+            "project_id": "550e8400-e29b-41d4-a716-446655440000",
+            "run_id": "run-abc",
+            "artifact_id": "art-1",
+            "content_sha256": "a" * 64,
+            "results": {"summary": 'Findings, with "quotes"', "count": 2},
+        }
+        mock_client_class.return_value = mock_client
+
+        result = runner.invoke(
+            cli,
+            [
+                "--no-color",
+                "-f",
+                "csv",
+                "projects",
+                "results",
+                "550e8400-e29b-41d4-a716-446655440000",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        rows = list(csv.reader(io.StringIO(result.output.strip())))
+        assert rows[0] == ["field", "value"]
+        by_field = dict(rows[1:])
+        assert by_field["project_id"] == "550e8400-e29b-41d4-a716-446655440000"
+        assert by_field["run_id"] == "run-abc"
+        assert by_field["results.summary"] == 'Findings, with "quotes"'
+        assert by_field["results.count"] == "2"
+
+    @patch("src.cli.commands.projects.ResearchAPIClient")
+    def test_results_csv_output_file_writes_valid_csv_without_type_error(
+        self, mock_client_class, runner, tmp_path
+    ) -> None:
+        mock_client = AsyncMock()
+        mock_client.__aenter__.return_value = mock_client
+        mock_client.get_project_results.return_value = {
+            "project_id": "550e8400-e29b-41d4-a716-446655440000",
+            "results": [
+                {"agent_type": "literature_review", "summary": "Paper A, 2025"},
+                {"agent_type": "synthesis", "summary": "Combined"},
+            ],
+        }
+        mock_client_class.return_value = mock_client
+
+        out_file = tmp_path / "results.csv"
+        result = runner.invoke(
+            cli,
+            [
+                "--no-color",
+                "-f",
+                "csv",
+                "projects",
+                "results",
+                "550e8400-e29b-41d4-a716-446655440000",
+                "-o",
+                str(out_file),
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert out_file.exists()
+        with out_file.open() as fh:
+            parsed = list(csv.DictReader(fh))
+        assert len(parsed) == 2
+        assert parsed[0]["agent_type"] == "literature_review"
+        assert parsed[0]["summary"] == "Paper A, 2025"
+        assert parsed[1]["agent_type"] == "synthesis"

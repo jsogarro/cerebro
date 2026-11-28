@@ -4,13 +4,14 @@ API client wrapper for Research Platform CLI.
 
 import base64
 import json
+import os
 from typing import Any
 from uuid import UUID
 
 import httpx
 from rich.console import Console
 from tenacity import (
-    retry,
+    AsyncRetrying,
     retry_if_exception_type,
     stop_after_attempt,
     wait_exponential,
@@ -82,6 +83,10 @@ def _token_subject(token: str | None) -> str | None:
     return sub if isinstance(sub, str) else None
 
 
+def _retry_wait() -> Any:
+    return wait_exponential(multiplier=1, min=4, max=10)
+
+
 class ResearchAPIClient:
     """Client for interacting with Research Platform API."""
 
@@ -90,11 +95,14 @@ class ResearchAPIClient:
         base_url: str | None = None,
         timeout: int | None = None,
         verbose: bool = False,
+        max_retries: int | None = None,
     ):
         """Initialize API client."""
         self.base_url = (base_url or config.api_url).rstrip("/")
         self.timeout = timeout or config.api_timeout
         self.verbose = verbose or config.verbose
+        self.max_retries = max_retries
+        self._auth_token = config.auth_token or None
 
         # Configure HTTP client
         self.client = httpx.AsyncClient(
@@ -106,8 +114,8 @@ class ResearchAPIClient:
             },
         )
 
-        if config.auth_token:
-            self.client.headers["Authorization"] = f"Bearer {config.auth_token}"
+        if self._auth_token:
+            self.client.headers["Authorization"] = f"Bearer {self._auth_token}"
 
     async def __aenter__(self) -> "ResearchAPIClient":
         """Async context manager entry."""
@@ -126,35 +134,67 @@ class ResearchAPIClient:
         if self.verbose:
             console.print(f"[dim]{message}[/dim]")
 
-    @retry(
-        stop=stop_after_attempt(config.max_retries),
-        wait=wait_exponential(multiplier=1, min=4, max=10),
-        # Only retry transport-level failures; client/server HTTP error responses
-        # (raised as APIError) are surfaced to the caller without retry — retrying
-        # a 404 wastes time and a 4xx is unlikely to succeed on retry.
-        retry=retry_if_exception_type((httpx.TransportError, httpx.TimeoutException)),
-    )
+    def _ensure_supported_credentials(self) -> None:
+        """Reject legacy API-key-only config locally without making a network call."""
+        has_bearer = bool(
+            self._auth_token or self.client.headers.get("Authorization")
+        )
+        api_key_present = bool(
+            config.api_key_configured or os.getenv("RESEARCH_API_KEY")
+        )
+        if not has_bearer and api_key_present:
+            raise APIError(
+                0,
+                "RESEARCH_API_KEY is no longer supported; the API accepts bearer "
+                "tokens only. Set RESEARCH_AUTH_TOKEN instead.",
+            )
+
+    def _effective_max_retries(self) -> int:
+        configured = (
+            self.max_retries if self.max_retries is not None else config.max_retries
+        )
+        return max(0, int(configured))
+
     async def _request(
         self,
         method: str,
         path: str,
         json_data: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
+        *,
+        requires_auth: bool = True,
     ) -> httpx.Response:
-        """Make HTTP request with retry logic."""
+        """Make HTTP request with dynamic retry logic."""
+        if requires_auth:
+            self._ensure_supported_credentials()
+
         url = f"{self.base_url}{path}"
         self._log(f"{method} {url}")
 
         if json_data and self.verbose:
             self._log(f"Request body: {json.dumps(json_data, indent=2)}")
 
-        response = await self.client.request(
-            method=method,
-            url=path,
-            json=json_data,
-            params=params,
-        )
+        attempts = self._effective_max_retries() + 1
+        response: httpx.Response | None = None
+        async for attempt in AsyncRetrying(
+            stop=stop_after_attempt(attempts),
+            wait=_retry_wait(),
+            # Only retry transport-level failures; client/server HTTP error responses
+            # (raised as APIError) are surfaced to the caller without retry.
+            retry=retry_if_exception_type(
+                (httpx.TransportError, httpx.TimeoutException)
+            ),
+            reraise=True,
+        ):
+            with attempt:
+                response = await self.client.request(
+                    method=method,
+                    url=path,
+                    json=json_data,
+                    params=params,
+                )
 
+        assert response is not None
         self._log(f"Response status: {response.status_code}")
 
         if response.status_code >= 400:
@@ -171,13 +211,13 @@ class ResearchAPIClient:
 
     async def health_check(self) -> dict[str, Any]:
         """Check API health."""
-        response = await self._request("GET", "/health")
+        response = await self._request("GET", "/health", requires_auth=False)
         result: dict[str, Any] = response.json()
         return result
 
     async def readiness_check(self) -> dict[str, Any]:
         """Check API readiness."""
-        response = await self._request("GET", "/ready")
+        response = await self._request("GET", "/ready", requires_auth=False)
         result: dict[str, Any] = response.json()
         return result
 

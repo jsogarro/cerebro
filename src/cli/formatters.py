@@ -2,8 +2,11 @@
 Output formatting utilities for Research Platform CLI.
 """
 
+import csv
+import io
 import json
 from datetime import datetime
+from typing import Any
 
 import yaml  # type: ignore[import-untyped]
 from rich.console import Console
@@ -19,6 +22,64 @@ from src.models.research_project import (
 )
 
 console = Console()
+
+
+def _csv_cell(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, default=str, sort_keys=True)
+    return str(value)
+
+
+def format_results_csv(results: Any) -> str:
+    """Serialize project results payload to RFC-4180 CSV."""
+    if isinstance(results, str):
+        return results
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+
+    rows_source: list[dict[str, Any]] | None = None
+    if (
+        isinstance(results, dict)
+        and isinstance(results.get("results"), list)
+        and results["results"]
+        and all(isinstance(item, dict) for item in results["results"])
+    ):
+        rows_source = results["results"]
+    elif (
+        isinstance(results, list)
+        and results
+        and all(isinstance(item, dict) for item in results)
+    ):
+        rows_source = results
+
+    if rows_source is not None:
+        headers: list[str] = []
+        for row in rows_source:
+            for key in row:
+                if key not in headers:
+                    headers.append(key)
+        writer.writerow(headers)
+        for row in rows_source:
+            writer.writerow([_csv_cell(row.get(col)) for col in headers])
+        return buffer.getvalue().rstrip("\r\n")
+
+    writer.writerow(["field", "value"])
+    if isinstance(results, dict):
+        for key, value in results.items():
+            if key == "results" and isinstance(value, dict):
+                if not value:
+                    writer.writerow(["results", "{}"])
+                for nested_key, nested_value in value.items():
+                    writer.writerow([f"results.{nested_key}", _csv_cell(nested_value)])
+            else:
+                writer.writerow([str(key), _csv_cell(value)])
+    else:
+        writer.writerow(["value", _csv_cell(results)])
+
+    return buffer.getvalue().rstrip("\r\n")
 
 
 class OutputFormatter:
@@ -77,6 +138,15 @@ class OutputFormatter:
             return result
         else:  # table or csv
             return self._progress_to_display(progress)
+
+    def format_results(self, results: dict[str, Any]) -> str:
+        """Format project results payload for display or export."""
+        if self.format_type == "yaml":
+            result: str = yaml.dump(results, default_flow_style=False, default=str)
+            return result
+        if self.format_type == "csv":
+            return format_results_csv(results)
+        return json.dumps(results, indent=2, default=str)
 
     def format_error(self, error: Exception) -> str:
         """Format error message."""
