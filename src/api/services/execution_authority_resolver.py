@@ -424,55 +424,32 @@ class PersistedExecutionAuthorityResolver:
         *,
         organization_id: str | None,
     ) -> ExecutionAuthorityBinding | None:
-        if self._session_factory is None:
+        if self._session_factory is None or organization_id is None:
             return None
         from src.middleware.tenant_context import set_postgres_tenant_context
         from src.repositories.execution_authority_repository import (
             ExecutionAuthorityRepository,
         )
-        from src.repositories.run_config_snapshot_repository import (
-            RunConfigSnapshotRepository,
-        )
         from src.repositories.tenant_scope import normalize_organization_id
 
-        normalized_org_str: str | None = None
-        if organization_id is not None:
-            try:
-                normalized_org_str = str(normalize_organization_id(organization_id))
-            except (ValueError, TypeError):
-                return None
+        try:
+            normalized_org_str = str(normalize_organization_id(organization_id))
+        except (ValueError, TypeError):
+            return None
 
         async with self._session_factory() as session:
-            row: Any = None
-            if normalized_org_str is not None:
-                if hasattr(session, "get_bind"):
-                    await set_postgres_tenant_context(session, normalized_org_str)
-                row = await ExecutionAuthorityRepository(session).get(
-                    authority_id=reference.authority_id,
-                    authority_version=reference.authority_version,
-                    organization_id=normalized_org_str,
-                    is_template=False,
-                )
-            if row is None:
-                snapshot_repo = RunConfigSnapshotRepository(session)
-                if normalized_org_str is not None:
-                    snapshots = await snapshot_repo.find_by_authority(
-                        authority_id=reference.authority_id,
-                        authority_version=reference.authority_version,
-                        organization_id=normalized_org_str,
-                    )
-                else:
-                    snapshots = await snapshot_repo.find_by_authority(
-                        authority_id=reference.authority_id,
-                        authority_version=reference.authority_version,
-                    )
-                row = snapshots[0] if snapshots else None
+            if hasattr(session, "get_bind"):
+                await set_postgres_tenant_context(session, normalized_org_str)
+            row = await ExecutionAuthorityRepository(session).get(
+                authority_id=reference.authority_id,
+                authority_version=reference.authority_version,
+                organization_id=normalized_org_str,
+                is_template=False,
+            )
         if row is None:
             return None
         binding = self._deserialize_row(row)
-        if organization_id is not None and not tenant_owns_authority(
-            binding.run.tenant_id, organization_id
-        ):
+        if not tenant_owns_authority(binding.run.tenant_id, organization_id):
             return None
         return binding
 
@@ -639,31 +616,61 @@ class PersistedExecutionAuthorityResolver:
                     )
             return reloaded
 
+    @staticmethod
+    def _tx_in_subtree(tx: Any, ancestor: Any) -> bool:
+        cursor = tx
+        while cursor is not None:
+            if cursor is ancestor:
+                return True
+            cursor = getattr(cursor, "parent", None)
+        return False
+
     def _cache_on_commit(
         self, session: AsyncSession, binding: ExecutionAuthorityBinding
     ) -> None:
-        """Cache ``binding`` only after ``session`` commits; discard on rollback."""
+        """Cache ``binding`` only after ``session`` commits; discard on rollback or savepoint rollback."""
         sync_session = getattr(session, "sync_session", None)
         if sync_session is None:
             return
+        current_tx = (
+            sync_session.get_nested_transaction() or sync_session.get_transaction()
+        )
         pending: list[
-            tuple[PersistedExecutionAuthorityResolver, ExecutionAuthorityBinding]
+            tuple[PersistedExecutionAuthorityResolver, ExecutionAuthorityBinding, Any]
         ] = sync_session.info.setdefault("_pending_authority_bindings", [])
-        pending.append((self, binding))
+        pending.append((self, binding, current_tx))
         if sync_session.info.get("_authority_cache_listeners_attached"):
             return
         sync_session.info["_authority_cache_listeners_attached"] = True
 
         def _on_commit(committed_session: Any) -> None:
             entries = committed_session.info.pop("_pending_authority_bindings", ())
-            for resolver, committed_binding in entries:
+            for resolver, committed_binding, _tx in entries:
                 resolver.cache_binding(committed_binding)
 
-        def _on_rollback(rolled_back_session: Any) -> None:
-            rolled_back_session.info.pop("_pending_authority_bindings", None)
+        def _on_soft_rollback(
+            rolled_back_session: Any, previous_transaction: Any
+        ) -> None:
+            entries = rolled_back_session.info.get("_pending_authority_bindings")
+            if not entries:
+                return
+            if not getattr(previous_transaction, "nested", False):
+                rolled_back_session.info.pop("_pending_authority_bindings", None)
+                return
+            remaining = [
+                entry
+                for entry in entries
+                if not PersistedExecutionAuthorityResolver._tx_in_subtree(
+                    entry[2], previous_transaction
+                )
+            ]
+            if remaining:
+                rolled_back_session.info["_pending_authority_bindings"] = remaining
+            else:
+                rolled_back_session.info.pop("_pending_authority_bindings", None)
 
         event.listen(sync_session, "after_commit", _on_commit)
-        event.listen(sync_session, "after_rollback", _on_rollback)
+        event.listen(sync_session, "after_soft_rollback", _on_soft_rollback)
 
     async def register(
         self,

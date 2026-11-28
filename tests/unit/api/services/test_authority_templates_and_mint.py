@@ -1231,10 +1231,11 @@ def test_main_lifespan_wires_durable_write_session_factory(
     monkeypatch.setattr(
         db_session, "get_maintenance_session_factory", lambda: maint_factory
     )
+    warm_mock = AsyncMock(return_value=0)
     monkeypatch.setattr(
         PersistedExecutionAuthorityResolver,
         "warm_from_snapshots",
-        AsyncMock(return_value=0),
+        warm_mock,
     )
     monkeypatch.setattr(
         outbox_relay,
@@ -1270,6 +1271,7 @@ def test_main_lifespan_wires_durable_write_session_factory(
         assert isinstance(resolver, PersistedExecutionAuthorityResolver)
         assert resolver._session_factory is maint_factory
         assert resolver._write_session_factory is durable_factory
+        warm_mock.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -213,40 +213,50 @@ class _FakeSession:
 async def test_load_authority_reads_through_to_the_database_on_a_miss(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import dataclasses
     from types import SimpleNamespace
 
-    from src.repositories.run_config_snapshot_repository import (
-        RunConfigSnapshotRepository,
+    from src.repositories.execution_authority_repository import (
+        ExecutionAuthorityRepository,
     )
 
-    binding = _make_binding()
-    snapshot = SimpleNamespace(
+    org_id = "00000000-0000-0000-0000-0000000000aa"
+    raw_binding = _make_binding()
+    binding = dataclasses.replace(
+        raw_binding,
+        run=raw_binding.run.model_copy(update={"tenant_id": org_id}),
+    )
+    authority_row = SimpleNamespace(
         configuration=serialize_execution_authority_binding(binding),
         authority_id=binding.authority_id,
         authority_version=binding.authority_version,
     )
-    lookups: list[tuple[str, str]] = []
+    lookups: list[tuple[str, str, str, bool | None]] = []
 
-    async def find_by_authority(self, *, authority_id, authority_version, limit=1):
-        lookups.append((authority_id, authority_version))
-        return [snapshot]
+    async def get_authority(
+        self,
+        *,
+        authority_id,
+        authority_version,
+        organization_id,
+        is_template=None,
+    ):
+        lookups.append(
+            (authority_id, authority_version, str(organization_id), is_template)
+        )
+        return authority_row
 
-    monkeypatch.setattr(
-        RunConfigSnapshotRepository, "find_by_authority", find_by_authority
-    )
+    monkeypatch.setattr(ExecutionAuthorityRepository, "get", get_authority)
     resolver = PersistedExecutionAuthorityResolver(session_factory=_FakeSession)
     reference = ExecutionAuthorityReference(
         authority_id="authority-1", authority_version="1"
     )
 
     with pytest.raises(ExecutionAuthorityUnavailableError):
-        resolver.resolve(reference, organization_id=binding.run.tenant_id)
+        resolver.resolve(reference, organization_id=org_id)
 
-    await resolver.load_authority(reference)
-    await resolver.load_authority(reference)
+    await resolver.load_authority(reference, organization_id=org_id)
+    await resolver.load_authority(reference, organization_id=org_id)
 
-    assert (
-        resolver.resolve(reference, organization_id=binding.run.tenant_id).run.run_id
-        == "run-1"
-    )
-    assert lookups == [("authority-1", "1")]
+    assert resolver.resolve(reference, organization_id=org_id).run.run_id == "run-1"
+    assert lookups == [("authority-1", "1", org_id, False)]

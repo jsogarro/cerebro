@@ -161,8 +161,11 @@ async def test_client_cannot_spoof_organization_in_body(
     from src.api.routes import agent_api
 
     # Authority resolution needs a database; this test is about ownership.
+    async def _allow_authority(*_a: Any, **_k: Any) -> None:
+        return None
+
     monkeypatch.setattr(
-        agent_api, "_require_agent_execution_authority", lambda *a, **k: None
+        agent_api, "_require_agent_execution_authority", _allow_authority
     )
     from src.api.main import app
 
@@ -252,7 +255,7 @@ async def test_stats_routes_require_token(env: Any, path: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_agent_precheck_lets_the_durable_resolver_load_a_new_authority() -> None:
+async def test_agent_precheck_uses_resolve_async_on_durable_resolver() -> None:
     from types import SimpleNamespace
 
     from src.api.routes import agent_api
@@ -262,13 +265,14 @@ async def test_agent_precheck_lets_the_durable_resolver_load_a_new_authority() -
     from src.core.kernel import ResearchKernel
     from src.models.execution_authority import ExecutionAuthorityReference
 
-    loaded: list[str] = []
+    resolved_refs: list[tuple[str, str | None]] = []
     resolver = PersistedExecutionAuthorityResolver()
 
-    async def load_authority(reference, *, organization_id=None) -> None:
-        loaded.append(reference.authority_id)
+    async def resolve_async(reference, *, organization_id=None):
+        resolved_refs.append((reference.authority_id, organization_id))
+        return SimpleNamespace()
 
-    resolver.load_authority = load_authority  # type: ignore[method-assign]
+    resolver.resolve_async = resolve_async  # type: ignore[method-assign]
     kernel = ResearchKernel(
         executor=SimpleNamespace(
             backend=SimpleNamespace(execution_authority_resolver=resolver)
@@ -276,10 +280,10 @@ async def test_agent_precheck_lets_the_durable_resolver_load_a_new_authority() -
         registry=None,  # type: ignore[arg-type]
     )
 
-    await agent_api._load_agent_execution_authority(
+    await agent_api._require_agent_execution_authority(
         kernel,  # type: ignore[arg-type]
         ExecutionAuthorityReference(authority_id="a", authority_version="1"),
-        "org-1",
+        organization_id="org-1",
     )
 
-    assert loaded == ["a"]
+    assert resolved_refs == [("a", "org-1")]

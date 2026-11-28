@@ -101,6 +101,16 @@ RESERVED_LAUNCH_KEYS = frozenset(
         "tool_allowlist",
         "permission_scopes",
         "fixtures",
+        "objective",
+        "query",
+        "domains",
+        "project_id",
+        "dry_run",
+        "workflow_id",
+        "workflow_version",
+        "run_id",
+        "task_id",
+        "attempt_id",
     }
 )
 
@@ -197,7 +207,11 @@ class WorkflowLaunchRequest(BaseModel):
         reserved = _reserved_keys(self.inputs)
         if reserved:
             raise ValueError(f"reserved launch keys: {sorted(reserved)}")
-        if len(json.dumps(self.inputs, default=str)) > _MAX_INPUT_BYTES:
+        try:
+            serialized = json.dumps(self.inputs, default=str, allow_nan=False)
+        except ValueError as exc:
+            raise ValueError("inputs must contain only finite JSON values") from exc
+        if len(serialized) > _MAX_INPUT_BYTES:
             raise ValueError("inputs exceed the size limit")
         return self
 
@@ -266,6 +280,7 @@ def compute_launch_digest(
             },
             sort_keys=True,
             default=str,
+            allow_nan=False,
         ).encode("utf-8")
     ).hexdigest()
 
@@ -330,7 +345,7 @@ class WorkflowLaunchService:
         budget = self._narrow(entry.budget_ceiling, request.budget)
         schema = entry.workflow.model_dump(mode="json")["input_schema"]
         if not Draft202012Validator(schema).is_valid(
-            {"objective": normalized_objective, **request.inputs}
+            {**request.inputs, "objective": normalized_objective}
         ):
             raise _reject("INPUTS_INVALID", 422, "inputs do not match the workflow")
         digest = compute_launch_digest(
@@ -377,7 +392,11 @@ class WorkflowLaunchService:
         When ``session`` is provided, all writes flush inside the caller's
         transaction without committing or dispatching; the caller commits and
         then calls ``execution_service.schedule_admitted_execution(result.admitted)``
-        when ``result.admitted is not None and not result.replayed``.
+        when ``result.admitted is not None and not result.replayed``. On a
+        concurrent uniqueness conflict inside a caller-owned ``session``, the
+        raw ``sqlalchemy.exc.IntegrityError`` propagates intentionally so the
+        caller can roll back its entire surrounding transaction (for example, a
+        paired ``ResearchProject`` insert) before resolving or retrying.
         """
         if not tenant_context.user_id or not tenant_context.user_id.strip():
             raise _reject(
@@ -457,17 +476,16 @@ class WorkflowLaunchService:
         launch_context: dict[str, Any] = {
             **dict(request.inputs),
             **(context or {}),
-            "dry_run": selection.dry_run,
-            "workflow_id": entry.workflow.workflow_definition_id,
-            "workflow_version": entry.workflow.workflow_version,
-        }
-        routing_context: dict[str, Any] = {
+            "objective": normalized_objective,
             "query": normalized_objective,
             "domains": list(entry.domains),
             "project_id": effective_project.id,
             "user_id": tenant_context.user_id,
-            **launch_context,
+            "dry_run": selection.dry_run,
+            "workflow_id": entry.workflow.workflow_definition_id,
+            "workflow_version": entry.workflow.workflow_version,
         }
+        routing_context = dict(launch_context)
         try:
             proposal = await self._execution_service.masr_router.route(
                 query=normalized_objective,
@@ -530,6 +548,12 @@ class WorkflowLaunchService:
                 getattr(exc, "code", "ADMISSION_REJECTED"),
                 422,
                 str(exc),
+            ) from exc
+        except ValueError as exc:
+            raise _reject(
+                "plan_compile_failed",
+                422,
+                "execution plan could not be compiled for the selected workflow",
             ) from exc
 
         return WorkflowLaunchResult(

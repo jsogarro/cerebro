@@ -470,3 +470,115 @@ class TestAgentTypeResolution:
         for agent_type in AgentType:
             agent = await service._get_agent_instance(agent_type)
             assert agent is not None
+
+
+@pytest.mark.asyncio
+async def test_agent_route_rejects_revoked_authority_even_when_previously_cached(
+    tmp_path,
+) -> None:
+    import httpx
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    from src.api.main import app
+    from src.api.services.direct_execution_service import DirectExecutionService
+    from src.api.services.execution_authority_resolver import (
+        PersistedExecutionAuthorityResolver,
+    )
+    from src.api.services.research_kernel import (
+        compose_application_research_kernel,
+        get_application_agent_research_kernel,
+    )
+    from src.models.db.base import Base
+    from src.models.db.execution_authority import AgentExecutionAuthority
+    from src.models.execution_authority import ExecutionAuthorityReference
+    from src.repositories.execution_authority_repository import (
+        ExecutionAuthorityRepository,
+    )
+    from tests.integration.crash_fixtures import make_binding
+
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'agent_revoked_auth.db'}"
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(
+            Base.metadata.create_all, tables=[AgentExecutionAuthority.__table__]
+        )
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    binding = make_binding(
+        "agent-revoke-run",
+        authority_id="agent-auth-revoked",
+        org_id=AUTH_ORG_ID,
+    )
+    ref = ExecutionAuthorityReference(
+        authority_id="agent-auth-revoked", authority_version="1"
+    )
+    async with factory() as session:
+        await ExecutionAuthorityRepository(session).create(
+            binding, organization_id=AUTH_ORG_ID, is_template=False
+        )
+        await session.commit()
+
+    resolver = PersistedExecutionAuthorityResolver(session_factory=factory)
+    # Prime the in-process cache before revocation.
+    cached = await resolver.resolve_async(ref, organization_id=AUTH_ORG_ID)
+    assert cached.run.run_id == "agent-revoke-run"
+    assert (AUTH_ORG_ID, "agent-auth-revoked", "1") in resolver._bindings
+
+    # Revoke/delete the authority in the database while the stale cache entry remains.
+    async with factory() as session:
+        await session.execute(
+            AgentExecutionAuthority.__table__.delete().where(
+                AgentExecutionAuthority.authority_id == "agent-auth-revoked"
+            )
+        )
+        await session.commit()
+    assert (AUTH_ORG_ID, "agent-auth-revoked", "1") in resolver._bindings
+
+    direct_service = DirectExecutionService(
+        masr_router=Mock(),
+        supervisor_bridge=Mock(),
+        supervisor_factory=Mock(),
+        session_factory=factory,
+        execution_authority_resolver=resolver,
+    )
+    agent_service = AgentExecutionService()
+    agent_service.execute_single_agent = AsyncMock()
+    kernel = compose_application_research_kernel(direct_service, agent_service)
+
+    app.dependency_overrides[get_application_agent_research_kernel] = lambda: kernel
+    app.dependency_overrides[get_jwt_service] = _TestJWTService
+    app.dependency_overrides[get_tenant_context] = lambda: TenantContext(
+        user_id=AUTH_USER_ID, organization_id=AUTH_ORG_ID
+    )
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+            headers={"Authorization": f"Bearer {AUTH_TOKEN}"},
+        ) as client:
+            response = await client.post(
+                "/api/v1/agents/literature-review/execute",
+                json={
+                    "query": "Summarize quantum error correction",
+                    "authority_reference": {
+                        "authority_id": "agent-auth-revoked",
+                        "authority_version": "1",
+                    },
+                },
+            )
+        assert response.status_code == 422, response.text
+        assert response.json()["error"]["code"] == "EXECUTION_AUTHORITY_UNAVAILABLE"
+        agent_service.execute_single_agent.assert_not_called()
+        assert (AUTH_ORG_ID, "agent-auth-revoked", "1") not in resolver._bindings
+    finally:
+        app.dependency_overrides.pop(get_application_agent_research_kernel, None)
+        app.dependency_overrides.pop(get_jwt_service, None)
+        app.dependency_overrides.pop(get_tenant_context, None)
+        await direct_service.close()
+        await engine.dispose()

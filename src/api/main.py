@@ -346,12 +346,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         )
         # Tests may explicitly place a trusted resolver on application state
         # before entering this lifespan, which takes priority. Otherwise,
-        # production wires the durable, DB-backed resolver and warms its
-        # cache from every persisted config snapshot before the app starts
-        # serving — required because ``PersistedExecutionAuthorityResolver
-        # .resolve()`` is synchronous and only ever reads that in-process
-        # cache; without warming, every authority admitted before this
-        # restart would appear unavailable even though its row still exists.
+        # production wires the durable, DB-backed resolver without warming
+        # historical snapshots at startup; live authority resolution uses
+        # tenant-scoped async DB lookups (``resolve_async``).
         existing_resolver = getattr(app.state, "execution_authority_resolver", None)
         if existing_resolver is not None:
             direct_execution_service.execution_authority_resolver = existing_resolver
@@ -360,20 +357,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 PersistedExecutionAuthorityResolver,
             )
 
-            persisted_resolver = PersistedExecutionAuthorityResolver(
-                session_factory=maintenance_session_factory,
-                write_session_factory=durable_session_factory,
-            )
-            try:
-                async with maintenance_session_factory() as warm_session:
-                    warmed = await persisted_resolver.warm_from_snapshots(warm_session)
-                logger.info(
-                    "Execution authority resolver warmed from snapshots",
-                    count=warmed,
+            direct_execution_service.execution_authority_resolver = (
+                PersistedExecutionAuthorityResolver(
+                    session_factory=maintenance_session_factory,
+                    write_session_factory=durable_session_factory,
                 )
-            except Exception as e:
-                logger.warning(f"Failed to warm execution authority resolver: {e}")
-            direct_execution_service.execution_authority_resolver = persisted_resolver
+            )
         else:
             direct_execution_service.execution_authority_resolver = None
 

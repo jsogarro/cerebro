@@ -589,3 +589,93 @@ async def test_project_creation_idempotency_migration_upgrade_downgrade_upgrade(
             )
         )
         assert idx_exists == 1
+
+
+async def test_revoked_operator_authority_with_admitted_run_snapshot_never_revives(
+    app: Factory, maint: Factory, admin: Factory
+) -> None:
+    """H3 (real Postgres + RLS): once an operator authority admits a run (creating an
+    immutable agent_run_config_snapshots row), revoking/deleting the authority from
+    agent_execution_authorities must never revive it via the snapshot table."""
+    from unittest.mock import AsyncMock
+
+    from tests.integration.crash_fixtures import _RoutingDecisionStub, make_project
+
+    binding = make_binding(
+        "pg-revoke-snap-run",
+        authority_id="pg-auth-revoke-snap",
+        org_id=ORG_A,
+        deadline=datetime.now(UTC) + timedelta(hours=1),
+    )
+    ref = ExecutionAuthorityReference(
+        authority_id="pg-auth-revoke-snap", authority_version="1"
+    )
+    async with tenant_session(app, ORG_A) as session:
+        await ExecutionAuthorityRepository(session).create(
+            binding, organization_id=ORG_A, is_template=False
+        )
+        await session.commit()
+
+    class _StubBridge:
+        def admit_execution_plan(self, _plan: Any) -> None:
+            return None
+
+        async def execute_execution_plan(self, *_args: Any, **_kwargs: Any) -> Any:
+            await asyncio.sleep(0)
+            return Mock(output={"summary": "ok"}, workers_used=1, succeeded=True)
+
+    resolver = PersistedExecutionAuthorityResolver(
+        session_factory=maint,
+        write_session_factory=app,
+    )
+    router = AsyncMock()
+    router.route = AsyncMock(return_value=_RoutingDecisionStub())
+    service = DirectExecutionService(
+        masr_router=router,
+        supervisor_bridge=_StubBridge(),
+        supervisor_factory=Mock(),
+        session_factory=app,
+        maintenance_session_factory=maint,
+        execution_authority_resolver=resolver,
+        execution_plan_compiler=ExecutionPlanCompiler(),
+    )
+    try:
+        await service.start_research_execution(
+            make_project("PG revoke after snapshot"),
+            authority_reference=ref,
+            organization_id=ORG_A,
+        )
+        assert await _wait_run_terminal(app, "pg-revoke-snap-run", ORG_A) == (
+            RunStatus.SUCCEEDED.value
+        )
+
+        # Verify immutable snapshot row exists in agent_run_config_snapshots.
+        async with admin() as session:
+            snap_count = await session.scalar(
+                text(
+                    "SELECT count(*) FROM agent_run_config_snapshots "
+                    "WHERE authority_id = 'pg-auth-revoke-snap'"
+                )
+            )
+            assert snap_count == 1
+
+            # Delete/revoke from agent_execution_authorities while leaving snapshot intact.
+            await session.execute(
+                text("ALTER TABLE agent_execution_authorities DISABLE TRIGGER USER")
+            )
+            await session.execute(
+                text(
+                    "DELETE FROM agent_execution_authorities "
+                    "WHERE authority_id = 'pg-auth-revoke-snap'"
+                )
+            )
+            await session.execute(
+                text("ALTER TABLE agent_execution_authorities ENABLE TRIGGER USER")
+            )
+            await session.commit()
+
+        with pytest.raises(ExecutionAuthorityUnavailableError):
+            await resolver.resolve_async(ref, organization_id=ORG_A)
+        assert (ORG_A, "pg-auth-revoke-snap", "1") not in resolver._bindings
+    finally:
+        await service.close()

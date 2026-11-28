@@ -237,6 +237,12 @@ class RunAdmissionError(RuntimeError):
     """
 
 
+class RunIdempotencyConflictError(RunAdmissionError):
+    """An idempotency key is already durably bound to a different run."""
+
+    code = "IDEMPOTENCY_CONFLICT"
+
+
 class RunAlreadyAdmittedError(RuntimeError):
     """A concurrent, cross-process admission already durably won this run.
 
@@ -3238,9 +3244,24 @@ class DirectExecutionService:
         if admitted.replayed or admitted._execution_status is None:
             return admitted.execution_id
         execution_id = admitted.execution_id
-        if execution_id in self._workflow_tasks:
-            return execution_id
         execution_status = admitted._execution_status
+        run_id = execution_status.run_id
+        existing_for_run = (
+            self._execution_ids_by_run_id.get(run_id) if run_id is not None else None
+        )
+        if (
+            execution_id in self._workflow_tasks
+            or execution_id in self.active_executions
+            or execution_status.status != "pending"
+            or (
+                existing_for_run is not None
+                and (
+                    existing_for_run != execution_id
+                    or existing_for_run in self.active_executions
+                )
+            )
+        ):
+            return existing_for_run or execution_id
         if (
             self.session_factory is not None
             and execution_status._run is None
@@ -3315,9 +3336,13 @@ class DirectExecutionService:
                 dispatch=True,
             )
         except RunAlreadyAdmittedError as exc:
-            # Another replica's write already won this run durably. Coalesce
-            # onto the winner without scheduling a second task.
-            return exc.execution_id
+            if exc.run_id == binding.run.run_id:
+                # Another replica's write already won this exact run durably.
+                # Coalesce onto the winner without scheduling a second task.
+                return exc.execution_id
+            raise RunIdempotencyConflictError(
+                "idempotency key is already bound to a different run"
+            ) from exc
         return admitted.execution_id
 
     def _resolve_execution_authority(
@@ -3368,14 +3393,13 @@ class DirectExecutionService:
     ) -> MASRRoutingDecision:
         """Ask MASR for a proposal constrained to the authority's workflow shape."""
 
-        routing_context = {
+        routing_context: dict[str, Any] = {
+            **(context or {}),
             "query": project.query.text,
             "domains": project.query.domains,
             "project_id": project.id,
             "user_id": str(project.user_id) if project.user_id else None,
         }
-        if context:
-            routing_context.update(context)
         shape = self._workflow_shape_for_binding(binding)
         if execution_policy is not None and execution_policy.fixture_mode:
             return await self.masr_router.route(
@@ -3450,14 +3474,13 @@ class DirectExecutionService:
             if routing_decision is None or execution_plan is None:
                 raise RuntimeError("execution plan must be compiled before dispatch")
             execution_policy = execution_policy or RoutingExecutionPolicy()
-            routing_context = {
+            routing_context: dict[str, Any] = {
+                **(context or {}),
                 "query": project.query.text,
                 "domains": project.query.domains,
                 "project_id": project.id,
                 "user_id": str(project.user_id) if project.user_id else None,
             }
-            if context:
-                routing_context.update(context)
 
             execution_status.routing_decision = asdict(routing_decision)
             execution_status.execution_plan = execution_plan

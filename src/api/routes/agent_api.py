@@ -11,6 +11,7 @@ Implements:
 - Agent capability discovery and performance monitoring
 """
 
+import inspect
 import statistics
 from datetime import datetime
 from typing import Any
@@ -52,10 +53,7 @@ from ...models.agent_api_models import (
     MixtureOfAgentsResponse,
 )
 from ...models.execution_authority import ExecutionAuthorityReference
-from ..services.execution_authority_resolver import (
-    ExecutionAuthorityError,
-    PersistedExecutionAuthorityResolver,
-)
+from ..services.execution_authority_resolver import ExecutionAuthorityError
 from ..services.research_kernel import (
     AgentExecutionBackend,
     AgentKernelOperations,
@@ -84,26 +82,7 @@ def _resolved_agent_operations(
     return get_kernel_agent_operations(kernel)
 
 
-async def _load_agent_execution_authority(
-    execution_service: ApplicationResearchKernel | AgentExecutionBackend,
-    reference: ExecutionAuthorityReference | None,
-    organization_id: str,
-) -> None:
-    """Let the durable resolver see an authority written after startup."""
-
-    backend: Any = (
-        getattr(execution_service.executor, "backend", None)
-        if isinstance(execution_service, ResearchKernel)
-        else None
-    )
-    resolver = getattr(backend, "execution_authority_resolver", None)
-    if reference is not None and isinstance(
-        resolver, PersistedExecutionAuthorityResolver
-    ):
-        await resolver.load_authority(reference, organization_id=organization_id)
-
-
-def _require_agent_execution_authority(
+async def _require_agent_execution_authority(
     execution_service: ApplicationResearchKernel | AgentExecutionBackend,
     reference: ExecutionAuthorityReference | None,
     *,
@@ -111,9 +90,10 @@ def _require_agent_execution_authority(
 ) -> None:
     """Fail closed on HTTP-kernel execution before reaching agent services.
 
-    ``organization_id`` is the authenticated caller's tenant. The resolver
-    only returns an authority owned by that tenant, so a reference string
-    alone never decides whose tenant the work runs as.
+    ``organization_id`` is the authenticated caller's tenant. When the backend
+    exposes an async-capable authority resolver (``resolve_async``), resolves
+    against tenant-scoped persistence so deleted/revoked authorities cannot be
+    revived from stale cache state.
     """
 
     if reference is None:
@@ -126,14 +106,19 @@ def _require_agent_execution_authority(
         if isinstance(execution_service, ResearchKernel)
         else None
     )
-    resolver = getattr(backend, "_resolve_execution_authority", None)
-    if resolver is None:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={"code": "EXECUTION_AUTHORITY_UNAVAILABLE"},
-        )
+    authority_resolver = getattr(backend, "execution_authority_resolver", None)
+    resolve_async = getattr(authority_resolver, "resolve_async", None)
     try:
-        resolver(reference, organization_id=organization_id)
+        if inspect.iscoroutinefunction(resolve_async):
+            await resolve_async(reference, organization_id=organization_id)
+            return
+        sync_resolver = getattr(backend, "_resolve_execution_authority", None)
+        if sync_resolver is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"code": "EXECUTION_AUTHORITY_UNAVAILABLE"},
+            )
+        sync_resolver(reference, organization_id=organization_id)
     except ExecutionAuthorityError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -273,12 +258,7 @@ async def execute_agent(
             query_preview=redact_pii(request.query)[:100],
         )
 
-        await _load_agent_execution_authority(
-            execution_service,
-            request.authority_reference,
-            tenant_context.organization_id,
-        )
-        _require_agent_execution_authority(
+        await _require_agent_execution_authority(
             execution_service,
             request.authority_reference,
             organization_id=tenant_context.organization_id,
@@ -334,12 +314,7 @@ async def execute_chain_of_agents(
             f"Starting Chain-of-Agents execution: {[a.value for a in request.agent_chain]}"
         )
 
-        await _load_agent_execution_authority(
-            execution_service,
-            request.authority_reference,
-            tenant_context.organization_id,
-        )
-        _require_agent_execution_authority(
+        await _require_agent_execution_authority(
             execution_service,
             request.authority_reference,
             organization_id=tenant_context.organization_id,
@@ -392,12 +367,7 @@ async def execute_mixture_of_agents(
             f"Starting Mixture-of-Agents execution: {[a.value for a in request.agent_types]}"
         )
 
-        await _load_agent_execution_authority(
-            execution_service,
-            request.authority_reference,
-            tenant_context.organization_id,
-        )
-        _require_agent_execution_authority(
+        await _require_agent_execution_authority(
             execution_service,
             request.authority_reference,
             organization_id=tenant_context.organization_id,
