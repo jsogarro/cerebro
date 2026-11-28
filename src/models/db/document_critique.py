@@ -63,6 +63,12 @@ class DocumentCritique(Base):
     reserved_units: Mapped[int] = mapped_column(Integer, nullable=False)
     # The usage_ledger row this run was admitted under, released if it never starts.
     ledger_id: Mapped[uuid.UUID | None] = mapped_column(UUID(), nullable=True)
+    # The similarity check this run read; cleared if that check is later deleted.
+    similarity_check_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(),
+        ForeignKey("similarity_checks.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     role_outcomes: Mapped[dict[str, dict[str, object]]] = mapped_column(
         JSON, nullable=False, default=dict
     )
@@ -86,6 +92,8 @@ class DocumentCritique(Base):
         ),
         Index("ix_document_critiques_document", "document_id"),
         Index("ix_document_critiques_org_status", "organization_id", "status"),
+        # Postgres does not index a foreign key: deleting a check clears this column.
+        Index("ix_document_critiques_similarity_check", "similarity_check_id"),
     )
 
 

@@ -57,6 +57,7 @@ class SimilarityCheck(Base):
         ForeignKey("uploaded_documents.id", ondelete="CASCADE"),
         nullable=False,
     )
+    document_text_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     organization_id: Mapped[uuid.UUID] = mapped_column(UUID(), nullable=False)
     user_id: Mapped[uuid.UUID] = mapped_column(UUID(), nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False)

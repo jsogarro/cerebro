@@ -39,12 +39,16 @@ The extracted text, the filename and the declared authors are stored encrypted; 
 
 ## Critique
 
-A critique sends the document text to a third-party model, so it also needs `PROVIDER_TERMS_VERIFIED_ON`, `GEMINI_API_KEY`, and a request that acknowledges the consent text for the configured model and host. Each retained finding quotes a located span of the document. Routes in `src/api/routes/critiques.py`, all under authentication and owner scope; all but the first answer 404 while `DOCUMENT_CRITIQUE_ENABLED` is false:
+A critique sends the document text to a third-party model, so it also needs `PROVIDER_TERMS_VERIFIED_ON`, `GEMINI_API_KEY`, and a request that acknowledges the consent text for the configured model and host. Each retained finding quotes a located span of the document.
+
+A critique request may optionally name a completed (`succeeded` or `partial`) `similarity_check_id` owned by the same user in the same organization for the same document whose recorded `document_text_sha256` matches the document's `text_sha256`. A foreign or other-document check returns 404; an incomplete check returns 409 `similarity_check_not_complete`; a missing or mismatched document digest returns 409 `document_digest_mismatch`. Requests with a similarity check must echo the `critique-consent-v2` consent variant (requests without one must echo `critique-consent-v1`). Only the `citations` reviewer receives the bounded, delimited untrusted text-reuse block (up to 30 non-`quoted_and_cited` matches, with third-party titles capped and sanitized, own/comparison uploads labelled `own upload #n`, and no source excerpts or URLs). The plain-text report states the attached check's id, completion date, searched-source counts, partial reasons if partial, or whether an attached check was since deleted or could not be read.
+
+Routes in `src/api/routes/critiques.py`, all under authentication and owner scope; all but the first answer 404 while `DOCUMENT_CRITIQUE_ENABLED` is false:
 
 | Route | Purpose |
 |---|---|
-| `GET /api/v1/critique-config` | enablement, model, hosts, limits and consent texts |
-| `POST /api/v1/documents/{document_id}/critiques` | start a critique (202) |
+| `GET /api/v1/critique-config` | enablement, model, hosts, limits and consent texts (`critique-consent-v1` and `critique-consent-v2`) |
+| `POST /api/v1/documents/{document_id}/critiques` | start a critique (202), optionally attaching `similarity_check_id` |
 | `GET /api/v1/documents/{document_id}/critiques` | list a document's critiques |
 | `GET /api/v1/critiques/{critique_id}` | status and findings |
 | `GET /api/v1/critiques/{critique_id}/report` | plain-text report |

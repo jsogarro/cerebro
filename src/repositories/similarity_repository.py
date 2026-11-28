@@ -87,6 +87,7 @@ class NewCheck:
     consent_text_sha256: str | None = None
     ledger_id: uuid.UUID | None = None
     open_sources_ledger_id: uuid.UUID | None = None
+    document_text_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -140,6 +141,7 @@ class CheckView:
     completed_at: datetime | None
     matches: tuple[MatchView, ...] = ()
     match_total: int = 0
+    document_text_sha256: str | None = None
 
 
 async def active_similarity_checks(
@@ -194,6 +196,7 @@ class SimilarityRepository:
     async def create(self, new: NewCheck) -> SimilarityCheck:
         row = SimilarityCheck(
             document_id=new.document_id,
+            document_text_sha256=new.document_text_sha256,
             organization_id=normalize_organization_id(new.organization_id),
             user_id=new.user_id,
             status="queued",
@@ -343,6 +346,7 @@ class SimilarityRepository:
             completed_at=row.completed_at,
             matches=tuple(decoded),
             match_total=total,
+            document_text_sha256=row.document_text_sha256,
         )
 
     async def _live_sources(

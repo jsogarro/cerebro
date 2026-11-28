@@ -927,3 +927,17 @@ def test_the_global_open_source_cap_defaults_to_what_a_free_key_affords():
     # $1/day at $0.001 per search, 20 searches per check: 50 checks a day.
     assert service.OPEN_SOURCE_LIMITS.global_daily_count == 50
     assert settings.SIMILARITY_OPEN_SOURCE_GLOBAL_DAILY == 50
+
+
+async def test_a_check_records_the_documents_text_digest(
+    client: httpx.AsyncClient, factory: async_sessionmaker[AsyncSession]
+) -> None:
+    from src.models.db.uploaded_document import UploadedDocument
+
+    document_id = await make_document(factory)
+    check_id = await run_to_end(client, document_id)
+    async with factory() as session:
+        doc = await session.get(UploadedDocument, document_id)
+        check = await session.get(SimilarityCheck, uuid.UUID(check_id))
+        assert doc is not None and check is not None
+        assert check.document_text_sha256 == doc.text_sha256
