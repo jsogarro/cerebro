@@ -571,6 +571,7 @@ class BaseSupervisor(BaseAgent, ABC):
             "supervision_mode": state.supervision_mode.value,
             "workers_coordinated": len(state.allocated_workers),
             "refinement_rounds": state.refinement_round,
+            "grammar": state.supervision_metadata.get("grammar", {"status": "not_run"}),
         }
 
         # Wire MAST labels from the verification QA gate into

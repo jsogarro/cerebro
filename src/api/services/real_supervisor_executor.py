@@ -104,11 +104,18 @@ class RealSupervisorExecutor:
             if execution_result.agent_result:
                 result = execution_result.agent_result.output
                 if isinstance(result, dict):
+                    agent_metadata = execution_result.agent_result.metadata
+                    grammar_meta = (
+                        agent_metadata.get("grammar", {"status": "not_run"})
+                        if isinstance(agent_metadata, dict)
+                        else {"status": "not_run"}
+                    )
                     result["_execution_metadata"] = {
                         "quality_score": execution_result.quality_score,
                         "execution_time_seconds": execution_result.execution_time_seconds,
                         "workers_used": execution_result.workers_used,
                         "refinement_rounds": execution_result.refinement_rounds,
+                        "grammar": grammar_meta,
                     }
             else:
                 result = {
