@@ -737,7 +737,9 @@ class MASRSupervisorBridge:
                 id=f"{worker_task.id}:verify",
                 agent_type="verification",
                 input_data={
-                    "query": str(worker_task.input_data.get("query") or worker.objective),
+                    "query": str(
+                        worker_task.input_data.get("query") or worker.objective
+                    ),
                     "content": content,
                     "provider_model_policy": worker_task.input_data.get(
                         "provider_model_policy"
@@ -766,7 +768,14 @@ class MASRSupervisorBridge:
             }
         except (BudgetExceededError, PlanProviderUnavailableError):
             raise
-        except Exception as exc:
+        except (
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            LookupError,
+            OSError,
+        ) as exc:
             logger.error(
                 "plan_worker_verification_failed",
                 worker_id=str(worker.worker_id),

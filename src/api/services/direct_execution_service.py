@@ -1291,6 +1291,20 @@ class DirectExecutionService:
         text = _canonical_json(execution_status.final_output)
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         artifact_id = self._final_report_artifact_id(run, task, attempt)
+        artifact_metadata: dict[str, Any] = {
+            _FINAL_REPORT_CONTENT_METADATA_KEY: text,
+            "content_encoding": "utf-8",
+            "serialization": "canonical_json",
+            "source": "final_output",
+            "tenant_id": run.tenant_id,
+            "run_id": run.run_id,
+            "task_id": task.task_id,
+            "attempt_id": attempt.attempt_id,
+        }
+        if execution_status.verification_rounds:
+            artifact_metadata["verification_rounds"] = _journalable_value(
+                execution_status.verification_rounds
+            )
         artifact = Artifact(
             artifact_id=artifact_id,
             run_id=run.run_id,
@@ -1305,21 +1319,7 @@ class DirectExecutionService:
             producer="direct_execution_service",
             producer_kind=ProducerKind.SYSTEM,
             created_at=occurred_at,
-            metadata={
-                _FINAL_REPORT_CONTENT_METADATA_KEY: text,
-                "content_encoding": "utf-8",
-                "serialization": "canonical_json",
-                "source": "final_output",
-                "tenant_id": run.tenant_id,
-                "run_id": run.run_id,
-                "task_id": task.task_id,
-                "attempt_id": attempt.attempt_id,
-                **(
-                    {"verification_rounds": execution_status.verification_rounds}
-                    if execution_status.verification_rounds
-                    else {}
-                ),
-            },
+            metadata=artifact_metadata,
         )
         return _FinalReport(artifact=artifact, text=text)
 
@@ -3679,11 +3679,13 @@ class DirectExecutionService:
             execution_status.agent_results = plan_result.output
             execution_status.workers_used = plan_result.workers_used
             raw_verification = getattr(plan_result, "verification_results", None)
-            has_verification = isinstance(raw_verification, Mapping) and bool(
-                raw_verification
+            verified_map = (
+                dict(raw_verification)
+                if isinstance(raw_verification, Mapping) and raw_verification
+                else None
             )
-            if has_verification:
-                execution_status.verification_summary = dict(raw_verification)
+            if verified_map is not None:
+                execution_status.verification_summary = verified_map
                 raw_rounds = getattr(plan_result, "verification_rounds", ())
                 execution_status.verification_rounds = (
                     list(raw_rounds) if isinstance(raw_rounds, list) else []
@@ -3691,10 +3693,10 @@ class DirectExecutionService:
             if not plan_result.succeeded:
                 await self._fail_run_on_worker_outcomes(execution_status, plan_result)
                 return
-            if has_verification and isinstance(plan_result.output, dict):
+            if verified_map is not None and isinstance(plan_result.output, dict):
                 execution_status.final_output = {
                     **plan_result.output,
-                    "verification": dict(raw_verification),
+                    "verification": verified_map,
                 }
             else:
                 execution_status.final_output = plan_result.output

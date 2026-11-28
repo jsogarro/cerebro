@@ -1114,7 +1114,9 @@ class WorkflowLaunchService:
         worker_ids = (
             entry.worker_ids
             if entry.worker_ids
-            else tuple(f"worker-{idx}" for idx in range(1, len(policy.worker_types) + 1))
+            else tuple(
+                f"worker-{idx}" for idx in range(1, len(policy.worker_types) + 1)
+            )
         )
         workers = tuple(
             WorkerAssignment(

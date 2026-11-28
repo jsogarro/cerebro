@@ -13,6 +13,7 @@ from collections.abc import Collection, Iterable
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import lru_cache
+from typing import Any
 
 from src.ai_brain.integration.execution_plan_topology import schema_rejection_reason
 from src.ai_brain.router.routing_types import WorkflowShape
@@ -96,7 +97,9 @@ def _check_executable(entry: WorkflowCatalogEntry, registered: Collection[str]) 
         if len(entry.domains) != 1:
             raise WorkflowCatalogError(f"{label}: {mode.value} needs one domain")
         if len(policy.worker_types) != 1:
-            raise WorkflowCatalogError(f"{label}: {mode.value} takes exactly one worker")
+            raise WorkflowCatalogError(
+                f"{label}: {mode.value} takes exactly one worker"
+            )
     elif len(entry.domains) > 1:
         if mode not in {CollaborationMode.HIERARCHICAL, CollaborationMode.PARALLEL}:
             raise WorkflowCatalogError(
@@ -242,7 +245,7 @@ def test_only_workflow_entries() -> tuple[WorkflowCatalogEntry, ...]:
         max_attempts_per_task=1,
         task_timeout_seconds=120,
     )
-    input_schema = {
+    input_schema: dict[str, Any] = {
         "type": "object",
         "properties": {"objective": {"type": "string", "minLength": 1}},
         "required": ["objective"],

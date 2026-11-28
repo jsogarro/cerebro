@@ -22,8 +22,7 @@ def resolve_multi_domain_merge_config() -> tuple[str, int]:
     char_limit = int(settings.MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT)
     if char_limit < 1:
         raise ValueError(
-            "MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT must be >= 1; "
-            f"got {char_limit}"
+            f"MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT must be >= 1; got {char_limit}"
         )
     return strategy, char_limit
 

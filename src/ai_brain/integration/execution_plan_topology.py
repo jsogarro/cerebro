@@ -27,8 +27,8 @@ from src.agents.llm_worker_base import (
 from src.agents.models import AgentResult, AgentTask
 from src.agents.supervisors.verification_loop import (
     MAX_VERIFICATION_REVISION_ROUNDS,
+    VerificationLoop,
     extract_verifiable_text,
-    run_verification_loop,
 )
 from src.agents.tools.mediation import WORKER_SCOPE_CONTEXT_KEY
 from src.core.budget import (
@@ -529,7 +529,9 @@ class ExecutionPlanTopologyExecutor:
             def _apply_feedback(
                 current_task: AgentTask, feedback_text: str, round_num: int
             ) -> AgentTask:
-                base_query = str(current_task.input_data.get("query") or worker.objective)
+                base_query = str(
+                    current_task.input_data.get("query") or worker.objective
+                )
                 return replace(
                     current_task,
                     input_data={
@@ -539,15 +541,22 @@ class ExecutionPlanTopologyExecutor:
                     },
                 )
 
-            final_result, verification_record = await run_verification_loop(
+            def _extract_result_text(res: AgentResult) -> str:
+                return extract_verifiable_text(res.output)
+
+            def _should_verify_result(res: AgentResult) -> bool:
+                return classify_worker_result(worker, res).succeeded
+
+            final_result, verification_record = await VerificationLoop[
+                AgentTask, AgentResult
+            ](max_rounds=MAX_VERIFICATION_REVISION_ROUNDS).run(
                 worker_label=str(worker.worker_type),
                 initial_payload=worker_task,
                 run_worker=_run_round,
-                extract_content=lambda res: extract_verifiable_text(res.output),
+                extract_content=_extract_result_text,
                 run_verifier=_verify_round,
                 apply_feedback=_apply_feedback,
-                should_verify=lambda res: classify_worker_result(worker, res).succeeded,
-                max_rounds=MAX_VERIFICATION_REVISION_ROUNDS,
+                should_verify=_should_verify_result,
             )
             verification_results[worker_id] = verification_record
             return final_result

@@ -28,13 +28,6 @@ from src.core.telemetry import count_tokens_capped, telemetry_enabled
 from src.core.types import SupervisionStatsDict
 from src.qa.mast import MASTLabeler, format_mast_labels_for_metadata
 
-from .refinement_prompts import render_refinement_round_prompt
-from .verification_loop import (
-    MAX_VERIFICATION_REVISION_ROUNDS,
-    extract_issues_from_report,
-    parse_verdict,
-    run_verification_loop,
-)
 from ..base import BaseAgent
 from ..communication.communication_protocol import (
     CommunicationProtocol,
@@ -46,6 +39,17 @@ from ..communication.talkhier_message import (
     TalkHierMessage,
 )
 from ..models import AgentResult, AgentTask
+from .refinement_prompts import render_refinement_round_prompt
+from .verification_loop import (
+    MAX_VERIFICATION_REVISION_ROUNDS as MAX_VERIFICATION_REVISION_ROUNDS,
+)
+from .verification_loop import (
+    extract_issues_from_report,
+    run_verification_loop,
+)
+from .verification_loop import (
+    parse_verdict as parse_verdict,
+)
 
 logger = get_logger()
 
@@ -674,9 +678,9 @@ class BaseSupervisor(BaseAgent, ABC):
         ]
         results = await self.execute_workers_parallel(worker_specs, supervision_mode)
         return [
-            results[worker_type]
+            msg
             for worker_type in target_workers
-            if results.get(worker_type) is not None
+            if (msg := results.get(worker_type)) is not None
         ]
 
     async def coordinate_refinement_round(

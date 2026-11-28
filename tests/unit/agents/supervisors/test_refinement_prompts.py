@@ -81,7 +81,9 @@ async def test_coordinate_refinement_round_uses_core_prompt_registry_without_pro
     assert len(updated.phase_history) == 1
 
 
-def test_refinement_prompt_registry_redacts_secrets_and_blocks_format_injection() -> None:
+def test_refinement_prompt_registry_redacts_secrets_and_blocks_format_injection() -> (
+    None
+):
     from src.agents.supervisors.refinement_prompts import (
         REFINEMENT_ROUND_PROMPT_ID,
         REFINEMENT_ROUND_PROMPT_VERSION,

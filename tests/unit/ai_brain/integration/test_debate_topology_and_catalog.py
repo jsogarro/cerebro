@@ -279,9 +279,9 @@ def test_production_catalog_is_unchanged_and_test_only_catalog_exposes_variants(
     assert [e.workflow.workflow_definition_id for e in prod_entries] == [
         DEFAULT_RESEARCH_WORKFLOW_ID
     ]
-    assert [e.workflow.workflow_definition_id for e in get_workflow_catalog().enabled()] == [
-        DEFAULT_RESEARCH_WORKFLOW_ID
-    ]
+    assert [
+        e.workflow.workflow_definition_id for e in get_workflow_catalog().enabled()
+    ] == [DEFAULT_RESEARCH_WORKFLOW_ID]
 
     test_catalog = get_test_workflow_catalog()
     ids = {e.workflow.workflow_definition_id for e in test_catalog.enabled()}

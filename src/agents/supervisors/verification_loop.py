@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Awaitable, Callable
-from typing import Any, TypeVar
+from typing import Any, Generic, TypeVar
 
 from structlog import get_logger
 
@@ -61,10 +61,7 @@ def extract_issues_from_report(report: str) -> list[str]:
 def build_revision_feedback_block(report: str, round_num: int) -> str:
     """Wrap verifier feedback in HTML-escaped delimiters with anti-injection notice."""
     raw_feedback = (
-        str(report)
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
+        str(report).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     )
     return f"""
 
@@ -99,7 +96,7 @@ async def run_verification_loop(
     *,
     worker_label: str,
     initial_payload: PayloadT,
-    run_worker: Callable[[PayloadT, int], Awaitable[ResponseT | None]],
+    run_worker: Callable[[PayloadT, int], Awaitable[Any]],
     extract_content: Callable[[ResponseT], str],
     run_verifier: Callable[[ResponseT, str, int], Awaitable[dict[str, Any]]],
     apply_feedback: Callable[[PayloadT, str, int], PayloadT],
@@ -186,7 +183,7 @@ async def run_verification_loop(
                 previous_content=previous_content,
             )
             mast_metadata = format_mast_labels_for_metadata(mast_result)
-        except Exception as e:
+        except (ValueError, TypeError, KeyError, AttributeError, RuntimeError) as e:
             logger.error(
                 "mast_loop_labeling_failed",
                 worker_type=worker_label,
@@ -253,8 +250,38 @@ async def run_verification_loop(
     return worker_response, verification_result
 
 
+class VerificationLoop(Generic[PayloadT, ResponseT]):
+    """Typed runner for the shared bounded verification QA loop."""
+
+    def __init__(self, *, max_rounds: int = MAX_VERIFICATION_REVISION_ROUNDS) -> None:
+        self._max_rounds = max_rounds
+
+    async def run(
+        self,
+        *,
+        worker_label: str,
+        initial_payload: PayloadT,
+        run_worker: Callable[[PayloadT, int], Awaitable[ResponseT | None]],
+        extract_content: Callable[[ResponseT], str],
+        run_verifier: Callable[[ResponseT, str, int], Awaitable[dict[str, Any]]],
+        apply_feedback: Callable[[PayloadT, str, int], PayloadT],
+        should_verify: Callable[[ResponseT], bool] | None = None,
+    ) -> tuple[ResponseT | None, dict[str, Any]]:
+        return await run_verification_loop(
+            worker_label=worker_label,
+            initial_payload=initial_payload,
+            run_worker=run_worker,
+            extract_content=extract_content,
+            run_verifier=run_verifier,
+            apply_feedback=apply_feedback,
+            should_verify=should_verify,
+            max_rounds=self._max_rounds,
+        )
+
+
 __all__ = [
     "MAX_VERIFICATION_REVISION_ROUNDS",
+    "VerificationLoop",
     "build_revision_feedback_block",
     "extract_issues_from_report",
     "extract_verifiable_text",

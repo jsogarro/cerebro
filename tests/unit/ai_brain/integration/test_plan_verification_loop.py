@@ -194,7 +194,10 @@ async def test_plan_verification_loop_sends_revision_feedback_on_revise_then_pas
     assert '<REVISION_FEEDBACK round="1" source="verifier">' in worker_prompts[1]
     assert "&lt;claim&gt;" in worker_prompts[1]
     assert "</REVISION_FEEDBACK>" in worker_prompts[1]
-    assert result.output["worker-1"]["content"] == "Revised draft with supporting citation."
+    assert (
+        result.output["worker-1"]["content"]
+        == "Revised draft with supporting citation."
+    )
     assert result.verification_results["worker-1"]["verdict"] == "pass"
     assert result.verification_results["worker-1"]["rounds"] == 2
     assert [r["verdict"] for r in result.verification_rounds] == ["revise", "pass"]
@@ -273,8 +276,20 @@ async def test_direct_execution_records_verifier_rounds_and_retires_fast_path_pr
             "mast_labels": [],
             "mast_confidence": 0.0,
             "revision_history": [
-                {"round": 1, "verdict": "revise", "issues": ["1. Gap"], "mast_labels": [], "mast_confidence": 0.0},
-                {"round": 2, "verdict": "pass", "issues": [], "mast_labels": [], "mast_confidence": 0.0},
+                {
+                    "round": 1,
+                    "verdict": "revise",
+                    "issues": ["1. Gap"],
+                    "mast_labels": [],
+                    "mast_confidence": 0.0,
+                },
+                {
+                    "round": 2,
+                    "verdict": "pass",
+                    "issues": [],
+                    "mast_labels": [],
+                    "mast_confidence": 0.0,
+                },
             ],
         }
     }
@@ -342,7 +357,9 @@ async def test_direct_execution_records_verifier_rounds_and_retires_fast_path_pr
     )
     await asyncio.gather(*service._background_tasks)
 
-    status = await service.get_execution_status(execution_id, organization_id="tenant-1")
+    status = await service.get_execution_status(
+        execution_id, organization_id="tenant-1"
+    )
     assert status is not None
     assert status.status == "completed"
     assert len(status.verification_rounds) == 2

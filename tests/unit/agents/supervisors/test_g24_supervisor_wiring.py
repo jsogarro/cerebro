@@ -227,8 +227,14 @@ def test_research_supervisor_refinement_guard_continues_when_below_threshold_the
         refinement_round=2,
         consensus_score=0.60,
     )
-    assert supervisor._should_continue_refinement({"supervision_state": state}) == "continue"
+    assert (
+        supervisor._should_continue_refinement({"supervision_state": state})
+        == "continue"
+    )
 
     # Once the second round finishes (refinement_round=3 > max_refinement_rounds=2), stop.
     state.refinement_round = 3
-    assert supervisor._should_continue_refinement({"supervision_state": state}) == "complete"
+    assert (
+        supervisor._should_continue_refinement({"supervision_state": state})
+        == "complete"
+    )
