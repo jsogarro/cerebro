@@ -1244,6 +1244,12 @@ class LLMWorkerAgentBase(BaseAgent):
 
         prompt = self._build_prompt(query, task)
 
+        # Propagate TalkHier/supervisor background when the worker prompt did not
+        # already inline it.
+        background = str(task.input_data.get("background") or "").strip()
+        if background and background not in prompt:
+            prompt += f"\n\nBackground context:\n{background}"
+
         # Append procedural memory context if available (feature-flagged)
         procedural_context = await self._get_procedural_context(task)
         if procedural_context:

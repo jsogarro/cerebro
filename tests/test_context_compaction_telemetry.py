@@ -598,19 +598,7 @@ class TestRefinementRoundMeasuresFreshResponses:
 
             return FakeScore()
 
-        # Patch out prompt manager (raises on missing config in test env)
-        from unittest.mock import AsyncMock
-
-        fake_pm = AsyncMock()
-        fake_pm.get_prompt = AsyncMock(return_value="refinement prompt text")
-
-        async def fake_get_pm():
-            return fake_pm
-
         with (
-            patch(
-                "src.agents.supervisors.base_supervisor.get_prompt_manager", fake_get_pm
-            ),
             patch.object(supervisor, "broadcast_to_workers", fake_broadcast),
             patch.object(
                 supervisor.communication_protocol.consensus_builder,

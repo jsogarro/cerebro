@@ -12,6 +12,7 @@ Key Features:
 - Integration with MASR routing decisions
 """
 
+import contextvars
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -42,6 +43,12 @@ from ..communication.talkhier_message import (
 from ..models import AgentResult, AgentTask
 
 logger = get_logger()
+
+# Request-scoped ConstraintRegistry; kept in a ContextVar rather than on ``self``
+# so concurrent requests sharing a supervisor instance never leak constraints.
+_ACTIVE_CONSTRAINT_REGISTRY: contextvars.ContextVar[ConstraintRegistry | None] = (
+    contextvars.ContextVar("active_constraint_registry", default=None)
+)
 
 _VERDICT_RE = re.compile(
     r"^[\s>#*_`-]*verdict[\s*_`]*[:=][\s*_`]*([a-z]+)", re.IGNORECASE | re.MULTILINE
@@ -336,12 +343,7 @@ class BaseSupervisor(BaseAgent, ABC):
                 context=task.input_data,
             )
 
-            # Extract constraints before any compaction point (STUB for PR2).
-            # Registry is request-local — MUST NOT be stored on self; supervisors
-            # are shared across concurrent requests (cross-request leakage).
-            # inject() wiring lands in PR3.
-            # self.config is a dict[str,Any] at runtime (BaseAgent); read the flag
-            # from the global Settings object, exactly as the telemetry path does.
+            constraint_token: contextvars.Token[ConstraintRegistry | None] | None = None
             try:
                 from src.core.config import (
                     get_settings,  # inline — avoids circular import
@@ -349,23 +351,26 @@ class BaseSupervisor(BaseAgent, ABC):
 
                 _cs = get_settings()
                 if _cs.ENABLE_CONSTRAINT_PINNING:
-                    # CONSTRAINT_TYPES validator always returns list[str]; cast to
-                    # satisfy mypy (field annotation is str | list[str] for env parsing).
                     _ctypes: list[str] | None = (
                         _cs.CONSTRAINT_TYPES
                         if isinstance(_cs.CONSTRAINT_TYPES, list)
                         else None
                     )
-                    constraint_registry = ConstraintRegistry(
+                    extracted_registry = ConstraintRegistry(
                         enabled=True,
                         constraint_types=_ctypes,
                     )
-                    # Extract from original query.
-                    # TODO: Read source_type from TalkHierMessage when security branch lands.
-                    extraction_result = constraint_registry.extract(
+                    extraction_result = extracted_registry.extract(
                         context=state.original_query,
                         source_type="USER_INPUT",
                     )
+                    if extraction_result.total_extracted > 0:
+                        constraint_token = _ACTIVE_CONSTRAINT_REGISTRY.set(
+                            extracted_registry
+                        )
+                        state.supervision_metadata["pinned_constraints_count"] = (
+                            extraction_result.total_extracted
+                        )
                     logger.info(
                         "constraints_extracted_before_compaction",
                         task_id=task.id,
@@ -380,7 +385,11 @@ class BaseSupervisor(BaseAgent, ABC):
                 )
 
             # Execute LangGraph workflow
-            final_state = await self._execute_supervision_workflow(state, task)
+            try:
+                final_state = await self._execute_supervision_workflow(state, task)
+            finally:
+                if constraint_token is not None:
+                    _ACTIVE_CONSTRAINT_REGISTRY.reset(constraint_token)
 
             result = await self._build_supervision_result(final_state, task, start_time)
 
@@ -627,6 +636,17 @@ class BaseSupervisor(BaseAgent, ABC):
         else:
             talkhier_content = content
 
+        active_registry = _ACTIVE_CONSTRAINT_REGISTRY.get()
+        if active_registry is not None and active_registry.enabled:
+            injected = active_registry.inject(talkhier_content.content)
+            if injected != talkhier_content.content:
+                talkhier_content = TalkHierContent(
+                    content=injected,
+                    background=talkhier_content.background,
+                    intermediate_outputs=talkhier_content.intermediate_outputs,
+                    confidence_score=talkhier_content.confidence_score,
+                )
+
         message = TalkHierMessage(
             from_agent=self.get_agent_type(),
             to_agent=target_worker,
@@ -659,22 +679,21 @@ class BaseSupervisor(BaseAgent, ABC):
         message_type: MessageType,
         content: TalkHierContent | str,
         worker_subset: list[str] | None = None,
+        supervision_mode: SupervisionMode = SupervisionMode.PARALLEL,
     ) -> list[TalkHierMessage]:
-        """Broadcast message to all or subset of workers."""
+        """Broadcast message to all or subset of workers via execute_workers_parallel."""
         target_workers = worker_subset or list(self.active_workers.keys())
-        responses = []
-
-        # Send to each worker
-        for worker_type in target_workers:
-            response = await self.send_talkhier_message(
-                worker_type,
-                message_type,
-                content,
-            )
-            if response:
-                responses.append(response)
-
-        return responses
+        worker_specs: list[
+            tuple[str, MessageType, TalkHierContent | str, dict[str, Any] | None]
+        ] = [
+            (worker_type, message_type, content, None) for worker_type in target_workers
+        ]
+        results = await self.execute_workers_parallel(worker_specs, supervision_mode)
+        return [
+            results[worker_type]
+            for worker_type in target_workers
+            if results.get(worker_type) is not None
+        ]
 
     async def coordinate_refinement_round(
         self,

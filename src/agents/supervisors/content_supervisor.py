@@ -222,6 +222,20 @@ class ContentSupervisor(BaseSupervisor):
             }
         }
 
+        if "content_planning" in self.active_workers:
+            plan_message = TalkHierContent(
+                content=f"Create content plan for: {content_query}",
+                background=(
+                    f"Format: {self.content_format}; audience: {self.target_audience}"
+                ),
+                intermediate_outputs=state.worker_tasks["content_planning"],
+            )
+            response = await self._send_worker_verified(
+                "content_planning", MessageType.SUPERVISOR_ASSIGNMENT, plan_message
+            )
+            if response:
+                state.worker_results["content_planning"] = response.talkhier_content
+
         langgraph_state["supervision_state"] = state
         return langgraph_state
 
@@ -235,13 +249,16 @@ class ContentSupervisor(BaseSupervisor):
 
         # Execute drafting via TalkHier message
         if "drafting" in self.active_workers:
+            plan_result = state.worker_results.get("content_planning")
+            if hasattr(plan_result, "content"):
+                plan_background = str(plan_result.content)
+            elif isinstance(plan_result, dict):
+                plan_background = str(plan_result.get("content", ""))
+            else:
+                plan_background = ""
             message_content = TalkHierContent(
                 content=f"Create content draft for: {state.original_query}",
-                background=state.worker_results.get("content_planning", {}).get(
-                    "content", ""
-                )
-                if "content_planning" in state.worker_results
-                else "",
+                background=plan_background,
                 intermediate_outputs=state.context,
             )
             response = await self._send_worker_verified(
