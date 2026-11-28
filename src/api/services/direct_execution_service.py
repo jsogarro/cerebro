@@ -83,6 +83,10 @@ from src.repositories.run_lifecycle_repository import (
     RunLifecycleRepository,
     StaleFenceError,
 )
+from src.services.grammar_check import (
+    PATH_A_GRAMMAR_TIMEOUT_S,
+    summarize_plan_grammar,
+)
 from src.services.model_invocation import (
     MODEL_INVOCATION_CONTEXT_KEY,
     ModelInvocationContext,
@@ -3741,6 +3745,11 @@ class DirectExecutionService:
                 }
             else:
                 execution_status.final_output = plan_result.output
+            # Record-only grammar summary computed once before commit so
+            # ambiguous-commit reconciliation compares an identical payload.
+            grammar_summary = await summarize_plan_grammar(
+                plan_result.output, timeout_s=PATH_A_GRAMMAR_TIMEOUT_S
+            )
             outcome = await self._persist_transition(
                 execution_status,
                 run_target=RunStatus.SUCCEEDED,
@@ -3748,7 +3757,9 @@ class DirectExecutionService:
                 attempt_target=AttemptStatus.SUCCEEDED,
                 event_type="run.succeeded",
                 payload=self._terminal_payload(
-                    execution_status, workers_used=execution_status.workers_used
+                    execution_status,
+                    workers_used=execution_status.workers_used,
+                    grammar=grammar_summary,
                 ),
             )
             if outcome is DurableWriteOutcome.RECORDED:

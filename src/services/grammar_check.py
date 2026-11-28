@@ -13,7 +13,7 @@ import json
 import re
 import time
 from bisect import bisect_right
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -832,3 +832,141 @@ def apply_patches(
     if protected_span_texts(updated) != before_protected:
         return text, False
     return updated, True
+
+
+PATH_A_GRAMMAR_TIMEOUT_S = 15.0
+_MAX_SUMMARY_OUTPUTS = 32
+
+
+def _extract_plan_content_strings(
+    plan_output: Mapping[str, Any] | None,
+) -> list[tuple[str, str]]:
+    """Extract deterministic ``(output_key, text)`` pairs from plan outputs."""
+    if not isinstance(plan_output, Mapping):
+        return []
+    extracted: list[tuple[str, str]] = []
+    for key in sorted(plan_output, key=str):
+        value = plan_output[key]
+        if isinstance(value, str) and value.strip():
+            extracted.append((str(key), value))
+        elif isinstance(value, Mapping):
+            content = value.get("content")
+            if isinstance(content, str) and content.strip():
+                extracted.append((str(key), content))
+    return extracted
+
+
+def _summary_payload(
+    *,
+    status: Literal["checked", "not_checked", "disabled"],
+    reason: str | None = None,
+    engine_version: str | None = None,
+    checked_outputs: int = 0,
+    major: int = 0,
+    minor: int = 0,
+    by_output: dict[str, dict[str, int]] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "status": status,
+        "reason": reason,
+        "engine": ENGINE_NAME,
+        "engine_version": engine_version,
+        "checked_outputs": checked_outputs,
+        "major": major,
+        "minor": minor,
+        "findings_count": major + minor,
+    }
+    if by_output is not None:
+        payload["by_output"] = by_output
+    return payload
+
+
+async def summarize_plan_grammar(
+    plan_output: Mapping[str, Any] | None,
+    *,
+    timeout_s: float = PATH_A_GRAMMAR_TIMEOUT_S,
+    language: str = "en-US",
+) -> dict[str, Any]:
+    """Record-only grammar summary over Path A worker outputs; never raises."""
+    if not settings.GRAMMAR_CHECK_URL.strip():
+        return _summary_payload(status="disabled")
+
+    items = _extract_plan_content_strings(plan_output)
+    if not items:
+        return _summary_payload(status="checked", by_output={})
+
+    deadline = time.monotonic() + timeout_s
+    engine_version: str | None = None
+    major = 0
+    minor = 0
+    checked_outputs = 0
+    by_output: dict[str, dict[str, int]] = {}
+
+    for key, text in items[:_MAX_SUMMARY_OUTPUTS]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _summary_payload(
+                status="not_checked",
+                reason="timeout",
+                engine_version=engine_version,
+                checked_outputs=checked_outputs,
+                major=major,
+                minor=minor,
+            )
+        try:
+            result = await check_text(
+                text,
+                annotate_markdown,
+                language,
+                timeout_s=remaining,
+            )
+        except (
+            httpx.HTTPError,
+            httpx.InvalidURL,
+            TimeoutError,
+            OSError,
+            RuntimeError,
+            ValueError,
+        ):
+            return _summary_payload(
+                status="not_checked",
+                reason="unavailable",
+                engine_version=engine_version,
+                checked_outputs=checked_outputs,
+                major=major,
+                minor=minor,
+            )
+
+        if result.status == "disabled":
+            return _summary_payload(status="disabled")
+        if result.status != "checked":
+            return _summary_payload(
+                status="not_checked",
+                reason=result.reason or "unavailable",
+                engine_version=engine_version or result.engine_version,
+                checked_outputs=checked_outputs,
+                major=major,
+                minor=minor,
+            )
+
+        if result.engine_version is not None:
+            engine_version = result.engine_version
+        out_major = sum(1 for f in result.findings if f.severity == "major")
+        out_minor = len(result.findings) - out_major
+        major += out_major
+        minor += out_minor
+        checked_outputs += 1
+        by_output[key] = {
+            "major": out_major,
+            "minor": out_minor,
+            "checked_chars": result.checked_chars,
+        }
+
+    return _summary_payload(
+        status="checked",
+        engine_version=engine_version,
+        checked_outputs=checked_outputs,
+        major=major,
+        minor=minor,
+        by_output=by_output,
+    )
