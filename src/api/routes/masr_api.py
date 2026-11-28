@@ -156,6 +156,7 @@ async def get_routing_decision(
 async def estimate_cost(
     request: CostEstimationRequest,
     routing_service: MASRServiceDependency,
+    token: Annotated[TokenPayload, Depends(get_current_token)],
 ) -> CostEstimationResponse:
     """
     Estimate execution cost with breakdown.
@@ -168,7 +169,9 @@ async def estimate_cost(
     - Optimization recommendations
     """
     try:
-        return await routing_service.estimate_cost(request)
+        return await routing_service.estimate_cost(
+            request, organization_id=token.organization_id
+        )
     except HTTPException:
         raise
     except Exception as e:
@@ -193,6 +196,7 @@ async def estimate_cost(
 async def evaluate_strategies(
     request: StrategyEvaluationRequest,
     routing_service: MASRServiceDependency,
+    token: Annotated[TokenPayload, Depends(get_current_token)],
 ) -> StrategyEvaluationResponse:
     """
     Evaluate and compare routing strategies.
@@ -204,7 +208,9 @@ async def evaluate_strategies(
     - Custom weight preferences
     """
     try:
-        return await routing_service.evaluate_strategies(request)
+        return await routing_service.evaluate_strategies(
+            request, organization_id=token.organization_id
+        )
     except HTTPException:
         raise
     except Exception as e:
@@ -229,6 +235,7 @@ async def evaluate_strategies(
 async def analyze_complexity(
     request: ComplexityAnalysisRequest,
     routing_service: MASRServiceDependency,
+    token: Annotated[TokenPayload, Depends(get_current_token)],
 ) -> ComplexityAnalysisResponse:
     """
     Analyze query complexity with features.
@@ -240,7 +247,9 @@ async def analyze_complexity(
     - Routing recommendations
     """
     try:
-        return await routing_service.analyze_complexity(request)
+        return await routing_service.analyze_complexity(
+            request, organization_id=token.organization_id
+        )
     except HTTPException:
         raise
     except Exception as e:

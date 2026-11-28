@@ -282,9 +282,7 @@ class EpisodicMemoryManager:
             )
 
     @staticmethod
-    async def _apply_tenant_context(
-        session: Any, organization_id: str | None
-    ) -> None:
+    async def _apply_tenant_context(session: Any, organization_id: str | None) -> None:
         """Set transaction-local PostgreSQL RLS tenant context when on Postgres."""
         if not organization_id:
             return
@@ -325,9 +323,7 @@ class EpisodicMemoryManager:
                 logger.info("Episodic memory initialized with database")
 
             except _DB_INIT_ERRORS as e:
-                logger.error(
-                    f"Failed to initialize database for episodic memory: {e}"
-                )
+                logger.error(f"Failed to initialize database for episodic memory: {e}")
                 self.engine = None
                 self.session_factory = None
 

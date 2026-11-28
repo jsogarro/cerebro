@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.ai_brain.memory.multi_tier_memory import MultiTierMemorySystem
 from src.ai_brain.memory.qdrant_http import MemoryStoreUnavailableError
@@ -41,6 +41,8 @@ class MemoryListResponse(BaseModel):
 
 class MemoryCreateRequest(BaseModel):
     """Request body for creating a tenant-scoped memory entry."""
+
+    model_config = ConfigDict(extra="forbid")
 
     tier: MemoryTierLiteral = "semantic"
     content: str = Field(min_length=1, max_length=20_000)

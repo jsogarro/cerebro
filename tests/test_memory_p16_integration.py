@@ -1102,3 +1102,506 @@ def test_app_lifespan_constructs_and_tears_down_memory_system() -> None:
 
     assert not hasattr(app.state, "memory_system")
     assert LLMWorkerAgentBase.procedural_memory is None
+
+
+# ---------------------------------------------------------------------------
+# 6. F3-F5, F7-F9, F11, F13 regression & effect tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_episodic_db_sql_org_scoping_session_purge_and_fail_closed_gdpr(
+    tmp_path: Path,
+) -> None:
+    """F3: SQL-level org scoping, episodic_sessions purge, and fail-closed GDPR."""
+    from sqlalchemy import text
+
+    from src.ai_brain.memory.qdrant_http import MemoryStoreUnavailableError
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'episodic_f3.db'}"
+    key = Fernet.generate_key().decode()
+    mgr = EpisodicMemoryManager({"database_url": db_url, "encryption_key": key})
+    await mgr.initialize()
+    assert mgr.engine is not None
+
+    await mgr.store_episode(
+        Episode(
+            id="ep-org-a",
+            session_id="sess-a",
+            organization_id="org-a",
+            user_id="user-1",
+            domain="research",
+            event_data={"content": "tenant A note"},
+        )
+    )
+    await mgr.store_episode(
+        Episode(
+            id="ep-org-b",
+            session_id="sess-b",
+            organization_id="org-b",
+            user_id="user-1",
+            domain="research",
+            event_data={"content": "tenant B note"},
+        )
+    )
+    async with mgr.session_factory() as session:
+        await session.execute(
+            text(
+                "INSERT INTO episodic_sessions (session_id, organization_id, user_id, start_time) "
+                "VALUES ('sess-a', 'org-a', 'user-1', :ts), ('sess-b', 'org-b', 'user-1', :ts)"
+            ),
+            {"ts": datetime.now()},
+        )
+        await session.commit()
+
+    # Org A sees only its own episode; GDPR delete removes BOTH event and session for org-a only
+    a_rows = await mgr.retrieve_episodes(
+        EpisodeQuery(organization_id="org-a", domain="research")
+    )
+    assert [r.id for r in a_rows] == ["ep-org-a"]
+
+    deleted = await mgr.delete_by_user_id("user-1", organization_id="org-a")
+    assert deleted == 2  # 1 episodic_event + 1 episodic_session
+
+    async with mgr.session_factory() as session:
+        remaining_sessions = (
+            (await session.execute(text("SELECT session_id FROM episodic_sessions")))
+            .scalars()
+            .all()
+        )
+    assert remaining_sessions == ["sess-b"]
+
+    b_rows = await mgr.retrieve_episodes(EpisodeQuery(organization_id="org-b"))
+    assert [r.id for r in b_rows] == ["ep-org-b"]
+
+    await mgr.close()
+
+    # Fail closed on GDPR erasure when database_url is configured but engine is unavailable
+    broken = EpisodicMemoryManager({"database_url": "postgresql+asyncpg://bad/db"})
+    broken.engine = None
+    broken.session_factory = None
+    with pytest.raises(MemoryStoreUnavailableError):
+        await broken.delete_by_user_id("user-1", organization_id="org-a")
+
+
+@pytest.mark.asyncio
+async def test_f4_fail_closed_missing_org_cache_isolation_and_working_key_scoping(
+    tmp_path: Path,
+) -> None:
+    """F4: Missing org fails closed, RoutingCache keys by org, working memory scopes keys."""
+    from src.ai_brain.memory.working_memory import ConversationContext
+    from src.ai_brain.router.routing_cache import RoutingCacheManager
+
+    # 1. Worker procedural context ignores client input_data.organization_id and fails closed without task.context org
+    proc_mem = ProceduralMemoryManager({"storage_path": str(tmp_path / "f4_p.json")})
+    await proc_mem.store_procedure(
+        Procedure(
+            name="OrgA Secret Procedure",
+            procedure_type=ProcedureType.STRATEGY,
+            organization_id="org-a",
+            domain="research",
+            agent_type="test_worker",
+            usage_count=10,
+            success_count=10,
+            confidence=0.95,
+        )
+    )
+    worker = LLMWorkerAgentBase()
+    worker.agent_type = "test_worker"
+    worker.procedural_memory = proc_mem
+
+    forged_task = AgentTask(
+        id="t-forged",
+        agent_type="test_worker",
+        priority=1,
+        input_data={
+            "query": "q",
+            "domains": ["research"],
+            "organization_id": "org-a",
+        },
+        context={},
+    )
+    with patch("src.core.config.settings") as mock_settings:
+        mock_settings.MEMORY_INFORMED_ROUTING_ENABLED = True
+        mock_settings.MEMORY_PROMPT_MAX_PROCEDURES = 3
+        assert await worker._get_procedural_context(forged_task) is None
+
+    # 2. MASRouter._get_episodic_routing_prior fails closed when context omits organization_id
+    episodic = EpisodicMemoryManager({})
+    await episodic.store_episode(
+        Episode(
+            session_id="s-org-a",
+            organization_id="org-a",
+            domain="research",
+            event_type=EventType.DECISION_MADE,
+            event_data={"worker_count": 6, "domain": "research"},
+            timestamp=datetime.now(),
+            quality_score=0.99,
+        )
+    )
+    router = create_masr_router(
+        _test_settings(MEMORY_INFORMED_ROUTING_ENABLED=True),
+        episodic_memory=episodic,
+        procedural_memory=proc_mem,
+    )
+    analysis = ComplexityAnalysis(
+        score=0.6,
+        level=ComplexityLevel.MODERATE,
+        factors=ComplexityFactors(),
+        domains=["research"],
+        subtask_count=2,
+        uncertainty=0.2,
+        reasoning_types=["analytical"],
+        recommended_agents={"research": 1},
+        estimated_tokens=1000,
+    )
+    assert await router._get_episodic_routing_prior(analysis, "q", context={}) is None
+    assert (
+        await router._get_episodic_routing_prior(
+            analysis, "q", context={"organization_id": "org-a"}
+        )
+        == 6
+    )
+
+    # 3. RoutingCacheManager includes organization_id in cache key
+    cache = RoutingCacheManager(enabled=True)
+    key_a = cache._generate_cache_key("same query", {"organization_id": "org-a"})
+    key_b = cache._generate_cache_key("same query", {"organization_id": "org-b"})
+    assert key_a != key_b
+
+    # 4. WorkingMemoryManager scopes conversation and agent-state keys per org (no overwrite)
+    wm = WorkingMemoryManager({})
+    wm.redis_client = None
+    assert await wm.store_conversation_context(
+        ConversationContext(
+            session_id="shared-session",
+            organization_id="org-a",
+            messages=[{"text": "tenant A secret"}],
+        )
+    )
+    assert await wm.store_conversation_context(
+        ConversationContext(
+            session_id="shared-session",
+            organization_id="org-b",
+            messages=[{"text": "tenant B secret"}],
+        )
+    )
+    conv_a = await wm.retrieve_conversation_context(
+        "shared-session", organization_id="org-a"
+    )
+    conv_b = await wm.retrieve_conversation_context(
+        "shared-session", organization_id="org-b"
+    )
+    assert conv_a is not None and conv_a.messages[0]["text"] == "tenant A secret"
+    assert conv_b is not None and conv_b.messages[0]["text"] == "tenant B secret"
+
+    assert await wm.store_agent_state(
+        "agent-1", {"secret": "a"}, "sess-1", organization_id="org-a"
+    )
+    assert await wm.store_agent_state(
+        "agent-1", {"secret": "b"}, "sess-1", organization_id="org-b"
+    )
+    assert await wm.retrieve_agent_state(
+        "agent-1", "sess-1", organization_id="org-a"
+    ) == {"secret": "a"}
+    assert await wm.retrieve_agent_state(
+        "agent-1", "sess-1", organization_id="org-b"
+    ) == {"secret": "b"}
+
+
+@pytest.mark.asyncio
+async def test_f5_gdpr_503_sanitizes_backend_errors_and_handles_decrypt_errors(
+    tmp_path: Path,
+) -> None:
+    """F5: GDPR 503 returns sanitized codes (no raw str(exc)) and catches ValueError."""
+    from unittest.mock import AsyncMock
+
+    user_id = uuid4()
+    org_id = uuid4()
+    memory = MultiTierMemorySystem(
+        {
+            "semantic_memory": {
+                "vector_db_url": "http://secret-internal-qdrant.local:6333",
+                "embedding_dimension": 64,
+            },
+            "procedural_memory": {"storage_path": str(tmp_path / "f5_procs.json")},
+        }
+    )
+    memory.working_memory.redis_client = None
+    memory.semantic_memory.vector_client = None
+    memory.working_memory.delete_by_user_id = AsyncMock(  # type: ignore[method-assign]
+        side_effect=ValueError("invalid fernet token raw internal detail")
+    )
+
+    with pytest.raises(MemoryPurgeIncompleteError) as exc_info:
+        await memory.purge_user_data(str(user_id), organization_id=str(org_id))
+
+    assert exc_info.value.failed_stores["semantic_memory"] == "store_unavailable"
+    assert exc_info.value.failed_stores["working_memory"] == "erasure_failed"
+    for val in exc_info.value.failed_stores.values():
+        assert "secret-internal-qdrant" not in val
+        assert "fernet" not in val
+
+
+@pytest.mark.asyncio
+async def test_f7_and_f13_degraded_qdrant_redis_return_503_and_reject_extra_fields(
+    tmp_path: Path,
+) -> None:
+    """F7 & F13: Qdrant/Redis outages consistently return 503; extra fields return 422."""
+    from redis.exceptions import RedisError
+
+    qdrant = _FakeQdrantBackend(fail_all=True)
+    memory = MultiTierMemorySystem(
+        {
+            "semantic_memory": {
+                "vector_db_url": "http://qdrant.test:6333",
+                "embedding_dimension": 64,
+            },
+            "procedural_memory": {"storage_path": str(tmp_path / "f7_procs.json")},
+        }
+    )
+    memory.working_memory.redis_client = None
+    qclient = qdrant.make_client()
+    memory.semantic_memory.vector_client = qclient
+
+    app = FastAPI()
+    app.include_router(memory_routes.router, prefix="/api/v1")
+    app.state.memory_system = memory
+    app.dependency_overrides[get_tenant_context] = lambda: TenantContext(
+        user_id="u-1", organization_id="org-1"
+    )
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        # F13: forged top-level organization_id / user_id rejected with 422
+        forged = await client.post(
+            "/api/v1/memory",
+            json={
+                "tier": "procedural",
+                "content": "hello",
+                "organization_id": "org-other",
+            },
+        )
+        assert forged.status_code == 422
+
+        # F7: Qdrant outage -> 503 on list, search (?q=), create, get, AND delete (never 200 [] / 404 / 201)
+        assert (
+            await client.get("/api/v1/memory", params={"tier": "semantic"})
+        ).status_code == 503
+        assert (
+            await client.get("/api/v1/memory", params={"tier": "semantic", "q": "foo"})
+        ).status_code == 503
+        assert (
+            await client.post(
+                "/api/v1/memory", json={"tier": "semantic", "content": "note"}
+            )
+        ).status_code == 503
+        assert (
+            await client.get("/api/v1/memory/item-1", params={"tier": "semantic"})
+        ).status_code == 503
+        assert (
+            await client.delete("/api/v1/memory/item-1", params={"tier": "semantic"})
+        ).status_code == 503
+
+        # F7: Redis outage -> 503 on working list, get, delete (never 500 or 404)
+        class _BrokenRedis:
+            async def _fail(self, *args: Any, **kwargs: Any) -> Any:
+                raise RedisError("redis unreachable")
+
+            scan = get = setex = delete = _fail
+
+        memory.working_memory.redis_client = _BrokenRedis()
+        assert (
+            await client.get("/api/v1/memory", params={"tier": "working"})
+        ).status_code == 503
+        assert (
+            await client.get("/api/v1/memory/k1", params={"tier": "working"})
+        ).status_code == 503
+        assert (
+            await client.delete("/api/v1/memory/k1", params={"tier": "working"})
+        ).status_code == 503
+
+    await qclient.close()
+
+
+@pytest.mark.asyncio
+async def test_f8_runtime_effects_of_cross_tier_max_memory_mb_and_max_session_hours(
+    tmp_path: Path,
+) -> None:
+    """F8: MEMORY_ENABLE_CROSS_TIER, WORKING_MEMORY_MAX_MEMORY_MB, EPISODIC_MEMORY_MAX_SESSION_DURATION_HOURS."""
+    # 1. MEMORY_ENABLE_CROSS_TIER=False skips cross-tier fan-out
+    sys_single = MultiTierMemorySystem(
+        {
+            "enable_cross_tier": False,
+            "procedural_memory": {"storage_path": str(tmp_path / "f8_single.json")},
+        }
+    )
+    sys_single.working_memory.redis_client = None
+    await sys_single.episodic_memory.store_episode(
+        Episode(
+            session_id="s-1",
+            organization_id="org-1",
+            event_data={"content": "quantum alpha"},
+        )
+    )
+    await sys_single.semantic_memory.store_knowledge(
+        "quantum alpha knowledge",
+        organization_id="org-1",
+    )
+    recall_single = await sys_single.intelligent_recall(
+        "quantum alpha",
+        MemoryContext(session_id="s-1", organization_id="org-1"),
+    )
+    assert sys_single.cross_tier_retrievals == 0
+    assert recall_single.supporting_context["episodic_episodes"] == 0
+    assert recall_single.supporting_context["semantic_knowledge"] == 0
+
+    sys_multi = MultiTierMemorySystem(
+        {
+            "enable_cross_tier": True,
+            "procedural_memory": {"storage_path": str(tmp_path / "f8_multi.json")},
+        }
+    )
+    sys_multi.working_memory.redis_client = None
+    await sys_multi.episodic_memory.store_episode(
+        Episode(
+            session_id="s-1",
+            organization_id="org-1",
+            event_data={"content": "quantum alpha"},
+        )
+    )
+    recall_multi = await sys_multi.intelligent_recall(
+        "quantum alpha",
+        MemoryContext(session_id="s-1", organization_id="org-1"),
+    )
+    assert sys_multi.cross_tier_retrievals == 1
+    assert recall_multi.supporting_context["episodic_episodes"] == 1
+
+    # 2. WORKING_MEMORY_MAX_MEMORY_MB enforces byte budget (eviction + oversize rejection)
+    wm = WorkingMemoryManager({"max_memory_mb": 0.0005, "max_size": 1000})
+    wm.redis_client = None
+    assert await wm.store("k1", "x" * 200) is True
+    assert await wm.store("k2", "y" * 200) is True
+    assert await wm.store("k3", "z" * 200) is True
+    assert len(wm._memory_fallback) < 3
+    assert await wm.store("huge", "w" * 2000) is False
+
+    # 3. EPISODIC_MEMORY_MAX_SESSION_DURATION_HOURS clamps duration_ms & bounds session summary
+    ep_mgr = EpisodicMemoryManager({"max_session_duration_hours": 2})
+    ep_long = Episode(
+        id="ep-long",
+        session_id="sess-dur",
+        organization_id="org-1",
+        timestamp=datetime.now() - timedelta(hours=5),
+        duration_ms=10 * 3_600_000,
+    )
+    await ep_mgr.store_episode(ep_long)
+    stored = await ep_mgr.get_episode("ep-long", organization_id="org-1")
+    assert stored is not None
+    assert stored.duration_ms == 2 * 3_600_000
+
+    await ep_mgr.store_episode(
+        Episode(
+            id="ep-late",
+            session_id="sess-dur",
+            organization_id="org-1",
+            timestamp=datetime.now(),
+        )
+    )
+    summary = await ep_mgr.get_session_summary("sess-dur")
+    assert summary is not None
+    assert summary["session_expired"] is True
+    assert summary["event_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_f9_working_memory_uses_tenant_scoped_scan_not_keys() -> None:
+    """F9: WorkingMemoryManager uses SCAN with org prefix and never calls KEYS."""
+
+    class _ScanOnlyRedis:
+        def __init__(self) -> None:
+            self.data: dict[str, str] = {}
+            self.scan_patterns: list[str] = []
+
+        async def keys(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("Blocking Redis KEYS must never be called")
+
+        async def setex(self, key: str, _ttl: int, value: str) -> None:
+            self.data[key] = value
+
+        async def get(self, key: str) -> str | None:
+            return self.data.get(key)
+
+        async def delete(self, key: str) -> int:
+            return 1 if self.data.pop(key, None) is not None else 0
+
+        async def scan(
+            self, cursor: int = 0, match: str | None = None, count: int = 100
+        ) -> tuple[int, list[bytes]]:
+            import fnmatch
+
+            self.scan_patterns.append(match or "*")
+            matched = [
+                k.encode()
+                for k in self.data
+                if match is None or fnmatch.fnmatch(k, match)
+            ]
+            return 0, matched
+
+    redis_stub = _ScanOnlyRedis()
+    wm = WorkingMemoryManager({"key_prefix": "cerebro:working:"})
+    wm.redis_client = redis_stub  # type: ignore[assignment]
+
+    await wm.store("a1", {"content": "secret-a"}, organization_id="org-a", user_id="u1")
+    await wm.store("b1", {"content": "secret-b"}, organization_id="org-b", user_id="u1")
+
+    items_a = await wm.list_items(organization_id="org-a")
+    assert [i.key for i in items_a] == ["a1"]
+    assert "cerebro:working:org:org-a:*" in redis_stub.scan_patterns
+
+    deleted = await wm.delete_by_user_id("u1", organization_id="org-a")
+    assert deleted == 1
+    assert [i.key for i in await wm.list_items(organization_id="org-b")] == ["b1"]
+
+
+@pytest.mark.asyncio
+async def test_f11_qdrant_gdpr_erasure_paginates_across_multiple_batches() -> None:
+    """F11: SemanticMemoryManager.delete_by_user_id drains all pages without cap."""
+    qdrant = _FakeQdrantBackend()
+    semantic = SemanticMemoryManager(
+        {"vector_db_url": "http://qdrant.test:6333", "embedding_dimension": 16}
+    )
+    qclient = qdrant.make_client()
+    await qclient.ensure_collection("cerebro_semantic", 16)
+    semantic.vector_client = qclient
+    semantic._collection_ready = True
+
+    # Seed 5 points for user-1 and override scroll_page batch size to 2 via wrapper
+    for i in range(5):
+        await semantic.store_knowledge(
+            f"entry {i}", organization_id="org-1", user_id="user-1"
+        )
+    await semantic.store_knowledge(
+        "survivor", organization_id="org-1", user_id="user-2"
+    )
+
+    orig_scroll_page = qclient.scroll_page
+    calls = 0
+
+    async def paged_scroll(
+        collection: str, *, query_filter: Any, limit: int = 100, offset: Any = None
+    ):
+        nonlocal calls
+        calls += 1
+        return await orig_scroll_page(
+            collection, query_filter=query_filter, limit=2, offset=offset
+        )
+
+    qclient.scroll_page = paged_scroll  # type: ignore[method-assign]
+    deleted = await semantic.delete_by_user_id("user-1", organization_id="org-1")
+    assert deleted == 5
+    assert calls >= 3  # 2 + 2 + 1 + final empty check
+    assert len(qdrant.collections["cerebro_semantic"]) == 1
+
+    await qclient.close()

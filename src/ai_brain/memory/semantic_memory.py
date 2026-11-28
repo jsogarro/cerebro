@@ -123,6 +123,7 @@ class SemanticMemoryManager:
 
         self.embedding_model: Any = None
         self.vector_client: Any = None
+        self._collection_ready: bool = False
 
         # Fallback storage
         self._fallback_storage: list[SemanticItem] = []
@@ -130,6 +131,24 @@ class SemanticMemoryManager:
         # Performance tracking
         self.store_count = 0
         self.search_count = 0
+
+    def _require_vector_client_if_configured(self) -> None:
+        """Fail closed when Qdrant is configured but the client is absent."""
+        if self._qdrant_configured and self.vector_client is None:
+            raise MemoryStoreUnavailableError(
+                "Qdrant vector store is configured but unavailable"
+            )
+
+    async def _ensure_http_collection_ready(self) -> None:
+        """Lazily ensure the Qdrant collection exists after a startup outage."""
+        if (
+            isinstance(self.vector_client, QdrantHTTPClient)
+            and not self._collection_ready
+        ):
+            await self.vector_client.ensure_collection(
+                self.collection_name, self.embedding_dimension
+            )
+            self._collection_ready = True
 
     async def initialize(self) -> None:
         """Initialize the semantic memory system."""
@@ -153,43 +172,51 @@ class SemanticMemoryManager:
             try:
                 self.vector_client = QdrantClient(url=self.vector_db_url)
                 await self._ensure_collection_exists()
+                self._collection_ready = True
                 logger.info("Semantic memory initialized with Qdrant client")
-            except Exception as e:
+            except (OSError, RuntimeError, ValueError) as e:
                 logger.error(f"Failed to connect to vector database: {e}")
                 self.vector_client = None
-        elif self.vector_db_url:
+        elif self._qdrant_configured:
+            # Keep the HTTP client attached even if Qdrant is down at startup so
+            # API writes never silently divert into process-local RAM and can
+            # reconnect automatically once Qdrant becomes reachable.
             http_client = QdrantHTTPClient(
                 self.vector_db_url, timeout=self._qdrant_timeout
             )
+            self.vector_client = http_client
+            self._collection_ready = False
             try:
                 if await http_client.ready():
                     await http_client.ensure_collection(
                         self.collection_name, self.embedding_dimension
                     )
-                    self.vector_client = http_client
+                    self._collection_ready = True
                     logger.info(
                         "Semantic memory initialized with Qdrant HTTP",
                         url=self.vector_db_url,
                         collection=self.collection_name,
                     )
                 else:
-                    await http_client.close()
-                    self.vector_client = None
+                    logger.warning(
+                        "Qdrant not ready during semantic memory init; client will retry on demand",
+                        url=self.vector_db_url,
+                    )
             except (MemoryStoreUnavailableError, OSError) as e:
                 logger.warning(
-                    "Qdrant unavailable during semantic memory init; using fallback",
+                    "Qdrant unavailable during semantic memory init; client will retry on demand",
                     error=str(e),
                 )
-                await http_client.close()
-                self.vector_client = None
 
-        if not self.vector_client:
+        if not self.vector_client and not self._qdrant_configured:
             logger.warning("Using fallback storage for semantic memory")
 
     async def store(self, item: SemanticItem) -> bool:
         """Store an item in semantic memory."""
         if not self.enabled:
             return False
+
+        self._require_vector_client_if_configured()
 
         try:
             item.trust_classification = TrustClassification.DERIVED_UNTRUSTED.value
@@ -203,6 +230,7 @@ class SemanticMemoryManager:
                 item.embedding_provenance = self.embedding_provenance
 
             if self.vector_client and item.embedding:
+                await self._ensure_http_collection_ready()
                 await self._store_vector_db(item)
             else:
                 self._store_fallback(item)
@@ -211,7 +239,9 @@ class SemanticMemoryManager:
             logger.debug(f"Stored semantic item: {item.id}")
             return True
 
-        except Exception as e:
+        except MemoryStoreUnavailableError:
+            raise
+        except (OSError, TypeError, ValueError) as e:
             logger.error(f"Failed to store semantic item {item.id}: {e}")
             return False
 
@@ -220,11 +250,14 @@ class SemanticMemoryManager:
         if not self.enabled:
             return []
 
+        self._require_vector_client_if_configured()
+
         try:
             if not query.query_embedding and query.query_text:
                 query.query_embedding = await self._generate_embedding(query.query_text)
 
             if self.vector_client and query.query_embedding:
+                await self._ensure_http_collection_ready()
                 results = await self._search_vector_db(query)
             else:
                 results = self._search_fallback(query)
@@ -233,7 +266,9 @@ class SemanticMemoryManager:
             logger.debug(f"Semantic search returned {len(results)} results")
             return results
 
-        except Exception as e:
+        except MemoryStoreUnavailableError:
+            raise
+        except (OSError, TypeError, ValueError) as e:
             logger.error(f"Failed to search semantic memory: {e}")
             return []
 
@@ -332,7 +367,10 @@ class SemanticMemoryManager:
         if not self.enabled:
             return []
 
+        self._require_vector_client_if_configured()
+
         if isinstance(self.vector_client, QdrantHTTPClient):
+            await self._ensure_http_collection_ready()
             qdrant_filter = self._build_http_filter(
                 organization_id=organization_id,
                 domain=domain,
@@ -369,7 +407,10 @@ class SemanticMemoryManager:
         if not self.enabled:
             return None
 
+        self._require_vector_client_if_configured()
+
         if isinstance(self.vector_client, QdrantHTTPClient):
+            await self._ensure_http_collection_ready()
             point = await self.vector_client.get_point(self.collection_name, item_id)
             if point is None:
                 return None
@@ -391,8 +432,10 @@ class SemanticMemoryManager:
         """Update an existing semantic memory item (tenant-checked when org given)."""
         # Access .items() eagerly so invalid update payloads raise immediately.
         update_pairs = list(updates.items())
+        self._require_vector_client_if_configured()
 
         if isinstance(self.vector_client, QdrantHTTPClient):
+            await self._ensure_http_collection_ready()
             point = await self.vector_client.get_point(self.collection_name, item_id)
             if point is None:
                 return False
@@ -440,8 +483,10 @@ class SemanticMemoryManager:
         organization_id: str | None = None,
     ) -> bool:
         """Delete an item from semantic memory (tenant-checked when org given)."""
+        self._require_vector_client_if_configured()
         try:
             if isinstance(self.vector_client, QdrantHTTPClient):
+                await self._ensure_http_collection_ready()
                 point = await self.vector_client.get_point(
                     self.collection_name, item_id
                 )
@@ -476,7 +521,9 @@ class SemanticMemoryManager:
                     return True
             return False
 
-        except Exception as e:
+        except MemoryStoreUnavailableError:
+            raise
+        except (OSError, TypeError, ValueError) as e:
             logger.error(f"Failed to delete semantic item {item_id}: {e}")
             return False
 
@@ -488,63 +535,96 @@ class SemanticMemoryManager:
     ) -> int:
         """Delete semantic items and Qdrant vectors associated with a user.
 
-        Raises ``MemoryStoreUnavailableError`` if Qdrant is configured and
-        unreachable rather than silently reporting zero deletions.
+        Drains all pages without a hard point cap and raises
+        ``MemoryStoreUnavailableError`` if Qdrant is configured and unreachable.
         """
         if not self.enabled:
             return 0
 
+        self._require_vector_client_if_configured()
+
         if isinstance(self.vector_client, QdrantHTTPClient):
+            await self._ensure_http_collection_ready()
             qdrant_filter = self._build_http_filter(
                 organization_id=organization_id,
                 user_id=user_id,
             )
-            matching = await self.vector_client.scroll(
-                self.collection_name,
-                query_filter=qdrant_filter,
-                limit=10_000,
-            )
-            ids_to_delete = [point.id for point in matching]
-            if not ids_to_delete:
-                return 0
-            return await self.vector_client.delete_points(
-                self.collection_name, ids_to_delete
-            )
+            total_deleted = 0
+            page_size = 1000
+            while True:
+                batch, _next_offset = await self.vector_client.scroll_page(
+                    self.collection_name,
+                    query_filter=qdrant_filter,
+                    limit=page_size,
+                    offset=None,
+                )
+                if not batch:
+                    break
+                ids_to_delete = [point.id for point in batch]
+                deleted_now = await self.vector_client.delete_points(
+                    self.collection_name, ids_to_delete
+                )
+                total_deleted += deleted_now
+                if deleted_now == 0:
+                    break
+            return total_deleted
 
         if self.vector_client is not None:
-            must_conditions = []
-            if models is not None:
-                must_conditions.append(
-                    models.FieldCondition(
-                        key="user_id", match=models.MatchValue(value=user_id)
+            qdrant_filter = self._build_qdrant_filter(
+                SemanticQuery(organization_id=organization_id, user_id=user_id)
+            )
+            total_deleted = 0
+            scroll_fn = getattr(self.vector_client, "scroll", None)
+            if callable(scroll_fn):
+                while True:
+                    scroll_result = await scroll_fn(
+                        collection_name=self.collection_name,
+                        scroll_filter=qdrant_filter,
+                        limit=1000,
+                        with_payload=False,
+                        with_vectors=False,
                     )
+                    points = (
+                        scroll_result[0]
+                        if isinstance(scroll_result, tuple)
+                        else scroll_result
+                    )
+                    ids = [getattr(point, "id", point) for point in (points or [])]
+                    if not ids:
+                        break
+                    selector = (
+                        models.PointIdsList(points=ids)
+                        if models is not None
+                        else {"points": ids}
+                    )
+                    await self.vector_client.delete(
+                        collection_name=self.collection_name,
+                        points_selector=selector,
+                    )
+                    total_deleted += len(ids)
+                return total_deleted
+
+            count_fn = getattr(self.vector_client, "count", None)
+            matched_count = 0
+            if callable(count_fn):
+                counted = await count_fn(
+                    collection_name=self.collection_name,
+                    count_filter=qdrant_filter,
+                    exact=True,
                 )
-                if organization_id is not None:
-                    must_conditions.append(
-                        models.FieldCondition(
-                            key="organization_id",
-                            match=models.MatchValue(value=organization_id),
-                        )
-                    )
-                selector = models.FilterSelector(
-                    filter=models.Filter(must=must_conditions)
-                )
-            else:
-                selector = {
-                    "filter": self._build_http_filter(
-                        organization_id=organization_id, user_id=user_id
-                    )
-                }
+                matched_count = int(getattr(counted, "count", counted) or 0)
+            if matched_count == 0 and callable(count_fn):
+                return 0
+            selector = (
+                models.FilterSelector(filter=qdrant_filter)
+                if models is not None
+                else {"filter": qdrant_filter}
+            )
             await self.vector_client.delete(
                 collection_name=self.collection_name,
                 points_selector=selector,
             )
-            return 1
-
-        if self._qdrant_configured:
-            raise MemoryStoreUnavailableError(
-                "Qdrant vector store is configured but unreachable during erasure"
-            )
+            return matched_count
 
         original_count = len(self._fallback_storage)
         self._fallback_storage = [
@@ -609,7 +689,7 @@ class SemanticMemoryManager:
                     }
                 )
 
-        except Exception as e:
+        except (MemoryStoreUnavailableError, OSError, RuntimeError, ValueError) as e:
             logger.error(f"Failed to get semantic memory stats: {e}")
 
         return stats

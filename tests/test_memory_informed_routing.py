@@ -218,6 +218,7 @@ async def test_flag_on_episodic_prior_nudges_allocation(
             Episode(
                 id=str(uuid.uuid4()),
                 session_id=f"session-{i}",
+                organization_id="org-1",
                 user_id="user-1",
                 event_type=EventType.DECISION_MADE,
                 event_data={"worker_count": 6},
@@ -282,7 +283,9 @@ async def test_flag_on_episodic_prior_nudges_allocation(
         )
 
         decision = await masr_router_flag_on.route(
-            "Test query", context={}, strategy="quality_focused"
+            "Test query",
+            context={"organization_id": "org-1"},
+            strategy="quality_focused",
         )
 
     # Analytic: 4, prior: 6 → delta +2 (within cap of ±2) → adjusted to 4+2=6
@@ -302,6 +305,7 @@ async def test_flag_on_cap_enforced(masr_router_flag_on, mock_episodic_memory):
         Episode(
             id=str(uuid.uuid4()),
             session_id="session-1",
+            organization_id="org-1",
             user_id="user-1",
             event_type=EventType.DECISION_MADE,
             event_data={"worker_count": 20},
@@ -366,7 +370,9 @@ async def test_flag_on_cap_enforced(masr_router_flag_on, mock_episodic_memory):
         )
 
         decision = await masr_router_flag_on.route(
-            "Test query", context={}, strategy="quality_focused"
+            "Test query",
+            context={"organization_id": "org-1"},
+            strategy="quality_focused",
         )
 
     # Analytic: 3, prior: 20 → delta +17, but cap is ±2 → adjusted to 3 + 2 = 5
@@ -500,7 +506,9 @@ async def test_flag_on_memory_raises_resilient(
         )
 
         # Should not raise; should route successfully
-        decision = await masr_router_flag_on.route("Test query", context={})
+        decision = await masr_router_flag_on.route(
+            "Test query", context={"organization_id": "org-1"}
+        )
 
     # Analytic path used (no crash)
     assert decision.agent_allocation.worker_count == 2
@@ -526,6 +534,7 @@ async def test_procedural_context_flag_off_no_injection():
             agent_type="test_worker",
             priority=1,
             input_data={"query": "Test query", "domains": ["research"]},
+            context={"organization_id": "org-1"},
         )
 
         # Mock _build_prompt
@@ -583,6 +592,7 @@ async def test_procedural_context_flag_on_with_seeded_memory():
             agent_type="test_worker",
             priority=1,
             input_data={"query": "Test query", "domains": ["research"]},
+            context={"organization_id": "org-1"},
         )
 
         worker._build_prompt = Mock(return_value="Base prompt")
@@ -623,6 +633,7 @@ async def test_procedural_context_cold_memory_graceful():
             agent_type="test_worker",
             priority=1,
             input_data={"query": "Test query", "domains": ["research"]},
+            context={"organization_id": "org-1"},
         )
 
         worker._build_prompt = Mock(return_value="Base prompt")
@@ -657,6 +668,7 @@ async def test_procedural_context_raises_resilient():
             agent_type="test_worker",
             priority=1,
             input_data={"query": "Test query", "domains": ["research"]},
+            context={"organization_id": "org-1"},
         )
 
         worker._build_prompt = Mock(return_value="Base prompt")

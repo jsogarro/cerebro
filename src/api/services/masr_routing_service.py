@@ -197,8 +197,17 @@ class MASRRoutingService:
             RoutingDecisionResponse with routing decision and allocations
         """
         try:
+            route_context = {
+                k: v
+                for k, v in (request.context or {}).items()
+                if k != "organization_id"
+            }
+            if organization_id is not None:
+                route_context["organization_id"] = organization_id
             decision = await self.router.route(
-                request.query, context=request.context, strategy=request.strategy
+                request.query,
+                context=route_context or None,
+                strategy=request.strategy,
             )
 
             # Generate unique routing ID
@@ -295,7 +304,10 @@ class MASRRoutingService:
             raise e
 
     async def estimate_cost(
-        self, request: CostEstimationRequest
+        self,
+        request: CostEstimationRequest,
+        *,
+        organization_id: str | None = None,
     ) -> CostEstimationResponse:
         """
         Estimate cost for query execution using the hierarchical cost model and
@@ -306,8 +318,14 @@ class MASRRoutingService:
             compute_hierarchical_catalog_cost,
         )
 
+        route_context = (
+            {"organization_id": organization_id}
+            if organization_id is not None
+            else None
+        )
         decision = await self.router.route(
             request.query,
+            context=route_context,
             strategy=request.strategy,
             execution_policy=RoutingExecutionPolicy.fixture(),
         )
@@ -382,7 +400,10 @@ class MASRRoutingService:
         )
 
     async def evaluate_strategies(
-        self, request: StrategyEvaluationRequest
+        self,
+        request: StrategyEvaluationRequest,
+        *,
+        organization_id: str | None = None,
     ) -> StrategyEvaluationResponse:
         """
         Evaluate and compare routing strategies without making provider calls.
@@ -404,10 +425,16 @@ class MASRRoutingService:
         comparisons = []
         best_strategy = None
         best_score = -1.0
+        route_context = (
+            {"organization_id": organization_id}
+            if organization_id is not None
+            else None
+        )
 
         for strategy in strategies:
             decision = await self.router.route(
                 request.query,
+                context=route_context,
                 strategy=strategy,
                 execution_policy=RoutingExecutionPolicy.fixture(),
             )
@@ -461,7 +488,10 @@ class MASRRoutingService:
         )
 
     async def analyze_complexity(
-        self, request: ComplexityAnalysisRequest
+        self,
+        request: ComplexityAnalysisRequest,
+        *,
+        organization_id: str | None = None,
     ) -> ComplexityAnalysisResponse:
         """
         Analyze query complexity with feature breakdown.
@@ -472,7 +502,12 @@ class MASRRoutingService:
         Returns:
             ComplexityAnalysisResponse with detailed analysis
         """
-        decision = await self.router.route(request.query)
+        route_context = (
+            {"organization_id": organization_id}
+            if organization_id is not None
+            else None
+        )
+        decision = await self.router.route(request.query, context=route_context)
 
         analysis = decision.complexity_analysis
 

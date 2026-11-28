@@ -199,6 +199,45 @@ class QdrantHTTPClient:
             vector=list(vector) if isinstance(vector, list) else None,
         )
 
+    async def scroll_page(
+        self,
+        collection_name: str,
+        *,
+        query_filter: dict[str, Any] | None,
+        limit: int = 100,
+        offset: Any = None,
+    ) -> tuple[list[QdrantPoint], Any]:
+        """Fetch a single page of points matching ``query_filter``."""
+        body: dict[str, Any] = {
+            "limit": max(1, limit),
+            "with_payload": True,
+            "with_vector": False,
+        }
+        if query_filter:
+            body["filter"] = query_filter
+        if offset is not None:
+            body["offset"] = offset
+        try:
+            response = await self._client.post(
+                f"/collections/{collection_name}/points/scroll",
+                json=body,
+            )
+            response.raise_for_status()
+            result = response.json().get("result", {})
+        except httpx.HTTPError as exc:
+            raise MemoryStoreUnavailableError(f"Qdrant scroll failed: {exc}") from exc
+
+        points: list[QdrantPoint] = []
+        for entry in result.get("points", []):
+            payload = dict(entry.get("payload") or {})
+            points.append(
+                QdrantPoint(
+                    id=str(payload.get("item_id") or entry.get("id")),
+                    payload=payload,
+                )
+            )
+        return points, result.get("next_page_offset")
+
     async def scroll(
         self,
         collection_name: str,
@@ -206,43 +245,22 @@ class QdrantHTTPClient:
         query_filter: dict[str, Any] | None,
         limit: int = 100,
     ) -> list[QdrantPoint]:
-        """List points matching ``query_filter``."""
+        """List points matching ``query_filter`` up to ``limit``."""
         points: list[QdrantPoint] = []
         offset: Any = None
         remaining = max(1, limit)
-        try:
-            while remaining > 0:
-                batch_limit = min(remaining, 100)
-                body: dict[str, Any] = {
-                    "limit": batch_limit,
-                    "with_payload": True,
-                    "with_vector": False,
-                }
-                if query_filter:
-                    body["filter"] = query_filter
-                if offset is not None:
-                    body["offset"] = offset
-                response = await self._client.post(
-                    f"/collections/{collection_name}/points/scroll",
-                    json=body,
-                )
-                response.raise_for_status()
-                result = response.json().get("result", {})
-                batch = result.get("points", [])
-                for entry in batch:
-                    payload = dict(entry.get("payload") or {})
-                    points.append(
-                        QdrantPoint(
-                            id=str(payload.get("item_id") or entry.get("id")),
-                            payload=payload,
-                        )
-                    )
-                offset = result.get("next_page_offset")
-                remaining -= len(batch)
-                if not batch or offset is None:
-                    break
-        except httpx.HTTPError as exc:
-            raise MemoryStoreUnavailableError(f"Qdrant scroll failed: {exc}") from exc
+        while remaining > 0:
+            batch_limit = min(remaining, 100)
+            batch, offset = await self.scroll_page(
+                collection_name,
+                query_filter=query_filter,
+                limit=batch_limit,
+                offset=offset,
+            )
+            points.extend(batch)
+            remaining -= len(batch)
+            if not batch or offset is None:
+                break
         return points
 
     async def delete_points(self, collection_name: str, item_ids: list[str]) -> int:

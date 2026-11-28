@@ -328,20 +328,19 @@ class LLMWorkerAgentBase(BaseAgent):
             )
             from src.core.contracts.trust import TrustClassification
 
-            # Query for relevant procedures scoped by tenant and domain
+            # Fail closed: require trusted runtime tenant context (never client input_data)
+            organization_id = task.context.get("organization_id")
+            if not organization_id:
+                return None
+
             query_domains = task.input_data.get("domains", [])
             domain = (
                 query_domains[0] if query_domains else task.input_data.get("domain")
             )
-            organization_id = task.context.get(
-                "organization_id"
-            ) or task.input_data.get("organization_id")
 
             procedure_query = ProcedureQuery(
                 procedure_type=ProcedureType.STRATEGY,
-                organization_id=(
-                    str(organization_id) if organization_id is not None else None
-                ),
+                organization_id=str(organization_id),
                 domain=domain,
                 agent_type=self.agent_type,
                 min_confidence=0.6,
@@ -376,8 +375,8 @@ class LLMWorkerAgentBase(BaseAgent):
 
             return "\n".join(lines)
 
-        except Exception as e:
-            # Resilient: log at debug and return None (no memory context)
+        except (OSError, RuntimeError, TypeError, ValueError) as e:
+            # Resilient: log and return None (no memory context)
             self.log_warning(f"procedural_context_failed (graceful fallback): {e}")
             return None
 

@@ -156,11 +156,15 @@ async def delete_user_gdpr(
             memory_purged = True
         except MemoryPurgeIncompleteError as exc:
             memory_deleted = exc.deleted
-            failed_stores = exc.failed_stores
+            allowed_codes = {"store_unavailable", "erasure_failed"}
+            failed_stores = {
+                store: (code if code in allowed_codes else "store_unavailable")
+                for store, code in exc.failed_stores.items()
+            }
             logger.error(
                 "GDPR memory erasure incomplete for user %s: %s",
                 user_id_text,
-                exc.failed_stores,
+                sorted(failed_stores),
             )
 
     audit_recorded = False

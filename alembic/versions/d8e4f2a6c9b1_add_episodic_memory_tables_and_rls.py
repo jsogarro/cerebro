@@ -157,7 +157,9 @@ def downgrade() -> None:
     """Drop RLS policies and episodic memory tables."""
     if _is_postgresql():
         for table, command, _predicate in reversed(_MAINTENANCE_POLICIES):
-            op.execute(f"DROP POLICY IF EXISTS {_policy_name(table, command)} ON {table}")
+            op.execute(
+                f"DROP POLICY IF EXISTS {_policy_name(table, command)} ON {table}"
+            )
         for table in _EPISODIC_TABLES:
             op.execute(f"REVOKE ALL ON {table} FROM cerebro_maint")
             op.execute(f"REVOKE ALL ON {table} FROM cerebro_app")

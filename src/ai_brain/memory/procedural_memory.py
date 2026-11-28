@@ -376,8 +376,7 @@ class ProceduralMemoryManager:
             if success:
                 procedure.success_count += 1
 
-            # Update average performance (exponential moving average)
-            alpha = 0.2  # Learning rate
+            alpha = 0.2
             procedure.avg_performance_score = (
                 1 - alpha
             ) * procedure.avg_performance_score + alpha * performance_score

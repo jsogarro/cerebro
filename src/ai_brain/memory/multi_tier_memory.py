@@ -23,6 +23,7 @@ from typing import Any
 from structlog import get_logger
 
 from src.core.contracts.trust import TrustClassification
+from src.core.memory_encryption import MemoryEncryptionUnavailable
 from src.core.telemetry import count_tokens, telemetry_enabled
 
 from .episodic_memory import Episode, EpisodeQuery, EpisodicMemoryManager, EventType
@@ -46,11 +47,18 @@ try:
 except ImportError:
     _SQLAlchemyError = OSError  # type: ignore[assignment, misc]
 
-_PURGE_STORE_ERRORS: tuple[type[Exception], ...] = (
+_BACKEND_UNAVAILABLE_ERRORS: tuple[type[Exception], ...] = (
     MemoryStoreUnavailableError,
     _RedisError,
     _SQLAlchemyError,
     OSError,
+)
+
+_PURGE_STORE_ERRORS: tuple[type[Exception], ...] = (
+    *_BACKEND_UNAVAILABLE_ERRORS,
+    MemoryEncryptionUnavailable,
+    ValueError,
+    TypeError,
 )
 
 logger = get_logger()
@@ -289,24 +297,35 @@ class MultiTierMemorySystem:
         self.total_operations += 1
         max_results = max_results or self.max_recall_items
 
-        # Parallel retrieval from all tiers
-        recall_tasks = [
-            self._recall_from_working_memory(query, context),
-            self._recall_from_episodic_memory(query, context),
-            self._recall_from_semantic_memory(query, context),
-            self._recall_from_procedural_memory(query, context),
-        ]
+        working_results: Any = []
+        episodic_results: Any = []
+        semantic_results: Any = []
+        procedural_results: Any = []
 
         if self.enable_cross_tier_retrieval:
             self.cross_tier_retrievals += 1
-
-        # Wait for all retrievals
-        (
-            working_results,
-            episodic_results,
-            semantic_results,
-            procedural_results,
-        ) = await asyncio.gather(*recall_tasks, return_exceptions=True)
+            recall_tasks = [
+                self._recall_from_working_memory(query, context),
+                self._recall_from_episodic_memory(query, context),
+                self._recall_from_semantic_memory(query, context),
+                self._recall_from_procedural_memory(query, context),
+            ]
+            (
+                working_results,
+                episodic_results,
+                semantic_results,
+                procedural_results,
+            ) = await asyncio.gather(*recall_tasks, return_exceptions=True)
+        elif context.session_id:
+            (working_results,) = await asyncio.gather(
+                self._recall_from_working_memory(query, context),
+                return_exceptions=True,
+            )
+        else:
+            (semantic_results,) = await asyncio.gather(
+                self._recall_from_semantic_memory(query, context),
+                return_exceptions=True,
+            )
 
         for i, result in enumerate(
             [
@@ -327,7 +346,6 @@ class MultiTierMemorySystem:
                 elif i == 3:
                     procedural_results = []
 
-        # Combine and rank results
         recall = self._combine_and_rank_results(
             working_results if isinstance(working_results, list) else [],
             episodic_results if isinstance(episodic_results, list) else [],
@@ -337,42 +355,66 @@ class MultiTierMemorySystem:
             max_results,
         )
 
-        # Measure token size of recall result
         self._measure_recall_result_tokens(recall)
 
         return recall
 
     async def get_conversation_context(
-        self, session_id: str
+        self, session_id: str, *, organization_id: str | None = None
     ) -> ConversationContext | None:
         """Get conversation context from working memory."""
-        return await self.working_memory.retrieve_conversation_context(session_id)
+        return await self.working_memory.retrieve_conversation_context(
+            session_id, organization_id=organization_id
+        )
 
     async def update_conversation_context(
-        self, session_id: str, updates: dict[str, Any]
+        self,
+        session_id: str,
+        updates: dict[str, Any],
+        *,
+        organization_id: str | None = None,
     ) -> bool:
         """Update conversation context in working memory."""
         return await self.working_memory.update_conversation_context(
-            session_id, updates
+            session_id, updates, organization_id=organization_id
         )
 
     async def add_message_to_context(
-        self, session_id: str, message: dict[str, Any]
+        self,
+        session_id: str,
+        message: dict[str, Any],
+        *,
+        organization_id: str | None = None,
     ) -> bool:
         """Add message to conversation context."""
-        return await self.working_memory.add_message_to_context(session_id, message)
+        return await self.working_memory.add_message_to_context(
+            session_id, message, organization_id=organization_id
+        )
 
     async def store_agent_state(
-        self, agent_id: str, state: dict[str, Any], session_id: str | None = None
+        self,
+        agent_id: str,
+        state: dict[str, Any],
+        session_id: str | None = None,
+        *,
+        organization_id: str | None = None,
     ) -> bool:
         """Store agent state in working memory."""
-        return await self.working_memory.store_agent_state(agent_id, state, session_id)
+        return await self.working_memory.store_agent_state(
+            agent_id, state, session_id, organization_id=organization_id
+        )
 
     async def retrieve_agent_state(
-        self, agent_id: str, session_id: str | None = None
+        self,
+        agent_id: str,
+        session_id: str | None = None,
+        *,
+        organization_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Retrieve agent state from working memory."""
-        return await self.working_memory.retrieve_agent_state(agent_id, session_id)
+        return await self.working_memory.retrieve_agent_state(
+            agent_id, session_id, organization_id=organization_id
+        )
 
     async def store_knowledge(
         self,
@@ -590,7 +632,18 @@ class MultiTierMemorySystem:
                     user_id, organization_id=organization_id
                 )
             except _PURGE_STORE_ERRORS as exc:
-                failed_stores[name] = str(exc)
+                logger.error(
+                    "gdpr_memory_tier_purge_failed",
+                    tier=name,
+                    user_id=user_id,
+                    error_type=type(exc).__name__,
+                    exc_info=True,
+                )
+                failed_stores[name] = (
+                    "store_unavailable"
+                    if isinstance(exc, _BACKEND_UNAVAILABLE_ERRORS)
+                    else "erasure_failed"
+                )
 
         if failed_stores:
             raise MemoryPurgeIncompleteError(
@@ -801,13 +854,18 @@ class MultiTierMemorySystem:
                 entries.append(entry)
 
         if MemoryTier.EPISODIC.value in selected_tiers and self.episodic_memory.enabled:
-            episodes = await self.episodic_memory.retrieve_episodes(
-                EpisodeQuery(
-                    organization_id=organization_id,
-                    domain=domain,
-                    limit=limit,
+            try:
+                episodes = await self.episodic_memory.retrieve_episodes(
+                    EpisodeQuery(
+                        organization_id=organization_id,
+                        domain=domain,
+                        limit=limit,
+                    )
                 )
-            )
+            except _BACKEND_UNAVAILABLE_ERRORS as exc:
+                raise MemoryStoreUnavailableError(
+                    "Episodic memory backend is unavailable"
+                ) from exc
             for episode in episodes:
                 entry = self._serialize_episode(episode)
                 if needle and needle not in entry["content"].lower():
@@ -859,9 +917,14 @@ class MultiTierMemorySystem:
                 return self._serialize_working_item(w_item)
 
         if MemoryTier.EPISODIC.value in selected and self.episodic_memory.enabled:
-            episode = await self.episodic_memory.get_episode(
-                entry_id, organization_id=organization_id
-            )
+            try:
+                episode = await self.episodic_memory.get_episode(
+                    entry_id, organization_id=organization_id
+                )
+            except _BACKEND_UNAVAILABLE_ERRORS as exc:
+                raise MemoryStoreUnavailableError(
+                    "Episodic memory backend is unavailable"
+                ) from exc
             if episode is not None:
                 return self._serialize_episode(episode)
 
@@ -902,14 +965,17 @@ class MultiTierMemorySystem:
         ):
             return True
 
-        if (
-            MemoryTier.EPISODIC.value in selected
-            and self.episodic_memory.enabled
-            and await self.episodic_memory.delete_episode(
-                entry_id, organization_id=organization_id
-            )
-        ):
-            return True
+        if MemoryTier.EPISODIC.value in selected and self.episodic_memory.enabled:
+            try:
+                deleted_ep = await self.episodic_memory.delete_episode(
+                    entry_id, organization_id=organization_id
+                )
+            except _BACKEND_UNAVAILABLE_ERRORS as exc:
+                raise MemoryStoreUnavailableError(
+                    "Episodic memory backend is unavailable"
+                ) from exc
+            if deleted_ep:
+                return True
 
         return bool(
             MemoryTier.PROCEDURAL.value in selected
@@ -1354,7 +1420,7 @@ class MultiTierMemorySystem:
                 await self.consolidate_memory()
             except asyncio.CancelledError:
                 break
-            except Exception as e:
+            except _PURGE_STORE_ERRORS as e:
                 logger.error(f"Memory consolidation error: {e}")
 
     async def close(self) -> None:
