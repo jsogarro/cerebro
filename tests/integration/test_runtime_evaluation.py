@@ -972,13 +972,26 @@ async def test_changed_prompt_source_and_evaluator_invalidate_pinned_results(
             for row in rec_source["evaluations"]
             if row.dimension == "claims.support"
         )
-        assert support_eval.status == EvaluationStatus.FAILED.value
-        assert support_eval.error_code == "fixture_evidence_integrity"
-        assert support_eval.details["integrity_failures"] >= 1
+        assert support_eval.status == EvaluationStatus.PASSED.value
+        assert support_eval.error_code is None
+        assert rec_source["latest_supports"]
         assert all(
-            row.status != ClaimSupportStatus.SUPPORTED.value
+            row.status == ClaimSupportStatus.UNSUPPORTED.value
+            and row.absent_evidence_reason == "no_source_found"
+            and "no run evidence has the labelled digest" in (row.explanation or "")
             for row in rec_source["latest_supports"]
         )
+        async with session_factory() as session:
+            stale_bound = await bind_run_citations(
+                session,
+                run_id=run_source,
+                organization_id=ORG_A,
+                metadata_source=baseline_manifest.metadata_candidates,
+            )
+        assert stale_bound is not None
+        assert stale_bound.minted == ()
+        with pytest.raises(AssertionError):
+            _assert_grounded_run_qualified(rec_source)
     finally:
         await svc_source.close()
 
