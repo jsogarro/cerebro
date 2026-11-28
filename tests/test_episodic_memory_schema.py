@@ -17,8 +17,10 @@ pytestmark = pytest.mark.skipif(not HAS_SQLALCHEMY, reason="SQLAlchemy unavailab
 EVENT_COLUMNS = {
     "id": (String, False, False),
     "session_id": (String, False, True),
+    "organization_id": (String, True, True),
     "user_id": (String, True, True),
     "agent_id": (String, True, True),
+    "domain": (String, True, True),
     "event_type": (String, False, True),
     "event_data": (JSON, False, False),
     "context": (JSON, True, False),
@@ -35,6 +37,7 @@ EVENT_COLUMNS = {
 
 SESSION_COLUMNS = {
     "session_id": (String, False, False),
+    "organization_id": (String, True, True),
     "user_id": (String, True, True),
     "session_type": (String, True, False),
     "start_time": (DateTime, False, True),

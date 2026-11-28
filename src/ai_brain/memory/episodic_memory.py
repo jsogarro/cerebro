@@ -22,6 +22,7 @@ from typing import Any
 
 from structlog import get_logger
 
+from src.ai_brain.memory.qdrant_http import MemoryStoreUnavailableError
 from src.core.memory_encryption import MemoryEncryption, MemoryEncryptionUnavailable
 
 logger = get_logger()
@@ -86,8 +87,12 @@ if HAS_SQLALCHEMY:
             String, primary_key=True, default=lambda: str(uuid.uuid4())
         )
         session_id: Mapped[str] = mapped_column(String, nullable=False, index=True)
+        organization_id: Mapped[str | None] = mapped_column(
+            String, nullable=True, index=True
+        )
         user_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
         agent_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+        domain: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
 
         # Event details
         event_type: Mapped[str] = mapped_column(String, nullable=False, index=True)
@@ -120,6 +125,9 @@ if HAS_SQLALCHEMY:
         __tablename__ = "episodic_sessions"
 
         session_id: Mapped[str] = mapped_column(String, primary_key=True)
+        organization_id: Mapped[str | None] = mapped_column(
+            String, nullable=True, index=True
+        )
         user_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
 
         # Session details
@@ -266,6 +274,27 @@ class EpisodicMemoryManager:
         self.write_count = 0
         self.read_count = 0
 
+    def _require_db_if_configured(self) -> None:
+        """Fail closed when a database URL is configured but unreachable."""
+        if self.database_url and (self.engine is None or self.session_factory is None):
+            raise MemoryStoreUnavailableError(
+                "Episodic memory database is configured but unavailable"
+            )
+
+    @staticmethod
+    async def _apply_tenant_context(
+        session: Any, organization_id: str | None
+    ) -> None:
+        """Set transaction-local PostgreSQL RLS tenant context when on Postgres."""
+        if not organization_id:
+            return
+        bind = session.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            await session.execute(
+                text("SELECT set_config('app.current_org_id', :organization_id, true)"),
+                {"organization_id": organization_id},
+            )
+
     async def initialize(self) -> None:
         """Initialize the episodic memory system."""
         if not self.enabled:
@@ -284,19 +313,25 @@ class EpisodicMemoryManager:
                     bind=self.engine, class_=AsyncSession, expire_on_commit=False
                 )
 
-                if Base is not None:
+                if "sqlite" in self.database_url and Base is not None:
+                    # Only SQLite dev/test runs auto-create tables; PostgreSQL schema
+                    # is owned by cerebro_migrator via Alembic migrations.
                     async with self.engine.begin() as conn:
                         await conn.run_sync(Base.metadata.create_all)
+                else:
+                    async with self.engine.connect() as conn:
+                        await conn.execute(text("SELECT 1"))
 
-                logger.info("Episodic memory initialized with PostgreSQL")
+                logger.info("Episodic memory initialized with database")
 
             except _DB_INIT_ERRORS as e:
                 logger.error(
-                    f"Failed to initialize PostgreSQL for episodic memory: {e}"
+                    f"Failed to initialize database for episodic memory: {e}"
                 )
                 self.engine = None
+                self.session_factory = None
 
-        if not self.engine:
+        if not self.engine and not self.database_url:
             logger.warning("Using fallback storage for episodic memory")
 
     async def store_episode(self, episode: Episode) -> bool:
@@ -309,9 +344,18 @@ class EpisodicMemoryManager:
                 episode.organization_id = episode.metadata.get("organization_id")
             if episode.domain is None and isinstance(episode.metadata, dict):
                 episode.domain = episode.metadata.get("domain")
+            if self.max_session_duration_hours > 0 and episode.duration_ms is not None:
+                max_duration_ms = int(self.max_session_duration_hours * 3_600_000)
+                if episode.duration_ms > max_duration_ms:
+                    episode.duration_ms = max_duration_ms
 
             if self.engine and self.session_factory:
                 await self._store_episode_db(episode)
+            elif self.database_url:
+                logger.error(
+                    "Episodic memory database is configured but unavailable; refusing RAM fallback"
+                )
+                return False
             else:
                 self._store_episode_fallback(episode)
 
@@ -328,6 +372,8 @@ class EpisodicMemoryManager:
         if not self.enabled:
             return []
 
+        self._require_db_if_configured()
+
         if self.engine and self.session_factory:
             episodes = await self._retrieve_episodes_db(query)
         else:
@@ -343,12 +389,17 @@ class EpisodicMemoryManager:
         """Retrieve one episode only if owned by ``organization_id``."""
         if not self.enabled:
             return None
+        self._require_db_if_configured()
         if self.engine and self.session_factory:
             from sqlalchemy import select
 
             async with self.session_factory() as session:
+                await self._apply_tenant_context(session, organization_id)
                 result = await session.execute(
-                    select(EpisodicEvent).where(EpisodicEvent.id == episode_id)
+                    select(EpisodicEvent).where(
+                        EpisodicEvent.id == episode_id,
+                        EpisodicEvent.organization_id == organization_id,
+                    )
                 )
                 db_episode = result.scalar_one_or_none()
                 if db_episode is None:
@@ -366,6 +417,7 @@ class EpisodicMemoryManager:
         self, episode_id: str, updates: dict[str, Any], *, organization_id: str
     ) -> bool:
         """Update an existing episode only if owned by ``organization_id``."""
+        self._require_db_if_configured()
         existing = await self.get_episode(episode_id, organization_id=organization_id)
         if existing is None:
             return False
@@ -379,12 +431,17 @@ class EpisodicMemoryManager:
             from sqlalchemy import select
 
             async with self.session_factory() as session:
+                await self._apply_tenant_context(session, organization_id)
                 result = await session.execute(
-                    select(EpisodicEvent).where(EpisodicEvent.id == episode_id)
+                    select(EpisodicEvent).where(
+                        EpisodicEvent.id == episode_id,
+                        EpisodicEvent.organization_id == organization_id,
+                    )
                 )
                 db_episode = result.scalar_one_or_none()
                 if db_episode is None:
                     return False
+                db_episode.domain = encrypted.domain
                 db_episode.event_data = encrypted.event_data
                 db_episode.context = encrypted.context
                 db_episode.user_feedback = encrypted.user_feedback
@@ -403,14 +460,19 @@ class EpisodicMemoryManager:
 
     async def delete_episode(self, episode_id: str, *, organization_id: str) -> bool:
         """Delete one episode only if owned by ``organization_id``."""
+        self._require_db_if_configured()
         existing = await self.get_episode(episode_id, organization_id=organization_id)
         if existing is None:
             return False
         if self.engine and self.session_factory:
             async with self.session_factory() as session:
+                await self._apply_tenant_context(session, organization_id)
                 result = await session.execute(
-                    text("DELETE FROM episodic_events WHERE id = :episode_id"),
-                    {"episode_id": episode_id},
+                    text(
+                        "DELETE FROM episodic_events "
+                        "WHERE id = :episode_id AND organization_id = :organization_id"
+                    ),
+                    {"episode_id": episode_id, "organization_id": organization_id},
                 )
                 await session.commit()
                 return (result.rowcount or 0) > 0
@@ -633,11 +695,14 @@ class EpisodicMemoryManager:
         assert self.session_factory is not None
         stored_episode = self._encrypt_episode_for_storage(episode)
         async with self.session_factory() as session:
+            await self._apply_tenant_context(session, stored_episode.organization_id)
             db_episode = EpisodicEvent(
                 id=stored_episode.id,
                 session_id=stored_episode.session_id,
+                organization_id=stored_episode.organization_id,
                 user_id=stored_episode.user_id,
                 agent_id=stored_episode.agent_id,
+                domain=stored_episode.domain,
                 event_type=stored_episode.event_type.value,
                 event_data=stored_episode.event_data,
                 context=stored_episode.context,
@@ -661,7 +726,13 @@ class EpisodicMemoryManager:
         from sqlalchemy import select
 
         async with self.session_factory() as session:
+            await self._apply_tenant_context(session, query.organization_id)
             db_query = select(EpisodicEvent)
+
+            if query.organization_id is not None:
+                db_query = db_query.where(
+                    EpisodicEvent.organization_id == query.organization_id
+                )
 
             if query.session_id:
                 db_query = db_query.where(EpisodicEvent.session_id == query.session_id)
@@ -671,6 +742,9 @@ class EpisodicMemoryManager:
 
             if query.agent_id:
                 db_query = db_query.where(EpisodicEvent.agent_id == query.agent_id)
+
+            if query.domain is not None:
+                db_query = db_query.where(EpisodicEvent.domain == query.domain)
 
             if query.event_types:
                 event_type_values = [et.value for et in query.event_types]
@@ -689,7 +763,6 @@ class EpisodicMemoryManager:
                     EpisodicEvent.quality_score >= query.min_quality_score
                 )
 
-            # Order by
             if query.order_direction == "desc":
                 db_query = db_query.order_by(
                     desc(getattr(EpisodicEvent, query.order_by))
@@ -699,41 +772,24 @@ class EpisodicMemoryManager:
                     asc(getattr(EpisodicEvent, query.order_by))
                 )
 
-            # Limit and offset (applied after post-filters when tenant/domain filtering)
-            post_filter = query.organization_id is not None or query.domain is not None
-            if not post_filter:
-                db_query = db_query.offset(query.offset).limit(query.limit)
+            db_query = db_query.offset(query.offset).limit(query.limit)
 
-            # Execute query
             result = await session.execute(db_query)
             db_episodes = result.scalars().all()
-
-            episodes: list[Episode] = []
-            for db_episode in db_episodes:
-                episode = self._episode_from_db(db_episode)
-                if (
-                    query.organization_id is not None
-                    and episode.organization_id != query.organization_id
-                ):
-                    continue
-                if query.domain is not None:
-                    episode_domain = episode.domain or episode.metadata.get("domain")
-                    if episode_domain != query.domain:
-                        continue
-                episodes.append(episode)
-
-            if post_filter:
-                return episodes[query.offset : query.offset + query.limit]
-            return episodes
+            return [self._episode_from_db(db_episode) for db_episode in db_episodes]
 
     def _episode_from_db(self, db_episode: Any) -> Episode:
         """Build and decrypt an ``Episode`` from an ORM row."""
+        raw_org = getattr(db_episode, "organization_id", None)
+        raw_domain = getattr(db_episode, "domain", None)
         return self._decrypt_episode_from_storage(
             Episode(
                 id=str(db_episode.id),
                 session_id=str(db_episode.session_id),
+                organization_id=str(raw_org) if raw_org else None,
                 user_id=str(db_episode.user_id) if db_episode.user_id else None,
                 agent_id=str(db_episode.agent_id) if db_episode.agent_id else None,
+                domain=str(raw_domain) if raw_domain else None,
                 event_type=EventType(str(db_episode.event_type)),
                 event_data=dict(db_episode.event_data) if db_episode.event_data else {},
                 context=dict(db_episode.context) if db_episode.context else {},
@@ -829,6 +885,8 @@ class EpisodicMemoryManager:
         if not self.enabled:
             return 0
 
+        self._require_db_if_configured()
+
         if self.engine and self.session_factory:
             if organization_id is None:
                 return await self._delete_by_user_id_db(user_id)
@@ -856,28 +914,26 @@ class EpisodicMemoryManager:
     async def _delete_by_user_id_and_org_db(
         self, user_id: str, organization_id: str
     ) -> int:
-        """Delete episodic database rows matching both user and organization."""
+        """Delete episodic database rows and sessions matching user and organization."""
         assert self.session_factory is not None
-        from sqlalchemy import select
-
         async with self.session_factory() as session:
-            result = await session.execute(
-                select(EpisodicEvent).where(EpisodicEvent.user_id == user_id)
+            await self._apply_tenant_context(session, organization_id)
+            events = await session.execute(
+                text(
+                    "DELETE FROM episodic_events "
+                    "WHERE user_id = :user_id AND organization_id = :organization_id"
+                ),
+                {"user_id": user_id, "organization_id": organization_id},
             )
-            matching_ids = [
-                str(row.id)
-                for row in result.scalars().all()
-                if self._episode_from_db(row).organization_id == organization_id
-            ]
-            deleted = 0
-            for episode_id in matching_ids:
-                res = await session.execute(
-                    text("DELETE FROM episodic_events WHERE id = :episode_id"),
-                    {"episode_id": episode_id},
-                )
-                deleted += res.rowcount or 0
+            sessions = await session.execute(
+                text(
+                    "DELETE FROM episodic_sessions "
+                    "WHERE user_id = :user_id AND organization_id = :organization_id"
+                ),
+                {"user_id": user_id, "organization_id": organization_id},
+            )
             await session.commit()
-            return deleted
+            return (events.rowcount or 0) + (sessions.rowcount or 0)
 
     def _delete_by_user_id_fallback(
         self, user_id: str, *, organization_id: str | None = None
@@ -993,7 +1049,7 @@ class EpisodicMemoryManager:
         return min(similarity, 1.0)
 
     async def _get_session_summary_db(self, session_id: str) -> dict[str, Any]:
-        """Get session summary from database."""
+        """Get session summary from database, bounded by ``max_session_duration_hours``."""
         assert self.session_factory is not None
         async with self.session_factory() as session:
             result = await session.execute(
@@ -1001,31 +1057,65 @@ class EpisodicMemoryManager:
                 {"sid": session_id},
             )
             row = result.first()
-            if row:
-                return dict(row._mapping)
-            return {}
+            if not row:
+                return {}
+            summary = dict(row._mapping)
+            start_time = summary.get("start_time")
+            end_time = summary.get("end_time") or datetime.now()
+            if isinstance(start_time, datetime) and self.max_session_duration_hours > 0:
+                max_window = timedelta(hours=self.max_session_duration_hours)
+                summary["session_expired"] = (end_time - start_time) > max_window
+                max_ms = int(self.max_session_duration_hours * 3_600_000)
+                if summary.get("duration_ms") is not None:
+                    summary["duration_ms"] = min(int(summary["duration_ms"]), max_ms)
+            return summary
 
     def _get_session_summary_fallback(self, session_id: str) -> dict[str, Any]:
-        """Get session summary from fallback storage."""
+        """Get session summary from fallback storage, bounded by ``max_session_duration_hours``."""
         episodes = [e for e in self._fallback_storage if e.session_id == session_id]
         if not episodes:
             return {}
+        earliest = min(e.timestamp for e in episodes)
+        latest = max(e.timestamp for e in episodes)
+        max_window = timedelta(hours=max(self.max_session_duration_hours, 0))
+        if self.max_session_duration_hours > 0:
+            window_end = earliest + max_window
+            in_window = [e for e in episodes if e.timestamp <= window_end]
+            session_expired = (
+                latest > window_end or (datetime.now() - earliest) > max_window
+            )
+        else:
+            in_window = episodes
+            session_expired = False
         return {
             "session_id": session_id,
-            "event_count": len(episodes),
-            "success_rate": sum(1 for e in episodes if e.success) / len(episodes)
-            if episodes
+            "event_count": len(in_window),
+            "success_rate": sum(1 for e in in_window if e.success) / len(in_window)
+            if in_window
             else 0,
+            "session_expired": session_expired,
+            "max_session_duration_hours": self.max_session_duration_hours,
         }
 
     async def _cleanup_old_episodes_db(self, cutoff_date: datetime) -> int:
-        """Cleanup old episodes from database."""
+        """Cleanup old episodes and expired open sessions from database."""
         assert self.session_factory is not None
         async with self.session_factory() as session:
             result = await session.execute(
                 text("DELETE FROM episodic_events WHERE timestamp < :cutoff"),
                 {"cutoff": cutoff_date},
             )
+            if self.max_session_duration_hours > 0:
+                session_cutoff = datetime.now() - timedelta(
+                    hours=self.max_session_duration_hours
+                )
+                await session.execute(
+                    text(
+                        "UPDATE episodic_sessions SET end_time = :now "
+                        "WHERE end_time IS NULL AND start_time < :session_cutoff"
+                    ),
+                    {"now": datetime.now(), "session_cutoff": session_cutoff},
+                )
             await session.commit()
             return (
                 result.rowcount
