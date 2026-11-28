@@ -48,7 +48,6 @@ MCP_MODULES = [
 ]
 AI_BRAIN_CONFIG_MODULES = [
     SRC_DIR / "ai_brain" / "config" / "model_config_manager.py",
-    SRC_DIR / "ai_brain" / "config" / "supervisor_config.py",
     SRC_DIR / "ai_brain" / "config" / "integration_service.py",
 ]
 AI_BRAIN_ROUTER_MODULES = [
@@ -57,7 +56,6 @@ AI_BRAIN_ROUTER_MODULES = [
     SRC_DIR / "ai_brain" / "router" / "cost_optimizer.py",
     SRC_DIR / "ai_brain" / "router" / "hierarchical_cost_model.py",
     SRC_DIR / "ai_brain" / "integration" / "masr_supervisor_bridge.py",
-    SRC_DIR / "ai_brain" / "learning" / "supervision_feedback.py",
 ]
 REPORT_SERVICE_MODULES = [
     SRC_DIR / "services" / "template_renderer.py",
