@@ -1,10 +1,16 @@
+from dataclasses import dataclass
+
 import pytest
 
 from src.api.services.workflow_catalog import (
     DEFAULT_RESEARCH_WORKFLOW_ID,
+    TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
     ExecutableWorkflowCatalog,
+    PromotionRejectedError,
     WorkflowCatalogError,
     default_workflow_entries,
+    get_test_workflow_catalog,
+    promote_workflow_variant,
 )
 from src.core.kernel.component_keys import AGENT_KEYS
 
@@ -161,3 +167,81 @@ def test_provider_allowlist_uses_dispatchable_provider_names():
         "llama",
         "openrouter",
     }
+
+
+@dataclass(frozen=True)
+class _StubPromotionDecision:
+    approved: bool
+    status: str
+    candidate_workflow_id: str
+    candidate_workflow_version: str
+    fixture_mode: bool
+    comparison_report_digest: str
+
+
+def test_promote_workflow_variant_rejects_unapproved_and_fixture_decisions():
+    catalog = ExecutableWorkflowCatalog(
+        default_workflow_entries(), registered_workers=REGISTERED
+    )
+    unapproved = _StubPromotionDecision(
+        approved=False,
+        status="rejected",
+        candidate_workflow_id=TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+        candidate_workflow_version="2",
+        fixture_mode=False,
+        comparison_report_digest="a" * 64,
+    )
+    with pytest.raises(PromotionRejectedError, match="not approved"):
+        promote_workflow_variant(
+            catalog,
+            TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+            unapproved,
+            candidate_catalog=get_test_workflow_catalog(),
+        )
+
+    fixture = _StubPromotionDecision(
+        approved=True,
+        status="approved",
+        candidate_workflow_id=TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+        candidate_workflow_version="2",
+        fixture_mode=True,
+        comparison_report_digest="a" * 64,
+    )
+    with pytest.raises(PromotionRejectedError, match="fixture"):
+        promote_workflow_variant(
+            catalog,
+            TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+            fixture,
+            candidate_catalog=get_test_workflow_catalog(),
+        )
+
+
+def test_promote_workflow_variant_returns_immutable_catalog_and_rejects_duplicates():
+    catalog = ExecutableWorkflowCatalog(
+        default_workflow_entries(), registered_workers=REGISTERED
+    )
+    approved = _StubPromotionDecision(
+        approved=True,
+        status="approved",
+        candidate_workflow_id=TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+        candidate_workflow_version="2",
+        fixture_mode=False,
+        comparison_report_digest="f" * 64,
+    )
+    promoted = promote_workflow_variant(
+        catalog,
+        TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+        approved,
+        candidate_catalog=get_test_workflow_catalog(),
+    )
+    assert catalog.resolve(TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID, None) is None
+    assert promoted.resolve(TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID, "2") is not None
+    assert promoted.catalog_hash != catalog.catalog_hash
+
+    with pytest.raises(PromotionRejectedError, match="already"):
+        promote_workflow_variant(
+            promoted,
+            TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+            approved,
+            candidate_catalog=get_test_workflow_catalog(),
+        )

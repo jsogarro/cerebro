@@ -9,11 +9,13 @@ model call, so an invalid enabled entry fails startup before any run exists.
 from __future__ import annotations
 
 import hashlib
+import hmac
+import re
 from collections.abc import Collection, Iterable
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import lru_cache
-from typing import Any
+from typing import Any, Protocol
 
 from src.ai_brain.integration.execution_plan_topology import schema_rejection_reason
 from src.ai_brain.router.routing_types import WorkflowShape
@@ -43,6 +45,35 @@ TEST_DEBATE_WORKFLOW_ID = "research.debate"
 
 class WorkflowCatalogError(ValueError):
     """An enabled catalogue entry is not executable; the message names ids only."""
+
+
+class PromotionRejectedError(WorkflowCatalogError):
+    """Raised when a workflow promotion decision fails catalog admission checks."""
+
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class WorkflowPromotionEvidence(Protocol):
+    """Structural contract for a promotion gate decision admitted to the catalogue."""
+
+    @property
+    def approved(self) -> bool: ...
+
+    @property
+    def status(self) -> str: ...
+
+    @property
+    def candidate_workflow_id(self) -> str: ...
+
+    @property
+    def candidate_workflow_version(self) -> str: ...
+
+    @property
+    def fixture_mode(self) -> bool: ...
+
+    @property
+    def comparison_report_digest(self) -> str: ...
 
 
 class WorkflowCatalogEntry(ContractModel):
@@ -149,17 +180,27 @@ class ExecutableWorkflowCatalog:
         *,
         registered_workers: Collection[str],
     ) -> None:
+        self._registered_workers: tuple[str, ...] = tuple(
+            sorted(set(registered_workers))
+        )
         self._entries: dict[tuple[str, str], WorkflowCatalogEntry] = {}
         for entry in entries:
             if entry.key in self._entries:
                 raise WorkflowCatalogError(f"{'/'.join(entry.key)}: duplicate entry")
             if entry.enabled:
-                _check_executable(entry, registered_workers)
+                _check_executable(entry, self._registered_workers)
             self._entries[entry.key] = entry
         digest = hashlib.sha256()
         for key in sorted(self._entries):
             digest.update(self._entries[key].canonical_json().encode())
         self.catalog_hash = digest.hexdigest()
+
+    @property
+    def registered_workers(self) -> tuple[str, ...]:
+        return self._registered_workers
+
+    def all_entries(self) -> tuple[WorkflowCatalogEntry, ...]:
+        return tuple(e for _, e in sorted(self._entries.items()))
 
     def enabled(self) -> tuple[WorkflowCatalogEntry, ...]:
         return tuple(e for _, e in sorted(self._entries.items()) if e.enabled)
@@ -460,4 +501,68 @@ def get_test_workflow_catalog() -> ExecutableWorkflowCatalog:
         registered_workers=[
             name for name, key in AGENT_KEYS.items() if key in registry.keys
         ],
+    )
+
+
+def promote_workflow_variant(
+    catalog: ExecutableWorkflowCatalog,
+    candidate_id: str,
+    decision: WorkflowPromotionEvidence,
+    *,
+    candidate_catalog: ExecutableWorkflowCatalog | None = None,
+    expected_report_digest: str | None = None,
+) -> ExecutableWorkflowCatalog:
+    """Return a new immutable catalogue including ``candidate_id`` iff promotion is approved.
+
+    Fail-closed: rejects unapproved decisions, fixture-only evidence, malformed
+    or mismatched comparison report digests, unknown candidates, and duplicates
+    without mutating ``catalog`` or ``default_workflow_entries()``.
+    """
+    if not isinstance(decision.approved, bool) or not decision.approved:
+        raise PromotionRejectedError(
+            f"{candidate_id}: promotion decision is not approved (status={decision.status!r})"
+        )
+    if decision.status != "approved":
+        raise PromotionRejectedError(
+            f"{candidate_id}: promotion decision status must be 'approved', got {decision.status!r}"
+        )
+    if not isinstance(decision.fixture_mode, bool) or decision.fixture_mode:
+        raise PromotionRejectedError(
+            f"{candidate_id}: fixture-only comparison evidence cannot promote a workflow"
+        )
+    digest = decision.comparison_report_digest
+    if not isinstance(digest, str) or not _SHA256_HEX_RE.fullmatch(digest):
+        raise PromotionRejectedError(
+            f"{candidate_id}: comparison_report_digest must be a 64-char hex SHA-256 digest"
+        )
+    if expected_report_digest is not None and not hmac.compare_digest(
+        digest, expected_report_digest
+    ):
+        raise PromotionRejectedError(
+            f"{candidate_id}: comparison_report_digest does not match verified comparison report"
+        )
+    if decision.candidate_workflow_id != candidate_id:
+        raise PromotionRejectedError(
+            f"{candidate_id}: decision candidate {decision.candidate_workflow_id!r} does not match requested candidate"
+        )
+
+    source_catalog = candidate_catalog or get_test_workflow_catalog()
+    candidate_entry = source_catalog.resolve(
+        candidate_id, decision.candidate_workflow_version
+    )
+    if candidate_entry is None:
+        raise PromotionRejectedError(
+            f"{candidate_id}/{decision.candidate_workflow_version}: candidate variant not found in trusted catalogue"
+        )
+    if (
+        catalog.resolve(candidate_id, candidate_entry.workflow.workflow_version)
+        is not None
+    ):
+        raise PromotionRejectedError(
+            f"{candidate_id}/{candidate_entry.workflow.workflow_version}: variant is already present in target catalogue"
+        )
+
+    return ExecutableWorkflowCatalog(
+        (*catalog.all_entries(), candidate_entry),
+        registered_workers=catalog.registered_workers,
     )
