@@ -8,6 +8,7 @@ decrypted.
 
 import json
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar, cast
@@ -60,6 +61,17 @@ class DocumentMeta:
 
 class UndecryptableDocumentError(ValueError):
     """The stored value was written under a key that is no longer configured."""
+
+
+class PurgeResult(int):
+    """Purged document count carrying the deleted ``(id, organization_id)`` pairs."""
+
+    purged: tuple[tuple[uuid.UUID, uuid.UUID], ...]
+
+    def __new__(cls, rows: Sequence[tuple[uuid.UUID, uuid.UUID]]) -> "PurgeResult":
+        obj = super().__new__(cls, len(rows))
+        obj.purged = tuple(rows)
+        return obj
 
 
 class UploadedDocumentRepository:
@@ -187,6 +199,70 @@ class UploadedDocumentRepository:
             source_sha256=row.source_sha256,
         )
 
+    async def get_owned_for_share(
+        self, document_id: uuid.UUID, *, organization_id: uuid.UUID, user_id: uuid.UUID
+    ) -> tuple[UploadedDocument, ExtractedText] | None:
+        """Lock an owner's non-expired document ``FOR SHARE`` and decrypt its text."""
+        query = select(UploadedDocument).where(
+            UploadedDocument.id == document_id,
+            UploadedDocument.expires_at > datetime.now(UTC),
+        )
+        query = self._owned(query, organization_id, user_id)
+        if self._session.get_bind().dialect.name == "postgresql":
+            query = query.with_for_update(read=True)
+        row = (await self._session.execute(query)).scalar_one_or_none()
+        if row is None:
+            return None
+        try:
+            body = self._decrypt(row.text_enc)
+        except UndecryptableDocumentError:
+            return None
+        return row, ExtractedText(
+            text=body,
+            pages=tuple(PageSpan(*span) for span in row.pages),
+            text_sha256=row.text_sha256,
+            source_sha256=row.source_sha256,
+        )
+
+    async def get_text_for_evidence(
+        self, document_id: uuid.UUID, *, organization_id: uuid.UUID | str
+    ) -> ExtractedText | None:
+        """Read and decrypt a live document's text at organization scope for evidence."""
+        normalized_org = normalize_organization_id(organization_id)
+        query = select(UploadedDocument).where(
+            UploadedDocument.id == document_id,
+            UploadedDocument.organization_id == normalized_org,
+            UploadedDocument.expires_at > datetime.now(UTC),
+        )
+        row = (await self._session.execute(query)).scalar_one_or_none()
+        if row is None:
+            return None
+        try:
+            body = self._decrypt(row.text_enc)
+        except UndecryptableDocumentError:
+            return None
+        return ExtractedText(
+            text=body,
+            pages=tuple(PageSpan(*span) for span in row.pages),
+            text_sha256=row.text_sha256,
+            source_sha256=row.source_sha256,
+        )
+
+    async def live_document_ids(
+        self, document_ids: Sequence[uuid.UUID], *, organization_id: uuid.UUID | str
+    ) -> set[uuid.UUID]:
+        """Return the subset of ``document_ids`` that exist and are not expired."""
+        normalized_org = normalize_organization_id(organization_id)
+        unique_ids = list(dict.fromkeys(document_ids))
+        if not unique_ids:
+            return set()
+        query = select(UploadedDocument.id).where(
+            UploadedDocument.organization_id == normalized_org,
+            UploadedDocument.id.in_(unique_ids),
+            UploadedDocument.expires_at > datetime.now(UTC),
+        )
+        return set((await self._session.execute(query)).scalars().all())
+
     async def list_recent(
         self, *, organization_id: uuid.UUID, user_id: uuid.UUID, limit: int = MAX_LIST
     ) -> list[DocumentMeta]:
@@ -257,25 +333,26 @@ class UploadedDocumentRepository:
 
     async def purge_expired(
         self, now: datetime, *, on_fenced: AsyncHook | None = None
-    ) -> int:
+    ) -> PurgeResult:
         """Delete every expired document across all owners using the deletion-fence protocol.
 
         On Postgres only the maintenance role's policies admit this, and only
         for expired rows.
         """
-        expired_ids = list(
-            (
-                await self._session.scalars(
-                    select(UploadedDocument.id)
+        expired_rows = [
+            (row[0], row[1])
+            for row in (
+                await self._session.execute(
+                    select(UploadedDocument.id, UploadedDocument.organization_id)
                     .where(UploadedDocument.expires_at <= now)
                     .order_by(UploadedDocument.id)
                     .with_for_update()
                 )
             ).all()
-        )
+        ]
         purged = await fence_and_delete_documents(
             self._session,
-            expired_ids,
+            [row[0] for row in expired_rows],
             cascade_only=(self._session.get_bind().dialect.name == "postgresql"),
             on_fenced=on_fenced,
         )
@@ -286,7 +363,7 @@ class UploadedDocumentRepository:
                 <= now - timedelta(days=settings.DOCUMENT_RETENTION_DAYS)
             )
         )
-        return purged
+        return PurgeResult(expired_rows[:purged])
 
 
 class UsageLedgerRepository:

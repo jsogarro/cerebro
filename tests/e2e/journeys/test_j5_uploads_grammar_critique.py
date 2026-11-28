@@ -5,7 +5,7 @@ import hashlib
 
 import pytest
 
-from tests.e2e.journeys.harness import require_path_containing
+from tests.e2e.journeys.harness import seed_run
 
 pytestmark = pytest.mark.e2e
 
@@ -97,9 +97,67 @@ async def test_critique_runs_on_a_fixture_model(client, new_account):
     } == {(quote, 0, len(quote))}
 
 
-@_missing("P12", "uploads cannot be attached to a run until the retention rule lands")
-async def test_upload_is_usable_as_run_evidence(client, new_account):
-    await require_path_containing(
-        client, await new_account("alice"), "/documents/{document_id}/evidence"
+async def test_upload_is_usable_as_run_evidence(client, db, new_account):
+    alice = await new_account("alice")
+    uploaded = await client.post(
+        "/api/v1/documents",
+        headers=alice.headers,
+        files={"file": ("manuscript.txt", MANUSCRIPT, "text/plain")},
     )
-    pytest.fail("evidence landed: assert the run's evidence cites the upload digest")
+    assert uploaded.status_code == 201, uploaded.text
+    doc = uploaded.json()
+    document_id = doc["id"]
+    expected_digest = hashlib.sha256(MANUSCRIPT).hexdigest()
+    assert doc["text_sha256"] == expected_digest
+
+    run_id = await seed_run(db, alice.org_id, status="running")
+
+    attached = await client.post(
+        f"/api/v1/documents/{document_id}/evidence",
+        headers=alice.headers,
+        json={"run_id": run_id},
+    )
+    assert attached.status_code == 201, attached.text
+    assert attached.headers.get("cache-control") == "no-store"
+    attached_body = attached.json()
+    assert attached_body["content_sha256"] == expected_digest
+    assert attached_body["trust"] == "user_supplied"
+    assert attached_body["source_status"] == "available"
+    assert MANUSCRIPT.decode().strip() not in attached.text
+
+    replay = await client.post(
+        f"/api/v1/documents/{document_id}/evidence",
+        headers=alice.headers,
+        json={"run_id": run_id},
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["evidence_id"] == attached_body["evidence_id"]
+
+    evidence_before = await client.get(
+        f"/api/v1/runs/{run_id}/evidence",
+        headers=alice.headers,
+    )
+    assert evidence_before.status_code == 200, evidence_before.text
+    items_before = evidence_before.json()["items"]
+    assert len(items_before) == 1
+    assert items_before[0]["evidence_id"] == attached_body["evidence_id"]
+    assert items_before[0]["content_sha256"] == expected_digest
+    assert items_before[0]["trust"] == "user_supplied"
+    assert items_before[0]["source_status"] == "available"
+
+    deleted = await client.delete(
+        f"/api/v1/documents/{document_id}",
+        headers=alice.headers,
+    )
+    assert deleted.status_code == 204, deleted.text
+
+    evidence_after = await client.get(
+        f"/api/v1/runs/{run_id}/evidence",
+        headers=alice.headers,
+    )
+    assert evidence_after.status_code == 200, evidence_after.text
+    items_after = evidence_after.json()["items"]
+    assert len(items_after) == 1
+    assert items_after[0]["evidence_id"] == attached_body["evidence_id"]
+    assert items_after[0]["content_sha256"] == expected_digest
+    assert items_after[0]["source_status"] == "source_purged"

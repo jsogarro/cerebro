@@ -6,16 +6,17 @@ organization and user; a miss is always 404.
 
 import json
 import uuid
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Message
 
 from src.core.config import settings
+from src.core.memory_encryption import MemoryEncryption
 from src.middleware.tenant_context import (
     TenantContext,
     get_tenant_context,
@@ -23,10 +24,16 @@ from src.middleware.tenant_context import (
     set_postgres_tenant_context,
 )
 from src.models.db.session import SessionDep
+from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.uploaded_document_repository import (
     DocumentMeta,
     UploadedDocumentRepository,
     UsageLedgerRepository,
+)
+from src.services.document_evidence_service import (
+    AttachedDocumentEvidence,
+    DocumentEvidenceError,
+    attach_document_as_evidence,
 )
 from src.services.document_ingestion import (
     DocumentEncryptionUnavailable,
@@ -39,6 +46,7 @@ from src.services.document_jobs import cancel_all
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
+_NO_STORE = "no-store"
 _BODY_SLACK = 64 * 1024
 _MAX_AUTHORS_FIELD = 4 * 1024
 _STATUS_BY_CODE = {
@@ -46,6 +54,11 @@ _STATUS_BY_CODE = {
     "unsupported_type": status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
     "type_mismatch": status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
     "extraction_busy": status.HTTP_503_SERVICE_UNAVAILABLE,
+}
+_EVIDENCE_STATUS_BY_CODE = {
+    "run_not_accepting_evidence": status.HTTP_409_CONFLICT,
+    "invalid_locator": status.HTTP_422_UNPROCESSABLE_CONTENT,
+    "unresolvable_locator": status.HTTP_422_UNPROCESSABLE_CONTENT,
 }
 
 
@@ -73,8 +86,49 @@ class DocumentOut(BaseModel):
         )
 
 
-def _error(code: int, name: str) -> HTTPException:
-    return HTTPException(status_code=code, detail={"code": name})
+class AttachDocumentEvidenceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str = Field(min_length=1, max_length=255)
+    task_id: str | None = Field(default=None, min_length=1, max_length=255)
+    locator: str | None = Field(default=None, min_length=1)
+
+
+class AttachDocumentEvidenceOut(BaseModel):
+    evidence_id: str
+    run_id: str
+    task_id: str
+    snapshot_artifact_id: str
+    document_id: uuid.UUID
+    source_type: str
+    source_uri: str
+    content_sha256: str
+    locator: str
+    trust: str
+    source_status: Literal["available", "source_purged"]
+    acquired_at: str
+
+    @classmethod
+    def of(cls, attached: AttachedDocumentEvidence) -> "AttachDocumentEvidenceOut":
+        return cls(
+            evidence_id=attached.evidence_id,
+            run_id=attached.run_id,
+            task_id=attached.task_id,
+            snapshot_artifact_id=attached.snapshot_artifact_id,
+            document_id=attached.document_id,
+            source_type=attached.source_type,
+            source_uri=attached.source_uri,
+            content_sha256=attached.content_sha256,
+            locator=attached.locator,
+            trust=attached.trust,
+            source_status=attached.source_status,
+            acquired_at=attached.acquired_at.isoformat(),
+        )
+
+
+def _error(code: int, name: str, *, no_store: bool = False) -> HTTPException:
+    headers = {"Cache-Control": _NO_STORE} if no_store else None
+    return HTTPException(status_code=code, detail={"code": name}, headers=headers)
 
 
 def _require_enabled() -> None:
@@ -88,13 +142,17 @@ def _require_retention(request: Request) -> None:
         raise _error(status.HTTP_503_SERVICE_UNAVAILABLE, "retention_unavailable")
 
 
-def _repository(session: AsyncSession) -> UploadedDocumentRepository:
+def _cipher() -> MemoryEncryption:
     try:
-        return UploadedDocumentRepository(session, document_cipher())
+        return document_cipher()
     except DocumentEncryptionUnavailable:
         raise _error(
             status.HTTP_503_SERVICE_UNAVAILABLE, "document_storage_unavailable"
         ) from None
+
+
+def _repository(session: AsyncSession) -> UploadedDocumentRepository:
+    return UploadedDocumentRepository(session, _cipher())
 
 
 def _check_content_length(request: Request) -> None:
@@ -237,6 +295,51 @@ async def get_document(
     return DocumentOut.of(meta)
 
 
+@router.post(
+    "/{document_id}/evidence",
+    status_code=status.HTTP_201_CREATED,
+    response_model=AttachDocumentEvidenceOut,
+)
+async def attach_document_evidence(
+    document_id: uuid.UUID,
+    payload: AttachDocumentEvidenceRequest,
+    request: Request,
+    response: Response,
+    session: AsyncSession = SessionDep,
+    tenant: TenantContext = Depends(get_tenant_context),
+) -> AttachDocumentEvidenceOut:
+    _require_enabled()
+    _require_retention(request)
+    cipher = _cipher()
+    ids = owner_ids(tenant)
+    try:
+        attached = await attach_document_as_evidence(
+            session,
+            cipher=cipher,
+            organization_id=ids.organization_id,
+            user_id=ids.user_id,
+            document_id=document_id,
+            run_id=payload.run_id,
+            task_id=payload.task_id,
+            locator=payload.locator,
+        )
+    except DocumentEvidenceError as error:
+        status_code = _EVIDENCE_STATUS_BY_CODE.get(error.code)
+        if status_code is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                headers={"Cache-Control": _NO_STORE},
+            ) from None
+        raise _error(status_code, error.code, no_store=True) from None
+
+    await session.commit()
+    response.headers["Cache-Control"] = _NO_STORE
+    response.status_code = (
+        status.HTTP_201_CREATED if attached.created else status.HTTP_200_OK
+    )
+    return AttachDocumentEvidenceOut.of(attached)
+
+
 @router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_document(
     document_id: uuid.UUID,
@@ -252,6 +355,9 @@ async def delete_document(
     )
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    await ArtifactRepository(session).invalidate_upload_artifacts(
+        ids.organization_id, [document_id], trigger="user_delete"
+    )
     await session.commit()
     # Stop the model calls too; their quota stays spent. Only this worker's tasks are
     # visible here, as for the other deletes.

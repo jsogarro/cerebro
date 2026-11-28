@@ -19,6 +19,7 @@ Every tool call made by an agent goes through one mediator, `ToolBoundary`, whic
 | MCP tool path for plan workers | Active | `MCP_TOOL_PATH_ENABLED` (default `true`) | `src/ai_brain/integration/masr_supervisor_bridge.py` (`_execute_plan_worker`) |
 | Search evidence and source snapshots | Active | `SearchEvidenceRecorder` | `src/core/acquisition/search_evidence.py` |
 | Source fetch tool (`source.fetch`) and PDF full-text extraction | Active | `MCPIntegration.fetch_source` and `ToolBoundary` | `src/core/acquisition/fetch_tool.py`, `pdf_text.py`, `service.py` |
+| Uploaded-document run evidence (zero-copy reference) | Active when `DOCUMENT_UPLOADS_ENABLED=true` | `POST /api/v1/documents/{document_id}/evidence` | `src/services/document_evidence_service.py`, `src/api/routes/documents.py` |
 | PDF text extraction | Active | document upload ingestion, through the `extract_child.py` subprocess | `src/core/acquisition/pdf_text.py`, `extract_child.py` |
 | Final-report artifact and claim records | Active | `_persist_transition` on `succeeded` | `src/core/claims/resolution.py`, `recording.py` |
 | Fixture claim-support pass | Active when configured | `CLAIM_SUPPORT_FIXTURE_MANIFEST` and `EVALUATION_DISPATCH_ENABLED` | `src/api/services/claim_support_evaluation_service.py`, `src/core/evaluation/fixture_support.py` |
@@ -182,7 +183,7 @@ Read-only tools (PAT scope `mcp:read`):
 
 - `get_research_status(execution_id)` — returns the same status payload as `GET /api/v1/query/execution/{execution_id}/status` (including `run_id`).
 - `get_research_results(execution_id)` — returns `run_id`, results with externally sourced items labelled `external_untrusted`, and per-claim verdict summaries from `agent_claim_supports` (or an explicit `unverified` marker when none exist).
-- `get_research_evidence(run_id, cursor, limit)` — calls the same `list_run_evidence` service as `GET /api/v1/runs/{run_id}/evidence` (metadata only: source URI, locator, SHA-256, trust label; keyset pagination on `(acquired_at, id)`, default 100, cap 500; foreign or unknown run returns not found).
+- `get_research_evidence(run_id, cursor, limit)` — calls the same `list_run_evidence` service as `GET /api/v1/runs/{run_id}/evidence` (metadata only: source URI, locator, SHA-256, trust label, `source_status`; keyset pagination on `(acquired_at, id)`, default 100, cap 500; foreign or unknown run returns not found).
 
 Execution tool (PAT scope `mcp:start`):
 

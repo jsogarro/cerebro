@@ -99,6 +99,25 @@ async def require_path_containing(
     assert any(fragment in p for p in paths), f"no served path contains {fragment!r}"
 
 
+async def seed_run(db: Any, org_id: str, *, status: str = "running") -> str:
+    """Insert one run for ``org_id`` in ``status`` (default non-terminal)."""
+    run_id = f"p12e-run-{uuid.uuid4().hex[:12]}"
+    async with db.transaction():
+        await db.execute(
+            """INSERT INTO agent_runs (id, run_id, tenant_id, organization_id,
+                 workflow_definition_id, workflow_definition_version,
+                 routing_policy_id, routing_policy_version, idempotency_key,
+                 requested_by, status, created_at, updated_at)
+               VALUES (gen_random_uuid(), $1, $2, $3::uuid, 'p12e', '1', 'p12e', '1',
+                 $1, 'p12e', $4, now(), now())""",
+            run_id,
+            org_id,
+            org_id,
+            status,
+        )
+    return run_id
+
+
 async def seed_run_with_evidence(db: Any, org_id: str) -> tuple[str, str]:
     """Insert one run, task, snapshot artifact and evidence row for ``org_id``."""
     run_id, task_id, artifact_id, evidence_id = (

@@ -142,6 +142,7 @@ def _start_document_purge(
     resources: AsyncExitStack,
     app: FastAPI,
     session_factory: Callable[[], AsyncSession] | None,
+    app_session_factory: Callable[[], AsyncSession] | None = None,
 ) -> asyncio.Task[None] | None:
     """Run the retention sweep until shutdown, whatever the upload flag says.
 
@@ -152,9 +153,16 @@ def _start_document_purge(
     resources.callback(app.state._state.pop, "document_purge_active", None)
     if session_factory is None:
         return None
-    task = asyncio.create_task(
-        run_purge_loop(session_factory, settings.DOCUMENT_PURGE_INTERVAL_S)
+    coro = (
+        run_purge_loop(
+            session_factory,
+            settings.DOCUMENT_PURGE_INTERVAL_S,
+            app_session_factory=app_session_factory,
+        )
+        if app_session_factory is not None
+        else run_purge_loop(session_factory, settings.DOCUMENT_PURGE_INTERVAL_S)
     )
+    task = asyncio.create_task(coro)
 
     def stopped(done: asyncio.Task[None]) -> None:
         if done.cancelled() or done.exception() is None:
@@ -537,7 +545,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                     wakeups.stop,
                 )
 
-        _start_document_purge(resources, app, maintenance_session_factory)
+        _start_document_purge(
+            resources, app, maintenance_session_factory, durable_session_factory
+        )
 
         app.state.document_jobs = set()
         app.state.critique_reserved = 0

@@ -36,7 +36,7 @@ the quarantine.
 import asyncio
 import hashlib
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -44,6 +44,7 @@ from typing import Final, final
 
 from pydantic import JsonValue, ValidationError
 
+from src.core.acquisition.pdf_text import ExtractedText
 from src.core.contracts.capabilities import ApprovalRef, CapabilityGrant
 from src.core.contracts.locators import InvalidLocatorError
 from src.core.contracts.pinning import PinnedVersions
@@ -57,6 +58,7 @@ from src.core.contracts.provenance import (
 )
 from src.core.contracts.redaction import redact, snapshot_digest
 from src.core.contracts.trust import TrustClassification
+from src.core.memory_encryption import document_cipher
 from src.core.tools.boundary import CancellationToken, ToolBoundary
 from src.core.tools.outcome import ToolOutcome, ToolOutcomeStatus
 from src.core.tools.prompts import RenderedPrompt
@@ -64,11 +66,18 @@ from src.core.tools.secrets import SecretProvider
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.evidence_repository import EvidenceRepository
 from src.repositories.tenant_scope import normalize_organization_id
+from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 
 from .fetch_tool import SOURCE_FETCH_TOOL, SourceFetchOutput
 from .pdf_text import ExtractedText, PageSpan, build_extracted_text_artifact
 from .resolution import UnresolvableLocatorError, locate, resolve
-from .snapshots import SnapshotIntegrityError, SnapshotNotFoundError, SnapshotStore
+from .snapshots import (
+    UPLOADED_DOCUMENT_URI_PREFIX,
+    SnapshotIntegrityError,
+    SnapshotNotFoundError,
+    SnapshotStore,
+    SourcePurgedError,
+)
 from .sources import SourceType, trust_for_source
 
 __all__ = [
@@ -216,6 +225,11 @@ class SourceAcquisitionService:
         clock: Callable[[], datetime],
         source_types: Mapping[str, SourceType] | None = None,
         id_factory: Callable[[], str] | None = None,
+        uploaded_documents: UploadedDocumentRepository | None = None,
+        document_loader: Callable[
+            [uuid.UUID, uuid.UUID], Awaitable[ExtractedText | None]
+        ]
+        | None = None,
     ) -> None:
         """Wire the seam.
 
@@ -251,6 +265,8 @@ class SourceAcquisitionService:
         self._clock = clock
         self._source_types = dict(source_types or {})
         self._id_factory = id_factory if id_factory is not None else _uuid4_hex
+        self._uploaded_documents = uploaded_documents
+        self._document_loader = document_loader
 
     async def acquire(
         self,
@@ -711,7 +727,15 @@ class SourceAcquisitionService:
                 f"evidence {evidence.evidence_id!r} cites snapshot artifact "
                 f"{evidence.snapshot_artifact_id!r}, which does not exist"
             )
-        data = self._store.get(row.storage_uri)
+        if row.storage_uri.startswith(UPLOADED_DOCUMENT_URI_PREFIX):
+            data = await self._read_uploaded_document_bytes(
+                row.storage_uri,
+                artifact_status=row.status,
+                evidence=evidence,
+                organization_id=organization_id,
+            )
+        else:
+            data = self._store.get(row.storage_uri)
         if snapshot_digest(data) != evidence.content_sha256:
             raise SnapshotIntegrityError(
                 f"evidence {evidence.evidence_id!r} cites digest "
@@ -727,6 +751,52 @@ class SourceAcquisitionService:
             text, known_secret_values=self._secret_provider.secret_values()
         )
         return redacted if isinstance(redacted, str) else text
+
+    async def _read_uploaded_document_bytes(
+        self,
+        storage_uri: str,
+        *,
+        artifact_status: str,
+        evidence: Evidence,
+        organization_id: str | None,
+    ) -> bytes:
+        if artifact_status == ArtifactStatus.INVALIDATED.value:
+            raise SourcePurgedError(
+                f"uploaded document snapshot {evidence.snapshot_artifact_id!r} "
+                "has been invalidated after source purge"
+            )
+        raw_id = storage_uri.removeprefix(UPLOADED_DOCUMENT_URI_PREFIX)
+        try:
+            document_id = uuid.UUID(raw_id)
+        except ValueError as error:
+            raise SnapshotIntegrityError(
+                f"malformed uploaded-document URI {storage_uri!r}"
+            ) from error
+
+        normalized_org = normalize_organization_id(organization_id)
+        extracted: ExtractedText | None
+        if self._document_loader is not None:
+            extracted = await self._document_loader(document_id, normalized_org)
+        elif self._uploaded_documents is not None:
+            extracted = await self._uploaded_documents.get_text_for_evidence(
+                document_id, organization_id=normalized_org
+            )
+        elif hasattr(self._artifacts, "session"):
+            repo = UploadedDocumentRepository(
+                self._artifacts.session, document_cipher()
+            )
+            extracted = await repo.get_text_for_evidence(
+                document_id, organization_id=normalized_org
+            )
+        else:
+            extracted = None
+
+        if extracted is None:
+            raise SourcePurgedError(
+                f"uploaded document {document_id} backing evidence "
+                f"{evidence.evidence_id!r} is no longer available"
+            )
+        return extracted.text.encode("utf-8")
 
     def _source_type_for(
         self, tool_name: str, declared: SourceType | None

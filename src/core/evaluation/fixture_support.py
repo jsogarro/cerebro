@@ -166,11 +166,14 @@ class EvidenceExcerpt:
 
     ``excerpt`` is ``None`` when the snapshot could not be read back at the
     digest the evidence cites; such evidence can never support a claim.
+    ``source_purged`` distinguishes an erased or expired upload from snapshot
+    corruption.
     """
 
     evidence_id: str
     content_sha256: str
     excerpt: str | None
+    source_purged: bool = False
 
 
 @dataclass(frozen=True)
@@ -241,6 +244,19 @@ def judge(
             continue
         readable = [c for c in candidates if c.excerpt is not None]
         if not readable:
+            if all(c.source_purged for c in candidates):
+                verdicts.append(
+                    verdict(
+                        ClaimSupportStatus.UNSUPPORTED,
+                        _explain(
+                            manifest,
+                            entry,
+                            "the cited upload is unavailable (source_purged).",
+                        ),
+                        reason=AbsentEvidenceReason.SOURCE_INACCESSIBLE,
+                    )
+                )
+                continue
             integrity_failures += 1
             verdicts.append(
                 verdict(

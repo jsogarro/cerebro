@@ -14,7 +14,7 @@ for a second timestamp to distinguish.
 import uuid
 from typing import Any
 
-from sqlalchemy import JSON, CheckConstraint, ForeignKey, Index, String, Text
+from sqlalchemy import JSON, CheckConstraint, ForeignKey, Index, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from src.core.contracts import ArtifactStatus, ProducerKind, TrustClassification
@@ -99,6 +99,12 @@ class AgentArtifact(BaseModel, OptionalPromptBindingMixin):
         Index("idx_agent_artifact_run_task", "run_id", "task_id"),
         Index(
             "idx_agent_artifact_org_status", "organization_id", "status", "created_at"
+        ),
+        Index(
+            "idx_agent_artifact_org_upload_uri",
+            "organization_id",
+            "storage_uri",
+            postgresql_where=text("storage_uri LIKE 'uploaded-document://%'"),
         ),
     )
 

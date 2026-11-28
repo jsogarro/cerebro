@@ -168,9 +168,11 @@ async def test_list_run_evidence_returns_metadata_only_and_paginates_on_acquired
         "content_sha256",
         "trust",
         "acquired_at",
+        "source_status",
     }
     assert "storage_uri" not in first
     assert first["trust"] == "external_untrusted"
+    assert first["source_status"] == "available"
 
     page2 = await list_run_evidence(
         db_session,

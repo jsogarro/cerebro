@@ -609,7 +609,7 @@ async def test_the_lifespan_starts_the_purge_when_a_database_is_available(
     monkeypatch.setattr(
         main,
         "_start_document_purge",
-        lambda stack, application, session_factory: seen.append(session_factory),
+        lambda stack, application, session_factory, *_: seen.append(session_factory),
     )
     async with main.lifespan(app):
         assert seen == [factory]

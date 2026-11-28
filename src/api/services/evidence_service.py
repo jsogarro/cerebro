@@ -15,7 +15,11 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.acquisition.resolution import resolve as resolve_locator
-from src.core.acquisition.snapshots import FilesystemSnapshotStore
+from src.core.acquisition.snapshots import (
+    UPLOADED_DOCUMENT_URI_PREFIX,
+    FilesystemSnapshotStore,
+)
+from src.core.acquisition.sources import SourceType
 from src.core.config import settings
 from src.core.contracts import ArtifactStatus
 from src.core.contracts.redaction import (
@@ -23,6 +27,8 @@ from src.core.contracts.redaction import (
     redact,
     snapshot_digest,
 )
+from src.models.db.artifact import AgentArtifact
+from src.models.db.evidence import AgentEvidence
 from src.models.db.session import tenant_session
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.evidence_repository import EvidenceRepository
@@ -30,6 +36,7 @@ from src.repositories.tenant_scope import (
     get_run_organization_id,
     normalize_organization_id,
 )
+from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 
 DEFAULT_EVIDENCE_LIMIT: Final[int] = 100
 MAX_EVIDENCE_LIMIT: Final[int] = 500
@@ -74,6 +81,7 @@ class RunEvidenceItem(BaseModel):
     content_sha256: str
     trust: str
     acquired_at: str
+    source_status: Literal["available", "source_purged"] = "available"
 
 
 class RunEvidenceExcerpt(BaseModel):
@@ -117,6 +125,75 @@ def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
         raise InvalidEvidenceCursorError("Invalid evidence pagination cursor") from exc
 
 
+def _upload_document_id(
+    row: AgentEvidence, artifact: AgentArtifact | None
+) -> tuple[bool, uuid.UUID | None]:
+    uri: str | None = None
+    if artifact is not None and artifact.storage_uri.startswith(
+        UPLOADED_DOCUMENT_URI_PREFIX
+    ):
+        uri = artifact.storage_uri
+    elif row.source_uri.startswith(UPLOADED_DOCUMENT_URI_PREFIX):
+        uri = row.source_uri
+    elif row.source_type != SourceType.UPLOADED_DOCUMENT.value:
+        return False, None
+
+    if uri is None:
+        return True, None
+    try:
+        return True, uuid.UUID(uri.removeprefix(UPLOADED_DOCUMENT_URI_PREFIX))
+    except ValueError:
+        return True, None
+
+
+async def _source_statuses(
+    session: AsyncSession,
+    page_rows: list[AgentEvidence],
+    *,
+    organization_id: uuid.UUID,
+) -> list[Literal["available", "source_purged"]]:
+    if not page_rows:
+        return []
+    artifacts_by_id = await ArtifactRepository(session).get_artifacts_by_ids(
+        [row.snapshot_artifact_id for row in page_rows],
+        organization_id=organization_id,
+    )
+    upload_info: list[tuple[bool, AgentArtifact | None, uuid.UUID | None]] = []
+    candidate_doc_ids: list[uuid.UUID] = []
+    for row in page_rows:
+        artifact = artifacts_by_id.get(row.snapshot_artifact_id)
+        is_upload, doc_id = _upload_document_id(row, artifact)
+        upload_info.append((is_upload, artifact, doc_id))
+        if (
+            is_upload
+            and artifact is not None
+            and artifact.status != ArtifactStatus.INVALIDATED.value
+            and doc_id is not None
+        ):
+            candidate_doc_ids.append(doc_id)
+
+    live_ids = (
+        await UploadedDocumentRepository(session, None).live_document_ids(
+            candidate_doc_ids, organization_id=organization_id
+        )
+        if candidate_doc_ids
+        else set()
+    )
+
+    statuses: list[Literal["available", "source_purged"]] = []
+    for is_upload, artifact, doc_id in upload_info:
+        if not is_upload or (
+            artifact is not None
+            and artifact.status != ArtifactStatus.INVALIDATED.value
+            and doc_id is not None
+            and doc_id in live_ids
+        ):
+            statuses.append("available")
+        else:
+            statuses.append("source_purged")
+    return statuses
+
+
 async def list_run_evidence(
     session: AsyncSession,
     run_id: str,
@@ -149,6 +226,9 @@ async def list_run_evidence(
         if has_more and page_rows
         else None
     )
+    statuses = await _source_statuses(
+        session, page_rows, organization_id=normalized_org
+    )
     items = [
         RunEvidenceItem(
             evidence_id=row.evidence_id,
@@ -158,8 +238,9 @@ async def list_run_evidence(
             content_sha256=row.content_sha256,
             trust=row.trust,
             acquired_at=row.acquired_at.isoformat(),
+            source_status=source_status,
         )
-        for row in page_rows
+        for row, source_status in zip(page_rows, statuses, strict=True)
     ]
     return RunEvidencePage(
         run_id=run_id,
