@@ -1,7 +1,7 @@
 """Add partial index on agent_artifacts for uploaded-document evidence URIs.
 
 Revision ID: f7b2c8d9e3a4
-Revises: e6a3b9c4d1f2
+Revises: e8f2a4c6d9b1
 Create Date: 2026-11-28
 
 Supports tenant-scoped invalidation of upload-backed snapshot artifacts when
@@ -17,7 +17,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision: str = "f7b2c8d9e3a4"
-down_revision: str | Sequence[str] | None = "e6a3b9c4d1f2"
+down_revision: str | Sequence[str] | None = "e8f2a4c6d9b1"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

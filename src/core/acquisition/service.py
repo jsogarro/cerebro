@@ -44,7 +44,6 @@ from typing import Final, final
 
 from pydantic import JsonValue, ValidationError
 
-from src.core.acquisition.pdf_text import ExtractedText
 from src.core.contracts.capabilities import ApprovalRef, CapabilityGrant
 from src.core.contracts.locators import InvalidLocatorError
 from src.core.contracts.pinning import PinnedVersions
