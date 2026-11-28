@@ -235,19 +235,215 @@ def test_trial_unknown_cost_is_never_zero_and_timeout_marks_usage_incomplete() -
     assert unpriced.duration_source == DURATION_UNKNOWN
 
 
-def test_trial_rejects_claim_support_rate_when_evaluation_not_attempted() -> None:
-    with pytest.raises(ValueError, match="not_attempted"):
-        ComparisonTrial(
-            case_id="c1",
-            workflow_id=DEFAULT_RESEARCH_WORKFLOW_ID,
-            workflow_version="1",
-            outcome="succeeded",
-            wall_seconds=1.0,
-            cost_usd=Decimal("0.01"),
-            usage_complete=True,
-            evaluation_status="not_attempted",
-            claim_support_rate=0.95,
+def test_trial_rejects_claim_support_rate_when_evaluation_is_not_a_verdict() -> None:
+    for status in ("not_attempted", "error", "abstained"):
+        with pytest.raises(ValueError, match="claim_support_rate"):
+            ComparisonTrial(
+                case_id="c1",
+                workflow_id=DEFAULT_RESEARCH_WORKFLOW_ID,
+                workflow_version="1",
+                outcome="succeeded",
+                wall_seconds=1.0,
+                cost_usd=Decimal("0.01"),
+                usage_complete=True,
+                evaluation_status=status,
+                claim_support_rate=0.95,
+            )
+
+
+def test_missing_duration_sets_mean_wall_seconds_none_and_keeps_complete_case_mean() -> (
+    None
+):
+    policy = _default_policy(fixture_mode=True)
+    baseline = [
+        _trial("c1", DEFAULT_RESEARCH_WORKFLOW_ID, wall_seconds=1.0),
+        _trial("c2", DEFAULT_RESEARCH_WORKFLOW_ID, wall_seconds=None),
+    ]
+    candidate = [
+        _trial(
+            "c1",
+            TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+            workflow_version="2",
+            wall_seconds=2.0,
+        ),
+        _trial(
+            "c2",
+            TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+            workflow_version="2",
+            wall_seconds=4.0,
+        ),
+    ]
+    report = build_comparison_report(
+        baseline_trials=baseline,
+        candidate_trials=candidate,
+        policy=policy,
+    )
+    assert report.baseline.missing_duration_cases == 1
+    assert report.baseline.mean_wall_seconds is None
+    assert report.baseline.complete_case_mean_wall_seconds == pytest.approx(1.0)
+    assert report.candidate.mean_wall_seconds == pytest.approx(3.0)
+    assert report.deltas.mean_wall_seconds_delta is None
+
+
+def test_extract_ledger_usage_returns_none_cost_when_unknown_usage_calls_nonzero() -> (
+    None
+):
+    from src.core.budget import BudgetLedger
+    from src.core.contracts import ExecutionBudget
+    from src.evals.workflow_comparison import _extract_ledger_usage
+
+    ledger = BudgetLedger(
+        ExecutionBudget(
+            max_cost_usd=Decimal("1.00"),
+            max_total_tokens=10_000,
+            max_tool_invocations=0,
+            max_parallel_tasks=1,
+            max_attempts_per_task=1,
+            task_timeout_seconds=60,
         )
+    )
+    reservation = ledger.reserve_call(
+        estimated_tokens=100, estimated_cost=Decimal("0.01")
+    )
+    ledger.settle(reservation, None)
+
+    cost, complete, reason = _extract_ledger_usage(
+        SimpleNamespace(_budget_ledger=ledger)
+    )
+    assert cost is None
+    assert complete is False
+    assert reason == "unknown_usage_calls=1"
+
+
+def test_harness_enforces_policy_isolates_evaluator_errors_and_uses_fresh_idempotency_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "MULTI_DOMAIN_MERGE_STRATEGY", "concat")
+    bridge, _ = _wired_comparison_bridge(
+        monkeypatch,
+        {
+            "You are a writer": "WRITER-OK",
+            "You are a data analyst": "ANALYTICS-OK",
+            "Synthesize": (
+                '{"integrated_findings": ["ok"], "comprehensive_narrative": "ok"}'
+            ),
+        },
+    )
+    masr = MASRouter(config={"enable_caching": False})
+    exec_service = DirectExecutionService(
+        masr_router=masr,
+        supervisor_bridge=bridge,
+        supervisor_factory=Mock(),
+    )
+    launch_service = WorkflowLaunchService(
+        get_test_workflow_catalog(), execution_service=exec_service
+    )
+
+    seen_keys: list[str] = []
+    real_launch = launch_service.launch
+
+    async def recording_launch(*args: Any, **kwargs: Any) -> Any:
+        seen_keys.append(str(kwargs["idempotency_key"]))
+        return await real_launch(*args, **kwargs)
+
+    monkeypatch.setattr(launch_service, "launch", recording_launch)
+
+    def crashing_evaluator(
+        _case: ComparisonCase, _status: Any
+    ) -> tuple[str, float | None]:
+        raise RuntimeError("evaluator crashed")
+
+    harness = WorkflowComparisonHarness(
+        launch_service=launch_service,
+        execution_service=exec_service,
+        tenant_context=TenantContext(user_id="eval-user", organization_id="eval-org"),
+        evaluator=crashing_evaluator,
+    )
+    cases = [ComparisonCase(case_id="c1", objective="Evaluate empirical retrieval")]
+
+    # Mismatched provider fails closed
+    bad_provider_policy = ComparisonPolicy(
+        provider="openai",
+        model="gpt-4o",
+        max_cost_usd=Decimal("0.50"),
+        max_total_tokens=40_000,
+        max_tool_invocations=5,
+        task_timeout_seconds=60,
+        fixture_mode=True,
+    )
+    with pytest.raises(ComparisonError, match="provider_allowlist"):
+        asyncio.run(
+            harness.compare(
+                cases=cases,
+                candidate_workflow_id=TEST_MULTI_DOMAIN_WORKFLOW_ID,
+                policy=bad_provider_policy,
+            )
+        )
+
+    # Non-empty tool_allowlist fails closed
+    bad_tool_policy = ComparisonPolicy(
+        provider="deepseek",
+        model="deepseek-chat",
+        max_cost_usd=Decimal("0.50"),
+        max_total_tokens=40_000,
+        max_tool_invocations=5,
+        task_timeout_seconds=60,
+        tool_allowlist=("academic_search",),
+        fixture_mode=True,
+    )
+    with pytest.raises(ComparisonError, match="tool_allowlist"):
+        asyncio.run(
+            harness.compare(
+                cases=cases,
+                candidate_workflow_id=TEST_MULTI_DOMAIN_WORKFLOW_ID,
+                policy=bad_tool_policy,
+            )
+        )
+
+    # Evaluator crash is isolated as evaluation_status="error"; repeat runs get fresh keys
+    r1 = asyncio.run(
+        harness.compare(
+            cases=cases,
+            candidate_workflow_id=TEST_MULTI_DOMAIN_WORKFLOW_ID,
+            policy=_default_policy(fixture_mode=True),
+        )
+    )
+    r2 = asyncio.run(
+        harness.compare(
+            cases=cases,
+            candidate_workflow_id=TEST_MULTI_DOMAIN_WORKFLOW_ID,
+            policy=_default_policy(fixture_mode=True),
+        )
+    )
+    assert r1.baseline_trials[0].evaluation_status == "error"
+    assert r2.baseline_trials[0].evaluation_status == "error"
+    assert r1.baseline_trials[0].claim_support_rate is None
+    assert r1.baseline.evaluated_cases == 0
+    assert r1.baseline.evaluation_error_cases == 1
+    assert len(seen_keys) == 4
+    assert len(set(seen_keys)) == 4
+
+    # Admission BUDGET_EXCEEDED becomes a budget_exceeded trial instead of aborting
+    tight_budget_policy = ComparisonPolicy(
+        provider="deepseek",
+        model="deepseek-chat",
+        max_cost_usd=Decimal("0.50"),
+        max_total_tokens=2_500,  # fits 1-worker baseline, fails 3-worker candidate
+        max_tool_invocations=5,
+        task_timeout_seconds=60,
+        fixture_mode=True,
+    )
+    r_budget = asyncio.run(
+        harness.compare(
+            cases=cases,
+            candidate_workflow_id=TEST_MULTI_DOMAIN_WORKFLOW_ID,
+            policy=tight_budget_policy,
+        )
+    )
+    assert r_budget.baseline.completed_cases == 1
+    assert r_budget.candidate.failed_cases == 1
+    assert r_budget.candidate_trials[0].outcome == "budget_exceeded"
+    assert r_budget.candidate_trials[0].failure_code == "BUDGET_EXCEEDED"
 
 
 # ---------------------------------------------------------------------------

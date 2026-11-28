@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -24,15 +25,10 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.api.services.workflow_catalog import (  # noqa: E402
-    PromotionRejectedError,
-    get_test_workflow_catalog,
-    get_workflow_catalog,
-    promote_workflow_variant,
-)
 from src.evals.workflow_comparison import (  # noqa: E402
     ComparisonError,
     WorkflowComparisonReport,
+    reject_json_constant,
 )
 from src.evals.workflow_promotion import (  # noqa: E402
     WorkflowPromotionPolicy,
@@ -41,7 +37,25 @@ from src.evals.workflow_promotion import (  # noqa: E402
 
 
 def _load_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(
+        path.read_text(encoding="utf-8"),
+        parse_constant=reject_json_constant,
+    )
+
+
+def _write_output_safely(path: Path, payload: dict[str, Any]) -> None:
+    """Refuse in-repo or existing paths and write decision JSON with mode 0600."""
+    resolved = path.resolve()
+    if resolved.is_relative_to(PROJECT_ROOT):
+        raise ValueError("output path must be outside the repository")
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(
+        str(resolved),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        0o600,
+    )
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, indent=2, sort_keys=True))
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -64,7 +78,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--output",
         type=Path,
         default=None,
-        help="Optional path to write the JSON promotion decision.",
+        help="Optional new path outside the repository to write the JSON decision (mode 0600).",
     )
     parser.add_argument(
         "--verify-promotion",
@@ -83,7 +97,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.policy is not None
             else WorkflowPromotionPolicy()
         )
-    except (OSError, ValueError, KeyError, ComparisonError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, ComparisonError) as exc:
         print(f"invalid comparison input: {exc}", file=sys.stderr)
         return 3
 
@@ -91,6 +105,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     payload: dict[str, Any] = decision.to_dict()
 
     if args.verify_promotion and decision.approved:
+        from src.api.services.workflow_catalog import (
+            PromotionRejectedError,
+            get_test_workflow_catalog,
+            get_workflow_catalog,
+            promote_workflow_variant,
+        )
+
         try:
             promoted = promote_workflow_variant(
                 get_workflow_catalog(),
@@ -103,16 +124,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         except PromotionRejectedError as exc:
             payload["promotion_verification_error"] = str(exc)
             if args.output is not None:
-                args.output.write_text(
-                    json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8"
-                )
+                try:
+                    _write_output_safely(args.output, payload)
+                except (OSError, ValueError) as write_exc:
+                    print(f"invalid output path: {write_exc}", file=sys.stderr)
+                    return 3
             print(f"promotion verification failed: {exc}", file=sys.stderr)
             return 3
 
     if args.output is not None:
-        args.output.write_text(
-            json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8"
-        )
+        try:
+            _write_output_safely(args.output, payload)
+        except (OSError, ValueError) as exc:
+            print(f"invalid output path: {exc}", file=sys.stderr)
+            return 3
 
     if decision.approved:
         return 0

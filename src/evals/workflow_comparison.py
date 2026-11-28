@@ -3,8 +3,9 @@
 Compares the single-worker baseline (``research.single-worker``) against a trusted
 test-only multi-worker catalogue variant on identical cases while holding model,
 tool, source, and budget policies fixed. Every failure, timeout, and incomplete
-trial remains in every denominator; unknown cost is never coerced to zero; and
-``not_attempted`` evaluations are kept distinct from ``passed``.
+trial remains in every denominator; unknown cost and missing duration are never
+coerced or silently dropped; and ``not_attempted``, ``error``, and ``abstained``
+evaluations are kept distinct from verdicted ``passed``/``failed`` evaluations.
 """
 
 from __future__ import annotations
@@ -16,26 +17,25 @@ import json
 import math
 import statistics
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from src.api.services.direct_execution_service import DirectExecutionService
-from src.api.services.workflow_catalog import DEFAULT_RESEARCH_WORKFLOW_ID
-from src.api.services.workflow_launch_service import (
-    BudgetHint,
-    WorkflowLaunchRequest,
-    WorkflowLaunchService,
-)
 from src.evals.cost_pilot import (
     DURATION_CONFIRMED,
     DURATION_RUNNER_WAIT,
     DURATION_UNKNOWN,
 )
-from src.middleware.tenant_context import TenantContext
+
+if TYPE_CHECKING:
+    from src.api.services.direct_execution_service import DirectExecutionService
+    from src.api.services.workflow_launch_service import WorkflowLaunchService
+    from src.middleware.tenant_context import TenantContext
 
 COMPARISON_SCHEMA_VERSION = "1"
+DEFAULT_BASELINE_WORKFLOW_ID = "research.single-worker"
 _VALID_OUTCOMES = frozenset(
     {"succeeded", "failed", "timed_out", "cancelled", "budget_exceeded"}
 )
@@ -43,6 +43,8 @@ _INCOMPLETE_OUTCOMES = frozenset({"timed_out", "cancelled"})
 _VALID_EVAL_STATUSES = frozenset(
     {"passed", "failed", "error", "abstained", "not_attempted"}
 )
+_VERDICT_EVAL_STATUSES = frozenset({"passed", "failed"})
+_NON_VERDICT_EVAL_STATUSES = frozenset({"not_attempted", "error", "abstained"})
 _VALID_DURATION_SOURCES = frozenset(
     {DURATION_CONFIRMED, DURATION_RUNNER_WAIT, DURATION_UNKNOWN}
 )
@@ -56,6 +58,11 @@ class ComparisonError(ValueError):
     """Raised when comparison inputs or artifacts fail structural validation."""
 
 
+def reject_json_constant(token: str) -> Any:
+    """Reject non-standard JSON tokens (NaN, Infinity, -Infinity)."""
+    raise ValueError(f"non-finite JSON constant {token!r} is not accepted")
+
+
 def _canonical_sha256(payload: Mapping[str, Any]) -> str:
     encoded = json.dumps(
         payload,
@@ -67,11 +74,58 @@ def _canonical_sha256(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _strict_mapping(value: Any, name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ComparisonError(f"{name} must be a JSON object")
+    if not all(type(key) is str for key in value):
+        raise ComparisonError(f"{name} keys must be strings")
+    return value
+
+
+def _strict_bool(value: Any, name: str) -> bool:
+    if type(value) is not bool:
+        raise ValueError(f"{name} must be a boolean")
+    return value
+
+
+def _strict_int(value: Any, name: str) -> int:
+    if type(value) is not int:
+        raise ValueError(f"{name} must be an integer")
+    return value
+
+
+def _strict_float(value: Any, name: str) -> float:
+    if type(value) not in (int, float):
+        raise ValueError(f"{name} must be numeric")
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} must be finite")
+    return parsed
+
+
+def _strict_optional_float(value: Any, name: str) -> float | None:
+    return None if value is None else _strict_float(value, name)
+
+
+def _strict_str(value: Any, name: str) -> str:
+    if type(value) is not str or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
+
+
+def _strict_optional_str(value: Any, name: str) -> str | None:
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise ValueError(f"{name} must be a string or null")
+    return value
+
+
 def _parse_decimal(value: Any, name: str) -> Decimal:
-    if isinstance(value, bool) or value is None:
-        raise ValueError(f"{name} must be a finite decimal value")
+    if type(value) is bool or value is None or type(value) not in (str, int, Decimal):
+        raise ValueError(f"{name} must be a decimal string or integer")
     try:
-        parsed = Decimal(str(value))
+        parsed = value if isinstance(value, Decimal) else Decimal(str(value))
     except InvalidOperation as exc:
         raise ValueError(f"{name} must be a valid decimal value") from exc
     if not parsed.is_finite():
@@ -81,17 +135,6 @@ def _parse_decimal(value: Any, name: str) -> Decimal:
 
 def _parse_optional_decimal(value: Any, name: str) -> Decimal | None:
     return None if value is None else _parse_decimal(value, name)
-
-
-def _parse_optional_float(value: Any, name: str) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be numeric")
-    parsed = float(value)
-    if not math.isfinite(parsed):
-        raise ValueError(f"{name} must be finite")
-    return parsed
 
 
 @dataclass(frozen=True)
@@ -105,12 +148,9 @@ class ComparisonCase:
     inputs: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if not self.case_id or not self.case_id.strip():
-            raise ValueError("case_id must be non-empty")
-        if not self.objective or not self.objective.strip():
-            raise ValueError("objective must be non-empty")
-        if not self.domain or not self.domain.strip():
-            raise ValueError("domain must be non-empty")
+        _strict_str(self.case_id, "case_id")
+        _strict_str(self.objective, "objective")
+        _strict_str(self.domain, "domain")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -122,16 +162,16 @@ class ComparisonCase:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ComparisonCase:
-        raw_inputs = data.get("inputs") or {}
-        if not isinstance(raw_inputs, Mapping):
-            raise ValueError("inputs must be a mapping")
+    def from_dict(cls, data: Any) -> ComparisonCase:
+        obj = _strict_mapping(data, "comparison case")
+        raw_inputs = obj.get("inputs", {})
+        inputs = _strict_mapping(raw_inputs, "inputs")
         return cls(
-            case_id=str(data["case_id"]),
-            objective=str(data["objective"]),
-            domain=str(data.get("domain", "research")),
-            origin_id=None if data.get("origin_id") is None else str(data["origin_id"]),
-            inputs=dict(raw_inputs),
+            case_id=_strict_str(obj["case_id"], "case_id"),
+            objective=_strict_str(obj["objective"], "objective"),
+            domain=_strict_str(obj.get("domain", "research"), "domain"),
+            origin_id=_strict_optional_str(obj.get("origin_id"), "origin_id"),
+            inputs=dict(inputs),
         )
 
 
@@ -149,20 +189,25 @@ class ComparisonPolicy:
     source_digest: str | None = None
     fixture_mode: bool = True
     judge_enabled: bool = False
+    evaluator_id: str | None = None
+    evaluator_version: str | None = None
+    calibration_digest: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.provider.strip() or not self.model.strip():
-            raise ValueError("provider and model must be non-empty")
-        if not self.max_cost_usd.is_finite() or self.max_cost_usd < 0:
+        _strict_str(self.provider, "provider")
+        _strict_str(self.model, "model")
+        if not isinstance(self.max_cost_usd, Decimal) or (
+            not self.max_cost_usd.is_finite() or self.max_cost_usd < 0
+        ):
             raise ValueError("max_cost_usd must be finite and non-negative")
-        if self.max_total_tokens < 1:
+        if _strict_int(self.max_total_tokens, "max_total_tokens") < 1:
             raise ValueError("max_total_tokens must be positive")
-        if self.max_tool_invocations < 0:
+        if _strict_int(self.max_tool_invocations, "max_tool_invocations") < 0:
             raise ValueError("max_tool_invocations must be non-negative")
-        if self.task_timeout_seconds < 1:
+        if _strict_int(self.task_timeout_seconds, "task_timeout_seconds") < 1:
             raise ValueError("task_timeout_seconds must be positive")
-        if type(self.fixture_mode) is not bool or type(self.judge_enabled) is not bool:
-            raise ValueError("fixture_mode and judge_enabled must be booleans")
+        _strict_bool(self.fixture_mode, "fixture_mode")
+        _strict_bool(self.judge_enabled, "judge_enabled")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -176,31 +221,46 @@ class ComparisonPolicy:
             "source_digest": self.source_digest,
             "fixture_mode": self.fixture_mode,
             "judge_enabled": self.judge_enabled,
+            "evaluator_id": self.evaluator_id,
+            "evaluator_version": self.evaluator_version,
+            "calibration_digest": self.calibration_digest,
         }
 
     def policy_digest(self) -> str:
         return _canonical_sha256(self.to_dict())
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ComparisonPolicy:
-        raw_tools = data.get("tool_allowlist", ())
-        if not isinstance(raw_tools, (list, tuple)):
-            raise ValueError("tool_allowlist must be a sequence")
+    def from_dict(cls, data: Any) -> ComparisonPolicy:
+        obj = _strict_mapping(data, "comparison policy")
+        raw_tools = obj.get("tool_allowlist", [])
+        if type(raw_tools) not in (list, tuple) or not all(
+            type(item) is str for item in raw_tools
+        ):
+            raise ValueError("tool_allowlist must be a list of strings")
         return cls(
-            provider=str(data["provider"]),
-            model=str(data["model"]),
-            max_cost_usd=_parse_decimal(data["max_cost_usd"], "max_cost_usd"),
-            max_total_tokens=int(data["max_total_tokens"]),
-            max_tool_invocations=int(data["max_tool_invocations"]),
-            task_timeout_seconds=int(data["task_timeout_seconds"]),
-            tool_allowlist=tuple(str(item) for item in raw_tools),
-            source_digest=(
-                None
-                if data.get("source_digest") is None
-                else str(data["source_digest"])
+            provider=_strict_str(obj["provider"], "provider"),
+            model=_strict_str(obj["model"], "model"),
+            max_cost_usd=_parse_decimal(obj["max_cost_usd"], "max_cost_usd"),
+            max_total_tokens=_strict_int(obj["max_total_tokens"], "max_total_tokens"),
+            max_tool_invocations=_strict_int(
+                obj["max_tool_invocations"], "max_tool_invocations"
             ),
-            fixture_mode=bool(data["fixture_mode"]),
-            judge_enabled=bool(data["judge_enabled"]),
+            task_timeout_seconds=_strict_int(
+                obj["task_timeout_seconds"], "task_timeout_seconds"
+            ),
+            tool_allowlist=tuple(raw_tools),
+            source_digest=_strict_optional_str(
+                obj.get("source_digest"), "source_digest"
+            ),
+            fixture_mode=_strict_bool(obj["fixture_mode"], "fixture_mode"),
+            judge_enabled=_strict_bool(obj["judge_enabled"], "judge_enabled"),
+            evaluator_id=_strict_optional_str(obj.get("evaluator_id"), "evaluator_id"),
+            evaluator_version=_strict_optional_str(
+                obj.get("evaluator_version"), "evaluator_version"
+            ),
+            calibration_digest=_strict_optional_str(
+                obj.get("calibration_digest"), "calibration_digest"
+            ),
         )
 
 
@@ -228,10 +288,10 @@ class ComparisonTrial:
     timeout_threshold_seconds: float | None = None
 
     def __post_init__(self) -> None:
-        if not self.case_id.strip():
-            raise ValueError("case_id must be non-empty")
-        if not self.workflow_id.strip() or not self.workflow_version.strip():
-            raise ValueError("workflow_id and workflow_version must be non-empty")
+        _strict_str(self.case_id, "case_id")
+        _strict_str(self.workflow_id, "workflow_id")
+        _strict_str(self.workflow_version, "workflow_version")
+        _strict_bool(self.usage_complete, "usage_complete")
         if self.outcome not in _VALID_OUTCOMES:
             raise ValueError(f"unsupported outcome {self.outcome!r}")
         if self.evaluation_status not in _VALID_EVAL_STATUSES:
@@ -241,24 +301,33 @@ class ComparisonTrial:
         if self.duration_source not in _VALID_DURATION_SOURCES:
             raise ValueError(f"unsupported duration_source {self.duration_source!r}")
         if self.cost_usd is not None and (
-            not self.cost_usd.is_finite() or self.cost_usd < 0
+            not isinstance(self.cost_usd, Decimal)
+            or not self.cost_usd.is_finite()
+            or self.cost_usd < 0
         ):
             raise ValueError("cost_usd must be finite and non-negative")
         if self.wall_seconds is not None and (
-            not math.isfinite(self.wall_seconds) or self.wall_seconds < 0
+            type(self.wall_seconds) not in (int, float)
+            or not math.isfinite(self.wall_seconds)
+            or self.wall_seconds < 0
         ):
             raise ValueError("wall_seconds must be finite and non-negative")
         if self.claim_support_rate is not None:
-            if self.evaluation_status == "not_attempted":
+            if self.evaluation_status in _NON_VERDICT_EVAL_STATUSES:
                 raise ValueError(
-                    "claim_support_rate cannot be set when evaluation_status is not_attempted"
+                    "claim_support_rate cannot be set when evaluation_status is "
+                    f"{self.evaluation_status!r}"
                 )
             if (
-                not math.isfinite(self.claim_support_rate)
+                type(self.claim_support_rate) not in (int, float)
+                or not math.isfinite(self.claim_support_rate)
                 or not 0.0 <= self.claim_support_rate <= 1.0
             ):
                 raise ValueError("claim_support_rate must be finite and within [0, 1]")
-        if self.verifier_rounds < 0 or self.workers_used < 0:
+        if (
+            _strict_int(self.verifier_rounds, "verifier_rounds") < 0
+            or _strict_int(self.workers_used, "workers_used") < 0
+        ):
             raise ValueError("verifier_rounds and workers_used must be non-negative")
 
         # Mirror RunSample honesty rules: unknown cost or unsettled outcomes
@@ -306,38 +375,42 @@ class ComparisonTrial:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ComparisonTrial:
-        raw_cost = data.get("cost_usd")
+    def from_dict(cls, data: Any) -> ComparisonTrial:
+        obj = _strict_mapping(data, "comparison trial")
+        raw_cost = obj.get("cost_usd")
+        raw_usage = obj.get("usage_complete", raw_cost is not None)
         return cls(
-            case_id=str(data["case_id"]),
-            workflow_id=str(data["workflow_id"]),
-            workflow_version=str(data["workflow_version"]),
-            outcome=str(data["outcome"]),
-            wall_seconds=_parse_optional_float(
-                data.get("wall_seconds"), "wall_seconds"
+            case_id=_strict_str(obj["case_id"], "case_id"),
+            workflow_id=_strict_str(obj["workflow_id"], "workflow_id"),
+            workflow_version=_strict_str(obj["workflow_version"], "workflow_version"),
+            outcome=_strict_str(obj["outcome"], "outcome"),
+            wall_seconds=_strict_optional_float(
+                obj.get("wall_seconds"), "wall_seconds"
             ),
             cost_usd=_parse_optional_decimal(raw_cost, "cost_usd"),
-            usage_complete=bool(data.get("usage_complete", raw_cost is not None)),
-            incomplete_usage_reason=(
-                None
-                if data.get("incomplete_usage_reason") is None
-                else str(data["incomplete_usage_reason"])
+            usage_complete=_strict_bool(raw_usage, "usage_complete"),
+            incomplete_usage_reason=_strict_optional_str(
+                obj.get("incomplete_usage_reason"), "incomplete_usage_reason"
             ),
-            duration_source=str(data.get("duration_source", DURATION_CONFIRMED)),
-            evaluation_status=str(data.get("evaluation_status", "not_attempted")),
-            claim_support_rate=_parse_optional_float(
-                data.get("claim_support_rate"), "claim_support_rate"
+            duration_source=_strict_str(
+                obj.get("duration_source", DURATION_CONFIRMED), "duration_source"
             ),
-            verifier_rounds=int(data.get("verifier_rounds", 0)),
-            workers_used=int(data.get("workers_used", 0)),
-            run_id=None if data.get("run_id") is None else str(data["run_id"]),
-            trial_id=None if data.get("trial_id") is None else str(data["trial_id"]),
-            origin_id=None if data.get("origin_id") is None else str(data["origin_id"]),
-            failure_code=(
-                None if data.get("failure_code") is None else str(data["failure_code"])
+            evaluation_status=_strict_str(
+                obj.get("evaluation_status", "not_attempted"), "evaluation_status"
             ),
-            timeout_threshold_seconds=_parse_optional_float(
-                data.get("timeout_threshold_seconds"), "timeout_threshold_seconds"
+            claim_support_rate=_strict_optional_float(
+                obj.get("claim_support_rate"), "claim_support_rate"
+            ),
+            verifier_rounds=_strict_int(
+                obj.get("verifier_rounds", 0), "verifier_rounds"
+            ),
+            workers_used=_strict_int(obj.get("workers_used", 0), "workers_used"),
+            run_id=_strict_optional_str(obj.get("run_id"), "run_id"),
+            trial_id=_strict_optional_str(obj.get("trial_id"), "trial_id"),
+            origin_id=_strict_optional_str(obj.get("origin_id"), "origin_id"),
+            failure_code=_strict_optional_str(obj.get("failure_code"), "failure_code"),
+            timeout_threshold_seconds=_strict_optional_float(
+                obj.get("timeout_threshold_seconds"), "timeout_threshold_seconds"
             ),
         )
 
@@ -358,6 +431,8 @@ class ArmSummary:
     timeout_rate: float
     evaluated_cases: int
     not_attempted_cases: int
+    evaluation_error_cases: int
+    evaluation_abstained_cases: int
     evaluation_passed_cases: int
     evaluation_pass_rate: float | None
     claim_support_rate: float | None
@@ -368,6 +443,7 @@ class ArmSummary:
     mean_cost_usd: Decimal | None
     complete_case_mean_cost_usd: Decimal | None
     mean_wall_seconds: float | None
+    complete_case_mean_wall_seconds: float | None
     missing_duration_cases: int
     unconfirmed_duration_cases: int
     verifier_rounds_mean: float
@@ -386,6 +462,8 @@ class ArmSummary:
             "timeout_rate": self.timeout_rate,
             "evaluated_cases": self.evaluated_cases,
             "not_attempted_cases": self.not_attempted_cases,
+            "evaluation_error_cases": self.evaluation_error_cases,
+            "evaluation_abstained_cases": self.evaluation_abstained_cases,
             "evaluation_passed_cases": self.evaluation_passed_cases,
             "evaluation_pass_rate": self.evaluation_pass_rate,
             "claim_support_rate": self.claim_support_rate,
@@ -402,58 +480,84 @@ class ArmSummary:
                 else str(self.complete_case_mean_cost_usd)
             ),
             "mean_wall_seconds": self.mean_wall_seconds,
+            "complete_case_mean_wall_seconds": self.complete_case_mean_wall_seconds,
             "missing_duration_cases": self.missing_duration_cases,
             "unconfirmed_duration_cases": self.unconfirmed_duration_cases,
             "verifier_rounds_mean": self.verifier_rounds_mean,
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ArmSummary:
+    def from_dict(cls, data: Any) -> ArmSummary:
+        obj = _strict_mapping(data, "arm summary")
         return cls(
-            workflow_id=str(data["workflow_id"]),
-            workflow_version=str(data["workflow_version"]),
-            total_cases=int(data["total_cases"]),
-            completed_cases=int(data["completed_cases"]),
-            failed_cases=int(data["failed_cases"]),
-            timed_out_cases=int(data["timed_out_cases"]),
-            cancelled_cases=int(data["cancelled_cases"]),
-            success_rate=float(data["success_rate"]),
-            failure_rate=float(data["failure_rate"]),
-            timeout_rate=float(data["timeout_rate"]),
-            evaluated_cases=int(data["evaluated_cases"]),
-            not_attempted_cases=int(data["not_attempted_cases"]),
-            evaluation_passed_cases=int(data["evaluation_passed_cases"]),
-            evaluation_pass_rate=_parse_optional_float(
-                data.get("evaluation_pass_rate"), "evaluation_pass_rate"
+            workflow_id=_strict_str(obj["workflow_id"], "workflow_id"),
+            workflow_version=_strict_str(obj["workflow_version"], "workflow_version"),
+            total_cases=_strict_int(obj["total_cases"], "total_cases"),
+            completed_cases=_strict_int(obj["completed_cases"], "completed_cases"),
+            failed_cases=_strict_int(obj["failed_cases"], "failed_cases"),
+            timed_out_cases=_strict_int(obj["timed_out_cases"], "timed_out_cases"),
+            cancelled_cases=_strict_int(obj["cancelled_cases"], "cancelled_cases"),
+            success_rate=_strict_float(obj["success_rate"], "success_rate"),
+            failure_rate=_strict_float(obj["failure_rate"], "failure_rate"),
+            timeout_rate=_strict_float(obj["timeout_rate"], "timeout_rate"),
+            evaluated_cases=_strict_int(obj["evaluated_cases"], "evaluated_cases"),
+            not_attempted_cases=_strict_int(
+                obj["not_attempted_cases"], "not_attempted_cases"
             ),
-            claim_support_rate=_parse_optional_float(
-                data.get("claim_support_rate"), "claim_support_rate"
+            evaluation_error_cases=_strict_int(
+                obj["evaluation_error_cases"], "evaluation_error_cases"
             ),
-            complete_case_claim_support_rate=_parse_optional_float(
-                data.get("complete_case_claim_support_rate"),
+            evaluation_abstained_cases=_strict_int(
+                obj["evaluation_abstained_cases"], "evaluation_abstained_cases"
+            ),
+            evaluation_passed_cases=_strict_int(
+                obj["evaluation_passed_cases"], "evaluation_passed_cases"
+            ),
+            evaluation_pass_rate=_strict_optional_float(
+                obj.get("evaluation_pass_rate"), "evaluation_pass_rate"
+            ),
+            claim_support_rate=_strict_optional_float(
+                obj.get("claim_support_rate"), "claim_support_rate"
+            ),
+            complete_case_claim_support_rate=_strict_optional_float(
+                obj.get("complete_case_claim_support_rate"),
                 "complete_case_claim_support_rate",
             ),
-            usage_complete=bool(data["usage_complete"]),
-            usage_complete_cases=int(data["usage_complete_cases"]),
-            missing_usage_cases=int(data["missing_usage_cases"]),
+            usage_complete=_strict_bool(obj["usage_complete"], "usage_complete"),
+            usage_complete_cases=_strict_int(
+                obj["usage_complete_cases"], "usage_complete_cases"
+            ),
+            missing_usage_cases=_strict_int(
+                obj["missing_usage_cases"], "missing_usage_cases"
+            ),
             mean_cost_usd=_parse_optional_decimal(
-                data.get("mean_cost_usd"), "mean_cost_usd"
+                obj.get("mean_cost_usd"), "mean_cost_usd"
             ),
             complete_case_mean_cost_usd=_parse_optional_decimal(
-                data.get("complete_case_mean_cost_usd"), "complete_case_mean_cost_usd"
+                obj.get("complete_case_mean_cost_usd"), "complete_case_mean_cost_usd"
             ),
-            mean_wall_seconds=_parse_optional_float(
-                data.get("mean_wall_seconds"), "mean_wall_seconds"
+            mean_wall_seconds=_strict_optional_float(
+                obj.get("mean_wall_seconds"), "mean_wall_seconds"
             ),
-            missing_duration_cases=int(data["missing_duration_cases"]),
-            unconfirmed_duration_cases=int(data["unconfirmed_duration_cases"]),
-            verifier_rounds_mean=float(data["verifier_rounds_mean"]),
+            complete_case_mean_wall_seconds=_strict_optional_float(
+                obj.get("complete_case_mean_wall_seconds"),
+                "complete_case_mean_wall_seconds",
+            ),
+            missing_duration_cases=_strict_int(
+                obj["missing_duration_cases"], "missing_duration_cases"
+            ),
+            unconfirmed_duration_cases=_strict_int(
+                obj["unconfirmed_duration_cases"], "unconfirmed_duration_cases"
+            ),
+            verifier_rounds_mean=_strict_float(
+                obj["verifier_rounds_mean"], "verifier_rounds_mean"
+            ),
         )
 
 
 @dataclass(frozen=True)
 class ComparisonDeltas:
-    """Candidate minus baseline deltas; None when either arm lacks data."""
+    """Candidate minus baseline deltas; None when either arm lacks complete data."""
 
     success_rate_delta: float
     failure_rate_delta: float
@@ -481,25 +585,83 @@ class ComparisonDeltas:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ComparisonDeltas:
+    def from_dict(cls, data: Any) -> ComparisonDeltas:
+        obj = _strict_mapping(data, "comparison deltas")
         return cls(
-            success_rate_delta=float(data["success_rate_delta"]),
-            failure_rate_delta=float(data["failure_rate_delta"]),
-            timeout_rate_delta=float(data["timeout_rate_delta"]),
-            claim_support_rate_delta=_parse_optional_float(
-                data.get("claim_support_rate_delta"), "claim_support_rate_delta"
+            success_rate_delta=_strict_float(
+                obj["success_rate_delta"], "success_rate_delta"
             ),
-            evaluation_pass_rate_delta=_parse_optional_float(
-                data.get("evaluation_pass_rate_delta"), "evaluation_pass_rate_delta"
+            failure_rate_delta=_strict_float(
+                obj["failure_rate_delta"], "failure_rate_delta"
+            ),
+            timeout_rate_delta=_strict_float(
+                obj["timeout_rate_delta"], "timeout_rate_delta"
+            ),
+            claim_support_rate_delta=_strict_optional_float(
+                obj.get("claim_support_rate_delta"), "claim_support_rate_delta"
+            ),
+            evaluation_pass_rate_delta=_strict_optional_float(
+                obj.get("evaluation_pass_rate_delta"), "evaluation_pass_rate_delta"
             ),
             mean_cost_usd_delta=_parse_optional_decimal(
-                data.get("mean_cost_usd_delta"), "mean_cost_usd_delta"
+                obj.get("mean_cost_usd_delta"), "mean_cost_usd_delta"
             ),
-            mean_wall_seconds_delta=_parse_optional_float(
-                data.get("mean_wall_seconds_delta"), "mean_wall_seconds_delta"
+            mean_wall_seconds_delta=_strict_optional_float(
+                obj.get("mean_wall_seconds_delta"), "mean_wall_seconds_delta"
             ),
-            verifier_rounds_mean_delta=float(data["verifier_rounds_mean_delta"]),
+            verifier_rounds_mean_delta=_strict_float(
+                obj["verifier_rounds_mean_delta"], "verifier_rounds_mean_delta"
+            ),
         )
+
+
+def _subtract_optional_float(
+    candidate: float | None, baseline: float | None
+) -> float | None:
+    if candidate is None or baseline is None:
+        return None
+    return candidate - baseline
+
+
+def _subtract_optional_decimal(
+    candidate: Decimal | None, baseline: Decimal | None
+) -> Decimal | None:
+    if candidate is None or baseline is None:
+        return None
+    return candidate - baseline
+
+
+def _compute_deltas(
+    baseline_summary: ArmSummary, candidate_summary: ArmSummary
+) -> ComparisonDeltas:
+    return ComparisonDeltas(
+        success_rate_delta=(
+            candidate_summary.success_rate - baseline_summary.success_rate
+        ),
+        failure_rate_delta=(
+            candidate_summary.failure_rate - baseline_summary.failure_rate
+        ),
+        timeout_rate_delta=(
+            candidate_summary.timeout_rate - baseline_summary.timeout_rate
+        ),
+        claim_support_rate_delta=_subtract_optional_float(
+            candidate_summary.claim_support_rate, baseline_summary.claim_support_rate
+        ),
+        evaluation_pass_rate_delta=_subtract_optional_float(
+            candidate_summary.evaluation_pass_rate,
+            baseline_summary.evaluation_pass_rate,
+        ),
+        mean_cost_usd_delta=_subtract_optional_decimal(
+            candidate_summary.mean_cost_usd, baseline_summary.mean_cost_usd
+        ),
+        mean_wall_seconds_delta=_subtract_optional_float(
+            candidate_summary.mean_wall_seconds, baseline_summary.mean_wall_seconds
+        ),
+        verifier_rounds_mean_delta=(
+            candidate_summary.verifier_rounds_mean
+            - baseline_summary.verifier_rounds_mean
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -522,6 +684,86 @@ class WorkflowComparisonReport:
     provenance: Mapping[str, Any]
     baseline_trials: tuple[ComparisonTrial, ...]
     candidate_trials: tuple[ComparisonTrial, ...]
+
+    def __post_init__(self) -> None:
+        if self.schema_version != COMPARISON_SCHEMA_VERSION:
+            raise ComparisonError(
+                f"unsupported comparison schema_version {self.schema_version!r}"
+            )
+        if not self.baseline_trials or not self.candidate_trials:
+            raise ComparisonError("baseline and candidate trials must be non-empty")
+        baseline_ids = [t.case_id for t in self.baseline_trials]
+        candidate_ids = [t.case_id for t in self.candidate_trials]
+        if len(baseline_ids) != len(set(baseline_ids)) or len(candidate_ids) != len(
+            set(candidate_ids)
+        ):
+            raise ComparisonError("case IDs must be unique within each arm")
+        if set(baseline_ids) != set(candidate_ids):
+            raise ComparisonError(
+                "baseline and candidate arms must execute on identical case IDs"
+            )
+        expected_case_ids = tuple(sorted(set(baseline_ids)))
+        if (
+            self.case_ids != expected_case_ids
+            or tuple(baseline_ids) != expected_case_ids
+            or tuple(candidate_ids) != expected_case_ids
+        ):
+            raise ComparisonError(
+                "case_ids and trial ordering do not match canonical paired case IDs"
+            )
+        expected_policy_digest = self.policy.policy_digest()
+        if self.policy_digest != expected_policy_digest:
+            raise ComparisonError("policy_digest does not match comparison policy")
+        if self.fixture_mode is not self.policy.fixture_mode:
+            raise ComparisonError("fixture_mode does not match policy.fixture_mode")
+        if self.judge_enabled is not self.policy.judge_enabled:
+            raise ComparisonError("judge_enabled does not match policy.judge_enabled")
+
+        recomputed_baseline = summarize_arm(self.baseline_trials)
+        recomputed_candidate = summarize_arm(self.candidate_trials)
+        if (
+            recomputed_baseline.workflow_id == recomputed_candidate.workflow_id
+            and recomputed_baseline.workflow_version
+            == recomputed_candidate.workflow_version
+        ):
+            raise ComparisonError(
+                "baseline and candidate must name distinct workflow variants"
+            )
+        if (
+            self.baseline_workflow_id != recomputed_baseline.workflow_id
+            or self.baseline_workflow_version != recomputed_baseline.workflow_version
+            or self.candidate_workflow_id != recomputed_candidate.workflow_id
+            or self.candidate_workflow_version != recomputed_candidate.workflow_version
+        ):
+            raise ComparisonError(
+                "report workflow headers do not match trial workflows"
+            )
+        if self.baseline != recomputed_baseline:
+            raise ComparisonError(
+                "baseline summary does not match recomputed baseline_trials"
+            )
+        if self.candidate != recomputed_candidate:
+            raise ComparisonError(
+                "candidate summary does not match recomputed candidate_trials"
+            )
+        recomputed_deltas = _compute_deltas(recomputed_baseline, recomputed_candidate)
+        if self.deltas != recomputed_deltas:
+            raise ComparisonError("deltas do not match recomputed arm summaries")
+
+        expected_prov = {
+            "fixture_mode": self.fixture_mode,
+            "judge_enabled": self.judge_enabled,
+            "baseline_workflow_id": self.baseline_workflow_id,
+            "baseline_workflow_version": self.baseline_workflow_version,
+            "candidate_workflow_id": self.candidate_workflow_id,
+            "candidate_workflow_version": self.candidate_workflow_version,
+            "policy_digest": self.policy_digest,
+        }
+        for key, expected_value in expected_prov.items():
+            if self.provenance.get(key) != expected_value:
+                raise ComparisonError(
+                    f"provenance[{key!r}] does not match verified report state"
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -548,34 +790,44 @@ class WorkflowComparisonReport:
         return _canonical_sha256(self.to_dict())
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> WorkflowComparisonReport:
-        raw_case_ids = data.get("case_ids")
-        raw_baseline_trials = data.get("baseline_trials")
-        raw_candidate_trials = data.get("candidate_trials")
-        raw_provenance = data.get("provenance")
+    def from_dict(cls, data: Any) -> WorkflowComparisonReport:
+        obj = _strict_mapping(data, "comparison report")
+        raw_case_ids = obj.get("case_ids")
+        raw_baseline_trials = obj.get("baseline_trials")
+        raw_candidate_trials = obj.get("candidate_trials")
+        raw_provenance = obj.get("provenance")
         if (
-            not isinstance(raw_case_ids, list)
-            or not isinstance(raw_baseline_trials, list)
-            or not isinstance(raw_candidate_trials, list)
+            type(raw_case_ids) is not list
+            or not all(type(item) is str for item in raw_case_ids)
+            or type(raw_baseline_trials) is not list
+            or type(raw_candidate_trials) is not list
             or not isinstance(raw_provenance, Mapping)
         ):
             raise ComparisonError(
                 "comparison report has malformed top-level collections"
             )
         return cls(
-            schema_version=str(data["schema_version"]),
-            baseline_workflow_id=str(data["baseline_workflow_id"]),
-            baseline_workflow_version=str(data["baseline_workflow_version"]),
-            candidate_workflow_id=str(data["candidate_workflow_id"]),
-            candidate_workflow_version=str(data["candidate_workflow_version"]),
-            policy=ComparisonPolicy.from_dict(data["policy"]),
-            policy_digest=str(data["policy_digest"]),
-            fixture_mode=bool(data["fixture_mode"]),
-            judge_enabled=bool(data["judge_enabled"]),
-            case_ids=tuple(str(item) for item in raw_case_ids),
-            baseline=ArmSummary.from_dict(data["baseline"]),
-            candidate=ArmSummary.from_dict(data["candidate"]),
-            deltas=ComparisonDeltas.from_dict(data["deltas"]),
+            schema_version=_strict_str(obj["schema_version"], "schema_version"),
+            baseline_workflow_id=_strict_str(
+                obj["baseline_workflow_id"], "baseline_workflow_id"
+            ),
+            baseline_workflow_version=_strict_str(
+                obj["baseline_workflow_version"], "baseline_workflow_version"
+            ),
+            candidate_workflow_id=_strict_str(
+                obj["candidate_workflow_id"], "candidate_workflow_id"
+            ),
+            candidate_workflow_version=_strict_str(
+                obj["candidate_workflow_version"], "candidate_workflow_version"
+            ),
+            policy=ComparisonPolicy.from_dict(obj["policy"]),
+            policy_digest=_strict_str(obj["policy_digest"], "policy_digest"),
+            fixture_mode=_strict_bool(obj["fixture_mode"], "fixture_mode"),
+            judge_enabled=_strict_bool(obj["judge_enabled"], "judge_enabled"),
+            case_ids=tuple(raw_case_ids),
+            baseline=ArmSummary.from_dict(obj["baseline"]),
+            candidate=ArmSummary.from_dict(obj["candidate"]),
+            deltas=ComparisonDeltas.from_dict(obj["deltas"]),
             provenance=dict(raw_provenance),
             baseline_trials=tuple(
                 ComparisonTrial.from_dict(item) for item in raw_baseline_trials
@@ -606,8 +858,17 @@ def summarize_arm(trials: Sequence[ComparisonTrial]) -> ArmSummary:
     failure_rate = (total_cases - completed_cases) / total_cases
     timeout_rate = timed_out_cases / total_cases
 
-    evaluated_cases = sum(1 for t in trials if t.evaluation_status != "not_attempted")
-    not_attempted_cases = total_cases - evaluated_cases
+    # Only passed/failed verdicts count as evaluated; errors/abstentions stay separate.
+    evaluated_cases = sum(
+        1 for t in trials if t.evaluation_status in _VERDICT_EVAL_STATUSES
+    )
+    not_attempted_cases = sum(
+        1 for t in trials if t.evaluation_status == "not_attempted"
+    )
+    evaluation_error_cases = sum(1 for t in trials if t.evaluation_status == "error")
+    evaluation_abstained_cases = sum(
+        1 for t in trials if t.evaluation_status == "abstained"
+    )
     evaluation_passed_cases = sum(1 for t in trials if t.evaluation_status == "passed")
     evaluation_pass_rate = (
         evaluation_passed_cases / total_cases if evaluated_cases > 0 else None
@@ -645,7 +906,13 @@ def summarize_arm(trials: Sequence[ComparisonTrial]) -> ArmSummary:
         for t in trials
         if t.wall_seconds is None or t.duration_source != DURATION_CONFIRMED
     )
-    mean_wall_seconds = statistics.fmean(observed_walls) if observed_walls else None
+    complete_case_mean_wall_seconds = (
+        statistics.fmean(observed_walls) if observed_walls else None
+    )
+    # Mirror mean_cost_usd honesty: never silently drop missing durations.
+    mean_wall_seconds = (
+        complete_case_mean_wall_seconds if missing_duration_cases == 0 else None
+    )
     verifier_rounds_mean = sum(t.verifier_rounds for t in trials) / total_cases
 
     return ArmSummary(
@@ -661,6 +928,8 @@ def summarize_arm(trials: Sequence[ComparisonTrial]) -> ArmSummary:
         timeout_rate=timeout_rate,
         evaluated_cases=evaluated_cases,
         not_attempted_cases=not_attempted_cases,
+        evaluation_error_cases=evaluation_error_cases,
+        evaluation_abstained_cases=evaluation_abstained_cases,
         evaluation_passed_cases=evaluation_passed_cases,
         evaluation_pass_rate=evaluation_pass_rate,
         claim_support_rate=claim_support_rate,
@@ -671,26 +940,11 @@ def summarize_arm(trials: Sequence[ComparisonTrial]) -> ArmSummary:
         mean_cost_usd=mean_cost_usd,
         complete_case_mean_cost_usd=complete_case_mean_cost_usd,
         mean_wall_seconds=mean_wall_seconds,
+        complete_case_mean_wall_seconds=complete_case_mean_wall_seconds,
         missing_duration_cases=missing_duration_cases,
         unconfirmed_duration_cases=unconfirmed_duration_cases,
         verifier_rounds_mean=verifier_rounds_mean,
     )
-
-
-def _subtract_optional_float(
-    candidate: float | None, baseline: float | None
-) -> float | None:
-    if candidate is None or baseline is None:
-        return None
-    return candidate - baseline
-
-
-def _subtract_optional_decimal(
-    candidate: Decimal | None, baseline: Decimal | None
-) -> Decimal | None:
-    if candidate is None or baseline is None:
-        return None
-    return candidate - baseline
 
 
 def build_comparison_report(
@@ -731,34 +985,7 @@ def build_comparison_report(
             "baseline and candidate must name distinct workflow variants"
         )
 
-    deltas = ComparisonDeltas(
-        success_rate_delta=(
-            candidate_summary.success_rate - baseline_summary.success_rate
-        ),
-        failure_rate_delta=(
-            candidate_summary.failure_rate - baseline_summary.failure_rate
-        ),
-        timeout_rate_delta=(
-            candidate_summary.timeout_rate - baseline_summary.timeout_rate
-        ),
-        claim_support_rate_delta=_subtract_optional_float(
-            candidate_summary.claim_support_rate, baseline_summary.claim_support_rate
-        ),
-        evaluation_pass_rate_delta=_subtract_optional_float(
-            candidate_summary.evaluation_pass_rate,
-            baseline_summary.evaluation_pass_rate,
-        ),
-        mean_cost_usd_delta=_subtract_optional_decimal(
-            candidate_summary.mean_cost_usd, baseline_summary.mean_cost_usd
-        ),
-        mean_wall_seconds_delta=_subtract_optional_float(
-            candidate_summary.mean_wall_seconds, baseline_summary.mean_wall_seconds
-        ),
-        verifier_rounds_mean_delta=(
-            candidate_summary.verifier_rounds_mean
-            - baseline_summary.verifier_rounds_mean
-        ),
-    )
+    deltas = _compute_deltas(baseline_summary, candidate_summary)
     digest = policy.policy_digest()
     provenance: dict[str, Any] = {
         "fixture_mode": policy.fixture_mode,
@@ -815,14 +1042,63 @@ def _extract_ledger_usage(
     if ledger is None:
         return None, False, "missing_ledger_usage"
     payload = ledger.usage_payload()
+    unknown_calls = int(payload.get("unknown_usage_calls", 0) or 0)
+    if unknown_calls > 0 or getattr(ledger, "_cost_unverified", False):
+        reason = (
+            f"unknown_usage_calls={unknown_calls}"
+            if unknown_calls > 0
+            else "cost_unverified"
+        )
+        return None, False, reason
+    if getattr(ledger, "_open", None):
+        return None, False, "unsettled_budget_reservation"
     raw_cost = payload.get("cost_usd")
     if raw_cost is None:
         return None, False, "missing_ledger_usage"
-    cost = _parse_decimal(raw_cost, "cost_usd")
-    unknown_calls = int(payload.get("unknown_usage_calls", 0) or 0)
-    if unknown_calls > 0:
-        return cost, False, f"unknown_usage_calls={unknown_calls}"
-    return cost, True, None
+    return _parse_decimal(raw_cost, "cost_usd"), True, None
+
+
+def _validate_policy_against_entry(entry: Any, policy: ComparisonPolicy) -> None:
+    """Fail closed if a catalogue entry cannot honour the fixed ComparisonPolicy."""
+    routing_policy = entry.routing_policy
+    budget = entry.budget_ceiling
+    label = "/".join(entry.key)
+    if policy.provider not in routing_policy.provider_allowlist:
+        raise ComparisonError(
+            f"{label}: policy provider {policy.provider!r} is outside provider_allowlist "
+            f"{routing_policy.provider_allowlist!r}"
+        )
+    if routing_policy.model_allowlist and (
+        policy.model not in routing_policy.model_allowlist
+    ):
+        raise ComparisonError(
+            f"{label}: policy model {policy.model!r} is outside model_allowlist "
+            f"{routing_policy.model_allowlist!r}"
+        )
+    if policy.max_cost_usd > budget.max_cost_usd:
+        raise ComparisonError(
+            f"{label}: policy max_cost_usd {policy.max_cost_usd} exceeds ceiling "
+            f"{budget.max_cost_usd}"
+        )
+    if policy.max_total_tokens > budget.max_total_tokens:
+        raise ComparisonError(
+            f"{label}: policy max_total_tokens {policy.max_total_tokens} exceeds ceiling "
+            f"{budget.max_total_tokens}"
+        )
+    if policy.max_tool_invocations > budget.max_tool_invocations:
+        raise ComparisonError(
+            f"{label}: policy max_tool_invocations {policy.max_tool_invocations} exceeds ceiling "
+            f"{budget.max_tool_invocations}"
+        )
+    if policy.task_timeout_seconds > budget.task_timeout_seconds:
+        raise ComparisonError(
+            f"{label}: policy task_timeout_seconds {policy.task_timeout_seconds} exceeds ceiling "
+            f"{budget.task_timeout_seconds}"
+        )
+    if policy.tool_allowlist:
+        raise ComparisonError(
+            f"{label}: non-empty policy tool_allowlist cannot be enforced via WorkflowLaunchService"
+        )
 
 
 class WorkflowComparisonHarness:
@@ -858,14 +1134,22 @@ class WorkflowComparisonHarness:
         policy: ComparisonPolicy,
         run_tag: str,
     ) -> ComparisonTrial:
+        from src.ai_brain.router.routing_types import RoutingExecutionPolicy
+        from src.api.services.workflow_launch_service import (
+            BudgetHint,
+            WorkflowLaunchRejectedError,
+            WorkflowLaunchRequest,
+        )
+
         entry = self._launch_service.catalog.resolve(workflow_id, workflow_version)
         if entry is None:
             raise ComparisonError(
                 f"workflow {workflow_id!r} (version={workflow_version!r}) is not in catalog"
             )
+        _validate_policy_against_entry(entry, policy)
         resolved_version = entry.workflow.workflow_version
         timeout_threshold = (
-            float(self._trial_timeout_seconds)
+            min(float(self._trial_timeout_seconds), float(policy.task_timeout_seconds))
             if self._trial_timeout_seconds is not None
             else float(policy.task_timeout_seconds)
         )
@@ -883,13 +1167,52 @@ class WorkflowComparisonHarness:
                 max_total_tokens=policy.max_total_tokens,
             ),
         )
+        # Keep adaptive/memory routing disabled so both arms share identical
+        # routing state, while allowing the topology executor to run workers.
+        exec_policy = RoutingExecutionPolicy(
+            fixture_mode=False,
+            adaptive_routing_allowed=False,
+            memory_routing_allowed=False,
+            provider_execution_allowed=True,
+        )
+        launch_context: dict[str, Any] = {
+            "comparison_policy_digest": policy.policy_digest(),
+            "comparison_provider": policy.provider,
+            "comparison_model": policy.model,
+            "comparison_source_digest": policy.source_digest,
+        }
 
         started_at = self._clock()
-        launched = await self._launch_service.launch(
-            request,
-            tenant_context=self._tenant_context,
-            idempotency_key=idempotency_key,
-        )
+        try:
+            launched = await self._launch_service.launch(
+                request,
+                tenant_context=self._tenant_context,
+                idempotency_key=idempotency_key,
+                context=launch_context,
+                execution_policy=exec_policy,
+            )
+        except WorkflowLaunchRejectedError as exc:
+            if exc.code == "BUDGET_EXCEEDED":
+                elapsed = max(0.0, float(self._clock() - started_at))
+                return ComparisonTrial(
+                    case_id=case.case_id,
+                    workflow_id=workflow_id,
+                    workflow_version=resolved_version,
+                    outcome="budget_exceeded",
+                    wall_seconds=elapsed,
+                    cost_usd=Decimal("0"),
+                    usage_complete=True,
+                    duration_source=DURATION_CONFIRMED,
+                    evaluation_status="not_attempted",
+                    claim_support_rate=None,
+                    verifier_rounds=0,
+                    workers_used=0,
+                    origin_id=case.origin_id or case.case_id,
+                    failure_code="BUDGET_EXCEEDED",
+                    timeout_threshold_seconds=timeout_threshold,
+                )
+            raise
+
         deadline = started_at + timeout_threshold
         while True:
             status = await self._execution_service.get_execution_status(
@@ -911,11 +1234,24 @@ class WorkflowComparisonHarness:
                 eval_status = "not_attempted"
                 claim_support: float | None = None
                 if outcome == "succeeded" and self._evaluator is not None:
-                    maybe_result = self._evaluator(case, status)
-                    if isinstance(maybe_result, Awaitable):
-                        eval_status, claim_support = await maybe_result
-                    else:
-                        eval_status, claim_support = maybe_result
+                    try:
+                        maybe_result = self._evaluator(case, status)
+                        if isinstance(maybe_result, Awaitable):
+                            eval_status, claim_support = await maybe_result
+                        else:
+                            eval_status, claim_support = maybe_result
+                    except (
+                        RuntimeError,
+                        ValueError,
+                        KeyError,
+                        TypeError,
+                        LookupError,
+                        OSError,
+                        ArithmeticError,
+                        TimeoutError,
+                    ):
+                        eval_status = "error"
+                        claim_support = None
                 return ComparisonTrial(
                     case_id=case.case_id,
                     workflow_id=workflow_id,
@@ -955,7 +1291,6 @@ class WorkflowComparisonHarness:
                     )
                 except TimeoutError:
                     cancel_confirmed = False
-                # Cancel any in-process background task owned by this execution.
                 bg_task = self._execution_service._workflow_tasks.get(
                     launched.execution_id
                 )
@@ -1006,18 +1341,23 @@ class WorkflowComparisonHarness:
         cases: Sequence[ComparisonCase],
         candidate_workflow_id: str,
         policy: ComparisonPolicy,
-        baseline_workflow_id: str = DEFAULT_RESEARCH_WORKFLOW_ID,
+        baseline_workflow_id: str = DEFAULT_BASELINE_WORKFLOW_ID,
         baseline_workflow_version: str | None = None,
         candidate_workflow_version: str | None = None,
+        run_nonce: str | None = None,
+        repetition: int = 1,
     ) -> WorkflowComparisonReport:
         """Execute every case on both baseline and candidate under the same policy."""
         if not cases:
             raise ComparisonError("cases must be non-empty")
+        if _strict_int(repetition, "repetition") < 1:
+            raise ComparisonError("repetition must be a positive integer")
         case_ids = [case.case_id for case in cases]
         if len(case_ids) != len(set(case_ids)):
             raise ComparisonError("comparison cases must have unique case_ids")
 
-        run_tag = policy.policy_digest()[:12]
+        nonce = run_nonce if run_nonce is not None else uuid.uuid4().hex[:12]
+        run_tag = f"{policy.policy_digest()[:12]}:{nonce}:r{repetition}"
         baseline_trials: list[ComparisonTrial] = []
         candidate_trials: list[ComparisonTrial] = []
         for case in cases:

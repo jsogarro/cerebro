@@ -64,6 +64,12 @@ class WorkflowPromotionEvidence(Protocol):
     def status(self) -> str: ...
 
     @property
+    def baseline_workflow_id(self) -> str: ...
+
+    @property
+    def baseline_workflow_version(self) -> str: ...
+
+    @property
     def candidate_workflow_id(self) -> str: ...
 
     @property
@@ -71,6 +77,12 @@ class WorkflowPromotionEvidence(Protocol):
 
     @property
     def fixture_mode(self) -> bool: ...
+
+    @property
+    def judge_enabled(self) -> bool: ...
+
+    @property
+    def calibration_digest(self) -> str | None: ...
 
     @property
     def comparison_report_digest(self) -> str: ...
@@ -509,16 +521,18 @@ def promote_workflow_variant(
     candidate_id: str,
     decision: WorkflowPromotionEvidence,
     *,
+    expected_report_digest: str,
     candidate_catalog: ExecutableWorkflowCatalog | None = None,
-    expected_report_digest: str | None = None,
 ) -> ExecutableWorkflowCatalog:
     """Return a new immutable catalogue including ``candidate_id`` iff promotion is approved.
 
-    Fail-closed: rejects unapproved decisions, fixture-only evidence, malformed
-    or mismatched comparison report digests, unknown candidates, and duplicates
-    without mutating ``catalog`` or ``default_workflow_entries()``.
+    Fail-closed: rejects unapproved decisions, fixture-only evidence, uncalibrated
+    or judge-disabled evidence, missing candidate version, baseline mismatch,
+    malformed or mismatched comparison report digests, unknown candidates, and
+    enabled or disabled duplicates without mutating ``catalog`` or
+    ``default_workflow_entries()``.
     """
-    if not isinstance(decision.approved, bool) or not decision.approved:
+    if type(decision.approved) is not bool or not decision.approved:
         raise PromotionRejectedError(
             f"{candidate_id}: promotion decision is not approved (status={decision.status!r})"
         )
@@ -526,18 +540,33 @@ def promote_workflow_variant(
         raise PromotionRejectedError(
             f"{candidate_id}: promotion decision status must be 'approved', got {decision.status!r}"
         )
-    if not isinstance(decision.fixture_mode, bool) or decision.fixture_mode:
+    if type(decision.fixture_mode) is not bool or decision.fixture_mode:
         raise PromotionRejectedError(
             f"{candidate_id}: fixture-only comparison evidence cannot promote a workflow"
         )
+    if type(decision.judge_enabled) is not bool or not decision.judge_enabled:
+        raise PromotionRejectedError(
+            f"{candidate_id}: uncalibrated judge-off comparison cannot promote a workflow"
+        )
+    calibration_digest = decision.calibration_digest
+    if type(calibration_digest) is not str or not _SHA256_HEX_RE.fullmatch(
+        calibration_digest
+    ):
+        raise PromotionRejectedError(
+            f"{candidate_id}: calibration_digest must be a 64-char hex SHA-256 digest"
+        )
     digest = decision.comparison_report_digest
-    if not isinstance(digest, str) or not _SHA256_HEX_RE.fullmatch(digest):
+    if type(digest) is not str or not _SHA256_HEX_RE.fullmatch(digest):
         raise PromotionRejectedError(
             f"{candidate_id}: comparison_report_digest must be a 64-char hex SHA-256 digest"
         )
-    if expected_report_digest is not None and not hmac.compare_digest(
-        digest, expected_report_digest
+    if type(expected_report_digest) is not str or not _SHA256_HEX_RE.fullmatch(
+        expected_report_digest
     ):
+        raise PromotionRejectedError(
+            f"{candidate_id}: expected_report_digest must be a 64-char hex SHA-256 digest"
+        )
+    if not hmac.compare_digest(digest, expected_report_digest):
         raise PromotionRejectedError(
             f"{candidate_id}: comparison_report_digest does not match verified comparison report"
         )
@@ -545,24 +574,45 @@ def promote_workflow_variant(
         raise PromotionRejectedError(
             f"{candidate_id}: decision candidate {decision.candidate_workflow_id!r} does not match requested candidate"
         )
+    candidate_version = decision.candidate_workflow_version
+    if type(candidate_version) is not str or not candidate_version.strip():
+        raise PromotionRejectedError(
+            f"{candidate_id}: candidate_workflow_version must be an explicit non-empty string"
+        )
+    baseline_id = decision.baseline_workflow_id
+    baseline_version = decision.baseline_workflow_version
+    if (
+        type(baseline_id) is not str
+        or not baseline_id.strip()
+        or type(baseline_version) is not str
+        or not baseline_version.strip()
+    ):
+        raise PromotionRejectedError(
+            f"{candidate_id}: baseline workflow identity must be explicit"
+        )
+    if catalog.resolve(baseline_id, baseline_version) is None:
+        raise PromotionRejectedError(
+            f"{candidate_id}: baseline {baseline_id}/{baseline_version} is not enabled in target catalogue"
+        )
 
     source_catalog = candidate_catalog or get_test_workflow_catalog()
-    candidate_entry = source_catalog.resolve(
-        candidate_id, decision.candidate_workflow_version
-    )
+    candidate_entry = source_catalog.resolve(candidate_id, candidate_version)
     if candidate_entry is None:
         raise PromotionRejectedError(
-            f"{candidate_id}/{decision.candidate_workflow_version}: candidate variant not found in trusted catalogue"
+            f"{candidate_id}/{candidate_version}: candidate variant not found in trusted catalogue"
         )
-    if (
-        catalog.resolve(candidate_id, candidate_entry.workflow.workflow_version)
-        is not None
-    ):
+    existing_keys = {entry.key for entry in catalog.all_entries()}
+    if candidate_entry.key in existing_keys:
         raise PromotionRejectedError(
             f"{candidate_id}/{candidate_entry.workflow.workflow_version}: variant is already present in target catalogue"
         )
 
-    return ExecutableWorkflowCatalog(
-        (*catalog.all_entries(), candidate_entry),
-        registered_workers=catalog.registered_workers,
-    )
+    try:
+        return ExecutableWorkflowCatalog(
+            (*catalog.all_entries(), candidate_entry),
+            registered_workers=catalog.registered_workers,
+        )
+    except WorkflowCatalogError as exc:
+        raise PromotionRejectedError(
+            f"{candidate_id}/{candidate_entry.workflow.workflow_version}: {exc}"
+        ) from exc

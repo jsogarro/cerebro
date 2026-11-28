@@ -1,30 +1,32 @@
 """Deterministic promotion gate for multi-worker workflow catalogue variants.
 
 Evaluates a paired :class:`WorkflowComparisonReport` against explicit sample
-size, provenance, reliability, quality-benefit, cost, and latency criteria.
-Never mutates the default production catalogue; promotion into a new immutable
-catalogue requires an approved non-fixture decision backed by a verified report
-digest.
+size, non-fixture and calibrated-evaluation provenance, reliability, paired
+quality-benefit uncertainty, cost, and latency criteria. Never mutates the
+default production catalogue.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+import random
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from src.api.services.workflow_catalog import (
-    PromotionRejectedError,
-    promote_workflow_variant,
+from src.evals.workflow_comparison import (
+    WorkflowComparisonReport,
+    summarize_arm,
 )
-from src.evals.workflow_comparison import WorkflowComparisonReport
 
 PROMOTION_DECISION_SCHEMA_VERSION = "1"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _EVIDENCE_CHECKS = frozenset(
     {
         "non_fixture_evidence",
+        "calibrated_evaluation_provenance",
         "policy_provenance",
         "min_sample_size",
         "usage_completeness",
@@ -33,13 +35,56 @@ _EVIDENCE_CHECKS = frozenset(
 )
 
 
+def _strict_mapping(value: Any, name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{name} must be a JSON object")
+    if not all(type(key) is str for key in value):
+        raise ValueError(f"{name} keys must be strings")
+    return value
+
+
+def _strict_bool(value: Any, name: str) -> bool:
+    if type(value) is not bool:
+        raise ValueError(f"{name} must be a boolean")
+    return value
+
+
+def _strict_int(value: Any, name: str) -> int:
+    if type(value) is not int:
+        raise ValueError(f"{name} must be an integer")
+    return value
+
+
+def _strict_float(value: Any, name: str) -> float:
+    if type(value) not in (int, float):
+        raise ValueError(f"{name} must be numeric")
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} must be finite")
+    return parsed
+
+
+def _strict_str(value: Any, name: str) -> str:
+    if type(value) is not str or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
+
+
+def _strict_optional_str(value: Any, name: str) -> str | None:
+    if value is None:
+        return None
+    if type(value) is not str:
+        raise ValueError(f"{name} must be a string or null")
+    return value
+
+
 def _optional_decimal(value: Any, name: str) -> Decimal | None:
     if value is None:
         return None
-    if isinstance(value, bool):
-        raise ValueError(f"{name} must be a decimal value")
+    if type(value) is bool or type(value) not in (str, int, Decimal):
+        raise ValueError(f"{name} must be a decimal string or integer")
     try:
-        parsed = Decimal(str(value))
+        parsed = value if isinstance(value, Decimal) else Decimal(str(value))
     except InvalidOperation as exc:
         raise ValueError(f"{name} must be a valid decimal value") from exc
     if not parsed.is_finite():
@@ -48,14 +93,24 @@ def _optional_decimal(value: Any, name: str) -> Decimal | None:
 
 
 def _optional_float(value: Any, name: str) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be numeric")
-    parsed = float(value)
-    if not math.isfinite(parsed):
-        raise ValueError(f"{name} must be finite")
-    return parsed
+    return None if value is None else _strict_float(value, name)
+
+
+def paired_bootstrap_delta_ci(
+    deltas: Sequence[float],
+    *,
+    seed: int = 42,
+    resamples: int = 2000,
+) -> tuple[float, float]:
+    """Seeded 95% percentile bootstrap interval over paired per-case deltas."""
+    if not deltas:
+        raise ValueError("paired deltas must be non-empty")
+    n = len(deltas)
+    rng = random.Random(seed)
+    means = sorted(math.fsum(rng.choices(deltas, k=n)) / n for _ in range(resamples))
+    low = means[int(0.025 * (resamples - 1))]
+    high = means[int(0.975 * (resamples - 1))]
+    return low, high
 
 
 @dataclass(frozen=True)
@@ -64,11 +119,15 @@ class WorkflowPromotionPolicy:
 
     min_cases: int = 20
     require_non_fixture: bool = True
+    require_calibrated_evaluation: bool = True
     require_usage_complete: bool = True
     require_complete_evaluation: bool = True
     max_failure_rate_increase: float = 0.0
     max_timeout_rate_increase: float = 0.0
     min_quality_improvement: float = 0.05
+    min_quality_ci_lower: float = 0.0
+    bootstrap_resamples: int = 2000
+    bootstrap_seed: int = 42
     max_cost_ratio: float | None = 2.0
     max_mean_cost_usd: Decimal | None = None
     max_cost_delta_usd: Decimal | None = None
@@ -78,43 +137,47 @@ class WorkflowPromotionPolicy:
     def __post_init__(self) -> None:
         if type(self.min_cases) is not int or self.min_cases < 1:
             raise ValueError("min_cases must be a positive integer")
+        if type(self.bootstrap_resamples) is not int or self.bootstrap_resamples < 100:
+            raise ValueError("bootstrap_resamples must be an integer >= 100")
+        if type(self.bootstrap_seed) is not int:
+            raise ValueError("bootstrap_seed must be an integer")
         for flag_name, flag in (
             ("require_non_fixture", self.require_non_fixture),
+            ("require_calibrated_evaluation", self.require_calibrated_evaluation),
             ("require_usage_complete", self.require_usage_complete),
             ("require_complete_evaluation", self.require_complete_evaluation),
         ):
-            if type(flag) is not bool:
-                raise ValueError(f"{flag_name} must be a boolean")
+            _strict_bool(flag, flag_name)
         for name, val in (
             ("max_failure_rate_increase", self.max_failure_rate_increase),
             ("max_timeout_rate_increase", self.max_timeout_rate_increase),
             ("min_quality_improvement", self.min_quality_improvement),
+            ("min_quality_ci_lower", self.min_quality_ci_lower),
         ):
-            if not math.isfinite(val):
-                raise ValueError(f"{name} must be finite")
+            _strict_float(val, name)
         if self.max_failure_rate_increase < 0.0 or self.max_timeout_rate_increase < 0.0:
             raise ValueError("regression tolerances must be non-negative")
         if self.max_cost_ratio is not None and (
-            not math.isfinite(self.max_cost_ratio) or self.max_cost_ratio <= 0.0
+            _strict_float(self.max_cost_ratio, "max_cost_ratio") <= 0.0
         ):
             raise ValueError("max_cost_ratio must be finite and positive")
         if self.max_wall_seconds_ratio is not None and (
-            not math.isfinite(self.max_wall_seconds_ratio)
-            or self.max_wall_seconds_ratio <= 0.0
+            _strict_float(self.max_wall_seconds_ratio, "max_wall_seconds_ratio") <= 0.0
         ):
             raise ValueError("max_wall_seconds_ratio must be finite and positive")
         if self.max_mean_cost_usd is not None and (
-            not self.max_mean_cost_usd.is_finite() or self.max_mean_cost_usd < 0
+            not isinstance(self.max_mean_cost_usd, Decimal)
+            or not self.max_mean_cost_usd.is_finite()
+            or self.max_mean_cost_usd < 0
         ):
             raise ValueError("max_mean_cost_usd must be finite and non-negative")
-        if (
-            self.max_cost_delta_usd is not None
-            and not self.max_cost_delta_usd.is_finite()
+        if self.max_cost_delta_usd is not None and (
+            not isinstance(self.max_cost_delta_usd, Decimal)
+            or not self.max_cost_delta_usd.is_finite()
         ):
             raise ValueError("max_cost_delta_usd must be finite")
         if self.max_mean_wall_seconds is not None and (
-            not math.isfinite(self.max_mean_wall_seconds)
-            or self.max_mean_wall_seconds <= 0.0
+            _strict_float(self.max_mean_wall_seconds, "max_mean_wall_seconds") <= 0.0
         ):
             raise ValueError("max_mean_wall_seconds must be finite and positive")
 
@@ -122,11 +185,15 @@ class WorkflowPromotionPolicy:
         return {
             "min_cases": self.min_cases,
             "require_non_fixture": self.require_non_fixture,
+            "require_calibrated_evaluation": self.require_calibrated_evaluation,
             "require_usage_complete": self.require_usage_complete,
             "require_complete_evaluation": self.require_complete_evaluation,
             "max_failure_rate_increase": self.max_failure_rate_increase,
             "max_timeout_rate_increase": self.max_timeout_rate_increase,
             "min_quality_improvement": self.min_quality_improvement,
+            "min_quality_ci_lower": self.min_quality_ci_lower,
+            "bootstrap_resamples": self.bootstrap_resamples,
+            "bootstrap_seed": self.bootstrap_seed,
             "max_cost_ratio": self.max_cost_ratio,
             "max_mean_cost_usd": (
                 None if self.max_mean_cost_usd is None else str(self.max_mean_cost_usd)
@@ -141,31 +208,54 @@ class WorkflowPromotionPolicy:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> WorkflowPromotionPolicy:
+    def from_dict(cls, data: Any) -> WorkflowPromotionPolicy:
+        obj = _strict_mapping(data, "promotion policy")
         return cls(
-            min_cases=int(data.get("min_cases", 20)),
-            require_non_fixture=bool(data.get("require_non_fixture", True)),
-            require_usage_complete=bool(data.get("require_usage_complete", True)),
-            require_complete_evaluation=bool(
-                data.get("require_complete_evaluation", True)
+            min_cases=_strict_int(obj.get("min_cases", 20), "min_cases"),
+            require_non_fixture=_strict_bool(
+                obj.get("require_non_fixture", True), "require_non_fixture"
             ),
-            max_failure_rate_increase=float(data.get("max_failure_rate_increase", 0.0)),
-            max_timeout_rate_increase=float(data.get("max_timeout_rate_increase", 0.0)),
-            min_quality_improvement=float(data.get("min_quality_improvement", 0.05)),
+            require_calibrated_evaluation=_strict_bool(
+                obj.get("require_calibrated_evaluation", True),
+                "require_calibrated_evaluation",
+            ),
+            require_usage_complete=_strict_bool(
+                obj.get("require_usage_complete", True), "require_usage_complete"
+            ),
+            require_complete_evaluation=_strict_bool(
+                obj.get("require_complete_evaluation", True),
+                "require_complete_evaluation",
+            ),
+            max_failure_rate_increase=_strict_float(
+                obj.get("max_failure_rate_increase", 0.0), "max_failure_rate_increase"
+            ),
+            max_timeout_rate_increase=_strict_float(
+                obj.get("max_timeout_rate_increase", 0.0), "max_timeout_rate_increase"
+            ),
+            min_quality_improvement=_strict_float(
+                obj.get("min_quality_improvement", 0.05), "min_quality_improvement"
+            ),
+            min_quality_ci_lower=_strict_float(
+                obj.get("min_quality_ci_lower", 0.0), "min_quality_ci_lower"
+            ),
+            bootstrap_resamples=_strict_int(
+                obj.get("bootstrap_resamples", 2000), "bootstrap_resamples"
+            ),
+            bootstrap_seed=_strict_int(obj.get("bootstrap_seed", 42), "bootstrap_seed"),
             max_cost_ratio=_optional_float(
-                data.get("max_cost_ratio", 2.0), "max_cost_ratio"
+                obj.get("max_cost_ratio", 2.0), "max_cost_ratio"
             ),
             max_mean_cost_usd=_optional_decimal(
-                data.get("max_mean_cost_usd"), "max_mean_cost_usd"
+                obj.get("max_mean_cost_usd"), "max_mean_cost_usd"
             ),
             max_cost_delta_usd=_optional_decimal(
-                data.get("max_cost_delta_usd"), "max_cost_delta_usd"
+                obj.get("max_cost_delta_usd"), "max_cost_delta_usd"
             ),
             max_wall_seconds_ratio=_optional_float(
-                data.get("max_wall_seconds_ratio", 3.0), "max_wall_seconds_ratio"
+                obj.get("max_wall_seconds_ratio", 3.0), "max_wall_seconds_ratio"
             ),
             max_mean_wall_seconds=_optional_float(
-                data.get("max_mean_wall_seconds"), "max_mean_wall_seconds"
+                obj.get("max_mean_wall_seconds"), "max_mean_wall_seconds"
             ),
         )
 
@@ -190,13 +280,14 @@ class PromotionCheck:
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> PromotionCheck:
+    def from_dict(cls, data: Any) -> PromotionCheck:
+        obj = _strict_mapping(data, "promotion check")
         return cls(
-            name=str(data["name"]),
-            passed=bool(data["passed"]),
-            observed=data.get("observed"),
-            threshold=data.get("threshold"),
-            reason=str(data["reason"]),
+            name=_strict_str(obj["name"], "name"),
+            passed=_strict_bool(obj["passed"], "passed"),
+            observed=obj.get("observed"),
+            threshold=obj.get("threshold"),
+            reason=_strict_str(obj["reason"], "reason"),
         )
 
 
@@ -215,6 +306,10 @@ class WorkflowPromotionDecision:
     policy_digest: str
     fixture_mode: bool
     judge_enabled: bool
+    evaluator_id: str | None
+    evaluator_version: str | None
+    calibration_digest: str | None
+    quality_delta_ci: tuple[float, float] | None
     sample_size: int
     checks: tuple[PromotionCheck, ...]
     rejection_reasons: tuple[str, ...]
@@ -232,64 +327,146 @@ class WorkflowPromotionDecision:
             "policy_digest": self.policy_digest,
             "fixture_mode": self.fixture_mode,
             "judge_enabled": self.judge_enabled,
+            "evaluator_id": self.evaluator_id,
+            "evaluator_version": self.evaluator_version,
+            "calibration_digest": self.calibration_digest,
+            "quality_delta_ci": (
+                None if self.quality_delta_ci is None else list(self.quality_delta_ci)
+            ),
             "sample_size": self.sample_size,
             "checks": [check.to_dict() for check in self.checks],
             "rejection_reasons": list(self.rejection_reasons),
         }
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> WorkflowPromotionDecision:
-        raw_checks = data.get("checks", [])
-        raw_reasons = data.get("rejection_reasons", [])
-        if not isinstance(raw_checks, list) or not isinstance(raw_reasons, list):
+    def from_dict(cls, data: Any) -> WorkflowPromotionDecision:
+        obj = _strict_mapping(data, "promotion decision")
+        raw_checks = obj.get("checks")
+        raw_reasons = obj.get("rejection_reasons")
+        if type(raw_checks) is not list or type(raw_reasons) is not list:
             raise ValueError("checks and rejection_reasons must be lists")
+        if not all(type(item) is str for item in raw_reasons):
+            raise ValueError("rejection_reasons must be strings")
+        raw_ci = obj.get("quality_delta_ci")
+        ci: tuple[float, float] | None = None
+        if raw_ci is not None:
+            if type(raw_ci) is not list or len(raw_ci) != 2:
+                raise ValueError("quality_delta_ci must be a 2-element list or null")
+            ci = (
+                _strict_float(raw_ci[0], "quality_delta_ci[0]"),
+                _strict_float(raw_ci[1], "quality_delta_ci[1]"),
+            )
         return cls(
-            schema_version=str(data["schema_version"]),
-            approved=bool(data["approved"]),
-            status=str(data["status"]),
-            baseline_workflow_id=str(data["baseline_workflow_id"]),
-            baseline_workflow_version=str(data["baseline_workflow_version"]),
-            candidate_workflow_id=str(data["candidate_workflow_id"]),
-            candidate_workflow_version=str(data["candidate_workflow_version"]),
-            comparison_report_digest=str(data["comparison_report_digest"]),
-            policy_digest=str(data["policy_digest"]),
-            fixture_mode=bool(data["fixture_mode"]),
-            judge_enabled=bool(data["judge_enabled"]),
-            sample_size=int(data["sample_size"]),
+            schema_version=_strict_str(obj["schema_version"], "schema_version"),
+            approved=_strict_bool(obj["approved"], "approved"),
+            status=_strict_str(obj["status"], "status"),
+            baseline_workflow_id=_strict_str(
+                obj["baseline_workflow_id"], "baseline_workflow_id"
+            ),
+            baseline_workflow_version=_strict_str(
+                obj["baseline_workflow_version"], "baseline_workflow_version"
+            ),
+            candidate_workflow_id=_strict_str(
+                obj["candidate_workflow_id"], "candidate_workflow_id"
+            ),
+            candidate_workflow_version=_strict_str(
+                obj["candidate_workflow_version"], "candidate_workflow_version"
+            ),
+            comparison_report_digest=_strict_str(
+                obj["comparison_report_digest"], "comparison_report_digest"
+            ),
+            policy_digest=_strict_str(obj["policy_digest"], "policy_digest"),
+            fixture_mode=_strict_bool(obj["fixture_mode"], "fixture_mode"),
+            judge_enabled=_strict_bool(obj["judge_enabled"], "judge_enabled"),
+            evaluator_id=_strict_optional_str(obj.get("evaluator_id"), "evaluator_id"),
+            evaluator_version=_strict_optional_str(
+                obj.get("evaluator_version"), "evaluator_version"
+            ),
+            calibration_digest=_strict_optional_str(
+                obj.get("calibration_digest"), "calibration_digest"
+            ),
+            quality_delta_ci=ci,
+            sample_size=_strict_int(obj["sample_size"], "sample_size"),
             checks=tuple(PromotionCheck.from_dict(item) for item in raw_checks),
-            rejection_reasons=tuple(str(item) for item in raw_reasons),
+            rejection_reasons=tuple(raw_reasons),
         )
 
 
 def _check_policy_provenance(report: WorkflowComparisonReport) -> PromotionCheck:
     expected_digest = report.policy.policy_digest()
-    baseline_ids = {t.case_id for t in report.baseline_trials}
-    candidate_ids = {t.case_id for t in report.candidate_trials}
+    baseline_ids = [t.case_id for t in report.baseline_trials]
+    candidate_ids = [t.case_id for t in report.candidate_trials]
     shared_ids = set(report.case_ids)
     issues: list[str] = []
     if report.policy_digest != expected_digest:
         issues.append("policy_digest_mismatch")
+    if report.fixture_mode is not report.policy.fixture_mode:
+        issues.append("fixture_mode_mismatch")
+    if report.judge_enabled is not report.policy.judge_enabled:
+        issues.append("judge_enabled_mismatch")
     if (
         report.baseline_workflow_id == report.candidate_workflow_id
         and report.baseline_workflow_version == report.candidate_workflow_version
     ):
         issues.append("identical_baseline_and_candidate")
     if (
-        baseline_ids != shared_ids
-        or candidate_ids != shared_ids
+        len(baseline_ids) != len(shared_ids)
+        or len(candidate_ids) != len(shared_ids)
+        or set(baseline_ids) != shared_ids
+        or set(candidate_ids) != shared_ids
         or len(shared_ids) != report.baseline.total_cases
         or len(shared_ids) != report.candidate.total_cases
     ):
         issues.append("case_id_parity_mismatch")
+    if (
+        summarize_arm(report.baseline_trials) != report.baseline
+        or summarize_arm(report.candidate_trials) != report.candidate
+    ):
+        issues.append("summary_mismatch_against_trials")
     return PromotionCheck(
         name="policy_provenance",
         passed=not issues,
         observed=issues or "verified",
-        threshold="identical_cases_and_policy_digest",
+        threshold="identical_cases_summaries_and_policy_digest",
         reason=(
-            "paired cases and fixed policy digest verified"
+            "paired cases, recomputed summaries, and fixed policy digest verified"
             if not issues
             else f"provenance check failed: {', '.join(issues)}"
+        ),
+    )
+
+
+def _check_calibrated_evaluation_provenance(
+    report: WorkflowComparisonReport, policy: WorkflowPromotionPolicy
+) -> PromotionCheck:
+    issues: list[str] = []
+    if policy.require_calibrated_evaluation:
+        if not report.judge_enabled:
+            issues.append("judge_disabled")
+        if not report.policy.evaluator_id or not report.policy.evaluator_id.strip():
+            issues.append("missing_evaluator_id")
+        if (
+            not report.policy.evaluator_version
+            or not report.policy.evaluator_version.strip()
+        ):
+            issues.append("missing_evaluator_version")
+        cal_digest = report.policy.calibration_digest
+        if cal_digest is None or not _SHA256_HEX_RE.fullmatch(cal_digest):
+            issues.append("missing_or_invalid_calibration_digest")
+    return PromotionCheck(
+        name="calibrated_evaluation_provenance",
+        passed=not issues,
+        observed={
+            "judge_enabled": report.judge_enabled,
+            "evaluator_id": report.policy.evaluator_id,
+            "evaluator_version": report.policy.evaluator_version,
+            "calibration_digest": report.policy.calibration_digest,
+        },
+        threshold="judge_enabled_with_calibrated_evaluator_and_digest",
+        reason=(
+            "calibrated evaluation provenance verified"
+            if not issues
+            else f"uncalibrated evaluation provenance: {', '.join(issues)}"
         ),
     )
 
@@ -329,11 +506,17 @@ def _check_usage_completeness(
 
 def _check_evaluation_provenance(
     report: WorkflowComparisonReport, policy: WorkflowPromotionPolicy
-) -> tuple[PromotionCheck, float | None, str]:
+) -> tuple[PromotionCheck, float | None, str, tuple[float, ...]]:
+    all_trials = (*report.baseline_trials, *report.candidate_trials)
     unlabelled_completed = sum(
         1
-        for t in (*report.baseline_trials, *report.candidate_trials)
-        if t.outcome == "succeeded" and t.evaluation_status == "not_attempted"
+        for t in all_trials
+        if t.outcome == "succeeded"
+        and t.evaluation_status != "passed"
+        and t.evaluation_status != "failed"
+    )
+    eval_errors_or_abstentions = sum(
+        1 for t in all_trials if t.evaluation_status in {"error", "abstained"}
     )
     has_support = (
         report.baseline.claim_support_rate is not None
@@ -343,6 +526,9 @@ def _check_evaluation_provenance(
         report.baseline.evaluation_pass_rate is not None
         and report.candidate.evaluation_pass_rate is not None
     )
+
+    missing_support_on_completed = 0
+    paired_deltas: list[float] = []
     if has_support:
         assert report.candidate.claim_support_rate is not None
         assert report.baseline.claim_support_rate is not None
@@ -350,6 +536,17 @@ def _check_evaluation_provenance(
         quality_delta: float | None = (
             report.candidate.claim_support_rate - report.baseline.claim_support_rate
         )
+        missing_support_on_completed = sum(
+            1
+            for t in all_trials
+            if t.outcome == "succeeded" and t.claim_support_rate is None
+        )
+        for base_t, cand_t in zip(
+            report.baseline_trials, report.candidate_trials, strict=True
+        ):
+            base_score = base_t.claim_support_rate or 0.0
+            cand_score = cand_t.claim_support_rate or 0.0
+            paired_deltas.append(cand_score - base_score)
     elif has_pass_rate:
         assert report.candidate.evaluation_pass_rate is not None
         assert report.baseline.evaluation_pass_rate is not None
@@ -357,12 +554,26 @@ def _check_evaluation_provenance(
         quality_delta = (
             report.candidate.evaluation_pass_rate - report.baseline.evaluation_pass_rate
         )
+        for base_t, cand_t in zip(
+            report.baseline_trials, report.candidate_trials, strict=True
+        ):
+            base_score = 1.0 if base_t.evaluation_status == "passed" else 0.0
+            cand_score = 1.0 if cand_t.evaluation_status == "passed" else 0.0
+            paired_deltas.append(cand_score - base_score)
     else:
         metric_name = "none"
         quality_delta = None
 
-    passed = quality_delta is not None and (
-        not policy.require_complete_evaluation or unlabelled_completed == 0
+    complete_eval_ok = (
+        unlabelled_completed == 0
+        and eval_errors_or_abstentions == 0
+        and missing_support_on_completed == 0
+    )
+    passed = (
+        quality_delta is not None
+        and report.baseline.evaluated_cases > 0
+        and report.candidate.evaluated_cases > 0
+        and (not policy.require_complete_evaluation or complete_eval_ok)
     )
     return (
         PromotionCheck(
@@ -371,18 +582,21 @@ def _check_evaluation_provenance(
             observed={
                 "metric": metric_name,
                 "unlabelled_completed_trials": unlabelled_completed,
+                "evaluation_errors_or_abstentions": eval_errors_or_abstentions,
+                "missing_claim_support_on_completed": missing_support_on_completed,
                 "baseline_evaluated": report.baseline.evaluated_cases,
                 "candidate_evaluated": report.candidate.evaluated_cases,
             },
-            threshold="evaluated_quality_metric_with_zero_unlabelled_completions",
+            threshold="complete_verdicted_evaluations_with_zero_errors_abstentions_or_missing_scores",
             reason=(
-                f"measured {metric_name} available across all completed trials"
+                f"measured {metric_name} complete across all trials"
                 if passed
-                else "missing evaluation results or unlabelled completed trials"
+                else "missing evaluations, evaluator errors/abstentions, or missing claim_support_rate"
             ),
         ),
         quality_delta,
         metric_name,
+        tuple(paired_deltas),
     )
 
 
@@ -408,7 +622,12 @@ def _check_cost_ceiling(
         return PromotionCheck(
             name="cost_budget_ceiling",
             passed=False,
-            observed={"baseline_mean_cost_usd": None, "candidate_mean_cost_usd": None},
+            observed={
+                "baseline_mean_cost_usd": None if base_cost is None else str(base_cost),
+                "candidate_mean_cost_usd": (
+                    None if cand_cost is None else str(cand_cost)
+                ),
+            },
             threshold="complete_measured_cost",
             reason="unknown mean cost cannot satisfy cost ceiling",
         )
@@ -483,7 +702,7 @@ def _check_latency_ceiling(
                 "baseline_mean_wall_seconds": base_wall,
                 "candidate_mean_wall_seconds": cand_wall,
             },
-            threshold="observed_wall_seconds",
+            threshold="complete_observed_wall_seconds",
             reason="missing wall duration cannot satisfy latency ceiling",
         )
     violations: list[str] = []
@@ -555,6 +774,9 @@ class WorkflowPromotionGate:
                 ),
             )
         )
+        checks.append(
+            _check_calibrated_evaluation_provenance(comparison_report, policy)
+        )
         checks.append(_check_policy_provenance(comparison_report))
 
         sample_size = min(
@@ -576,8 +798,8 @@ class WorkflowPromotionGate:
         )
         checks.append(_check_usage_completeness(comparison_report, policy))
 
-        eval_check, quality_delta, metric_name = _check_evaluation_provenance(
-            comparison_report, policy
+        eval_check, quality_delta, metric_name, paired_deltas = (
+            _check_evaluation_provenance(comparison_report, policy)
         )
         checks.append(eval_check)
 
@@ -639,6 +861,36 @@ class WorkflowPromotionGate:
             )
         )
 
+        quality_ci: tuple[float, float] | None = None
+        if paired_deltas:
+            quality_ci = paired_bootstrap_delta_ci(
+                paired_deltas,
+                seed=policy.bootstrap_seed,
+                resamples=policy.bootstrap_resamples,
+            )
+        ci_passed = (
+            quality_ci is not None
+            and quality_ci[0] > 0.0
+            and quality_ci[0] >= policy.min_quality_ci_lower
+        )
+        checks.append(
+            PromotionCheck(
+                name="quality_uncertainty_bound",
+                passed=ci_passed,
+                observed=None if quality_ci is None else list(quality_ci),
+                threshold=f"ci95_low > 0 and >= {policy.min_quality_ci_lower}",
+                reason=(
+                    f"paired 95% bootstrap CI [{quality_ci[0]:.4f}, {quality_ci[1]:.4f}] excludes zero"
+                    if ci_passed and quality_ci is not None
+                    else (
+                        f"paired 95% bootstrap CI [{quality_ci[0]:.4f}, {quality_ci[1]:.4f}] does not establish positive benefit"
+                        if quality_ci is not None
+                        else "no paired quality observations for uncertainty analysis"
+                    )
+                ),
+            )
+        )
+
         checks.append(_check_cost_ceiling(comparison_report, policy))
         checks.append(_check_latency_ceiling(comparison_report, policy))
 
@@ -666,6 +918,10 @@ class WorkflowPromotionGate:
             policy_digest=comparison_report.policy_digest,
             fixture_mode=comparison_report.fixture_mode,
             judge_enabled=comparison_report.judge_enabled,
+            evaluator_id=comparison_report.policy.evaluator_id,
+            evaluator_version=comparison_report.policy.evaluator_version,
+            calibration_digest=comparison_report.policy.calibration_digest,
+            quality_delta_ci=quality_ci,
             sample_size=sample_size,
             checks=tuple(checks),
             rejection_reasons=rejection_reasons,
@@ -684,10 +940,9 @@ def evaluate_promotion(
 __all__ = [
     "PROMOTION_DECISION_SCHEMA_VERSION",
     "PromotionCheck",
-    "PromotionRejectedError",
     "WorkflowPromotionDecision",
     "WorkflowPromotionGate",
     "WorkflowPromotionPolicy",
     "evaluate_promotion",
-    "promote_workflow_variant",
+    "paired_bootstrap_delta_ci",
 ]

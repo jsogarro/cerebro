@@ -173,45 +173,117 @@ def test_provider_allowlist_uses_dispatchable_provider_names():
 class _StubPromotionDecision:
     approved: bool
     status: str
+    baseline_workflow_id: str
+    baseline_workflow_version: str
     candidate_workflow_id: str
-    candidate_workflow_version: str
+    candidate_workflow_version: str | None
     fixture_mode: bool
+    judge_enabled: bool
+    calibration_digest: str | None
     comparison_report_digest: str
 
 
-def test_promote_workflow_variant_rejects_unapproved_and_fixture_decisions():
+def _approved_stub(**overrides: object) -> _StubPromotionDecision:
+    base: dict[str, object] = {
+        "approved": True,
+        "status": "approved",
+        "baseline_workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+        "baseline_workflow_version": "1",
+        "candidate_workflow_id": TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+        "candidate_workflow_version": "2",
+        "fixture_mode": False,
+        "judge_enabled": True,
+        "calibration_digest": "c" * 64,
+        "comparison_report_digest": "f" * 64,
+    }
+    base.update(overrides)
+    return _StubPromotionDecision(**base)  # type: ignore[arg-type]
+
+
+def test_promote_workflow_variant_rejects_unapproved_fixture_and_uncalibrated_decisions():
     catalog = ExecutableWorkflowCatalog(
         default_workflow_entries(), registered_workers=REGISTERED
     )
-    unapproved = _StubPromotionDecision(
-        approved=False,
-        status="rejected",
-        candidate_workflow_id=TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
-        candidate_workflow_version="2",
-        fixture_mode=False,
-        comparison_report_digest="a" * 64,
-    )
+    unapproved = _approved_stub(approved=False, status="rejected")
     with pytest.raises(PromotionRejectedError, match="not approved"):
         promote_workflow_variant(
             catalog,
             TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
             unapproved,
+            expected_report_digest="f" * 64,
             candidate_catalog=get_test_workflow_catalog(),
         )
 
-    fixture = _StubPromotionDecision(
-        approved=True,
-        status="approved",
-        candidate_workflow_id=TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
-        candidate_workflow_version="2",
-        fixture_mode=True,
-        comparison_report_digest="a" * 64,
-    )
+    fixture = _approved_stub(fixture_mode=True)
     with pytest.raises(PromotionRejectedError, match="fixture"):
         promote_workflow_variant(
             catalog,
             TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
             fixture,
+            expected_report_digest="f" * 64,
+            candidate_catalog=get_test_workflow_catalog(),
+        )
+
+    no_judge = _approved_stub(judge_enabled=False)
+    with pytest.raises(PromotionRejectedError, match="judge-off"):
+        promote_workflow_variant(
+            catalog,
+            TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+            no_judge,
+            expected_report_digest="f" * 64,
+            candidate_catalog=get_test_workflow_catalog(),
+        )
+
+    no_cal = _approved_stub(calibration_digest=None)
+    with pytest.raises(PromotionRejectedError, match="calibration_digest"):
+        promote_workflow_variant(
+            catalog,
+            TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+            no_cal,
+            expected_report_digest="f" * 64,
+            candidate_catalog=get_test_workflow_catalog(),
+        )
+
+
+def test_promote_workflow_variant_rejects_none_version_disabled_dup_and_missing_baseline():
+    catalog = ExecutableWorkflowCatalog(
+        default_workflow_entries(), registered_workers=REGISTERED
+    )
+    none_version = _approved_stub(candidate_workflow_version=None)
+    with pytest.raises(PromotionRejectedError, match="candidate_workflow_version"):
+        promote_workflow_variant(
+            catalog,
+            TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+            none_version,  # type: ignore[arg-type]
+            expected_report_digest="f" * 64,
+            candidate_catalog=get_test_workflow_catalog(),
+        )
+
+    wrong_baseline = _approved_stub(baseline_workflow_id="other.baseline")
+    with pytest.raises(PromotionRejectedError, match="baseline"):
+        promote_workflow_variant(
+            catalog,
+            TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+            wrong_baseline,
+            expected_report_digest="f" * 64,
+            candidate_catalog=get_test_workflow_catalog(),
+        )
+
+    test_entry = get_test_workflow_catalog().resolve(
+        TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID, "2"
+    )
+    assert test_entry is not None
+    disabled_dup = test_entry.model_copy(update={"enabled": False})
+    catalog_with_disabled = ExecutableWorkflowCatalog(
+        (*default_workflow_entries(), disabled_dup),
+        registered_workers=REGISTERED,
+    )
+    with pytest.raises(PromotionRejectedError, match="already"):
+        promote_workflow_variant(
+            catalog_with_disabled,
+            TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+            _approved_stub(),
+            expected_report_digest="f" * 64,
             candidate_catalog=get_test_workflow_catalog(),
         )
 
@@ -220,18 +292,12 @@ def test_promote_workflow_variant_returns_immutable_catalog_and_rejects_duplicat
     catalog = ExecutableWorkflowCatalog(
         default_workflow_entries(), registered_workers=REGISTERED
     )
-    approved = _StubPromotionDecision(
-        approved=True,
-        status="approved",
-        candidate_workflow_id=TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
-        candidate_workflow_version="2",
-        fixture_mode=False,
-        comparison_report_digest="f" * 64,
-    )
+    approved = _approved_stub()
     promoted = promote_workflow_variant(
         catalog,
         TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
         approved,
+        expected_report_digest="f" * 64,
         candidate_catalog=get_test_workflow_catalog(),
     )
     assert catalog.resolve(TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID, None) is None
@@ -243,5 +309,6 @@ def test_promote_workflow_variant_returns_immutable_catalog_and_rejects_duplicat
             promoted,
             TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
             approved,
+            expected_report_digest="f" * 64,
             candidate_catalog=get_test_workflow_catalog(),
         )
