@@ -72,4 +72,5 @@ async def test_reader_returns_the_terminal_usage_and_wall_time(
         ledger_cost_usd=Decimal("0.0312"),
         wall_seconds=75.0,
         claims=0,
+        run_id=run.run_id,
     )

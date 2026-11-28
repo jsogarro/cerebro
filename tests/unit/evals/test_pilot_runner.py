@@ -1,6 +1,7 @@
 """Pilot orchestration against a fake service: no database, no provider."""
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -146,27 +147,94 @@ async def test_only_research_runs_get_the_search_grant(
 
 
 @pytest.mark.asyncio
-async def test_a_run_past_its_wall_time_is_cancelled_and_unpriced() -> None:
+async def test_a_run_past_its_wall_time_is_cancelled_and_retains_elapsed_and_ids() -> (
+    None
+):
     service = _FakeService(finishes=False)
     ticks = iter(range(0, 10_000, 100))
 
     samples = await _run(
         service,
-        cases=[PilotCase("c1", "content", "Draft a launch note.")],
+        cases=[PilotCase("c1", "content", "Draft a launch note.", origin_id="orig-c1")],
         trials=1,
+        seed=99,
         clock=lambda: float(next(ticks)),
     )
 
     assert service.cancelled == ["exec-1"]
-    assert samples == [
-        RunSample(
-            domain="content",
-            outcome="timed_out",
-            ledger_cost_usd=None,
-            wall_seconds=None,
-            claims=0,
-        )
+    (sample,) = samples
+    assert sample.domain == "content"
+    assert sample.outcome == "timed_out"
+    assert sample.ledger_cost_usd is None
+    assert sample.wall_seconds is not None and sample.wall_seconds >= 300.0
+    assert sample.timeout_threshold_seconds == 300.0
+    assert sample.duration_source == "runner_observed_wait"
+    assert sample.usage_complete is False
+    assert sample.incomplete_usage_reason == "timed_out_vendor_spend_unsettled"
+    assert sample.claims == 0
+    assert sample.case_id == "c1"
+    assert sample.origin_id == "orig-c1"
+    assert sample.run_id is not None and sample.run_id.startswith("eval-")
+    assert sample.trial_id is not None and "c1:t1:" in sample.trial_id
+    assert sample.repetition == 1
+    assert sample.seed == 99
+    assert sample.requested_model == ROUTE.model
+    assert RunSample.from_dict(json.loads(json.dumps(sample.to_dict()))) == sample
+
+
+@pytest.mark.asyncio
+async def test_run_pilot_stamps_identities_and_model_metadata_on_completed_trials() -> (
+    None
+):
+    service = _FakeService()
+    cases = [
+        PilotCase("r1", "research", "Query one.", origin_id="golden-001"),
+        PilotCase("a1", "analytics", "Query two."),
     ]
+
+    samples = await _run(service, cases=cases, trials=2, seed=42)
+
+    assert len(samples) == 4
+    assert len({s.run_id for s in samples}) == 4
+    assert len({s.trial_id for s in samples}) == 4
+    r1_samples = [s for s in samples if s.case_id == "r1"]
+    assert {s.repetition for s in r1_samples} == {1, 2}
+    assert {s.origin_id for s in r1_samples} == {"golden-001"}
+    assert all(s.seed == 42 for s in samples)
+    assert all(s.requested_model == ROUTE.model for s in samples)
+    assert all(s.timeout_threshold_seconds == 300.0 for s in samples)
+    a1_samples = [s for s in samples if s.case_id == "a1"]
+    assert {s.origin_id for s in a1_samples} == {"a1"}
+
+
+@pytest.mark.asyncio
+async def test_run_pilot_bounds_slow_cancellation_without_assuming_settled_spend() -> (
+    None
+):
+    class _SlowCancelService(_FakeService):
+        async def cancel_execution(self, execution_id: str) -> bool:
+            self.cancelled.append(execution_id)
+            await asyncio.sleep(5.0)
+            return True
+
+    service = _SlowCancelService(finishes=False)
+    ticks = iter(range(0, 10_000, 150))
+
+    samples = await _run(
+        service,
+        cases=[PilotCase("c2", "content", "Slow cancel case.")],
+        trials=1,
+        cancel_wait_seconds=0.05,
+        clock=lambda: float(next(ticks)),
+    )
+
+    assert service.cancelled == ["exec-1"]
+    (sample,) = samples
+    assert sample.outcome == "timed_out"
+    assert sample.wall_seconds is not None and sample.wall_seconds >= 300.0
+    assert sample.duration_source == "runner_observed_wait"
+    assert sample.usage_complete is False
+    assert sample.incomplete_usage_reason == "timed_out_cancellation_unconfirmed"
 
 
 def _event(kind: str, seconds: int, payload: dict[str, Any] | None = None) -> Any:
@@ -207,9 +275,45 @@ def test_a_terminal_event_without_usage_is_unpriced() -> None:
         _event("run.succeeded", 5, {"fixture_mode": True}),
     ]
 
-    assert (
-        sample_from_events(events, domain="research", claims=0).ledger_cost_usd is None
+    sample = sample_from_events(events, domain="research", claims=0)
+    assert sample.ledger_cost_usd is None
+    assert sample.usage_complete is False
+    assert sample.incomplete_usage_reason == "missing_terminal_usage"
+
+
+def test_sample_from_events_flags_unknown_usage_calls_and_cancelled_runs() -> None:
+    partial_events = [
+        _event("run.admitted", 0),
+        _event(
+            "run.succeeded",
+            12,
+            {
+                "usage": {
+                    "tokens_used": 100,
+                    "cost_usd": "0.0150",
+                    "unknown_usage_calls": 2,
+                }
+            },
+        ),
+    ]
+    partial = sample_from_events(
+        partial_events, domain="research", claims=1, run_id="run-partial"
     )
+    assert partial.run_id == "run-partial"
+    assert partial.ledger_cost_usd == Decimal("0.0150")
+    assert partial.usage_complete is False
+    assert partial.incomplete_usage_reason == "unknown_usage_calls=2"
+
+    cancelled_events = [
+        _event("run.admitted", 0),
+        _event("run.cancelled", 19, {}),
+    ]
+    cancelled = sample_from_events(cancelled_events, domain="research", claims=0)
+    assert cancelled.outcome == "cancelled"
+    assert cancelled.wall_seconds == 19.0
+    assert cancelled.duration_source == "runner_observed_wait"
+    assert cancelled.usage_complete is False
+    assert cancelled.incomplete_usage_reason == "cancelled_vendor_spend_unsettled"
 
 
 def test_a_run_that_never_ended_raises() -> None:

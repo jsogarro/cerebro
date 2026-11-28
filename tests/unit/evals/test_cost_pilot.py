@@ -1,5 +1,6 @@
 """Pure pilot arithmetic: unit costs, projection, cadence and preflight."""
 
+import json
 from decimal import Decimal
 
 import pytest
@@ -158,3 +159,181 @@ def test_report_has_every_decision_input() -> None:
     assert set(report["nightly_estimate_usd"]) == {"low", "mid", "high"}
     assert report["nightly_ceiling_usd"] == "12"
     assert report["cadence"] == "weekly_full_report_only"
+    assert report["total_trials"] == 4
+    assert report["complete_case_count"] == 4
+    assert report["incomplete_count"] == 0
+    assert report["missing_usage_count"] == 0
+    assert report["missing_duration_count"] == 0
+    assert report["nightly_agent_seconds"] is not None
+    assert report["nightly_agent_seconds_suppression_reason"] is None
+
+
+def test_run_sample_identities_and_timeout_metadata_survive_json_round_trip() -> None:
+    sample = RunSample(
+        domain="research",
+        outcome="timed_out",
+        ledger_cost_usd=None,
+        wall_seconds=300.5,
+        claims=0,
+        case_id="research-golden-001",
+        origin_id="golden-001",
+        run_id="eval-run-123",
+        trial_id="research-golden-001:t2:eval-run-123",
+        repetition=2,
+        seed=20261125,
+        requested_model="anthropic/claude-sonnet-4.6",
+        actual_model=None,
+        timeout_threshold_seconds=300.0,
+        duration_source="runner_observed_wait",
+        usage_complete=False,
+        incomplete_usage_reason="timed_out_vendor_spend_unsettled",
+    )
+
+    encoded = json.dumps(sample.to_dict())
+    restored = RunSample.from_dict(json.loads(encoded))
+
+    assert restored == sample
+    assert restored.case_id == "research-golden-001"
+    assert restored.origin_id == "golden-001"
+    assert restored.run_id == "eval-run-123"
+    assert restored.trial_id == "research-golden-001:t2:eval-run-123"
+    assert restored.wall_seconds == 300.5
+    assert restored.timeout_threshold_seconds == 300.0
+    assert restored.duration_source == "runner_observed_wait"
+    assert restored.usage_complete is False
+    assert restored.incomplete_usage_reason == "timed_out_vendor_spend_unsettled"
+
+
+def test_incomplete_timed_out_trials_stay_in_denominators_and_suppress_projection() -> (
+    None
+):
+    samples = [
+        RunSample(
+            domain="research",
+            outcome="succeeded",
+            ledger_cost_usd=Decimal("0.10"),
+            wall_seconds=10.0,
+            claims=4,
+            case_id="r1",
+            origin_id="origin-r1",
+            run_id="run-1",
+            trial_id="r1:t1:run-1",
+        ),
+        RunSample(
+            domain="research",
+            outcome="succeeded",
+            ledger_cost_usd=Decimal("0.10"),
+            wall_seconds=20.0,
+            claims=6,
+            case_id="r2",
+            origin_id="origin-r2",
+            run_id="run-2",
+            trial_id="r2:t1:run-2",
+        ),
+        RunSample(
+            domain="research",
+            outcome="timed_out",
+            ledger_cost_usd=None,
+            wall_seconds=300.0,
+            claims=0,
+            case_id="r3",
+            origin_id="origin-r3",
+            run_id="run-3",
+            trial_id="r3:t1:run-3",
+            timeout_threshold_seconds=300.0,
+            duration_source="runner_observed_wait",
+            usage_complete=False,
+            incomplete_usage_reason="timed_out_vendor_spend_unsettled",
+        ),
+    ]
+
+    report = build_report(samples, billed_usd=Decimal("0.30"), gemini_calls=0, seed=7)
+
+    assert report["runs"] == 3
+    assert report["total_trials"] == 3
+    assert report["complete_case_count"] == 2
+    assert report["incomplete_count"] == 1
+    assert report["missing_usage_count"] == 1
+    assert report["missing_duration_count"] == 0
+    assert report["u_a"]["point"] == "0.10"
+    assert report["u_a"]["ci90"] is None
+    assert report["t_run_seconds"]["mean"] == pytest.approx(110.0)
+    assert report["t_run_seconds"]["complete_case_mean"] == pytest.approx(15.0)
+    assert report["t_run_seconds"]["complete_case_count"] == 2
+    assert report["t_run_seconds"]["incomplete_count"] == 1
+    assert report["nightly_agent_seconds"] is None
+    assert report["nightly_agent_seconds_suppression_reason"] is not None
+
+    round_tripped = json.loads(json.dumps(report))
+    restored_samples = [RunSample.from_dict(item) for item in round_tripped["samples"]]
+    assert restored_samples == samples
+
+
+def test_missing_duration_suppresses_nightly_wall_time_projection() -> None:
+    samples = [
+        _run("0.10"),
+        RunSample(
+            domain="research",
+            outcome="failed",
+            ledger_cost_usd=Decimal("0.10"),
+            wall_seconds=None,
+            claims=0,
+        ),
+    ]
+
+    report = build_report(samples, billed_usd=Decimal("0.20"), gemini_calls=0, seed=1)
+
+    assert report["total_trials"] == 2
+    assert report["complete_case_count"] == 1
+    assert report["incomplete_count"] == 1
+    assert report["missing_duration_count"] == 1
+    assert report["nightly_agent_seconds"] is None
+    assert "missing_duration" in report["nightly_agent_seconds_suppression_reason"]
+
+
+def test_incomplete_usage_flag_marks_ledger_untrusted_and_suppresses_ci() -> None:
+    samples = [
+        _run("0.10"),
+        RunSample(
+            domain="research",
+            outcome="succeeded",
+            ledger_cost_usd=Decimal("0.05"),
+            wall_seconds=12.0,
+            claims=2,
+            usage_complete=False,
+            incomplete_usage_reason="unknown_usage_calls=1",
+        ),
+    ]
+
+    unit = agent_unit_cost(samples, billed_usd=Decimal("0.20"))
+    report = build_report(samples, billed_usd=Decimal("0.20"), gemini_calls=0, seed=3)
+
+    assert unit.unpriced_runs == 1
+    assert unit.ledger_untrusted is True
+    assert report["missing_usage_count"] == 1
+    assert report["u_a"]["ci90"] is None
+    assert report["nightly_agent_seconds"] is None
+
+
+def test_report_preserves_conditional_allocation_and_experiment_provenance_labels() -> (
+    None
+):
+    samples = [_run("0.10"), _run("0.20")]
+
+    report = build_report(samples, billed_usd=Decimal("0.30"), gemini_calls=0, seed=5)
+
+    assert report["u_a"]["allocation_method"] == "conditional_ledger_proportion"
+    assert (
+        report["u_a"]["inference_claim"]
+        == "cost_allocation_only_no_correctness_inference"
+    )
+    provenance = report["provenance"]
+    assert provenance["router_mode"] == "pinned_plan_router"
+    assert provenance["live_masr_routing_bypassed"] is True
+    assert provenance["judge_enabled"] is False
+    assert provenance["allocation_method"] == "conditional_ledger_proportion"
+    assert (
+        provenance["inference_claim"] == "cost_allocation_only_no_correctness_inference"
+    )
+    assert provenance["price_assumptions"]["source"]
+    assert provenance["price_assumptions"]["as_of_date"]
