@@ -31,8 +31,11 @@ from tests.integration.test_direct_execution_run_persistence import (
 
 
 @pytest_asyncio.fixture
-async def sqlite_engine() -> AsyncIterator[AsyncEngine]:
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+async def sqlite_engine(tmp_path: Any) -> AsyncIterator[AsyncEngine]:
+    # File-backed SQLite gives each AsyncSession its own connection so polling
+    # sessions never observe uncommitted mid-transaction state on a shared StaticPool.
+    db_path = tmp_path / "grammar_record.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     try:
@@ -354,3 +357,127 @@ async def test_fixture_mode_run_leaves_grammar_untouched(
     event = await _terminal_event(session_factory, run_id)
     assert event.payload == {"fixture_mode": True}
     await service.close()
+
+
+@pytest.mark.asyncio
+async def test_summarize_plan_grammar_enforces_hard_wall_clock_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    monkeypatch.setattr(
+        grammar_check.settings, "GRAMMAR_CHECK_URL", "http://languagetool:8010"
+    )
+
+    async def slow_check(*_args: Any, **_kwargs: Any) -> grammar_check.CheckResult:
+        await asyncio.sleep(5)
+        raise AssertionError("wall-clock wait_for should cancel slow check")
+
+    monkeypatch.setattr(grammar_check, "check_text", slow_check)
+
+    started = time.monotonic()
+    summary = await grammar_check.summarize_plan_grammar(
+        {"worker-1": {"content": "Slow drip response."}},
+        timeout_s=0.05,
+    )
+    elapsed = time.monotonic() - started
+
+    assert summary["status"] == "not_checked"
+    assert summary["reason"] == "timeout"
+    assert elapsed < 1.0
+
+
+@pytest.mark.asyncio
+async def test_summarize_plan_grammar_unexpected_exception_fails_open_on_path_a(
+    sqlite_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        grammar_check.settings, "GRAMMAR_CHECK_URL", "http://languagetool:8010"
+    )
+
+    async def explode(*_args: Any, **_kwargs: Any) -> Any:
+        raise TypeError("unexpected internal grammar bug")
+
+    monkeypatch.setattr(grammar_check, "check_text", explode)
+
+    session_factory = sessionmaker(
+        sqlite_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    run_id = "path-a-grammar-unexpected-error"
+    resolver = MappingExecutionAuthorityResolver(
+        {("persistence-authority", "1"): _make_binding(run_id)}
+    )
+    service = _make_service(session_factory=session_factory, resolver=resolver)
+    calls = 0
+
+    async def _execute(_plan: Any, _task: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(
+            output={"worker-1": {"content": "Completed research output."}},
+            workers_used=1,
+            succeeded=True,
+        )
+
+    service.supervisor_bridge.execute_execution_plan.side_effect = _execute
+
+    await service.start_research_execution(
+        _project(),
+        authority_reference=ExecutionAuthorityReference(
+            authority_id="persistence-authority", authority_version="1"
+        ),
+        organization_id=ORG_ID,
+    )
+    await _wait_for_run_status(session_factory, run_id, "succeeded")
+
+    event = await _terminal_event(session_factory, run_id)
+    assert event.event_type == "run.succeeded"
+    assert event.payload["grammar"]["status"] == "not_checked"
+    assert event.payload["grammar"]["reason"] == "unexpected_error"
+    assert calls == 1
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_summarize_plan_grammar_sanitizes_keys_and_reports_omitted_outputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        grammar_check.settings, "GRAMMAR_CHECK_URL", "http://languagetool:8010"
+    )
+
+    async def ok_check(
+        text: str,
+        annotate: Any,
+        language: str = "en-US",
+        *,
+        timeout_s: float = 15.0,
+    ) -> grammar_check.CheckResult:
+        del annotate, language, timeout_s
+        return grammar_check.CheckResult(
+            status="checked",
+            engine_version="6.8",
+            findings=(),
+            checked_chars=len(text),
+        )
+
+    monkeypatch.setattr(grammar_check, "check_text", ok_check)
+
+    # 35 outputs exceed _MAX_SUMMARY_OUTPUTS (32), including an oversized dirty key.
+    plan_output: dict[str, Any] = {
+        f"worker-{i:02d}": {"content": f"Sentence {i}."} for i in range(33)
+    }
+    dirty_key = "bad/key with spaces\n" + ("x" * 150)
+    plan_output[dirty_key] = {"content": "Dirty key output."}
+    plan_output["worker/01"] = {"content": "Collision candidate."}
+
+    summary = await grammar_check.summarize_plan_grammar(plan_output)
+    assert summary["status"] == "checked"
+    assert summary["checked_outputs"] == 32
+    assert summary["omitted_outputs"] == 3
+    assert len(summary["by_output"]) == 32
+    for key in summary["by_output"]:
+        assert len(key) <= 100
+        assert "\n" not in key
+        assert " " not in key
+        assert "/" not in key

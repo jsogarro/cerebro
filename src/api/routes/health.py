@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 import redis.asyncio as redis
@@ -24,6 +25,9 @@ from src.models.db.session import get_session_factory
 logger = logging.getLogger(__name__)
 
 _PROBE_TIMEOUT_SECONDS = 2.0
+# Kept <= 1.0s and awaited concurrently so a stalled LanguageTool sidecar can
+# never push /ready past Kubernetes's 3s readinessProbe timeoutSeconds.
+_GRAMMAR_PROBE_TIMEOUT_SECONDS = 1.0
 
 router = APIRouter()
 
@@ -76,18 +80,22 @@ async def _check_snapshot_store() -> None:
 
 
 def _grammar_http_client(timeout: float) -> httpx.AsyncClient:
-    return httpx.AsyncClient(timeout=timeout)
+    return httpx.AsyncClient(timeout=timeout, follow_redirects=False)
 
 
 async def _check_grammar() -> str:
     url = settings.GRAMMAR_CHECK_URL.strip()
     if not url:
         return "disabled"
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        logger.warning("Readiness check rejected invalid grammar URL scheme")
+        return "unavailable"
     probe_url = f"{url.rstrip('/')}/v2/languages"
     try:
-        async with _grammar_http_client(_PROBE_TIMEOUT_SECONDS) as client:
+        async with _grammar_http_client(_GRAMMAR_PROBE_TIMEOUT_SECONDS) as client:
             response = await asyncio.wait_for(
-                client.get(probe_url), timeout=_PROBE_TIMEOUT_SECONDS
+                client.get(probe_url), timeout=_GRAMMAR_PROBE_TIMEOUT_SECONDS
             )
     except (
         httpx.HTTPError,
@@ -118,31 +126,48 @@ async def _probe(name: str, check: Callable[[], Awaitable[None]]) -> str:
     return "ok"
 
 
+async def _probe_qdrant() -> str:
+    if not settings.SEMANTIC_MEMORY_ENABLED:
+        return "disabled"
+    return await _probe("qdrant", _check_qdrant)
+
+
 @router.get("/ready", status_code=status.HTTP_200_OK)
 async def readiness_check(request: Request) -> JSONResponse:
     """Readiness check endpoint for Kubernetes: 503 unless core dependencies answer."""
+    (
+        db_status,
+        redis_status,
+        audit_status,
+        jwt_status,
+        snapshot_status,
+        qdrant_status,
+        grammar_status,
+    ) = await asyncio.gather(
+        _probe("database", _check_database),
+        _probe("redis", _check_redis),
+        _probe("audit_logger", lambda: _check_audit_logger(request)),
+        _probe("jwt_keys", _check_jwt_keys),
+        _probe("snapshot_store", _check_snapshot_store),
+        _probe_qdrant(),
+        _check_grammar(),
+    )
     checks: dict[str, str] = {
-        "database": await _probe("database", _check_database),
-        "redis": await _probe("redis", _check_redis),
-        "audit_logger": await _probe(
-            "audit_logger", lambda: _check_audit_logger(request)
-        ),
-        "jwt_keys": await _probe("jwt_keys", _check_jwt_keys),
-        "snapshot_store": await _probe("snapshot_store", _check_snapshot_store),
+        "database": db_status,
+        "redis": redis_status,
+        "audit_logger": audit_status,
+        "jwt_keys": jwt_status,
+        "snapshot_store": snapshot_status,
     }
     ready = all(v == "ok" for v in checks.values())
     # Informational checks: neither Qdrant, LLM providers, nor the grammar
     # checker may take the pod out of rotation (core runs degrade gracefully
     # without Qdrant or grammar checks; readiness never probes a provider).
-    checks["qdrant"] = (
-        await _probe("qdrant", _check_qdrant)
-        if settings.SEMANTIC_MEMORY_ENABLED
-        else "disabled"
-    )
+    checks["qdrant"] = qdrant_status
     checks["providers"] = observed_provider_state(
         getattr(request.app.state, "gemini_service", None)
     )
-    checks["grammar"] = await _check_grammar()
+    checks["grammar"] = grammar_status
     return JSONResponse(
         status_code=status.HTTP_200_OK
         if ready

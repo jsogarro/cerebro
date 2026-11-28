@@ -126,10 +126,16 @@ def test_languagetool_k8s_manifests_contract() -> None:
     assert deployment["metadata"]["name"] == "languagetool"
     pod_spec = deployment["spec"]["template"]["spec"]
     assert pod_spec["securityContext"]["runAsNonRoot"] is True
+    assert pod_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
     assert pod_spec["automountServiceAccountToken"] is False
 
     (container,) = pod_spec["containers"]
     assert container["securityContext"]["allowPrivilegeEscalation"] is False
+    assert container["securityContext"]["readOnlyRootFilesystem"] is True
+    assert container["securityContext"]["capabilities"] == {"drop": ["ALL"]}
+    tmp_mount = next(m for m in container["volumeMounts"] if m["mountPath"] == "/tmp")
+    tmp_vol = next(v for v in pod_spec["volumes"] if v["name"] == tmp_mount["name"])
+    assert "emptyDir" in tmp_vol
     assert container["resources"]["requests"] == {"cpu": "250m", "memory": "768Mi"}
     assert container["resources"]["limits"] == {"cpu": "1", "memory": "1536Mi"}
     for probe_name in ("livenessProbe", "readinessProbe"):

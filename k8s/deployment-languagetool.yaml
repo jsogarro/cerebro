@@ -32,6 +32,7 @@ spec:
         imagePullPolicy: IfNotPresent
         securityContext:
           allowPrivilegeEscalation: false
+          # Adding langtool_* env overrides requires mounting a writable /LanguageTool/config.properties.
           readOnlyRootFilesystem: true
           capabilities:
             drop:

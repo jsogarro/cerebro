@@ -291,7 +291,7 @@ def test_grammar_unavailable_never_turns_ready_into_503(
     assert response.json()["checks"]["grammar"] == "unavailable"
 
 
-def test_grammar_non_200_or_timeout_reports_unavailable_with_200_ready(
+def test_grammar_non_200_reports_unavailable_with_200_ready(
     probe: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import httpx
@@ -313,3 +313,84 @@ def test_grammar_non_200_or_timeout_reports_unavailable_with_200_ready(
     response, _ = probe()
     assert response.status_code == 200
     assert response.json()["checks"]["grammar"] == "unavailable"
+
+
+def test_grammar_hung_probe_times_out_and_keeps_ready_200(
+    probe: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import time
+
+    monkeypatch.setattr(health, "_GRAMMAR_PROBE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(
+        health.settings, "GRAMMAR_CHECK_URL", "http://languagetool:8010"
+    )
+
+    class _HangingClient:
+        async def __aenter__(self) -> "_HangingClient":
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+        async def get(self, _url: str) -> Any:
+            await asyncio.sleep(5)
+            raise AssertionError("should have timed out")
+
+    monkeypatch.setattr(health, "_grammar_http_client", lambda _t: _HangingClient())
+
+    started = time.monotonic()
+    response, _ = probe()
+    elapsed = time.monotonic() - started
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ready"
+    assert response.json()["checks"]["grammar"] == "unavailable"
+    assert elapsed < 1.0
+
+
+def test_grammar_probe_rejects_non_http_scheme_and_disables_redirects(
+    probe: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = health._grammar_http_client(1.0)
+    assert client.follow_redirects is False
+
+    monkeypatch.setattr(health.settings, "GRAMMAR_CHECK_URL", "file:///etc/passwd")
+
+    def fail_if_called(_timeout: float) -> Any:
+        raise AssertionError("non-http scheme must be rejected before client creation")
+
+    monkeypatch.setattr(health, "_grammar_http_client", fail_if_called)
+
+    response, _ = probe()
+    assert response.status_code == 200
+    assert response.json()["checks"]["grammar"] == "unavailable"
+
+
+def test_grammar_probe_runs_concurrently_with_gating_probes(
+    probe: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import time
+
+    monkeypatch.setattr(
+        health.settings, "GRAMMAR_CHECK_URL", "http://languagetool:8010"
+    )
+
+    async def slow_snapshot() -> None:
+        await asyncio.sleep(0.08)
+
+    async def slow_grammar() -> str:
+        await asyncio.sleep(0.08)
+        return "ok"
+
+    monkeypatch.setattr(health, "_check_snapshot_store", slow_snapshot)
+    monkeypatch.setattr(health, "_check_grammar", slow_grammar)
+
+    started = time.monotonic()
+    response, _ = probe()
+    elapsed = time.monotonic() - started
+
+    assert response.status_code == 200
+    assert response.json()["checks"]["grammar"] == "ok"
+    assert elapsed < 0.14
