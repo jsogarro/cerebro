@@ -378,23 +378,31 @@ class RunLifecycleRepository:
     ) -> bool:
         """Return True when any tenant-scoped run linked to ``project_id`` is non-terminal."""
         normalized_org = normalize_organization_id(organization_id)
-        linked_run_ids = await self.find_latest_run_ids_for_project(
-            project_id,
-            organization_id=normalized_org,
-            execution_id=execution_id,
-            limit=50,
-        )
-        candidate_ids = list(linked_run_ids)
-        if run_id and run_id not in candidate_ids:
-            candidate_ids.append(run_id)
-        if not candidate_ids:
-            return False
+        task_predicates = [AgentRunTask.input["project_id"].as_string() == project_id]
+        if execution_id:
+            task_predicates.append(AgentRunTask.task_key == execution_id)
 
+        linked_task_exists = scope_to_organization(
+            select(1)
+            .select_from(AgentRunTask)
+            .where(
+                AgentRunTask.run_id == AgentRun.run_id,
+                or_(*task_predicates),
+            ),
+            AgentRunTask.organization_id,
+            normalized_org,
+        ).exists()
+
+        run_match = (
+            or_(AgentRun.run_id == run_id, linked_task_exists)
+            if run_id
+            else linked_task_exists
+        )
         query = scope_to_organization(
             select(AgentRun.run_id)
             .where(
-                AgentRun.run_id.in_(candidate_ids),
                 AgentRun.status.in_(_ACTIVE_RUN_VALUES),
+                run_match,
             )
             .limit(1),
             AgentRun.organization_id,

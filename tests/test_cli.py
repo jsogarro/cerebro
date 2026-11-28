@@ -117,6 +117,11 @@ class TestCLICommands:
         assert result.exit_code == 0
         assert "Set api_url = http://new-api.local" in result.output
 
+    def test_config_show_hides_internal_api_key_flag(self, runner) -> None:
+        result = runner.invoke(cli, ["config", "show", "api_key_configured"])
+        assert result.exit_code == 0
+        assert "Unknown configuration key: api_key_configured" in result.output
+
 
 class TestProjectCommands:
     """Test project-related commands."""
@@ -422,6 +427,21 @@ class TestAPIClient:
             assert "X-API-Key" not in client.client.headers
             with pytest.raises(APIError, match="RESEARCH_API_KEY"):
                 await client._request("GET", "/api/v1/research/projects")
+        mock_req.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_create_project_api_key_only_reports_deprecation_before_user_id_check(
+        self, monkeypatch
+    ) -> None:
+        monkeypatch.setenv("RESEARCH_API_KEY", "legacy-key")
+        monkeypatch.setenv("RESEARCH_AUTH_TOKEN", "")
+        with (
+            patch("src.cli.client.config", CLIConfig.from_env()),
+            patch("httpx.AsyncClient.request", new_callable=AsyncMock) as mock_req,
+        ):
+            client = ResearchAPIClient()
+            with pytest.raises(APIError, match="RESEARCH_API_KEY"):
+                await client.create_project("T", "Q", ["AI"], user_id=None)
         mock_req.assert_not_called()
 
     @pytest.mark.asyncio

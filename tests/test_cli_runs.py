@@ -458,3 +458,116 @@ async def test_client_sse_follow_exhausts_bounded_reconnects() -> None:
                 pass
     assert calls == 2  # initial attempt + 1 bounded reconnect
     assert exc_info.value.attempts == 2
+
+
+def test_runs_follow_csv_emits_single_header_for_multiple_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.cli.commands.runs as runs_module
+
+    events = [
+        {
+            "sequence": 1,
+            "event_type": "run.created",
+            "occurred_at": "2026-11-28T12:00:00+00:00",
+            "cursor": "c1",
+            "payload": {"a": 1},
+        },
+        {
+            "sequence": 2,
+            "event_type": "run.succeeded",
+            "occurred_at": "2026-11-28T12:01:00+00:00",
+            "cursor": "c2",
+            "payload": {"a": 2},
+        },
+    ]
+
+    async def _fake_stream(
+        *_args: Any, **_kwargs: Any
+    ) -> AsyncIterator[dict[str, Any]]:
+        for ev in events:
+            yield ev
+
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value = fake_client
+    fake_client.__aexit__.return_value = None
+    fake_client.stream_run_events = _fake_stream
+    monkeypatch.setattr(runs_module, "ResearchAPIClient", lambda **_kwargs: fake_client)
+
+    res = CliRunner().invoke(
+        cli, ["--no-color", "-f", "csv", "runs", "follow", "run-1"]
+    )
+    assert res.exit_code == 0, res.output
+    rows = list(csv.reader(io.StringIO(res.output.strip())))
+    assert len(rows) == 3
+    assert rows[0] == ["sequence", "event_type", "occurred_at", "cursor", "payload"]
+    assert rows[1][0] == "1" and rows[1][1] == "run.created"
+    assert rows[2][0] == "2" and rows[2][1] == "run.succeeded"
+
+
+def test_runs_follow_yaml_and_detail_csv_empty_evals_and_negative_reconnects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import yaml
+
+    import src.cli.commands.runs as runs_module
+
+    events = [
+        {"sequence": 1, "event_type": "run.created", "cursor": "c1", "payload": {}},
+        {"sequence": 2, "event_type": "run.succeeded", "cursor": "c2", "payload": {}},
+    ]
+
+    async def _fake_stream(
+        *_args: Any, **_kwargs: Any
+    ) -> AsyncIterator[dict[str, Any]]:
+        for ev in events:
+            yield ev
+
+    fake_client = AsyncMock()
+    fake_client.__aenter__.return_value = fake_client
+    fake_client.__aexit__.return_value = None
+    fake_client.stream_run_events = _fake_stream
+    fake_client.get_run.return_value = _sample_run()
+    fake_client.get_run_tasks.return_value = _sample_tasks()
+    fake_client.get_run_artifacts.return_value = _sample_artifacts()
+    fake_client.get_run_evaluations.return_value = {
+        "items": [],
+        "truncated": False,
+        "evaluator_states": [],
+    }
+    monkeypatch.setattr(runs_module, "ResearchAPIClient", lambda **_kwargs: fake_client)
+
+    runner = CliRunner()
+
+    yaml_res = runner.invoke(
+        cli, ["--no-color", "-f", "yaml", "runs", "follow", "run-1"]
+    )
+    assert yaml_res.exit_code == 0, yaml_res.output
+    docs = list(yaml.safe_load_all(yaml_res.output))
+    assert [d["event_type"] for d in docs] == ["run.created", "run.succeeded"]
+
+    detail_csv = runner.invoke(
+        cli, ["--no-color", "-f", "csv", "runs", "detail", "run-001"]
+    )
+    assert detail_csv.exit_code == 0, detail_csv.output
+    parsed = list(csv.DictReader(io.StringIO(detail_csv.output.strip())))
+    eval_rows = [r for r in parsed if r["section"] == "evaluation"]
+    assert eval_rows == [{"section": "evaluation", "id": "", "status": "not_attempted"}]
+
+    neg_follow = runner.invoke(
+        cli, ["--no-color", "runs", "follow", "run-1", "--max-reconnects", "-1"]
+    )
+    assert neg_follow.exit_code != 0
+    neg_history = runner.invoke(
+        cli,
+        [
+            "--no-color",
+            "runs",
+            "history",
+            "run-1",
+            "--follow",
+            "--max-reconnects",
+            "-1",
+        ],
+    )
+    assert neg_history.exit_code != 0

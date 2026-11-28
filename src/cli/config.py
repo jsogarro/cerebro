@@ -9,6 +9,11 @@ from typing import Any
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, field_validator
 
+API_KEY_DEPRECATION_ERROR = (
+    "RESEARCH_API_KEY is no longer supported; the API accepts bearer "
+    "tokens only. Set RESEARCH_AUTH_TOKEN instead."
+)
+
 
 class CLIConfig(BaseModel):
     """CLI configuration model."""

@@ -150,17 +150,23 @@ def save_results_to_file(
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
+    if format_type == "csv":
+        from src.cli.formatters import format_results_csv
+
+        with open(output_path, "w", newline="") as f:
+            f.write(format_results_csv(results) + "\r\n")
+        return
+
     with open(output_path, "w") as f:
         if format_type == "json":
             import json
 
             json.dump(results, f, indent=2, default=str)
         elif format_type == "yaml":
-            yaml.dump(results, f, default_flow_style=False, default=str)
-        elif format_type == "csv":
-            from src.cli.formatters import format_results_csv
+            import json
 
-            f.write(format_results_csv(results) + "\n")
+            normalized = json.loads(json.dumps(results, default=str))
+            yaml.safe_dump(normalized, f, default_flow_style=False)
         else:
             f.write(str(results))
 

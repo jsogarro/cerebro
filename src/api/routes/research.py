@@ -89,6 +89,15 @@ def _to_research_status(status: ProjectStatus) -> ResearchStatus:
     return ResearchStatus(status.value)
 
 
+def _initial_project_metadata(
+    creation_mode: str, scope: ResearchScope | None
+) -> dict[str, Any]:
+    metadata: dict[str, Any] = {"creation_mode": creation_mode}
+    if scope is not None:
+        metadata["scope"] = scope.model_dump(mode="json")
+    return metadata
+
+
 def _persisted_scope(metadata: dict[str, Any]) -> ResearchScope | None:
     raw = metadata.get("scope")
     if not isinstance(raw, dict):
@@ -334,9 +343,6 @@ async def create_research_project(
                         existing, scope=request.scope, replayed=True
                     )
 
-            draft_metadata: dict[str, Any] = {"creation_mode": "draft"}
-            if request.scope is not None:
-                draft_metadata["scope"] = request.scope.model_dump(mode="json")
             create_kwargs: dict[str, Any] = {
                 "title": request.title,
                 "query": json.dumps(request.query.model_dump()),
@@ -344,7 +350,7 @@ async def create_research_project(
                 "organization_id": tenant_context.organization_id,
                 "domains": request.scope.domains if request.scope else [],
                 "status": ProjectStatus.DRAFT,
-                "project_metadata": draft_metadata,
+                "project_metadata": _initial_project_metadata("draft", request.scope),
             }
             if creation_key is not None:
                 create_kwargs["creation_idempotency_key"] = creation_key
@@ -404,7 +410,9 @@ async def create_research_project(
                 "organization_id": tenant_context.organization_id,
                 "domains": request.scope.domains if request.scope else [],
                 "status": ProjectStatus.DRAFT,
-                "project_metadata": {"creation_mode": "create_and_start"},
+                "project_metadata": _initial_project_metadata(
+                    "create_and_start", request.scope
+                ),
             }
             if creation_key is not None:
                 auth_create_kwargs["creation_idempotency_key"] = creation_key
@@ -562,7 +570,9 @@ async def create_research_project(
                 status=ProjectStatus.IN_PROGRESS,
                 creation_idempotency_key=creation_key,
                 creation_request_digest=creation_digest,
-                project_metadata={"creation_mode": "create_and_start"},
+                project_metadata=_initial_project_metadata(
+                    "create_and_start", request.scope
+                ),
             )
             project = _db_project_to_response(db_project, scope=request.scope)
             launch_result = await resolved_launch_service.launch(

@@ -142,7 +142,8 @@ class OutputFormatter:
     def format_results(self, results: dict[str, Any]) -> str:
         """Format project results payload for display or export."""
         if self.format_type == "yaml":
-            result: str = yaml.dump(results, default_flow_style=False, default=str)
+            normalized = json.loads(json.dumps(results, default=str))
+            result: str = yaml.safe_dump(normalized, default_flow_style=False)
             return result
         if self.format_type == "csv":
             return format_results_csv(results)

@@ -89,7 +89,7 @@ def config_command(
         # Show configuration
         if key:
             # Show specific key
-            if hasattr(cli_config, key):
+            if hasattr(cli_config, key) and key != "api_key_configured":
                 click.echo(f"{key}: {getattr(cli_config, key)}")
             else:
                 click.echo(f"Unknown configuration key: {key}")

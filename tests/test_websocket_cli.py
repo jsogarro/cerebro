@@ -253,3 +253,25 @@ class TestCLIConnectionContract:
         assert first["status"] == "healthy"
         assert t1.tzinfo is not None and t2.tzinfo is not None
         assert t2 >= t1
+
+    @pytest.mark.asyncio
+    async def test_connect_rejects_api_key_only_config_locally_without_dialing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.cli.config import CLIConfig
+
+        monkeypatch.setenv("RESEARCH_API_KEY", "legacy-key")
+        monkeypatch.setenv("RESEARCH_AUTH_TOKEN", "")
+        errors: list[str] = []
+        connect = AsyncMock()
+        with (
+            patch("src.cli.websocket_client.config", CLIConfig.from_env()),
+            patch("src.cli.websocket_client.websockets.connect", new=connect),
+            patch("src.cli.websocket_client.print_error", side_effect=errors.append),
+        ):
+            client = CLIWebSocketClient(base_url="ws://localhost:8000")
+            ok = await client.connect("/ws/cli/test-project")
+
+        assert ok is False
+        connect.assert_not_called()
+        assert any("RESEARCH_API_KEY" in msg for msg in errors)

@@ -449,3 +449,210 @@ async def test_cli_projects_refine_persists_region_eu_against_mounted_api(
         assert saved_scope["parameters"]["region"] == "EU"
         assert saved_scope["max_sources"] == 25
         assert saved_scope["languages"] == ["en", "de"]
+
+
+@pytest.mark.asyncio
+async def test_refine_detects_active_run_beyond_50_newer_task_rows(
+    mounted_refine_app: Any,
+) -> None:
+    client, factory, _exec = mounted_refine_app
+    project_id = await _create_draft_project(client)
+
+    # Older active run created earlier than 55 newer completed task rows.
+    base_time = datetime.now(UTC) - timedelta(hours=2)
+    old_run_id = f"old-active-{uuid.uuid4().hex[:8]}"
+    done_run_id = f"newer-done-{uuid.uuid4().hex[:8]}"
+    async with factory() as session:
+        session.add(
+            AgentRun(
+                run_id=old_run_id,
+                tenant_id=ORG_A,
+                organization_id=uuid.UUID(ORG_A),
+                workflow_definition_id="research.single-worker",
+                workflow_definition_version="1",
+                routing_policy_id="research.single-worker.policy",
+                routing_policy_version="1",
+                idempotency_key=old_run_id,
+                requested_by=USER_A1,
+                status=RunStatus.RUNNING.value,
+                created_at=base_time,
+                updated_at=base_time,
+            )
+        )
+        session.add(
+            AgentRunTask(
+                task_id=f"task-old-{uuid.uuid4().hex[:8]}",
+                run_id=old_run_id,
+                organization_id=uuid.UUID(ORG_A),
+                task_key="old-task",
+                task_type="research",
+                objective="older active task",
+                idempotency_key=f"old-{uuid.uuid4().hex[:8]}",
+                dependency_ids=[],
+                input={"project_id": project_id},
+                status="running",
+                created_at=base_time,
+                updated_at=base_time,
+            )
+        )
+        session.add(
+            AgentRun(
+                run_id=done_run_id,
+                tenant_id=ORG_A,
+                organization_id=uuid.UUID(ORG_A),
+                workflow_definition_id="research.single-worker",
+                workflow_definition_version="1",
+                routing_policy_id="research.single-worker.policy",
+                routing_policy_version="1",
+                idempotency_key=done_run_id,
+                requested_by=USER_A1,
+                status=RunStatus.SUCCEEDED.value,
+                created_at=base_time + timedelta(minutes=1),
+                updated_at=base_time + timedelta(minutes=1),
+            )
+        )
+        for i in range(55):
+            ts = base_time + timedelta(minutes=2, seconds=i)
+            session.add(
+                AgentRunTask(
+                    task_id=f"task-done-{i}-{uuid.uuid4().hex[:6]}",
+                    run_id=done_run_id,
+                    organization_id=uuid.UUID(ORG_A),
+                    task_key=f"done-{i}",
+                    task_type="research",
+                    objective="newer completed task",
+                    idempotency_key=f"done-{i}-{uuid.uuid4().hex[:6]}",
+                    dependency_ids=[],
+                    input={"project_id": project_id},
+                    status="succeeded",
+                    created_at=ts,
+                    updated_at=ts,
+                )
+            )
+        await session.commit()
+
+    resp = await client.post(
+        f"/api/v1/research/projects/{project_id}/refine",
+        headers=_auth(ORG_A, USER_A1),
+        json={"max_sources": 12},
+    )
+    assert resp.status_code == 409, resp.text
+
+
+@pytest.mark.asyncio
+async def test_create_and_start_persists_initial_scope_for_get_and_partial_refine(
+    mounted_refine_app: Any,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from src.api.main import app
+
+    client, factory, exec_service = mounted_refine_app
+    initial_scope = {
+        "depth_level": "exhaustive",
+        "domains": ["policy"],
+        "languages": ["en", "fr"],
+        "geographic_scope": ["EU"],
+        "max_sources": 30,
+        "parameters": {"region": "EU"},
+    }
+
+    # Branch 1: authority_reference create-and-start persists scope.
+    exec_service.prepare_research_execution = AsyncMock(
+        return_value=SimpleNamespace(
+            run_id="auth-run-1", execution_id="auth-exec-1", replayed=False
+        )
+    )
+    exec_service.schedule_admitted_execution = Mock()
+    created_auth = await client.post(
+        "/api/v1/research/projects",
+        headers=_auth(ORG_A, USER_A1),
+        json={
+            "title": "Auth Create And Start",
+            "query": {"text": "Privacy rules?", "domains": ["policy"]},
+            "scope": initial_scope,
+            "authority_reference": {
+                "authority_id": "auth-1",
+                "authority_version": "1",
+            },
+        },
+    )
+    assert created_auth.status_code == 201, created_auth.text
+    auth_project_id = created_auth.json()["id"]
+
+    # Branch 2: WorkflowLaunchService create-and-start persists scope.
+    from src.api.services.workflow_launch_service import (
+        WorkflowLaunchService,
+        get_optional_workflow_launch_service,
+    )
+
+    fake_launch = Mock(spec=WorkflowLaunchService)
+    fake_launch.select = Mock()
+    fake_launch.launch = AsyncMock(
+        return_value=SimpleNamespace(
+            run_id="wf-run-1",
+            execution_id="wf-exec-1",
+            workflow_id="research.single-worker",
+            workflow_version="1",
+            dry_run=True,
+            parent_run_id=None,
+            replayed=False,
+            admitted=None,
+        )
+    )
+    fake_launch.schedule_admitted = Mock()
+    app.dependency_overrides[get_optional_workflow_launch_service] = lambda: fake_launch
+    try:
+        created_wf = await client.post(
+            "/api/v1/research/projects",
+            headers={
+                **_auth(ORG_A, USER_A1),
+                "Idempotency-Key": "create-start-scope-1",
+            },
+            json={
+                "title": "Workflow Create And Start",
+                "query": {"text": "Privacy rules?", "domains": ["policy"]},
+                "scope": initial_scope,
+                "auto_start": True,
+                "dry_run": True,
+            },
+        )
+    finally:
+        app.dependency_overrides.pop(get_optional_workflow_launch_service, None)
+
+    assert created_wf.status_code == 201, created_wf.text
+    wf_project_id = created_wf.json()["id"]
+
+    # Both projects hydrate their initial scope on GET and preserve it across partial refine.
+    for project_id in (auth_project_id, wf_project_id):
+        fetched = await client.get(
+            f"/api/v1/research/projects/{project_id}",
+            headers=_auth(ORG_A, USER_A1),
+        )
+        assert fetched.status_code == 200, fetched.text
+        assert fetched.json()["scope"]["max_sources"] == 30
+        assert fetched.json()["scope"]["parameters"] == {"region": "EU"}
+        assert fetched.json()["scope"]["languages"] == ["en", "fr"]
+
+        # Mark project completed so refine is permitted, then partially refine.
+        async with factory() as session:
+            row = (
+                await session.execute(
+                    select(DBResearchProject).where(
+                        DBResearchProject.id == uuid.UUID(project_id)
+                    )
+                )
+            ).scalar_one()
+            row.status = ProjectStatus.COMPLETED
+            await session.commit()
+
+        refined = await client.post(
+            f"/api/v1/research/projects/{project_id}/refine",
+            headers=_auth(ORG_A, USER_A1),
+            json={"parameters": {"focus": "gdpr"}},
+        )
+        assert refined.status_code == 200, refined.text
+        scope_after = refined.json()["scope"]
+        assert scope_after["max_sources"] == 30
+        assert scope_after["languages"] == ["en", "fr"]
+        assert scope_after["parameters"] == {"region": "EU", "focus": "gdpr"}

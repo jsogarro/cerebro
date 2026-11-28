@@ -7,6 +7,7 @@ real-time updates instead of polling the API.
 
 import asyncio
 import json
+import os
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -23,7 +24,7 @@ from structlog import get_logger
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 from websockets.legacy.client import WebSocketClientProtocol
 
-from src.cli.config import config
+from src.cli.config import API_KEY_DEPRECATION_ERROR, config
 from src.cli.formatters import (
     OutputFormatter,
     print_error,
@@ -89,6 +90,12 @@ class CLIWebSocketClient:
         Returns:
             True if connection successful, False otherwise
         """
+        if not self.token and (
+            config.api_key_configured or os.getenv("RESEARCH_API_KEY")
+        ):
+            print_error(API_KEY_DEPRECATION_ERROR)
+            return False
+
         try:
             ws_url = self._ws_url(endpoint)
             self._log(f"Connecting to {self._ws_url(endpoint, with_token=False)}")

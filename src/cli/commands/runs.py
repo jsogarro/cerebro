@@ -20,10 +20,16 @@ from src.cli.client import APIError, ResearchAPIClient, SSEStreamExhaustedError
 from src.cli.formatters import print_error, print_info, print_success
 
 
-def _to_csv(rows: list[dict[str, Any]], headers: list[str]) -> str:
+def _to_csv(
+    rows: list[dict[str, Any]],
+    headers: list[str],
+    *,
+    include_header: bool = True,
+) -> str:
     buffer = io.StringIO()
     writer = csv.writer(buffer)
-    writer.writerow(headers)
+    if include_header:
+        writer.writerow(headers)
     for row in rows:
         writer.writerow(
             [
@@ -36,12 +42,20 @@ def _to_csv(rows: list[dict[str, Any]], headers: list[str]) -> str:
     return buffer.getvalue().rstrip("\r\n")
 
 
+def _to_yaml(payload: Any) -> str:
+    # PyYAML does not accept json.dumps's ``default=str``; round-trip through JSON
+    # so datetime/UUID values serialize cleanly without TypeError.
+    normalized = json.loads(json.dumps(payload, default=str))
+    rendered: str = yaml.safe_dump(normalized, default_flow_style=False)
+    return rendered.rstrip()
+
+
 def _emit_structured(fmt: str, payload: Any) -> bool:
     if fmt == "json":
         click.echo(json.dumps(payload, indent=2, default=str))
         return True
     if fmt == "yaml":
-        click.echo(yaml.dump(payload, default_flow_style=False, default=str).rstrip())
+        click.echo(_to_yaml(payload))
         return True
     return False
 
@@ -140,12 +154,19 @@ async def _follow_run_stream(
     console: Console,
 ) -> None:
     async with ResearchAPIClient(verbose=verbose) as client:
+        csv_header_emitted = False
+        yaml_emitted = False
         try:
             async for event in client.stream_run_events(
                 run_id, cursor=cursor, max_reconnects=max_reconnects
             ):
                 if fmt == "json":
                     click.echo(json.dumps(event, default=str))
+                elif fmt == "yaml":
+                    if yaml_emitted:
+                        click.echo("---")
+                    click.echo(_to_yaml(event))
+                    yaml_emitted = True
                 elif fmt == "csv":
                     click.echo(
                         _to_csv(
@@ -157,8 +178,10 @@ async def _follow_run_stream(
                                 "cursor",
                                 "payload",
                             ],
+                            include_header=not csv_header_emitted,
                         )
                     )
+                    csv_header_emitted = True
                 else:
                     seq = event.get("sequence", "?")
                     ev_type = event.get("event_type", "unknown")
@@ -345,12 +368,22 @@ def detail_run_command(ctx: Context, run_id: str, limit: int | None) -> None:
                         "status": art.get("status"),
                     }
                 )
-            for state in evaluations.get("evaluator_states") or []:
+            eval_states = evaluations.get("evaluator_states") or []
+            if eval_states:
+                for state in eval_states:
+                    rows.append(
+                        {
+                            "section": "evaluation",
+                            "id": state.get("evaluator_id"),
+                            "status": state.get("status"),
+                        }
+                    )
+            else:
                 rows.append(
                     {
                         "section": "evaluation",
-                        "id": state.get("evaluator_id"),
-                        "status": state.get("status"),
+                        "id": "",
+                        "status": "not_attempted",
                     }
                 )
             click.echo(_to_csv(rows, ["section", "id", "status"]))
@@ -410,7 +443,7 @@ def detail_run_command(ctx: Context, run_id: str, limit: int | None) -> None:
 )
 @click.option(
     "--max-reconnects",
-    type=int,
+    type=click.IntRange(min=0),
     default=None,
     help="Maximum SSE reconnect attempts when following",
 )
@@ -492,7 +525,7 @@ def history_run_command(
 @click.option("--cursor", default=None, help="Resume cursor")
 @click.option(
     "--max-reconnects",
-    type=int,
+    type=click.IntRange(min=0),
     default=None,
     help="Maximum SSE reconnect attempts",
 )

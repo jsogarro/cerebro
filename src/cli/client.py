@@ -19,7 +19,7 @@ from tenacity import (
     wait_exponential,
 )
 
-from src.cli.config import config
+from src.cli.config import API_KEY_DEPRECATION_ERROR, config
 from src.models.research_project import (
     ResearchProgress,
     ResearchProject,
@@ -168,11 +168,7 @@ class ResearchAPIClient:
             config.api_key_configured or os.getenv("RESEARCH_API_KEY")
         )
         if not has_bearer and api_key_present:
-            raise APIError(
-                0,
-                "RESEARCH_API_KEY is no longer supported; the API accepts bearer "
-                "tokens only. Set RESEARCH_AUTH_TOKEN instead.",
-            )
+            raise APIError(0, API_KEY_DEPRECATION_ERROR)
 
     def _effective_max_retries(self) -> int:
         configured = (
@@ -262,6 +258,7 @@ class ResearchAPIClient:
         The API only accepts the authenticated subject as ``user_id``, so it
         defaults to the token's ``sub`` claim.
         """
+        self._ensure_supported_credentials()
         user_id = user_id or _token_subject(config.auth_token)
         if not user_id:
             raise APIError(
