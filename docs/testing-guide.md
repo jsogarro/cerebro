@@ -184,6 +184,15 @@ Two scripts evaluate the Thompson-sampling allocator (see [MASR routing](referen
 - `python scripts/run_adaptive_routing_eval.py` runs `AdaptiveRoutingEvaluator` (`src/ai_brain/experimentation/eval/adaptive_routing_eval.py`) with seed 42 over 200 synthetic queries, prints a Markdown report and writes `/tmp/adaptive_routing_eval_results.json`. The module states that a synthetic corpus cannot validate real quality improvements.
 - `python scripts/evaluate_adaptive_routing_promotion.py --output PATH [--criteria FILE] [--corpus FILE] [--seed N]` runs the manual promotion gate in `src/ai_brain/experimentation/eval/adaptive_routing_promotion.py`. `--output` is required and must name a new file outside the repository; the report is written with mode `0600` and an existing path is refused. The exit code is 0 for `PASS`, 2 for `FAIL` and 3 for any other status, including a criteria or corpus file that fails validation. Missing inputs and synthetic corpora cannot produce `PASS`. `config/adaptive_routing_promotion_criteria.example.json` is an example criteria file with `approved_for_promotion` set to `false`.
 
+## Multi-worker workflow comparison and promotion
+
+`src/evals/workflow_comparison.py` (`WorkflowComparisonHarness`, `build_comparison_report`) compares the single-worker baseline (`research.single-worker`) against trusted test-only catalogue variants from `get_test_workflow_catalog()` (`research.verified-synthesis`, `research.multi-domain`, `research.debate`) on identical cases under a pinned `ComparisonPolicy` digest. Every failed, timed-out, or cancelled trial remains in all denominators, unknown cost stays `None` (never coerced to zero), and `not_attempted` evaluations remain distinct from `passed`.
+
+`src/evals/workflow_promotion.py` (`WorkflowPromotionGate`, `evaluate_promotion`) evaluates a serialized `WorkflowComparisonReport` against sample-size, non-fixture provenance, usage-completeness, evaluation-completeness, failure/timeout regression, quality-improvement, cost, and latency checks. `promote_workflow_variant` in `src/api/services/workflow_catalog.py` fails closed with `PromotionRejectedError` on unapproved, fixture-only, or mismatched-digest decisions and returns a new immutable `ExecutableWorkflowCatalog` without mutating `default_workflow_entries()`.
+
+- `python scripts/evaluate_workflow_comparison.py --report FILE [--policy FILE] [--output FILE] [--verify-promotion]` runs the promotion gate on a comparison report JSON file. Exit codes are `0` (approved), `2` (rejected after meeting evidence requirements), and `3` (insufficient evidence, fixture-only report, or invalid input).
+- Deterministic unit and runtime topology comparison tests live in `tests/unit/evals/test_workflow_comparison.py` and `tests/unit/evals/test_workflow_promotion.py` (no paid calls, no Docker required).
+
 ## Continuous integration
 
 | Workflow | Triggers | Jobs |
