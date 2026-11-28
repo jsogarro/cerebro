@@ -6,17 +6,10 @@ This page lists code and settings present in the repository that no production p
 
 | Feature | Status | Entry point | Source |
 |---|---|---|---|
-| A/B experimentation tables | Not wired | none | `src/models/db/experiment.py` |
 | Unbacked web pages | Not wired | none | `cerebro/web/src/api/` |
 | MCP server | Wired | `src/api/main.py` mount `/mcp` (`MCP_SERVER_ENABLED`) | `src/mcp/server.py` |
 | Model-call journal owner | Not wired | none | `src/repositories/model_call_reservation_repository.py`, `src/services/model_invocation.py` |
 | Circuit state for providers other than Gemini | Not wired | none | `src/core/provider_readiness.py` |
-
-## A/B experimentation tables
-
-> **Not wired.** The five tables `experiments`, `experiment_variants`, `experiment_assignments`, `experiment_results` and `experiment_analyses` are defined in `src/models/db/experiment.py` and created by Alembic migrations. No repository and no route reads or writes them.
-
-The remaining experimentation modules are active: `MultiBanditOptimizer` and `BanditAlgorithm` in `src/ai_brain/experimentation/statistical/enhanced_statistical_engine.py` back `AdaptiveAllocationEngine`, which `MASRouter` updates in dark mode while `ADAPTIVE_ROUTING_ENABLED` defaults to `false`, and `scripts/run_adaptive_routing_eval.py` and `scripts/evaluate_adaptive_routing_promotion.py` invoke `src/ai_brain/experimentation/eval/`. See [MASR routing](06-masr-routing.md).
 
 ## Delegation brief and prompt identity
 
@@ -65,7 +58,6 @@ With no `trace_parent` supplied, `invoke_model` opens no provider span even with
 
 ## Source map
 
-- `src/models/db/experiment.py`: the five experiment tables
 - `tests/architecture/test_module_reachability.py`: import-graph test that lists the modules no entry point reaches
 - `src/repositories/model_call_reservation_repository.py`: the journal with no owner
 

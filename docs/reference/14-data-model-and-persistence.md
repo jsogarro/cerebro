@@ -14,7 +14,7 @@ The persistence layer is SQLAlchemy 2.1 over an async engine (`asyncpg` on Postg
 | PostgreSQL row-level security policies | Active (PostgreSQL only) | migrations; context set by `get_tenant_context` | `alembic/versions/`, `src/middleware/tenant_context.py` (`set_postgres_tenant_context`) |
 | Alembic migrations at container start | Active | `docker/entrypoint.sh` | `alembic/env.py`, `alembic/versions/` |
 | SQLite table creation at startup | Active (SQLite only) | API lifespan | `src/api/main.py` (`lifespan`) |
-| Experiment tables | Not wired | none | `src/models/db/experiment.py` |
+| Online A/B experiment tables | Active (dark when no active experiment exists) | `DirectExecutionService`, `ExperimentOutcomeOutboxHandler` | `src/models/db/experiment.py`, `src/repositories/experiment_repository.py` |
 
 ## Engine and sessions
 
@@ -107,11 +107,11 @@ The models declare 38 tables.
 | `document_revisions` | `DocumentRevision` | `document_revision.py` | `organization_id`, not null | `tenant_isolation_document_revisions` | no | document revision |
 | `revision_items` | `RevisionItem` | `document_revision.py` | `organization_id`, not null | `tenant_isolation_revision_items` | no | document revision |
 | `agent_evaluation_results` | `AgentEvaluationResult` | `evaluation_result.py` | `organization_id`, nullable | `tenant_isolation_agent_evaluation_results` | yes | evaluation |
-| `experiments` | `Experiment` | `experiment.py` | none | no | no | experiments (not wired) |
-| `experiment_variants` | `ExperimentVariant` | `experiment.py` | none | no | no | experiments (not wired) |
-| `experiment_assignments` | `ExperimentAssignment` | `experiment.py` | none | no | no | experiments (not wired) |
-| `experiment_results` | `ExperimentResult` | `experiment.py` | none | no | no | experiments (not wired) |
-| `experiment_analyses` | `ExperimentAnalysis` | `experiment.py` | none | no | no | experiments (not wired) |
+| `experiments` | `Experiment` | `experiment.py` | `config.organization_id` (repository-scoped) | no | no | online A/B experimentation |
+| `experiment_variants` | `ExperimentVariant` | `experiment.py` | parent `experiments` | no | no | online A/B experimentation |
+| `experiment_assignments` | `ExperimentAssignment` | `experiment.py` | `assignment_key` / `context.organization_id` | no | no | online A/B experimentation |
+| `experiment_results` | `ExperimentResult` | `experiment.py` | `metadata.organization_id` | no | no | online A/B experimentation |
+| `experiment_analyses` | `ExperimentAnalysis` | `experiment.py` | parent `experiments` | no | no | online A/B experimentation |
 
 Authentication tables are described in [authentication and tenancy](04-authentication-and-tenancy.md), audit and alert tables in [security, audit and observability](12-security-audit-observability.md), research and checkpoint tables in [research execution](05-research-execution.md), report tables in [reports](11-reports.md), run and event tables in [durable runs and events](08-durable-runs-and-events.md) and capability, invocation, artifact, evidence and claim tables in [tool boundary and evidence](09-tool-boundary-and-evidence.md).
 
@@ -208,8 +208,9 @@ Repository modules:
 | `ArtifactRepository` | `AgentArtifact` | session only | `create_artifact`, `get_artifact`, `list_artifacts_for_run`, `record_status_transition` |
 | `EvidenceRepository` | `AgentEvidence` | session only | `record_evidence`, `get_evidence`, `list_evidence_for_run`; raises `EvidenceDigestMismatchError` |
 | `ClaimSupportRepository` | `AgentClaimSupport` | session only | `record_claim_support`, `get_claim_support`, `list_claim_supports_for_claim` |
+| `ExperimentRepository` | `Experiment`, `ExperimentVariant`, `ExperimentAssignment`, `ExperimentResult`, `ExperimentAnalysis` | session only | `create_experiment`, `get_experiment`, `list_experiments`, `find_active_experiment`, `assign_subject`, `assign_for_run`, `record_outcome`, `record_analysis` |
 
-The "session only" repositories take an `AsyncSession` in the constructor and `organization_id` on every method. They write through the Pydantic contracts in `src/core/contracts/` (`Run`, `Task`, `Attempt`, `ToolInvocation`, `Artifact`, `Evidence`, `ClaimSupport`) and never re-implement the state machines. No module under `src/repositories/` exists for `audit_logs`, `oauth_accounts`, `security_alerts` or the experiment tables. `src/repositories/__init__.py` re-exports `BaseRepository`, `CheckpointRepository`, `ResearchRepository`, `ResultRepository`, `RunConfigSnapshotRepository`, `RunEventRepository`, `RunLifecycleRepository`, `UserRepository`, `hash_configuration` and the tenant helpers; the remaining repositories are imported from their own modules.
+The "session only" repositories take an `AsyncSession` in the constructor and `organization_id` on every method. They write through the Pydantic contracts in `src/core/contracts/` (`Run`, `Task`, `Attempt`, `ToolInvocation`, `Artifact`, `Evidence`, `ClaimSupport`) and never re-implement the state machines. No module under `src/repositories/` exists for `audit_logs`, `oauth_accounts` or `security_alerts`. `src/repositories/__init__.py` re-exports `BaseRepository`, `CheckpointRepository`, `ResearchRepository`, `ResultRepository`, `RunConfigSnapshotRepository`, `RunEventRepository`, `RunLifecycleRepository`, `UserRepository`, `hash_configuration` and the tenant helpers; the remaining repositories are imported from their own modules.
 
 ## Migrations
 
@@ -275,7 +276,7 @@ When `settings.DATABASE_URL` contains `sqlite`, the API lifespan calls `Base.met
 
 ## Experiment tables
 
-> **Not wired.** The tables `experiments`, `experiment_variants`, `experiment_assignments`, `experiment_results` and `experiment_analyses` and their models exist, and migrations create them. No module under `src/` other than the `src/models/db/__init__.py` re-export imports `src/models/db/experiment.py`, so no repository and no route reads or writes them. See [not wired](15-not-wired.md).
+`ExperimentRepository` (`src/repositories/experiment_repository.py`) persists tenant-scoped online A/B experiments across `experiments`, `experiment_variants`, `experiment_assignments`, `experiment_results` and `experiment_analyses`. Every variant references an enabled entry in `ExecutableWorkflowCatalog`; unadmitted workflows or mismatched routing policies are rejected fail-closed. `assign_subject` computes a deterministic SHA-256 bucket over `(organization_id, subject_id, experiment_id)` and persists sticky assignments in `experiment_assignments`. At run admission, `DirectExecutionService` checks for an active running experiment for the caller's organization and workflow (remaining a no-op when none exists), records any assignment in `agent_run_config_snapshots` and `run.admitted`, and appends an `experiment_outcome` outbox row on terminal transitions. `ExperimentOutcomeOutboxHandler` (`src/api/services/experiment_outcome_handler.py`) drains that destination after sibling evaluation rows settle, recording `ExperimentResult` from `EvaluationResultRepository` (marking missing evaluations as `not_attempted` and unknown journal cost as `None`) and writing measured summary counts to `ExperimentAnalysis`.
 
 ## Source map
 
