@@ -23,6 +23,7 @@ from src.middleware.auth_middleware import get_jwt_service
 from src.models.db.artifact import AgentArtifact
 from src.models.db.evaluation_result import AgentEvaluationResult
 from src.models.db.evidence import AgentEvidence
+from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
 from src.models.db.run_event import AgentRunEvent
 from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
 from src.models.db.session import get_session
@@ -197,6 +198,7 @@ async def seeded() -> AsyncIterator[tuple[httpx.AsyncClient, async_sessionmaker[
             AgentRun,
             AgentRunTask,
             AgentTaskAttempt,
+            AgentRunConfigSnapshot,
             AgentArtifact,
             AgentEvidence,
             AgentEvaluationResult,

@@ -22,13 +22,8 @@ WEB_SRC = Path(__file__).resolve().parents[1] / "cerebro" / "web" / "src"
 API_PREFIX = "/api/v1"
 VERBS = "get|post|put|patch|delete|head|options"
 
-# Surfaces the client renders but the server has no counterpart for yet (run
-# launch and cancel, a single-workflow read). Each entry is a known gap, not a
-# licence: the test fails if one becomes served, so this list can only shrink.
-KNOWN_UNSERVED = {
-    ("POST", "/runs"),
-    ("POST", "/runs/{}/cancel"),
-}
+# All web client HTTP calls are backed by mounted server routes.
+KNOWN_UNSERVED: set[tuple[str, str]] = set()
 
 _RUN_RESOURCE_CALL = re.compile(r"fetchRunCollection\(\s*runId,\s*'([\w-]+)'")
 _WS_PATH = re.compile(r"\$\{host\}(/ws[\w/]*)")

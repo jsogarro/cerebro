@@ -126,16 +126,20 @@ export interface EvaluationDto {
 
 export interface CreateRunInput {
   workflowId: string;
-  workflowVersion: string;
+  workflowVersion?: string;
   objective: string;
   inputs: Readonly<Record<string, unknown>>;
-  mode: 'fixture' | 'live';
+  mode?: 'fixture' | 'live';
+  dryRun?: boolean;
   budget?: {
-    maxDurationSeconds?: number;
+    maxCostUsd?: number;
+    maxTotalTokens?: number;
     maxCost?: number;
-    currency?: string;
   };
   providerPolicyId?: string;
+  parentRunId?: string;
+  projectId?: string;
+  idempotencyKey?: string;
 }
 
 export interface RunListFilters {
@@ -250,7 +254,11 @@ export function adaptRun(value: unknown): ResourceContract<Run> {
 
   const issues: string[] = [];
   const status = parseLifecycleState(value.status);
-  const mode = parseExecutionMode(value.mode ?? value.execution_mode);
+  const rawMode =
+    value.mode ??
+    value.execution_mode ??
+    (typeof value.dry_run === 'boolean' ? (value.dry_run ? 'fixture' : 'live') : undefined);
+  const mode = parseExecutionMode(rawMode);
   if (status.state === 'unknown') issues.push(unknownStateIssue('status', status.raw));
   if (mode.mode === 'unknown') issues.push(unknownStateIssue('execution mode', mode.raw));
   const inputs = readRecord(value, 'inputs') ?? readRecord(value, 'normalized_inputs');
@@ -793,23 +801,48 @@ export async function fetchRun(runId: string): Promise<ResourceContract<Run>> {
   return adaptRun(data);
 }
 
+function generateIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export async function createRun(input: CreateRunInput): Promise<ResourceContract<Run>> {
-  const payload = {
+  const idempotencyKey = input.idempotencyKey?.trim() || generateIdempotencyKey();
+  const budget: { max_cost_usd?: number; max_total_tokens?: number } = {};
+  const maxCostUsd = input.budget?.maxCostUsd ?? input.budget?.maxCost;
+  if (maxCostUsd !== undefined) {
+    budget.max_cost_usd = maxCostUsd;
+  }
+  if (input.budget?.maxTotalTokens !== undefined) {
+    budget.max_total_tokens = input.budget.maxTotalTokens;
+  }
+
+  const payload: Record<string, unknown> = {
     workflow_id: input.workflowId,
-    workflow_version: input.workflowVersion,
     objective: input.objective,
     inputs: input.inputs,
-    mode: input.mode,
-    budget: input.budget
-      ? {
-          max_duration_seconds: input.budget.maxDurationSeconds,
-          max_cost: input.budget.maxCost,
-          currency: input.budget.currency,
-        }
-      : undefined,
-    provider_policy_id: input.providerPolicyId,
+    dry_run: input.dryRun ?? input.mode === 'fixture',
   };
+  if (input.workflowVersion !== undefined) {
+    payload.workflow_version = input.workflowVersion;
+  }
+  if (Object.keys(budget).length > 0) {
+    payload.budget = budget;
+  }
+  if (input.providerPolicyId !== undefined) {
+    payload.provider_policy_id = input.providerPolicyId;
+  }
+  if (input.parentRunId !== undefined) {
+    payload.parent_run_id = input.parentRunId;
+  }
+  if (input.projectId !== undefined) {
+    payload.project_id = input.projectId;
+  }
+
   const { data } = await apiClient.post<unknown>('/runs', payload, {
+    headers: { 'Idempotency-Key': idempotencyKey },
     handleErrorLocally: true,
   });
   return adaptRun(data);
@@ -879,6 +912,10 @@ export const fetchRunArtifacts = (runId: string, signal?: AbortSignal) =>
 export const fetchRunEvaluations = (runId: string, signal?: AbortSignal) =>
   fetchRunCollection(runId, 'evaluations', adaptEvaluationCollection, signal);
 
+function lifecycleIsActive(status: LifecycleState): boolean {
+  return status === 'pending' || status === 'running' || status === 'cancelling';
+}
+
 export function runRefetchInterval(
   contract: ResourceContract<Run> | undefined,
   failureCount: number,
@@ -886,22 +923,15 @@ export function runRefetchInterval(
   if (failureCount >= MAX_POLL_FAILURES || contract?.value === null || !contract?.value) {
     return false;
   }
-  const status = contract.value.status;
-  return status === 'pending' || status === 'running' ? ACTIVE_POLL_INTERVAL_MS : false;
+  return lifecycleIsActive(contract.value.status) ? ACTIVE_POLL_INTERVAL_MS : false;
 }
 
 export function subresourceRefetchInterval(
   runStatus: LifecycleState | undefined,
   failureCount: number,
 ): number | false {
-  if (failureCount >= MAX_POLL_FAILURES) return false;
-  return runStatus === 'pending' || runStatus === 'running'
-    ? ACTIVE_POLL_INTERVAL_MS
-    : false;
-}
-
-function lifecycleIsActive(status: LifecycleState): boolean {
-  return status === 'pending' || status === 'running';
+  if (failureCount >= MAX_POLL_FAILURES || runStatus === undefined) return false;
+  return lifecycleIsActive(runStatus) ? ACTIVE_POLL_INTERVAL_MS : false;
 }
 
 export function runsRefetchInterval(

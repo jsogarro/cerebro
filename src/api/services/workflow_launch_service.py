@@ -135,11 +135,15 @@ def _reserved_keys(node: object) -> set[str]:
     return found
 
 
-def _canonical_parent_run_id(parent_run_id: str | None) -> str | None:
-    if parent_run_id is None:
+def _canonical_optional_id(value: str | None) -> str | None:
+    if value is None:
         return None
-    stripped = parent_run_id.strip()
+    stripped = value.strip()
     return stripped or None
+
+
+def _canonical_parent_run_id(parent_run_id: str | None) -> str | None:
+    return _canonical_optional_id(parent_run_id)
 
 
 class WorkflowLaunchRejectedError(Exception):
@@ -537,6 +541,7 @@ def compute_launch_digest(
     budget: ExecutionBudget,
     provider_policy_id: str,
     parent_run_id: str | None,
+    project_id: str | None = None,
 ) -> str:
     """Hash canonical caller-supplied launch inputs without IDs or timestamps."""
     return hashlib.sha256(
@@ -551,6 +556,7 @@ def compute_launch_digest(
                 "budget": budget.model_dump(mode="json"),
                 "provider_policy_id": provider_policy_id,
                 "parent_run_id": _canonical_parent_run_id(parent_run_id),
+                "project_id": _canonical_optional_id(project_id),
             },
             sort_keys=True,
             default=str,
@@ -598,6 +604,7 @@ class WorkflowLaunchService:
         *,
         requester: str,
         idempotency_key: IdempotencyKey | None,
+        project_id: str | None = None,
     ) -> WorkflowLaunchSelection:
         if not idempotency_key or not idempotency_key.strip():
             raise _reject(
@@ -632,6 +639,7 @@ class WorkflowLaunchService:
             budget=budget,
             provider_policy_id=policy.routing_policy_id,
             parent_run_id=request.parent_run_id,
+            project_id=project_id,
         )
         return WorkflowLaunchSelection(
             entry=entry,
@@ -686,10 +694,12 @@ class WorkflowLaunchService:
                 "authenticated tenant organization is required",
             )
 
+        explicit_project_id = str(project.id) if project is not None else None
         selection = self.select(
             request,
             requester=tenant_context.user_id,
             idempotency_key=idempotency_key,
+            project_id=explicit_project_id,
         )
 
         if self._execution_service is None:
@@ -915,19 +925,22 @@ class WorkflowLaunchService:
         *,
         tenant_context: TenantContext,
         idempotency_key: IdempotencyKey | None,
+        project_id: str | None = None,
         session: AsyncSession | None = None,
     ) -> WorkflowLaunchResult | None:
         """Resolve a committed winning launch after a caller-owned session conflict.
 
         Validates the canonical ``launch_digest`` (including requester, workflow,
-        objective, inputs, dry_run, mode, budget, provider policy, and parent run).
-        Returns ``None`` when no committed run exists for the key, or raises
-        ``WorkflowIdempotencyConflictError`` on any digest mismatch.
+        objective, inputs, dry_run, mode, budget, provider policy, parent run, and
+        optional project binding). Returns ``None`` when no committed run exists
+        for the key, or raises ``WorkflowIdempotencyConflictError`` on any digest
+        mismatch.
         """
         selection = self.select(
             request,
             requester=tenant_context.user_id,
             idempotency_key=idempotency_key,
+            project_id=project_id,
         )
         try:
             normalized_org_str = str(

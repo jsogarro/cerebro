@@ -17,10 +17,11 @@ from typing import Any, Generic, TypeVar
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.contracts import RunEventCursor
+from src.core.contracts import ArtifactStatus, RunEventCursor
 from src.core.evaluation.registry import build_default_registry, evaluation_states
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.evaluation_result_repository import EvaluationResultRepository
+from src.repositories.run_config_snapshot_repository import RunConfigSnapshotRepository
 from src.repositories.run_event_repository import RunEventRepository
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 
@@ -29,6 +30,7 @@ DEFAULT_PAGE = 50
 # ponytail: states are computed over at most this many canonical rows; a run
 # with more per-claim rows than this needs a SQL aggregate instead.
 MAX_STATE_ROWS = 5000
+RESEARCH_REPORT_ARTIFACT_KIND = "research_report"
 
 # The writers record fixed reasons and, on one failure path, ``str(exception)``,
 # which can carry SQL, parameters and provider URLs. Only these fixed strings
@@ -85,6 +87,8 @@ class RunSummary(BaseModel):
     status: str
     status_reason: str | None
     objective: str | None
+    dry_run: bool = False
+    parent_run_id: str | None = None
     created_at: datetime
     updated_at: datetime
     started_at: datetime | None
@@ -238,6 +242,7 @@ class RunReadService:
     def __init__(self, session: AsyncSession, organization_id: str) -> None:
         self._org = uuid.UUID(organization_id)
         self._runs = RunLifecycleRepository(session)
+        self._snapshots = RunConfigSnapshotRepository(session)
         self._artifacts = ArtifactRepository(session)
         self._evaluations = EvaluationResultRepository(session)
         self._events = RunEventRepository(session)
@@ -249,31 +254,46 @@ class RunReadService:
         return run
 
     async def _summaries(self, rows: list[Any]) -> list[RunSummary]:
-        objectives = (
-            await self._runs.first_task_objectives(
-                [row.run_id for row in rows], organization_id=self._org
-            )
-            if rows
-            else {}
+        if not rows:
+            return []
+        run_ids = [row.run_id for row in rows]
+        objectives = await self._runs.first_task_objectives(
+            run_ids, organization_id=self._org
         )
-        return [
-            RunSummary(
-                run_id=row.run_id,
-                workflow_id=row.workflow_definition_id,
-                workflow_version=row.workflow_definition_version,
-                routing_policy_id=row.routing_policy_id,
-                routing_policy_version=row.routing_policy_version,
-                status=row.status,
-                status_reason=public_reason(row.status_reason),
-                objective=objectives.get(row.run_id),
-                created_at=row.created_at,
-                updated_at=row.updated_at,
-                started_at=row.started_at,
-                completed_at=row.completed_at,
-                cancellation_requested_at=row.cancellation_requested_at,
+        snapshots = await self._snapshots.get_by_runs(
+            run_ids, organization_id=self._org
+        )
+        summaries: list[RunSummary] = []
+        for row in rows:
+            snap = snapshots.get(row.run_id)
+            config = (
+                snap.configuration
+                if snap is not None and isinstance(snap.configuration, dict)
+                else {}
             )
-            for row in rows
-        ]
+            launch_meta = config.get("launch")
+            launch_dict = launch_meta if isinstance(launch_meta, dict) else {}
+            raw_parent = launch_dict.get("parent_run_id")
+            summaries.append(
+                RunSummary(
+                    run_id=row.run_id,
+                    workflow_id=row.workflow_definition_id,
+                    workflow_version=row.workflow_definition_version,
+                    routing_policy_id=row.routing_policy_id,
+                    routing_policy_version=row.routing_policy_version,
+                    status=row.status,
+                    status_reason=public_reason(row.status_reason),
+                    objective=objectives.get(row.run_id),
+                    dry_run=bool(launch_dict.get("dry_run", False)),
+                    parent_run_id=raw_parent if isinstance(raw_parent, str) else None,
+                    created_at=row.created_at,
+                    updated_at=row.updated_at,
+                    started_at=row.started_at,
+                    completed_at=row.completed_at,
+                    cancellation_requested_at=row.cancellation_requested_at,
+                )
+            )
+        return summaries
 
     async def list_runs(
         self,
@@ -458,3 +478,62 @@ class RunReadService:
             next_cursor=RunEventCursor(run_id=run_id, last_sequence=last).encode(),
             has_more=len(rows) > size,
         )
+
+    async def latest_research_report(self, run_id: str) -> dict[str, Any] | None:
+        """Read and digest-verify the latest persisted ``research_report`` artifact for a run."""
+        run = await self._runs.get_run(run_id, organization_id=self._org)
+        if run is None:
+            return None
+        artifacts = await self._artifacts.list_artifacts_for_run(
+            run_id, organization_id=self._org
+        )
+        reports = [
+            a
+            for a in artifacts
+            if a.kind == RESEARCH_REPORT_ARTIFACT_KIND
+            and a.status != ArtifactStatus.INVALIDATED.value
+        ]
+        for artifact in reversed(reports):
+            metadata = (
+                artifact.metadata_ if isinstance(artifact.metadata_, dict) else {}
+            )
+            raw_content = metadata.get("content")
+            if not isinstance(raw_content, str):
+                continue
+            digest = hashlib.sha256(raw_content.encode("utf-8")).hexdigest()
+            if digest != artifact.content_sha256:
+                continue
+            try:
+                parsed = json.loads(raw_content)
+            except ValueError:
+                continue
+            return {
+                "run_id": artifact.run_id,
+                "artifact_id": artifact.artifact_id,
+                "content_sha256": artifact.content_sha256,
+                "results": parsed,
+            }
+        return None
+
+    async def latest_research_report_for_project(
+        self,
+        project_id: str,
+        *,
+        run_id: str | None = None,
+        execution_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Read the latest persisted ``research_report`` artifact linked to a project."""
+        candidates = list(
+            await self._runs.find_latest_run_ids_for_project(
+                project_id,
+                organization_id=self._org,
+                execution_id=execution_id,
+            )
+        )
+        if run_id and run_id not in candidates:
+            candidates.append(run_id)
+        for candidate_run_id in candidates:
+            report = await self.latest_research_report(candidate_run_id)
+            if report is not None:
+                return report
+        return None

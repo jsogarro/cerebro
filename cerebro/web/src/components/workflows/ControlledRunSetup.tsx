@@ -160,9 +160,7 @@ export function ControlledRunSetup({
         },
         mode: 'fixture',
         budget: {
-          maxDurationSeconds: duration,
-          maxCost: cost,
-          currency: 'USD',
+          maxCostUsd: cost,
         },
       });
 

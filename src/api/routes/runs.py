@@ -1,15 +1,24 @@
-"""Read-only HTTP surface for durable runs.
+"""HTTP surface for durable runs: launch, cancellation, and tenant-scoped reads.
 
 Mounted next to ``run_stream`` (``/runs/{id}/events``, the live SSE feed);
 ``event-history`` is the same durable events as paginated JSON.
 """
 
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import Annotated, TypeVar
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog import get_logger
 
+from src.api.services.direct_execution_service import (
+    DirectExecutionService,
+    get_application_direct_execution_service,
+)
+from src.api.services.launch_errors import raise_launch_http_error
 from src.api.services.run_read_service import (
     MAX_PAGE,
     ArtifactView,
@@ -23,14 +32,58 @@ from src.api.services.run_read_service import (
     RunSummary,
     TaskView,
 )
+from src.api.services.workflow_launch_service import (
+    BudgetHint,
+    WorkflowIdempotencyConflictError,
+    WorkflowLaunchRequest,
+    WorkflowLaunchService,
+    get_application_workflow_launch_service,
+)
 from src.core.contracts.states import RunStatus
 from src.middleware.tenant_context import TenantContext, get_tenant_context
 from src.models.db.session import SessionDep
+from src.models.research_project import ResearchProject, ResearchQuery
+from src.repositories.research_repository import ResearchRepository
 
+logger = get_logger()
 router = APIRouter(prefix="/runs")
 
 _T = TypeVar("_T")
 Limit = Annotated[int | None, Query(ge=1, le=MAX_PAGE)]
+_IDEMPOTENCY_KEY_HEADER = Header(default=None, alias="Idempotency-Key")
+
+
+class CreateRunRequest(BaseModel):
+    """Neutral run launch payload; forged identity or authority fields are rejected."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workflow_id: str = Field(..., min_length=1, max_length=255)
+    workflow_version: str | None = Field(default=None, min_length=1, max_length=100)
+    objective: str = Field(..., min_length=1, max_length=10_000)
+    inputs: dict[str, object] = Field(default_factory=dict)
+    dry_run: bool = False
+    mode: str | None = None
+    budget: BudgetHint | None = None
+    provider_policy_id: str | None = None
+    parent_run_id: str | None = None
+    project_id: UUID | None = None
+
+
+class RunLaunchResponse(RunSummary):
+    """Persisted run projection returned by ``POST /api/v1/runs``."""
+
+    replayed: bool
+    correlation_id: str
+    catalog_hash: str
+
+
+def _correlation_id(request: Request) -> str:
+    for header in ("X-Correlation-ID", "X-Request-ID"):
+        raw = request.headers.get(header)
+        if raw and raw.strip() and len(raw.strip()) <= 128:
+            return raw.strip()
+    return str(uuid.uuid4())
 
 
 def _service(
@@ -47,6 +100,92 @@ async def _read(call: Callable[[], Awaitable[_T]]) -> _T:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Run not found") from error
     except InvalidCursorError as error:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid cursor") from error
+
+
+@router.post(
+    "",
+    response_model=RunLaunchResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_run(
+    payload: CreateRunRequest,
+    http_request: Request,
+    tenant_context: TenantContext = Depends(get_tenant_context),
+    session: AsyncSession = SessionDep,
+    launch_service: WorkflowLaunchService = Depends(
+        get_application_workflow_launch_service
+    ),
+    idempotency_key: str | None = _IDEMPOTENCY_KEY_HEADER,
+) -> RunLaunchResponse:
+    """Admit and start a governed workflow run through ``WorkflowLaunchService``."""
+    try:
+        resolved_idem_key = (
+            idempotency_key if isinstance(idempotency_key, str) else None
+        )
+        project: ResearchProject | None = None
+        if payload.project_id is not None:
+            db_project = await ResearchRepository(session).get_for_user(
+                payload.project_id,
+                user_id=tenant_context.user_id,
+                organization_id=tenant_context.organization_id,
+            )
+            if db_project is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={
+                        "code": "PROJECT_NOT_FOUND",
+                        "message": "Project was not found",
+                    },
+                )
+            domains = [str(d) for d in (db_project.domains or []) if str(d).strip()]
+            project = ResearchProject(
+                id=db_project.id,
+                title=db_project.title,
+                query=ResearchQuery(
+                    text=payload.objective.strip() or db_project.title,
+                    domains=domains or ["research"],
+                ),
+                user_id=tenant_context.user_id,
+            )
+
+        launch_request = WorkflowLaunchRequest(
+            workflow_id=payload.workflow_id,
+            workflow_version=payload.workflow_version,
+            objective=payload.objective,
+            inputs=payload.inputs,
+            dry_run=payload.dry_run,
+            mode=payload.mode,
+            budget=payload.budget,
+            provider_policy_id=payload.provider_policy_id,
+            parent_run_id=payload.parent_run_id,
+        )
+        launch_result = await launch_service.launch(
+            launch_request,
+            tenant_context=tenant_context,
+            idempotency_key=resolved_idem_key,
+            project=project,
+        )
+        if payload.project_id is not None and launch_result.project_id != str(
+            payload.project_id
+        ):
+            raise WorkflowIdempotencyConflictError()
+
+        # Release any read snapshot opened for project_id validation so the
+        # freshly committed run rows from WorkflowLaunchService are visible.
+        if payload.project_id is not None:
+            await session.rollback()
+
+        summary = await RunReadService(session, tenant_context.organization_id).get_run(
+            launch_result.run_id
+        )
+        return RunLaunchResponse(
+            **summary.model_dump(),
+            replayed=launch_result.replayed,
+            correlation_id=_correlation_id(http_request),
+            catalog_hash=launch_result.catalog_hash,
+        )
+    except Exception as exc:
+        raise_launch_http_error(exc, operation="create_run", log=logger)
 
 
 @router.get("", response_model=RunPage)
@@ -72,6 +211,31 @@ async def get_run(
     run_id: str, service: RunReadService = Depends(_service)
 ) -> RunSummary:
     return await _read(lambda: service.get_run(run_id))
+
+
+@router.post("/{run_id}/cancel", response_model=RunSummary)
+async def cancel_run(
+    run_id: str,
+    tenant_context: TenantContext = Depends(get_tenant_context),
+    session: AsyncSession = SessionDep,
+    execution_service: DirectExecutionService = Depends(
+        get_application_direct_execution_service
+    ),
+) -> RunSummary:
+    """Idempotently request cancellation of a tenant-scoped run."""
+    try:
+        found = await execution_service.cancel_run(
+            run_id, organization_id=tenant_context.organization_id
+        )
+        if found is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Run not found")
+        return await _read(
+            lambda: RunReadService(session, tenant_context.organization_id).get_run(
+                run_id
+            )
+        )
+    except Exception as exc:
+        raise_launch_http_error(exc, operation="cancel_run", log=logger)
 
 
 @router.get("/{run_id}/tasks", response_model=Collection[TaskView])

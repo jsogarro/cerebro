@@ -18,7 +18,7 @@ The FastAPI application in `src/api/main.py` serves the HTTP and WebSocket API u
 | Supervisors | Active | `/api/v1/supervisors/*` | `src/api/routes/supervisor_api.py` (`router`) |
 | TalkHier sessions | Active | `/api/v1/talkhier/*` | `src/api/routes/talkhier_api.py` (`router`) |
 | Workflow catalogue | Active | `GET /api/v1/workflows`, `GET /api/v1/workflows/{workflow_id}` | `src/api/routes/workflows.py` (`list_workflows`, `get_workflow`) |
-| Run reads | Active | `GET /api/v1/runs`, `/runs/{run_id}` and its `/tasks`, `/artifacts`, `/evaluations`, `/event-history` | `src/api/routes/runs.py` (`router`) |
+| Runs | Active | `POST /api/v1/runs`, `POST /api/v1/runs/{run_id}/cancel`, `GET /api/v1/runs`, `/runs/{run_id}` and its `/tasks`, `/artifacts`, `/evaluations`, `/event-history` | `src/api/routes/runs.py` (`router`) |
 | Run evidence | Active | `GET /api/v1/runs/{run_id}/evidence` | `src/api/routes/run_evidence.py` (`router`) |
 | Run event stream (SSE) | Active | `GET /api/v1/runs/{run_id}/events` | `src/api/routes/run_stream.py` (`stream_run_events`) |
 | WebSockets | Active | `/ws`, `/ws/projects/{project_id}`, `/ws/cli/{project_id}`, `/ws/runs/{run_id}` | `src/api/routes/websocket.py` (`router`) |
@@ -137,7 +137,7 @@ Mounted at `/api/v1/research`. Every route except `/projects/{project_id}/refine
 | `GET` | `/projects/{project_id}/progress` | Return a `ResearchProgress`. | 200 | 404 |
 | `POST` | `/projects/{project_id}/cancel` | Mark the project cancelled and cancel an in-flight execution when one exists. | 204 | 404 |
 | `POST` | `/projects/{project_id}/refine` | Not wired; returns 501. | 501 | 501 for any valid token |
-| `GET` | `/projects/{project_id}/results` | Return persisted results, or the results of a completed in-process execution. | 200 | 404 when the project is missing or has no results yet |
+| `GET` | `/projects/{project_id}/results` | Return legacy persisted `research_results` rows, the latest durable `research_report` artifact for a linked run (surviving API restarts), or in-process execution results. | 200 | 404 when the project is missing or has no results yet |
 
 `project_id` is a UUID.
 
@@ -336,17 +336,19 @@ The catalogue is deployment configuration (`src/api/services/workflow_catalog.py
 
 ## Run reads
 
-All routes are `GET`, read-only, and scoped to the caller's organization through `get_tenant_context`. A run that does not exist and a run another organization owns both return `404`, and no child route answers for a run the caller cannot see. `RunReadService` (`src/api/services/run_read_service.py`) serves the routes in `src/api/routes/runs.py`, and `list_run_evidence` (`src/api/services/evidence_service.py`) serves `/evidence` through `src/api/routes/run_evidence.py`.
+All routes in `src/api/routes/runs.py` are scoped to the caller's organization through `get_tenant_context`. A run that does not exist and a run another organization owns both return `404`, and no child or cancel route answers for a run the caller cannot see. `RunReadService` (`src/api/services/run_read_service.py`) serves the read projections, `WorkflowLaunchService` (`src/api/services/workflow_launch_service.py`) serves `POST /api/v1/runs`, `DirectExecutionService.cancel_run` serves `POST /api/v1/runs/{run_id}/cancel`, and `list_run_evidence` (`src/api/services/evidence_service.py`) serves `/evidence` through `src/api/routes/run_evidence.py`.
 
-| Path | Purpose | Notable errors |
-|---|---|---|
-| `/api/v1/runs` | The caller's runs, newest first. Query: `limit` (1 to 200, default 50), `cursor`, `workflow_id`, `status`. Returns `items` and `next_cursor`. | 400 invalid cursor, 422 unknown `status` |
-| `/api/v1/runs/{run_id}` | One run: workflow and routing policy versions, status and reason, timestamps and `objective` (the first task's objective, `null` before any task exists). | 404 |
-| `/api/v1/runs/{run_id}/tasks` | Tasks with their attempts nested. | 404 |
-| `/api/v1/runs/{run_id}/evidence` | Keyset-paginated evidence metadata (`run_id`, `items`, `next_cursor`, `has_more`). Query: `limit` (1 to 500, default 100), `cursor`. Each item carries `evidence_id`, `source_type`, `source_uri`, `locator`, `content_sha256`, `trust` and `acquired_at`; no snapshot body or snapshot artifact id is returned. | 400 invalid cursor, 404 |
-| `/api/v1/runs/{run_id}/artifacts` | Artifact metadata: kind as `type`, media type, digest, status, trust. The storage location is not returned. | 404 |
-| `/api/v1/runs/{run_id}/evaluations` | The latest stored result per evaluator and subject (`rationale` is the evaluator's own text), plus `evaluator_states`: one entry per registered evaluator, `not_attempted` when it has no stored row. | 404 |
-| `/api/v1/runs/{run_id}/event-history` | The durable events as JSON in sequence order. Query: `limit`, `cursor`. Returns `items`, `has_more` and a `next_cursor` that is always the position after the last item, so a client that has read everything can resume from it later. | 400 invalid cursor, 404 |
+| Method | Path | Purpose | Notable errors |
+|---|---|---|---|
+| `POST` | `/api/v1/runs` | Launch a governed workflow run (or restart a terminal parent run via `parent_run_id`). Requires `Idempotency-Key`; rejects unknown/forged identity fields (`extra="forbid"`) and reserved keys in `inputs`. Returns `201` with the persisted `RunSummary` plus `replayed`, `correlation_id`, and `catalog_hash`. | 400 `IDEMPOTENCY_KEY_REQUIRED`, 404 unknown workflow/project/parent, 409 idempotency conflict or active parent, 422, 429, 503 |
+| `POST` | `/api/v1/runs/{run_id}/cancel` | Idempotently request cancellation of a run in the caller's organization (`running` moves to `cancelling` until stopped; `created`/`queued` moves to `cancelled`; already-`cancelling` or terminal runs return their current `RunSummary`). Never claims a vendor refund. | 404, 503 |
+| `GET` | `/api/v1/runs` | The caller's runs, newest first. Query: `limit` (1 to 200, default 50), `cursor`, `workflow_id`, `status`. Returns `items` and `next_cursor`. | 400 invalid cursor, 422 unknown `status` |
+| `GET` | `/api/v1/runs/{run_id}` | One run: workflow and routing policy versions, status and reason, `dry_run`, `parent_run_id`, timestamps and `objective` (the first task's objective, `null` before any task exists). | 404 |
+| `GET` | `/api/v1/runs/{run_id}/tasks` | Tasks with their attempts nested. | 404 |
+| `GET` | `/api/v1/runs/{run_id}/evidence` | Keyset-paginated evidence metadata (`run_id`, `items`, `next_cursor`, `has_more`). Query: `limit` (1 to 500, default 100), `cursor`. Each item carries `evidence_id`, `source_type`, `source_uri`, `locator`, `content_sha256`, `trust` and `acquired_at`; no snapshot body or snapshot artifact id is returned. | 400 invalid cursor, 404 |
+| `GET` | `/api/v1/runs/{run_id}/artifacts` | Artifact metadata: kind as `type`, media type, digest, status, trust. The storage location is not returned. | 404 |
+| `GET` | `/api/v1/runs/{run_id}/evaluations` | The latest stored result per evaluator and subject (`rationale` is the evaluator's own text), plus `evaluator_states`: one entry per registered evaluator, `not_attempted` when it has no stored row. | 404 |
+| `GET` | `/api/v1/runs/{run_id}/event-history` | The durable events as JSON in sequence order. Query: `limit`, `cursor`. Returns `items`, `has_more` and a `next_cursor` that is always the position after the last item, so a client that has read everything can resume from it later. | 400 invalid cursor, 404 |
 
 `status_reason` and the `error`, `errors`, `details`, `detail` and `exception` keys of event payloads are returned only as a fixed reason from a known set, or `execution failed`; recorded exception text is not exposed. `evaluator_states` is computed over every stored result for the run, not the returned page. The bounded child collections (`tasks`, `artifacts`, `evaluations`) return `items` and `truncated`; `truncated` is `true` when more rows exist than `limit`. `/evidence` uses keyset pagination over `(acquired_at, id)` and returns `run_id`, `items`, `next_cursor` (`null` on the last page) and `has_more`. The run list cursor is a base64 token carrying a timezone-aware position and a checksum of the organization, `workflow_id` and `status` it was issued for. It is not signed or encrypted: the checksum stops a cursor being replayed with another filter or by another organization (rejected with `400`), and the position grants nothing because every read is scoped to the caller's organization first. `next_cursor` on the list is `null` on the last page. The `event-history` cursor is the same `RunEventCursor` token the stream uses and is bound to its run, so a stream `cursor` resumes the history and the reverse.
 

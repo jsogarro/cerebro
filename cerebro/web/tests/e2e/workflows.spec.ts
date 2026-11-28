@@ -92,6 +92,7 @@ test.describe('workflow discovery and controlled start', () => {
     await expect(page.getByRole('button', { name: 'Selected for preflight' })).toBeDisabled();
     await expect(page.getByLabel('Time limit')).toBeDisabled();
     await expect(page.getByLabel('Cost limit')).toBeDisabled();
+    expect(request.headers()['idempotency-key']).toBeTruthy();
     expect(request.postDataJSON()).toEqual({
       workflow_id: 'comparative-research.corporate-revenue-stgnn',
       workflow_version: '1.0.0',
@@ -101,11 +102,9 @@ test.describe('workflow discovery and controlled start', () => {
         source_pack_id: 'golden-run.corporate-revenue-stgnn-viability.v1',
         source_count: 5,
       },
-      mode: 'fixture',
+      dry_run: true,
       budget: {
-        max_duration_seconds: 600,
-        max_cost: 0,
-        currency: 'USD',
+        max_cost_usd: 0,
       },
     });
     contractApi.releaseCreateRun();
