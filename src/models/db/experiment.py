@@ -6,6 +6,7 @@ variants, assignments, and results across the Cerebro AI Brain platform.
 """
 
 import enum
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
@@ -23,10 +24,9 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from src.models.db.base import BaseModel
+from src.models.db.base import UUID, BaseModel
 
 
 class ExperimentStatus(enum.Enum):
@@ -136,8 +136,8 @@ class ExperimentVariant(BaseModel):
     __tablename__ = "experiment_variants"
 
     # Foreign Keys
-    experiment_id = Column(
-        PGUUID(as_uuid=True), ForeignKey("experiments.id"), nullable=False
+    experiment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(), ForeignKey("experiments.id"), nullable=False
     )
 
     # Variant Information
@@ -175,11 +175,11 @@ class ExperimentAssignment(BaseModel):
     __tablename__ = "experiment_assignments"
 
     # Foreign Keys
-    experiment_id = Column(
-        PGUUID(as_uuid=True), ForeignKey("experiments.id"), nullable=False
+    experiment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(), ForeignKey("experiments.id"), nullable=False
     )
-    variant_id = Column(
-        PGUUID(as_uuid=True), ForeignKey("experiment_variants.id"), nullable=False
+    variant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(), ForeignKey("experiment_variants.id"), nullable=False
     )
 
     # Assignment Information
@@ -217,14 +217,14 @@ class ExperimentResult(BaseModel):
     __tablename__ = "experiment_results"
 
     # Foreign Keys
-    experiment_id = Column(
-        PGUUID(as_uuid=True), ForeignKey("experiments.id"), nullable=False
+    experiment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(), ForeignKey("experiments.id"), nullable=False
     )
-    variant_id = Column(
-        PGUUID(as_uuid=True), ForeignKey("experiment_variants.id"), nullable=False
+    variant_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(), ForeignKey("experiment_variants.id"), nullable=False
     )
-    assignment_id = Column(
-        PGUUID(as_uuid=True), ForeignKey("experiment_assignments.id")
+    assignment_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(), ForeignKey("experiment_assignments.id"), nullable=True
     )
 
     # Metric Information
@@ -262,8 +262,8 @@ class ExperimentAnalysis(BaseModel):
     __tablename__ = "experiment_analyses"
 
     # Foreign Key
-    experiment_id = Column(
-        PGUUID(as_uuid=True), ForeignKey("experiments.id"), nullable=False
+    experiment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(), ForeignKey("experiments.id"), nullable=False
     )
 
     # Analysis Type
