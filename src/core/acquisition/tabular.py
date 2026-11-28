@@ -13,7 +13,7 @@ import csv
 import io
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Literal
 
@@ -128,6 +128,8 @@ class TabularDataset:
         selected = (
             list(columns) if columns is not None else list(self.numeric_series.keys())
         )
+        if len(set(selected)) != len(selected):
+            raise ValueError("Duplicate column names are not allowed")
         missing = [c for c in selected if c not in self.numeric_series]
         if missing:
             raise KeyError(f"Unknown or non-numeric columns: {missing}")
@@ -173,13 +175,17 @@ def parse_cell_float(raw: str) -> tuple[float | None, str | None]:
 
 
 def _normalize_headers(raw_headers: Sequence[str]) -> tuple[str, ...]:
-    seen: dict[str, int] = {}
+    used: set[str] = set()
     headers: list[str] = []
     for idx, cell in enumerate(raw_headers, start=1):
         base = cell.strip() or f"column_{idx}"
-        count = seen.get(base, 0) + 1
-        seen[base] = count
-        headers.append(base if count == 1 else f"{base}_{count}")
+        candidate = base
+        suffix = 2
+        while candidate in used:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        used.add(candidate)
+        headers.append(candidate)
     return tuple(headers)
 
 
@@ -190,7 +196,7 @@ def _check_cell_lengths(row: Sequence[str], code: str) -> None:
 
 def _build_dataset(
     raw_headers: Sequence[str],
-    data_rows: Sequence[Sequence[str]],
+    data_rows: Iterable[Sequence[str]],
     *,
     source_format: Literal["csv", "pdf_table"],
     max_rows: int,
@@ -201,21 +207,20 @@ def _build_dataset(
         raise TabularExtractionError("no_tabular_data")
     if len(raw_headers) > max_columns:
         raise TabularExtractionError("too_many_columns")
-    if not data_rows:
-        raise TabularExtractionError("no_tabular_data")
-    if len(data_rows) > max_rows:
-        raise TabularExtractionError("too_many_rows")
 
     _check_cell_lengths(raw_headers, source_format)
     headers = _normalize_headers(raw_headers)
     width = len(headers)
-    row_count = len(data_rows)
 
     columns_values: list[list[float | None]] = [[] for _ in range(width)]
     columns_reasons: list[dict[str, int]] = [{} for _ in range(width)]
     valid_counts = [0] * width
+    row_count = 0
 
     for row in data_rows:
+        row_count += 1
+        if row_count > max_rows:
+            raise TabularExtractionError("too_many_rows")
         if len(row) > width:
             raise TabularExtractionError("malformed_csv")
         _check_cell_lengths(row, source_format)
@@ -229,6 +234,9 @@ def _build_dataset(
                 columns_reasons[col_idx][reason] = (
                     columns_reasons[col_idx].get(reason, 0) + 1
                 )
+
+    if row_count == 0:
+        raise TabularExtractionError("no_tabular_data")
 
     numeric_series: dict[str, NumericSeries] = {}
     diagnostics: dict[str, ColumnDiagnostics] = {}
@@ -274,21 +282,36 @@ def parse_csv_tabular(
     max_columns: int = MAX_TABULAR_COLUMNS,
 ) -> TabularDataset:
     """Parse normalized UTF-8 CSV text into a bounded ``TabularDataset``."""
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    reader = csv.reader(io.StringIO(text, newline=None))
+    raw_headers: list[str] | None = None
     try:
-        reader = csv.reader(io.StringIO(normalized))
-        rows = [row for row in reader if any(cell.strip() for cell in row)]
+        for row in reader:
+            if len(row) > max_columns:
+                raise TabularExtractionError("too_many_columns")
+            if any(cell.strip() for cell in row):
+                raw_headers = row
+                break
     except csv.Error as error:
         raise TabularExtractionError("malformed_csv", str(error)) from None
 
-    if len(rows) < 2:
+    if raw_headers is None:
         raise TabularExtractionError("no_tabular_data")
 
-    headers = rows[0]
-    data_rows = rows[1:]
+    header_width = len(raw_headers)
+
+    def _stream_data_rows() -> Iterator[list[str]]:
+        try:
+            for row in reader:
+                if len(row) > header_width:
+                    raise TabularExtractionError("malformed_csv")
+                if any(cell.strip() for cell in row):
+                    yield row
+        except csv.Error as error:
+            raise TabularExtractionError("malformed_csv", str(error)) from None
+
     return _build_dataset(
-        headers,
-        data_rows,
+        raw_headers,
+        _stream_data_rows(),
         source_format="csv",
         max_rows=max_rows,
         max_columns=max_columns,

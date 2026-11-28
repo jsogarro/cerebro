@@ -121,6 +121,74 @@ def test_parse_csv_enforces_structural_and_size_bounds() -> None:
     assert too_tall.value.code == "too_many_rows"
 
 
+def test_parse_csv_disambiguates_colliding_headers_without_dropping_columns() -> None:
+    dataset = parse_csv_tabular("a,a,a_2\n1,2,3\n4,5,6\n")
+    assert len(set(dataset.column_names)) == 3
+    assert len(dataset.numeric_series) == 3
+    assert len(dataset.column_diagnostics) == 3
+    assert [dataset.numeric_series[name].values for name in dataset.column_names] == [
+        (1.0, 4.0),
+        (2.0, 5.0),
+        (3.0, 6.0),
+    ]
+
+    blank_collision = parse_csv_tabular(",column_1\n1,2\n3,4\n")
+    assert len(set(blank_collision.column_names)) == 2
+    assert [
+        blank_collision.numeric_series[name].values
+        for name in blank_collision.column_names
+    ] == [(1.0, 3.0), (2.0, 4.0)]
+
+    reordered = parse_csv_tabular("a,a_2,a\n1,2,3\n4,5,6\n")
+    assert reordered.column_names == ("a", "a_2", "a_3")
+    assert [
+        reordered.numeric_series[name].values for name in reordered.column_names
+    ] == [(1.0, 4.0), (2.0, 5.0), (3.0, 6.0)]
+
+
+def test_parse_csv_streams_rows_and_aborts_before_materializing_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import csv
+
+    from src.core.acquisition import tabular
+    from src.core.acquisition.tabular import MAX_CELL_CHARS
+
+    real_reader = csv.reader
+    yielded = 0
+
+    def _counting_reader(stream: object, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        nonlocal yielded
+        for row in real_reader(stream, *args, **kwargs):  # type: ignore[arg-type]
+            yielded += 1
+            yield row
+
+    monkeypatch.setattr(tabular.csv, "reader", _counting_reader)
+
+    many_rows = "a,b\n" + "".join(f"{i},{i * 2}\n" for i in range(1, 5000))
+    yielded = 0
+    with pytest.raises(TabularExtractionError) as too_tall:
+        parse_csv_tabular(many_rows, max_rows=5)
+    assert too_tall.value.code == "too_many_rows"
+    assert yielded <= 7
+
+    oversized_cell = f"a,b\n1,{'x' * (MAX_CELL_CHARS + 1)}\n" + "".join(
+        f"{i},{i}\n" for i in range(2, 2000)
+    )
+    yielded = 0
+    with pytest.raises(TabularExtractionError) as too_long:
+        parse_csv_tabular(oversized_cell)
+    assert too_long.value.code == "cell_too_long"
+    assert yielded <= 2
+
+    too_wide = "a,b,c,d\n" + "".join("1,2,3,4\n" for _ in range(2000))
+    yielded = 0
+    with pytest.raises(TabularExtractionError) as wide_err:
+        parse_csv_tabular(too_wide, max_columns=3)
+    assert wide_err.value.code == "too_many_columns"
+    assert yielded == 1
+
+
 def test_extract_pdf_tables_from_real_pypdf_extracted_text() -> None:
     rows = [
         ["sample", "dose", "response", "latency"],
