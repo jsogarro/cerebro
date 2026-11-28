@@ -65,7 +65,9 @@ class RunSample:
     incomplete_usage_reason: str | None = None
 
     def __post_init__(self) -> None:
-        if self.ledger_cost_usd is None and self.usage_complete:
+        if (
+            self.ledger_cost_usd is None or self.outcome in _INCOMPLETE_OUTCOMES
+        ) and self.usage_complete:
             object.__setattr__(self, "usage_complete", False)
         if not self.usage_complete and self.incomplete_usage_reason is None:
             reason = (

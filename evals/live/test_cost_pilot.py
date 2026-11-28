@@ -82,6 +82,7 @@ async def test_agent_cost_pilot(live_eval_cost_meter, gemini_fallback_guard) -> 
                 read_run=database_run_reader(
                     service.session_factory, organization_id=organization_id
                 ),
+                seed=SEED,
             )
         after = await settled_key_usage(http, api_key)
 

@@ -337,3 +337,24 @@ def test_report_preserves_conditional_allocation_and_experiment_provenance_label
     )
     assert provenance["price_assumptions"]["source"]
     assert provenance["price_assumptions"]["as_of_date"]
+
+
+@pytest.mark.parametrize("outcome", ["timed_out", "cancelled"])
+def test_incomplete_outcome_forces_usage_incomplete_even_with_ledger_cost(
+    outcome: str,
+) -> None:
+    sample = RunSample(
+        domain="research",
+        outcome=outcome,
+        ledger_cost_usd=Decimal("0.04"),
+        wall_seconds=45.0,
+        claims=0,
+    )
+
+    assert sample.usage_complete is False
+    assert sample.incomplete_usage_reason == "cancelled_or_timed_out_unsettled"
+    assert sample.duration_source == "runner_observed_wait"
+
+    unit = agent_unit_cost([_run("0.10"), sample], billed_usd=Decimal("0.20"))
+    assert unit.unpriced_runs == 1
+    assert unit.ledger_untrusted is True

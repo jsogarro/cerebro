@@ -84,6 +84,7 @@ def sample_from_events(
         raise ValueError(f"run ended on non-terminal event {terminal.event_type!r}")
     payload = terminal.payload or {}
     usage = payload.get("usage")
+    raw_cost = usage.get("cost_usd") if isinstance(usage, dict) else None
     admitted = next(e for e in events if e.event_type == "run.admitted")
     wall_seconds = (terminal.occurred_at - admitted.occurred_at).total_seconds()
     actual_model = payload.get("actual_model") or payload.get("model")
@@ -92,7 +93,7 @@ def sample_from_events(
         usage_complete = False
         incomplete_reason: str | None = "cancelled_vendor_spend_unsettled"
         duration_source = DURATION_RUNNER_WAIT
-    elif usage is None:
+    elif not isinstance(usage, dict) or raw_cost is None:
         usage_complete = False
         incomplete_reason = "missing_terminal_usage"
         duration_source = DURATION_CONFIRMED
@@ -107,7 +108,7 @@ def sample_from_events(
     return RunSample(
         domain=domain,
         outcome=outcome,
-        ledger_cost_usd=None if usage is None else Decimal(str(usage["cost_usd"])),
+        ledger_cost_usd=None if raw_cost is None else Decimal(str(raw_cost)),
         wall_seconds=wall_seconds,
         claims=claims,
         case_id=case_id,
@@ -228,11 +229,12 @@ async def run_pilot(
                         duration_source=effective_source,
                     )
                 if clock() >= deadline:
-                    cancel_confirmed = True
                     try:
-                        await asyncio.wait_for(
-                            service.cancel_execution(execution_id),
-                            timeout=cancel_wait_seconds,
+                        cancel_confirmed = bool(
+                            await asyncio.wait_for(
+                                service.cancel_execution(execution_id),
+                                timeout=cancel_wait_seconds,
+                            )
                         )
                     except TimeoutError:
                         cancel_confirmed = False

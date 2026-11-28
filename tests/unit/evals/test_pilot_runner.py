@@ -237,6 +237,34 @@ async def test_run_pilot_bounds_slow_cancellation_without_assuming_settled_spend
     assert sample.incomplete_usage_reason == "timed_out_cancellation_unconfirmed"
 
 
+@pytest.mark.asyncio
+async def test_run_pilot_marks_cancellation_unconfirmed_when_cancel_returns_false() -> (
+    None
+):
+    class _UnconfirmedCancelService(_FakeService):
+        async def cancel_execution(self, execution_id: str) -> bool:
+            self.cancelled.append(execution_id)
+            return False
+
+    service = _UnconfirmedCancelService(finishes=False)
+    ticks = iter(range(0, 10_000, 150))
+
+    samples = await _run(
+        service,
+        cases=[PilotCase("c3", "content", "Unconfirmed cancel case.")],
+        trials=1,
+        clock=lambda: float(next(ticks)),
+    )
+
+    assert service.cancelled == ["exec-1"]
+    (sample,) = samples
+    assert sample.outcome == "timed_out"
+    assert sample.wall_seconds is not None and sample.wall_seconds >= 300.0
+    assert sample.duration_source == "runner_observed_wait"
+    assert sample.usage_complete is False
+    assert sample.incomplete_usage_reason == "timed_out_cancellation_unconfirmed"
+
+
 def _event(kind: str, seconds: int, payload: dict[str, Any] | None = None) -> Any:
     return SimpleNamespace(
         event_type=kind,
@@ -279,6 +307,17 @@ def test_a_terminal_event_without_usage_is_unpriced() -> None:
     assert sample.ledger_cost_usd is None
     assert sample.usage_complete is False
     assert sample.incomplete_usage_reason == "missing_terminal_usage"
+
+    partial_usage_events = [
+        _event("run.admitted", 0),
+        _event("run.succeeded", 5, {"usage": {"tokens_used": 10}}),
+    ]
+    partial_sample = sample_from_events(
+        partial_usage_events, domain="research", claims=0
+    )
+    assert partial_sample.ledger_cost_usd is None
+    assert partial_sample.usage_complete is False
+    assert partial_sample.incomplete_usage_reason == "missing_terminal_usage"
 
 
 def test_sample_from_events_flags_unknown_usage_calls_and_cancelled_runs() -> None:

@@ -33,9 +33,12 @@ from sqlalchemy.ext.asyncio import (
 )
 from testcontainers.postgres import PostgresContainer
 
+import src.agents.literature_review_agent as lit_agent_module
+import src.ai_brain.integration.execution_plan_topology as topology_module
 import src.ai_brain.integration.masr_supervisor_bridge as bridge_module
 import src.core.tracing as tracing
 import src.models.db  # noqa: F401 - register all ORM models on Base.metadata
+import src.services.prompts.agent_prompts as agent_prompts_module
 from src.agents.integrations.mcp_integration import MCPIntegration
 from src.agents.integrations.mcp_tool_specs import (
     MCP_TOOL_OUTBOUND_HOSTS,
@@ -207,12 +210,8 @@ async def cleanup_redis() -> AsyncIterator[None]:
 
 @pytest.fixture(name="pg_container", scope="module")
 def pg_container_fixture() -> Iterator[PostgresContainer]:
-    container = PostgresContainer(image="postgres:16-alpine")
-    container.start()
-    try:
+    with PostgresContainer(image="postgres:16-alpine") as container:
         yield container
-    finally:
-        container.stop()
 
 
 @pytest_asyncio.fixture(name="runtime_engine", scope="module", loop_scope="module")
@@ -768,6 +767,222 @@ async def test_grounded_single_worker_run_persists_evidence_evaluates_and_reprod
     assert summaries[0] == summaries[1]
 
 
+async def test_changed_prompt_source_and_evaluator_invalidate_pinned_results(
+    monkeypatch: pytest.MonkeyPatch,
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    prompt_marker = "[PROMPT_REVISION: v2]"
+    revised_analysis_json = json.dumps(
+        {
+            "literature_analysis": {
+                "key_findings": [
+                    "Graph neural networks forecast inflation in out-of-sample tests under v2 prompt."
+                ],
+                "research_gaps": ["Long-horizon regime shifts remain untested."],
+                "methodologies_used": ["Graph neural networks"],
+                "quality_assessment": "Updated under prompt revision v2.",
+            }
+        }
+    )
+
+    async def prompt_aware_model(
+        self: Any, prompt: str, task: Any
+    ) -> tuple[str, float]:
+        if prompt_marker in prompt:
+            return revised_analysis_json, 0.9
+        return GROUNDED_ANALYSIS_JSON, 0.9
+
+    store = FilesystemSnapshotStore(root=tmp_path)
+    expected_pin = get_agent_prompt_pin("literature_review")
+    assert expected_pin is not None
+
+    # 1. Baseline pinned run
+    svc_base, _, run_base, _ = await _run_literature_worker(
+        monkeypatch,
+        session_factory,
+        tmp_path,
+        search_result={"success": True, "results": [GROUNDED_SOURCE]},
+        model_adapter=prompt_aware_model,
+        run_id="qual-invalidation-base",
+    )
+    try:
+        pre_base = await _collect_run_records(session_factory, run_base)
+        report_base = next(
+            a for a in pre_base["artifacts"] if a.kind == "research_report"
+        )
+        (ev_base,) = pre_base["evidence"]
+        pinned_base = PinnedVersions.model_validate(
+            pre_base["config_snapshot"].pinned_versions
+        )
+        base_prompt_version = pinned_base.version_of(
+            PinnedComponentKind.PROMPT, expected_pin.component_id
+        )
+        base_prompt_digest = pinned_base.content_hash_of(
+            PinnedComponentKind.PROMPT, expected_pin.component_id
+        )
+        baseline_manifest = _build_manifest_for_report(
+            report_base, ev_base.content_sha256
+        )
+
+        written_initial = await _evaluate_run_with_manifest(
+            session_factory,
+            store,
+            run_id=run_base,
+            report_artifact_id=report_base.artifact_id,
+            manifest=baseline_manifest,
+        )
+        assert written_initial == 2
+        summary_base = _normalize_run_summary(
+            await _collect_run_records(session_factory, run_base)
+        )
+
+        # Evaluator invalidation: same evaluator_version is idempotently skipped,
+        # while bumping evaluator_version bypasses idempotency and appends a new row.
+        written_repeat = await _evaluate_run_with_manifest(
+            session_factory,
+            store,
+            run_id=run_base,
+            report_artifact_id=report_base.artifact_id,
+            manifest=baseline_manifest,
+        )
+        assert written_repeat == 0
+
+        class _ClaimsCoverageV2(ClaimsCoverageEvaluator):
+            evaluator_version = "2.0.0"
+
+        bumped_registry = EvaluatorRegistry()
+        bumped_registry.register(_ClaimsCoverageV2())
+        bumped_dispatcher = EvaluationDispatcher(
+            session_factory=session_factory,
+            registry=bumped_registry,
+            clock=lambda: NOW,
+        )
+        written_bumped = await bumped_dispatcher.evaluate_run(
+            run_id=run_base,
+            organization_id=ORG_A,
+            trigger="run.succeeded",
+            artifact_id=report_base.artifact_id,
+        )
+        assert written_bumped == 1
+
+        after_bump = await _collect_run_records(session_factory, run_base)
+        coverage_rows = [
+            row
+            for row in after_bump["evaluations"]
+            if row.dimension == "claims.coverage"
+        ]
+        assert len(coverage_rows) == 2
+        assert {row.evaluator_version for row in coverage_rows} == {"1.0.0", "2.0.0"}
+        assert len({row.evaluation_result_id for row in coverage_rows}) == 2
+    finally:
+        await svc_base.close()
+
+    # 2. Prompt invalidation: changing prompt version/content changes recorded pin & output.
+    real_generate = agent_prompts_module.generate_literature_agent_prompt
+
+    def _revised_literature_agent_prompt(task: dict[str, Any]) -> str:
+        return f"{real_generate(task)}\n{prompt_marker}"
+
+    svc_prompt: DirectExecutionService | None = None
+    try:
+        with monkeypatch.context() as mp:
+            mp.setitem(
+                agent_prompts_module.AGENT_PROMPT_TEMPLATE_METADATA,
+                "literature_review",
+                {"template": "generate_literature_agent_prompt", "version": "2.0.0"},
+            )
+            mp.setattr(
+                agent_prompts_module,
+                "generate_literature_agent_prompt",
+                _revised_literature_agent_prompt,
+            )
+            mp.setattr(
+                lit_agent_module,
+                "generate_literature_agent_prompt",
+                _revised_literature_agent_prompt,
+            )
+            get_agent_prompt_pin.cache_clear()
+            svc_prompt, _, run_prompt, prompts_v2 = await _run_literature_worker(
+                monkeypatch,
+                session_factory,
+                tmp_path,
+                search_result={"success": True, "results": [GROUNDED_SOURCE]},
+                model_adapter=prompt_aware_model,
+                run_id="qual-invalidation-prompt",
+            )
+    finally:
+        get_agent_prompt_pin.cache_clear()
+        if svc_prompt is not None:
+            await svc_prompt.close()
+
+    assert len(prompts_v2) == 1
+    assert prompt_marker in prompts_v2[0]
+    rec_prompt = await _collect_run_records(session_factory, run_prompt)
+    pinned_prompt = PinnedVersions.model_validate(
+        rec_prompt["config_snapshot"].pinned_versions
+    )
+    new_prompt_version = pinned_prompt.version_of(
+        PinnedComponentKind.PROMPT, expected_pin.component_id
+    )
+    new_prompt_digest = pinned_prompt.content_hash_of(
+        PinnedComponentKind.PROMPT, expected_pin.component_id
+    )
+    assert new_prompt_version == "2.0.0"
+    assert new_prompt_version != base_prompt_version
+    assert new_prompt_digest is not None
+    assert new_prompt_digest != base_prompt_digest
+    summary_prompt = _normalize_run_summary(rec_prompt)
+    assert summary_prompt["report_sha256"] != summary_base["report_sha256"]
+    assert summary_prompt["report_content"] != summary_base["report_content"]
+
+    # 3. Source invalidation: modified source content changes evidence digest and
+    # fails the prior digest-pinned manifest binding.
+    revised_source = {
+        **GROUNDED_SOURCE,
+        "abstract": "Revised empirical benchmark contradicts prior inflation forecasts.",
+    }
+    svc_source, _, run_source, _ = await _run_literature_worker(
+        monkeypatch,
+        session_factory,
+        tmp_path,
+        search_result={"success": True, "results": [revised_source]},
+        model_adapter=prompt_aware_model,
+        run_id="qual-invalidation-source",
+    )
+    try:
+        pre_source = await _collect_run_records(session_factory, run_source)
+        report_source = next(
+            a for a in pre_source["artifacts"] if a.kind == "research_report"
+        )
+        (ev_source,) = pre_source["evidence"]
+        assert ev_source.content_sha256 != ev_base.content_sha256
+
+        written_source = await _evaluate_run_with_manifest(
+            session_factory,
+            store,
+            run_id=run_source,
+            report_artifact_id=report_source.artifact_id,
+            manifest=baseline_manifest,
+        )
+        assert written_source == 2
+        rec_source = await _collect_run_records(session_factory, run_source)
+        support_eval = next(
+            row
+            for row in rec_source["evaluations"]
+            if row.dimension == "claims.support"
+        )
+        assert support_eval.status == EvaluationStatus.FAILED.value
+        assert support_eval.error_code == "fixture_evidence_integrity"
+        assert support_eval.details["integrity_failures"] >= 1
+        assert all(
+            row.status != ClaimSupportStatus.SUPPORTED.value
+            for row in rec_source["latest_supports"]
+        )
+    finally:
+        await svc_source.close()
+
+
 # ---------------------------------------------------------------------------
 # 2. Failed worker
 # ---------------------------------------------------------------------------
@@ -810,28 +1025,41 @@ async def test_failed_worker_records_honest_failure_never_fabricated_success(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("run_id", "task_timeout_seconds", "deadline_seconds", "expected_code"),
+    [
+        ("qual-expired-task-timeout", 1, 120.0, "TASK_TIMEOUT"),
+        ("qual-expired-run-deadline", 60, 1.5, "DEADLINE_EXCEEDED"),
+    ],
+)
 async def test_expired_deadline_records_timeout_outcome_with_provenance(
     monkeypatch: pytest.MonkeyPatch,
     session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
+    run_id: str,
+    task_timeout_seconds: int,
+    deadline_seconds: float,
+    expected_code: str,
 ) -> None:
     async def slow_model(self: Any, prompt: str, task: Any) -> tuple[str, float]:
         await asyncio.sleep(5.0)
         return GROUNDED_ANALYSIS_JSON, 0.9
 
-    service, execution_id, run_id, _ = await _run_literature_worker(
+    service, execution_id, resolved_run_id, _ = await _run_literature_worker(
         monkeypatch,
         session_factory,
         tmp_path,
         search_result={"success": True, "results": [GROUNDED_SOURCE]},
         model_adapter=slow_model,
-        run_id="qual-expired-deadline",
-        task_timeout_seconds=1,
-        deadline_seconds=120.0,
+        run_id=run_id,
+        task_timeout_seconds=task_timeout_seconds,
+        deadline_seconds=deadline_seconds,
     )
     try:
-        records = await _collect_run_records(session_factory, run_id)
+        records = await _collect_run_records(session_factory, resolved_run_id)
         _assert_deadline_enforced(records)
+        failures = records["events"][-1].payload["failures"]
+        assert any(f.get("code") == expected_code for f in failures), failures
         assert service.active_executions[execution_id].status == "failed"
     finally:
         await service.close()
@@ -1807,23 +2035,44 @@ async def test_mutation_bypassing_deadline_enforcement_turns_deadline_assertion_
     session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
 ) -> None:
-    async def mildly_slow_model(self: Any, prompt: str, task: Any) -> tuple[str, float]:
-        await asyncio.sleep(0.2)
+    class _NoOpTimeout:
+        def __init__(self, delay: float | None) -> None:
+            self.delay = delay
+
+        async def __aenter__(self) -> _NoOpTimeout:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> bool:
+            return False
+
+        def expired(self) -> bool:
+            return False
+
+    timeout_delays: list[float | None] = []
+
+    def _bypass_timeout(delay: float | None) -> _NoOpTimeout:
+        timeout_delays.append(delay)
+        return _NoOpTimeout(delay)
+
+    async def overrunning_model(self: Any, prompt: str, task: Any) -> tuple[str, float]:
+        await asyncio.sleep(1.2)
         return GROUNDED_ANALYSIS_JSON, 0.9
 
-    # Mutate: bypass the tight deadline with a large timeout/deadline so the
-    # slow worker completes instead of timing out.
+    # Mutate: disable production timeout enforcement while the worker exceeds
+    # its 1-second task timeout budget.
+    monkeypatch.setattr(topology_module.asyncio, "timeout", _bypass_timeout)
     service, _, run_id, _ = await _run_literature_worker(
         monkeypatch,
         session_factory,
         tmp_path,
         search_result={"success": True, "results": [GROUNDED_SOURCE]},
-        model_adapter=mildly_slow_model,
+        model_adapter=overrunning_model,
         run_id="qual-mutation-bypass-deadline",
-        task_timeout_seconds=60,
-        deadline_seconds=600.0,
+        task_timeout_seconds=1,
+        deadline_seconds=120.0,
     )
     try:
+        assert timeout_delays and min(d for d in timeout_delays if d is not None) <= 1.0
         records = await _collect_run_records(session_factory, run_id)
         assert records["run"].status == RunStatus.SUCCEEDED.value
         with pytest.raises(AssertionError):
