@@ -122,6 +122,8 @@ async def get_routing_decision(
         return await routing_service.get_routing_decision(
             request, organization_id=token.organization_id
         )
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -167,6 +169,8 @@ async def estimate_cost(
     """
     try:
         return await routing_service.estimate_cost(request)
+    except HTTPException:
+        raise
     except Exception as e:
         raise _masr_internal_error(
             e,
@@ -201,6 +205,8 @@ async def evaluate_strategies(
     """
     try:
         return await routing_service.evaluate_strategies(request)
+    except HTTPException:
+        raise
     except Exception as e:
         raise _masr_internal_error(
             e,
@@ -235,6 +241,8 @@ async def analyze_complexity(
     """
     try:
         return await routing_service.analyze_complexity(request)
+    except HTTPException:
+        raise
     except Exception as e:
         raise _masr_internal_error(
             e,
@@ -265,6 +273,8 @@ async def get_strategies(
     """
     try:
         return await routing_service.get_available_strategies()
+    except HTTPException:
+        raise
     except Exception as e:
         raise _masr_internal_error(
             e,
@@ -293,6 +303,8 @@ async def get_models(routing_service: MASRServiceDependency) -> ModelsListRespon
     """
     try:
         return await routing_service.get_available_models()
+    except HTTPException:
+        raise
     except Exception as e:
         raise _masr_internal_error(
             e,
@@ -322,6 +334,8 @@ async def submit_feedback(
         return await routing_service.submit_feedback(
             feedback, organization_id=token.organization_id
         )
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -364,6 +378,8 @@ async def get_status(routing_service: MASRServiceDependency) -> RouterStatus:
     """
     try:
         return await routing_service.get_router_status()
+    except HTTPException:
+        raise
     except Exception as e:
         raise _masr_internal_error(
             e,

@@ -819,9 +819,9 @@ class WorkflowLaunchService:
             )
         except (BudgetExceededError, ExecutionTopologyUnsupportedError) as exc:
             raise _reject(
-                getattr(exc, "code", "ADMISSION_REJECTED"),
+                str(getattr(exc, "code", "ADMISSION_REJECTED")),
                 422,
-                str(exc),
+                "request does not satisfy workflow budget or topology constraints",
             ) from exc
         except ValueError as exc:
             raise _reject(
@@ -908,6 +908,72 @@ class WorkflowLaunchService:
                 raise WorkflowParentActiveError()
             return
         raise WorkflowParentNotFoundError()
+
+    async def resolve_idempotent_replay(
+        self,
+        request: WorkflowLaunchRequest,
+        *,
+        tenant_context: TenantContext,
+        idempotency_key: IdempotencyKey | None,
+        session: AsyncSession | None = None,
+    ) -> WorkflowLaunchResult | None:
+        """Resolve a committed winning launch after a caller-owned session conflict.
+
+        Validates the canonical ``launch_digest`` (including requester, workflow,
+        objective, inputs, dry_run, mode, budget, provider policy, and parent run).
+        Returns ``None`` when no committed run exists for the key, or raises
+        ``WorkflowIdempotencyConflictError`` on any digest mismatch.
+        """
+        selection = self.select(
+            request,
+            requester=tenant_context.user_id,
+            idempotency_key=idempotency_key,
+        )
+        try:
+            normalized_org_str = str(
+                normalize_organization_id(tenant_context.organization_id)
+            )
+        except (ValueError, TypeError) as exc:
+            raise _reject(
+                "TENANT_CONTEXT_INVALID",
+                403,
+                "authenticated tenant organization is invalid",
+            ) from exc
+
+        if session is not None:
+            existing_run = await RunLifecycleRepository(
+                session
+            ).get_run_by_idempotency_key(
+                selection.idempotency_key,
+                organization_id=normalized_org_str,
+            )
+            if existing_run is None:
+                return None
+            return await self._resolve_existing_launch(
+                session,
+                existing_run,
+                selection=selection,
+                organization_id=normalized_org_str,
+            )
+
+        if self._session_factory is None:
+            return None
+        factory = cast("Callable[[], AsyncSession]", self._session_factory)
+        async with tenant_session(factory, normalized_org_str) as read_session:
+            existing_run = await RunLifecycleRepository(
+                read_session
+            ).get_run_by_idempotency_key(
+                selection.idempotency_key,
+                organization_id=normalized_org_str,
+            )
+            if existing_run is None:
+                return None
+            return await self._resolve_existing_launch(
+                read_session,
+                existing_run,
+                selection=selection,
+                organization_id=normalized_org_str,
+            )
 
     async def _resolve_collision(
         self,

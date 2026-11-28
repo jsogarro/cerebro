@@ -58,6 +58,7 @@ from ..services.workflow_catalog import (
 )
 from ..services.workflow_launch_service import (
     BudgetHint,
+    WorkflowLaunchRejectedError,
     WorkflowLaunchRequest,
     WorkflowLaunchService,
     get_optional_workflow_launch_service,
@@ -368,17 +369,36 @@ async def intelligent_research_query(
                 "focus"
             ) == "methodology" and launch_objective.startswith("Methodology design: "):
                 launch_objective = launch_objective.removeprefix("Methodology design: ")
+            launch_inputs = dict(request.context)
+            normalized_domains = sorted(
+                {d.strip().lower() for d in request.domains if d.strip()}
+            )
+            if normalized_domains:
+                launch_inputs["requested_domains"] = normalized_domains
             launch_request = WorkflowLaunchRequest(
                 workflow_id=request.workflow_id or DEFAULT_RESEARCH_WORKFLOW_ID,
                 workflow_version=request.workflow_version,
                 objective=launch_objective,
-                inputs=dict(request.context),
+                inputs=launch_inputs,
                 dry_run=request.dry_run,
                 mode=request.mode,
                 budget=request.budget,
                 provider_policy_id=request.provider_policy_id,
                 parent_run_id=request.parent_run_id,
             )
+            if normalized_domains:
+                selection = resolved_launch_service.select(
+                    launch_request,
+                    requester=tenant_context.user_id,
+                    idempotency_key=resolved_idem_key,
+                )
+                allowed_domains = {d.lower() for d in selection.entry.domains}
+                if not set(normalized_domains).issubset(allowed_domains):
+                    raise WorkflowLaunchRejectedError(
+                        "WORKFLOW_SHAPE_UNSUPPORTED",
+                        422,
+                        "requested domains are not supported by the selected workflow",
+                    )
             launch_result = await resolved_launch_service.launch(
                 launch_request,
                 tenant_context=tenant_context,
@@ -731,7 +751,7 @@ async def resume_execution(
 
 @router.post("/literature")
 async def intelligent_literature_query(
-    query: str = Query(..., min_length=10),
+    query: str = Query(..., min_length=10, max_length=1950),
     domains: list[str] = Query(default=[]),
     max_sources: int = Query(50, ge=10, le=200),
     depth: ResearchDepth = ResearchDepth.COMPREHENSIVE,
@@ -750,35 +770,40 @@ async def intelligent_literature_query(
     """
     Literature-focused query through the shared launch and authority contract.
     """
-    request = IntelligentQueryRequest(
-        query=f"Literature review: {query}",
-        domains=domains,
-        context={
-            "max_sources": max_sources,
-            "depth": depth.value,
-            "focus": "literature_review",
-        },
-        routing_strategy=RoutingStrategy.QUALITY_FOCUSED,
-        quality_preference=None,
-        cost_preference=None,
-        user_id=None,
-        session_id=None,
-        authority_reference=authority_reference,
-    )
+    try:
+        request = IntelligentQueryRequest(
+            query=f"Literature review: {query}",
+            domains=domains,
+            context={
+                "max_sources": max_sources,
+                "depth": depth.value,
+                "focus": "literature_review",
+            },
+            routing_strategy=RoutingStrategy.QUALITY_FOCUSED,
+            quality_preference=None,
+            cost_preference=None,
+            user_id=None,
+            session_id=None,
+            authority_reference=authority_reference,
+        )
 
-    return await intelligent_research_query(
-        request,
-        BackgroundTasks(),
-        execution_service,
-        tenant_context,
-        workflow_launch_service=workflow_launch_service,
-        idempotency_key=idempotency_key,
-    )
+        return await intelligent_research_query(
+            request,
+            BackgroundTasks(),
+            execution_service,
+            tenant_context,
+            workflow_launch_service=workflow_launch_service,
+            idempotency_key=idempotency_key,
+        )
+    except Exception as exc:
+        raise_launch_http_error(
+            exc, operation="intelligent_literature_query", log=logger
+        )
 
 
 @router.post("/methodology")
 async def intelligent_methodology_query(
-    query: str = Query(..., min_length=10),
+    query: str = Query(..., min_length=10, max_length=1950),
     research_type: str = Query("mixed", pattern="^(quantitative|qualitative|mixed)$"),
     domains: list[str] = Query(default=[]),
     execution_service: ApplicationResearchKernel | ResearchExecutionBackend = (
@@ -796,34 +821,39 @@ async def intelligent_methodology_query(
     """
     Methodology-focused query through the shared launch and authority contract.
     """
-    request = IntelligentQueryRequest(
-        query=f"Methodology design: {query}",
-        domains=domains,
-        context={
-            "research_type": research_type,
-            "focus": "methodology",
-        },
-        routing_strategy=RoutingStrategy.BALANCED,
-        quality_preference=None,
-        cost_preference=None,
-        user_id=None,
-        session_id=None,
-        authority_reference=authority_reference,
-    )
+    try:
+        request = IntelligentQueryRequest(
+            query=f"Methodology design: {query}",
+            domains=domains,
+            context={
+                "research_type": research_type,
+                "focus": "methodology",
+            },
+            routing_strategy=RoutingStrategy.BALANCED,
+            quality_preference=None,
+            cost_preference=None,
+            user_id=None,
+            session_id=None,
+            authority_reference=authority_reference,
+        )
 
-    return await intelligent_research_query(
-        request,
-        BackgroundTasks(),
-        execution_service,
-        tenant_context,
-        workflow_launch_service=workflow_launch_service,
-        idempotency_key=idempotency_key,
-    )
+        return await intelligent_research_query(
+            request,
+            BackgroundTasks(),
+            execution_service,
+            tenant_context,
+            workflow_launch_service=workflow_launch_service,
+            idempotency_key=idempotency_key,
+        )
+    except Exception as exc:
+        raise_launch_http_error(
+            exc, operation="intelligent_methodology_query", log=logger
+        )
 
 
 @router.post("/comparison")
 async def intelligent_comparison_query(
-    query: str = Query(..., min_length=10),
+    query: str = Query(..., min_length=10, max_length=1950),
     comparison_focus: str = Query(
         "approaches", pattern="^(approaches|theories|methods|findings)$"
     ),
@@ -843,29 +873,34 @@ async def intelligent_comparison_query(
     """
     Comparison-focused query through the shared launch and authority contract.
     """
-    request = IntelligentQueryRequest(
-        query=f"Compare {comparison_focus}: {query}",
-        domains=domains,
-        context={
-            "comparison_focus": comparison_focus,
-            "focus": "comparative_analysis",
-        },
-        routing_strategy=RoutingStrategy.QUALITY_FOCUSED,
-        quality_preference=None,
-        cost_preference=None,
-        user_id=None,
-        session_id=None,
-        authority_reference=authority_reference,
-    )
+    try:
+        request = IntelligentQueryRequest(
+            query=f"Compare {comparison_focus}: {query}",
+            domains=domains,
+            context={
+                "comparison_focus": comparison_focus,
+                "focus": "comparative_analysis",
+            },
+            routing_strategy=RoutingStrategy.QUALITY_FOCUSED,
+            quality_preference=None,
+            cost_preference=None,
+            user_id=None,
+            session_id=None,
+            authority_reference=authority_reference,
+        )
 
-    return await intelligent_research_query(
-        request,
-        BackgroundTasks(),
-        execution_service,
-        tenant_context,
-        workflow_launch_service=workflow_launch_service,
-        idempotency_key=idempotency_key,
-    )
+        return await intelligent_research_query(
+            request,
+            BackgroundTasks(),
+            execution_service,
+            tenant_context,
+            workflow_launch_service=workflow_launch_service,
+            idempotency_key=idempotency_key,
+        )
+    except Exception as exc:
+        raise_launch_http_error(
+            exc, operation="intelligent_comparison_query", log=logger
+        )
 
 
 # System intelligence endpoints

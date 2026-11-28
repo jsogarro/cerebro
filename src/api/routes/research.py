@@ -34,7 +34,7 @@ from src.api.services.workflow_launch_service import (
 from src.middleware.auth_middleware import get_current_token
 from src.middleware.tenant_context import TenantContext, get_tenant_context
 from src.models.db.research_project import ProjectStatus
-from src.models.db.session import SessionDep
+from src.models.db.session import SessionDep, scope_to_organization
 from src.models.execution_authority import ExecutionAuthorityReference
 from src.models.research_project import (
     ResearchProgress,
@@ -185,6 +185,12 @@ async def _safe_commit(repo: ResearchRepository) -> None:
         await session.commit()
 
 
+def _restore_tenant_scope(repo: ResearchRepository, organization_id: str) -> None:
+    session = getattr(repo, "session", None)
+    if session is not None and hasattr(session, "sync_session"):
+        scope_to_organization(session, organization_id)
+
+
 async def get_research_repo(
     session: AsyncSession = SessionDep,
 ) -> ResearchRepository:
@@ -285,6 +291,23 @@ async def create_research_project(
 
         # 1. Explicit draft creation (default): one idempotent DRAFT project, zero runs.
         if not wants_start:
+            has_launch_options = request.dry_run or any(
+                getattr(request, field_name) is not None
+                for field_name in (
+                    "workflow_version",
+                    "mode",
+                    "budget",
+                    "provider_policy_id",
+                    "parent_run_id",
+                )
+            )
+            if has_launch_options:
+                raise WorkflowLaunchRejectedError(
+                    "LAUNCH_OPTIONS_REQUIRE_START",
+                    422,
+                    "launch-only options require auto_start, start, workflow_id, or authority_reference",
+                )
+
             if creation_key is not None and hasattr(
                 repo, "get_by_creation_idempotency_key"
             ):
@@ -316,6 +339,7 @@ async def create_research_project(
                 await _safe_commit(repo)
             except IntegrityError as exc:
                 await _safe_rollback(repo)
+                _restore_tenant_scope(repo, tenant_context.organization_id)
                 if creation_key is not None and hasattr(
                     repo, "get_by_creation_idempotency_key"
                 ):
@@ -344,16 +368,94 @@ async def create_research_project(
         # 2. Create-and-start via explicit legacy authority_reference.
         if request.authority_reference is not None:
             resolved_exec = _resolved_execution_service(execution_service)
-            try:
-                db_project = await repo.create(
-                    title=request.title,
-                    query=json.dumps(request.query.model_dump()),
-                    user_id=tenant_context.user_id,
-                    organization_id=tenant_context.organization_id,
-                    domains=request.scope.domains if request.scope else [],
-                    status=ProjectStatus.DRAFT,
-                    project_metadata={"creation_mode": "create_and_start"},
+            if creation_key is not None and hasattr(
+                repo, "get_by_creation_idempotency_key"
+            ):
+                existing = await repo.get_by_creation_idempotency_key(
+                    creation_key, organization_id=tenant_context.organization_id
                 )
+                if existing is not None:
+                    assert creation_digest is not None
+                    _verify_existing_project_digest(existing, creation_digest)
+                    return _db_project_to_response(
+                        existing, scope=request.scope, replayed=True
+                    )
+
+            auth_create_kwargs: dict[str, Any] = {
+                "title": request.title,
+                "query": json.dumps(request.query.model_dump()),
+                "user_id": tenant_context.user_id,
+                "organization_id": tenant_context.organization_id,
+                "domains": request.scope.domains if request.scope else [],
+                "status": ProjectStatus.DRAFT,
+                "project_metadata": {"creation_mode": "create_and_start"},
+            }
+            if creation_key is not None:
+                auth_create_kwargs["creation_idempotency_key"] = creation_key
+                auth_create_kwargs["creation_request_digest"] = creation_digest
+
+            session = getattr(repo, "session", None)
+            if session is not None and hasattr(
+                resolved_exec, "prepare_research_execution"
+            ):
+                try:
+                    db_project = await repo.create(**auth_create_kwargs)
+                    project = _db_project_to_response(db_project, scope=request.scope)
+                    admitted = await resolved_exec.prepare_research_execution(
+                        project,
+                        authority_reference=request.authority_reference,
+                        organization_id=tenant_context.organization_id,
+                        session=session,
+                    )
+                    db_project.status = ProjectStatus.IN_PROGRESS
+                    if hasattr(db_project, "workflow_id"):
+                        db_project.workflow_id = admitted.execution_id
+                    if hasattr(db_project, "project_metadata"):
+                        db_project.project_metadata = {
+                            **(db_project.project_metadata or {}),
+                            "creation_mode": "create_and_start",
+                            "run_id": admitted.run_id,
+                            "execution_id": admitted.execution_id,
+                        }
+                    if hasattr(session, "flush"):
+                        await session.flush()
+                    await _safe_commit(repo)
+                    if hasattr(session, "refresh"):
+                        await session.refresh(db_project)
+                    response_project = _db_project_to_response(
+                        db_project,
+                        scope=request.scope,
+                        replayed=True if admitted.replayed else None,
+                    )
+                except IntegrityError as exc:
+                    await _safe_rollback(repo)
+                    _restore_tenant_scope(repo, tenant_context.organization_id)
+                    if creation_key is not None and hasattr(
+                        repo, "get_by_creation_idempotency_key"
+                    ):
+                        winner = await repo.get_by_creation_idempotency_key(
+                            creation_key, organization_id=tenant_context.organization_id
+                        )
+                        if winner is not None:
+                            assert creation_digest is not None
+                            _verify_existing_project_digest(winner, creation_digest)
+                            return _db_project_to_response(
+                                winner, scope=request.scope, replayed=True
+                            )
+                    raise WorkflowIdempotencyConflictError(
+                        "project creation idempotency key conflict"
+                    ) from exc
+                except Exception:
+                    await _safe_rollback(repo)
+                    raise
+
+                # Dispatch ONLY after the single project+run transaction commits.
+                if not admitted.replayed:
+                    resolved_exec.schedule_admitted_execution(admitted)
+                return response_project
+
+            try:
+                db_project = await repo.create(**auth_create_kwargs)
                 project = _db_project_to_response(db_project, scope=request.scope)
                 execution_id = await resolved_exec.start_research_execution(
                     project,
@@ -454,6 +556,10 @@ async def create_research_project(
                 project=project,
                 session=session,
             )
+            if launch_result.replayed:
+                raise WorkflowIdempotencyConflictError(
+                    "idempotency key is already bound to a different launch"
+                )
             db_project.workflow_id = launch_result.execution_id
             db_project.status = ProjectStatus.IN_PROGRESS
             db_project.project_metadata = {
@@ -472,10 +578,11 @@ async def create_research_project(
             if session is not None and hasattr(session, "refresh"):
                 await session.refresh(db_project)
             response_project = _db_project_to_response(
-                db_project, scope=request.scope, replayed=launch_result.replayed
+                db_project, scope=request.scope, replayed=False
             )
         except IntegrityError as exc:
             await _safe_rollback(repo)
+            _restore_tenant_scope(repo, tenant_context.organization_id)
             if hasattr(repo, "get_by_creation_idempotency_key"):
                 winner = await repo.get_by_creation_idempotency_key(
                     creation_key, organization_id=tenant_context.organization_id
@@ -602,6 +709,17 @@ async def start_research_project(
                 project=project,
                 session=session,
             )
+            if launch_result.project_id != str(project_id):
+                raise WorkflowIdempotencyConflictError(
+                    "idempotency key is already bound to a different launch"
+                )
+            if launch_result.replayed:
+                response_project = _db_project_to_response(db_project, replayed=True)
+                response_project.metadata.setdefault("run_id", launch_result.run_id)
+                response_project.metadata.setdefault(
+                    "execution_id", launch_result.execution_id
+                )
+                return response_project
             db_project.workflow_id = launch_result.execution_id
             db_project.status = ProjectStatus.IN_PROGRESS
             db_project.project_metadata = {
@@ -618,17 +736,34 @@ async def start_research_project(
             await _safe_commit(repo)
             if session is not None and hasattr(session, "refresh"):
                 await session.refresh(db_project)
-            response_project = _db_project_to_response(
-                db_project, replayed=launch_result.replayed
-            )
+            response_project = _db_project_to_response(db_project, replayed=False)
         except IntegrityError as exc:
             await _safe_rollback(repo)
-            raise WorkflowIdempotencyConflictError() from exc
+            _restore_tenant_scope(repo, tenant_context.organization_id)
+            winner = await resolved_launch_service.resolve_idempotent_replay(
+                launch_request,
+                tenant_context=tenant_context,
+                idempotency_key=raw_idem_key,
+                session=session,
+            )
+            if winner is None or winner.project_id != str(project_id):
+                raise WorkflowIdempotencyConflictError() from exc
+            refreshed_project = await repo.get_for_user(
+                project_id,
+                user_id=tenant_context.user_id,
+                organization_id=tenant_context.organization_id,
+            )
+            if refreshed_project is None:
+                raise WorkflowIdempotencyConflictError() from exc
+            response_project = _db_project_to_response(refreshed_project, replayed=True)
+            response_project.metadata.setdefault("run_id", winner.run_id)
+            response_project.metadata.setdefault("execution_id", winner.execution_id)
+            return response_project
         except Exception:
             await _safe_rollback(repo)
             raise
 
-        if not launch_result.replayed and launch_result.admitted is not None:
+        if launch_result.admitted is not None:
             resolved_launch_service.schedule_admitted(launch_result)
 
         return response_project
