@@ -78,10 +78,9 @@ def test_the_revision_is_the_single_head() -> None:
         (REPO_ROOT / "alembic" / "versions").glob("*critique_similarity_check.py")
     )
     assert len(revisions) == 1
-    assert (
-        'down_revision: str | Sequence[str] | None = "c9d4a7e2b6f1"'
-        in revisions[0].read_text()
-    )
+    history = _alembic("postgresql://x/y", "history", "-r", f":{REVISION}")
+    assert "c9d4a7e2b6f1" in history
+    assert 'down_revision: str | Sequence[str] | None = "' in revisions[0].read_text()
 
 
 async def test_the_column_is_a_nullable_uuid_that_detaches_on_delete(
