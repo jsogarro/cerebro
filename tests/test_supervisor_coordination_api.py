@@ -189,6 +189,38 @@ class TestMultiSupervisorOrchestration:
         assert data["synthesized_result"] == "Combined analysis"
         assert data["quality_metrics"]["average_quality"] == 0.88
 
+    def test_orchestrate_multi_supervisor_rejects_exceeding_max_supervisors(
+        self,
+        app: FastAPI,
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Exceeding AGENTS_MAX_SUPERVISORS returns HTTP 400 instead of 500."""
+        from src.api.routes import supervisor_api
+        from src.api.services.supervisor_coordination_service import (
+            SupervisorCoordinationService,
+        )
+        from src.core.config import settings
+
+        monkeypatch.setattr(settings, "AGENTS_MAX_SUPERVISORS", 1)
+        real_service = SupervisorCoordinationService()
+        app.dependency_overrides[
+            supervisor_api.get_application_supervisor_coordination_service
+        ] = lambda: real_service
+
+        response = client.post(
+            "/api/v1/supervisors/multi/orchestrate",
+            json={
+                "query": "Cross-domain analysis exceeding supervisor limit",
+                "supervisor_types": ["research", "content"],
+                "orchestration_strategy": "collaborative",
+                "synthesis_required": True,
+            },
+        )
+
+        assert response.status_code == 400
+        assert "maximum allowed is 1" in response.json()["detail"]
+
 
 class TestAdvancedCoordination:
     """Test advanced coordination features."""

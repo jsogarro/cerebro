@@ -14,6 +14,7 @@ from redis.exceptions import RedisError
 from structlog import get_logger
 from tenacity import (
     AsyncRetrying,
+    RetryError,
     retry_if_exception_type,
     stop_after_attempt,
     wait_exponential,
@@ -222,15 +223,30 @@ class BaseAgent(ABC):
         """Clear the message queue."""
         self._message_queue.clear()
 
+    def _build_timeout_result(self, task: AgentTask) -> AgentResult:
+        return AgentResult(
+            task_id=task.id,
+            status="timeout",
+            output={"error": f"Task timed out after {task.timeout} seconds"},
+            confidence=0.0,
+            execution_time=task.timeout,
+            metadata={"agent_type": self.get_agent_type()},
+        )
+
     async def execute_with_retry(self, task: AgentTask) -> AgentResult:
         """Execute a task with retry logic bounded by ``AGENTS_MAX_RETRIES``."""
-        async for attempt in AsyncRetrying(
-            retry=retry_if_exception_type((ConnectionError, TimeoutError)),
-            stop=stop_after_attempt(max(1, settings.AGENTS_MAX_RETRIES)),
-            wait=wait_exponential(multiplier=1, min=1, max=10),
-        ):
-            with attempt:
-                return await self._execute_single_attempt(task)
+        try:
+            async for attempt in AsyncRetrying(
+                retry=retry_if_exception_type((ConnectionError, TimeoutError)),
+                stop=stop_after_attempt(max(1, settings.AGENTS_MAX_RETRIES)),
+                wait=wait_exponential(multiplier=1, min=1, max=10),
+            ):
+                with attempt:
+                    return await self._execute_single_attempt(task)
+        except RetryError as exc:
+            if isinstance(exc.last_attempt.exception(), TimeoutError):
+                return self._build_timeout_result(task)
+            raise
         raise AssertionError("unreachable")  # pragma: no cover
 
     async def _execute_single_attempt(self, task: AgentTask) -> AgentResult:
@@ -259,16 +275,10 @@ class BaseAgent(ABC):
 
         except TimeoutError:
             self.log_error(f"Task {task.id} timed out after {task.timeout}s")
-            result = AgentResult(
-                task_id=task.id,
-                status="timeout",
-                output={"error": f"Task timed out after {task.timeout} seconds"},
-                confidence=0.0,
-                execution_time=task.timeout,
-                metadata={"agent_type": self.get_agent_type()},
+            self._metrics = self._metrics.with_new_task(
+                self._build_timeout_result(task)
             )
-            self._metrics = self._metrics.with_new_task(result)
-            return result
+            raise
 
         except Exception as e:
             result = self.handle_error(task, e)

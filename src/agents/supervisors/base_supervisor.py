@@ -23,7 +23,6 @@ from langgraph.graph import StateGraph
 from structlog import get_logger
 
 from src.ai_brain.compaction import ConstraintRegistry
-from src.core.config import settings
 from src.core.kernel import BoundedTaskRunner, TypedRegistry
 from src.core.telemetry import count_tokens_capped, telemetry_enabled
 from src.core.types import SupervisionStatsDict
@@ -186,11 +185,6 @@ class BaseSupervisor(BaseAgent, ABC):
 
         # Supervision configuration
         self.max_workers = config.get("max_workers", 10) if config else 10
-        self.default_timeout = (
-            config.get("default_timeout", settings.AGENTS_DEFAULT_TIMEOUT)
-            if config
-            else settings.AGENTS_DEFAULT_TIMEOUT
-        )
         self.quality_threshold = (
             config.get("quality_threshold", 0.85) if config else 0.85
         )

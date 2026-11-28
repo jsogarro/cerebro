@@ -98,8 +98,8 @@ A field is listed here when a production module outside `src/core/config.py` rea
 | `AGENTS_MAX_CONCURRENT` | `20` | `src/api/services/agent_execution_service.py` (`AgentExecutionService`) | maximum in-flight executions admitted by `AgentExecutionService` (`>= 1`) |
 | `AGENTS_MAX_SUPERVISORS` | `5` | `src/ai_brain/integration/masr_supervisor_bridge.py` (`ResourcePool`), `src/api/services/supervisor_coordination_service.py` (`orchestrate_multi_supervisor`) | maximum pooled supervisor instances per type and maximum supervisors allowed in a multi-supervisor orchestration request (`>= 1`) |
 | `AGENTS_MAX_WORKERS_PER_SUPERVISOR` | `10` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | `max_agents`, the upper bound on agents per query |
-| `AGENTS_DEFAULT_TIMEOUT` | `300` | `src/api/services/agent_execution_service.py`, `src/agents/supervisors/base_supervisor.py`, `src/ai_brain/router/factory.py`, `src/ai_brain/router/masr.py` | default timeout in seconds for direct agent executions (when omitted from the request), base supervisors and hierarchical MASR allocations (`>= 1`) |
-| `AGENTS_MAX_RETRIES` | `3` | `src/agents/base.py` (`BaseAgent.execute_with_retry`) | maximum attempts for `BaseAgent.execute_with_retry` on transient `ConnectionError`/`TimeoutError` (`>= 1`) |
+| `AGENTS_DEFAULT_TIMEOUT` | `300` | `src/api/services/agent_execution_service.py`, `src/ai_brain/router/factory.py`, `src/ai_brain/router/masr.py`, `src/ai_brain/integration/masr_supervisor_bridge.py` | default timeout in seconds for direct agent executions (when omitted from the request), hierarchical MASR allocations (`timeout_seconds`) and `SupervisorExecutor.execute` (`>= 1`) |
+| `AGENTS_MAX_RETRIES` | `3` | `src/agents/base.py` (`BaseAgent.execute_with_retry`) | maximum attempts for callers invoking `BaseAgent.execute_with_retry` on transient `ConnectionError`/`TimeoutError` (`>= 1`) |
 | `MAX_PARALLEL_WORKERS` | `5` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | `max_parallel`, the upper bound on parallel workers per query |
 
 ### MASR

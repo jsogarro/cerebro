@@ -56,7 +56,10 @@ def _doc_section(text: str, heading: str) -> str:
 
 
 def _table_settings(section: str) -> set[str]:
-    return set(re.findall(r"^\|\s*`([A-Z][A-Z0-9_]+)`\s*\|", section, re.M))
+    rows = re.findall(r"^\|\s*`([A-Z][A-Z0-9_]+)`\s*\|", section, re.M)
+    duplicates = sorted({name for name in rows if rows.count(name) > 1})
+    assert not duplicates, f"Duplicate setting rows in {CONFIG_DOC}: {duplicates}"
+    return set(rows)
 
 
 def test_configuration_doc_accounts_for_every_settings_field() -> None:
@@ -131,17 +134,15 @@ def test_memory_informed_routing_fails_fast_when_enabled() -> None:
 
 
 def test_example_env_files_have_valid_cors_json_and_no_removed_keys() -> None:
-    removed_keys = {
-        "API_HOST",
-        "API_PORT",
-        "API_WORKERS",
-        "ENABLE_CACHE",
-        "JWT_ALGORITHM",
-        "TASK_TIMEOUT_SECONDS",
-        "TEMPORAL_HOST",
-        "TEMPORAL_NAMESPACE",
-        "WORKER_CONCURRENCY",
+    allowed_non_settings_keys = {
+        "DB_PASSWORD",
+        "GEMINI_MODEL",
+        "GRAFANA_PASSWORD",
+        "JWT_PRIVATE_KEY_FILE",
+        "JWT_PUBLIC_KEY_FILE",
+        "REDIS_PASSWORD",
     }
+    allowed_keys = set(Settings.model_fields) | allowed_non_settings_keys
     for name in (".env.example", ".env.production.example"):
         env_map: dict[str, str] = {}
         for raw_line in (REPO_ROOT / name).read_text(encoding="utf-8").splitlines():
@@ -150,8 +151,10 @@ def test_example_env_files_have_valid_cors_json_and_no_removed_keys() -> None:
                 continue
             key, value = line.split("=", 1)
             env_map[key.strip()] = value.strip()
-        assert not (removed_keys & env_map.keys()), (
-            f"{name} still advertises removed keys: {sorted(removed_keys & env_map.keys())}"
+        unknown_keys = sorted(env_map.keys() - allowed_keys)
+        assert not unknown_keys, (
+            f"{name} advertises keys not in Settings or documented deployment "
+            f"variables: {unknown_keys}"
         )
         cors = json.loads(env_map["CORS_ORIGINS"])
         assert isinstance(cors, list) and all(isinstance(item, str) for item in cors)
@@ -259,9 +262,9 @@ async def test_agents_default_timeout_bounds_single_agent_execution(
 
 
 @pytest.mark.asyncio
-async def test_agents_default_timeout_flows_through_masr_and_supervisor_executor(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_agents_default_timeout_flows_through_masr_and_supervisor_executor() -> (
+    None
+):
     tight_settings = Settings(
         _env_file=None, SECRET_KEY="x" * 32, AGENTS_DEFAULT_TIMEOUT=42
     )
@@ -276,6 +279,8 @@ async def test_agents_default_timeout_flows_through_masr_and_supervisor_executor
     )
     allocation = router._allocate_agents(complexity, CollaborationMode.HIERARCHICAL)
     assert allocation.timeout_seconds == 42
+
+    closed = 0
 
     class _DummySupervisor(BaseSupervisor):
         def _register_worker_types(self) -> None:
@@ -301,11 +306,8 @@ async def test_agents_default_timeout_flows_through_masr_and_supervisor_executor
             return True
 
         async def close(self) -> None:
-            pass
-
-    monkeypatch.setattr(settings, "AGENTS_DEFAULT_TIMEOUT", 42)
-    sup = _DummySupervisor(supervisor_type="research", domain="research")
-    assert sup.default_timeout == 42
+            nonlocal closed
+            closed += 1
 
     pool = ResourcePool()
     executor = SupervisorExecutor(pool)
@@ -323,6 +325,8 @@ async def test_agents_default_timeout_flows_through_masr_and_supervisor_executor
         AgentTask(id="t-1", agent_type="research", input_data={"query": "q"}),
     )
     assert outcome.status is SupervisorExecutionStatus.FAILED
+    assert any("timed out" in err.lower() and "0.05" in err for err in outcome.errors)
+    assert closed == 1
 
 
 @pytest.mark.asyncio
@@ -405,6 +409,65 @@ async def test_agents_max_retries_controls_base_agent_retry_attempts(
     result = await agent_two.execute_with_retry(task)
     assert result.status == "success"
     assert agent_two.attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_agents_max_retries_retries_timeouts_and_propagates_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _TimeoutAgent(BaseAgent):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def execute(self, task: AgentTask) -> AgentResult:
+            self.calls += 1
+            await asyncio.sleep(0.2)
+            return AgentResult(
+                task_id=task.id,
+                status="success",
+                output={},
+                confidence=1.0,
+                execution_time=0.2,
+            )
+
+        async def validate_result(self, result: AgentResult) -> bool:
+            return True
+
+    class _CancellingAgent(BaseAgent):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        async def execute(self, task: AgentTask) -> AgentResult:
+            self.calls += 1
+            raise asyncio.CancelledError
+
+        async def validate_result(self, result: AgentResult) -> bool:
+            return True
+
+    monkeypatch.setattr(settings, "AGENTS_MAX_RETRIES", 3)
+
+    timeout_agent = _TimeoutAgent()
+    timed_out = await timeout_agent.execute_with_retry(
+        AgentTask(
+            id="timeout-retry-1",
+            agent_type="timeout",
+            input_data={},
+            timeout=0.02,  # type: ignore[arg-type]
+        )
+    )
+    assert timeout_agent.calls == 3
+    assert timed_out.status == "timeout"
+    assert timeout_agent.get_state().status == "idle"
+
+    cancelling_agent = _CancellingAgent()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelling_agent.execute_with_retry(
+            AgentTask(id="cancel-1", agent_type="cancel", input_data={})
+        )
+    assert cancelling_agent.calls == 1
+    assert cancelling_agent.get_state().status == "idle"
 
 
 def test_model_router_health_check_interval_controls_outage_window(
