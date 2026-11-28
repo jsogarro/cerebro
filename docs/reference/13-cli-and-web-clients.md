@@ -10,9 +10,9 @@ Two clients talk to the HTTP API: the `research-cli` command-line tool in `src/c
 | Progress streaming over WebSocket | Active | `research-cli projects progress ID --stream` | `src/cli/websocket_client.py` (`CLIWebSocketClient`) |
 | `research-platform` script | Not wired | `research-platform` | `src/research_platform/__init__.py` (`main`) |
 | Web workbench: sign-in and sign-out | Active | `/login`, header sign-out | `cerebro/web/src/pages/Login.tsx`, `cerebro/web/src/api/session.ts` |
-| Web workbench: research projects, agents list | Active | `/app/research`, `/app/agents` | `cerebro/web/src/api/research.ts`, `cerebro/web/src/api/agents.ts` |
+| Web workbench: research projects, agents list, memory | Active | `/app/research`, `/app/agents`, `/app/memory` | `cerebro/web/src/api/research.ts`, `cerebro/web/src/api/agents.ts`, `cerebro/web/src/api/memory.ts` |
 | Web workbench: workflows, runs, run detail | Active | `/app/workflows`, `/app/runs`, `/app/runs/:id` | `cerebro/web/src/api/workflows.ts`, `cerebro/web/src/api/runs.ts` |
-| Web workbench: dashboard, memory, QA, costs, benchmarks, settings | Not wired | `/app/dashboard`, `/app/memory`, `/app/qa`, `/app/costs`, `/app/benchmarks`, `/app/settings` | `cerebro/web/src/pages/` |
+| Web workbench: dashboard, QA, costs, benchmarks, settings | Not wired | `/app/dashboard`, `/app/qa`, `/app/costs`, `/app/benchmarks`, `/app/settings` | `cerebro/web/src/pages/` |
 | Playwright end-to-end suite | Active | `npm run test:e2e` | `cerebro/web/tests/e2e/` |
 
 ## research-cli
@@ -147,7 +147,7 @@ The compose `web` service builds `cerebro/web/Dockerfile` (a Node 20 build stage
 
 ### Pages
 
-> **Partly wired.** The API mounts the workflow catalogue routes (`GET /api/v1/workflows`, `GET /api/v1/workflows/{id}`), run launch and cancellation (`POST /api/v1/runs`, `POST /api/v1/runs/{id}/cancel`), and the read-only run routes (`GET /api/v1/runs`, `/runs/{id}` and its `/tasks`, `/evidence`, `/artifacts`, `/evaluations`, `/event-history`). The run detail page reads history from `/event-history`; `GET /api/v1/runs/{run_id}/events` streams server-sent events and the client does not call it. The dashboard, memory, QA, costs and benchmarks pages never call the API and show a "not available" notice instead of figures. The memory page stays reachable at `/app/memory` but has no sidebar link; the agents page has no log panel. The settings page has a switch with no handler.
+> **Partly wired.** The API mounts the workflow catalogue routes (`GET /api/v1/workflows`, `GET /api/v1/workflows/{id}`), run launch and cancellation (`POST /api/v1/runs`, `POST /api/v1/runs/{id}/cancel`), and the read-only run routes (`GET /api/v1/runs`, `/runs/{id}` and its `/tasks`, `/evidence`, `/artifacts`, `/evaluations`, `/event-history`). The run detail page reads history from `/event-history`; `GET /api/v1/runs/{run_id}/events` streams server-sent events and the client does not call it. The dashboard, QA, costs and benchmarks pages never call the API and show a "not available" notice instead of figures. The agents page has no log panel. The settings page has a switch with no handler.
 
 | Route | Page | Backend calls | Backed |
 |---|---|---|---|
@@ -160,7 +160,7 @@ The compose `web` service builds `cerebro/web/Dockerfile` (a Node 20 build stage
 | `/app/dashboard` | `Dashboard` | none | not available notice |
 | `/app/research`, `/app/research/:id` | `Research` | `GET` and `POST /api/v1/research/projects`; `GET /api/v1/research/projects/{id}`; WebSocket `/ws` | Yes |
 | `/app/agents` | `Agents` | `GET /api/v1/agents` | Yes |
-| `/app/memory` | `Memory` | none | not available notice |
+| `/app/memory` | `Memory` | `GET /api/v1/memory`, `GET /api/v1/memory/{id}`, `DELETE /api/v1/memory/{id}` | Yes (linked from primary sidebar) |
 | `/app/qa` | `QA` | none | not available notice |
 | `/app/costs` | `Costs` | none | not available notice |
 | `/app/benchmarks` | `Benchmarks` | none | not available notice |

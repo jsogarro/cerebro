@@ -25,7 +25,10 @@ const TIER_OPTIONS: Array<{ value: '' | MemoryTier; label: string }> = [
 export function Memory() {
   const [tier, setTier] = useState<'' | MemoryTier>('');
   const [searchText, setSearchText] = useState('');
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedEntry, setSelectedEntry] = useState<{
+    id: string;
+    tier: MemoryTier;
+  } | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const queryParams = {
@@ -35,21 +38,30 @@ export function Memory() {
   };
 
   const listQuery = useMemoryEntries(queryParams);
-  const detailQuery = useMemoryEntry(selectedId);
+  const detailQuery = useMemoryEntry(
+    selectedEntry?.id ?? null,
+    selectedEntry?.tier,
+  );
   const deleteMutation = useDeleteMemoryEntry();
 
   const handleDelete = (entry: MemoryEntry) => {
     setDeleteError(null);
-    deleteMutation.mutate(entry.id, {
-      onSuccess: () => {
-        if (selectedId === entry.id) {
-          setSelectedId(null);
-        }
+    deleteMutation.mutate(
+      { memoryId: entry.id, tier: entry.tier },
+      {
+        onSuccess: () => {
+          if (
+            selectedEntry?.id === entry.id &&
+            selectedEntry?.tier === entry.tier
+          ) {
+            setSelectedEntry(null);
+          }
+        },
+        onError: (err) => {
+          setDeleteError(describeQueryError(err));
+        },
       },
-      onError: (err) => {
-        setDeleteError(describeQueryError(err));
-      },
-    });
+    );
   };
 
   let body: ReactNode;
@@ -122,7 +134,9 @@ export function Memory() {
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => setSelectedId(entry.id)}
+                  onClick={() =>
+                    setSelectedEntry({ id: entry.id, tier: entry.tier })
+                  }
                   aria-label={`View memory entry ${entry.id}`}
                 >
                   <Eye aria-hidden="true" className="mr-1.5 h-3.5 w-3.5" />
@@ -235,7 +249,7 @@ export function Memory() {
         </div>
       ) : null}
 
-      {selectedId ? (
+      {selectedEntry ? (
         <Card aria-label="Selected memory entry detail">
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
             <CardTitle className="text-base">Memory Entry Detail</CardTitle>
@@ -243,7 +257,7 @@ export function Memory() {
               type="button"
               variant="ghost"
               size="sm"
-              onClick={() => setSelectedId(null)}
+              onClick={() => setSelectedEntry(null)}
               aria-label="Close memory detail"
             >
               <X aria-hidden="true" className="h-4 w-4" />

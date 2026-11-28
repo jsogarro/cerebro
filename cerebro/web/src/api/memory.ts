@@ -37,15 +37,26 @@ export async function listMemoryEntries(
   return data;
 }
 
-export async function getMemoryEntry(memoryId: string): Promise<MemoryEntry> {
-  const { data } = await apiClient.get<MemoryEntry>(`/memory/${memoryId}`, {
-    handleErrorLocally: true,
-  });
+export async function getMemoryEntry(
+  memoryId: string,
+  tier?: MemoryTier,
+): Promise<MemoryEntry> {
+  const { data } = await apiClient.get<MemoryEntry>(
+    `/memory/${encodeURIComponent(memoryId)}`,
+    {
+      params: tier ? { tier } : undefined,
+      handleErrorLocally: true,
+    },
+  );
   return data;
 }
 
-export async function deleteMemoryEntry(memoryId: string): Promise<void> {
-  await apiClient.delete(`/memory/${memoryId}`, {
+export async function deleteMemoryEntry(
+  memoryId: string,
+  tier?: MemoryTier,
+): Promise<void> {
+  await apiClient.delete(`/memory/${encodeURIComponent(memoryId)}`, {
+    params: tier ? { tier } : undefined,
     handleErrorLocally: true,
   });
 }
@@ -57,18 +68,24 @@ export function useMemoryEntries(params?: MemoryListParams) {
   });
 }
 
-export function useMemoryEntry(memoryId: string | null) {
+export function useMemoryEntry(memoryId: string | null, tier?: MemoryTier) {
   return useQuery({
-    queryKey: ['memory', 'detail', memoryId],
-    queryFn: () => getMemoryEntry(memoryId as string),
+    queryKey: ['memory', 'detail', tier ?? null, memoryId],
+    queryFn: () => getMemoryEntry(memoryId as string, tier),
     enabled: Boolean(memoryId),
   });
+}
+
+export interface DeleteMemoryVariables {
+  memoryId: string;
+  tier?: MemoryTier;
 }
 
 export function useDeleteMemoryEntry() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (memoryId: string) => deleteMemoryEntry(memoryId),
+    mutationFn: ({ memoryId, tier }: DeleteMemoryVariables) =>
+      deleteMemoryEntry(memoryId, tier),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['memory'] });
     },

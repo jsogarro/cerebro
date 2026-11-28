@@ -12,10 +12,27 @@ export const projects = [
     },
 ];
 
+export const initialMemoryEntries = [
+    {
+        id: 'MEM-101',
+        tier: 'semantic' as const,
+        content: 'Supplier risk threshold updated',
+        domain: 'research',
+        tags: ['supply-chain'],
+        created_at: '2026-05-03T00:00:00Z',
+        trust_classification: 'derived_untrusted',
+        metadata: { source: 'api' },
+    },
+];
+
 export async function mockApi(page: Page) {
+    const memoryEntries = initialMemoryEntries.map((entry) => ({ ...entry }));
+
     await page.route('**/api/v1/**', async (route) => {
-        const url = new URL(route.request().url());
+        const request = route.request();
+        const url = new URL(request.url());
         const path = url.pathname;
+        const method = request.method();
 
         if (path.endsWith('/research/projects/RES-101')) {
             await route.fulfill({ json: projects[0] });
@@ -48,18 +65,48 @@ export async function mockApi(page: Page) {
             return;
         }
 
-        if (path.endsWith('/memory/nodes')) {
+        if (path === '/api/v1/memory' && method === 'GET') {
+            const tierFilter = url.searchParams.get('tier');
+            const queryFilter = url.searchParams.get('q')?.trim().toLowerCase();
+            const items = memoryEntries.filter((entry) => {
+                if (tierFilter && entry.tier !== tierFilter) return false;
+                if (queryFilter && !entry.content.toLowerCase().includes(queryFilter)) return false;
+                return true;
+            });
             await route.fulfill({
-                json: [
-                    {
-                        id: 'MEM-101',
-                        content: 'Supplier risk threshold updated',
-                        type: 'episodic',
-                        timestamp: '2026-05-03T00:00:00Z',
-                    },
-                ],
+                json: {
+                    items,
+                    total: items.length,
+                    trust_classification: 'derived_untrusted',
+                },
             });
             return;
+        }
+
+        const memoryDetailMatch = path.match(/^\/api\/v1\/memory\/([^/]+)$/);
+        if (memoryDetailMatch) {
+            const targetId = decodeURIComponent(memoryDetailMatch[1]);
+            const tierParam = url.searchParams.get('tier');
+            const index = memoryEntries.findIndex(
+                (entry) => entry.id === targetId && (!tierParam || entry.tier === tierParam),
+            );
+            if (method === 'GET') {
+                if (index === -1) {
+                    await route.fulfill({ status: 404, json: { detail: 'Memory entry not found' } });
+                    return;
+                }
+                await route.fulfill({ json: memoryEntries[index] });
+                return;
+            }
+            if (method === 'DELETE') {
+                if (index === -1) {
+                    await route.fulfill({ status: 404, json: { detail: 'Memory entry not found' } });
+                    return;
+                }
+                memoryEntries.splice(index, 1);
+                await route.fulfill({ status: 204 });
+                return;
+            }
         }
 
         await route.fulfill({ json: [] });
