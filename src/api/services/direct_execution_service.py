@@ -105,6 +105,7 @@ from ...ai_brain.router.outcome_recorder import (
 )
 from ...ai_brain.router.routing_types import (
     RoutingExecutionPolicy,
+    WorkflowShape,
 )
 from ...core.capabilities import CAPABILITY_GRANTS_CONTEXT_KEY, PlanCapabilityIssuer
 from ...core.claims import build_inventory
@@ -116,6 +117,7 @@ from ...core.contracts import (
     Attempt,
     AttemptStatus,
     CapabilityGrant,
+    CollaborationMode,
     ExecutionPlan,
     InvalidTransitionError,
     PinnedVersions,
@@ -3037,6 +3039,7 @@ class DirectExecutionService:
         """
         routing_decision = await self._propose_routing(
             project,
+            binding=binding,
             context=context,
             execution_policy=execution_policy,
         )
@@ -3138,14 +3141,29 @@ class DirectExecutionService:
             authority_reference, organization_id=organization_id
         )
 
+    @staticmethod
+    def _workflow_shape_for_binding(
+        binding: ExecutionAuthorityBinding,
+    ) -> WorkflowShape:
+        return WorkflowShape(
+            strategy=binding.routing_policy.strategy,
+            domains=tuple(binding.domains),
+            collaboration_mode=CollaborationMode(
+                binding.routing_policy.collaboration_mode
+            ),
+            worker_types=tuple(worker.worker_type for worker in binding.workers),
+            provider_allowlist=(binding.provider_model_policy.primary.provider,),
+        )
+
     async def _propose_routing(
         self,
         project: ResearchProject,
         *,
+        binding: ExecutionAuthorityBinding,
         context: dict[str, Any] | None,
         execution_policy: RoutingExecutionPolicy | None,
     ) -> MASRRoutingDecision:
-        """Ask MASR for a proposal; it cannot fill execution authority."""
+        """Ask MASR for a proposal constrained to the authority's workflow shape."""
 
         routing_context = {
             "query": project.query.text,
@@ -3155,15 +3173,18 @@ class DirectExecutionService:
         }
         if context:
             routing_context.update(context)
+        shape = self._workflow_shape_for_binding(binding)
         if execution_policy is not None and execution_policy.fixture_mode:
             return await self.masr_router.route(
                 query=project.query.text,
                 context=routing_context,
                 execution_policy=execution_policy,
+                shape=shape,
             )
         return await self.masr_router.route(
             query=project.query.text,
             context=routing_context,
+            shape=shape,
         )
 
     @staticmethod
