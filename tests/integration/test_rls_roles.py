@@ -69,6 +69,11 @@ NO_MAINTENANCE = frozenset(
         "model_call_reservations",
         "agent_run_tasks",
         "agent_task_attempts",
+        "experiments",
+        "experiment_variants",
+        "experiment_assignments",
+        "experiment_results",
+        "experiment_analyses",
     }
 )
 ORG_A = uuid.uuid4()

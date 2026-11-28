@@ -3,10 +3,11 @@
 Each terminal run event that carried an experiment assignment at admission
 enqueues an ``experiment_outcome`` outbox row. This handler waits for any
 sibling ``evaluation`` outbox row to settle (falling back to ``not_attempted``
-on its final delivery attempt rather than dead-lettering), reads the durable
-run outcome, P10-A evaluation verdict, and P04 journal spend inside a
-tenant-scoped session, persists the idempotent ``ExperimentResult`` row, and
-records a measured ``ExperimentAnalysis`` summary.
+on its final delivery attempt rather than dead-lettering or reading partial
+evaluator rows), reads the durable run outcome, P10-A evaluation verdict, and
+P04 journal spend inside a tenant-scoped session, persists the idempotent
+``ExperimentResult`` row, and records a measured ``ExperimentAnalysis`` summary
+only when a new outcome row was created.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog import get_logger
 
 from src.api.services.adaptive_outcome_outbox_handler import summarize_journal_cost
 from src.api.services.workflow_catalog import ExecutableWorkflowCatalog
@@ -32,6 +34,9 @@ from src.models.db.run_lifecycle import AgentRun
 from src.models.db.session import tenant_session
 from src.repositories.experiment_repository import ExperimentRepository
 from src.repositories.run_config_snapshot_repository import RunConfigSnapshotRepository
+from src.repositories.tenant_scope import TenantMismatchError
+
+logger = get_logger()
 
 _TERMINAL_RUN_STATUSES = frozenset(
     {
@@ -82,10 +87,7 @@ class ExperimentOutcomeOutboxHandler:
 
         organization = row.organization_id
         event_payload = envelope.get("payload") or {}
-        fixture_mode = (
-            isinstance(event_payload, dict)
-            and event_payload.get("fixture_mode") is True
-        )
+        eval_settled = True
 
         async with tenant_session(self._session_factory, organization) as session:
             if event_type == EVALUATION_TRIGGER_EVENT:
@@ -113,6 +115,21 @@ class ExperimentOutcomeOutboxHandler:
             if not experiment_id_raw or not variant_id_raw:
                 return True
 
+            try:
+                experiment_id = uuid.UUID(str(experiment_id_raw))
+                variant_id = uuid.UUID(str(variant_id_raw))
+                assignment_id = (
+                    uuid.UUID(str(assignment_id_raw)) if assignment_id_raw else None
+                )
+            except (ValueError, TypeError) as exc:
+                logger.warning(
+                    "experiment_outcome_malformed_assignment",
+                    run_id=row.run_id,
+                    event_id=row.event_id,
+                    error=type(exc).__name__,
+                )
+                return True
+
             run_row = (
                 await session.execute(
                     select(AgentRun).where(
@@ -123,6 +140,15 @@ class ExperimentOutcomeOutboxHandler:
             ).scalar_one_or_none()
             if run_row is None:
                 return False
+
+            launch_meta = config.get("launch") if isinstance(config, dict) else None
+            is_dry_run = (
+                isinstance(launch_meta, dict) and launch_meta.get("dry_run") is True
+            )
+            fixture_mode = (
+                isinstance(event_payload, dict)
+                and event_payload.get("fixture_mode") is True
+            ) or is_dry_run
 
             reservations = list(
                 (
@@ -144,30 +170,38 @@ class ExperimentOutcomeOutboxHandler:
                 else _EVENT_TO_STATUS[event_type]
             )
 
-            experiment_id = uuid.UUID(str(experiment_id_raw))
-            variant_id = uuid.UUID(str(variant_id_raw))
-            assignment_id = (
-                uuid.UUID(str(assignment_id_raw)) if assignment_id_raw else None
-            )
-
             repo = ExperimentRepository(session, catalog=self._catalog)
-            await repo.record_outcome(
-                experiment_id=experiment_id,
-                variant_id=variant_id,
-                assignment_id=assignment_id,
-                organization_id=organization,
-                run_id=row.run_id,
-                execution_status=execution_status,
-                latency_ms=_latency_ms(run_row),
-                cost_usd=measured_cost,
-                cost_availability=cost_availability.value,
-                fixture_mode=fixture_mode,
-            )
-            await repo.record_analysis(
-                experiment_id=experiment_id,
-                organization_id=organization,
-                analysis_type="interim",
-            )
+            try:
+                _result_row, created = await repo.append_outcome(
+                    experiment_id=experiment_id,
+                    variant_id=variant_id,
+                    assignment_id=assignment_id,
+                    organization_id=organization,
+                    run_id=row.run_id,
+                    execution_status=execution_status,
+                    latency_ms=_latency_ms(run_row),
+                    cost_usd=measured_cost,
+                    cost_availability=cost_availability.value,
+                    fixture_mode=fixture_mode,
+                    allow_evaluation=(
+                        event_type == EVALUATION_TRIGGER_EVENT and eval_settled
+                    ),
+                )
+                if created:
+                    await repo.record_analysis(
+                        experiment_id=experiment_id,
+                        organization_id=organization,
+                        analysis_type="interim",
+                    )
+            except (ValueError, TenantMismatchError) as exc:
+                logger.warning(
+                    "experiment_outcome_unrecordable",
+                    run_id=row.run_id,
+                    event_id=row.event_id,
+                    error=type(exc).__name__,
+                )
+                await session.rollback()
+                return True
             await session.commit()
         return True
 

@@ -54,6 +54,7 @@ NOT_ATTEMPTED_EVALUATION_STATUS = "not_attempted"
 _VERDICT_STATUSES = frozenset(
     {EvaluationStatus.PASSED.value, EvaluationStatus.FAILED.value}
 )
+_MAX_TOTAL_ALLOCATION_PERCENTAGE = 100.0 + 1e-6
 
 
 class UnadmittedExperimentVariantError(ValueError):
@@ -116,6 +117,12 @@ def _naive_utc_now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+def _normalize_experiment_id(experiment_id: uuid.UUID | str) -> uuid.UUID:
+    if isinstance(experiment_id, uuid.UUID):
+        return experiment_id
+    return uuid.UUID(str(experiment_id))
+
+
 def compute_assignment_bucket(
     *,
     organization_id: uuid.UUID | str,
@@ -123,33 +130,30 @@ def compute_assignment_bucket(
     experiment_id: uuid.UUID | str,
     salt: str = "",
 ) -> float:
-    """Return a deterministic SHA-256 bucket in ``[0.0, 1.0)``."""
+    """Return a deterministic SHA-256 bucket strictly in ``[0.0, 1.0)``."""
     org_str = str(normalize_organization_id(organization_id))
-    exp_str = str(experiment_id)
+    exp_str = str(_normalize_experiment_id(experiment_id))
     prefix = f"{salt}\x1f" if salt else ""
     payload = f"{prefix}{org_str}\x1f{subject_id}\x1f{exp_str}".encode()
     digest = hashlib.sha256(payload).digest()
-    return int.from_bytes(digest[:8], byteorder="big", signed=False) / (1 << 64)
+    # Shift to 53 bits so IEEE-754 float64 division never rounds up to 1.0.
+    u53 = int.from_bytes(digest[:8], byteorder="big", signed=False) >> 11
+    return u53 / (1 << 53)
 
 
 def _assignment_key(organization_id: uuid.UUID, subject_id: str) -> str:
-    """Build a bounded, tenant-scoped unique key for ``experiment_assignments``."""
-    raw = f"{organization_id}:{subject_id}"
+    """Build a bounded, namespace-separated key for ``experiment_assignments``."""
+    raw = f"{organization_id}:raw:{subject_id}"
     if len(raw) <= 255:
         return raw
     digest = hashlib.sha256(subject_id.encode()).hexdigest()
     return f"{organization_id}:sha256:{digest}"
 
 
-def _experiment_org_str(experiment: Experiment) -> str | None:
-    cfg = experiment.config if isinstance(experiment.config, dict) else {}
-    raw = cfg.get("organization_id")
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        return str(uuid.UUID(raw))
-    except ValueError:
-        return None
+def _is_within_schedule(experiment: Experiment, now: datetime) -> bool:
+    if experiment.start_date is not None and experiment.start_date > now:
+        return False
+    return not (experiment.end_date is not None and experiment.end_date < now)
 
 
 def _select_variant_for_bucket(
@@ -291,7 +295,7 @@ class ExperimentRepository:
         ).scalar_one_or_none()
         if experiment is None:
             raise ValueError(f"experiment {experiment_id} does not exist")
-        if _experiment_org_str(experiment) != str(org):
+        if experiment.organization_id != org:
             raise TenantMismatchError(
                 f"experiment {experiment_id} does not belong to organization {org}"
             )
@@ -309,6 +313,8 @@ class ExperimentRepository:
         traffic_percentage: float = 100.0,
         target_workflow_id: str | None = None,
         target_workflow_version: str | None = None,
+        start_date: datetime | None = None,
+        end_date: datetime | None = None,
         config: dict[str, Any] | None = None,
         metrics: Sequence[str] = (RUN_OUTCOME_METRIC_NAME,),
     ) -> Experiment:
@@ -324,10 +330,29 @@ class ExperimentRepository:
         if not variants:
             raise ValueError("an experiment requires at least one variant")
 
+        if target_workflow_id is not None:
+            clean_target = target_workflow_id.strip()
+            if (
+                not clean_target
+                or self._catalog().resolve(clean_target, target_workflow_version)
+                is None
+            ):
+                raise UnadmittedExperimentVariantError(
+                    f"target workflow {target_workflow_id!r} "
+                    f"(version={target_workflow_version!r}) is not admitted in the "
+                    "workflow catalog"
+                )
+            target_workflow_id = clean_target
+        elif target_workflow_version is not None:
+            raise ValueError(
+                "target_workflow_version requires target_workflow_id to be set"
+            )
+
         seen_names: set[str] = set()
         validated_variants: list[
             tuple[ExperimentVariantSpec, WorkflowCatalogEntry]
         ] = []
+        total_weight = 0.0
         for spec in variants:
             v_name = spec.name.strip()
             if not v_name:
@@ -338,10 +363,12 @@ class ExperimentRepository:
             if (
                 not math.isfinite(spec.allocation_percentage)
                 or spec.allocation_percentage <= 0.0
+                or spec.allocation_percentage > 100.0
             ):
                 raise ValueError(
-                    f"variant {v_name!r} allocation_percentage must be positive"
+                    f"variant {v_name!r} allocation_percentage must be in (0, 100]"
                 )
+            total_weight += float(spec.allocation_percentage)
             entry = self._validate_admitted_variant(
                 workflow_id=spec.workflow_id,
                 workflow_version=spec.workflow_version,
@@ -349,6 +376,16 @@ class ExperimentRepository:
                 routing_policy_version=spec.routing_policy_version,
             )
             validated_variants.append((spec, entry))
+
+        if (
+            not math.isfinite(total_weight)
+            or total_weight <= 0.0
+            or total_weight > _MAX_TOTAL_ALLOCATION_PERCENTAGE
+        ):
+            raise ValueError(
+                "variant allocation_percentage values must sum to a finite value "
+                "in (0, 100]"
+            )
 
         org_str = str(org)
         stored_config: dict[str, Any] = dict(config or {})
@@ -364,7 +401,13 @@ class ExperimentRepository:
         if target_workflow_version is not None:
             target_segments["workflow_version"] = target_workflow_version
 
+        effective_start = (
+            start_date
+            if start_date is not None
+            else (_naive_utc_now() if status is ExperimentStatus.RUNNING else None)
+        )
         experiment = Experiment(
+            organization_id=org,
             name=clean_name,
             description=description,
             experiment_type=experiment_type,
@@ -374,13 +417,15 @@ class ExperimentRepository:
             target_segments=target_segments,
             config=stored_config,
             metrics=list(metrics),
-            start_date=_naive_utc_now() if status is ExperimentStatus.RUNNING else None,
+            start_date=effective_start,
+            end_date=end_date,
         )
         self.session.add(experiment)
         await self.session.flush()
 
         for spec, entry in validated_variants:
             variant = ExperimentVariant(
+                organization_id=org,
                 experiment_id=experiment.id,
                 name=spec.name.strip(),
                 description=spec.description,
@@ -406,17 +451,15 @@ class ExperimentRepository:
     ) -> Experiment | None:
         """Return one experiment only if it belongs to ``organization_id``."""
         org = normalize_organization_id(organization_id)
-        row = (
+        return (
             await self.session.execute(
                 select(Experiment).where(
                     Experiment.id == experiment_id,
+                    Experiment.organization_id == org,
                     Experiment.deleted_at.is_(None),
                 )
             )
         ).scalar_one_or_none()
-        if row is None or _experiment_org_str(row) != str(org):
-            return None
-        return row
 
     async def list_experiments(
         self,
@@ -424,28 +467,29 @@ class ExperimentRepository:
         organization_id: OrganizationId,
         status: ExperimentStatus | None = None,
     ) -> list[Experiment]:
-        """List non-deleted experiments owned by ``organization_id``."""
+        """List non-deleted experiments owned by ``organization_id`` in SQL."""
         org = normalize_organization_id(organization_id)
-        stmt = select(Experiment).where(Experiment.deleted_at.is_(None))
+        stmt = select(Experiment).where(
+            Experiment.organization_id == org,
+            Experiment.deleted_at.is_(None),
+        )
         if status is not None:
             stmt = stmt.where(Experiment.status == status)
         stmt = stmt.order_by(Experiment.created_at, Experiment.id)
-        rows = (await self.session.execute(stmt)).scalars().all()
-        org_str = str(org)
-        return [row for row in rows if _experiment_org_str(row) == org_str]
+        return list((await self.session.execute(stmt)).scalars().all())
 
     async def list_variants(
         self, experiment_id: uuid.UUID, *, organization_id: OrganizationId
     ) -> list[ExperimentVariant]:
         """List variants for a tenant-owned experiment in deterministic order."""
-        await self._load_owned_experiment(
-            experiment_id, organization_id=organization_id
-        )
+        org = normalize_organization_id(organization_id)
+        await self._load_owned_experiment(experiment_id, organization_id=org)
         rows = (
             (
                 await self.session.execute(
                     select(ExperimentVariant)
                     .where(
+                        ExperimentVariant.organization_id == org,
                         ExperimentVariant.experiment_id == experiment_id,
                         ExperimentVariant.deleted_at.is_(None),
                     )
@@ -473,20 +517,14 @@ class ExperimentRepository:
         )
         now = _naive_utc_now()
         for experiment in running:
-            if experiment.start_date is not None and experiment.start_date > now:
-                continue
-            if experiment.end_date is not None and experiment.end_date < now:
+            if not _is_within_schedule(experiment, now):
                 continue
             cfg = experiment.config if isinstance(experiment.config, dict) else {}
             target_wf = cfg.get("target_workflow_id")
             if target_wf is not None and target_wf != workflow_id:
                 continue
             target_ver = cfg.get("target_workflow_version")
-            if (
-                target_ver is not None
-                and workflow_version is not None
-                and target_ver != workflow_version
-            ):
+            if target_ver is not None and workflow_version != target_ver:
                 continue
             return experiment
         return None
@@ -508,7 +546,10 @@ class ExperimentRepository:
         experiment = await self._load_owned_experiment(
             experiment_id, organization_id=org
         )
-        if experiment.status is not ExperimentStatus.RUNNING:
+        now = _naive_utc_now()
+        if experiment.status is not ExperimentStatus.RUNNING or not _is_within_schedule(
+            experiment, now
+        ):
             return None
 
         variants = await self.list_variants(experiment_id, organization_id=org)
@@ -519,11 +560,13 @@ class ExperimentRepository:
         entries_by_variant: dict[uuid.UUID, WorkflowCatalogEntry] = {}
         for variant in variants:
             entries_by_variant[variant.id] = self._validate_variant_row(variant)
+        variant_by_id = {v.id: v for v in variants}
 
         key = _assignment_key(org, clean_subject)
         existing = (
             await self.session.execute(
                 select(ExperimentAssignment).where(
+                    ExperimentAssignment.organization_id == org,
                     ExperimentAssignment.experiment_id == experiment_id,
                     ExperimentAssignment.assignment_key == key,
                     ExperimentAssignment.deleted_at.is_(None),
@@ -531,18 +574,16 @@ class ExperimentRepository:
             )
         ).scalar_one_or_none()
         if existing is not None:
-            variant_by_id = {v.id: v for v in variants}
             chosen = variant_by_id.get(existing.variant_id)
             if chosen is None:
                 raise UnadmittedExperimentVariantError(
                     "existing assignment references an inactive or missing variant"
                 )
-            entry = entries_by_variant[chosen.id]
             return self._build_assignment_record(
                 assignment=existing,
                 experiment=experiment,
                 variant=chosen,
-                entry=entry,
+                entry=entries_by_variant[chosen.id],
                 subject_id=clean_subject,
                 organization_id=org,
                 reused=True,
@@ -567,7 +608,6 @@ class ExperimentRepository:
         )
         chosen = _select_variant_for_bucket(variants, bucket)
         entry = entries_by_variant[chosen.id]
-        now = _naive_utc_now()
         assignment_context: dict[str, Any] = {
             "organization_id": str(org),
             "subject_id": clean_subject,
@@ -580,6 +620,7 @@ class ExperimentRepository:
             assignment_context["first_run_id"] = run_id
 
         row = ExperimentAssignment(
+            organization_id=org,
             experiment_id=experiment_id,
             variant_id=chosen.id,
             user_id=clean_subject[:255],
@@ -596,13 +637,20 @@ class ExperimentRepository:
             raced = (
                 await self.session.execute(
                     select(ExperimentAssignment).where(
+                        ExperimentAssignment.organization_id == org,
                         ExperimentAssignment.experiment_id == experiment_id,
                         ExperimentAssignment.assignment_key == key,
                         ExperimentAssignment.deleted_at.is_(None),
                     )
                 )
-            ).scalar_one()
-            raced_variant = {v.id: v for v in variants}[raced.variant_id]
+            ).scalar_one_or_none()
+            if raced is None:
+                raise
+            raced_variant = variant_by_id.get(raced.variant_id)
+            if raced_variant is None:
+                raise UnadmittedExperimentVariantError(
+                    "existing assignment references an inactive or missing variant"
+                ) from None
             return self._build_assignment_record(
                 assignment=raced,
                 experiment=experiment,
@@ -648,7 +696,7 @@ class ExperimentRepository:
             run_id=run_id,
         )
 
-    async def record_outcome(
+    async def append_outcome(
         self,
         *,
         experiment_id: uuid.UUID,
@@ -661,9 +709,10 @@ class ExperimentRepository:
         cost_usd: float | None = None,
         cost_availability: str = "unavailable",
         fixture_mode: bool = False,
+        allow_evaluation: bool = True,
         evaluation_trigger: str = EVALUATION_TRIGGER_EVENT,
-    ) -> ExperimentResult:
-        """Record one idempotent run outcome backed strictly by P10-A evaluations."""
+    ) -> tuple[ExperimentResult, bool]:
+        """Persist one idempotent run outcome; returns ``(row, created)``."""
         org = normalize_organization_id(organization_id)
         await self._load_owned_experiment(experiment_id, organization_id=org)
 
@@ -678,6 +727,7 @@ class ExperimentRepository:
         variant = (
             await self.session.execute(
                 select(ExperimentVariant).where(
+                    ExperimentVariant.organization_id == org,
                     ExperimentVariant.id == variant_id,
                     ExperimentVariant.experiment_id == experiment_id,
                     ExperimentVariant.deleted_at.is_(None),
@@ -693,6 +743,7 @@ class ExperimentRepository:
             assignment = (
                 await self.session.execute(
                     select(ExperimentAssignment).where(
+                        ExperimentAssignment.organization_id == org,
                         ExperimentAssignment.id == assignment_id,
                         ExperimentAssignment.experiment_id == experiment_id,
                         ExperimentAssignment.deleted_at.is_(None),
@@ -704,24 +755,19 @@ class ExperimentRepository:
                     f"assignment {assignment_id} does not belong to "
                     f"experiment {experiment_id}"
                 )
-
-        existing_rows = (
-            (
-                await self.session.execute(
-                    select(ExperimentResult).where(
-                        ExperimentResult.experiment_id == experiment_id,
-                        ExperimentResult.metric_name == RUN_OUTCOME_METRIC_NAME,
-                        ExperimentResult.deleted_at.is_(None),
-                    )
+            if assignment.variant_id != variant_id:
+                raise ValueError(
+                    f"assignment {assignment_id} belongs to variant "
+                    f"{assignment.variant_id}, not {variant_id}"
                 )
-            )
-            .scalars()
-            .all()
+
+        existing = await self._find_run_outcome(
+            organization_id=org,
+            experiment_id=experiment_id,
+            run_id=run_id,
         )
-        for row in existing_rows:
-            meta = row.metadata_ if isinstance(row.metadata_, dict) else {}
-            if meta.get("run_id") == run_id:
-                return row
+        if existing is not None:
+            return existing, False
 
         evaluation_status = NOT_ATTEMPTED_EVALUATION_STATUS
         quality_score: float | None = None
@@ -729,7 +775,11 @@ class ExperimentRepository:
         evaluator_version: str | None = None
         evaluation_result_id: str | None = None
 
-        if not fixture_mode and execution_status == RunStatus.SUCCEEDED.value:
+        if (
+            allow_evaluation
+            and not fixture_mode
+            and execution_status == RunStatus.SUCCEEDED.value
+        ):
             eval_rows = await EvaluationResultRepository(
                 self.session
             ).list_evaluations_for_run(
@@ -761,6 +811,8 @@ class ExperimentRepository:
             recorded_cost_availability = "measured"
 
         result_row = ExperimentResult(
+            organization_id=org,
+            run_id=run_id,
             experiment_id=experiment_id,
             variant_id=variant_id,
             assignment_id=assignment_id,
@@ -788,10 +840,74 @@ class ExperimentRepository:
             },
             recorded_at=_naive_utc_now(),
         )
-        self.session.add(result_row)
-        await self.session.flush()
+        try:
+            async with self.session.begin_nested():
+                self.session.add(result_row)
+                await self.session.flush()
+        except IntegrityError:
+            winner = await self._find_run_outcome(
+                organization_id=org,
+                experiment_id=experiment_id,
+                run_id=run_id,
+            )
+            if winner is None:
+                raise
+            return winner, False
+
         await self.session.refresh(result_row)
-        return result_row
+        return result_row, True
+
+    async def record_outcome(
+        self,
+        *,
+        experiment_id: uuid.UUID,
+        variant_id: uuid.UUID,
+        organization_id: OrganizationId,
+        run_id: str,
+        execution_status: str,
+        assignment_id: uuid.UUID | None = None,
+        latency_ms: int | None = None,
+        cost_usd: float | None = None,
+        cost_availability: str = "unavailable",
+        fixture_mode: bool = False,
+        allow_evaluation: bool = True,
+        evaluation_trigger: str = EVALUATION_TRIGGER_EVENT,
+    ) -> ExperimentResult:
+        """Record one idempotent run outcome backed strictly by P10-A evaluations."""
+        row, _ = await self.append_outcome(
+            experiment_id=experiment_id,
+            variant_id=variant_id,
+            organization_id=organization_id,
+            run_id=run_id,
+            execution_status=execution_status,
+            assignment_id=assignment_id,
+            latency_ms=latency_ms,
+            cost_usd=cost_usd,
+            cost_availability=cost_availability,
+            fixture_mode=fixture_mode,
+            allow_evaluation=allow_evaluation,
+            evaluation_trigger=evaluation_trigger,
+        )
+        return row
+
+    async def _find_run_outcome(
+        self,
+        *,
+        organization_id: uuid.UUID,
+        experiment_id: uuid.UUID,
+        run_id: str,
+    ) -> ExperimentResult | None:
+        return (
+            await self.session.execute(
+                select(ExperimentResult).where(
+                    ExperimentResult.organization_id == organization_id,
+                    ExperimentResult.experiment_id == experiment_id,
+                    ExperimentResult.metric_name == RUN_OUTCOME_METRIC_NAME,
+                    ExperimentResult.run_id == run_id,
+                    ExperimentResult.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
 
     async def record_analysis(
         self,
@@ -812,6 +928,7 @@ class ExperimentRepository:
             (
                 await self.session.execute(
                     select(ExperimentResult).where(
+                        ExperimentResult.organization_id == org,
                         ExperimentResult.experiment_id == experiment_id,
                         ExperimentResult.metric_name == RUN_OUTCOME_METRIC_NAME,
                         ExperimentResult.deleted_at.is_(None),
@@ -894,6 +1011,7 @@ class ExperimentRepository:
         }
 
         analysis = ExperimentAnalysis(
+            organization_id=org,
             experiment_id=experiment_id,
             analysis_type=analysis_type,
             results=summary_payload,

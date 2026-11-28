@@ -656,3 +656,367 @@ async def test_experiment_handler_defers_while_eval_pending_then_falls_back() ->
             ).scalar_one()
             assert result_row.metadata_["evaluation_status"] == "not_attempted"
             assert result_row.metadata_["quality_score"] is None
+
+
+@pytest.mark.asyncio
+async def test_handler_final_attempt_ignores_partial_passed_eval_when_unsettled() -> (
+    None
+):
+    catalog = get_test_workflow_catalog()
+    binding = _make_binding(
+        run_id="run-partial-eval-1",
+        organization_id=ORG_A,
+        requested_by="subject-partial",
+    )
+    project = ResearchProject(
+        title="Partial eval check",
+        query=ResearchQuery(text="Partial evaluator committed", domains=["research"]),
+        user_id="subject-partial",
+    )
+
+    async with _sqlite_factory() as factory:
+        async with factory() as session:
+            exp = await ExperimentRepository(
+                session, catalog=catalog
+            ).create_experiment(
+                organization_id=ORG_A,
+                name="partial-eval-exp",
+                experiment_type=ExperimentType.ROUTING,
+                variants=[
+                    ExperimentVariantSpec(
+                        name="control",
+                        workflow_id=DEFAULT_RESEARCH_WORKFLOW_ID,
+                        workflow_version=DEFAULT_RESEARCH_WORKFLOW_VERSION,
+                        allocation_percentage=100.0,
+                        is_control=True,
+                    )
+                ],
+                target_workflow_id=DEFAULT_RESEARCH_WORKFLOW_ID,
+                status=ExperimentStatus.RUNNING,
+            )
+            await session.commit()
+
+        service = _build_des(
+            factory, {(binding.authority_id, binding.authority_version): binding}
+        )
+        try:
+            exec_id = await service.start_research_execution(
+                project,
+                authority_reference=ExecutionAuthorityReference(
+                    authority_id=binding.authority_id,
+                    authority_version=binding.authority_version,
+                ),
+                organization_id=str(ORG_A),
+            )
+            await _wait_for_terminal(service, exec_id, ORG_A)
+        finally:
+            await service.close()
+
+        # Evaluator 1 committed a `passed` row, while sibling `evaluation` outbox
+        # remains unsettled (e.g., evaluator 2 errored and is still retrying).
+        async with factory() as session:
+            await EvaluationResultRepository(session).append_evaluation(
+                EvaluationResult(
+                    evaluation_result_id="eval-partial-pass-1",
+                    run_id="run-partial-eval-1",
+                    evaluator_id="claims.coverage",
+                    evaluator_version="1.0.0",
+                    dimension="claims.coverage",
+                    status=EvaluationStatus.PASSED,
+                    deterministic=True,
+                    score=1.0,
+                    trigger=EVALUATION_TRIGGER_EVENT,
+                    completed_at=NOW,
+                ),
+                organization_id=ORG_A,
+            )
+            exp_row = (
+                await session.execute(
+                    select(AgentRunEventOutbox).where(
+                        AgentRunEventOutbox.run_id == "run-partial-eval-1",
+                        AgentRunEventOutbox.destination
+                        == EXPERIMENT_OUTCOME_DESTINATION,
+                    )
+                )
+            ).scalar_one()
+            session.add(
+                AgentRunEventOutbox(
+                    event_id=exp_row.event_id,
+                    run_id="run-partial-eval-1",
+                    organization_id=ORG_A,
+                    destination=EVALUATION_DESTINATION,
+                    idempotency_key=f"{EVALUATION_DESTINATION}:{exp_row.event_id}",
+                    payload=exp_row.payload,
+                    status=EventDeliveryStatus.PENDING.value,
+                    available_at=datetime.now(UTC) + timedelta(minutes=5),
+                )
+            )
+            await session.commit()
+
+        handler = ExperimentOutcomeOutboxHandler(
+            session_factory=factory,
+            catalog=catalog,
+            max_attempts=2,
+        )
+        relay = OutboxRelay(
+            session_factory=factory,
+            event_publisher=_StubPublisher(),  # type: ignore[arg-type]
+            max_attempts=2,
+            handlers={EXPERIMENT_OUTCOME_DESTINATION: handler},
+        )
+
+        # Attempt 1 defers; attempt 2 reaches max_attempts while still unsettled.
+        await relay.run_once()
+        async with factory() as session:
+            await session.execute(
+                update(AgentRunEventOutbox)
+                .where(
+                    AgentRunEventOutbox.destination == EXPERIMENT_OUTCOME_DESTINATION
+                )
+                .values(available_at=datetime.now(UTC) - timedelta(seconds=1))
+            )
+            await session.commit()
+
+        await relay.run_once()
+        async with factory() as session:
+            result_row = (
+                await session.execute(
+                    select(ExperimentResult).where(
+                        ExperimentResult.experiment_id == exp.id
+                    )
+                )
+            ).scalar_one()
+            # Must NEVER record partial `passed` when evaluation has not settled.
+            assert result_row.metadata_["evaluation_status"] == "not_attempted"
+            assert result_row.metadata_["quality_score"] is None
+
+
+@pytest.mark.asyncio
+async def test_handler_handles_orphaned_experiment_and_skips_duplicate_analysis() -> (
+    None
+):
+    from src.core.evaluation.events import ADAPTIVE_OUTCOME_DESTINATION
+
+    catalog = get_test_workflow_catalog()
+    binding_ok = _make_binding(
+        run_id="run-redeliver-1",
+        organization_id=ORG_A,
+        requested_by="subject-redeliver",
+    )
+    binding_orphan = _make_binding(
+        run_id="run-orphan-1",
+        organization_id=ORG_A,
+        requested_by="subject-orphan",
+    )
+    project = ResearchProject(
+        title="Redelivery and orphan check",
+        query=ResearchQuery(text="Outbox resilience", domains=["research"]),
+        user_id="subject-redeliver",
+    )
+
+    async with _sqlite_factory() as factory:
+        async with factory() as session:
+            exp = await ExperimentRepository(
+                session, catalog=catalog
+            ).create_experiment(
+                organization_id=ORG_A,
+                name="resilience-exp",
+                experiment_type=ExperimentType.ROUTING,
+                variants=[
+                    ExperimentVariantSpec(
+                        name="control",
+                        workflow_id=DEFAULT_RESEARCH_WORKFLOW_ID,
+                        workflow_version=DEFAULT_RESEARCH_WORKFLOW_VERSION,
+                        allocation_percentage=100.0,
+                        is_control=True,
+                    )
+                ],
+                target_workflow_id=DEFAULT_RESEARCH_WORKFLOW_ID,
+                status=ExperimentStatus.RUNNING,
+            )
+            await session.commit()
+
+        bindings = {
+            (b.authority_id, b.authority_version): b
+            for b in (binding_ok, binding_orphan)
+        }
+        service = _build_des(factory, bindings)
+        try:
+            exec_ok = await service.start_research_execution(
+                project,
+                authority_reference=ExecutionAuthorityReference(
+                    authority_id=binding_ok.authority_id,
+                    authority_version=binding_ok.authority_version,
+                ),
+                organization_id=str(ORG_A),
+            )
+            await _wait_for_terminal(service, exec_ok, ORG_A)
+
+            exec_orphan = await service.start_research_execution(
+                project,
+                authority_reference=ExecutionAuthorityReference(
+                    authority_id=binding_orphan.authority_id,
+                    authority_version=binding_orphan.authority_version,
+                ),
+                organization_id=str(ORG_A),
+            )
+            await _wait_for_terminal(service, exec_orphan, ORG_A)
+        finally:
+            await service.close()
+
+        handler = ExperimentOutcomeOutboxHandler(
+            session_factory=factory,
+            catalog=catalog,
+        )
+
+        # Deliver run-redeliver-1 twice directly: second call must not add a second analysis.
+        async with factory() as session:
+            ok_outbox = (
+                await session.execute(
+                    select(AgentRunEventOutbox).where(
+                        AgentRunEventOutbox.run_id == "run-redeliver-1",
+                        AgentRunEventOutbox.destination
+                        == EXPERIMENT_OUTCOME_DESTINATION,
+                    )
+                )
+            ).scalar_one()
+        assert await handler(ok_outbox) is True
+        assert await handler(ok_outbox) is True
+
+        async with factory() as session:
+            analyses = (
+                (
+                    await session.execute(
+                        select(ExperimentAnalysis).where(
+                            ExperimentAnalysis.experiment_id == exp.id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(analyses) == 1
+
+            # Soft-delete the experiment before relaying run-orphan-1 alongside adaptive_outcome.
+            exp_row = (
+                await session.execute(select(Experiment).where(Experiment.id == exp.id))
+            ).scalar_one()
+            exp_row.soft_delete()
+            await session.commit()
+
+        adaptive_seen: list[str] = []
+
+        async def _stub_adaptive(outbox_row: AgentRunEventOutbox) -> bool:
+            adaptive_seen.append(outbox_row.run_id)
+            return True
+
+        relay = OutboxRelay(
+            session_factory=factory,
+            event_publisher=_StubPublisher(),  # type: ignore[arg-type]
+            handlers={
+                EXPERIMENT_OUTCOME_DESTINATION: handler,
+                ADAPTIVE_OUTCOME_DESTINATION: _stub_adaptive,
+            },
+        )
+        # Must NOT raise or abort sibling adaptive_outcome rows in asyncio.gather.
+        await relay.run_once()
+        assert "run-orphan-1" in adaptive_seen
+
+
+@pytest.mark.asyncio
+async def test_handler_marks_workflow_launch_dry_run_as_fixture_mode() -> None:
+    catalog = get_test_workflow_catalog()
+    binding = _make_binding(
+        run_id="run-dry-launch-1",
+        organization_id=ORG_A,
+        requested_by="subject-dry",
+    )
+    project = ResearchProject(
+        title="Dry run launch check",
+        query=ResearchQuery(text="Dry run isolation", domains=["research"]),
+        user_id="subject-dry",
+    )
+
+    async with _sqlite_factory() as factory:
+        async with factory() as session:
+            exp = await ExperimentRepository(
+                session, catalog=catalog
+            ).create_experiment(
+                organization_id=ORG_A,
+                name="dry-run-exp",
+                experiment_type=ExperimentType.ROUTING,
+                variants=[
+                    ExperimentVariantSpec(
+                        name="control",
+                        workflow_id=DEFAULT_RESEARCH_WORKFLOW_ID,
+                        workflow_version=DEFAULT_RESEARCH_WORKFLOW_VERSION,
+                        allocation_percentage=100.0,
+                        is_control=True,
+                    )
+                ],
+                target_workflow_id=DEFAULT_RESEARCH_WORKFLOW_ID,
+                status=ExperimentStatus.RUNNING,
+            )
+            await session.commit()
+
+        service = _build_des(
+            factory, {(binding.authority_id, binding.authority_version): binding}
+        )
+        try:
+            admitted = await service.admit_trusted_execution(
+                project,
+                binding,
+                _RoutingDecisionStub(),
+                snapshot_metadata={
+                    "launch": {
+                        "dry_run": True,
+                        "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+                        "workflow_version": DEFAULT_RESEARCH_WORKFLOW_VERSION,
+                    }
+                },
+                dispatch=True,
+            )
+            await _wait_for_terminal(service, admitted.execution_id, ORG_A)
+        finally:
+            await service.close()
+
+        async with factory() as session:
+            await EvaluationResultRepository(session).append_evaluation(
+                EvaluationResult(
+                    evaluation_result_id="eval-dry-1",
+                    run_id="run-dry-launch-1",
+                    evaluator_id="claims.coverage",
+                    evaluator_version="1.0.0",
+                    dimension="claims.coverage",
+                    status=EvaluationStatus.PASSED,
+                    deterministic=True,
+                    score=1.0,
+                    trigger=EVALUATION_TRIGGER_EVENT,
+                    completed_at=NOW,
+                ),
+                organization_id=ORG_A,
+            )
+            await session.commit()
+
+        handler = ExperimentOutcomeOutboxHandler(
+            session_factory=factory,
+            catalog=catalog,
+        )
+        relay = OutboxRelay(
+            session_factory=factory,
+            event_publisher=_StubPublisher(),  # type: ignore[arg-type]
+            handlers={EXPERIMENT_OUTCOME_DESTINATION: handler},
+        )
+        await relay.run_once()
+
+        async with factory() as session:
+            result_row = (
+                await session.execute(
+                    select(ExperimentResult).where(
+                        ExperimentResult.experiment_id == exp.id
+                    )
+                )
+            ).scalar_one()
+            assert result_row.metadata_["fixture_mode"] is True
+            assert result_row.metadata_["evaluation_status"] == "not_attempted"
+            assert result_row.metadata_["quality_score"] is None

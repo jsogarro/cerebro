@@ -107,11 +107,11 @@ The models declare 38 tables.
 | `document_revisions` | `DocumentRevision` | `document_revision.py` | `organization_id`, not null | `tenant_isolation_document_revisions` | no | document revision |
 | `revision_items` | `RevisionItem` | `document_revision.py` | `organization_id`, not null | `tenant_isolation_revision_items` | no | document revision |
 | `agent_evaluation_results` | `AgentEvaluationResult` | `evaluation_result.py` | `organization_id`, nullable | `tenant_isolation_agent_evaluation_results` | yes | evaluation |
-| `experiments` | `Experiment` | `experiment.py` | `config.organization_id` (repository-scoped) | no | no | online A/B experimentation |
-| `experiment_variants` | `ExperimentVariant` | `experiment.py` | parent `experiments` | no | no | online A/B experimentation |
-| `experiment_assignments` | `ExperimentAssignment` | `experiment.py` | `assignment_key` / `context.organization_id` | no | no | online A/B experimentation |
-| `experiment_results` | `ExperimentResult` | `experiment.py` | `metadata.organization_id` | no | no | online A/B experimentation |
-| `experiment_analyses` | `ExperimentAnalysis` | `experiment.py` | parent `experiments` | no | no | online A/B experimentation |
+| `experiments` | `Experiment` | `experiment.py` | `organization_id`, nullable | `tenant_isolation_experiments` (FORCE) | no | online A/B experimentation |
+| `experiment_variants` | `ExperimentVariant` | `experiment.py` | `organization_id`, nullable | `tenant_isolation_experiment_variants` (FORCE) | no | online A/B experimentation |
+| `experiment_assignments` | `ExperimentAssignment` | `experiment.py` | `organization_id`, nullable | `tenant_isolation_experiment_assignments` (FORCE) | no | online A/B experimentation |
+| `experiment_results` | `ExperimentResult` | `experiment.py` | `organization_id`, nullable | `tenant_isolation_experiment_results` (FORCE) | no | online A/B experimentation |
+| `experiment_analyses` | `ExperimentAnalysis` | `experiment.py` | `organization_id`, nullable | `tenant_isolation_experiment_analyses` (FORCE) | no | online A/B experimentation |
 
 Authentication tables are described in [authentication and tenancy](04-authentication-and-tenancy.md), audit and alert tables in [security, audit and observability](12-security-audit-observability.md), research and checkpoint tables in [research execution](05-research-execution.md), report tables in [reports](11-reports.md), run and event tables in [durable runs and events](08-durable-runs-and-events.md) and capability, invocation, artifact, evidence and claim tables in [tool boundary and evidence](09-tool-boundary-and-evidence.md).
 
@@ -214,7 +214,7 @@ The "session only" repositories take an `AsyncSession` in the constructor and `o
 
 ## Migrations
 
-Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `f7b2c8d9e3a4`:
+Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `d8f2a9c4b6e1`:
 
 | Revision | Purpose |
 |---|---|
@@ -244,11 +244,13 @@ Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DA
 | `c9d4a7e2b6f1` | `users.totp_secret_enc`, `totp_enabled`, `totp_last_step`; `mfa_recovery_codes` |
 | `a9c3e5f7b1d2` | `server_default now()` on `created_at` and `updated_at` of `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_capability_grants`, `agent_capability_approvals`, `agent_artifacts` and `agent_tool_invocations`, which the ORM omits from its INSERTs; also `oauth_accounts.first_connected_at`, whose default had been frozen to the migration's own timestamp |
 | `b2d6f9a1c4e8` | drops `cerebro_maint`'s policies and grants on `agent_run_tasks` and `agent_task_attempts`; recovery reads only run rows as that role |
+| `c4e8a1b3d5f7` | tenant-scoped project creation idempotency columns and partial unique index on `research_projects` |
 | `c9f4a2d7e1b3` | `similarity_checks.document_text_sha256`; `document_critiques.similarity_check_id` (`ON DELETE SET NULL`, indexed) |
 | `d8e4f2a6c9b1` | `episodic_events`, `episodic_sessions`; `NULLIF` tenant policies with `FORCE ROW LEVEL SECURITY` and retention-only `cerebro_maint` policies |
 | `d3a9c5b7e1f2` | `document_revisions`, `revision_items`, `uq_critique_findings_critique_id`; `NULLIF` tenant policies with `FORCE ROW LEVEL SECURITY` |
 | `e8f2a4c6d9b1` | `uploaded_documents.deletion_generation` (`>= 0`, default `0`); `captured_deletion_generation` (default `0`) on `document_critiques`, `similarity_checks`, `document_revisions`; `cerebro_maint` `UPDATE (deletion_generation)` policy/grant on expired `uploaded_documents` |
 | `f7b2c8d9e3a4` | partial index `idx_agent_artifact_org_upload_uri` on `agent_artifacts (organization_id, storage_uri)` for `uploaded-document://` evidence artifacts |
+| `d8f2a9c4b6e1` | `organization_id` and FORCE row-level security on the five experiment tables, tenant-scoped `uq_experiments_org_name`, `experiment_results.run_id`, and partial unique index `uq_experiment_result_exp_metric_run` |
 
 Migrations that create row-level security or triggers do so inside an `_is_postgresql()` guard; on another dialect they create tables and indexes only.
 
@@ -266,7 +268,7 @@ alembic heads                                 # list head revisions; one is expe
 
 ## SQLite and PostgreSQL differences
 
-When `settings.DATABASE_URL` contains `sqlite`, the API lifespan calls `Base.metadata.create_all` for nine tables: `research_projects`, `research_results`, `workflow_checkpoints`, `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_run_config_snapshots`, `agent_run_events` and `agent_run_event_outbox`. No other table is created at startup, and migrations are not run by this path. On SQLite:
+When `settings.DATABASE_URL` contains `sqlite`, the API lifespan calls `Base.metadata.create_all` for sixteen tables: `research_projects`, `research_results`, `workflow_checkpoints`, `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_run_config_snapshots`, `agent_run_events`, `agent_run_event_outbox`, `agent_evaluation_results`, `model_call_reservations`, `experiments`, `experiment_variants`, `experiment_assignments`, `experiment_results` and `experiment_analyses`. No other table is created at startup, and migrations are not run by this path. On SQLite:
 
 - there are no row-level security policies and no append-only triggers; the ORM guard in `append_only.py` still applies;
 - the engine uses `NullPool`;
