@@ -11,7 +11,7 @@ This page lists code and settings present in the repository that no production p
 | Supervisor configuration manager | Not wired | none | `src/ai_brain/config/supervisor_config.py` |
 | Stub packages | Not wired | none | `src/research_platform/` |
 | Orphan modules | Not wired | none | see [Orphan modules](#orphan-modules) |
-| Dead execution attributes | Not wired | none | `src/api/services/direct_execution_service.py`, `src/core/config.py` |
+| Dead execution attributes | Not wired | none | `src/core/config.py` |
 | Settings with no effect | Not wired | none | `src/core/config.py` (`Settings`) |
 | Unbacked web pages | Not wired | none | `cerebro/web/src/api/` |
 | MCP server | Wired | `src/api/main.py` mount `/mcp` (`MCP_SERVER_ENABLED`) | `src/mcp/server.py` |

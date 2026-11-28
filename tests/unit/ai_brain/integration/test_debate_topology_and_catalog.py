@@ -13,12 +13,13 @@ import pytest
 from src.agents.analytics_agents import DataAnalysisAgent
 from src.agents.content_agents import DraftingAgent, EditingAgent
 from src.agents.llm_worker_base import LLMWorkerAgentBase, _GenerationRoute
-from src.agents.models import AgentTask
+from src.agents.models import AgentResult, AgentTask
 from src.agents.synthesis_agent import SynthesisAgent
 from src.agents.verification_agent import VerificationAgent
 from src.ai_brain.integration.execution_plan_topology import (
     ExecutionPlanTopologyExecutor,
     ExecutionTopologyUnsupportedError,
+    WorkerOutcomeStatus,
 )
 from src.ai_brain.integration.masr_supervisor_bridge import MASRSupervisorBridge
 from src.ai_brain.router.masr import MASRouter
@@ -55,7 +56,9 @@ from src.core.kernel.component_keys import DOMAIN_KEYS, SUPERVISOR_KEYS
 from src.middleware.tenant_context import TenantContext
 
 
-def _debate_plan(*, valid_edges: bool = True) -> ExecutionPlan:
+def _debate_plan(
+    *, valid_edges: bool = True, deadline: datetime | None = None
+) -> ExecutionPlan:
     now = datetime(2026, 11, 28, tzinfo=UTC)
     edges = (
         (
@@ -108,7 +111,7 @@ def _debate_plan(*, valid_edges: bool = True) -> ExecutionPlan:
         routing_policy_id="policy-debate-1",
         routing_policy_version="1",
         compiled_at=now,
-        deadline=datetime.now(UTC) + timedelta(minutes=2),
+        deadline=deadline or (datetime.now(UTC) + timedelta(minutes=2)),
         amendment=None,
         routing_decision=RoutingDecision(
             routing_decision_id="decision-debate-1",
@@ -367,3 +370,60 @@ def test_service_domain_key_is_removed_and_every_domain_maps_to_a_real_superviso
     router = MASRouter(config={"enable_caching": False})
     assert router._get_domain_supervisor_types(["service"]) == ["research"]
     assert "service_specialist" not in router._get_domain_worker_types(["service"])
+
+
+@pytest.mark.asyncio
+async def test_debate_topology_blocks_adjudicator_on_critic_failure_and_honors_deadline() -> (
+    None
+):
+    dispatched: list[str] = []
+
+    async def failing_critic(worker: WorkerAssignment, task: AgentTask) -> AgentResult:
+        dispatched.append(worker.worker_id)
+        if worker.worker_id == "critic":
+            return AgentResult(
+                task_id=task.id,
+                status="failed",
+                output={"error": "critic failed"},
+                confidence=0.0,
+                execution_time=0.0,
+            )
+        return AgentResult(
+            task_id=task.id,
+            status="success",
+            output={"content": f"OUT-{worker.worker_id}"},
+            confidence=0.9,
+            execution_time=0.0,
+        )
+
+    executor = ExecutionPlanTopologyExecutor(
+        worker_executor=failing_critic,
+        capability_checker=lambda _: True,
+        upstream_checker=lambda _worker_type, _parents: True,
+    )
+    failed = await executor.execute(
+        _debate_plan(),
+        AgentTask(
+            id="t-debate-fail",
+            agent_type="execution_plan",
+            input_data={"query": "Debate topic"},
+        ),
+    )
+    assert not failed.succeeded
+    assert "adjudicator" in failed.blocked_worker_ids
+    assert "adjudicator" not in dispatched
+
+    # Expired deadline before first wave dispatches zero workers.
+    dispatched.clear()
+    expired = await executor.execute(
+        _debate_plan(deadline=datetime.now(UTC) - timedelta(seconds=5)),
+        AgentTask(
+            id="t-debate-expired",
+            agent_type="execution_plan",
+            input_data={"query": "Debate topic"},
+        ),
+    )
+    assert not expired.succeeded
+    assert dispatched == []
+    assert expired.outcomes["proponent"].status is WorkerOutcomeStatus.TIMED_OUT
+    assert expired.outcomes["proponent"].code == "DEADLINE_EXCEEDED"

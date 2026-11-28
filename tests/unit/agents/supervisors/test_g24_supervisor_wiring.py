@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -238,3 +239,70 @@ def test_research_supervisor_refinement_guard_continues_when_below_threshold_the
         supervisor._should_continue_refinement({"supervision_state": state})
         == "complete"
     )
+
+
+@pytest.mark.asyncio
+async def test_constraint_registry_contextvar_is_isolated_across_concurrent_and_nested_calls() -> (
+    None
+):
+    from src.agents.supervisors.base_supervisor import _ACTIVE_CONSTRAINT_REGISTRY
+
+    supervisor = _MinimalSupervisor(supervisor_type="test", domain="research")
+    supervisor.active_workers = {"worker_a": MagicMock()}
+    sent_by_query: dict[str, str] = {}
+    entered_pinned = asyncio.Event()
+    release_pinned = asyncio.Event()
+
+    async def fake_send(_worker: Any, message: TalkHierMessage) -> TalkHierMessage:
+        text = message.talkhier_content.content
+        if "[PINNED CONSTRAINTS]" in text:
+            sent_by_query["pinned"] = text
+            entered_pinned.set()
+            await release_pinned.wait()
+        else:
+            sent_by_query["unpinned"] = text
+        return TalkHierMessage(
+            from_agent="worker_a",
+            to_agent="test_supervisor",
+            message_type=MessageType.WORKER_REPORT,
+            content=TalkHierContent(content="done", confidence_score=0.9),
+        )
+
+    supervisor.communication_protocol._send_message_to_agent = AsyncMock(  # type: ignore[method-assign]
+        side_effect=fake_send
+    )
+
+    pinned_cfg = MagicMock(
+        ENABLE_CONSTRAINT_PINNING=True, CONSTRAINT_TYPES=["routing", "format"]
+    )
+    unpinned_cfg = MagicMock(ENABLE_CONSTRAINT_PINNING=False, CONSTRAINT_TYPES=[])
+
+    async def run_pinned() -> None:
+        with patch("src.core.config.get_settings", return_value=pinned_cfg):
+            await supervisor.execute(
+                AgentTask(
+                    id="t-pinned",
+                    agent_type="test",
+                    input_data={
+                        "query": "Analyze markets. routing strategy: quality_focused."
+                    },
+                )
+            )
+
+    async def run_unpinned() -> None:
+        await entered_pinned.wait()
+        with patch("src.core.config.get_settings", return_value=unpinned_cfg):
+            await supervisor.execute(
+                AgentTask(
+                    id="t-unpinned",
+                    agent_type="test",
+                    input_data={"query": "Simple question"},
+                )
+            )
+        release_pinned.set()
+
+    await asyncio.gather(run_pinned(), run_unpinned())
+
+    assert "[PINNED CONSTRAINTS]" in sent_by_query["pinned"]
+    assert "[PINNED CONSTRAINTS]" not in sent_by_query["unpinned"]
+    assert _ACTIVE_CONSTRAINT_REGISTRY.get() is None

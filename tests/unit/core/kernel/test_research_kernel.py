@@ -249,7 +249,6 @@ def test_application_kernel_registry_covers_active_component_catalogs() -> None:
         "domain:general",
         "domain:multimodal",
         "domain:research",
-        "domain:service",
         "provider:deepseek",
         "provider:gemini",
         "provider:llama",

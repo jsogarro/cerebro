@@ -130,6 +130,7 @@ from ...core.contracts import (
     TaskStatus,
     TrustClassification,
 )
+from ...core.contracts.redaction import redact
 from ...core.contracts.states import TERMINAL_ATTEMPT_STATUSES, TERMINAL_RUN_STATUSES
 from ...core.kernel import (
     TypedRegistry,
@@ -1303,7 +1304,7 @@ class DirectExecutionService:
         }
         if execution_status.verification_rounds:
             artifact_metadata["verification_rounds"] = _journalable_value(
-                execution_status.verification_rounds
+                redact(execution_status.verification_rounds)
             )
         artifact = Artifact(
             artifact_id=artifact_id,
@@ -3531,7 +3532,9 @@ class DirectExecutionService:
         ledger = execution_status._budget_ledger
         enriched = dict(fields)
         if execution_status.verification_rounds:
-            enriched["verification_rounds"] = execution_status.verification_rounds
+            enriched["verification_rounds"] = _journalable_value(
+                redact(execution_status.verification_rounds)
+            )
         if ledger is None:
             return enriched
         return {**enriched, "usage": ledger.usage_payload()}
@@ -3680,7 +3683,7 @@ class DirectExecutionService:
             execution_status.workers_used = plan_result.workers_used
             raw_verification = getattr(plan_result, "verification_results", None)
             verified_map = (
-                dict(raw_verification)
+                cast(dict[str, Any], redact(dict(raw_verification)))
                 if isinstance(raw_verification, Mapping) and raw_verification
                 else None
             )
@@ -3688,7 +3691,9 @@ class DirectExecutionService:
                 execution_status.verification_summary = verified_map
                 raw_rounds = getattr(plan_result, "verification_rounds", ())
                 execution_status.verification_rounds = (
-                    list(raw_rounds) if isinstance(raw_rounds, list) else []
+                    cast(list[dict[str, Any]], redact(list(raw_rounds)))
+                    if isinstance(raw_rounds, list)
+                    else []
                 )
             if not plan_result.succeeded:
                 await self._fail_run_on_worker_outcomes(execution_status, plan_result)

@@ -73,11 +73,20 @@ call is allowed; after a tool result, provide the final answer as ordinary text.
 UPSTREAM_RESULTS_KEY: Final[str] = "upstream_results"
 """Runtime-owned worker input: validated outputs of direct predecessors."""
 
+REVISION_FEEDBACK_CONTEXT_KEY: Final[str] = "revision_feedback"
+"""Runtime-owned task context carrying delimited verifier revision feedback."""
+
 UPSTREAM_PAYLOAD_LIMIT_BYTES: Final[int] = 64 * 1024
 """Serialized upstream data allowed per worker input; never truncated."""
 
 RESERVED_RUNTIME_INPUT_KEYS: Final[frozenset[str]] = frozenset(
-    {UPSTREAM_RESULTS_KEY, "previous_result", "agent_outputs", "background"}
+    {
+        UPSTREAM_RESULTS_KEY,
+        "previous_result",
+        "agent_outputs",
+        "background",
+        "revision_feedback",
+    }
 )
 """Worker input keys only the plan runtime may set; client values are dropped."""
 
@@ -283,13 +292,18 @@ class LLMWorkerAgentBase(BaseAgent):
 
     @staticmethod
     def _with_brief(prompt: str, task: AgentTask | None) -> str:
-        """Append the plan's brief; every model call goes through this.
+        """Append the plan's brief and any runtime verifier feedback; every model call goes through this.
 
         Agents override ``execute`` and build their own prompts, so the one
-        place they share is the generation entry. Only a ``DelegationContract``
-        the runtime put in context is rendered, never a client-shaped dict.
+        place they share is the generation entry. Only runtime-supplied values
+        in ``task.context`` are rendered, never client-shaped dicts.
         """
-        brief = task.context.get(DELEGATION_BRIEF_CONTEXT_KEY) if task else None
+        if task is None:
+            return prompt
+        feedback = task.context.get(REVISION_FEEDBACK_CONTEXT_KEY)
+        if isinstance(feedback, str) and feedback.strip() and feedback not in prompt:
+            prompt = f"{prompt}{feedback}"
+        brief = task.context.get(DELEGATION_BRIEF_CONTEXT_KEY)
         if not isinstance(brief, DelegationContract) or brief.validate():
             return prompt
         block = brief.render()

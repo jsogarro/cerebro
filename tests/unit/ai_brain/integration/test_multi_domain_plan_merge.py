@@ -12,11 +12,12 @@ import pytest
 from src.agents.analytics_agents import DataAnalysisAgent
 from src.agents.content_agents import DraftingAgent
 from src.agents.llm_worker_base import LLMWorkerAgentBase, _GenerationRoute
-from src.agents.models import AgentTask
+from src.agents.models import AgentResult, AgentTask
 from src.agents.synthesis_agent import SynthesisAgent
 from src.ai_brain.integration.execution_plan_topology import (
     ExecutionPlanTopologyExecutor,
     ExecutionTopologyUnsupportedError,
+    WorkerOutcomeStatus,
 )
 from src.ai_brain.integration.masr_supervisor_bridge import MASRSupervisorBridge
 from src.core.config import settings
@@ -47,6 +48,8 @@ def _worker(worker_id: str, worker_type: str, objective: str) -> WorkerAssignmen
 def _two_domain_plan(
     *,
     include_second_merge_edge: bool = True,
+    deadline: datetime | None = None,
+    evaluator_requirements: tuple[str, ...] = (),
 ) -> ExecutionPlan:
     now = datetime(2026, 11, 28, tzinfo=UTC)
     edges = [
@@ -83,7 +86,7 @@ def _two_domain_plan(
         routing_policy_id="policy-multi-1",
         routing_policy_version="1",
         compiled_at=now,
-        deadline=datetime.now(UTC) + timedelta(minutes=2),
+        deadline=deadline or (datetime.now(UTC) + timedelta(minutes=2)),
         amendment=None,
         routing_decision=RoutingDecision(
             routing_decision_id="decision-multi-1",
@@ -116,7 +119,7 @@ def _two_domain_plan(
                 task_timeout_seconds=60,
             ),
             stop_conditions=("complete",),
-            evaluator_requirements=(),
+            evaluator_requirements=evaluator_requirements,
         ),
     )
 
@@ -258,3 +261,178 @@ def test_invalid_multi_domain_merge_strategy_fails_closed_at_admission(
         ExecutionTopologyUnsupportedError, match="MULTI_DOMAIN_MERGE_STRATEGY"
     ):
         executor.admit(_two_domain_plan())
+
+
+@pytest.mark.asyncio
+async def test_dropped_second_merge_edge_omits_second_domain_sentinel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "MULTI_DOMAIN_MERGE_STRATEGY", "concat")
+    executor, _ = _wired_multi_domain_bridge(
+        monkeypatch,
+        {
+            "You are a writer": "CONTENT-SENTINEL-ALPHA",
+            "You are a data analyst": "ANALYTICS-SENTINEL-BETA",
+        },
+    )
+    plan = _two_domain_plan(include_second_merge_edge=False)
+    task = AgentTask(
+        id="t-multi-missing-edge",
+        agent_type="execution_plan",
+        input_data={"query": "Assess launch impact"},
+    )
+
+    result = await executor.execute(plan, task)
+
+    assert result.succeeded
+    merged_text = result.output["merge"]["content"]
+    assert "CONTENT-SENTINEL-ALPHA" in merged_text
+    assert "ANALYTICS-SENTINEL-BETA" not in merged_text
+
+
+@pytest.mark.asyncio
+async def test_failing_domain_worker_blocks_merge_node(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "MULTI_DOMAIN_MERGE_STRATEGY", "concat")
+
+    async def worker_executor(worker: WorkerAssignment, task: AgentTask) -> AgentResult:
+        if worker.worker_id == "domain-analytics":
+            return AgentResult(
+                task_id=task.id,
+                status="failed",
+                output={"error": "analytics worker failed"},
+                confidence=0.0,
+                execution_time=0.0,
+            )
+        return AgentResult(
+            task_id=task.id,
+            status="success",
+            output={"content": "CONTENT-SENTINEL-ALPHA"},
+            confidence=0.9,
+            execution_time=0.0,
+        )
+
+    executor = ExecutionPlanTopologyExecutor(
+        worker_executor=worker_executor,
+        capability_checker=lambda _: True,
+        upstream_checker=lambda _worker_type, _parents: True,
+    )
+    result = await executor.execute(
+        _two_domain_plan(),
+        AgentTask(
+            id="t-multi-fail",
+            agent_type="execution_plan",
+            input_data={"query": "Assess launch impact"},
+        ),
+    )
+
+    assert not result.succeeded
+    assert "merge" in result.blocked_worker_ids
+    assert "merge" not in result.worker_results
+
+
+@pytest.mark.asyncio
+async def test_concat_merge_enforces_deadline_empty_guard_and_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "MULTI_DOMAIN_MERGE_STRATEGY", "concat")
+
+    # 1) Empty domain outputs fail honestly instead of returning confidence 0.9.
+    async def empty_workers(worker: WorkerAssignment, task: AgentTask) -> AgentResult:
+        return AgentResult(
+            task_id=task.id,
+            status="success",
+            output={"content": "   "},
+            confidence=0.9,
+            execution_time=0.0,
+        )
+
+    empty_executor = ExecutionPlanTopologyExecutor(
+        worker_executor=empty_workers,
+        capability_checker=lambda _: True,
+        upstream_checker=lambda _worker_type, _parents: True,
+    )
+    empty_res = await empty_executor.execute(
+        _two_domain_plan(),
+        AgentTask(
+            id="t-empty-merge",
+            agent_type="execution_plan",
+            input_data={"query": "Assess launch impact"},
+        ),
+    )
+    assert not empty_res.succeeded
+    assert empty_res.outcomes["merge"].status is WorkerOutcomeStatus.FAILED
+    assert empty_res.worker_results["merge"].confidence == 0.0
+
+    # 2) Expired deadline before merge wave times out concat merge honestly.
+    now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
+    current_time = now
+    workers_done = 0
+
+    async def ok_workers(worker: WorkerAssignment, task: AgentTask) -> AgentResult:
+        nonlocal current_time, workers_done
+        workers_done += 1
+        if workers_done >= 2:
+            current_time = now + timedelta(minutes=5)
+        return AgentResult(
+            task_id=task.id,
+            status="success",
+            output={"content": f"OUT-{worker.worker_id}"},
+            confidence=0.9,
+            execution_time=0.0,
+        )
+
+    deadline_executor = ExecutionPlanTopologyExecutor(
+        worker_executor=ok_workers,
+        capability_checker=lambda _: True,
+        upstream_checker=lambda _worker_type, _parents: True,
+        clock=lambda: current_time,
+    )
+    deadline_res = await deadline_executor.execute(
+        _two_domain_plan(deadline=now + timedelta(minutes=1)),
+        AgentTask(
+            id="t-deadline-merge",
+            agent_type="execution_plan",
+            input_data={"query": "Assess launch impact"},
+        ),
+    )
+    assert not deadline_res.succeeded
+    assert deadline_res.outcomes["merge"].status is WorkerOutcomeStatus.TIMED_OUT
+    assert deadline_res.outcomes["merge"].code == "DEADLINE_EXCEEDED"
+
+    # 3) Concat merge invokes verifier when verification_loop is required.
+    verified_nodes: list[str] = []
+
+    async def recording_verifier(
+        worker: WorkerAssignment,
+        task: AgentTask,
+        result: AgentResult,
+        round_num: int,
+    ) -> dict[str, object]:
+        verified_nodes.append(worker.worker_id)
+        return {
+            "verdict": "pass",
+            "report": "VERDICT: PASS",
+            "issues": [],
+            "mast_labels": [],
+            "mast_confidence": 0.0,
+        }
+
+    verified_executor = ExecutionPlanTopologyExecutor(
+        worker_executor=ok_workers,
+        capability_checker=lambda _: True,
+        upstream_checker=lambda _worker_type, _parents: True,
+        verifier=recording_verifier,
+    )
+    verified_res = await verified_executor.execute(
+        _two_domain_plan(evaluator_requirements=("verification_loop",)),
+        AgentTask(
+            id="t-verified-concat",
+            agent_type="execution_plan",
+            input_data={"query": "Assess launch impact"},
+        ),
+    )
+    assert verified_res.succeeded
+    assert "merge" in verified_nodes
+    assert verified_res.verification_results["merge"]["verdict"] == "pass"

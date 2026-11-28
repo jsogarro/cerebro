@@ -61,6 +61,31 @@ def build_concat_merge_result(
     truncated_domains: list[str],
 ) -> AgentResult:
     """Deterministically concatenate bounded domain outputs without an LLM call."""
+    non_empty = {
+        worker_id: text
+        for worker_id, text in per_domain_outputs.items()
+        if text.strip()
+    }
+    if not non_empty:
+        return AgentResult(
+            task_id=task_id,
+            status="failed",
+            output={
+                "error": "No non-empty domain outputs to merge",
+                "error_code": "EMPTY_MERGE_INPUT",
+                "merge_strategy": "concat",
+                "domains": list(domains),
+                "per_domain_outputs": dict(per_domain_outputs),
+                "per_domain_char_limit": char_limit,
+                "truncated_domains": list(truncated_domains),
+            },
+            confidence=0.0,
+            execution_time=0.0,
+            metadata={
+                "merge_strategy": "concat",
+                "domains_merged": 0,
+            },
+        )
     sections = [
         f"## {worker_id}\n{text}" for worker_id, text in per_domain_outputs.items()
     ]
@@ -81,7 +106,7 @@ def build_concat_merge_result(
         execution_time=0.0,
         metadata={
             "merge_strategy": "concat",
-            "domains_merged": len(per_domain_outputs),
+            "domains_merged": len(non_empty),
         },
     )
 

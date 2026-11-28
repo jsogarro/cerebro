@@ -331,7 +331,7 @@ class BaseSupervisor(BaseAgent, ABC):
                 context=task.input_data,
             )
 
-            constraint_token: contextvars.Token[ConstraintRegistry | None] | None = None
+            active_constraints: ConstraintRegistry | None = None
             try:
                 from src.core.config import (
                     get_settings,  # inline — avoids circular import
@@ -353,9 +353,7 @@ class BaseSupervisor(BaseAgent, ABC):
                         source_type="USER_INPUT",
                     )
                     if extraction_result.total_extracted > 0:
-                        constraint_token = _ACTIVE_CONSTRAINT_REGISTRY.set(
-                            extracted_registry
-                        )
+                        active_constraints = extracted_registry
                         state.supervision_metadata["pinned_constraints_count"] = (
                             extraction_result.total_extracted
                         )
@@ -372,12 +370,13 @@ class BaseSupervisor(BaseAgent, ABC):
                     error=str(e),
                 )
 
-            # Execute LangGraph workflow
+            # Bind per-request registry unconditionally (including None) so nested
+            # or concurrent executions never inherit another request's constraints.
+            constraint_token = _ACTIVE_CONSTRAINT_REGISTRY.set(active_constraints)
             try:
                 final_state = await self._execute_supervision_workflow(state, task)
             finally:
-                if constraint_token is not None:
-                    _ACTIVE_CONSTRAINT_REGISTRY.reset(constraint_token)
+                _ACTIVE_CONSTRAINT_REGISTRY.reset(constraint_token)
 
             result = await self._build_supervision_result(final_state, task, start_time)
 
@@ -1008,6 +1007,7 @@ class BaseSupervisor(BaseAgent, ABC):
             run_verifier=_run_verifier,
             apply_feedback=_apply_feedback,
             max_rounds=MAX_VERIFICATION_REVISION_ROUNDS,
+            no_response_verdict="pass",
         )
 
     async def _send_worker_verified(

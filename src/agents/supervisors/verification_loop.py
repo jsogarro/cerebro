@@ -82,10 +82,25 @@ def extract_verifiable_text(output: Any) -> str:
     if isinstance(output, str):
         return output
     if isinstance(output, dict):
-        for key in ("content", "comprehensive_narrative", "summary", "analysis"):
+        primary_keys = ("content", "comprehensive_narrative", "summary", "analysis")
+        saw_text_key = False
+        for key in primary_keys:
             value = output.get(key)
-            if isinstance(value, str) and value.strip():
-                return value
+            if isinstance(value, str):
+                saw_text_key = True
+                if value.strip():
+                    return value
+        if saw_text_key:
+            remaining = {
+                k: v
+                for k, v in output.items()
+                if k not in primary_keys
+                and v is not None
+                and (not isinstance(v, str) or v.strip())
+            }
+            return (
+                json.dumps(remaining, sort_keys=True, default=str) if remaining else ""
+            )
         if output:
             return json.dumps(output, sort_keys=True, default=str)
         return ""
@@ -102,6 +117,7 @@ async def run_verification_loop(
     apply_feedback: Callable[[PayloadT, str, int], PayloadT],
     should_verify: Callable[[ResponseT], bool] | None = None,
     max_rounds: int = MAX_VERIFICATION_REVISION_ROUNDS,
+    no_response_verdict: str = "failed",
 ) -> tuple[ResponseT | None, dict[str, Any]]:
     """Run a worker with bounded PASS/REVISE verification rounds and MAST labeling.
 
@@ -110,7 +126,7 @@ async def run_verification_loop(
     history stay identical across paths.
     """
     verification_result: dict[str, Any] = {
-        "verdict": "pass",
+        "verdict": no_response_verdict,
         "report": "",
         "issues": [],
         "rounds": 0,
@@ -141,7 +157,7 @@ async def run_verification_loop(
                 round=round_num,
             )
             verification_result = {
-                "verdict": "pass",
+                "verdict": no_response_verdict,
                 "report": "",
                 "issues": [],
                 "rounds": round_num,
@@ -153,7 +169,7 @@ async def run_verification_loop(
 
         if should_verify is not None and not should_verify(worker_response):
             verification_result = {
-                "verdict": "revise",
+                "verdict": "failed",
                 "report": "Worker output did not succeed; verification skipped.",
                 "issues": [],
                 "rounds": round_num,
@@ -171,7 +187,15 @@ async def run_verification_loop(
         verification_result["rounds"] = round_num
 
         issues_list = verification_result.get("issues", [])
-        verdict_str = str(verification_result.get("verdict", "pass"))
+        raw_verdict = verification_result.get("verdict")
+        verdict_str = (
+            str(raw_verdict).strip().lower()
+            if isinstance(raw_verdict, str) and raw_verdict.strip()
+            else "revise"
+        )
+        if verification_result.get("verifier_failed"):
+            verdict_str = "failed"
+        verification_result["verdict"] = verdict_str
         issues_seq = list(issues_list) if isinstance(issues_list, list) else []
 
         try:
@@ -217,6 +241,15 @@ async def run_verification_loop(
         )
 
         previous_content = aggregated_content
+
+        if verdict_str == "failed":
+            logger.error(
+                "worker_verification_verifier_failed",
+                worker_type=worker_label,
+                round=round_num,
+                failure_code=verification_result.get("failure_code"),
+            )
+            break
 
         if verdict_str == "pass":
             logger.info(
@@ -266,6 +299,7 @@ class VerificationLoop(Generic[PayloadT, ResponseT]):
         run_verifier: Callable[[ResponseT, str, int], Awaitable[dict[str, Any]]],
         apply_feedback: Callable[[PayloadT, str, int], PayloadT],
         should_verify: Callable[[ResponseT], bool] | None = None,
+        no_response_verdict: str = "failed",
     ) -> tuple[ResponseT | None, dict[str, Any]]:
         return await run_verification_loop(
             worker_label=worker_label,
@@ -276,6 +310,7 @@ class VerificationLoop(Generic[PayloadT, ResponseT]):
             apply_feedback=apply_feedback,
             should_verify=should_verify,
             max_rounds=self._max_rounds,
+            no_response_verdict=no_response_verdict,
         )
 
 

@@ -19,6 +19,7 @@ from src.agents.delegation_contract import (
 )
 from src.agents.llm_worker_base import (
     RESERVED_RUNTIME_INPUT_KEYS,
+    REVISION_FEEDBACK_CONTEXT_KEY,
     UPSTREAM_PAYLOAD_LIMIT_BYTES,
     UPSTREAM_RESULTS_KEY,
     PlanProviderUnavailableError,
@@ -45,6 +46,7 @@ from src.core.contracts import (
 )
 from src.services.model_invocation import (
     MODEL_INVOCATION_CONTEXT_KEY,
+    DeadlineExceededError,
     ModelInvocationContext,
 )
 
@@ -68,7 +70,7 @@ class ExecutionTopologyUnsupportedError(ValueError):
 
 WorkerExecutor = Callable[[WorkerAssignment, AgentTask], Awaitable[AgentResult]]
 PlanVerifier = Callable[
-    [WorkerAssignment, AgentTask, AgentResult], Awaitable[dict[str, Any]]
+    [WorkerAssignment, AgentTask, AgentResult, int], Awaitable[dict[str, Any]]
 ]
 CapabilityChecker = Callable[[str], bool]
 UpstreamChecker = Callable[[str, int], bool]
@@ -442,15 +444,180 @@ class ExecutionPlanTopologyExecutor:
                     f"upstream data exceeds {UPSTREAM_PAYLOAD_LIMIT_BYTES} bytes",
                 )
                 return None
+
+            async def _invoke_verifier(
+                v_task: AgentTask,
+                v_result: AgentResult,
+                round_num: int,
+            ) -> dict[str, Any]:
+                assert self._verifier is not None
+                remaining = (plan.deadline - self._clock()).total_seconds()
+                task_limit = decision.budget.task_timeout_seconds
+                code = (
+                    "DEADLINE_EXCEEDED" if remaining <= task_limit else "TASK_TIMEOUT"
+                )
+                if remaining <= 0:
+                    preflight_failures[worker_id] = WorkerOutcome(
+                        worker_id, WorkerOutcomeStatus.TIMED_OUT, "DEADLINE_EXCEEDED"
+                    )
+                    return {
+                        "verdict": "failed",
+                        "verifier_failed": True,
+                        "verifier_timed_out": True,
+                        "failure_code": "DEADLINE_EXCEEDED",
+                        "report": "Verification skipped: plan deadline exceeded.",
+                        "issues": [],
+                    }
+                try:
+                    async with asyncio.timeout(min(remaining, task_limit)) as limit:
+                        async with semaphore:
+                            ledger.ensure_not_exceeded()
+                            outcome_rec = await self._verifier(
+                                worker, v_task, v_result, round_num
+                            )
+                except DeadlineExceededError:
+                    preflight_failures[worker_id] = WorkerOutcome(
+                        worker_id, WorkerOutcomeStatus.TIMED_OUT, "DEADLINE_EXCEEDED"
+                    )
+                    return {
+                        "verdict": "failed",
+                        "verifier_failed": True,
+                        "verifier_timed_out": True,
+                        "failure_code": "DEADLINE_EXCEEDED",
+                        "report": "Verification exceeded plan deadline.",
+                        "issues": [],
+                    }
+                except TimeoutError:
+                    preflight_failures[worker_id] = WorkerOutcome(
+                        worker_id, WorkerOutcomeStatus.TIMED_OUT, code
+                    )
+                    return {
+                        "verdict": "failed",
+                        "verifier_failed": True,
+                        "verifier_timed_out": True,
+                        "failure_code": code,
+                        "report": "Verification timed out.",
+                        "issues": [],
+                    }
+                if limit.expired():
+                    preflight_failures[worker_id] = WorkerOutcome(
+                        worker_id, WorkerOutcomeStatus.TIMED_OUT, code
+                    )
+                    return {
+                        "verdict": "failed",
+                        "verifier_failed": True,
+                        "verifier_timed_out": True,
+                        "failure_code": code,
+                        "report": "Verification timed out.",
+                        "issues": [],
+                    }
+                return outcome_rec
+
             if is_multi_domain_merge and merge_strategy == "concat":
                 assert merge_char_limit is not None
-                return build_concat_merge_result(
+                remaining = (plan.deadline - self._clock()).total_seconds()
+                if remaining <= 0:
+                    preflight_failures[worker_id] = WorkerOutcome(
+                        worker_id, WorkerOutcomeStatus.TIMED_OUT, "DEADLINE_EXCEEDED"
+                    )
+                    return None
+                ledger.ensure_not_exceeded()
+                concat_result = build_concat_merge_result(
                     task_id=f"{task.id}:{worker.worker_id}",
                     domains=tuple(str(d) for d in decision.domains),
                     per_domain_outputs=merge_per_domain_outputs,
                     char_limit=merge_char_limit,
                     truncated_domains=merge_truncated_domains,
                 )
+                if not verify_workers:
+                    return concat_result
+                if not classify_worker_result(worker, concat_result).succeeded:
+                    return concat_result
+                concat_task = AgentTask(
+                    id=f"{task.id}:{worker.worker_id}",
+                    agent_type=str(worker.worker_type),
+                    input_data={
+                        "query": str(task.input_data.get("query") or worker.objective),
+                        "execution_plan_id": str(plan.execution_plan_id),
+                        "worker_id": str(worker.worker_id),
+                        "objective": worker.objective,
+                        "provider_model_policy": {
+                            "primary": {
+                                "provider": str(
+                                    decision.provider_model_policy.primary.provider
+                                ),
+                                "model": str(
+                                    decision.provider_model_policy.primary.model
+                                ),
+                            },
+                        },
+                    },
+                    context={
+                        **task.context,
+                        BUDGET_LEDGER_CONTEXT_KEY: ledger,
+                        MODEL_INVOCATION_CONTEXT_KEY: invocation,
+                        WORKER_SCOPE_CONTEXT_KEY: (
+                            f"{plan.execution_plan_id}:{worker.worker_id}"
+                        ),
+                    },
+                    timeout=decision.budget.task_timeout_seconds,
+                    priority=task.priority,
+                )
+                v_rec = await _invoke_verifier(concat_task, concat_result, 1)
+                verdict_val = str(v_rec.get("verdict") or "revise").strip().lower()
+                if v_rec.get("verifier_timed_out"):
+                    verification_results[worker_id] = {
+                        **v_rec,
+                        "verdict": "failed",
+                        "rounds": 1,
+                        "revision_history": [
+                            {
+                                "round": 1,
+                                "verdict": "failed",
+                                "issues": list(v_rec.get("issues") or []),
+                                "mast_labels": [],
+                                "mast_confidence": 0.0,
+                            }
+                        ],
+                    }
+                    return None
+                if v_rec.get("verifier_failed") or verdict_val == "failed":
+                    verification_results[worker_id] = {
+                        **v_rec,
+                        "verdict": "failed",
+                        "rounds": 1,
+                        "revision_history": [
+                            {
+                                "round": 1,
+                                "verdict": "failed",
+                                "issues": list(v_rec.get("issues") or []),
+                                "mast_labels": [],
+                                "mast_confidence": 0.0,
+                            }
+                        ],
+                    }
+                    preflight_failures[worker_id] = WorkerOutcome(
+                        worker_id,
+                        WorkerOutcomeStatus.FAILED,
+                        str(v_rec.get("failure_code") or "VERIFIER_FAILED"),
+                        "verification failed",
+                    )
+                    return None
+                verification_results[worker_id] = {
+                    **v_rec,
+                    "verdict": verdict_val,
+                    "rounds": 1,
+                    "revision_history": [
+                        {
+                            "round": 1,
+                            "verdict": verdict_val,
+                            "issues": list(v_rec.get("issues") or []),
+                            "mast_labels": [],
+                            "mast_confidence": 0.0,
+                        }
+                    ],
+                }
+                return concat_result
             client_input = {
                 key: value
                 for key, value in task.input_data.items()
@@ -512,19 +679,15 @@ class ExecutionPlanTopologyExecutor:
             if not verify_workers:
                 return _annotate_llm_merge(await _invoke_once(worker, worker_task))
 
-            assert self._verifier is not None
-            verifier_cb = self._verifier
-
             async def _run_round(
                 current_task: AgentTask, _round: int
             ) -> AgentResult | None:
                 return _annotate_llm_merge(await _invoke_once(worker, current_task))
 
             async def _verify_round(
-                worker_result: AgentResult, _content: str, _round: int
+                worker_result: AgentResult, _content: str, round_num: int
             ) -> dict[str, Any]:
-                ledger.ensure_not_exceeded()
-                return await verifier_cb(worker, worker_task, worker_result)
+                return await _invoke_verifier(worker_task, worker_result, round_num)
 
             def _apply_feedback(
                 current_task: AgentTask, feedback_text: str, round_num: int
@@ -538,6 +701,10 @@ class ExecutionPlanTopologyExecutor:
                         **current_task.input_data,
                         "query": base_query + feedback_text,
                         "revision_round": round_num + 1,
+                    },
+                    context={
+                        **current_task.context,
+                        REVISION_FEEDBACK_CONTEXT_KEY: feedback_text,
                     },
                 )
 
@@ -557,8 +724,25 @@ class ExecutionPlanTopologyExecutor:
                 run_verifier=_verify_round,
                 apply_feedback=_apply_feedback,
                 should_verify=_should_verify_result,
+                no_response_verdict="failed",
             )
             verification_results[worker_id] = verification_record
+            if verification_record.get("verifier_timed_out"):
+                return None
+            if (
+                verification_record.get("verifier_failed")
+                or verification_record.get("verdict") == "failed"
+            ):
+                if worker_id not in preflight_failures:
+                    preflight_failures[worker_id] = WorkerOutcome(
+                        worker_id,
+                        WorkerOutcomeStatus.FAILED,
+                        str(
+                            verification_record.get("failure_code") or "VERIFIER_FAILED"
+                        ),
+                        "verification failed",
+                    )
+                return None
             return final_result
 
         while pending:

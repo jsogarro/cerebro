@@ -21,6 +21,7 @@ from typing import Any, cast
 
 from structlog import get_logger
 
+from src.agents.delegation_contract import DELEGATION_BRIEF_CONTEXT_KEY
 from src.agents.integrations.mcp_integration import MCPIntegration
 from src.agents.llm_worker_base import (
     PlanProviderUnavailableError,
@@ -33,7 +34,7 @@ from src.agents.supervisors.verification_loop import (
     parse_verdict,
 )
 from src.agents.tools.durable_audit import SessionToolAuditStore
-from src.agents.tools.mediation import ToolCallIdentity
+from src.agents.tools.mediation import WORKER_SCOPE_CONTEXT_KEY, ToolCallIdentity
 from src.core.acquisition.search_evidence import SearchEvidenceRecorder
 from src.core.acquisition.snapshots import FilesystemSnapshotStore
 from src.core.budget import BUDGET_LEDGER_CONTEXT_KEY, BudgetExceededError
@@ -47,6 +48,7 @@ from src.core.kernel.component_keys import (
 )
 from src.core.tools import ToolAuditStore
 from src.core.types import HealthCheckDict
+from src.services.model_invocation import DeadlineExceededError
 
 from ...agents.models import AgentResult, AgentTask
 from ...agents.supervisors.base_supervisor import BaseSupervisor
@@ -711,14 +713,15 @@ class MASRSupervisorBridge:
         worker: WorkerAssignment,
         worker_task: AgentTask,
         worker_result: AgentResult,
+        round_num: int = 1,
     ) -> dict[str, Any]:
         """Run the registered VerificationAgent over a plan worker's output."""
         content = extract_verifiable_text(worker_result.output)
         if not content.strip():
             return {
-                "verdict": "pass",
-                "report": "No content to verify.",
-                "issues": [],
+                "verdict": "revise",
+                "report": "Worker produced empty content.",
+                "issues": ["1. Worker produced empty content."],
             }
         try:
             verification_cls = self.component_registry.resolve(
@@ -733,8 +736,21 @@ class MASRSupervisorBridge:
                     "tool_allowlist": [],
                 },
             )
+            # Strip the target worker's delegation brief so the verifier never
+            # inherits the worker's role instructions, and scope its worker key.
+            verifier_context = {
+                key: value
+                for key, value in worker_task.context.items()
+                if key != DELEGATION_BRIEF_CONTEXT_KEY
+            }
+            base_scope = str(
+                verifier_context.get(WORKER_SCOPE_CONTEXT_KEY) or worker_task.id
+            )
+            verifier_context[WORKER_SCOPE_CONTEXT_KEY] = (
+                f"{base_scope}:verify:{round_num}"
+            )
             verification_task = AgentTask(
-                id=f"{worker_task.id}:verify",
+                id=f"{worker_task.id}:verify:{round_num}",
                 agent_type="verification",
                 input_data={
                     "query": str(
@@ -745,19 +761,17 @@ class MASRSupervisorBridge:
                         "provider_model_policy"
                     ),
                 },
-                context=dict(worker_task.context),
+                context=verifier_context,
                 timeout=worker_task.timeout,
                 priority=worker_task.priority,
             )
             verification_result = await verification_agent.execute(verification_task)
             if str(verification_result.status).lower() not in {"success", "completed"}:
                 return {
-                    "verdict": "revise",
-                    "report": str(
-                        verification_result.output.get(
-                            "error", "Verification agent failed"
-                        )
-                    ),
+                    "verdict": "failed",
+                    "verifier_failed": True,
+                    "failure_code": "VERIFIER_FAILED",
+                    "report": "Verification agent did not succeed.",
                     "issues": [],
                 }
             report_text = str(verification_result.output.get("content", ""))
@@ -766,7 +780,13 @@ class MASRSupervisorBridge:
                 "report": report_text,
                 "issues": extract_issues_from_report(report_text),
             }
-        except (BudgetExceededError, PlanProviderUnavailableError):
+        except (
+            BudgetExceededError,
+            PlanProviderUnavailableError,
+            DeadlineExceededError,
+            asyncio.CancelledError,
+            TimeoutError,
+        ):
             raise
         except (
             RuntimeError,
@@ -779,11 +799,14 @@ class MASRSupervisorBridge:
             logger.error(
                 "plan_worker_verification_failed",
                 worker_id=str(worker.worker_id),
+                round=round_num,
                 error=str(exc),
             )
             return {
-                "verdict": "revise",
-                "report": f"Verification error: {exc!s}",
+                "verdict": "failed",
+                "verifier_failed": True,
+                "failure_code": "VERIFIER_FAILED",
+                "report": "Verification execution failed.",
                 "issues": [],
             }
 
