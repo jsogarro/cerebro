@@ -98,6 +98,21 @@ def _resolved_header(value: str | None) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _forward_launch_kwargs(
+    workflow_launch_service: WorkflowLaunchService | None,
+    idempotency_key: str | None,
+) -> dict[str, Any]:
+    """Forward optional launch parameters only when actually supplied."""
+    kwargs: dict[str, Any] = {}
+    resolved_service = _resolved_workflow_launch_service(workflow_launch_service)
+    if resolved_service is not None:
+        kwargs["workflow_launch_service"] = resolved_service
+    resolved_key = _resolved_header(idempotency_key)
+    if resolved_key is not None:
+        kwargs["idempotency_key"] = resolved_key
+    return kwargs
+
+
 # Request Models for Primary Query API
 
 
@@ -290,11 +305,17 @@ def _build_query_response(
     routing_decision = (
         execution_status.routing_decision if execution_status else None
     ) or {}
+    raw_run_id = (
+        run_id if run_id is not None else getattr(execution_status, "run_id", None)
+    )
+    resolved_run_id = (
+        str(raw_run_id) if isinstance(raw_run_id, (str, uuid.UUID)) else None
+    )
     response = IntelligentQueryResponse(
         execution_id=execution_id,
         query_id=project_id,
         status=status_value,
-        run_id=run_id or getattr(execution_status, "run_id", None),
+        run_id=resolved_run_id,
         workflow_id=workflow_id,
         workflow_version=workflow_version,
         dry_run=dry_run,
@@ -534,8 +555,7 @@ async def intelligent_analysis_query(
             background_tasks,
             execution_service,
             tenant_context,
-            workflow_launch_service=workflow_launch_service,
-            idempotency_key=idempotency_key,
+            **_forward_launch_kwargs(workflow_launch_service, idempotency_key),
         )
 
     except Exception as exc:
@@ -595,8 +615,7 @@ async def intelligent_synthesis_query(
             background_tasks,
             execution_service,
             tenant_context,
-            workflow_launch_service=workflow_launch_service,
-            idempotency_key=idempotency_key,
+            **_forward_launch_kwargs(workflow_launch_service, idempotency_key),
         )
 
     except Exception as exc:
@@ -792,8 +811,7 @@ async def intelligent_literature_query(
             BackgroundTasks(),
             execution_service,
             tenant_context,
-            workflow_launch_service=workflow_launch_service,
-            idempotency_key=idempotency_key,
+            **_forward_launch_kwargs(workflow_launch_service, idempotency_key),
         )
     except Exception as exc:
         raise_launch_http_error(
@@ -842,8 +860,7 @@ async def intelligent_methodology_query(
             BackgroundTasks(),
             execution_service,
             tenant_context,
-            workflow_launch_service=workflow_launch_service,
-            idempotency_key=idempotency_key,
+            **_forward_launch_kwargs(workflow_launch_service, idempotency_key),
         )
     except Exception as exc:
         raise_launch_http_error(
@@ -894,8 +911,7 @@ async def intelligent_comparison_query(
             BackgroundTasks(),
             execution_service,
             tenant_context,
-            workflow_launch_service=workflow_launch_service,
-            idempotency_key=idempotency_key,
+            **_forward_launch_kwargs(workflow_launch_service, idempotency_key),
         )
     except Exception as exc:
         raise_launch_http_error(
