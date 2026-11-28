@@ -1,0 +1,95 @@
+"""Multi-domain merge node helpers honoring MULTI_DOMAIN_MERGE_* settings."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from src.agents.models import AgentResult
+from src.agents.supervisors.verification_loop import extract_verifiable_text
+from src.core.config import settings
+
+VALID_MULTI_DOMAIN_MERGE_STRATEGIES = frozenset({"concat", "llm"})
+
+
+def resolve_multi_domain_merge_config() -> tuple[str, int]:
+    """Read and validate ``MULTI_DOMAIN_MERGE_STRATEGY`` and char limit."""
+    strategy = str(settings.MULTI_DOMAIN_MERGE_STRATEGY).strip().lower()
+    if strategy not in VALID_MULTI_DOMAIN_MERGE_STRATEGIES:
+        raise ValueError(
+            f"MULTI_DOMAIN_MERGE_STRATEGY must be one of "
+            f"{sorted(VALID_MULTI_DOMAIN_MERGE_STRATEGIES)}; got {strategy!r}"
+        )
+    char_limit = int(settings.MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT)
+    if char_limit < 1:
+        raise ValueError(
+            "MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT must be >= 1; "
+            f"got {char_limit}"
+        )
+    return strategy, char_limit
+
+
+def bound_upstream_for_multi_domain(
+    upstream: dict[str, dict[str, Any]],
+    char_limit: int,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str], list[str]]:
+    """Bound every parent domain output to ``char_limit`` characters."""
+    bounded_upstream: dict[str, dict[str, Any]] = {}
+    per_domain_outputs: dict[str, str] = {}
+    truncated_domains: list[str] = []
+
+    for worker_id, entry in upstream.items():
+        text = extract_verifiable_text(entry.get("output"))
+        if len(text) > char_limit:
+            bounded_text = text[:char_limit]
+            truncated_domains.append(worker_id)
+        else:
+            bounded_text = text
+        per_domain_outputs[worker_id] = bounded_text
+        bounded_upstream[worker_id] = {
+            **entry,
+            "output": {"content": bounded_text},
+        }
+
+    return bounded_upstream, per_domain_outputs, truncated_domains
+
+
+def build_concat_merge_result(
+    *,
+    task_id: str,
+    domains: tuple[str, ...],
+    per_domain_outputs: dict[str, str],
+    char_limit: int,
+    truncated_domains: list[str],
+) -> AgentResult:
+    """Deterministically concatenate bounded domain outputs without an LLM call."""
+    sections = [
+        f"## {worker_id}\n{text}" for worker_id, text in per_domain_outputs.items()
+    ]
+    merged_text = "\n\n".join(sections)
+    return AgentResult(
+        task_id=task_id,
+        status="success",
+        output={
+            "content": merged_text,
+            "comprehensive_narrative": merged_text,
+            "merge_strategy": "concat",
+            "domains": list(domains),
+            "per_domain_outputs": dict(per_domain_outputs),
+            "per_domain_char_limit": char_limit,
+            "truncated_domains": list(truncated_domains),
+        },
+        confidence=0.9,
+        execution_time=0.0,
+        metadata={
+            "merge_strategy": "concat",
+            "domains_merged": len(per_domain_outputs),
+        },
+    )
+
+
+__all__ = [
+    "VALID_MULTI_DOMAIN_MERGE_STRATEGIES",
+    "bound_upstream_for_multi_domain",
+    "build_concat_merge_result",
+    "resolve_multi_domain_merge_config",
+]

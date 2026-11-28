@@ -53,6 +53,11 @@ from .execution_plan_observability import (
     record_topology_admitted,
     record_topology_rejected,
 )
+from .multi_domain_merge import (
+    bound_upstream_for_multi_domain,
+    build_concat_merge_result,
+    resolve_multi_domain_merge_config,
+)
 
 
 class ExecutionTopologyUnsupportedError(ValueError):
@@ -408,6 +413,23 @@ class ExecutionPlanTopologyExecutor:
                 }
                 for parent in sorted(dependencies[worker_id])
             }
+            is_multi_domain_merge = (
+                len(decision.domains) > 1
+                and str(worker.worker_type) == "synthesis"
+                and bool(upstream)
+            )
+            merge_strategy: str | None = None
+            merge_char_limit: int | None = None
+            merge_per_domain_outputs: dict[str, str] = {}
+            merge_truncated_domains: list[str] = []
+            if is_multi_domain_merge:
+                merge_strategy, merge_char_limit = resolve_multi_domain_merge_config()
+                (
+                    upstream,
+                    merge_per_domain_outputs,
+                    merge_truncated_domains,
+                ) = bound_upstream_for_multi_domain(upstream, merge_char_limit)
+
             sent = sum(
                 len(render_upstream_evidence(parent, entry).encode())
                 for parent, entry in upstream.items()
@@ -420,6 +442,15 @@ class ExecutionPlanTopologyExecutor:
                     f"upstream data exceeds {UPSTREAM_PAYLOAD_LIMIT_BYTES} bytes",
                 )
                 return None
+            if is_multi_domain_merge and merge_strategy == "concat":
+                assert merge_char_limit is not None
+                return build_concat_merge_result(
+                    task_id=f"{task.id}:{worker.worker_id}",
+                    domains=tuple(str(d) for d in decision.domains),
+                    per_domain_outputs=merge_per_domain_outputs,
+                    char_limit=merge_char_limit,
+                    truncated_domains=merge_truncated_domains,
+                )
             client_input = {
                 key: value
                 for key, value in task.input_data.items()
@@ -459,8 +490,27 @@ class ExecutionPlanTopologyExecutor:
                 timeout=decision.budget.task_timeout_seconds,
                 priority=task.priority,
             )
+
+            def _annotate_llm_merge(result: AgentResult | None) -> AgentResult | None:
+                if (
+                    result is None
+                    or not is_multi_domain_merge
+                    or not isinstance(result.output, dict)
+                ):
+                    return result
+                return replace(
+                    result,
+                    output={
+                        **result.output,
+                        "merge_strategy": merge_strategy,
+                        "domains": [str(d) for d in decision.domains],
+                        "per_domain_char_limit": merge_char_limit,
+                        "truncated_domains": list(merge_truncated_domains),
+                    },
+                )
+
             if not verify_workers:
-                return await _invoke_once(worker, worker_task)
+                return _annotate_llm_merge(await _invoke_once(worker, worker_task))
 
             assert self._verifier is not None
             verifier_cb = self._verifier
@@ -468,7 +518,7 @@ class ExecutionPlanTopologyExecutor:
             async def _run_round(
                 current_task: AgentTask, _round: int
             ) -> AgentResult | None:
-                return await _invoke_once(worker, current_task)
+                return _annotate_llm_merge(await _invoke_once(worker, current_task))
 
             async def _verify_round(
                 worker_result: AgentResult, _content: str, _round: int
@@ -567,8 +617,18 @@ class ExecutionPlanTopologyExecutor:
 
     def _unsupported_reason(self, plan: ExecutionPlan) -> str | None:
         decision = plan.routing_decision
-        if len(decision.domains) != 1:
-            return "v1 topology requires exactly one domain"
+        if len(decision.domains) > 1:
+            if decision.collaboration_mode not in {
+                CollaborationMode.HIERARCHICAL,
+                CollaborationMode.PARALLEL,
+            }:
+                return "multi-domain plans require hierarchical or parallel mode"
+            if len(decision.workers) < len(decision.domains):
+                return "multi-domain plans require at least one worker per domain"
+            try:
+                resolve_multi_domain_merge_config()
+            except ValueError as exc:
+                return str(exc)
         unsupported_evaluators = (
             set(decision.evaluator_requirements) - SUPPORTED_EVALUATOR_REQUIREMENTS
         )
