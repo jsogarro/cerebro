@@ -80,35 +80,34 @@ async def is_fence_intact(
     """Short non-locking check before a provider/network call; never holds a DB lock."""
     now = datetime.now(UTC)
     async with tenant_session(session_factory, organization_id) as session:
-        parent = (
+        row = (
             await session.execute(
                 select(
-                    UploadedDocument.organization_id,
-                    UploadedDocument.user_id,
                     UploadedDocument.expires_at,
-                    UploadedDocument.deletion_generation,
-                ).where(UploadedDocument.id == document_id)
-            )
-        ).first()
-        if (
-            parent is None
-            or parent.organization_id != organization_id
-            or parent.user_id != user_id
-            or _aware(parent.expires_at) <= now
-        ):
-            return False
-        job = (
-            await session.execute(
-                select(
                     table.c.status,
-                    table.c.captured_deletion_generation,
-                ).where(table.c.id == job_id)
+                )
+                .select_from(UploadedDocument)
+                .join(
+                    table,
+                    (table.c.id == job_id)
+                    & (table.c.organization_id == UploadedDocument.organization_id)
+                    & (table.c.user_id == UploadedDocument.user_id)
+                    & (
+                        table.c.captured_deletion_generation
+                        == UploadedDocument.deletion_generation
+                    ),
+                )
+                .where(
+                    UploadedDocument.id == document_id,
+                    UploadedDocument.organization_id == organization_id,
+                    UploadedDocument.user_id == user_id,
+                )
             )
         ).first()
         return (
-            job is not None
-            and job.status in ACTIVE_STATUSES
-            and job.captured_deletion_generation == parent.deletion_generation
+            row is not None
+            and _aware(row.expires_at) > now
+            and row.status in ACTIVE_STATUSES
         )
 
 
@@ -167,8 +166,8 @@ async def lock_and_verify_for_commit(
     Returns ``(ok, generation, live_dependent_ids)``. When ``ok`` is False, the
     caller must abort/rollback without inserting any derived rows.
     """
-    now = datetime.now(UTC)
     locked_docs = await lock_documents(session, [document_id, *dependent_document_ids])
+    now = datetime.now(UTC)
     if on_parent_locked is not None:
         await on_parent_locked()
 
@@ -212,7 +211,7 @@ async def lock_and_verify_for_commit(
 
 async def _delete_derived_records(
     session: AsyncSession, document_ids: Sequence[uuid.UUID]
-) -> None:
+) -> tuple[str, ...]:
     """Explicitly lock and remove all owned derived records in deterministic job-ID order."""
     critique_ids = list(
         (
@@ -289,6 +288,60 @@ async def _delete_derived_records(
         await session.execute(
             delete(SimilarityCheck).where(SimilarityCheck.id.in_(check_ids))
         )
+    return (
+        *(f"critique:{i}" for i in critique_ids),
+        *(f"revision:{i}:" for i in critique_ids),
+        *(f"similarity:{i}" for i in check_ids),
+    )
+
+
+async def fence_and_delete_documents_with_prefixes(
+    session: AsyncSession,
+    document_ids: Sequence[uuid.UUID],
+    *,
+    cascade_only: bool = False,
+    on_fenced: AsyncHook | None = None,
+) -> tuple[int, tuple[str, ...]]:
+    """Lock parents in ascending ID order, invalidate fences, and delete parents + derived rows.
+
+    Returns ``(deleted_count, job_task_prefixes)``. Prefixes are collected under
+    the parent ``FOR UPDATE`` lock when ``cascade_only`` is False, so no job
+    committed before lock acquisition can miss in-process cancellation.
+    """
+    ordered = sorted(set(document_ids))
+    if not ordered:
+        return 0, ()
+
+    locked_ids = list(
+        (
+            await session.scalars(
+                select(UploadedDocument.id)
+                .where(UploadedDocument.id.in_(ordered))
+                .order_by(UploadedDocument.id)
+                .with_for_update()
+            )
+        ).all()
+    )
+    if not locked_ids:
+        return 0, ()
+
+    await session.execute(
+        update(UploadedDocument)
+        .where(UploadedDocument.id.in_(locked_ids))
+        .values(deletion_generation=UploadedDocument.deletion_generation + 1)
+    )
+    if on_fenced is not None:
+        await on_fenced()
+
+    prefixes: tuple[str, ...] = ()
+    if not cascade_only:
+        prefixes = await _delete_derived_records(session, locked_ids)
+
+    await session.execute(
+        delete(UploadedDocument).where(UploadedDocument.id.in_(locked_ids))
+    )
+    await session.flush()
+    return len(locked_ids), prefixes
 
 
 async def fence_and_delete_documents(
@@ -307,36 +360,7 @@ async def fence_and_delete_documents(
     grants by design), PostgreSQL executes ``ON DELETE CASCADE`` atomically as
     the schema owner in the same transaction before releasing the parent lock.
     """
-    ordered = sorted(set(document_ids))
-    if not ordered:
-        return 0
-
-    locked_ids = list(
-        (
-            await session.scalars(
-                select(UploadedDocument.id)
-                .where(UploadedDocument.id.in_(ordered))
-                .order_by(UploadedDocument.id)
-                .with_for_update()
-            )
-        ).all()
+    deleted, _ = await fence_and_delete_documents_with_prefixes(
+        session, document_ids, cascade_only=cascade_only, on_fenced=on_fenced
     )
-    if not locked_ids:
-        return 0
-
-    await session.execute(
-        update(UploadedDocument)
-        .where(UploadedDocument.id.in_(locked_ids))
-        .values(deletion_generation=UploadedDocument.deletion_generation + 1)
-    )
-    if on_fenced is not None:
-        await on_fenced()
-
-    if not cascade_only:
-        await _delete_derived_records(session, locked_ids)
-
-    await session.execute(
-        delete(UploadedDocument).where(UploadedDocument.id.in_(locked_ids))
-    )
-    await session.flush()
-    return len(locked_ids)
+    return deleted

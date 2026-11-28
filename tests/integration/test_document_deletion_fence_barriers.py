@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -31,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.agents.critique.model import ModelReply
 from src.agents.critique.panel import KeptIssue
-from src.api.routes.users import erase_user_documents
+from src.api.routes.users import delete_user_gdpr, erase_user_documents
 from src.core.acquisition.pdf_text import ExtractedText, PageSpan
 from src.core.config import settings
 from src.core.contracts.redaction import snapshot_digest
@@ -405,12 +406,7 @@ def _persist_critique(
 async def test_order_a_writer_locks_first_then_delete_waits_and_removes_committed_result(
     admin: Factory, app: Factory, maint: Factory, delete_mode: str
 ) -> None:
-    expires_in = (
-        timedelta(milliseconds=400) if delete_mode == "purge" else timedelta(days=1)
-    )
-    org_id, user_id, doc_id = await _seed_user_and_doc(
-        admin, app, expires_in=expires_in
-    )
+    org_id, user_id, doc_id = await _seed_user_and_doc(admin, app)
     critique_id, created_at = await _seed_critique(app, org_id, user_id, doc_id)
 
     writer_locked = asyncio.Event()
@@ -422,6 +418,19 @@ async def test_order_a_writer_locks_first_then_delete_waits_and_removes_committe
         await asyncio.wait_for(release_writer.wait(), 10)
 
     async def work() -> str:
+        if delete_mode == "purge":
+            # Set expiry right before _finish acquires FOR UPDATE (no lock held here)
+            # so slow setup/_start never races against a short TTL.
+            async with admin() as session:
+                await session.execute(
+                    text(
+                        "UPDATE uploaded_documents "
+                        "SET expires_at = now() + interval '1500 milliseconds' "
+                        "WHERE id = :d"
+                    ),
+                    {"d": doc_id},
+                )
+                await session.commit()
         return "done"
 
     writer_task = asyncio.create_task(
@@ -442,9 +451,27 @@ async def test_order_a_writer_locks_first_then_delete_waits_and_removes_committe
     )
     await asyncio.wait_for(writer_locked.wait(), 10)
 
+    purge_now = datetime.now(UTC)
     if delete_mode == "purge":
-        # Wait until DB now() crosses expires_at while the writer still holds the row lock.
-        await asyncio.sleep(0.5)
+        # Poll Postgres's own clock until expires_at has passed while the writer holds the lock.
+        deadline = asyncio.get_running_loop().time() + 10.0
+        while asyncio.get_running_loop().time() < deadline:
+            async with admin() as session:
+                row = (
+                    await session.execute(
+                        text(
+                            "SELECT now() >= expires_at, now() "
+                            "FROM uploaded_documents WHERE id = :d"
+                        ),
+                        {"d": doc_id},
+                    )
+                ).one()
+            if row[0]:
+                purge_now = row[1]
+                break
+            await asyncio.sleep(0.05)
+        else:
+            pytest.fail("document did not reach expiry in PostgreSQL within timeout")
 
     async def run_delete() -> int:
         if delete_mode == "ordinary":
@@ -457,7 +484,7 @@ async def test_order_a_writer_locks_first_then_delete_waits_and_removes_committe
         if delete_mode == "purge":
             async with maint() as session:
                 count = await UploadedDocumentRepository(session, None).purge_expired(
-                    datetime.now(UTC)
+                    purge_now
                 )
                 await session.commit()
                 return count
@@ -488,12 +515,7 @@ async def test_order_a_writer_locks_first_then_delete_waits_and_removes_committe
 async def test_order_b_delete_fences_first_then_writer_waits_and_writes_zero_rows(
     admin: Factory, app: Factory, maint: Factory, delete_mode: str
 ) -> None:
-    expires_in = (
-        timedelta(milliseconds=400) if delete_mode == "purge" else timedelta(days=1)
-    )
-    org_id, user_id, doc_id = await _seed_user_and_doc(
-        admin, app, expires_in=expires_in
-    )
+    org_id, user_id, doc_id = await _seed_user_and_doc(admin, app)
     critique_id, created_at = await _seed_critique(app, org_id, user_id, doc_id)
 
     work_started = asyncio.Event()
@@ -529,7 +551,17 @@ async def test_order_b_delete_fences_first_then_writer_waits_and_writes_zero_row
     await asyncio.wait_for(work_started.wait(), 10)
 
     if delete_mode == "purge":
-        await asyncio.sleep(0.5)
+        # Writer holds no DB lock inside work(), so admin can expire deterministically.
+        async with admin() as session:
+            await session.execute(
+                text(
+                    "UPDATE uploaded_documents "
+                    "SET expires_at = now() - interval '1 second' "
+                    "WHERE id = :d"
+                ),
+                {"d": doc_id},
+            )
+            await session.commit()
 
     async def run_delete() -> int:
         if delete_mode == "ordinary":
@@ -579,82 +611,157 @@ async def test_order_b_delete_fences_first_then_writer_waits_and_writes_zero_row
 async def test_revision_writer_and_delete_serialize_in_both_orders(
     admin: Factory, app: Factory
 ) -> None:
-    org_id, user_id, doc_id = await _seed_user_and_doc(admin, app)
-    critique_id, finding_id, revision_id, created_at = await _seed_revision(
-        app, org_id, user_id, doc_id
+    def _make_persist(
+        revision_id: uuid.UUID,
+        critique_id: uuid.UUID,
+        finding_id: uuid.UUID,
+        org_id: uuid.UUID,
+        user_id: uuid.UUID,
+        calls: list[int],
+    ) -> Any:
+        async def persist(
+            session: AsyncSession, _result: Any
+        ) -> tuple[str, dict[str, Any]]:
+            calls.append(1)
+            await RevisionRepository(session, _cipher()).add_items(
+                revision_id=revision_id,
+                critique_id=critique_id,
+                organization_id=org_id,
+                user_id=user_id,
+                items=[
+                    NewItem(
+                        position=0,
+                        finding_id=finding_id,
+                        similarity_match_id=None,
+                        outcome="accepted",
+                        reason=None,
+                        raw_start=0,
+                        raw_end=14,
+                        replacement="Clear sentence",
+                        note="clarified",
+                    )
+                ],
+            )
+            return "succeeded", {"counts": {"accepted": 1}}
+
+        return persist
+
+    # Order A: revision writer locks parent first -> delete waits -> writer commits -> delete removes.
+    org_a, user_a, doc_a = await _seed_user_and_doc(admin, app)
+    critique_a, finding_a, revision_a, created_a = await _seed_revision(
+        app, org_a, user_a, doc_a
     )
     writer_locked = asyncio.Event()
     release_writer = asyncio.Event()
-    persisted: list[int] = []
+    persisted_a: list[int] = []
 
     async def on_parent_locked() -> None:
         writer_locked.set()
         await asyncio.wait_for(release_writer.wait(), 10)
 
-    async def persist(
-        session: AsyncSession, _result: Any
-    ) -> tuple[str, dict[str, Any]]:
-        persisted.append(1)
-        await RevisionRepository(session, _cipher()).add_items(
-            revision_id=revision_id,
-            critique_id=critique_id,
-            organization_id=org_id,
-            user_id=user_id,
-            items=[
-                NewItem(
-                    position=0,
-                    finding_id=finding_id,
-                    similarity_match_id=None,
-                    outcome="accepted",
-                    reason=None,
-                    raw_start=0,
-                    raw_end=14,
-                    replacement="Clear sentence",
-                    note="clarified",
-                )
-            ],
-        )
-        return "succeeded", {"counts": {"accepted": 1}}
-
-    async def work() -> str:
+    async def work_a() -> str:
         return "rev"
 
-    writer_task = asyncio.create_task(
+    writer_a = asyncio.create_task(
         run_job(
             table=DOCUMENT_REVISIONS,
-            job_id=revision_id,
-            organization_id=org_id,
-            document_id=doc_id,
-            user_id=user_id,
-            created_at=created_at,
+            job_id=revision_a,
+            organization_id=org_a,
+            document_id=doc_a,
+            user_id=user_a,
+            created_at=created_a,
             deadline_s=30,
             session_factory=app,
             semaphore=asyncio.Semaphore(1),
-            work=work,
-            persist=persist,
+            work=work_a,
+            persist=_make_persist(
+                revision_a, critique_a, finding_a, org_a, user_a, persisted_a
+            ),
             on_parent_locked=on_parent_locked,
         )
     )
     await asyncio.wait_for(writer_locked.wait(), 10)
 
-    async def delete_doc() -> bool:
-        async with tenant_session(app, org_id) as session:
+    async def delete_doc_a() -> bool:
+        async with tenant_session(app, org_a) as session:
             ok = await UploadedDocumentRepository(session, None).delete(
-                doc_id, organization_id=org_id, user_id=user_id
+                doc_a, organization_id=org_a, user_id=user_a
             )
             await session.commit()
             return ok
 
-    delete_task = asyncio.create_task(delete_doc())
-    assert await _wait_for_blocked_lock(admin, delete_task)
+    delete_a = asyncio.create_task(delete_doc_a())
+    assert await _wait_for_blocked_lock(admin, delete_a)
 
     release_writer.set()
-    await asyncio.wait_for(writer_task, 10)
-    assert await asyncio.wait_for(delete_task, 10) is True
-    assert persisted == [1]
-    assert all(v == 0 for v in (await _admin_counts(admin, doc_id, org_id)).values())
+    await asyncio.wait_for(writer_a, 10)
+    assert await asyncio.wait_for(delete_a, 10) is True
+    assert persisted_a == [1]
+    assert all(v == 0 for v in (await _admin_counts(admin, doc_a, org_a)).values())
     await _assert_all_reads_empty(
-        app, org_id, user_id, doc_id, critique_id=critique_id, revision_id=revision_id
+        app, org_a, user_a, doc_a, critique_id=critique_a, revision_id=revision_a
+    )
+
+    # Order B: delete fences first -> revision writer waits -> delete commits -> writer writes zero rows.
+    org_b, user_b, doc_b = await _seed_user_and_doc(admin, app)
+    critique_b, finding_b, revision_b, created_b = await _seed_revision(
+        app, org_b, user_b, doc_b
+    )
+    work_started = asyncio.Event()
+    finish_work = asyncio.Event()
+    delete_fenced = asyncio.Event()
+    release_delete = asyncio.Event()
+    persisted_b: list[int] = []
+
+    async def work_b() -> str:
+        work_started.set()
+        await asyncio.wait_for(finish_work.wait(), 10)
+        return "late-rev"
+
+    async def on_fenced() -> None:
+        delete_fenced.set()
+        await asyncio.wait_for(release_delete.wait(), 10)
+
+    writer_b = asyncio.create_task(
+        run_job(
+            table=DOCUMENT_REVISIONS,
+            job_id=revision_b,
+            organization_id=org_b,
+            document_id=doc_b,
+            user_id=user_b,
+            created_at=created_b,
+            deadline_s=30,
+            session_factory=app,
+            semaphore=asyncio.Semaphore(1),
+            work=work_b,
+            persist=_make_persist(
+                revision_b, critique_b, finding_b, org_b, user_b, persisted_b
+            ),
+        )
+    )
+    await asyncio.wait_for(work_started.wait(), 10)
+
+    async def delete_doc_b() -> bool:
+        async with tenant_session(app, org_b) as session:
+            ok = await UploadedDocumentRepository(session, None).delete(
+                doc_b, organization_id=org_b, user_id=user_b, on_fenced=on_fenced
+            )
+            await session.commit()
+            return ok
+
+    delete_b = asyncio.create_task(delete_doc_b())
+    await asyncio.wait_for(delete_fenced.wait(), 10)
+
+    finish_work.set()
+    assert await _wait_for_blocked_lock(admin, writer_b)
+
+    release_delete.set()
+    assert await asyncio.wait_for(delete_b, 10) is True
+    await asyncio.wait_for(writer_b, 10)
+    assert persisted_b == []
+    assert all(v == 0 for v in (await _admin_counts(admin, doc_b, org_b)).values())
+    await _assert_all_reads_empty(
+        app, org_b, user_b, doc_b, critique_id=critique_b, revision_id=revision_b
     )
 
 
@@ -898,3 +1005,129 @@ async def test_no_database_lock_is_held_during_model_or_network_call(
     async with tenant_session(app, org_id) as session:
         critique = await session.get(DocumentCritique, critique_id)
     assert critique is not None and critique.status == "succeeded"
+
+
+async def test_delete_user_gdpr_under_force_rls_commits_and_releases_locks_before_memory_purge(
+    admin: Factory, app: Factory
+) -> None:
+    """Calling delete_user_gdpr directly as cerebro_app sets tenant context from
+    RLS-exempt ``users``, fences/erases documents and jobs, and holds zero DB locks
+    or open transactions when ``memory_system.purge_user_data`` executes.
+    """
+    org_id, user_id, doc_id = await _seed_user_and_doc(admin, app)
+    critique_id, _finding_id, revision_id, _rev_created = await _seed_revision(
+        app, org_id, user_id, doc_id
+    )
+    check_id, _chk_created = await _seed_similarity(app, org_id, user_id, doc_id)
+    other_org, other_user, other_doc = await _seed_user_and_doc(admin, app)
+
+    cancelled_tasks: list[str] = []
+
+    async def _park(name: str) -> None:
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancelled_tasks.append(name)
+            raise
+
+    jobs: set[asyncio.Task[None]] = {
+        asyncio.create_task(
+            _park(f"critique:{critique_id}"), name=f"critique:{critique_id}"
+        ),
+        asyncio.create_task(
+            _park(f"revision:{critique_id}:{revision_id}"),
+            name=f"revision:{critique_id}:{revision_id}",
+        ),
+        asyncio.create_task(
+            _park(f"similarity:{check_id}"), name=f"similarity:{check_id}"
+        ),
+    }
+    await asyncio.sleep(0)
+
+    observed_locks: list[tuple[str, str]] = []
+    observed_idle_in_tx: list[int] = []
+    observed_counts_during_purge: dict[str, int] = {}
+    observed_user_count_during_purge: list[int] = []
+
+    class _InspectingMemory:
+        async def purge_user_data(self, target_user_id: str) -> dict[str, int]:
+            assert target_user_id == str(user_id)
+            async with admin() as session:
+                lock_rows = (
+                    await session.execute(
+                        text(
+                            "SELECT c.relname, l.mode "
+                            "FROM pg_locks l "
+                            "JOIN pg_class c ON c.oid = l.relation "
+                            "JOIN pg_stat_activity a ON a.pid = l.pid "
+                            "WHERE a.usename = 'cerebro_app' "
+                            "AND c.relname IN ('users', 'uploaded_documents', "
+                            "'document_critiques', 'critique_findings', "
+                            "'similarity_checks', 'document_revisions', 'revision_items')"
+                        )
+                    )
+                ).all()
+                observed_locks.extend((r[0], r[1]) for r in lock_rows)
+                idle_in_tx = int(
+                    await session.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_stat_activity "
+                            "WHERE usename = 'cerebro_app' "
+                            "AND state = 'idle in transaction'"
+                        )
+                    )
+                    or 0
+                )
+                observed_idle_in_tx.append(idle_in_tx)
+                user_count = int(
+                    await session.scalar(
+                        text("SELECT count(*) FROM users WHERE id = :u"),
+                        {"u": user_id},
+                    )
+                    or 0
+                )
+                observed_user_count_during_purge.append(user_count)
+            observed_counts_during_purge.update(
+                await _admin_counts(admin, doc_id, org_id)
+            )
+            return {"working_memory": 1}
+
+    class _Jwt:
+        async def revoke_all_user_tokens(self, target_user_id: str) -> int:
+            assert target_user_id == str(user_id)
+            return 1
+
+    # Raw cerebro_app session with NO tenant context pre-set.
+    async with app() as db:
+        body = await delete_user_gdpr(
+            user_id,
+            db=db,
+            memory_system=_InspectingMemory(),  # type: ignore[arg-type]
+            audit_logger=None,
+            current_user=SimpleNamespace(id=user_id, is_superuser=False),  # type: ignore[arg-type]
+            jwt_service=_Jwt(),  # type: ignore[arg-type]
+            document_jobs=jobs,
+        )
+
+    assert observed_locks == []
+    assert observed_idle_in_tx == [0]
+    assert observed_user_count_during_purge == [0]
+    assert all(v == 0 for v in observed_counts_during_purge.values())
+    assert set(cancelled_tasks) == {
+        f"critique:{critique_id}",
+        f"revision:{critique_id}:{revision_id}",
+        f"similarity:{check_id}",
+    }
+    assert body["memory_purged"] is True
+    assert body["deleted"]["uploaded_documents"] == 1
+    assert body["deleted"]["users"] == 1
+    assert body["deleted"]["memory"] == {"working_memory": 1}
+    # Bystander in another organization is completely untouched.
+    assert (await _admin_counts(admin, other_doc, other_org))["documents"] == 1
+    async with tenant_session(app, other_org) as session:
+        assert (
+            await UploadedDocumentRepository(session, _cipher()).get_meta(
+                other_doc, organization_id=other_org, user_id=other_user
+            )
+            is not None
+        )

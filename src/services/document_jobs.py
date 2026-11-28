@@ -15,7 +15,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol, TypeVar
+from typing import Any, Protocol, TypeVar, cast, overload
 
 from sqlalchemy import Table, delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -37,6 +37,7 @@ __all__ = [
     "MODEL_JOB_KINDS",
     "RUN_JOB_REASONS",
     "STALE_GRACE_S",
+    "DependentPersist",
     "JobLimits",
     "Outcome",
     "QuotaExceeded",
@@ -58,8 +59,19 @@ MODEL_JOB_KINDS = ("critique", "revision")
 _WINDOW = timedelta(hours=24)
 
 _T = TypeVar("_T")
+_T_contra = TypeVar("_T_contra", contravariant=True)
 SessionFactory = Callable[[], Any]
 Outcome = tuple[str, Mapping[str, Any]]
+
+
+class DependentPersist(Protocol[_T_contra]):
+    def __call__(
+        self,
+        session: AsyncSession,
+        result: _T_contra,
+        *,
+        live_dependents: set[uuid.UUID] | None = None,
+    ) -> Awaitable[Outcome]: ...
 
 
 @dataclass(frozen=True)
@@ -341,7 +353,7 @@ async def _start(job: _Job) -> bool:
 async def _finish(
     job: _Job,
     result: Any,
-    persist: Callable[[AsyncSession, Any], Awaitable[Outcome]],
+    persist: Callable[[AsyncSession, Any], Awaitable[Outcome]] | DependentPersist[Any],
     *,
     dependent_document_ids: Callable[[Any], Sequence[uuid.UUID]] | None = None,
     on_parent_locked: AsyncHook | None = None,
@@ -350,9 +362,10 @@ async def _finish(
     table = job.table
     async with tenant_session(job.session_factory, job.organization_id) as session:
         expected_generation: int | None = None
+        live_dependents: set[uuid.UUID] | None = None
         if job.document_id is not None and job.user_id is not None:
             deps = dependent_document_ids(result) if dependent_document_ids else ()
-            ok, expected_generation, _ = await lock_and_verify_for_commit(
+            ok, expected_generation, live_dependents = await lock_and_verify_for_commit(
                 session,
                 table=table,
                 job_id=job.id,
@@ -377,7 +390,13 @@ async def _finish(
             if locked is None:
                 return
         try:
-            final, fields = await persist(session, result)
+            if dependent_document_ids is not None and live_dependents is not None:
+                dependent_persist = cast(DependentPersist[Any], persist)
+                final, fields = await dependent_persist(
+                    session, result, live_dependents=live_dependents
+                )
+            else:
+                final, fields = await persist(session, result)
             if not await transition(
                 session,
                 table,
@@ -404,6 +423,7 @@ async def _finish(
             await _fail(job, expected="running", reason="internal_error")
 
 
+@overload
 async def run_job(
     *,
     table: Table,
@@ -415,6 +435,45 @@ async def run_job(
     semaphore: asyncio.Semaphore,
     work: Callable[[], Awaitable[_T]],
     persist: Callable[[AsyncSession, _T], Awaitable[Outcome]],
+    document_id: uuid.UUID | None = None,
+    user_id: uuid.UUID | None = None,
+    dependent_document_ids: None = None,
+    on_parent_locked: AsyncHook | None = None,
+    missing_parent_reason: str = "interrupted",
+) -> None: ...
+
+
+@overload
+async def run_job(
+    *,
+    table: Table,
+    job_id: uuid.UUID,
+    organization_id: uuid.UUID,
+    created_at: datetime,
+    deadline_s: float,
+    session_factory: SessionFactory,
+    semaphore: asyncio.Semaphore,
+    work: Callable[[], Awaitable[_T]],
+    persist: DependentPersist[_T],
+    document_id: uuid.UUID | None = None,
+    user_id: uuid.UUID | None = None,
+    dependent_document_ids: Callable[[_T], Sequence[uuid.UUID]],
+    on_parent_locked: AsyncHook | None = None,
+    missing_parent_reason: str = "interrupted",
+) -> None: ...
+
+
+async def run_job(
+    *,
+    table: Table,
+    job_id: uuid.UUID,
+    organization_id: uuid.UUID,
+    created_at: datetime,
+    deadline_s: float,
+    session_factory: SessionFactory,
+    semaphore: asyncio.Semaphore,
+    work: Callable[[], Awaitable[_T]],
+    persist: Callable[[AsyncSession, _T], Awaitable[Outcome]] | DependentPersist[_T],
     document_id: uuid.UUID | None = None,
     user_id: uuid.UUID | None = None,
     dependent_document_ids: Callable[[_T], Sequence[uuid.UUID]] | None = None,

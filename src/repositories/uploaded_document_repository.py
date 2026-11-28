@@ -30,7 +30,11 @@ from src.repositories.tenant_scope import (
     normalize_organization_id,
     scope_to_owner,
 )
-from src.services.document_fence import AsyncHook, fence_and_delete_documents
+from src.services.document_fence import (
+    AsyncHook,
+    fence_and_delete_documents,
+    fence_and_delete_documents_with_prefixes,
+)
 
 MAX_LIST = 50
 _BODY_COLUMNS = (defer(UploadedDocument.text_enc), defer(UploadedDocument.pages))
@@ -203,14 +207,14 @@ class UploadedDocumentRepository:
                 continue
         return metas
 
-    async def delete(
+    async def delete_with_job_prefixes(
         self,
         document_id: uuid.UUID,
         *,
         organization_id: uuid.UUID,
         user_id: uuid.UUID,
         on_fenced: AsyncHook | None = None,
-    ) -> bool:
+    ) -> tuple[bool, tuple[str, ...]]:
         row_id = (
             await self._session.execute(
                 self._owned(
@@ -226,14 +230,30 @@ class UploadedDocumentRepository:
             )
         ).scalar_one_or_none()
         if row_id is None:
-            return False
-        deleted = await fence_and_delete_documents(
+            return False, ()
+        deleted, prefixes = await fence_and_delete_documents_with_prefixes(
             self._session,
             [row_id],
             cascade_only=False,
             on_fenced=on_fenced,
         )
-        return deleted > 0
+        return deleted > 0, prefixes
+
+    async def delete(
+        self,
+        document_id: uuid.UUID,
+        *,
+        organization_id: uuid.UUID,
+        user_id: uuid.UUID,
+        on_fenced: AsyncHook | None = None,
+    ) -> bool:
+        deleted, _ = await self.delete_with_job_prefixes(
+            document_id,
+            organization_id=organization_id,
+            user_id=user_id,
+            on_fenced=on_fenced,
+        )
+        return deleted
 
     async def purge_expired(
         self, now: datetime, *, on_fenced: AsyncHook | None = None

@@ -38,6 +38,7 @@ from src.repositories.critique_repository import CritiqueRepository
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 from src.services import revision_service as service
 from src.services.revision.apply import apply_edits
+from src.services.revision.core import CONCURRENT_WINDOWS
 from src.services.revision.guards import Edit
 from tests.test_critiques_api import make_check as _make_check
 
@@ -721,11 +722,46 @@ async def test_downloads_of_an_unfinished_revision_are_409(
     response = await start(client, critique_id)
     revision_id = response.json()["id"]
     for suffix in ("tracked", "revised"):
-        assert (
-            await client.get(f"/api/v1/revisions/{revision_id}/{suffix}")
-        ).status_code == 409
+        r = await client.get(f"/api/v1/revisions/{revision_id}/{suffix}")
+        assert r.status_code == 409
+        assert r.headers["cache-control"] == "no-store"
     generator.gate.set()
     await drain()
+
+
+async def test_delete_and_error_responses_carry_no_store_cache_control(
+    client: httpx.AsyncClient,
+    factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    critique_id = await make_critique(factory, await make_document(factory))
+    missing_id = uuid.uuid4()
+
+    mismatch = await start(client, critique_id, model_id="wrong")
+    assert mismatch.status_code == 409
+    assert mismatch.headers["cache-control"] == "no-store"
+
+    unacked = await start(client, critique_id, acknowledged=False)
+    assert unacked.status_code == 422
+    assert unacked.headers["cache-control"] == "no-store"
+
+    missing_get = await client.get(f"/api/v1/revisions/{missing_id}")
+    assert missing_get.status_code == 404
+    assert missing_get.headers["cache-control"] == "no-store"
+
+    missing_del = await client.delete(f"/api/v1/revisions/{missing_id}")
+    assert missing_del.status_code == 404
+    assert missing_del.headers["cache-control"] == "no-store"
+
+    revision_id = await run_to_end(client, critique_id)
+    deleted = await client.delete(f"/api/v1/revisions/{revision_id}")
+    assert deleted.status_code == 204
+    assert deleted.headers["cache-control"] == "no-store"
+
+    monkeypatch.setattr(settings, "DOCUMENT_REVISION_ENABLED", False)
+    disabled = await client.get(f"/api/v1/revisions/{missing_id}")
+    assert disabled.status_code == 404
+    assert disabled.headers["cache-control"] == "no-store"
 
 
 # ---- tenant isolation ------------------------------------------------------------------
@@ -1027,12 +1063,12 @@ async def test_a_fixed_text_flag_is_not_labelled_as_written_by_the_model(
     assert any("written by the model" in ln for ln in tracked.splitlines())
 
 
-async def _wait_for_a_prompt(generator: Stub) -> None:
+async def _wait_for_a_prompt(generator: Stub, expected: int = 1) -> None:
     for _ in range(200):
-        if generator.prompts:
+        if len(generator.prompts) >= expected:
             return
         await asyncio.sleep(0.01)
-    raise AssertionError("no model call was made")
+    raise AssertionError(f"expected at least {expected} model call(s)")
 
 
 async def test_deleting_the_critique_stops_a_running_revision_of_it(
@@ -1045,7 +1081,7 @@ async def test_deleting_the_critique_stops_a_running_revision_of_it(
     generator.gate.clear()
     critique_id = await make_critique(factory, await make_document(factory))
     await start(client, critique_id)
-    await _wait_for_a_prompt(generator)
+    await _wait_for_a_prompt(generator, CONCURRENT_WINDOWS)
     before = len(generator.prompts)
     assert (await client.delete(f"/api/v1/critiques/{critique_id}")).status_code == 204
     generator.gate.set()
@@ -1062,7 +1098,7 @@ async def test_deleting_a_running_revision_sends_no_further_calls(
     generator.gate.clear()
     critique_id = await make_critique(factory, await make_document(factory))
     revision_id = (await start(client, critique_id)).json()["id"]
-    await _wait_for_a_prompt(generator)
+    await _wait_for_a_prompt(generator, CONCURRENT_WINDOWS)
     before = len(generator.prompts)
     assert (await client.delete(f"/api/v1/revisions/{revision_id}")).status_code == 204
     generator.gate.set()
@@ -1339,7 +1375,7 @@ async def test_deleting_the_document_stops_its_running_revision(
     document_id = await make_document(factory)
     critique_id = await make_critique(factory, document_id)
     await start(client, critique_id)
-    await _wait_for_a_prompt(generator)
+    await _wait_for_a_prompt(generator, CONCURRENT_WINDOWS)
     before = len(generator.prompts)
     assert (await client.delete(f"/api/v1/documents/{document_id}")).status_code == 204
     generator.gate.set()

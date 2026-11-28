@@ -438,8 +438,14 @@ class RevisionRepository:
         if critique_id is None:
             return False
         document_id = await self._session.scalar(
-            select(DocumentCritique.document_id).where(
-                DocumentCritique.id == critique_id
+            scope_to_owner(
+                select(DocumentCritique.document_id).where(
+                    DocumentCritique.id == critique_id
+                ),
+                org_column=DocumentCritique.organization_id,
+                user_column=DocumentCritique.user_id,
+                organization_id=organization_id,
+                user_id=user_id,
             )
         )
         if document_id is not None:

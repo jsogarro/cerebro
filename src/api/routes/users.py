@@ -20,17 +20,19 @@ from src.auth.jwt_service import JWTService, JWTServiceUnavailableError
 from src.middleware.auth_middleware import get_current_active_user, get_jwt_service
 from src.middleware.tenant_context import set_postgres_tenant_context
 from src.models.db.audit_log import AuditEventType
-from src.models.db.document_critique import DocumentCritique
 from src.models.db.generated_report import GeneratedReport
 from src.models.db.research_project import ResearchProject
 from src.models.db.research_result import ResearchResult
 from src.models.db.session import SessionDep
-from src.models.db.similarity_check import EgressEvent, SimilarityCheck
+from src.models.db.similarity_check import EgressEvent
 from src.models.db.uploaded_document import UploadedDocument, UsageLedger
 from src.models.db.user import User
 from src.models.db.workflow_checkpoint import WorkflowCheckpoint
 from src.security.audit_logger import AuditLogger, AuditPersistenceError
-from src.services.document_fence import AsyncHook, fence_and_delete_documents
+from src.services.document_fence import (
+    AsyncHook,
+    fence_and_delete_documents_with_prefixes,
+)
 from src.services.document_jobs import cancel_all
 
 logger = logging.getLogger(__name__)
@@ -82,33 +84,9 @@ async def erase_user_documents(
     )
     if not doc_ids:
         return 0, ()
-    critique_ids = list(
-        (
-            await db.scalars(
-                select(DocumentCritique.id).where(
-                    DocumentCritique.document_id.in_(doc_ids)
-                )
-            )
-        ).all()
-    )
-    check_ids = list(
-        (
-            await db.scalars(
-                select(SimilarityCheck.id).where(
-                    SimilarityCheck.document_id.in_(doc_ids)
-                )
-            )
-        ).all()
-    )
-    task_prefixes = (
-        *(f"critique:{i}" for i in critique_ids),
-        *(f"revision:{i}:" for i in critique_ids),
-        *(f"similarity:{i}" for i in check_ids),
-    )
-    deleted = await fence_and_delete_documents(
+    return await fence_and_delete_documents_with_prefixes(
         db, doc_ids, cascade_only=False, on_fenced=on_fenced
     )
-    return deleted, task_prefixes
 
 
 # Stores that hold the user's identifier but are not touched by this route.
@@ -192,8 +170,9 @@ async def delete_user_gdpr(
     )
     user_result = await db.execute(delete(User).where(User.id == user_id))
 
-    # Commit database erasure first so FORCE RLS tenant scoping is durable before
-    # touching external memory stores (Redis, Qdrant, procedural JSON).
+    # Commit database erasure first so FORCE RLS tenant scoping is durable,
+    # no PostgreSQL FOR UPDATE row lock is held across external memory/audit I/O,
+    # and external failures never roll back a committed erasure.
     await db.commit()
     if task_prefixes and isinstance(document_jobs, set):
         running = {
@@ -231,6 +210,9 @@ async def delete_user_gdpr(
                 user_id_text,
                 sorted(failed_stores),
             )
+        except Exception:
+            logger.exception("Memory tier purge failed after DB erasure")
+            failed_stores = {"memory": "erasure_failed"}
 
     audit_recorded = False
     if audit_logger is not None:

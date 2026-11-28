@@ -606,6 +606,104 @@ async def test_the_purge_deletes_expired_uploads_and_egress_rows_across_tenants(
     await admin.dispose()
 
 
+async def test_maintenance_role_update_on_uploaded_documents_is_column_and_expiry_scoped(
+    maint_engine: AsyncEngine, seeded: str
+) -> None:
+    """``cerebro_maint`` may only UPDATE ``deletion_generation`` on expired rows."""
+    expired_id, live_id = uuid.uuid4(), uuid.uuid4()
+    admin = admin_engine(seeded)
+    async with admin.begin() as connection:
+        user_id = await connection.scalar(
+            text(
+                "SELECT user_id FROM uploaded_documents WHERE organization_id = :o LIMIT 1"
+            ),
+            {"o": ORG_A},
+        )
+        assert user_id is not None
+        await connection.execute(
+            text(
+                "INSERT INTO uploaded_documents (id, organization_id, user_id, "
+                "filename_enc, media_type, source_sha256, text_sha256, char_count, "
+                "pages, extractor_version, invisible_chars_removed, text_enc, "
+                "declared_authors_enc, expires_at) VALUES "
+                "(:exp_id, :o, :u, 'f', 'pdf', 's', 't', 5, '[]', 'v', 0, 'x', 'y', "
+                "now() - interval '1 hour'), "
+                "(:live_id, :o, :u, 'f', 'pdf', 's', 't', 5, '[]', 'v', 0, 'x', 'y', "
+                "now() + interval '1 hour')"
+            ),
+            {"exp_id": expired_id, "live_id": live_id, "o": ORG_A, "u": user_id},
+        )
+    try:
+        # Column-level privilege checks: non-deletion_generation columns must fail.
+        for stmt, params in (
+            (
+                "UPDATE uploaded_documents SET filename_enc = 'tampered' WHERE id = :id",
+                {"id": expired_id},
+            ),
+            (
+                "UPDATE uploaded_documents SET expires_at = now() - interval '2 days' "
+                "WHERE id = :id",
+                {"id": expired_id},
+            ),
+            (
+                "UPDATE uploaded_documents SET text_sha256 = 'tampered' WHERE id = :id",
+                {"id": expired_id},
+            ),
+            (
+                "UPDATE uploaded_documents SET organization_id = :b WHERE id = :id",
+                {"id": expired_id, "b": ORG_B},
+            ),
+        ):
+            async with maint_engine.begin() as connection:
+                with pytest.raises(DBAPIError, match="permission denied"):
+                    await connection.execute(text(stmt), params)
+
+        # RLS policy check: updating deletion_generation on a live row affects 0 rows.
+        async with maint_engine.begin() as connection:
+            live_result = await connection.execute(
+                text(
+                    "UPDATE uploaded_documents "
+                    "SET deletion_generation = deletion_generation + 1 "
+                    "WHERE id = :id"
+                ),
+                {"id": live_id},
+            )
+            assert live_result.rowcount == 0
+
+            # Positive control: expired row is visible and updatable on deletion_generation.
+            expired_result = await connection.execute(
+                text(
+                    "UPDATE uploaded_documents "
+                    "SET deletion_generation = deletion_generation + 1 "
+                    "WHERE id = :id"
+                ),
+                {"id": expired_id},
+            )
+            assert expired_result.rowcount == 1
+
+        async with admin.connect() as connection:
+            live_gen = await connection.scalar(
+                text(
+                    "SELECT deletion_generation FROM uploaded_documents WHERE id = :id"
+                ),
+                {"id": live_id},
+            )
+            expired_gen = await connection.scalar(
+                text(
+                    "SELECT deletion_generation FROM uploaded_documents WHERE id = :id"
+                ),
+                {"id": expired_id},
+            )
+        assert (live_gen, expired_gen) == (0, 1)
+    finally:
+        async with admin.begin() as connection:
+            await connection.execute(
+                text("DELETE FROM uploaded_documents WHERE id IN (:a, :b)"),
+                {"a": expired_id, "b": live_id},
+            )
+        await admin.dispose()
+
+
 async def test_tenant_session_scopes_every_transaction_it_opens(
     app_engine: AsyncEngine,
 ) -> None:

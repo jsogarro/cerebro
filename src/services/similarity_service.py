@@ -38,7 +38,12 @@ from src.repositories.similarity_repository import (
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 from src.services import scholarly_retrieval
 from src.services.document_fence import is_fence_intact
-from src.services.document_jobs import JobLimits, Outcome, SessionFactory
+from src.services.document_jobs import (
+    DependentPersist,
+    JobLimits,
+    Outcome,
+    SessionFactory,
+)
 from src.services.scholarly_retrieval import (
     EgressEvent,
     RealTime,
@@ -587,12 +592,19 @@ def dependent_documents(result: RunResult) -> tuple[uuid.UUID, ...]:
 
 def make_persist(
     *, check_id: uuid.UUID, organization_id: uuid.UUID, user_id: uuid.UUID
-) -> Callable[[AsyncSession, RunResult], Awaitable[Outcome]]:
-    async def persist(session: AsyncSession, result: RunResult) -> Outcome:
+) -> DependentPersist[RunResult]:
+    async def persist(
+        session: AsyncSession,
+        result: RunResult,
+        *,
+        live_dependents: set[uuid.UUID] | None = None,
+    ) -> Outcome:
         wanted = {m.source_document_id for m in result.matches if m.source_document_id}
-        now = datetime.now(UTC)
-        live = set(
-            (
+        if live_dependents is not None:
+            live = live_dependents
+        elif wanted:
+            now = datetime.now(UTC)
+            live = set(
                 await session.scalars(
                     select(UploadedDocument.id).where(
                         UploadedDocument.id.in_(wanted),
@@ -602,9 +614,8 @@ def make_persist(
                     )
                 )
             )
-            if wanted
-            else ()
-        )
+        else:
+            live = set()
         gone = wanted - live
         kept = [m for m in result.matches if m.source_document_id not in gone]
         coverage, status = result.coverage, result.status

@@ -10,7 +10,7 @@ import uuid
 from collections.abc import Callable
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +21,7 @@ from src.api.routes.critiques import (
     _cipher,
     _completed_check,
     _error,
+    _missing,
     _owned_document,
     _queue_slot,
     _terms_verified,
@@ -171,7 +172,7 @@ async def _enabled(
 ) -> None:
     """Runs after authentication and before the body is parsed, so a dark feature is a 404."""
     if not settings.DOCUMENT_REVISION_ENABLED:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        raise _missing()
     response.headers["Cache-Control"] = NO_STORE
 
 
@@ -187,7 +188,7 @@ async def _owned_revision(
         revision_id, organization_id=ids.organization_id, user_id=ids.user_id
     )
     if view is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        raise _missing()
     # A revision is readable only while its document is: an expired one reads as missing.
     await _owned_document(session, view.document_id, ids)
     return view
@@ -239,7 +240,7 @@ async def start_revision(
         critique_id, organization_id=ids.organization_id, user_id=ids.user_id
     )
     if critique is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        raise _missing()
     document = await _owned_document(session, critique.document_id, ids)
     if critique.status not in ("succeeded", "partial"):
         raise _error(status.HTTP_409_CONFLICT, "critique_not_finished")
@@ -290,7 +291,7 @@ async def start_revision(
         except IntegrityError:
             # The critique or the check was deleted after validation; the ledger row
             # rolls back with this request, so nothing is reserved.
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND) from None
+            raise _missing() from None
         revision_id, created_at = row.id, row.created_at
 
         def schedule() -> None:
@@ -339,7 +340,7 @@ async def list_revisions(
         critique_id, organization_id=ids.organization_id, user_id=ids.user_id
     )
     if critique is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        raise _missing()
     await _owned_document(session, critique.document_id, ids)
     rows = await _repository(session).list_for_critique(
         critique_id,
@@ -406,7 +407,7 @@ async def _download(
         view.document_id, organization_id=ids.organization_id, user_id=ids.user_id
     )
     if document is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        raise _missing()
     body = await asyncio.to_thread(render, document.text, _as_result(view))
     return Response(
         body,
@@ -454,7 +455,7 @@ async def delete_revision(
     if not await _repository(session).delete(
         revision_id, organization_id=ids.organization_id, user_id=ids.user_id
     ):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        raise _missing()
     await session.commit()
     # Stop the model calls too; the quota stays spent.
     running = {
@@ -464,4 +465,6 @@ async def delete_revision(
         and task.get_name().startswith("revision:")
     }
     await cancel_all(running)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return Response(
+        status_code=status.HTTP_204_NO_CONTENT, headers={"Cache-Control": NO_STORE}
+    )

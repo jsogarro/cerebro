@@ -10,7 +10,6 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -18,15 +17,12 @@ from starlette.types import Message
 
 from src.core.config import settings
 from src.middleware.tenant_context import (
-    OwnerIds,
     TenantContext,
     get_tenant_context,
     owner_ids,
     set_postgres_tenant_context,
 )
-from src.models.db.document_critique import DocumentCritique
 from src.models.db.session import SessionDep
-from src.models.db.similarity_check import SimilarityCheck
 from src.repositories.uploaded_document_repository import (
     DocumentMeta,
     UploadedDocumentRepository,
@@ -249,8 +245,9 @@ async def delete_document(
     tenant: TenantContext = Depends(get_tenant_context),
 ) -> Response:
     ids = owner_ids(tenant)
-    names = await _job_task_names(session, document_id, ids)
-    deleted = await UploadedDocumentRepository(session, None).delete(
+    deleted, names = await UploadedDocumentRepository(
+        session, None
+    ).delete_with_job_prefixes(
         document_id, organization_id=ids.organization_id, user_id=ids.user_id
     )
     if not deleted:
@@ -265,32 +262,3 @@ async def delete_document(
     }
     await cancel_all(running)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-
-async def _job_task_names(
-    session: AsyncSession, document_id: uuid.UUID, ids: OwnerIds
-) -> tuple[str, ...]:
-    """Name prefixes of every background job that reads this document."""
-    critiques = (
-        await session.scalars(
-            select(DocumentCritique.id).where(
-                DocumentCritique.document_id == document_id,
-                DocumentCritique.organization_id == ids.organization_id,
-                DocumentCritique.user_id == ids.user_id,
-            )
-        )
-    ).all()
-    checks = (
-        await session.scalars(
-            select(SimilarityCheck.id).where(
-                SimilarityCheck.document_id == document_id,
-                SimilarityCheck.organization_id == ids.organization_id,
-                SimilarityCheck.user_id == ids.user_id,
-            )
-        )
-    ).all()
-    return (
-        *(f"critique:{i}" for i in critiques),
-        *(f"revision:{i}:" for i in critiques),
-        *(f"similarity:{i}" for i in checks),
-    )
