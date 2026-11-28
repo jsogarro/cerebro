@@ -55,3 +55,53 @@ def test_listing_omits_disabled_entries(monkeypatch):
         for w in _client().get("/api/v1/workflows").json()["workflows"]
     ]
     assert versions == ["1"]
+
+
+def test_get_single_workflow_returns_enabled_entry():
+    response = _client().get(f"/api/v1/workflows/{DEFAULT_RESEARCH_WORKFLOW_ID}")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["workflow_id"] == DEFAULT_RESEARCH_WORKFLOW_ID
+    assert body["workflow_version"] == "1"
+    assert body["supports_dry_run"] is True
+
+
+def test_get_single_workflow_returns_404_for_unknown_or_disabled(monkeypatch):
+    from src.api.services.workflow_catalog import (
+        ExecutableWorkflowCatalog,
+        default_workflow_entries,
+    )
+    from src.core.kernel.component_keys import AGENT_KEYS
+
+    assert _client().get("/api/v1/workflows/does.not.exist").status_code == 404
+
+    (entry,) = default_workflow_entries()
+    disabled = entry.model_copy(
+        update={
+            "enabled": False,
+            "workflow": entry.workflow.model_copy(update={"workflow_version": "2"}),
+        }
+    )
+    catalog = ExecutableWorkflowCatalog(
+        [entry, disabled], registered_workers=tuple(AGENT_KEYS)
+    )
+    monkeypatch.setattr(workflows, "get_workflow_catalog", lambda: catalog)
+
+    assert (
+        _client()
+        .get(f"/api/v1/workflows/{DEFAULT_RESEARCH_WORKFLOW_ID}?workflow_version=2")
+        .status_code
+        == 404
+    )
+    assert (
+        _client()
+        .get(f"/api/v1/workflows/{DEFAULT_RESEARCH_WORKFLOW_ID}?workflow_version=1")
+        .status_code
+        == 200
+    )
+
+
+def test_get_single_workflow_requires_authentication():
+    assert _client(authenticated=False).get(
+        f"/api/v1/workflows/{DEFAULT_RESEARCH_WORKFLOW_ID}"
+    ).status_code in (401, 403)

@@ -679,3 +679,293 @@ async def test_revoked_operator_authority_with_admitted_run_snapshot_never_reviv
         assert (ORG_A, "pg-auth-revoke-snap", "1") not in resolver._bindings
     finally:
         await service.close()
+
+
+# ---------------------------------------------------------------------------
+# P02-C Real-Postgres HTTP Integration Tests (FORCE RLS under cerebro_app)
+# ---------------------------------------------------------------------------
+
+
+def _build_pg_http_app(
+    launch_service: WorkflowLaunchService,
+    exec_service: DirectExecutionService,
+    app_factory: Factory,
+    *,
+    tenant_holder: dict[str, TenantContext],
+) -> Any:
+    from collections.abc import AsyncIterator
+
+    from fastapi import FastAPI, HTTPException
+    from fastapi.exceptions import RequestValidationError
+
+    from src.api.middleware.error_envelope import (
+        http_exception_handler,
+        validation_exception_handler,
+    )
+    from src.api.routes import query_api, research, workflows
+    from src.api.services.direct_execution_service import (
+        get_application_direct_execution_service,
+    )
+    from src.api.services.research_kernel import (
+        compose_application_research_kernel,
+        get_application_research_kernel,
+    )
+    from src.api.services.workflow_launch_service import (
+        get_optional_workflow_launch_service,
+    )
+    from src.middleware.tenant_context import get_tenant_context
+    from tests.fixtures.authenticated_caller import allow_authenticated
+
+    pg_app = FastAPI()
+    pg_app.add_exception_handler(HTTPException, http_exception_handler)  # type: ignore[arg-type]
+    pg_app.add_exception_handler(RequestValidationError, validation_exception_handler)  # type: ignore[arg-type]
+    pg_app.include_router(query_api.router)
+    pg_app.include_router(research.router, prefix="/api/v1")
+    pg_app.include_router(workflows.router, prefix="/api/v1")
+    allow_authenticated(pg_app)
+
+    pg_app.state.workflow_launch_service = launch_service
+    pg_app.state.direct_execution_service = exec_service
+
+    async def _scoped_repo() -> AsyncIterator[ResearchRepository]:
+        org_id = tenant_holder["ctx"].organization_id
+        async with tenant_session(app_factory, org_id) as session:
+            try:
+                yield ResearchRepository(session)
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    pg_app.dependency_overrides[get_tenant_context] = lambda: tenant_holder["ctx"]
+    pg_app.dependency_overrides[get_application_direct_execution_service] = lambda: (
+        exec_service
+    )
+    pg_app.dependency_overrides[get_application_research_kernel] = lambda: (
+        compose_application_research_kernel(exec_service)
+    )
+    pg_app.dependency_overrides[get_optional_workflow_launch_service] = lambda: (
+        launch_service
+    )
+    pg_app.dependency_overrides[research.get_research_repo] = _scoped_repo
+    return pg_app
+
+
+async def _seed_pg_users(admin: Factory) -> None:
+    async with admin() as session:
+        for uid, email, uname, org in [
+            (USER_A, "pg_a@example.com", "pg_user_a", ORG_A),
+            (USER_B, "pg_b@example.com", "pg_user_b", ORG_B),
+        ]:
+            existing = await session.get(User, uuid.UUID(uid))
+            if existing is None:
+                session.add(
+                    User(
+                        id=uuid.UUID(uid),
+                        email=email,
+                        username=uname,
+                        hashed_password="x",
+                        organization_id=uuid.UUID(org),
+                    )
+                )
+        await session.commit()
+
+
+async def test_http_clean_db_reference_free_launch_and_idempotency_on_postgres(
+    app: Factory, maint: Factory, admin: Factory
+) -> None:
+    import httpx
+
+    await _seed_pg_users(admin)
+    launch_service, exec_service, bridge = _stack(app, maint)
+    holder = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    http_app = _build_pg_http_app(
+        launch_service, exec_service, app, tenant_holder=holder
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=http_app),
+            base_url="http://testserver",
+        ) as client:
+            # Missing Idempotency-Key -> 400
+            r_no_key = await client.post(
+                "/api/v1/query/research",
+                json={"query": "What is photosynthesis?"},
+            )
+            assert r_no_key.status_code == 400
+            assert r_no_key.json()["error"]["code"] == "IDEMPOTENCY_KEY_REQUIRED"
+
+            # Clean DB reference-free HTTP launch with spoofed body user_id
+            r1 = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "pg-http-q-1"},
+                json={
+                    "query": "What is photosynthesis?",
+                    "user_id": USER_B,
+                    "dry_run": True,
+                },
+            )
+            assert r1.status_code == 200, r1.text
+            run_id = r1.json()["run_id"]
+            assert run_id
+            assert (
+                await _wait_run_terminal(app, run_id, ORG_A)
+                == RunStatus.SUCCEEDED.value
+            )
+
+            # Replay returns same handle without second dispatch
+            r2 = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "pg-http-q-1"},
+                json={"query": "What is photosynthesis?", "dry_run": True},
+            )
+            assert r2.status_code == 200
+            assert r2.json()["run_id"] == run_id
+            assert r2.json()["replayed"] is True
+            assert bridge.admit_calls == 1
+
+            # Changed query -> 409 nondisclosing
+            r_conflict = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "pg-http-q-1"},
+                json={"query": "Different query", "dry_run": True},
+            )
+            assert r_conflict.status_code == 409
+            assert "photosynthesis" not in r_conflict.text.lower()
+
+            # Persisted requester is token subject USER_A, never body user_id USER_B
+            async with tenant_session(app, ORG_A) as session:
+                run_row = await RunLifecycleRepository(session).get_run(
+                    run_id, organization_id=ORG_A
+                )
+                assert run_row is not None
+                assert run_row.requested_by == USER_A
+
+            # Tenant B referencing ORG_A's run as parent -> nondisclosing 404
+            holder["ctx"] = TenantContext(user_id=USER_B, organization_id=ORG_B)
+            r_foreign = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "pg-http-foreign-p"},
+                json={"query": "What is photosynthesis?", "parent_run_id": run_id},
+            )
+            assert r_foreign.status_code == 404
+
+            # GET /api/v1/workflows/{workflow_id}
+            wf_ok = await client.get(
+                f"/api/v1/workflows/{DEFAULT_RESEARCH_WORKFLOW_ID}"
+            )
+            assert wf_ok.status_code == 200
+            assert wf_ok.json()["workflow_id"] == DEFAULT_RESEARCH_WORKFLOW_ID
+            assert (
+                await client.get("/api/v1/workflows/does.not.exist")
+            ).status_code == 404
+    finally:
+        await exec_service.close()
+
+
+async def test_http_concurrent_create_and_start_leaves_zero_orphan_projects_on_postgres(
+    app: Factory, maint: Factory, admin: Factory
+) -> None:
+    import httpx
+
+    await _seed_pg_users(admin)
+    launch_a, exec_a, _bridge_a = _stack(app, maint)
+    launch_b, exec_b, _bridge_b = _stack(app, maint)
+    holder_a = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    holder_b = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    http_app_a = _build_pg_http_app(launch_a, exec_a, app, tenant_holder=holder_a)
+    http_app_b = _build_pg_http_app(launch_b, exec_b, app, tenant_holder=holder_b)
+    payload = {
+        "title": "Concurrent Atomic Project",
+        "query": {"text": "What is photosynthesis?", "domains": ["research"]},
+        "auto_start": True,
+        "dry_run": True,
+    }
+    try:
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=http_app_a),
+                base_url="http://testserver",
+            ) as client_a,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=http_app_b),
+                base_url="http://testserver",
+            ) as client_b,
+        ):
+            resp_a, resp_b = await asyncio.gather(
+                client_a.post(
+                    "/api/v1/research/projects",
+                    headers={"Idempotency-Key": "pg-cas-race-1"},
+                    json=payload,
+                ),
+                client_b.post(
+                    "/api/v1/research/projects",
+                    headers={"Idempotency-Key": "pg-cas-race-1"},
+                    json=payload,
+                ),
+            )
+            assert resp_a.status_code == 201, resp_a.text
+            assert resp_b.status_code == 201, resp_b.text
+            body_a, body_b = resp_a.json(), resp_b.json()
+            assert body_a["id"] == body_b["id"]
+            assert body_a["metadata"]["run_id"] == body_b["metadata"]["run_id"]
+            assert {
+                body_a["metadata"].get("replayed", False),
+                body_b["metadata"].get("replayed", False),
+            } == {False, True}
+
+            run_id = body_a["metadata"]["run_id"]
+            assert (
+                await _wait_run_terminal(app, run_id, ORG_A)
+                == RunStatus.SUCCEEDED.value
+            )
+
+            # Changed payload on same key -> 409 nondisclosing
+            conflict = await client_a.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "pg-cas-race-1"},
+                json={**payload, "title": "Altered Title"},
+            )
+            assert conflict.status_code == 409
+
+            # Admission failure during create-and-start rolls back completely
+            bad = await client_a.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "pg-cas-fail-1"},
+                json={**payload, "title": "Will Rollback", "mode": "debate"},
+            )
+            assert bad.status_code == 422
+
+            # Explicit draft creates 1 DRAFT project and 0 runs
+            draft = await client_a.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "pg-draft-1"},
+                json={
+                    "title": "Explicit Draft",
+                    "query": {
+                        "text": "What is photosynthesis?",
+                        "domains": ["research"],
+                    },
+                },
+            )
+            assert draft.status_code == 201, draft.text
+            assert draft.json()["status"] == "pending"
+
+        async with admin() as session:
+            proj_count = await session.scalar(
+                text("SELECT count(*) FROM research_projects")
+            )
+            run_count = await session.scalar(text("SELECT count(*) FROM agent_runs"))
+            started_count = await session.scalar(
+                text(
+                    "SELECT count(*) FROM agent_run_events "
+                    "WHERE event_type = 'run.started'"
+                )
+            )
+            # Exactly 2 projects (1 atomic create-and-start + 1 explicit draft) and 1 run
+            assert proj_count == 2
+            assert run_count == 1
+            assert started_count == 1
+    finally:
+        await exec_a.close()
+        await exec_b.close()
