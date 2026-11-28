@@ -673,11 +673,13 @@ class MASRouter:
                     )
 
                     if shape is not None:
-                        agent_allocation = replace(
-                            agent_allocation,
-                            worker_count=len(shape.worker_types),
-                            worker_types=list(shape.worker_types),
-                        )
+                        alloc_updates: dict[str, Any] = {
+                            "worker_count": len(shape.worker_types),
+                            "worker_types": list(shape.worker_types),
+                        }
+                        if shape.supervisor_type is not None:
+                            alloc_updates["supervisor_type"] = shape.supervisor_type
+                        agent_allocation = replace(agent_allocation, **alloc_updates)
 
                     # Step 5: Calculate performance predictions
                     predictions = self._predict_performance(
@@ -1962,7 +1964,6 @@ class MASRouter:
             "content": "content",
             "analytics": "analytics",
             "finance": "finance",
-            "service": "service",
             "multimodal": "content",  # Fallback to content supervisor for multimodal
         }
 
@@ -1989,7 +1990,6 @@ class MASRouter:
             "content": "content_specialist",
             "analytics": "analytics_specialist",
             "finance": "financial_analysis",
-            "service": "service_specialist",
             "multimodal": "multimodal_specialist",
         }
 

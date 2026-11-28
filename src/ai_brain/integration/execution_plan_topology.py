@@ -658,11 +658,60 @@ class ExecutionPlanTopologyExecutor:
             if decision.supervisor_id is not None or decision.edges:
                 return "parallel topology requires no supervisor or edges"
             return None
-        if mode != CollaborationMode.HIERARCHICAL:
-            return f"collaboration mode {mode.value!r} is unsupported"
-        return self._validate_hierarchical(plan)
+        if mode == CollaborationMode.HIERARCHICAL:
+            return self._validate_hierarchical(plan)
+        if mode == CollaborationMode.DEBATE:
+            return self._validate_debate(plan)
+        return f"collaboration mode {mode.value!r} is unsupported"
+
+    def _validate_debate(self, plan: ExecutionPlan) -> str | None:
+        decision = plan.routing_decision
+        if decision.supervisor_id is None:
+            return "debate topology requires an explicit supervisor"
+        if len(decision.workers) < 3:
+            return "debate topology requires at least three workers"
+        dag_error = self._validate_rooted_dag(
+            plan,
+            allowed_relations={"delegates", "depends_on", "critiques", "adjudicates"},
+            label="debate",
+        )
+        if dag_error is not None:
+            return dag_error
+        worker_ids = {str(worker.worker_id) for worker in decision.workers}
+        worker_edges = [
+            edge
+            for edge in decision.edges
+            if str(edge.source_node_id) in worker_ids
+            and str(edge.target_node_id) in worker_ids
+        ]
+        if not any(
+            edge.relation in {"critiques", "depends_on"} for edge in worker_edges
+        ):
+            return "debate topology requires at least one critique edge between workers"
+        parents_by_worker: dict[str, set[str]] = {w: set() for w in worker_ids}
+        for edge in worker_edges:
+            parents_by_worker[str(edge.target_node_id)].add(str(edge.source_node_id))
+        if not any(len(parents) >= 2 for parents in parents_by_worker.values()):
+            return (
+                "debate topology requires an adjudication node combining at least two "
+                "prior worker outputs"
+            )
+        return None
 
     def _validate_hierarchical(self, plan: ExecutionPlan) -> str | None:
+        return self._validate_rooted_dag(
+            plan,
+            allowed_relations={"delegates", "depends_on"},
+            label="hierarchical",
+        )
+
+    def _validate_rooted_dag(
+        self,
+        plan: ExecutionPlan,
+        *,
+        allowed_relations: set[str],
+        label: str,
+    ) -> str | None:
         decision = plan.routing_decision
         assert decision.supervisor_id is not None
         worker_ids = {str(worker.worker_id) for worker in decision.workers}
@@ -670,13 +719,13 @@ class ExecutionPlanTopologyExecutor:
         incoming = dict.fromkeys({root, *worker_ids}, 0)
         adjacency: dict[str, set[str]] = {node: set() for node in incoming}
         for edge in decision.edges:
-            if edge.relation not in {"delegates", "depends_on"}:
+            if edge.relation not in allowed_relations:
                 return f"edge relation {edge.relation!r} is unsupported"
             source, target = str(edge.source_node_id), str(edge.target_node_id)
             adjacency[source].add(target)
             incoming[target] += 1
         if incoming[root] != 0 or any(incoming[node] == 0 for node in worker_ids):
-            return "hierarchical topology must have one supervisor root"
+            return f"{label} topology must have one supervisor root"
 
         visited: set[str] = set()
         active: set[str] = set()
@@ -694,7 +743,7 @@ class ExecutionPlanTopologyExecutor:
             return True
 
         if not visit(root) or visited != set(adjacency):
-            return "hierarchical topology must be a rooted worker DAG"
+            return f"{label} topology must be a rooted worker DAG"
         return None
 
     @staticmethod

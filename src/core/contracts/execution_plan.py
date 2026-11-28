@@ -44,7 +44,7 @@ COLLABORATION_MODE_SUPPORT: Mapping[CollaborationMode, CollaborationModeSupport]
             CollaborationMode.DIRECT: CollaborationModeSupport.IMPLEMENTED,
             CollaborationMode.PARALLEL: CollaborationModeSupport.IMPLEMENTED,
             CollaborationMode.HIERARCHICAL: CollaborationModeSupport.IMPLEMENTED,
-            CollaborationMode.DEBATE: CollaborationModeSupport.EXPLICITLY_REJECTED,
+            CollaborationMode.DEBATE: CollaborationModeSupport.IMPLEMENTED,
             CollaborationMode.ENSEMBLE: CollaborationModeSupport.EXPLICITLY_REJECTED,
         }
     )
@@ -238,6 +238,11 @@ class RoutingDecision(ContractModel):
             and self.supervisor_id is None
         ):
             raise ValueError("hierarchical requires an explicit supervisor")
+        if self.collaboration_mode == CollaborationMode.DEBATE:
+            if self.supervisor_id is None:
+                raise ValueError("debate requires an explicit supervisor")
+            if len(self.workers) < 3:
+                raise ValueError("debate requires at least three workers")
         return self
 
 

@@ -114,7 +114,7 @@ def test_compiler_creates_deterministic_frozen_plan_from_matching_proposal() -> 
 
 def test_compiler_rejects_unsupported_mode_before_dispatch() -> None:
     proposal = _Decision()
-    proposal.collaboration_mode = CollaborationMode.DEBATE
+    proposal.collaboration_mode = CollaborationMode.ENSEMBLE
 
     with pytest.raises(ValueError, match="unsupported"):
         ExecutionPlanCompiler().compile(proposal, _binding())

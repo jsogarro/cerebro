@@ -1111,26 +1111,40 @@ class WorkflowLaunchService:
             )
 
         output_schema = workflow.model_dump(mode="json")["output_schema"]
+        worker_ids = (
+            entry.worker_ids
+            if entry.worker_ids
+            else tuple(f"worker-{idx}" for idx in range(1, len(policy.worker_types) + 1))
+        )
         workers = tuple(
             WorkerAssignment(
-                worker_id=f"worker-{idx}",
+                worker_id=worker_id,
                 worker_type=worker_type,
                 objective=objective[:2000],
                 output_schema=output_schema,
                 permission_scopes=(),
                 tool_allowlist=(),
             )
-            for idx, worker_type in enumerate(policy.worker_types, start=1)
+            for worker_id, worker_type in zip(
+                worker_ids, policy.worker_types, strict=True
+            )
         )
         single_worker_mode = mode in {
             CollaborationMode.FAST_PATH,
             CollaborationMode.DIRECT,
         }
-        supervisor_id = None if single_worker_mode else f"supervisor-{entry.domains[0]}"
+        supervisor_id = (
+            None
+            if single_worker_mode
+            else (entry.supervisor_id or f"supervisor-{entry.domains[0]}")
+        )
         supervisor_type = (
             None
             if single_worker_mode
-            else getattr(proposal.agent_allocation, "supervisor_type", None)
+            else (
+                entry.supervisor_type
+                or getattr(proposal.agent_allocation, "supervisor_type", None)
+            )
         )
         provider_model_policy = ProviderModelPolicy(
             primary=ProviderModelRoute(provider=provider_name, model=model_name),
@@ -1167,11 +1181,11 @@ class WorkflowLaunchService:
             supervisor_id=supervisor_id,
             supervisor_type=supervisor_type,
             workers=workers,
-            edges=(),
+            edges=tuple(entry.edges),
             provider_model_policy=provider_model_policy,
             budget=selection.budget,
             stop_conditions=("complete",),
-            evaluator_requirements=(),
+            evaluator_requirements=tuple(entry.evaluator_requirements),
             deadline=now + timedelta(seconds=deadline_seconds),
             plan_id_factory=lambda: str(uuid.uuid4()),
             clock=self._clock,

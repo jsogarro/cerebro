@@ -56,7 +56,6 @@ DOMAIN_KEYS: dict[str, RegistryKey[str]] = {
         "general",
         "multimodal",
         "research",
-        "service",
     )
 }
 
