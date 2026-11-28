@@ -27,12 +27,16 @@ from src.models.db.document_critique import (
     CritiqueFinding,
     DocumentCritique,
 )
+from src.models.db.document_revision import DocumentRevision
 from src.models.db.job_constants import ACTIVE_STATUSES
 from src.repositories.tenant_scope import normalize_organization_id, scope_to_owner
 from src.repositories.uploaded_document_repository import UndecryptableDocumentError
+from src.services.document_fence import lock_documents
 from src.services.document_jobs import flip_if_stale, is_stale, stale_cutoff
 
 CRITIQUE_DEADLINE_S = 900
+# Defined with the revision repository's other constants would import this module back.
+REVISION_DEADLINE_S = 1_200
 MAX_LIST = 50
 _SEVERITY_RANK = {"critical": 0, "major": 1, "minor": 2}
 _SelectT = TypeVar("_SelectT", bound=Select[Any])
@@ -78,19 +82,29 @@ class CritiqueView:
 async def active_model_jobs(
     session: AsyncSession, organization_id: uuid.UUID, now: datetime
 ) -> int:
-    """Queued or running critiques of one org that are not already stale."""
-    return int(
-        await session.scalar(
-            select(func.count())
-            .select_from(DocumentCritique)
-            .where(
-                DocumentCritique.organization_id == organization_id,
-                DocumentCritique.status.in_(ACTIVE_STATUSES),
-                DocumentCritique.created_at >= stale_cutoff(now, CRITIQUE_DEADLINE_S),
-            )
+    """Queued or running critiques and revisions of one org that are not already stale.
+
+    They share the org's concurrency slots; each is stale on its own deadline.
+    """
+    critiques = await session.scalar(
+        select(func.count())
+        .select_from(DocumentCritique)
+        .where(
+            DocumentCritique.organization_id == organization_id,
+            DocumentCritique.status.in_(ACTIVE_STATUSES),
+            DocumentCritique.created_at >= stale_cutoff(now, CRITIQUE_DEADLINE_S),
         )
-        or 0
     )
+    revisions = await session.scalar(
+        select(func.count())
+        .select_from(DocumentRevision)
+        .where(
+            DocumentRevision.organization_id == organization_id,
+            DocumentRevision.status.in_(ACTIVE_STATUSES),
+            DocumentRevision.created_at >= stale_cutoff(now, REVISION_DEADLINE_S),
+        )
+    )
+    return int(critiques or 0) + int(revisions or 0)
 
 
 class CritiqueRepository:
@@ -140,6 +154,7 @@ class CritiqueRepository:
         consent_text_version: str,
         consent_text_sha256: str,
         reserved_units: int,
+        captured_deletion_generation: int = 0,
         ledger_id: uuid.UUID | None = None,
         similarity_check_id: uuid.UUID | None = None,
     ) -> DocumentCritique:
@@ -156,6 +171,7 @@ class CritiqueRepository:
             consent_text_sha256=consent_text_sha256,
             consent_recorded_at=now,
             reserved_units=reserved_units,
+            captured_deletion_generation=captured_deletion_generation,
             ledger_id=ledger_id,
             similarity_check_id=similarity_check_id,
             role_outcomes={},
@@ -319,10 +335,25 @@ class CritiqueRepository:
     async def delete(
         self, critique_id: uuid.UUID, *, organization_id: uuid.UUID, user_id: uuid.UUID
     ) -> bool:
+        document_id = await self._session.scalar(
+            self._owned(
+                select(DocumentCritique.document_id).where(
+                    DocumentCritique.id == critique_id
+                ),
+                DocumentCritique,
+                organization_id,
+                user_id,
+            )
+        )
+        if document_id is None:
+            return False
+        await lock_documents(self._session, [document_id])
         row = (
             await self._session.execute(
                 self._owned(
-                    select(DocumentCritique).where(DocumentCritique.id == critique_id),
+                    select(DocumentCritique)
+                    .where(DocumentCritique.id == critique_id)
+                    .with_for_update(),
                     DocumentCritique,
                     organization_id,
                     user_id,

@@ -41,7 +41,7 @@ The persistence layer is SQLAlchemy 2.1 over an async engine (`asyncpg` on Postg
 
 `BaseModel` also provides `is_deleted`, `soft_delete()`, `restore()` and `to_dict()`.
 
-Fifteen tables extend `Base` directly and carry their own columns:
+Seventeen tables extend `Base` directly and carry their own columns:
 
 | Table | Primary key | Append-only |
 |---|---|---|
@@ -58,6 +58,8 @@ Fifteen tables extend `Base` directly and carry their own columns:
 | `similarity_checks` | `id`, `PortableUUID` | no |
 | `similarity_matches` | `id`, `PortableUUID` | no |
 | `egress_events` | `id`, `PortableUUID` | no |
+| `document_revisions` | `id`, `PortableUUID` | no |
+| `revision_items` | `id`, `PortableUUID` | no |
 | `agent_evaluation_results` | `id`, `PortableUUID` | yes |
 | `mfa_recovery_codes` | `id`, `PortableUUID` | no |
 
@@ -67,7 +69,7 @@ The other 21 tables extend `BaseModel`, so they have soft deletion. `generated_r
 
 ## Tables
 
-The models declare 36 tables.
+The models declare 38 tables.
 
 | Table | Model class | Module | Tenant column | RLS policy | Append-only | Owner subsystem |
 |---|---|---|---|---|---|---|
@@ -102,6 +104,8 @@ The models declare 36 tables.
 | `similarity_checks` | `SimilarityCheck` | `similarity_check.py` | `organization_id`, not null | `tenant_isolation_similarity_checks` | no | similarity checks |
 | `similarity_matches` | `SimilarityMatch` | `similarity_check.py` | `organization_id`, not null | `tenant_isolation_similarity_matches` | no | similarity checks |
 | `egress_events` | `EgressEvent` | `similarity_check.py` | `organization_id`, not null | `tenant_isolation_egress_events` | no | similarity checks |
+| `document_revisions` | `DocumentRevision` | `document_revision.py` | `organization_id`, not null | `tenant_isolation_document_revisions` | no | document revision |
+| `revision_items` | `RevisionItem` | `document_revision.py` | `organization_id`, not null | `tenant_isolation_revision_items` | no | document revision |
 | `agent_evaluation_results` | `AgentEvaluationResult` | `evaluation_result.py` | `organization_id`, nullable | `tenant_isolation_agent_evaluation_results` | yes | evaluation |
 | `experiments` | `Experiment` | `experiment.py` | none | no | no | experiments (not wired) |
 | `experiment_variants` | `ExperimentVariant` | `experiment.py` | none | no | no | experiments (not wired) |
@@ -148,9 +152,9 @@ Columns: `workflow_id`, `project_id` (foreign key to `research_projects.id`), `r
 
 ## Tenancy in the data layer
 
-Twenty-three tables carry an `organization_id` column: `users`, `research_projects`, `generated_reports`, the thirteen `agent_*` run, capability, invocation, artifact, evidence, claim and execution-authority tables, and the seven document tables (`uploaded_documents`, `usage_ledger`, `document_critiques`, `critique_findings`, `similarity_checks`, `similarity_matches`, `egress_events`). `generated_reports.organization_id` and the `organization_id` of `agent_execution_authorities` and the seven document tables are not null; every other tenant column is nullable.
+Twenty-five tables carry an `organization_id` column: `users`, `research_projects`, `generated_reports`, the thirteen `agent_*` run, capability, invocation, artifact, evidence, claim and execution-authority tables, and the nine document tables (`uploaded_documents`, `usage_ledger`, `document_critiques`, `critique_findings`, `similarity_checks`, `similarity_matches`, `egress_events`, `document_revisions`, `revision_items`). `generated_reports.organization_id` and the `organization_id` of `agent_execution_authorities` and the nine document tables are not null; every other tenant column is nullable.
 
-**Row-level security.** Migrations `b7a9c2d4e8f1`, `c3f5a1d7b209`, `5d04cec6c232`, `e4b7c1a9d6f2`, `a7d2e9c4b1f8`, `b5e1c8d3a9f7` and `b8e3f1a5c7d9` enable row-level security and create a policy `tenant_isolation_<table>` on twenty-one tables. `f1c8a4d7e2b6` adds the same policy to `generated_reports`, drops the `purge_expired_*` policies, rewrites each predicate to `organization_id = NULLIF(current_setting('app.current_org_id', true), '')::uuid`, runs `FORCE ROW LEVEL SECURITY` on all twenty-two, and adds `maintenance_<command>_<table>` policies `TO cerebro_maint` on `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_run_config_snapshots`, `agent_execution_authorities` (select), `agent_run_event_outbox` (select, update), `uploaded_documents` (select, delete where expired) and `egress_events` (select, delete where older than a day); `b2d6f9a1c4e8` drops the `cerebro_maint` policies and grants on `agent_run_tasks` and `agent_task_attempts`. Policies exist on PostgreSQL only. The setting is written by `set_postgres_tenant_context` and by `tenant_session` (`src/models/db/session.py`); execution-service sessions use `tenant_session`.
+**Row-level security.** Migrations `b7a9c2d4e8f1`, `c3f5a1d7b209`, `5d04cec6c232`, `e4b7c1a9d6f2`, `a7d2e9c4b1f8`, `b5e1c8d3a9f7`, `b8e3f1a5c7d9`, `c4d7a2e9f1b6` and `d3a9c5b7e1f2` enable row-level security and create a policy `tenant_isolation_<table>` on tenant tables. `f1c8a4d7e2b6` adds the same policy to `generated_reports`, drops the `purge_expired_*` policies, rewrites each predicate to `organization_id = NULLIF(current_setting('app.current_org_id', true), '')::uuid`, runs `FORCE ROW LEVEL SECURITY` on all existing tenant tables, and adds `maintenance_<command>_<table>` policies `TO cerebro_maint` on `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_run_config_snapshots`, `agent_execution_authorities` (select), `agent_run_event_outbox` (select, update), `uploaded_documents` (select, delete where expired) and `egress_events` (select, delete where older than a day); `b2d6f9a1c4e8` drops the `cerebro_maint` policies and grants on `agent_run_tasks` and `agent_task_attempts`; `d3a9c5b7e1f2` creates `document_revisions` and `revision_items` with `NULLIF` policies and `FORCE ROW LEVEL SECURITY`; `e8f2a4c6d9b1` adds `maintenance_update_uploaded_documents` and `UPDATE (deletion_generation)` on `uploaded_documents` to `cerebro_maint`. Policies exist on PostgreSQL only. The setting is written by `set_postgres_tenant_context` and by `tenant_session` (`src/models/db/session.py`); execution-service and document-job sessions use `tenant_session`.
 
 **Repository filter.**
 
@@ -209,7 +213,7 @@ The "session only" repositories take an `AsyncSession` in the constructor and `o
 
 ## Migrations
 
-Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `b2d6f9a1c4e8`:
+Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `e8f2a4c6d9b1`:
 
 | Revision | Purpose |
 |---|---|
@@ -240,6 +244,9 @@ Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DA
 | `a9c3e5f7b1d2` | `server_default now()` on `created_at` and `updated_at` of `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_capability_grants`, `agent_capability_approvals`, `agent_artifacts` and `agent_tool_invocations`, which the ORM omits from its INSERTs; also `oauth_accounts.first_connected_at`, whose default had been frozen to the migration's own timestamp |
 | `b2d6f9a1c4e8` | drops `cerebro_maint`'s policies and grants on `agent_run_tasks` and `agent_task_attempts`; recovery reads only run rows as that role |
 | `c9f4a2d7e1b3` | `similarity_checks.document_text_sha256`; `document_critiques.similarity_check_id` (`ON DELETE SET NULL`, indexed) |
+| `d8e4f2a6c9b1` | `episodic_events`, `episodic_sessions`; `NULLIF` tenant policies with `FORCE ROW LEVEL SECURITY` and retention-only `cerebro_maint` policies |
+| `d3a9c5b7e1f2` | `document_revisions`, `revision_items`, `uq_critique_findings_critique_id`; `NULLIF` tenant policies with `FORCE ROW LEVEL SECURITY` |
+| `e8f2a4c6d9b1` | `uploaded_documents.deletion_generation` (`>= 0`, default `0`); `captured_deletion_generation` (default `0`) on `document_critiques`, `similarity_checks`, `document_revisions`; `cerebro_maint` `UPDATE (deletion_generation)` policy/grant on expired `uploaded_documents` |
 
 Migrations that create row-level security or triggers do so inside an `_is_postgresql()` guard; on another dialect they create tables and indexes only.
 

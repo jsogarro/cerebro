@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 from uuid import UUID
@@ -19,15 +20,18 @@ from src.auth.jwt_service import JWTService, JWTServiceUnavailableError
 from src.middleware.auth_middleware import get_current_active_user, get_jwt_service
 from src.middleware.tenant_context import set_postgres_tenant_context
 from src.models.db.audit_log import AuditEventType
+from src.models.db.document_critique import DocumentCritique
 from src.models.db.generated_report import GeneratedReport
 from src.models.db.research_project import ResearchProject
 from src.models.db.research_result import ResearchResult
 from src.models.db.session import SessionDep
-from src.models.db.similarity_check import EgressEvent
+from src.models.db.similarity_check import EgressEvent, SimilarityCheck
 from src.models.db.uploaded_document import UploadedDocument, UsageLedger
 from src.models.db.user import User
 from src.models.db.workflow_checkpoint import WorkflowCheckpoint
 from src.security.audit_logger import AuditLogger, AuditPersistenceError
+from src.services.document_fence import AsyncHook, fence_and_delete_documents
+from src.services.document_jobs import cancel_all
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +54,63 @@ async def get_audit_logger(request: Request) -> AuditLogger | None:
     return audit_logger if isinstance(audit_logger, AuditLogger) else None
 
 
+async def get_document_jobs(
+    request: Request,
+) -> set[asyncio.Task[None]] | None:
+    """Return the worker's tracked document job tasks when attached."""
+
+    jobs = getattr(request.app.state, "document_jobs", None)
+    return jobs if isinstance(jobs, set) else None
+
+
+async def erase_user_documents(
+    db: AsyncSession,
+    user_id: UUID,
+    *,
+    on_fenced: AsyncHook | None = None,
+) -> tuple[int, tuple[str, ...]]:
+    """Fence-invalidate and delete all uploaded documents owned by ``user_id``."""
+    doc_ids = list(
+        (
+            await db.scalars(
+                select(UploadedDocument.id)
+                .where(UploadedDocument.user_id == user_id)
+                .order_by(UploadedDocument.id)
+                .with_for_update()
+            )
+        ).all()
+    )
+    if not doc_ids:
+        return 0, ()
+    critique_ids = list(
+        (
+            await db.scalars(
+                select(DocumentCritique.id).where(
+                    DocumentCritique.document_id.in_(doc_ids)
+                )
+            )
+        ).all()
+    )
+    check_ids = list(
+        (
+            await db.scalars(
+                select(SimilarityCheck.id).where(
+                    SimilarityCheck.document_id.in_(doc_ids)
+                )
+            )
+        ).all()
+    )
+    task_prefixes = (
+        *(f"critique:{i}" for i in critique_ids),
+        *(f"revision:{i}:" for i in critique_ids),
+        *(f"similarity:{i}" for i in check_ids),
+    )
+    deleted = await fence_and_delete_documents(
+        db, doc_ids, cascade_only=False, on_fenced=on_fenced
+    )
+    return deleted, task_prefixes
+
+
 # Stores that hold the user's identifier but are not touched by this route.
 _RETAINED = {
     "audit_logs": "retained: the audit trail keeps denormalized username/email and the subject id; user_id is nulled",
@@ -65,6 +126,7 @@ async def delete_user_gdpr(
     audit_logger: AuditLogger | None = Depends(get_audit_logger),
     current_user: User = Depends(get_current_active_user),
     jwt_service: JWTService = Depends(get_jwt_service),
+    document_jobs: set[asyncio.Task[None]] | None = Depends(get_document_jobs),
 ) -> dict[str, Any] | JSONResponse:
     """Delete user data from database records and memory tiers.
 
@@ -120,13 +182,11 @@ async def delete_user_gdpr(
     project_result = await db.execute(
         delete(ResearchProject).where(ResearchProject.user_id == user_id_text)
     )
-    document_result = await db.execute(
-        delete(UploadedDocument).where(UploadedDocument.user_id == user_id)
-    )
+    documents_deleted, task_prefixes = await erase_user_documents(db, user_id)
     ledger_result = await db.execute(
         delete(UsageLedger).where(UsageLedger.user_id == user_id)
     )
-    # Checks and matches cascade from the documents; audit rows only detach from a check.
+    # Checks and matches are removed under the fence above; audit rows only detach.
     egress_result = await db.execute(
         delete(EgressEvent).where(EgressEvent.user_id == user_id)
     )
@@ -135,6 +195,11 @@ async def delete_user_gdpr(
     # Commit database erasure first so FORCE RLS tenant scoping is durable before
     # touching external memory stores (Redis, Qdrant, procedural JSON).
     await db.commit()
+    if task_prefixes and isinstance(document_jobs, set):
+        running = {
+            task for task in document_jobs if task.get_name().startswith(task_prefixes)
+        }
+        await cancel_all(running)
 
     # With no memory system attached nothing was purged, so say that rather
     # than report zero deletions as a completed erase. If a configured memory
@@ -209,7 +274,7 @@ async def delete_user_gdpr(
             "generated_reports": report_result.rowcount or 0,  # type: ignore[attr-defined]
             "research_results": result_result.rowcount or 0,  # type: ignore[attr-defined]
             "workflow_checkpoints": checkpoint_result.rowcount or 0,  # type: ignore[attr-defined]
-            "uploaded_documents": document_result.rowcount or 0,  # type: ignore[attr-defined]
+            "uploaded_documents": documents_deleted,
             "usage_ledger": ledger_result.rowcount or 0,  # type: ignore[attr-defined]
             "egress_events": egress_result.rowcount or 0,  # type: ignore[attr-defined]
             "memory": memory_deleted,
@@ -223,4 +288,10 @@ async def delete_user_gdpr(
     return payload
 
 
-__all__ = ["get_audit_logger", "get_memory_system", "router"]
+__all__ = [
+    "erase_user_documents",
+    "get_audit_logger",
+    "get_document_jobs",
+    "get_memory_system",
+    "router",
+]

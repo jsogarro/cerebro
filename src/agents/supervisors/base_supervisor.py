@@ -44,12 +44,15 @@ from .verification_loop import (
     MAX_VERIFICATION_REVISION_ROUNDS as MAX_VERIFICATION_REVISION_ROUNDS,
 )
 from .verification_loop import (
+    build_revision_feedback_block,
     extract_issues_from_report,
     run_verification_loop,
 )
 from .verification_loop import (
     parse_verdict as parse_verdict,
 )
+
+delimit_revision_feedback = build_revision_feedback_block
 
 logger = get_logger()
 

@@ -8,6 +8,8 @@ from src.core.untrusted_text import (
     strip_invisible,
 )
 
+ZWSP, RLO = chr(0x200B), chr(0x202E)
+
 _PATTERN_EXAMPLES = [
     "<b>",
     "&amp;",
@@ -241,3 +243,70 @@ def test_bare_domains_emails_and_ordinary_colons_stay_as_plain_text(
     prose: str,
 ) -> None:
     assert sanitize_model_field(prose, 500) == (prose, False)
+
+
+@pytest.mark.parametrize(
+    "text", ["write to jane.doe+x@lab.example.org now", "mail a@b.co"]
+)
+def test_note_sanitizer_removes_email_shaped_strings(text: str) -> None:
+    from src.core.untrusted_text import sanitize_note
+
+    out, removed = sanitize_note(text, 100)
+    assert removed and "@" not in out
+
+
+def test_note_sanitizing_is_stable_when_removing_an_email_joins_text() -> None:
+    from src.core.untrusted_text import sanitize_note
+
+    out, removed = sanitize_note("[click]a@b.cc(evil)", 100)
+    assert removed and sanitize_note(out, 100) == (out, False) and "](" not in out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "jane" + ZWSP + "@corp.example",
+        "jane<b>@</b>corp.example",
+        "jane&#64;corp.example",
+        "[click]a@b.cc(evil)",
+        "write to a@b.co now",
+        "plain note",
+        "a" + RLO + "@b.co",
+    ],
+)
+def test_note_sanitizing_removes_hidden_emails_and_is_idempotent(text: str) -> None:
+    from src.core.untrusted_text import sanitize_note
+
+    out, _ = sanitize_note(text, 100)
+    assert "@" not in out
+    assert sanitize_note(out, 100)[0] == out
+
+
+def test_note_sanitizing_is_idempotent_on_random_hostile_input() -> None:
+    import random
+
+    from src.core.untrusted_text import _EMAIL, sanitize_note
+
+    rng = random.Random(7)
+    pieces = [
+        "a",
+        "@",
+        ".",
+        "b",
+        "co",
+        "<b>",
+        "</b>",
+        "[",
+        "](",
+        ")",
+        ZWSP,
+        " ",
+        "http://",
+        "&#64;",
+        "x",
+    ]
+    for _ in range(400):
+        text = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 30)))
+        out, _ = sanitize_note(text, 60)
+        assert sanitize_note(out, 60)[0] == out, text
+        assert not _EMAIL.search(out), text

@@ -9,6 +9,19 @@ LLM-reasoning only; no external data sources.
 from src.agents.llm_worker_base import LLMWorkerAgentBase
 from src.agents.models import AgentTask
 
+VERIFICATION_INSTRUCTIONS = (
+    "You are a rigorous fact-checker and critic. Review the content "
+    "below for problems: factual errors, unsupported or overstated "
+    "claims, internal contradictions, logical fallacies, arithmetic or "
+    "unit mistakes, and statements that look like hallucinations. Only "
+    "flag genuine issues — do not invent problems.\n\n"
+    "Respond with:\n"
+    "VERDICT: one of PASS (no material issues) or REVISE.\n"
+    "ISSUES: a numbered list; for each, quote the problem, give its "
+    "severity (low/medium/high), and a suggested correction. If there "
+    "are no issues, write 'None'.\n\n"
+)
+
 
 class VerificationAgent(LLMWorkerAgentBase):
     """Adversarially reviews content for errors and unsupported claims."""
@@ -24,19 +37,7 @@ class VerificationAgent(LLMWorkerAgentBase):
             or task.input_data.get("background")
             or query
         )
-        return (
-            "You are a rigorous fact-checker and critic. Review the content "
-            "below for problems: factual errors, unsupported or overstated "
-            "claims, internal contradictions, logical fallacies, arithmetic or "
-            "unit mistakes, and statements that look like hallucinations. Only "
-            "flag genuine issues — do not invent problems.\n\n"
-            "Respond with:\n"
-            "VERDICT: one of PASS (no material issues) or REVISE.\n"
-            "ISSUES: a numbered list; for each, quote the problem, give its "
-            "severity (low/medium/high), and a suggested correction. If there "
-            "are no issues, write 'None'.\n\n"
-            f"Content to review:\n{content}"
-        )
+        return f"{VERIFICATION_INSTRUCTIONS}Content to review:\n{content}"
 
 
-__all__ = ["VerificationAgent"]
+__all__ = ["VERIFICATION_INSTRUCTIONS", "VerificationAgent"]

@@ -12,6 +12,7 @@ from src.models.db.base import Base, BaseModel
 from src.models.db.capability import AgentCapabilityApproval, AgentCapabilityGrant
 from src.models.db.claim_support import AgentClaimSupport
 from src.models.db.document_critique import CritiqueFinding, DocumentCritique
+from src.models.db.document_revision import DocumentRevision, RevisionItem
 from src.models.db.evaluation_result import AgentEvaluationResult
 from src.models.db.evidence import AgentEvidence
 from src.models.db.execution_authority import AgentExecutionAuthority
@@ -77,6 +78,7 @@ __all__ = [
     "BaseModel",
     "CritiqueFinding",
     "DocumentCritique",
+    "DocumentRevision",
     "EgressEvent",
     "EventDeliveryStatus",
     "Experiment",
@@ -92,6 +94,7 @@ __all__ = [
     "ReportFormat",
     "ResearchProject",
     "ResearchResult",
+    "RevisionItem",
     "SecurityAlert",
     "SimilarityCheck",
     "SimilarityMatch",

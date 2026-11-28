@@ -31,11 +31,14 @@ Accepted types are `application/pdf`, `text/markdown` and `text/plain`. The decl
 | `DOCUMENT_UPLOADS_PER_DAY` | 20 | Uploads per user per day; a failed extraction still counts |
 | `DOCUMENT_PURGE_INTERVAL_S` | 3600 | Seconds between sweeps that delete expired documents |
 | `DOCUMENT_CRITIQUE_ENABLED` | `false` | Serves the critique routes (see below) |
-| `PROVIDER_TERMS_VERIFIED_ON` | empty | ISO date the model provider's terms were checked; critique starts only when it is not in the future |
+| `DOCUMENT_REVISION_ENABLED` | `false` | Serves the revision routes (see below) |
+| `PROVIDER_TERMS_VERIFIED_ON` | empty | ISO date the model provider's terms were checked; critique and revision start only when it is not in the future |
 
-## Storage and retention
+## Storage, retention and deletion fence
 
 The extracted text, the filename and the declared authors are stored encrypted; the original bytes are never stored. Expired documents are deleted by a sweep that runs in every worker at start and then every `DOCUMENT_PURGE_INTERVAL_S`. An upload is refused with 503 `retention_unavailable` while that sweep is not running (no database, or the loop has stopped), so nothing is stored that nothing will expire. Erasing a user (`DELETE /api/v1/users/{user_id}/gdpr`) deletes their documents.
+
+Every document row carries a monotonically increasing `deletion_generation`, captured as `captured_deletion_generation` on each critique, similarity-check and revision job at admission. User deletion (`DELETE /api/v1/documents/{document_id}`), retention purge (`purge_expired`) and GDPR erasure (`DELETE /api/v1/users/{user_id}/gdpr`) all serialize on the parent `uploaded_documents` row(s) with `SELECT ... FOR UPDATE` in deterministic ascending `(document_id, job_id)` order, increment `deletion_generation`, and remove owned derived records and parent rows in the same transaction before releasing the lock. Job result writers never hold a database lock across a model or network call: they check the fence before provider calls, and at commit time lock the parent document row(s) (including governed comparison documents) and the job row in the same `(document_id, job_id)` order, verify parent existence, ownership, unexpired status and matching `deletion_generation`, persist derived rows, and transition the job to terminal status in one transaction.
 
 ## Critique
 
@@ -54,15 +57,38 @@ Routes in `src/api/routes/critiques.py`, all under authentication and owner scop
 | `GET /api/v1/critiques/{critique_id}/report` | plain-text report |
 | `DELETE /api/v1/critiques/{critique_id}` | delete and stop the run |
 
+## Revision
+
+A revision pass proposes bounded sentence-window edits grounded in a completed (`succeeded` or `partial`) critique's findings, subject to deterministic anti-fabrication guards (citations, numbers, ranges, units, named sources, polarity/certainty, preservation, scripts, markup, delimiter echo, overlaps) and bounded verifier rounds. Unsupported citations, numbers or results become author flags rather than inserted prose; attached similarity matches remain flags and block edits over unattributed spans. Revised and tracked outputs are rebuilt on read from the document text and accepted items; text outside accepted spans stays byte-equivalent under the declared normalization contract.
+
+Routes in `src/api/routes/revisions.py`, all under authentication, `SessionDep` and owner scope; all answer 404 while `DOCUMENT_REVISION_ENABLED` is false:
+
+| Route | Purpose |
+|---|---|
+| `POST /api/v1/critiques/{critique_id}/revisions` | start a revision pass (202), echoing `revision-consent-v1` and optionally attaching `similarity_check_id` |
+| `GET /api/v1/critiques/{critique_id}/revisions` | list a critique's revision passes (`limit` 1 to 20) |
+| `GET /api/v1/revisions/{revision_id}` | status, counts and per-finding/match items |
+| `GET /api/v1/revisions/{revision_id}/tracked` | plain-text tracked-changes download (409 while active or failed) |
+| `GET /api/v1/revisions/{revision_id}/revised` | plain-text revised download (409 while active, failed, or with no accepted edits) |
+| `DELETE /api/v1/revisions/{revision_id}` | delete and stop the run |
+
 ## End-to-end stack
 
 `docker-compose.e2e.yml` extends `docker-compose.yml` for the journey suite only: it turns uploads and critique on with a throwaway key and serves `tests/e2e/stack_app.py`, which replaces the review model with a fixture, so no journey calls a provider. The base compose file and production keep every document feature off.
 
 ## Source map
 
-- `src/api/routes/documents.py`: the routes
+- `src/api/routes/documents.py`: document upload/list/read/delete routes
+- `src/api/routes/critiques.py`: critique routes
+- `src/api/routes/similarity_checks.py`: similarity-check routes
+- `src/api/routes/revisions.py`: revision routes
 - `src/services/document_ingestion.py`: type sniffing, extraction, `require_document_key`, `run_purge_loop`
-- `src/repositories/uploaded_document_repository.py`: owner-scoped storage, quota ledger, purge
-- `src/models/db/uploaded_document.py`: `UploadedDocument`, `UsageLedger`
+- `src/services/document_fence.py`: deletion-fence locking, verification, `FencedReviewModel`, and fenced deletion
+- `src/services/document_jobs.py`: quota admission, CAS status transitions, deadlines and fenced commits
+- `src/services/revision/`: windowing, anti-fabrication guards, verifier gate, apply and tracked/revised rendering
+- `src/services/revision_service.py`: revision consent, budget reservation and runner
+- `src/repositories/uploaded_document_repository.py`: owner-scoped storage, quota ledger, fenced delete and purge
+- `src/repositories/revision_repository.py`: owner-scoped revision and item persistence
+- `src/models/db/uploaded_document.py`, `document_critique.py`, `similarity_check.py`, `document_revision.py`: ORM tables
 - `src/core/acquisition/extract_child.py`: the extraction child process
 - `src/core/memory_encryption.py`: `document_cipher`

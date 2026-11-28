@@ -34,6 +34,7 @@ from src.agents.critique.roles import ROLES
 from src.core.config import settings
 from src.core.memory_encryption import document_cipher
 from src.core.untrusted_text import sanitize_model_field
+from src.models.db.document_critique import DOCUMENT_CRITIQUES
 from src.models.db.session import tenant_session
 from src.repositories.critique_repository import (
     CritiqueRepository,
@@ -45,6 +46,7 @@ from src.repositories.similarity_repository import (
     SimilarityRepository,
 )
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
+from src.services.document_fence import FencedReviewModel
 from src.services.document_jobs import JobLimits, Outcome, SessionFactory
 from src.services.gemini_limiter import RateLimiter
 
@@ -205,7 +207,22 @@ def make_work(
     user_id: uuid.UUID,
     model: ReviewModel,
     similarity_check_id: uuid.UUID | None = None,
+    critique_id: uuid.UUID | None = None,
 ) -> Callable[[], Awaitable[PanelResult | None]]:
+    active_model: ReviewModel = (
+        FencedReviewModel(
+            model,
+            session_factory=session_factory,
+            document_id=document_id,
+            organization_id=organization_id,
+            user_id=user_id,
+            table=DOCUMENT_CRITIQUES,
+            job_id=critique_id,
+        )
+        if critique_id is not None
+        else model
+    )
+
     async def work() -> PanelResult | None:
         async with tenant_session(session_factory, organization_id) as session:
             cipher = document_cipher()
@@ -237,7 +254,7 @@ def make_work(
             else None
         )
         try:
-            return await run_panel(document, model=model, reuse_context=context)
+            return await run_panel(document, model=active_model, reuse_context=context)
         except TracingEnabledRefusal:
             # Nothing was sent; the run fails with its reason.
             return None

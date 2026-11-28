@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import functools
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol, TypeVar
@@ -22,13 +22,14 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
-from src.middleware.tenant_context import set_postgres_tenant_context
 from src.models.db.job_constants import (
     ACTIVE_STATUSES,
     JOB_STATUSES,
     RUN_JOB_REASONS,
 )
+from src.models.db.session import tenant_session
 from src.models.db.uploaded_document import UsageLedger
+from src.services.document_fence import AsyncHook, lock_and_verify_for_commit
 
 __all__ = [
     "JOB_STATUSES",
@@ -107,13 +108,15 @@ async def transition(
     *,
     expected: str,
     new: str,
+    expected_generation: int | None = None,
     **fields: Any,
 ) -> bool:
     """Move a job ``expected`` to ``new``; False when it was not in ``expected``."""
+    conditions = [table.c.id == job_id, table.c.status == expected]
+    if expected_generation is not None and "captured_deletion_generation" in table.c:
+        conditions.append(table.c.captured_deletion_generation == expected_generation)
     result = await session.execute(
-        update(table)
-        .where(table.c.id == job_id, table.c.status == expected)
-        .values(status=new, **fields)
+        update(table).where(*conditions).values(status=new, **fields)
     )
     return bool(result.rowcount == 1)  # type: ignore[attr-defined]
 
@@ -261,6 +264,9 @@ class _Job:
     table: Table
     id: uuid.UUID
     organization_id: uuid.UUID
+    document_id: uuid.UUID | None = None
+    user_id: uuid.UUID | None = None
+    missing_parent_reason: str = "interrupted"
 
 
 async def _fail(job: _Job, *, expected: str, reason: str) -> None:
@@ -270,8 +276,7 @@ async def _fail(job: _Job, *, expected: str, reason: str) -> None:
     reservation back; one that had started keeps its charge.
     """
     try:
-        async with job.session_factory() as session:
-            await set_postgres_tenant_context(session, str(job.organization_id))
+        async with tenant_session(job.session_factory, job.organization_id) as session:
             failed = await transition(
                 session,
                 job.table,
@@ -291,14 +296,42 @@ async def _fail(job: _Job, *, expected: str, reason: str) -> None:
 
 
 async def _start(job: _Job) -> bool:
-    async with job.session_factory() as session:
-        await set_postgres_tenant_context(session, str(job.organization_id))
+    async with tenant_session(job.session_factory, job.organization_id) as session:
+        expected_generation: int | None = None
+        if job.document_id is not None and job.user_id is not None:
+            ok, expected_generation, _ = await lock_and_verify_for_commit(
+                session,
+                table=job.table,
+                job_id=job.id,
+                document_id=job.document_id,
+                organization_id=job.organization_id,
+                user_id=job.user_id,
+                expected_status="queued",
+            )
+            if not ok:
+                # If the parent expired (or was deleted without DB cascade), fail any
+                # surviving queued row and refund its unused quota; if deleted with
+                # cascade, the CAS update matches zero rows.
+                failed = await transition(
+                    session,
+                    job.table,
+                    job.id,
+                    expected="queued",
+                    new="failed",
+                    status_reason=job.missing_parent_reason,
+                    completed_at=datetime.now(UTC),
+                )
+                if failed:
+                    await _release_reservation(session, job.table, job.id)
+                await session.commit()
+                return False
         started = await transition(
             session,
             job.table,
             job.id,
             expected="queued",
             new="running",
+            expected_generation=expected_generation,
             started_at=datetime.now(UTC),
         )
         await session.commit()
@@ -309,20 +342,40 @@ async def _finish(
     job: _Job,
     result: Any,
     persist: Callable[[AsyncSession, Any], Awaitable[Outcome]],
+    *,
+    dependent_document_ids: Callable[[Any], Sequence[uuid.UUID]] | None = None,
+    on_parent_locked: AsyncHook | None = None,
 ) -> None:
-    """Persist ``result`` only if the row is still running; otherwise discard it."""
+    """Persist ``result`` atomically under the deletion fence; otherwise discard it."""
     table = job.table
-    async with job.session_factory() as session:
-        await set_postgres_tenant_context(session, str(job.organization_id))
-        locked = (
-            await session.execute(
-                select(table.c.id)
-                .where(table.c.id == job.id, table.c.status == "running")
-                .with_for_update()
+    async with tenant_session(job.session_factory, job.organization_id) as session:
+        expected_generation: int | None = None
+        if job.document_id is not None and job.user_id is not None:
+            deps = dependent_document_ids(result) if dependent_document_ids else ()
+            ok, expected_generation, _ = await lock_and_verify_for_commit(
+                session,
+                table=table,
+                job_id=job.id,
+                document_id=job.document_id,
+                organization_id=job.organization_id,
+                user_id=job.user_id,
+                dependent_document_ids=deps,
+                expected_status="running",
+                on_parent_locked=on_parent_locked,
             )
-        ).first()
-        if locked is None:
-            return
+            if not ok:
+                await session.rollback()
+                return
+        else:
+            locked = (
+                await session.execute(
+                    select(table.c.id)
+                    .where(table.c.id == job.id, table.c.status == "running")
+                    .with_for_update()
+                )
+            ).first()
+            if locked is None:
+                return
         try:
             final, fields = await persist(session, result)
             if not await transition(
@@ -331,6 +384,7 @@ async def _finish(
                 job.id,
                 expected="running",
                 new=final,
+                expected_generation=expected_generation,
                 completed_at=datetime.now(UTC),
                 **fields,
             ):
@@ -338,8 +392,8 @@ async def _finish(
                 return
             await session.commit()
         except IntegrityError as exc:
-            # The row is locked above, so a deleted parent cannot reach here: this is a
-            # constraint the result violated, and the job must fail, not stay running.
+            # The parent and job rows are locked above, so a deleted parent cannot reach
+            # here: this is a constraint the result violated, and the job must fail.
             await session.rollback()
             logger.warning(
                 "document_job_failed",
@@ -361,14 +415,28 @@ async def run_job(
     semaphore: asyncio.Semaphore,
     work: Callable[[], Awaitable[_T]],
     persist: Callable[[AsyncSession, _T], Awaitable[Outcome]],
+    document_id: uuid.UUID | None = None,
+    user_id: uuid.UUID | None = None,
+    dependent_document_ids: Callable[[_T], Sequence[uuid.UUID]] | None = None,
+    on_parent_locked: AsyncHook | None = None,
+    missing_parent_reason: str = "interrupted",
 ) -> None:
     """Run ``work`` under the deadline and persist its result, moving status by CAS.
 
     ``persist`` inserts the dependent rows and returns the final status and any
-    further columns to set on the job row. It runs only while the row is still
-    ``running``, so a deleted or already-failed job discards its result.
+    further columns to set on the job row. It runs only while the parent
+    document's deletion fence holds and the job row is still ``running``, so a
+    deleted, expired or already-failed job discards its result.
     """
-    job = _Job(session_factory, table, job_id, organization_id)
+    job = _Job(
+        session_factory,
+        table,
+        job_id,
+        organization_id,
+        document_id,
+        user_id,
+        missing_parent_reason,
+    )
     fail = functools.partial(_fail, job)
     try:
         async with semaphore:
@@ -387,7 +455,13 @@ async def run_job(
                 logger.warning("document_job_failed", job_id=str(job_id), reason=reason)
                 await fail(expected="running", reason=reason)
                 return
-            await _finish(job, result, persist)
+            await _finish(
+                job,
+                result,
+                persist,
+                dependent_document_ids=dependent_document_ids,
+                on_parent_locked=on_parent_locked,
+            )
     except (asyncio.CancelledError, Exception) as exc:
         cancelled = isinstance(exc, asyncio.CancelledError)
         reason = "interrupted" if cancelled else "internal_error"

@@ -751,7 +751,7 @@ async def test_no_critique_route_accepts_text_in_its_body() -> None:
     }
     bodies = 0
     for path, methods in schema["paths"].items():
-        if "critique" not in path:
+        if "critique" not in path or "/revisions" in path:
             continue
         for operation in methods.values():
             content = operation.get("requestBody", {}).get("content", {})

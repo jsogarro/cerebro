@@ -417,6 +417,7 @@ async def start_check(
             body,
             consented is not None,
             document.text_sha256,
+            document.deletion_generation,
         )
 
 
@@ -427,6 +428,7 @@ async def _schedule(
     body: SimilarityRequest,
     open_sources: bool,
     document_text_sha256: str,
+    deletion_generation: int = 0,
 ) -> CheckAccepted:
     ids = scope.ids
     ledger_id, open_sources_ledger_id = await _admit(scope, open_sources=open_sources)
@@ -451,6 +453,7 @@ async def _schedule(
         ledger_id=ledger_id,
         open_sources_ledger_id=open_sources_ledger_id,
         document_text_sha256=document_text_sha256,
+        captured_deletion_generation=deletion_generation,
     )
     try:
         row = await _repository(scope.session).create(new_check)
@@ -468,6 +471,9 @@ async def _schedule(
                 table=SIMILARITY_CHECKS,
                 job_id=job.check_id,
                 organization_id=ids.organization_id,
+                document_id=document_id,
+                user_id=ids.user_id,
+                dependent_document_ids=service.dependent_documents,
                 created_at=created_at,
                 deadline_s=SIMILARITY_DEADLINE_S,
                 session_factory=runner.session_factory,

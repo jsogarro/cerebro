@@ -47,6 +47,7 @@ from src.repositories.uploaded_document_repository import (
     UploadedDocumentRepository,
 )
 from src.services import critique_service as service
+from src.services import revision_service
 from src.services.document_jobs import (
     MODEL_ADMIT_LOCK,
     MODEL_JOB_KINDS,
@@ -235,6 +236,7 @@ async def critique_config(
             {"version": c.version, "sha256": c.sha256, "text": c.text}
             for c in service.CONSENTS
         ],
+        "revision": revision_service.consent_summary(),
     }
 
 
@@ -316,6 +318,7 @@ async def start_critique(
                 consent_text_version=consent.version,
                 consent_text_sha256=consent.sha256,
                 reserved_units=units,
+                captured_deletion_generation=document.deletion_generation,
                 ledger_id=ledger_id,
                 similarity_check_id=check_id,
             )
@@ -331,6 +334,8 @@ async def start_critique(
                     table=DOCUMENT_CRITIQUES,
                     job_id=critique_id,
                     organization_id=ids.organization_id,
+                    document_id=document_id,
+                    user_id=ids.user_id,
                     created_at=created_at,
                     deadline_s=CRITIQUE_DEADLINE_S,
                     session_factory=session_factory,
@@ -342,6 +347,7 @@ async def start_critique(
                         user_id=ids.user_id,
                         model=model,
                         similarity_check_id=check_id,
+                        critique_id=critique_id,
                     ),
                     persist=service.make_persist(
                         critique_id=critique_id,
@@ -501,6 +507,8 @@ async def delete_critique(
         task
         for task in request.app.state.document_jobs
         if task.get_name() == f"critique:{critique_id}"
+        # The critique's revisions go with it, so their model calls stop too.
+        or task.get_name().startswith(f"revision:{critique_id}:")
     }
     await cancel_all(running)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

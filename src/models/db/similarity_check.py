@@ -79,6 +79,9 @@ class SimilarityCheck(Base):
     policy_versions: Mapped[dict[str, object]] = mapped_column(
         JSON, nullable=False, default=dict
     )
+    captured_deletion_generation: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

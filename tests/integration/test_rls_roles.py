@@ -61,6 +61,8 @@ NO_MAINTENANCE = frozenset(
         "generated_reports",
         "document_critiques",
         "critique_findings",
+        "document_revisions",
+        "revision_items",
         "similarity_checks",
         "similarity_matches",
         "agent_evaluation_results",

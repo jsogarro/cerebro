@@ -125,6 +125,7 @@ _MORE_URLS = (
 _SPACED_LINK = re.compile(r"!?\[([^\]\n]{0,200})\]\(\s*[^)\n]{1,500}\)")
 _LINK_DEFINITION = re.compile(r"\[[^\]\n]{1,200}\]:\s*<?[^\s>]*[./:][^\s>]*>?")
 _ANY_SCHEME = re.compile(r"\b[a-z][a-z0-9+.-]{1,20}:(?=[^\s:])\S+", re.IGNORECASE)
+_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _PRE_CAP_FACTOR = 2
 _MAX_PASSES = 4
 # The pinned link pattern with its text captured, so the text survives the removal.
@@ -179,3 +180,37 @@ def sanitize_model_field(text: str, max_len: int) -> tuple[str, bool]:
         # A cut can leave an unclosed tag opener at the end, which no pass saw whole.
         cleaned = re.sub(r"<[^>]*$", "", cut).rstrip()
     return cleaned, removed
+
+
+def sanitize_note(text: str, max_len: int) -> tuple[str, bool]:
+    """``sanitize_model_field`` plus removal of email-shaped strings, to a fixed point.
+
+    Critique fields keep emails as plain text; a revision note goes next to the author's
+    own text and must not carry a contact address a model was steered to write. Hidden
+    characters and markup go first, so an address split by them is whole when it is
+    removed, and the pair repeats until nothing changes so removal cannot join a new
+    construct. Input that never settles is hostile and is dropped.
+    """
+    current, removed = text, False
+    for _ in range(_MAX_PASSES):
+        cleaned, was_removed = sanitize_model_field(current, max_len)
+        stripped = " ".join(_EMAIL.sub("", cleaned).split())
+        removed = removed or was_removed or stripped != cleaned
+        if stripped == current:
+            return current, removed
+        current = stripped
+    return "", True
+
+
+# Patterns beyond the pinned set that the sanitizer also removes, for callers that must
+# detect (not just remove) them.
+EXTRA_REMOVAL_PATTERNS = (
+    _EMAIL,
+    _SPACED_LINK,
+    _LINK_DEFINITION,
+    _ANY_SCHEME,
+    _STRAY_TAG_OPEN,
+    _ANY_HOST,
+    _TAG_OPENER,
+    *_MORE_URLS,
+)
