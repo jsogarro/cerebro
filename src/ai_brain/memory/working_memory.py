@@ -13,6 +13,7 @@ Working memory stores:
 """
 
 import asyncio
+import inspect
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -180,6 +181,8 @@ class WorkingMemoryManager:
             return
         if self.redis_client:
             try:
+                if inspect.isawaitable(self.redis_client):
+                    self.redis_client = await self.redis_client
                 # Test Redis connection
                 await self.redis_client.ping()
                 logger.info("Working memory initialized with Redis")
@@ -969,6 +972,8 @@ class WorkingMemoryManager:
             self._cleanup_task.cancel()
 
         if self.redis_client:
+            if inspect.isawaitable(self.redis_client):
+                self.redis_client = await self.redis_client
             await self.redis_client.close()
 
 
