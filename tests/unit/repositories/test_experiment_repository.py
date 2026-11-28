@@ -894,6 +894,12 @@ def test_experiment_tenancy_migration_upgrade_and_downgrade_sqlite(
         / "versions"
         / "d8f2a9c4b6e1_add_experiment_tenancy_and_run_uniqueness.py"
     )
+    migration_source = migration_path.read_text()
+    assert "json_typeof(config) = 'object'" in migration_source
+    assert "json_typeof(metadata) = 'object'" in migration_source
+    assert "config ?" not in migration_source
+    assert "metadata ?" not in migration_source
+
     spec = importlib.util.spec_from_file_location("exp_tenancy_mig", migration_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

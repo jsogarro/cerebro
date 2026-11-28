@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import tempfile
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -90,35 +92,39 @@ NOW = datetime(2026, 11, 28, 13, 0, tzinfo=UTC)
 
 @asynccontextmanager
 async def _sqlite_factory():
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    tables = [
-        Base.metadata.tables[t.__tablename__]
-        for t in (
-            AgentRun,
-            AgentRunTask,
-            AgentTaskAttempt,
-            AgentRunConfigSnapshot,
-            AgentRunEvent,
-            AgentRunEventOutbox,
-            AgentCapabilityGrant,
-            AgentArtifact,
-            AgentEvidence,
-            AgentClaimSupport,
-            AgentEvaluationResult,
-            ModelCallReservation,
-            Experiment,
-            ExperimentVariant,
-            ExperimentAssignment,
-            ExperimentResult,
-            ExperimentAnalysis,
-        )
-    ]
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all, tables=tables)
-    try:
-        yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-    finally:
-        await engine.dispose()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_file = Path(tmpdir) / "experiment_ab.db"
+        engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+        tables = [
+            Base.metadata.tables[t.__tablename__]
+            for t in (
+                AgentRun,
+                AgentRunTask,
+                AgentTaskAttempt,
+                AgentRunConfigSnapshot,
+                AgentRunEvent,
+                AgentRunEventOutbox,
+                AgentCapabilityGrant,
+                AgentArtifact,
+                AgentEvidence,
+                AgentClaimSupport,
+                AgentEvaluationResult,
+                ModelCallReservation,
+                Experiment,
+                ExperimentVariant,
+                ExperimentAssignment,
+                ExperimentResult,
+                ExperimentAnalysis,
+            )
+        ]
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all, tables=tables)
+        try:
+            yield async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+        finally:
+            await engine.dispose()
 
 
 def _make_binding(

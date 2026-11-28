@@ -81,7 +81,8 @@ def upgrade() -> None:
             UPDATE experiments
             SET organization_id = (config->>'organization_id')::uuid
             WHERE organization_id IS NULL
-              AND config ? 'organization_id'
+              AND config IS NOT NULL
+              AND json_typeof(config) = 'object'
               AND (config->>'organization_id') ~*
                   '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
             """
@@ -107,7 +108,8 @@ def upgrade() -> None:
             UPDATE experiment_results
             SET run_id = metadata->>'run_id'
             WHERE run_id IS NULL
-              AND metadata ? 'run_id'
+              AND metadata IS NOT NULL
+              AND json_typeof(metadata) = 'object'
               AND length(coalesce(metadata->>'run_id', '')) > 0
             """
         )
