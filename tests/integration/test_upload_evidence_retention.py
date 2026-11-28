@@ -77,6 +77,7 @@ ORG_B = uuid.uuid4()
 USER_A1 = uuid.uuid4()
 USER_A2 = uuid.uuid4()
 USER_B1 = uuid.uuid4()
+USER_B2 = uuid.uuid4()
 MANUSCRIPT = "Postgres integration manuscript text for upload evidence retention."
 MANUSCRIPT_SHA = hashlib.sha256(MANUSCRIPT.encode("utf-8")).hexdigest()
 
@@ -143,10 +144,11 @@ async def migrated_url_fixture(admin_url: str) -> str:
         admin_url.replace("postgresql://", "postgresql+asyncpg://")
     )
     async with engine.begin() as conn:
-        for uid, tag in (
-            (USER_A1, "a1"),
-            (USER_A2, "a2"),
-            (USER_B1, "b1"),
+        for uid, tag, org_id in (
+            (USER_A1, "a1", ORG_A),
+            (USER_A2, "a2", ORG_A),
+            (USER_B1, "b1", ORG_B),
+            (USER_B2, "b2", ORG_B),
         ):
             async with AsyncSession(bind=conn, expire_on_commit=False) as s:
                 s.add(
@@ -155,6 +157,7 @@ async def migrated_url_fixture(admin_url: str) -> str:
                         email=f"{tag}@example.com",
                         username=f"user-{tag}",
                         hashed_password="x",
+                        organization_id=org_id,
                     )
                 )
                 await s.flush()
@@ -467,7 +470,57 @@ async def test_retention_purge_loop_maint_plus_app_roles_and_gdpr_erasure_under_
             assert art.status == ArtifactStatus.INVALIDATED.value
             assert art.metadata_["purge_trigger"] == "retention_expired"
 
-        # 2. GDPR erasure of USER_B1 in ORG_B by a superuser under FORCE RLS!
+        class _Jwt:
+            async def revoke_all_user_tokens(self, user_id: str) -> None:
+                return None
+
+        # 2a. Self-erasure of USER_B2 in ORG_B on an unscoped SessionDep-like session
+        #     (app.current_org_id unset) under cerebro_app with FORCE RLS.
+        self_gdpr_run = f"run-rls-gdpr-self-{uuid.uuid4().hex[:8]}"
+        self_gdpr_doc = await _seed_run_and_doc(
+            app_factory,
+            org_id=ORG_B,
+            user_id=USER_B2,
+            run_id=self_gdpr_run,
+            cipher=cipher,
+        )
+        async with tenant_session(app_factory, ORG_B) as session:
+            self_gdpr_att = await attach_document_as_evidence(
+                session,
+                cipher=cipher,
+                organization_id=ORG_B,
+                user_id=USER_B2,
+                document_id=self_gdpr_doc,
+                run_id=self_gdpr_run,
+            )
+            await session.commit()
+
+        async with app_factory() as session:
+            self_gdpr_resp = await users_routes.delete_user_gdpr(
+                USER_B2,
+                db=session,
+                memory_system=None,
+                audit_logger=None,
+                current_user=SimpleNamespace(id=USER_B2, is_superuser=False),  # type: ignore[arg-type]
+                jwt_service=_Jwt(),  # type: ignore[arg-type]
+            )
+        assert self_gdpr_resp["deleted"]["uploaded_documents"] == 1
+        assert self_gdpr_resp["upload_evidence_artifacts_invalidated"] == 1
+
+        async with tenant_session(app_factory, ORG_B) as session:
+            self_gdpr_art = await ArtifactRepository(session).get_artifact(
+                self_gdpr_att.snapshot_artifact_id, organization_id=ORG_B
+            )
+            assert self_gdpr_art is not None
+            assert self_gdpr_art.status == ArtifactStatus.INVALIDATED.value
+            assert self_gdpr_art.metadata_["purge_trigger"] == "gdpr_erasure"
+            page_self_gdpr = await list_run_evidence(
+                session, self_gdpr_run, organization_id=str(ORG_B)
+            )
+            assert page_self_gdpr.items[0].source_status == "source_purged"
+
+        # 2b. Cross-org GDPR erasure: superuser in ORG_A erasing USER_B1 in ORG_B
+        #     under cerebro_app with FORCE RLS (session starts scoped to ORG_A, not ORG_B).
         gdpr_run = f"run-rls-gdpr-{uuid.uuid4().hex[:8]}"
         gdpr_doc = await _seed_run_and_doc(
             app_factory, org_id=ORG_B, user_id=USER_B1, run_id=gdpr_run, cipher=cipher
@@ -483,12 +536,7 @@ async def test_retention_purge_loop_maint_plus_app_roles_and_gdpr_erasure_under_
             )
             await session.commit()
 
-        class _Jwt:
-            async def revoke_all_user_tokens(self, user_id: str) -> None:
-                return None
-
-        # Superuser session scoped initially to ORG_B executes GDPR delete.
-        async with tenant_session(app_factory, ORG_B) as session:
+        async with tenant_session(app_factory, ORG_A) as session:
             gdpr_resp = await users_routes.delete_user_gdpr(
                 USER_B1,
                 db=session,

@@ -50,7 +50,7 @@ from src.core.evaluation.fixture_support import (
     judge,
 )
 from src.core.evaluation.registry import EvaluationContext
-from src.core.memory_encryption import MemoryEncryption
+from src.core.memory_encryption import DocumentEncryptionUnavailable, MemoryEncryption
 from src.core.tools.secrets import NullSecretProvider
 from src.middleware.auth_middleware import get_jwt_service
 from src.middleware.tenant_context import TenantContext, get_tenant_context
@@ -286,6 +286,91 @@ async def test_attach_supports_explicit_task_id_and_custom_locator(
     body = response.json()
     assert body["task_id"] == "task-custom-1"
     assert body["locator"] == "char:0-7"
+
+    # Replaying without task_id returns 200 with existing.task_id and creates zero orphan tasks.
+    replay = await client.post(
+        f"/api/v1/documents/{doc_id}/evidence",
+        json={"run_id": "run-custom", "locator": "char:0-7"},
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["evidence_id"] == body["evidence_id"]
+    assert replay.json()["task_id"] == "task-custom-1"
+
+    async with factory() as session:
+        task_ids = (
+            (
+                await session.execute(
+                    select(AgentRunTask.task_id).where(
+                        AgentRunTask.run_id == "run-custom"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert task_ids == ["task-custom-1"]
+
+    # Explicit unknown task_id is still rejected even when the evidence already exists.
+    bad_replay = await client.post(
+        f"/api/v1/documents/{doc_id}/evidence",
+        json={
+            "run_id": "run-custom",
+            "task_id": "no-such-task",
+            "locator": "char:0-7",
+        },
+    )
+    assert bad_replay.status_code == 404
+    assert bad_replay.headers.get("cache-control") == "no-store"
+
+
+async def test_attach_precondition_errors_set_cache_control_no_store(
+    client: httpx.AsyncClient,
+    factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _seed_run(factory, run_id="run-pre")
+    doc_id = await _upload(client)
+
+    monkeypatch.setattr(settings, "DOCUMENT_UPLOADS_ENABLED", False)
+    disabled = await client.post(
+        f"/api/v1/documents/{doc_id}/evidence", json={"run_id": "run-pre"}
+    )
+    assert disabled.status_code == 404
+    assert disabled.headers.get("cache-control") == "no-store"
+    monkeypatch.setattr(settings, "DOCUMENT_UPLOADS_ENABLED", True)
+
+    app.state.document_purge_active = False
+    try:
+        no_retention = await client.post(
+            f"/api/v1/documents/{doc_id}/evidence", json={"run_id": "run-pre"}
+        )
+    finally:
+        del app.state.document_purge_active
+    assert no_retention.status_code == 503
+    assert no_retention.headers.get("cache-control") == "no-store"
+
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", "")
+    no_key = await client.post(
+        f"/api/v1/documents/{doc_id}/evidence", json={"run_id": "run-pre"}
+    )
+    assert no_key.status_code == 503
+    assert no_key.headers.get("cache-control") == "no-store"
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", KEY)
+
+    previous_tenant = app.dependency_overrides[get_tenant_context]
+
+    async def bad_tenant() -> TenantContext:
+        return TenantContext(user_id="not-a-uuid", organization_id=str(ORG_A))
+
+    app.dependency_overrides[get_tenant_context] = bad_tenant
+    try:
+        bad_claims = await client.post(
+            f"/api/v1/documents/{doc_id}/evidence", json={"run_id": "run-pre"}
+        )
+    finally:
+        app.dependency_overrides[get_tenant_context] = previous_tenant
+    assert bad_claims.status_code == 403
+    assert bad_claims.headers.get("cache-control") == "no-store"
 
 
 async def test_attach_authorization_run_state_and_locator_validation(
@@ -749,3 +834,183 @@ async def test_live_document_ids_and_purge_result_pairs(
         purged = await repo.purge_expired(now)
         assert purged == 1
         assert purged.purged == ((expired.id, ORG_A),)
+
+
+async def test_missing_encryption_key_distinguishes_expired_from_live_upload(
+    client: httpx.AsyncClient,
+    factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claim_text = "Aspirin reduced stroke risk by 18 percent."
+    manifest_json = json.dumps(
+        {
+            "manifest_id": "upload-key-check",
+            "entries": [
+                {
+                    "claim_text": claim_text,
+                    "status": "supported",
+                    "evidence_sha256": MANUSCRIPT_SHA,
+                    "quote": "reduced the risk of stroke in the trial cohort by 18 percent",
+                    "explanation": "Matches manuscript.",
+                }
+            ],
+        }
+    )
+    manifest = FixtureManifest.from_json(
+        manifest_json, hashlib.sha256(manifest_json.encode()).hexdigest()
+    )
+    report_sha = hashlib.sha256(claim_text.encode("utf-8")).hexdigest()
+    now = datetime.now(UTC)
+
+    await _seed_run(factory, run_id="run-key-live")
+    await _seed_run(factory, run_id="run-key-expired")
+    live_doc = await _upload(client)
+    expired_doc = await _upload(client)
+
+    live_att = (
+        await client.post(
+            f"/api/v1/documents/{live_doc}/evidence", json={"run_id": "run-key-live"}
+        )
+    ).json()
+    expired_att = (
+        await client.post(
+            f"/api/v1/documents/{expired_doc}/evidence",
+            json={"run_id": "run-key-expired"},
+        )
+    ).json()
+
+    async with factory() as session:
+        await session.execute(
+            text("UPDATE uploaded_documents SET expires_at = :past WHERE id = :id"),
+            {"past": now - timedelta(seconds=10), "id": expired_doc},
+        )
+        for run_id, report_id in (
+            ("run-key-live", "report-key-live"),
+            ("run-key-expired", "report-key-expired"),
+        ):
+            await ArtifactRepository(session).create_artifact(
+                Artifact(
+                    artifact_id=report_id,
+                    run_id=run_id,
+                    kind="research_report",
+                    media_type="text/plain",
+                    storage_uri=f"memory://artifacts/{report_id}",
+                    content_sha256=report_sha,
+                    status=ArtifactStatus.FINAL,
+                    trust=TrustClassification.DERIVED_UNTRUSTED,
+                    producer="test",
+                    producer_kind=ProducerKind.SYSTEM,
+                    created_at=now,
+                    metadata={"content": claim_text},
+                ),
+                organization_id=ORG_A,
+            )
+        await session.commit()
+
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", "")
+    store = FilesystemSnapshotStore(root=tmp_path / "snapshots")
+    evaluator = ClaimSupportEvaluationService(manifest, store)
+
+    async def _ev_contract(session: AsyncSession, evidence_id: str) -> Evidence:
+        ev_row = (
+            await session.execute(
+                select(AgentEvidence).where(AgentEvidence.evidence_id == evidence_id)
+            )
+        ).scalar_one()
+        return Evidence(
+            evidence_id=ev_row.evidence_id,
+            run_id=ev_row.run_id,
+            task_id=ev_row.task_id,
+            source_type=ev_row.source_type,
+            source_uri=ev_row.source_uri,
+            snapshot_artifact_id=ev_row.snapshot_artifact_id,
+            content_sha256=ev_row.content_sha256,
+            locator=ev_row.locator,
+            trust=TrustClassification(ev_row.trust),
+            producer_kind=ProducerKind(ev_row.producer_kind),
+            acquired_at=(
+                ev_row.acquired_at
+                if ev_row.acquired_at.tzinfo is not None
+                else ev_row.acquired_at.replace(tzinfo=UTC)
+            ),
+        )
+
+    # Expired row + missing key -> SourcePurgedError / source_purged=True.
+    async with factory() as session:
+        acq = SourceAcquisitionService(
+            boundary=None,
+            store=store,
+            artifacts=ArtifactRepository(session),
+            evidence=EvidenceRepository(session),
+            secret_provider=NullSecretProvider(),
+            clock=lambda: datetime.now(UTC),
+        )
+        expired_ev = await _ev_contract(session, expired_att["evidence_id"])
+        with pytest.raises(SourcePurgedError):
+            await acq.read_excerpt(expired_ev, organization_id=str(ORG_A))
+
+        (exp_eval,) = await evaluator.evaluate(
+            EvaluationContext(
+                session=session,
+                organization_id=ORG_A,
+                run_id="run-key-expired",
+                task_id="task-exp",
+                artifact_id="report-key-expired",
+                trigger="expired-no-key",
+                completed_at=now,
+                claims=(),
+            )
+        )
+        await session.commit()
+        exp_rows = await ClaimSupportRepository(session).list_claim_supports_for_run(
+            "run-key-expired", organization_id=ORG_A
+        )
+    assert exp_eval.status is EvaluationStatus.PASSED
+    assert len(exp_rows) == 1
+    assert exp_rows[0].status == ClaimSupportStatus.UNSUPPORTED.value
+    assert (
+        exp_rows[0].absent_evidence_reason
+        == AbsentEvidenceReason.SOURCE_INACCESSIBLE.value
+    )
+    assert "source_purged" in exp_rows[0].explanation
+
+    # Live row + missing key -> DocumentEncryptionUnavailable / NOT source_purged.
+    async with factory() as session:
+        acq = SourceAcquisitionService(
+            boundary=None,
+            store=store,
+            artifacts=ArtifactRepository(session),
+            evidence=EvidenceRepository(session),
+            secret_provider=NullSecretProvider(),
+            clock=lambda: datetime.now(UTC),
+        )
+        live_ev = await _ev_contract(session, live_att["evidence_id"])
+        with pytest.raises(DocumentEncryptionUnavailable):
+            await acq.read_excerpt(live_ev, organization_id=str(ORG_A))
+
+        (live_eval,) = await evaluator.evaluate(
+            EvaluationContext(
+                session=session,
+                organization_id=ORG_A,
+                run_id="run-key-live",
+                task_id="task-live",
+                artifact_id="report-key-live",
+                trigger="live-no-key",
+                completed_at=now,
+                claims=(),
+            )
+        )
+        await session.commit()
+        live_rows = await ClaimSupportRepository(session).list_claim_supports_for_run(
+            "run-key-live", organization_id=ORG_A
+        )
+    assert live_eval.status is EvaluationStatus.FAILED
+    assert live_eval.error_code == "fixture_evidence_integrity"
+    assert len(live_rows) == 1
+    assert live_rows[0].status == ClaimSupportStatus.UNSUPPORTED.value
+    assert (
+        live_rows[0].absent_evidence_reason
+        == AbsentEvidenceReason.RETRIEVAL_FAILED.value
+    )
+    assert "source_purged" not in live_rows[0].explanation

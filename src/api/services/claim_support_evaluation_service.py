@@ -36,7 +36,11 @@ from src.core.evaluation.fixture_support import (
     judge,
 )
 from src.core.evaluation.registry import EvaluationContext
-from src.core.memory_encryption import DocumentEncryptionUnavailable, document_cipher
+from src.core.memory_encryption import (
+    DocumentEncryptionUnavailable,
+    MemoryEncryption,
+    document_cipher,
+)
 from src.models.db.evidence import AgentEvidence
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.claim_support_repository import ClaimSupportRepository
@@ -137,12 +141,13 @@ class ClaimSupportEvaluationService:
         rows = await EvidenceRepository(ctx.session).list_evidence_for_run(
             ctx.run_id, organization_id=ctx.organization_id
         )
-        artifacts = ArtifactRepository(ctx.session)
+        artifacts = await ArtifactRepository(ctx.session).get_artifacts_by_ids(
+            [row.snapshot_artifact_id for row in rows],
+            organization_id=ctx.organization_id,
+        )
         out: list[EvidenceExcerpt] = []
         for row in rows:
-            snapshot = await artifacts.get_artifact(
-                row.snapshot_artifact_id, organization_id=ctx.organization_id
-            )
+            snapshot = artifacts.get(row.snapshot_artifact_id)
             if snapshot is None:
                 out.append(EvidenceExcerpt(row.evidence_id, row.content_sha256, None))
                 continue
@@ -192,13 +197,17 @@ class ClaimSupportEvaluationService:
             document_id = uuid.UUID(raw_id)
         except ValueError:
             return None, False
+        cipher: MemoryEncryption | None
         try:
             cipher = document_cipher()
         except DocumentEncryptionUnavailable:
-            return None, True
-        extracted = await UploadedDocumentRepository(
-            ctx.session, cipher
-        ).get_text_for_evidence(document_id, organization_id=ctx.organization_id)
+            cipher = None
+        try:
+            extracted = await UploadedDocumentRepository(
+                ctx.session, cipher
+            ).get_text_for_evidence(document_id, organization_id=ctx.organization_id)
+        except DocumentEncryptionUnavailable:
+            return None, False
         if extracted is None:
             return None, True
         data = extracted.text.encode("utf-8")

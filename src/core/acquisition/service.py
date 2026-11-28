@@ -58,7 +58,11 @@ from src.core.contracts.provenance import (
 )
 from src.core.contracts.redaction import redact, snapshot_digest
 from src.core.contracts.trust import TrustClassification
-from src.core.memory_encryption import document_cipher
+from src.core.memory_encryption import (
+    DocumentEncryptionUnavailable,
+    MemoryEncryption,
+    document_cipher,
+)
 from src.core.tools.boundary import CancellationToken, ToolBoundary
 from src.core.tools.outcome import ToolOutcome, ToolOutcomeStatus
 from src.core.tools.prompts import RenderedPrompt
@@ -782,9 +786,12 @@ class SourceAcquisitionService:
                 document_id, organization_id=normalized_org
             )
         elif hasattr(self._artifacts, "session"):
-            repo = UploadedDocumentRepository(
-                self._artifacts.session, document_cipher()
-            )
+            cipher: MemoryEncryption | None
+            try:
+                cipher = document_cipher()
+            except DocumentEncryptionUnavailable:
+                cipher = None
+            repo = UploadedDocumentRepository(self._artifacts.session, cipher)
             extracted = await repo.get_text_for_evidence(
                 document_id, organization_id=normalized_org
             )

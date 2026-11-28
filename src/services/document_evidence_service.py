@@ -93,28 +93,34 @@ def _attachment_task_id(run_id: str) -> str:
     return f"upload-evidence-task-{digest}"
 
 
-async def _resolve_task_id(
+async def _verify_explicit_task_id(
     session: AsyncSession,
     *,
     run_id: str,
     organization_id: uuid.UUID,
-    task_id: str | None,
+    task_id: str,
+) -> str:
+    existing = (
+        await session.execute(
+            select(AgentRunTask.task_id).where(
+                AgentRunTask.task_id == task_id,
+                AgentRunTask.run_id == run_id,
+                AgentRunTask.organization_id == organization_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        raise DocumentEvidenceError("task_not_found")
+    return existing
+
+
+async def _get_or_create_attachment_task_id(
+    session: AsyncSession,
+    *,
+    run_id: str,
+    organization_id: uuid.UUID,
     now: datetime,
 ) -> str:
-    if task_id is not None:
-        existing = (
-            await session.execute(
-                select(AgentRunTask.task_id).where(
-                    AgentRunTask.task_id == task_id,
-                    AgentRunTask.run_id == run_id,
-                    AgentRunTask.organization_id == organization_id,
-                )
-            )
-        ).scalar_one_or_none()
-        if existing is None:
-            raise DocumentEvidenceError("task_not_found")
-        return existing
-
     existing_system = (
         await session.execute(
             select(AgentRunTask.task_id).where(
@@ -201,13 +207,15 @@ async def attach_document_as_evidence(
     except UnresolvableLocatorError:
         raise DocumentEvidenceError("unresolvable_locator") from None
 
-    now = datetime.now(UTC)
-    resolved_task_id = await _resolve_task_id(
-        session,
-        run_id=run_id,
-        organization_id=organization_id,
-        task_id=task_id,
-        now=now,
+    validated_task_id = (
+        await _verify_explicit_task_id(
+            session,
+            run_id=run_id,
+            organization_id=organization_id,
+            task_id=task_id,
+        )
+        if task_id is not None
+        else None
     )
 
     storage_uri = f"{UPLOADED_DOCUMENT_URI_PREFIX}{document_id}"
@@ -236,6 +244,18 @@ async def attach_document_as_evidence(
             acquired_at=existing.acquired_at,
             created=False,
         )
+
+    now = datetime.now(UTC)
+    resolved_task_id = (
+        validated_task_id
+        if validated_task_id is not None
+        else await _get_or_create_attachment_task_id(
+            session,
+            run_id=run_id,
+            organization_id=organization_id,
+            now=now,
+        )
+    )
 
     trust = trust_for_source(SourceType.UPLOADED_DOCUMENT)
     artifact_repo = ArtifactRepository(session)

@@ -308,10 +308,16 @@ async def attach_document_evidence(
     session: AsyncSession = SessionDep,
     tenant: TenantContext = Depends(get_tenant_context),
 ) -> AttachDocumentEvidenceOut:
-    _require_enabled()
-    _require_retention(request)
-    cipher = _cipher()
-    ids = owner_ids(tenant)
+    try:
+        _require_enabled()
+        _require_retention(request)
+        cipher = _cipher()
+        ids = owner_ids(tenant)
+    except HTTPException as exc:
+        headers = {**(exc.headers or {}), "Cache-Control": _NO_STORE}
+        raise HTTPException(
+            status_code=exc.status_code, detail=exc.detail, headers=headers
+        ) from None
     try:
         attached = await attach_document_as_evidence(
             session,
