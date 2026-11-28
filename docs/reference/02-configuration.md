@@ -210,11 +210,11 @@ A field is listed here when a production module outside `src/core/config.py` rea
 
 ### Grammar checker
 
-> **Off by default.** When `GRAMMAR_CHECK_URL` is blank, the document and report grammar routes return `404` and the research paper loop records `status: "disabled"`.
+> **Off by default.** When `GRAMMAR_CHECK_URL` is blank, the document and report grammar routes return `404`, `/ready` reports `checks.grammar: "disabled"`, and both the research paper loop and direct execution runs record `status: "disabled"`.
 
 | Setting | Default | Read by | Effect |
 |---|---|---|---|
-| `GRAMMAR_CHECK_URL` | `""` | `src/services/grammar_check.py` (`check_text`), `src/api/routes/grammar.py` (`_require_enabled`), `src/agents/supervisors/research_quality_validator.py` (`_run_copyedit_pass`) | base URL of the self-hosted LanguageTool HTTP service; blank keeps grammar checking dark |
+| `GRAMMAR_CHECK_URL` | `""` | `src/services/grammar_check.py` (`check_text`, `summarize_plan_grammar`), `src/api/routes/grammar.py` (`_require_enabled`), `src/api/routes/health.py` (`_check_grammar`), `src/agents/supervisors/research_quality_validator.py` (`_run_copyedit_pass`) | base URL of the self-hosted LanguageTool HTTP service; blank keeps grammar checking dark |
 | `GRAMMAR_MAX_CHARS` | `400000` | `src/services/grammar_check.py` (`check_text`), `src/api/routes/grammar.py` (`_run_checked`) | maximum character length accepted for grammar checking (`too_long` / `422` above this limit) |
 
 Notes on the provider rows:
