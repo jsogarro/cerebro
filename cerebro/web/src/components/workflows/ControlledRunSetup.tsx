@@ -19,6 +19,8 @@ import { Input } from '@/components/ui/input';
 
 const FIXED_OBJECTIVE =
   'Assess whether spatiotemporal graph neural networks (ST-GNNs) are viable for predicting corporate revenue, using only the approved source corpus.';
+const DEFAULT_CATALOG_OBJECTIVE =
+  'Summarize recent literature on sleep and memory.';
 const APPROVED_SOURCE_PACK = 'golden-run.corporate-revenue-stgnn-viability.v1';
 const APPROVED_SOURCE_COUNT = 5;
 const CANONICAL_WORKFLOW_ID = 'comparative-research.corporate-revenue-stgnn';
@@ -77,6 +79,8 @@ export function ControlledRunSetup({
   const submissionGeneration = useRef(0);
   const [maxDurationSeconds, setMaxDurationSeconds] = useState('600');
   const [maxCost, setMaxCost] = useState('0');
+  const isCanonicalCorpusWorkflow = workflow.id === CANONICAL_WORKFLOW_ID;
+  const [customObjective, setCustomObjective] = useState(DEFAULT_CATALOG_OBJECTIVE);
 
   useEffect(
     () => () => {
@@ -93,32 +97,43 @@ export function ControlledRunSetup({
   const costValid = maxCost.trim().length > 0 && Number.isFinite(cost) && cost >= 0;
   const budgetValid = durationValid && costValid;
   const supportsFixture = workflow.supportedModes.includes('fixture');
-  const isCanonicalWorkflow =
-    workflow.id === CANONICAL_WORKFLOW_ID &&
-    workflow.version === CANONICAL_WORKFLOW_VERSION;
+  const isCanonicalWorkflow = isCanonicalCorpusWorkflow
+    ? workflow.version === CANONICAL_WORKFLOW_VERSION
+    : supportsFixture;
+  const effectiveObjective = isCanonicalCorpusWorkflow
+    ? FIXED_OBJECTIVE
+    : customObjective.trim();
 
   const checks = useMemo<PreflightCheck[]>(
     () => [
       {
         id: 'workflow',
         label: 'Canonical workflow version',
-        detail: isCanonicalWorkflow
-          ? 'The selected immutable workflow version matches this controlled corpus.'
-          : `This source pack requires ${CANONICAL_WORKFLOW_ID}@${CANONICAL_WORKFLOW_VERSION}.`,
+        detail: isCanonicalCorpusWorkflow
+          ? isCanonicalWorkflow
+            ? 'The selected immutable workflow version matches this controlled corpus.'
+            : `This source pack requires ${CANONICAL_WORKFLOW_ID}@${CANONICAL_WORKFLOW_VERSION}.`
+          : `Catalog workflow ${workflow.id}@${workflow.version} is selected for a controlled dry-run.`,
         passed: isCanonicalWorkflow,
       },
       {
         id: 'objective',
-        label: 'Fixed objective',
-        detail: 'The bounded objective is locked to this reproducible execution context.',
-        passed: FIXED_OBJECTIVE.length > 0,
+        label: isCanonicalCorpusWorkflow ? 'Fixed objective' : 'Research objective',
+        detail: isCanonicalCorpusWorkflow
+          ? 'The bounded objective is locked to this reproducible execution context.'
+          : effectiveObjective.length > 0
+            ? 'The bounded research objective will be submitted in dry-run fixture mode.'
+            : 'Enter a non-empty research objective.',
+        passed: effectiveObjective.length > 0,
       },
       {
         id: 'source-pack',
         label: 'Approved source pack',
-        detail: isCanonicalWorkflow
-          ? `${APPROVED_SOURCE_COUNT} controlled sources are identified by the pinned corpus manifest.`
-          : 'The pinned corpus is unavailable for the selected workflow version.',
+        detail: isCanonicalCorpusWorkflow
+          ? isCanonicalWorkflow
+            ? `${APPROVED_SOURCE_COUNT} controlled sources are identified by the pinned corpus manifest.`
+            : 'The pinned corpus is unavailable for the selected workflow version.'
+          : 'Deterministic fixture evidence is bound through the server tool boundary.',
         passed: isCanonicalWorkflow,
       },
       {
@@ -138,7 +153,17 @@ export function ControlledRunSetup({
         passed: budgetValid,
       },
     ],
-    [budgetValid, cost, duration, isCanonicalWorkflow, supportsFixture],
+    [
+      budgetValid,
+      cost,
+      duration,
+      effectiveObjective.length,
+      isCanonicalCorpusWorkflow,
+      isCanonicalWorkflow,
+      supportsFixture,
+      workflow.id,
+      workflow.version,
+    ],
   );
 
   const preflightReady = checks.every((check) => check.passed);
@@ -153,11 +178,13 @@ export function ControlledRunSetup({
       const contract = await createRun.mutateAsync({
         workflowId: workflow.id,
         workflowVersion: workflow.version,
-        objective: FIXED_OBJECTIVE,
-        inputs: {
-          source_pack_id: APPROVED_SOURCE_PACK,
-          source_count: APPROVED_SOURCE_COUNT,
-        },
+        objective: effectiveObjective,
+        inputs: isCanonicalCorpusWorkflow
+          ? {
+              source_pack_id: APPROVED_SOURCE_PACK,
+              source_count: APPROVED_SOURCE_COUNT,
+            }
+          : {},
         mode: 'fixture',
         budget: {
           maxCostUsd: cost,
@@ -208,17 +235,26 @@ export function ControlledRunSetup({
         <div className="space-y-6 p-4 sm:p-6 lg:border-r">
           <div>
             <label htmlFor="controlled-objective" className="workbench-kicker">
-              Fixed objective
+              {isCanonicalCorpusWorkflow ? 'Fixed objective' : 'Research objective'}
             </label>
             <textarea
               id="controlled-objective"
-              readOnly
-              value={FIXED_OBJECTIVE}
+              readOnly={isCanonicalCorpusWorkflow}
+              disabled={createRun.isPending}
+              value={isCanonicalCorpusWorkflow ? FIXED_OBJECTIVE : customObjective}
+              onChange={(event) => {
+                if (!isCanonicalCorpusWorkflow) {
+                  setCustomObjective(event.target.value);
+                  createRun.reset();
+                }
+              }}
               rows={4}
               className="mt-2 min-h-28 w-full resize-none rounded-md border bg-muted/25 px-3 py-3 text-sm leading-6 shadow-sm"
             />
             <p className="mt-1.5 text-xs leading-5 text-muted-foreground">
-              Locked so fixture outputs can be evaluated against one bounded question.
+              {isCanonicalCorpusWorkflow
+                ? 'Locked so fixture outputs can be evaluated against one bounded question.'
+                : 'Submitted to the server workflow catalog in explicit dry-run fixture mode.'}
             </p>
           </div>
 

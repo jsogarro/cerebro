@@ -1,7 +1,8 @@
-import { useEffect, useRef, type ReactNode } from 'react';
-import { ArrowLeft, FileClock, History, RotateCcw } from 'lucide-react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { ArrowLeft, Ban, FileClock, History, RotateCcw } from 'lucide-react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
+  useCancelRun,
   useRun,
   useRunArtifacts,
   useRunEvaluations,
@@ -225,14 +226,21 @@ export function RunDetail() {
   const { id = '' } = useParams();
   const navigate = useNavigate();
   const runQuery = useRun(id);
+  const cancelMutation = useCancelRun();
+  const [cancelError, setCancelError] = useState<string | null>(null);
   const runState = resolveState(runQuery);
   const run = runQuery.data?.value ?? null;
   const subresourceOptions = { runStatus: run?.status };
   const tasksQuery = useRunTasks(id, subresourceOptions);
   const eventsQuery = useRunEvents(id, subresourceOptions);
   const evidenceQuery = useRunEvidence(id, subresourceOptions);
-  const artifactsQuery = useRunArtifacts(id, subresourceOptions);
   const evaluationsQuery = useRunEvaluations(id, subresourceOptions);
+  const awaitingPostTerminalEval =
+    run?.status === 'completed' && evaluationsQuery.data?.hasPendingEvaluations === true;
+  const artifactsQuery = useRunArtifacts(id, {
+    runStatus: run?.status,
+    keepPolling: awaitingPostTerminalEval,
+  });
 
   const tasksState = resolveState(tasksQuery);
   const eventsState = resolveState(eventsQuery);
@@ -309,14 +317,37 @@ export function RunDetail() {
     overview = (
       <div className="space-y-5">
         {runState === 'partial' ? <IssuesBanner heading="Some run fields could not be interpreted." issues={runQuery.data?.presentation.issues ?? []} /> : null}
-        <div className="flex flex-wrap items-center gap-3">
-          <StatusBadge semantics={lifecycleSemantics[run.status]} rawValue={run.rawStatus} />
-          <Badge variant="outline">
-            {modeLabel[run.mode] ?? run.mode}
-            {run.rawMode ? ` (reported as "${run.rawMode}")` : ''}
-          </Badge>
-          {run.mode === 'fixture' ? <span className="workbench-provenance workbench-provenance-fixture">Controlled fixture context</span> : null}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <StatusBadge semantics={lifecycleSemantics[run.status]} rawValue={run.rawStatus} />
+            <Badge variant="outline">
+              {modeLabel[run.mode] ?? run.mode}
+              {run.rawMode ? ` (reported as "${run.rawMode}")` : ''}
+            </Badge>
+            {run.mode === 'fixture' ? <span className="workbench-provenance workbench-provenance-fixture">Controlled fixture context</span> : null}
+          </div>
+          {run.status === 'pending' || run.status === 'running' ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="gap-1.5"
+              disabled={cancelMutation.isPending}
+              onClick={async () => {
+                setCancelError(null);
+                try {
+                  await cancelMutation.mutateAsync(run.id);
+                } catch (error) {
+                  setCancelError(describeQueryError(error));
+                }
+              }}
+            >
+              <Ban aria-hidden="true" className="h-4 w-4" />
+              {cancelMutation.isPending ? 'Cancelling…' : 'Cancel run'}
+            </Button>
+          ) : null}
         </div>
+        {cancelError ? <p role="alert" className="text-sm text-destructive">{cancelError}</p> : null}
         <dl className="run-overview-grid">
           <div><dt>Run ID</dt><dd className="font-mono">{run.id}</dd></div>
           <div><dt>Workflow / version</dt><dd>{run.workflowId} <span className="font-mono text-xs">v{run.workflowVersion}</span></dd></div>
@@ -347,14 +378,36 @@ export function RunDetail() {
               (run.artifactReferencesReported && !run.artifactIds.includes(artifact.id)),
           )
           .map((artifact) => `Artifact ${artifact.id} is not owned and referenced by this run.`);
-  const primaryArtifact =
+  const ownedArtifacts =
     run === null
-      ? null
-      : (artifactsQuery.data?.items ?? []).find(
+      ? []
+      : (artifactsQuery.data?.items ?? []).filter(
           (artifact) =>
             artifact.runId === run.id &&
             (!run.artifactReferencesReported || run.artifactIds.includes(artifact.id)),
-        ) ?? null;
+        );
+  const rawPrimaryArtifact =
+    ownedArtifacts.find((artifact) => artifact.type === 'research_report') ??
+    ownedArtifacts.find((artifact) => artifact.claims.length > 0 || artifact.content !== null) ??
+    ownedArtifacts[0] ??
+    null;
+  const fallbackClaims =
+    rawPrimaryArtifact !== null && rawPrimaryArtifact.claims.length === 0
+      ? (evaluationsQuery.data?.claimSupports ?? []).filter(
+          (claim) => claim.artifactId === rawPrimaryArtifact.id,
+        )
+      : [];
+  const primaryArtifact =
+    rawPrimaryArtifact !== null && fallbackClaims.length > 0
+      ? {
+          ...rawPrimaryArtifact,
+          claims: fallbackClaims,
+          evidenceIds:
+            rawPrimaryArtifact.evidenceIds.length > 0
+              ? rawPrimaryArtifact.evidenceIds
+              : Array.from(new Set(fallbackClaims.flatMap((claim) => claim.evidenceIds))),
+        }
+      : rawPrimaryArtifact;
   const referencedEvidenceIds = new Set([
     ...(primaryArtifact?.evidenceIds ?? []),
     ...(primaryArtifact?.claims.flatMap((claim) => claim.evidenceIds) ?? []),

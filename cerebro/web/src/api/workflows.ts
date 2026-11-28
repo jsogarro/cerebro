@@ -105,7 +105,7 @@ export function adaptWorkflow(value: unknown): ResourceContract<Workflow> {
 
   const issues: string[] = [];
   const id = readString(value, 'workflow_id') ?? readString(value, 'id');
-  const version = readString(value, 'version');
+  const version = readString(value, 'version') ?? readString(value, 'workflow_version');
   const name = readString(value, 'name');
   const description = readString(value, 'description');
   if (id === null) issues.push('workflow_id is missing or invalid.');
@@ -118,10 +118,23 @@ export function adaptWorkflow(value: unknown): ResourceContract<Workflow> {
   }
 
   const maturity = parseMaturity(value.maturity);
-  const modes = parseModes(value.supported_modes ?? value.modes);
+  const rawModes = value.supported_modes ?? value.modes;
+  const modes =
+    rawModes !== undefined
+      ? parseModes(rawModes)
+      : typeof value.supports_dry_run === 'boolean'
+        ? {
+            modes: (value.supports_dry_run
+              ? ['fixture', 'live']
+              : ['live']) as ExecutionMode[],
+            hasUnknown: false,
+          }
+        : parseModes(rawModes);
   const inputSchema = readRecord(value, 'input_schema');
   if (inputSchema === null) issues.push('input_schema is unavailable.');
-  if (maturity.maturity === 'unknown') issues.push('maturity is unknown.');
+  if (value.maturity !== undefined && maturity.maturity === 'unknown') {
+    issues.push('maturity is unknown.');
+  }
   if (modes.hasUnknown) issues.push('One or more execution modes are unknown.');
 
   return {
@@ -131,7 +144,7 @@ export function adaptWorkflow(value: unknown): ResourceContract<Workflow> {
       name,
       description,
       inputSchema: inputSchema ?? {},
-      phases: phaseNames(value.phases),
+      phases: phaseNames(value.phases ?? value.task_types),
       requiredTools: namedReferences(value.required_tools),
       providerPolicy: readRecord(value, 'provider_policy'),
       evidencePolicy: readRecord(value, 'evidence_policy'),
