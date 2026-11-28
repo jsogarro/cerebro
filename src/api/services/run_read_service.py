@@ -14,12 +14,13 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any, Generic, TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.contracts import ArtifactStatus, RunEventCursor
 from src.core.evaluation.registry import build_default_registry, evaluation_states
 from src.repositories.artifact_repository import ArtifactRepository
+from src.repositories.claim_support_repository import ClaimSupportRepository
 from src.repositories.evaluation_result_repository import EvaluationResultRepository
 from src.repositories.run_config_snapshot_repository import RunConfigSnapshotRepository
 from src.repositories.run_event_repository import RunEventRepository
@@ -125,6 +126,24 @@ class TaskView(BaseModel):
     attempts: list[AttemptView]
 
 
+class ClaimSupportView(BaseModel):
+    """Latest stored claim-support verdict bound to a run artifact and evidence."""
+
+    claim_support_id: str
+    run_id: str
+    artifact_id: str
+    claim_id: str
+    claim_text: str
+    status: str
+    evidence_ids: list[str]
+    absent_evidence_reason: str | None = None
+    evaluator_id: str
+    evaluator_version: str
+    producer_kind: str
+    explanation: str
+    evaluated_at: datetime
+
+
 class ArtifactView(BaseModel):
     artifact_id: str
     run_id: str
@@ -139,6 +158,9 @@ class ArtifactView(BaseModel):
     trust: str
     producer: str
     created_at: datetime
+    content: Any | None = None
+    evidence_ids: list[str] = Field(default_factory=list)
+    claims: list[ClaimSupportView] = Field(default_factory=list)
 
 
 class EvaluationView(BaseModel):
@@ -165,7 +187,7 @@ class EvaluatorState(BaseModel):
     status: str
 
 
-class EventView(BaseModel):
+class RunEventView(BaseModel):
     event_id: str
     run_id: str
     sequence: int
@@ -173,6 +195,9 @@ class EventView(BaseModel):
     version: str
     occurred_at: datetime
     payload: dict[str, Any]
+
+
+EventView = RunEventView
 
 
 _T = TypeVar("_T")
@@ -190,6 +215,7 @@ class EvaluationCollection(Collection[EvaluationView]):
     that never ran reads ``not_attempted`` instead of being absent."""
 
     evaluator_states: list[EvaluatorState]
+    claim_supports: list[ClaimSupportView] = Field(default_factory=list)
 
 
 class EventPage(BaseModel):
@@ -197,7 +223,7 @@ class EventPage(BaseModel):
     has read everything can resume from it; ``has_more`` says a further page
     exists now."""
 
-    items: list[EventView]
+    items: list[RunEventView]
     next_cursor: str
     has_more: bool
 
@@ -238,12 +264,49 @@ def _limit(limit: int | None) -> int:
     return min(max(limit or DEFAULT_PAGE, 1), MAX_PAGE)
 
 
+def _claim_support_view(row: Any) -> ClaimSupportView:
+    return ClaimSupportView(
+        claim_support_id=row.claim_support_id,
+        run_id=row.run_id,
+        artifact_id=row.artifact_id,
+        claim_id=row.claim_id,
+        claim_text=row.claim_text,
+        status=row.status,
+        evidence_ids=list(row.evidence_ids or ()),
+        absent_evidence_reason=row.absent_evidence_reason,
+        evaluator_id=row.evaluator_id,
+        evaluator_version=row.evaluator_version,
+        producer_kind=row.producer_kind,
+        explanation=row.explanation,
+        evaluated_at=row.evaluated_at,
+    )
+
+
+def _verified_report_content(artifact: Any) -> Any | None:
+    if (
+        artifact.kind != RESEARCH_REPORT_ARTIFACT_KIND
+        or artifact.status == ArtifactStatus.INVALIDATED.value
+    ):
+        return None
+    metadata = artifact.metadata_ if isinstance(artifact.metadata_, dict) else {}
+    raw_content = metadata.get("content")
+    if not isinstance(raw_content, str):
+        return None
+    if hashlib.sha256(raw_content.encode("utf-8")).hexdigest() != artifact.content_sha256:
+        return None
+    try:
+        return json.loads(raw_content)
+    except ValueError:
+        return None
+
+
 class RunReadService:
     def __init__(self, session: AsyncSession, organization_id: str) -> None:
         self._org = uuid.UUID(organization_id)
         self._runs = RunLifecycleRepository(session)
         self._snapshots = RunConfigSnapshotRepository(session)
         self._artifacts = ArtifactRepository(session)
+        self._claim_supports = ClaimSupportRepository(session)
         self._evaluations = EvaluationResultRepository(session)
         self._events = RunEventRepository(session)
 
@@ -374,8 +437,21 @@ class RunReadService:
         rows = await self._artifacts.list_artifacts_for_run(
             run_id, organization_id=self._org, limit=size + 1
         )
-        return Collection(
-            items=[
+        claim_rows = await self._claim_supports.list_claim_supports_for_run(
+            run_id, organization_id=self._org, latest_per_claim=True
+        )
+        claims_by_artifact: dict[str, list[ClaimSupportView]] = {}
+        for claim_row in claim_rows:
+            claims_by_artifact.setdefault(claim_row.artifact_id, []).append(
+                _claim_support_view(claim_row)
+            )
+        items: list[ArtifactView] = []
+        for row in rows[:size]:
+            claims = claims_by_artifact.get(row.artifact_id, [])
+            evidence_ids = sorted(
+                {ev_id for claim in claims for ev_id in claim.evidence_ids}
+            )
+            items.append(
                 ArtifactView(
                     artifact_id=row.artifact_id,
                     run_id=row.run_id,
@@ -390,11 +466,12 @@ class RunReadService:
                     trust=row.trust,
                     producer=row.producer,
                     created_at=row.created_at,
+                    content=_verified_report_content(row),
+                    evidence_ids=evidence_ids,
+                    claims=claims,
                 )
-                for row in rows[:size]
-            ],
-            truncated=len(rows) > size,
-        )
+            )
+        return Collection(items=items, truncated=len(rows) > size)
 
     async def evaluations(
         self, run_id: str, *, limit: int | None
@@ -408,6 +485,9 @@ class RunReadService:
             organization_id=self._org,
             latest_only=True,
             limit=MAX_STATE_ROWS,
+        )
+        claim_rows = await self._claim_supports.list_claim_supports_for_run(
+            run_id, organization_id=self._org, latest_per_claim=True
         )
         rows = canonical[:size]
         states = evaluation_states(build_default_registry(), canonical)
@@ -441,6 +521,7 @@ class RunReadService:
                 )
                 for (evaluator, version, dimension), status in states.items()
             ],
+            claim_supports=[_claim_support_view(row) for row in claim_rows],
         )
 
     async def event_history(
@@ -464,7 +545,7 @@ class RunReadService:
         last = page[-1].sequence if page else after
         return EventPage(
             items=[
-                EventView(
+                RunEventView(
                     event_id=row.event_id,
                     run_id=row.run_id,
                     sequence=row.sequence,
@@ -487,25 +568,9 @@ class RunReadService:
         artifacts = await self._artifacts.list_artifacts_for_run(
             run_id, organization_id=self._org
         )
-        reports = [
-            a
-            for a in artifacts
-            if a.kind == RESEARCH_REPORT_ARTIFACT_KIND
-            and a.status != ArtifactStatus.INVALIDATED.value
-        ]
-        for artifact in reversed(reports):
-            metadata = (
-                artifact.metadata_ if isinstance(artifact.metadata_, dict) else {}
-            )
-            raw_content = metadata.get("content")
-            if not isinstance(raw_content, str):
-                continue
-            digest = hashlib.sha256(raw_content.encode("utf-8")).hexdigest()
-            if digest != artifact.content_sha256:
-                continue
-            try:
-                parsed = json.loads(raw_content)
-            except ValueError:
+        for artifact in reversed(artifacts):
+            parsed = _verified_report_content(artifact)
+            if parsed is None:
                 continue
             return {
                 "run_id": artifact.run_id,

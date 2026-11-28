@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import (
 from src.auth.models import TokenPayload
 from src.middleware.auth_middleware import get_jwt_service
 from src.models.db.artifact import AgentArtifact
+from src.models.db.claim_support import AgentClaimSupport
 from src.models.db.evaluation_result import AgentEvaluationResult
 from src.models.db.evidence import AgentEvidence
 from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
@@ -201,6 +202,7 @@ async def seeded() -> AsyncIterator[tuple[httpx.AsyncClient, async_sessionmaker[
             AgentRunConfigSnapshot,
             AgentArtifact,
             AgentEvidence,
+            AgentClaimSupport,
             AgentEvaluationResult,
             AgentRunEvent,
         ):
@@ -704,12 +706,36 @@ async def test_each_response_carries_the_fields_the_web_adapters_require(
     client, factory = seeded
     async with factory() as db:
         await _seed_run(db, ORG_A, "run-a", events=1, evaluate="passed")
+        db.add(
+            AgentClaimSupport(
+                claim_support_id="cs-adapter-check",
+                run_id="run-a",
+                artifact_id="run-a-artifact",
+                claim_id="char:0-10",
+                organization_id=uuid.UUID(ORG_A),
+                claim_text="Adapter contract claim.",
+                status="supported",
+                evidence_ids=["run-a-evidence"],
+                evidence_count=1,
+                absent_evidence_reason=None,
+                evaluator_id="fixture.claim_support",
+                evaluator_version="1",
+                producer_kind="system",
+                explanation="Verified by fixture containment.",
+                evaluated_at=T0,
+                recorded_at=T0,
+            )
+        )
+        await db.commit()
 
     adapters = _required_adapter_fields()
     evidence_page = (
         await client.get("/api/v1/runs/run-a/evidence", headers=_as(ORG_A))
     ).json()
     assert evidence_page["run_id"] == "run-a"
+    evaluations_body = (
+        await client.get("/api/v1/runs/run-a/evaluations", headers=_as(ORG_A))
+    ).json()
     served = {
         "adaptRun": (await client.get("/api/v1/runs/run-a", headers=_as(ORG_A))).json(),
         "adaptTask": _first(
@@ -722,9 +748,8 @@ async def test_each_response_carries_the_fields_the_web_adapters_require(
         "adaptArtifact": _first(
             await client.get("/api/v1/runs/run-a/artifacts", headers=_as(ORG_A))
         ),
-        "adaptEvaluation": _first(
-            await client.get("/api/v1/runs/run-a/evaluations", headers=_as(ORG_A))
-        ),
+        "adaptEvaluation": evaluations_body["items"][0],
+        "adaptClaimSupport": evaluations_body["claim_supports"][0],
         "adaptEvent": _first(
             await client.get("/api/v1/runs/run-a/event-history", headers=_as(ORG_A))
         ),
@@ -808,3 +833,252 @@ def _cancelled_run() -> AgentRun:
         created_at=T0,
         updated_at=T0,
     )
+
+
+async def test_openapi_exposes_claim_support_and_run_event_schema_families(
+    seeded,
+) -> None:
+    from src.api.main import app
+
+    schemas = {
+        name.lower().replace("_", "")
+        for name in app.openapi()["components"]["schemas"]
+    }
+    for family in (
+        "workflow",
+        "run",
+        "task",
+        "runevent",
+        "evidence",
+        "claimsupport",
+        "artifact",
+        "evaluation",
+    ):
+        assert any(family in name for name in schemas), (family, sorted(schemas))
+
+
+async def test_claim_supports_are_exposed_latest_per_claim_and_isolated_by_tenant(
+    seeded,
+) -> None:
+    import hashlib
+    import json
+
+    client, factory = seeded
+    report_payload = {"summary": "Claim A is verified by fixture evidence."}
+    report_text = json.dumps(report_payload, sort_keys=True)
+    report_digest = hashlib.sha256(report_text.encode("utf-8")).hexdigest()
+
+    async with factory() as db:
+        await _seed_run(db, ORG_A, "run-a", evaluate="passed")
+        await _seed_run(db, ORG_B, "run-b", evaluate="passed")
+        org_a = uuid.UUID(ORG_A)
+        org_b = uuid.UUID(ORG_B)
+        db.add(
+            AgentArtifact(
+                artifact_id="run-a-report",
+                run_id="run-a",
+                task_id="run-a-task",
+                organization_id=org_a,
+                kind="research_report",
+                media_type="application/json",
+                storage_uri="inline://run-a-report",
+                content_sha256=report_digest,
+                status="final",
+                trust="derived_untrusted",
+                producer="direct_execution_service",
+                producer_kind="system",
+                metadata_={"content": report_text},
+                created_at=T0 + timedelta(seconds=5),
+                updated_at=T0 + timedelta(seconds=5),
+            )
+        )
+        db.add(
+            AgentClaimSupport(
+                claim_support_id="cs-initial",
+                run_id="run-a",
+                artifact_id="run-a-report",
+                claim_id="char:0-40",
+                organization_id=org_a,
+                claim_text="Claim A is verified by fixture evidence.",
+                status="unsupported",
+                evidence_ids=[],
+                evidence_count=0,
+                absent_evidence_reason="not_attempted",
+                evaluator_id="claim_support_resolver",
+                evaluator_version="1",
+                producer_kind="system",
+                explanation="Initial pass before containment.",
+                evaluated_at=T0,
+                recorded_at=T0,
+            )
+        )
+        db.add(
+            AgentClaimSupport(
+                claim_support_id="cs-containment",
+                run_id="run-a",
+                artifact_id="run-a-report",
+                claim_id="char:0-40",
+                organization_id=org_a,
+                claim_text="Claim A is verified by fixture evidence.",
+                status="supported",
+                evidence_ids=["run-a-evidence"],
+                evidence_count=1,
+                absent_evidence_reason=None,
+                evaluator_id="fixture.claim_support",
+                evaluator_version="1",
+                producer_kind="system",
+                explanation="method=containment fixture=fx: labelled supported.",
+                evaluated_at=T0 + timedelta(seconds=10),
+                recorded_at=T0 + timedelta(seconds=10),
+            )
+        )
+        db.add(
+            AgentClaimSupport(
+                claim_support_id="cs-planted",
+                run_id="run-a",
+                artifact_id="run-a-report",
+                claim_id="char:99-120",
+                organization_id=org_b,
+                claim_text="Planted foreign tenant claim.",
+                status="unsupported",
+                evidence_ids=[],
+                evidence_count=0,
+                absent_evidence_reason="not_attempted",
+                evaluator_id="fixture.claim_support",
+                evaluator_version="1",
+                producer_kind="system",
+                explanation="Planted row.",
+                evaluated_at=T0 + timedelta(seconds=12),
+                recorded_at=T0 + timedelta(seconds=12),
+            )
+        )
+        await db.commit()
+
+    evals = await client.get("/api/v1/runs/run-a/evaluations", headers=_as(ORG_A))
+    assert evals.status_code == 200, evals.text
+    eval_body = evals.json()
+    assert len(eval_body["claim_supports"]) == 1
+    verdict = eval_body["claim_supports"][0]
+    assert verdict["claim_support_id"] == "cs-containment"
+    assert verdict["status"] == "supported"
+    assert verdict["evidence_ids"] == ["run-a-evidence"]
+    assert verdict["evaluator_id"] == "fixture.claim_support"
+    assert verdict["producer_kind"] == "system"
+    assert "cs-planted" not in evals.text
+
+    artifacts = await client.get("/api/v1/runs/run-a/artifacts", headers=_as(ORG_A))
+    assert artifacts.status_code == 200, artifacts.text
+    assert "inline://" not in artifacts.text and "secret-store" not in artifacts.text
+    report_artifact = next(
+        a for a in artifacts.json()["items"] if a["artifact_id"] == "run-a-report"
+    )
+    assert report_artifact["content"] == report_payload
+    assert report_artifact["evidence_ids"] == ["run-a-evidence"]
+    assert [c["claim_support_id"] for c in report_artifact["claims"]] == [
+        "cs-containment"
+    ]
+
+    assert (
+        await client.get("/api/v1/runs/run-a/evaluations", headers=_as(ORG_B))
+    ).status_code == 404
+    assert (
+        await client.get("/api/v1/runs/run-a/artifacts", headers=_as(ORG_B))
+    ).status_code == 404
+
+
+async def test_evidence_excerpt_verifies_snapshot_digest_and_isolates_tenants(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from src.core.acquisition.snapshots import FilesystemSnapshotStore
+    from src.core.config import settings
+    from src.core.contracts.redaction import snapshot_digest
+
+    client, factory = seeded
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+    store = FilesystemSnapshotStore(root=tmp_path)
+    payload_bytes = b"Synthetic benchmark reduced forecast error by 14 percent."
+    uri = store.put(payload_bytes)
+    digest = snapshot_digest(payload_bytes)
+
+    async with factory() as db:
+        await _seed_run(db, ORG_A, "run-a")
+        org_a = uuid.UUID(ORG_A)
+        db.add(
+            AgentArtifact(
+                artifact_id="snap-real",
+                run_id="run-a",
+                task_id="run-a-task",
+                organization_id=org_a,
+                kind="source_snapshot",
+                media_type="text/plain",
+                storage_uri=uri,
+                content_sha256=digest,
+                status="final",
+                trust="external_untrusted",
+                producer="search-evidence-recorder",
+                producer_kind="system",
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+        db.add(
+            AgentEvidence(
+                evidence_id="ev-real",
+                run_id="run-a",
+                task_id="run-a-task",
+                organization_id=org_a,
+                source_type="search_result",
+                source_uri="https://example.test/paper",
+                snapshot_artifact_id="snap-real",
+                content_sha256=digest,
+                locator=f"bytes:0-{len(payload_bytes)}",
+                locator_scheme="bytes",
+                locator_start=0,
+                locator_end=len(payload_bytes),
+                trust="external_untrusted",
+                producer_kind="system",
+                parent_evidence_ids=[],
+                acquired_at=T0,
+            )
+        )
+        await db.commit()
+
+    own = await client.get(
+        "/api/v1/runs/run-a/evidence/ev-real/excerpt", headers=_as(ORG_A)
+    )
+    assert own.status_code == 200, own.text
+    body = own.json()
+    assert body["evidence_id"] == "ev-real"
+    assert body["run_id"] == "run-a"
+    assert body["content_sha256"] == digest
+    assert body["locator"] == f"bytes:0-{len(payload_bytes)}"
+    assert body["availability"] == "available"
+    assert body["excerpt"] == payload_bytes.decode("utf-8")
+    assert str(tmp_path) not in own.text and "file://" not in own.text
+
+    foreign = await client.get(
+        "/api/v1/runs/run-a/evidence/ev-real/excerpt", headers=_as(ORG_B)
+    )
+    missing = await client.get(
+        "/api/v1/runs/run-a/evidence/no-such-ev/excerpt", headers=_as(ORG_A)
+    )
+    assert foreign.status_code == 404
+    assert missing.status_code == 404
+
+    unreadable = await client.get(
+        "/api/v1/runs/run-a/evidence/run-a-evidence/excerpt", headers=_as(ORG_A)
+    )
+    assert unreadable.status_code == 200, unreadable.text
+    assert unreadable.json()["availability"] == "unavailable"
+    assert unreadable.json()["excerpt"] is None
+
+    # Corrupting the snapshot file on disk fails digest verification and returns unavailable.
+    snapshot_path = tmp_path / digest[:2] / digest
+    snapshot_path.chmod(0o644)
+    snapshot_path.write_bytes(b"Tampered snapshot bytes that do not match digest.")
+    tampered = await client.get(
+        "/api/v1/runs/run-a/evidence/ev-real/excerpt", headers=_as(ORG_A)
+    )
+    assert tampered.status_code == 200, tampered.text
+    assert tampered.json()["availability"] == "unavailable"
+    assert tampered.json()["excerpt"] is None

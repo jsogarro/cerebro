@@ -8,10 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.api.services.evidence_service import (
     DEFAULT_EVIDENCE_LIMIT,
     MAX_EVIDENCE_LIMIT,
+    EvidenceNotFoundError,
     InvalidEvidenceCursorError,
+    RunEvidenceExcerpt,
     RunEvidencePage,
     RunNotFoundError,
     list_run_evidence,
+    read_run_evidence_excerpt,
 )
 from src.middleware.auth_middleware import get_current_token
 from src.middleware.tenant_context import TenantContext, get_tenant_context
@@ -52,6 +55,31 @@ async def get_run_evidence(
     except InvalidEvidenceCursorError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+
+@router.get(
+    "/runs/{run_id}/evidence/{evidence_id}/excerpt",
+    response_model=RunEvidenceExcerpt,
+)
+async def get_run_evidence_excerpt(
+    run_id: str,
+    evidence_id: str,
+    tenant_context: TenantContext = Depends(get_tenant_context),
+    session: AsyncSession = SessionDep,
+) -> RunEvidenceExcerpt:
+    """Return a digest-verified evidence excerpt for a tenant-owned run."""
+    try:
+        return await read_run_evidence_excerpt(
+            session,
+            run_id,
+            evidence_id,
+            organization_id=tenant_context.organization_id,
+        )
+    except (RunNotFoundError, EvidenceNotFoundError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
 
