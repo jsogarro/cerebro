@@ -359,6 +359,22 @@ class RunLifecycleRepository:
         )
         return list((await self.session.execute(query)).scalars().all())
 
+    async def get_run_by_idempotency_key(
+        self,
+        idempotency_key: str,
+        *,
+        organization_id: OrganizationId,
+    ) -> AgentRun | None:
+        """Fetch one run row by its tenant-scoped idempotency key."""
+        normalized_organization_id = normalize_organization_id(organization_id)
+        result = await self.session.execute(
+            select(AgentRun).where(
+                AgentRun.organization_id == normalized_organization_id,
+                AgentRun.idempotency_key == idempotency_key,
+            )
+        )
+        return result.scalar_one_or_none()
+
     async def list_non_terminal_runs(
         self, *, organization_id: OrganizationId = None
     ) -> list[AgentRun]:

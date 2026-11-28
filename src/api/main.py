@@ -162,9 +162,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Starting Research Platform API", environment=settings.ENVIRONMENT)
     require_document_key(settings)
     # An invalid enabled catalogue entry must stop startup, not the first request.
-    get_workflow_catalog()
+    workflow_catalog = get_workflow_catalog()
 
     async with AsyncExitStack() as resources:
+        app.state.workflow_catalog = workflow_catalog
+        resources.callback(
+            _remove_app_state_if_owned,
+            app,
+            "workflow_catalog",
+            workflow_catalog,
+        )
         from src.middleware.auth_middleware import close_jwt_service
 
         resources.push_async_callback(
@@ -481,6 +488,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             app,
             "direct_execution_service",
             direct_execution_service,
+        )
+
+        from src.api.services.workflow_launch_service import WorkflowLaunchService
+
+        workflow_launch_service = WorkflowLaunchService(
+            workflow_catalog,
+            execution_service=direct_execution_service,
+            session_factory=durable_session_factory,
+        )
+        app.state.workflow_launch_service = workflow_launch_service
+        resources.callback(
+            _remove_app_state_if_owned,
+            app,
+            "workflow_launch_service",
+            workflow_launch_service,
         )
 
         agent_execution_service = configure_agent_execution_service(

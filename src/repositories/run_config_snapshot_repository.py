@@ -134,6 +134,7 @@ class RunConfigSnapshotRepository:
         *,
         authority_id: str,
         authority_version: str,
+        organization_id: OrganizationId = None,
         limit: int = 1,
     ) -> list[AgentRunConfigSnapshot]:
         """Look up snapshots by the immutable authority they were admitted under.
@@ -152,6 +153,11 @@ class RunConfigSnapshotRepository:
             .order_by(AgentRunConfigSnapshot.created_at)
             .limit(limit)
         )
+        if organization_id is not None:
+            query = query.where(
+                AgentRunConfigSnapshot.organization_id
+                == normalize_organization_id(organization_id)
+            )
         result = await self.session.execute(query)
         return list(result.scalars().all())
 

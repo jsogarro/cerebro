@@ -16,6 +16,7 @@ Key Features:
 import asyncio
 import copy
 import hashlib
+import inspect
 import json
 import os
 import socket
@@ -82,6 +83,7 @@ from src.services.model_invocation import (
     MODEL_INVOCATION_CONTEXT_KEY,
     ModelInvocationContext,
 )
+from src.services.prompts.agent_prompts import collect_worker_prompt_pins
 
 from ...agents.models import AgentTask
 from ...agents.supervisors.base_supervisor import BaseSupervisor
@@ -145,8 +147,6 @@ from .execution_authority_resolver import (
     ExecutionAuthorityRequiredError,
     ExecutionAuthorityResolver,
     ExecutionAuthorityUnavailableError,
-    PersistedExecutionAuthorityResolver,
-    enforce_authority_tenant,
     serialize_execution_authority_binding,
     tenant_owns_authority,
 )
@@ -252,12 +252,31 @@ class RunAlreadyAdmittedError(RuntimeError):
     of surfacing an ordinary cross-replica race as a 500.
     """
 
-    def __init__(self, execution_id: str) -> None:
+    def __init__(self, execution_id: str, *, run_id: str | None = None) -> None:
         super().__init__(
             f"run already admitted by another process; coalescing onto "
             f"execution {execution_id!r}"
         )
         self.execution_id = execution_id
+        self.run_id = run_id
+
+
+@dataclass(frozen=True)
+class AdmittedExecution:
+    """An execution whose durable admission has been prepared or committed."""
+
+    execution_id: str
+    run_id: str
+    project_id: str
+    status: str
+    replayed: bool = False
+    _execution_status: "ExecutionStatus | None" = field(default=None, repr=False)
+    _project: ResearchProject | None = field(default=None, repr=False)
+    _context: dict[str, Any] | None = field(default=None, repr=False)
+    _execution_policy: RoutingExecutionPolicy | None = field(default=None, repr=False)
+    _fixture_result: dict[str, Any] | None = field(default=None, repr=False)
+    _routing_decision: MASRRoutingDecision | None = field(default=None, repr=False)
+    _execution_plan: ExecutionPlan | None = field(default=None, repr=False)
 
 
 class RunParamsConflictError(ValueError):
@@ -900,121 +919,159 @@ class DirectExecutionService:
         context[CAPABILITY_GRANTS_CONTEXT_KEY] = execution_status.capability_grants
         return context
 
+    async def _admit_run_in_session(
+        self,
+        session: Any,
+        *,
+        execution_status: ExecutionStatus,
+        binding: ExecutionAuthorityBinding,
+        task: Task,
+        attempt: Attempt,
+        queued_run: Run,
+        ready_task: Task,
+        now: datetime,
+        snapshot_metadata: Mapping[str, Any] | None = None,
+    ) -> tuple[int | None, tuple[CapabilityGrant, ...]]:
+        """Write every admission row and acquire the P03 ownership lease inside ``session``."""
+        repo = RunLifecycleRepository(session)
+        await repo.create_run(binding.run, organization_id=binding.run.tenant_id)
+        await repo.enforce_admission_caps(
+            binding.run.tenant_id,
+            max_concurrent_per_org=settings.RUN_MAX_CONCURRENT_PER_ORG,
+            max_daily_per_org=settings.RUN_MAX_DAILY_PER_ORG,
+        )
+        await repo.record_run_transition(
+            queued_run, organization_id=binding.run.tenant_id
+        )
+        await repo.create_task(task, organization_id=binding.run.tenant_id)
+        await repo.record_task_transition(
+            ready_task, organization_id=binding.run.tenant_id
+        )
+        await repo.create_attempt(
+            attempt,
+            run_id=binding.run.run_id,
+            organization_id=binding.run.tenant_id,
+        )
+        # Owned from admission, in the same transaction, so there is no instant
+        # at which the run is running unowned. Leases use Postgres time; the
+        # SQLite development mode runs unleased and unfenced.
+        fencing_token = None
+        if session.get_bind().dialect.name == "postgresql":
+            fencing_token = await repo.acquire_lease(
+                binding.run.run_id,
+                owner=self.owner_instance_id,
+                ttl_seconds=self.lease_ttl_seconds,
+                organization_id=binding.run.tenant_id,
+            )
+            if fencing_token is None:
+                raise RuntimeError("a run admitted just now was already owned")
+        capability_grants = self.capability_issuer.issue(
+            binding,
+            run_id=queued_run.run_id,
+            task_id=task.task_id,
+            issued_at=now,
+        )
+        capability_repo = CapabilityRepository(session)
+        for grant in capability_grants:
+            await capability_repo.create_grant(
+                grant,
+                organization_id=queued_run.tenant_id,
+            )
+        await self._persist_config_snapshot(
+            session, binding, extra_configuration=snapshot_metadata
+        )
+        await self._append_event(
+            session,
+            run=queued_run,
+            event_type="run.admitted",
+            payload={
+                "execution_id": execution_status.execution_id,
+                "task_id": task.task_id,
+                "attempt_id": attempt.attempt_id,
+            },
+            occurred_at=now,
+        )
+        return fencing_token, capability_grants
+
     async def _admit_run(
         self,
         execution_status: ExecutionStatus,
         binding: ExecutionAuthorityBinding,
         project: ResearchProject,
+        *,
+        snapshot_metadata: Mapping[str, Any] | None = None,
+        session: Any | None = None,
     ) -> None:
         """Persist the admitted run, its task, its attempt, and its config snapshot.
 
-        Advances the run/task to their post-admission resting states
-        (``QUEUED``/``READY``) so exactly one further transition
-        (``QUEUED``/``READY`` -> ``RUNNING``) is needed once execution
-        actually starts. On success, caches the persisted contracts on
-        ``execution_status`` so later phases advance from real state.
-
-        The configuration snapshot is written in the same transaction as the
-        run row, which is what makes a run *pinned*: the exact workflow,
-        routing policy, worker assignments, provider policy, and budget it
-        was admitted under survive a deployment that changes any of them.
+        When ``session`` is provided, writes are flushed inside the caller's
+        transaction without committing or rolling back so callers (such as
+        single-transaction project creation + launch) can commit atomically
+        before scheduling background work.
 
         Raises:
             RunAdmissionError: Persistence is configured but the admission
-                write did not land. Nothing is started — a run whose
-                admission the database never accepted has no durable record
-                for any later transition to advance, and continuing would
-                mean reporting outcomes nothing backs. A service with no
-                session factory has no such record to contradict and returns
-                normally.
-            RunAlreadyAdmittedError: The write failed because a concurrent,
-                cross-process admission already durably won this exact run —
-                not a database problem, so not treated as one. Carries the
-                execution id the caller should coalesce onto.
+                write did not land.
+            RunAlreadyAdmittedError: A concurrent, cross-process admission
+                already durably won this run or idempotency key.
             RunCapExceededError: The organization's concurrent or 24-hour run
                 admission cap was exceeded; the transaction was rolled back and
                 no row remains.
         """
-        if not self.session_factory:
+        if session is None and not self.session_factory:
             return
-        try:
-            now = datetime.now(UTC)
-            task, attempt = self._new_task_and_attempt(
-                binding.run,
-                execution_id=execution_status.execution_id,
-                project=project,
-                now=now,
-            )
-            queued_run = binding.run.transition_to(RunStatus.QUEUED, at=now)
-            ready_task = task.transition_to(TaskStatus.READY, at=now)
-            lease_sent_at = time.monotonic()
 
-            async with self._tenant_session(binding.run.tenant_id) as session:
+        now = datetime.now(UTC)
+        task, attempt = self._new_task_and_attempt(
+            binding.run,
+            execution_id=execution_status.execution_id,
+            project=project,
+            now=now,
+        )
+        queued_run = binding.run.transition_to(RunStatus.QUEUED, at=now)
+        ready_task = task.transition_to(TaskStatus.READY, at=now)
+        lease_sent_at = time.monotonic()
+
+        if session is not None:
+            fencing_token, capability_grants = await self._admit_run_in_session(
+                session,
+                execution_status=execution_status,
+                binding=binding,
+                task=task,
+                attempt=attempt,
+                queued_run=queued_run,
+                ready_task=ready_task,
+                now=now,
+                snapshot_metadata=snapshot_metadata,
+            )
+            execution_status.run_id = queued_run.run_id
+            execution_status._fencing_token = fencing_token
+            execution_status._lease_confirmed_until = (
+                lease_sent_at + self.lease_ttl_seconds
+            )
+            execution_status._run = queued_run
+            execution_status._task = ready_task
+            execution_status._attempt = attempt
+            execution_status.capability_grants = capability_grants
+            return
+
+        try:
+            async with self._tenant_session(binding.run.tenant_id) as own_session:
                 try:
-                    repo = RunLifecycleRepository(session)
-                    await repo.create_run(
-                        binding.run, organization_id=binding.run.tenant_id
+                    fencing_token, capability_grants = await self._admit_run_in_session(
+                        own_session,
+                        execution_status=execution_status,
+                        binding=binding,
+                        task=task,
+                        attempt=attempt,
+                        queued_run=queued_run,
+                        ready_task=ready_task,
+                        now=now,
+                        snapshot_metadata=snapshot_metadata,
                     )
-                    await repo.enforce_admission_caps(
-                        binding.run.tenant_id,
-                        max_concurrent_per_org=settings.RUN_MAX_CONCURRENT_PER_ORG,
-                        max_daily_per_org=settings.RUN_MAX_DAILY_PER_ORG,
-                    )
-                    await repo.record_run_transition(
-                        queued_run, organization_id=binding.run.tenant_id
-                    )
-                    await repo.create_task(task, organization_id=binding.run.tenant_id)
-                    await repo.record_task_transition(
-                        ready_task, organization_id=binding.run.tenant_id
-                    )
-                    await repo.create_attempt(
-                        attempt,
-                        run_id=binding.run.run_id,
-                        organization_id=binding.run.tenant_id,
-                    )
-                    # Owned from admission, in the same transaction, so there
-                    # is no instant at which the run is running unowned. Leases
-                    # use Postgres time; the SQLite development mode runs
-                    # unleased and unfenced.
-                    fencing_token = None
-                    if session.get_bind().dialect.name == "postgresql":
-                        fencing_token = await repo.acquire_lease(
-                            binding.run.run_id,
-                            owner=self.owner_instance_id,
-                            ttl_seconds=self.lease_ttl_seconds,
-                            organization_id=binding.run.tenant_id,
-                        )
-                        if fencing_token is None:
-                            raise RuntimeError(
-                                "a run admitted just now was already owned"
-                            )
-                    capability_grants = self.capability_issuer.issue(
-                        binding,
-                        run_id=queued_run.run_id,
-                        task_id=task.task_id,
-                        issued_at=now,
-                    )
-                    capability_repo = CapabilityRepository(session)
-                    for grant in capability_grants:
-                        await capability_repo.create_grant(
-                            grant,
-                            organization_id=queued_run.tenant_id,
-                        )
-                    await self._persist_config_snapshot(session, binding)
-                    await self._append_event(
-                        session,
-                        run=queued_run,
-                        event_type="run.admitted",
-                        payload={
-                            "execution_id": execution_status.execution_id,
-                            "task_id": task.task_id,
-                            "attempt_id": attempt.attempt_id,
-                        },
-                        occurred_at=now,
-                    )
-                    await session.commit()
+                    await own_session.commit()
                 except BaseException:
-                    await session.rollback()
+                    await own_session.rollback()
                     raise
 
             execution_status.run_id = queued_run.run_id
@@ -1030,25 +1087,30 @@ class DirectExecutionService:
                 execution_status.execution_id
             )
         except IntegrityError as exc:
-            # A cross-process duplicate admission of the exact same run
-            # conflicts on ``uq_agent_run_tenant_idempotency`` — the run
-            # really was admitted, just not by this process. Re-run the same
-            # durable lookup a replayed admission uses (a fresh session: this
-            # one is aborted by the constraint violation) and coalesce onto
-            # whatever it finds. If nothing is found the conflict was not
-            # this run after all, and the failure is a genuine one — fail
-            # closed exactly as before rather than guessing.
             winner_execution_id = await self._durably_recorded_execution_id(
                 binding.run.run_id, organization_id=binding.run.tenant_id
             )
+            winner_run_id: str | None = (
+                binding.run.run_id if winner_execution_id is not None else None
+            )
+            if winner_execution_id is None:
+                by_key = await self._durably_recorded_execution_by_idempotency_key(
+                    binding.run.idempotency_key,
+                    organization_id=binding.run.tenant_id,
+                )
+                if by_key is not None:
+                    winner_run_id, winner_execution_id = by_key
             if winner_execution_id is not None:
                 logger.info(
                     "cross_process_admission_coalesced",
                     execution_id=execution_status.execution_id,
                     run_id=binding.run.run_id,
+                    winner_run_id=winner_run_id,
                     winner_execution_id=winner_execution_id,
                 )
-                raise RunAlreadyAdmittedError(winner_execution_id) from exc
+                raise RunAlreadyAdmittedError(
+                    winner_execution_id, run_id=winner_run_id
+                ) from exc
             logger.warning(
                 "run_admission_persistence_failed",
                 execution_id=execution_status.execution_id,
@@ -1072,40 +1134,59 @@ class DirectExecutionService:
             ) from exc
 
     async def _persist_config_snapshot(
-        self, session: Any, binding: ExecutionAuthorityBinding
+        self,
+        session: Any,
+        binding: ExecutionAuthorityBinding,
+        *,
+        extra_configuration: Mapping[str, Any] | None = None,
     ) -> None:
-        """Freeze the configuration this run is pinned to, inside ``session``.
+        """Freeze the configuration and concrete prompt pins this run was admitted with.
 
-        Only the versions the authority binding actually carries are pinned
-        as structured ``PinnedVersions``; the rest of the pinned semantics
-        live in the serialized configuration blob, which is the complete
-        compiled binding. Prompts, evaluators, and artifact schemas are not
-        individually versioned by any component today, so nothing invents a
-        version for them.
-
-        A resolver that can persist (the production
-        ``PersistedExecutionAuthorityResolver``) writes through its own
-        ``register`` so its in-process cache and the durable row are warmed
-        together; any other resolver still gets the durable row.
+        Records concrete prompt template versions and SHA-256 digests for all
+        planned workers with tracked prompt templates into both
+        ``PinnedVersions.components`` and the hashed ``configuration`` blob so
+        runs are reproducibly pinned at admission.
         """
+        prompt_pins = collect_worker_prompt_pins(
+            worker.worker_type for worker in binding.workers
+        )
         pinned_versions = PinnedVersions(
             workflow_definition_id=binding.run.workflow_definition_id,
             workflow_definition_version=binding.run.workflow_definition_version,
             routing_policy_id=binding.run.routing_policy_id,
             routing_policy_version=binding.run.routing_policy_version,
             event_envelope_version=EVENT_ENVELOPE_VERSION,
+            components=prompt_pins,
         )
+        snapshot_extra: dict[str, Any] = (
+            dict(extra_configuration) if extra_configuration else {}
+        )
+        if prompt_pins:
+            snapshot_extra["prompt_pins"] = [
+                pin.model_dump(mode="json") for pin in prompt_pins
+            ]
         config_snapshot_id = f"{binding.run.run_id}:config"
         register = getattr(self.execution_authority_resolver, "register", None)
         if callable(register):
-            await register(
-                session,
-                binding=binding,
-                organization_id=binding.run.tenant_id,
-                config_snapshot_id=config_snapshot_id,
-                pinned_versions=pinned_versions,
-            )
+            register_kwargs: dict[str, Any] = {
+                "binding": binding,
+                "organization_id": binding.run.tenant_id,
+                "config_snapshot_id": config_snapshot_id,
+                "pinned_versions": pinned_versions,
+            }
+            if snapshot_extra:
+                sig = inspect.signature(register)
+                if "extra_configuration" in sig.parameters:
+                    register_kwargs["extra_configuration"] = snapshot_extra
+            await register(session, **register_kwargs)
             return
+        configuration = serialize_execution_authority_binding(binding)
+        for key, value in snapshot_extra.items():
+            if key in configuration:
+                raise ValueError(
+                    f"extra_configuration cannot overwrite binding key {key!r}"
+                )
+            configuration[key] = value
         await RunConfigSnapshotRepository(session).create_snapshot(
             run=binding.run,
             organization_id=binding.run.tenant_id,
@@ -1113,7 +1194,7 @@ class DirectExecutionService:
             authority_id=binding.authority_id,
             authority_version=binding.authority_version,
             pinned_versions=pinned_versions,
-            configuration=serialize_execution_authority_binding(binding),
+            configuration=configuration,
         )
 
     async def _append_event(
@@ -2805,19 +2886,22 @@ class DirectExecutionService:
         if self.closed:
             raise RuntimeError("Direct execution service is closed")
 
-        loaded_binding: ExecutionAuthorityBinding | None = None
-        if authority_reference is not None and isinstance(
-            self.execution_authority_resolver, PersistedExecutionAuthorityResolver
-        ):
-            loaded_binding = await self.execution_authority_resolver.load_authority(
-                authority_reference, organization_id=organization_id
-            )
-        if loaded_binding is not None:
-            binding = enforce_authority_tenant(loaded_binding, organization_id)
-        else:
+        if authority_reference is None or self.execution_authority_resolver is None:
             binding = self._resolve_execution_authority(
                 authority_reference, organization_id=organization_id
             )
+        else:
+            resolve_async = getattr(
+                self.execution_authority_resolver, "resolve_async", None
+            )
+            if inspect.iscoroutinefunction(resolve_async):
+                binding = await resolve_async(
+                    authority_reference, organization_id=organization_id
+                )
+            else:
+                binding = self._resolve_execution_authority(
+                    authority_reference, organization_id=organization_id
+                )
         run_id = binding.run.run_id
         expected_query_sha256 = research_query_sha256(project.query.text)
         expected_domains = normalize_research_domains(project.query.domains)
@@ -3019,30 +3103,72 @@ class DirectExecutionService:
         )
         return execution_status.execution_id
 
-    async def _admit_new_execution(
+    async def _durably_recorded_execution_by_idempotency_key(
+        self, idempotency_key: str, *, organization_id: str
+    ) -> tuple[str, str] | None:
+        """Look up a winning ``(run_id, execution_id)`` by tenant + idempotency key."""
+        if not self.session_factory:
+            return None
+        try:
+            async with self._tenant_session(organization_id) as session:
+                lifecycle_repo = RunLifecycleRepository(session)
+                run_row = await lifecycle_repo.get_run_by_idempotency_key(
+                    idempotency_key, organization_id=organization_id
+                )
+                if run_row is None:
+                    return None
+                if not tenant_owns_authority(
+                    organization_id, str(run_row.organization_id)
+                ):
+                    return None
+                tasks = await lifecycle_repo.get_tasks_for_run(
+                    run_row.run_id, organization_id=organization_id
+                )
+                if not tasks:
+                    return None
+                return run_row.run_id, tasks[0].task_key
+        except Exception as exc:
+            logger.warning(
+                "durable_idempotency_lookup_failed",
+                error=str(exc),
+            )
+            raise RunAdmissionError(
+                "cannot determine whether idempotency key was already admitted"
+            ) from exc
+
+    async def admit_trusted_execution(
         self,
         project: ResearchProject,
         binding: ExecutionAuthorityBinding,
+        routing_decision: MASRRoutingDecision,
         *,
-        context: dict[str, Any] | None,
-        execution_policy: RoutingExecutionPolicy | None,
-        fixture_result: dict[str, Any] | None,
-    ) -> str:
-        """Route, admit, and dispatch one genuinely new run.
+        context: dict[str, Any] | None = None,
+        execution_policy: RoutingExecutionPolicy | None = None,
+        fixture_result: dict[str, Any] | None = None,
+        snapshot_metadata: Mapping[str, Any] | None = None,
+        session: Any | None = None,
+        dispatch: bool = True,
+    ) -> AdmittedExecution:
+        """Compile, topology-admit, durably persist, and optionally schedule a run.
 
-        Only ever reached while holding the in-flight claim for this run, so
-        it may assume it is the only admission of ``binding.run`` in this
-        process — but not the only admission across *every* process: another
-        replica can win the same run's durable INSERT between this caller's
-        own pre-admission lookup and its own. See
-        :meth:`_admit_run`/``RunAlreadyAdmittedError``.
+        Internal application interface shared by both the reference-based
+        ``start_research_execution`` path and ``WorkflowLaunchService.launch``.
+        Never routes a second time; takes the server-built authority binding and
+        already-selected routing proposal and converges on the single compiler,
+        topology admission, P03 lease acquisition, and commit-before-dispatch
+        boundary.
+
+        When ``session`` is provided, ``dispatch`` must be ``False`` so the
+        caller commits its surrounding transaction (e.g. project creation + run
+        admission) before calling :meth:`schedule_admitted_execution`.
         """
-        routing_decision = await self._propose_routing(
-            project,
-            binding=binding,
-            context=context,
-            execution_policy=execution_policy,
-        )
+        if self.closed:
+            raise RuntimeError("Direct execution service is closed")
+        if session is not None and dispatch:
+            raise ValueError(
+                "cannot dispatch before a caller-owned session commits; pass "
+                "dispatch=False and call schedule_admitted_execution after commit"
+            )
         execution_plan = self.execution_plan_compiler.compile(
             routing_decision,
             binding,
@@ -3072,38 +3198,74 @@ class DirectExecutionService:
             organization_id=binding.run.tenant_id,
         )
 
-        try:
-            await self._admit_run(execution_status, binding, project)
-        except RunAlreadyAdmittedError as exc:
-            # Another replica's write already won this run durably. Nothing
-            # was started for it here — no task row, no attempt row, no
-            # background workflow task — so there is nothing to unwind;
-            # verify the winning run's parameters match before coalescing.
-            self._check_replay_params(
-                self.active_executions.get(exc.execution_id),
-                expected_query_sha256=research_query_sha256(project.query.text),
-                expected_domains=normalize_research_domains(project.query.domains),
+        await self._admit_run(
+            execution_status,
+            binding,
+            project,
+            snapshot_metadata=snapshot_metadata,
+            session=session,
+        )
+
+        admitted = AdmittedExecution(
+            execution_id=execution_id,
+            run_id=binding.run.run_id,
+            project_id=str(project.id),
+            status=(
+                execution_status._run.status.value
+                if execution_status._run is not None
+                else RunStatus.QUEUED.value
+            ),
+            replayed=False,
+            _execution_status=execution_status,
+            _project=project,
+            _context=context,
+            _execution_policy=execution_policy,
+            _fixture_result=fixture_result,
+            _routing_decision=routing_decision,
+            _execution_plan=execution_plan,
+        )
+        if dispatch:
+            self.schedule_admitted_execution(admitted)
+        return admitted
+
+    def schedule_admitted_execution(self, admitted: AdmittedExecution) -> str:
+        """Start background execution for a committed, owned admission winner.
+
+        Must be called only after the admission transaction has committed.
+        Duplicate/replayed handles or already-scheduled executions are never
+        dispatched a second time.
+        """
+        if admitted.replayed or admitted._execution_status is None:
+            return admitted.execution_id
+        execution_id = admitted.execution_id
+        if execution_id in self._workflow_tasks:
+            return execution_id
+        execution_status = admitted._execution_status
+        if (
+            self.session_factory is not None
+            and execution_status._run is None
+            and admitted.project_id
+        ):
+            raise RuntimeError(
+                "cannot schedule execution without a committed durable run"
             )
-            return exc.execution_id
 
         self.active_executions[execution_id] = execution_status
-        # ``_admit_run`` indexes the run when it has a durable identity to
-        # index. Memory-only mode deliberately does not: with no durable
-        # record there is nothing to coalesce a later replay against, and
-        # its behaviour is unchanged from Packet 3G.
+        if execution_status.run_id is not None:
+            self._execution_ids_by_run_id[execution_status.run_id] = execution_id
         self.execution_stats["total_executions"] += 1
         self.execution_stats["concurrent_executions"] += 1
 
-        # Start execution asynchronously
+        assert admitted._project is not None
         task = asyncio.create_task(
             self._execute_research_workflow(
-                project,
+                admitted._project,
                 execution_status,
-                context,
-                execution_policy,
-                fixture_result,
-                routing_decision,
-                execution_plan,
+                admitted._context,
+                admitted._execution_policy,
+                admitted._fixture_result,
+                admitted._routing_decision,
+                admitted._execution_plan,
             )
         )
         self._background_tasks.add(task)
@@ -3113,9 +3275,50 @@ class DirectExecutionService:
         if execution_status._fencing_token is not None:
             self._start_lease_heartbeat(execution_status, task)
 
-        logger.info(f"Started direct execution {execution_id} for project {project.id}")
-
+        logger.info(
+            f"Started direct execution {execution_id} for project {admitted._project.id}"
+        )
         return execution_id
+
+    async def _admit_new_execution(
+        self,
+        project: ResearchProject,
+        binding: ExecutionAuthorityBinding,
+        *,
+        context: dict[str, Any] | None,
+        execution_policy: RoutingExecutionPolicy | None,
+        fixture_result: dict[str, Any] | None,
+    ) -> str:
+        """Route, admit, and dispatch one genuinely new run.
+
+        Only ever reached while holding the in-flight claim for this run, so
+        it may assume it is the only admission of ``binding.run`` in this
+        process — but not the only admission across *every* process: another
+        replica can win the same run's durable INSERT between this caller's
+        own pre-admission lookup and its own. See
+        :meth:`_admit_run`/``RunAlreadyAdmittedError``.
+        """
+        routing_decision = await self._propose_routing(
+            project,
+            binding=binding,
+            context=context,
+            execution_policy=execution_policy,
+        )
+        try:
+            admitted = await self.admit_trusted_execution(
+                project,
+                binding,
+                routing_decision,
+                context=context,
+                execution_policy=execution_policy,
+                fixture_result=fixture_result,
+                dispatch=True,
+            )
+        except RunAlreadyAdmittedError as exc:
+            # Another replica's write already won this run durably. Coalesce
+            # onto the winner without scheduling a second task.
+            return exc.execution_id
+        return admitted.execution_id
 
     def _resolve_execution_authority(
         self,
@@ -3986,6 +4189,7 @@ async def close_direct_execution_service(
 
 __all__ = [
     "AWAITING_DURABLE_CONFIRMATION_PHASE",
+    "AdmittedExecution",
     "DirectExecutionService",
     "DurableWriteOutcome",
     "ExecutionStatus",

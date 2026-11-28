@@ -549,7 +549,7 @@ async def test_minted_bindings_not_cached(
         user_id="user-1",
         request_id="req-nc-1",
     )
-    minted_key = (minted.authority_id, minted.authority_version)
+    minted_key = (ORG_A, minted.authority_id, minted.authority_version)
     minted_ref = ExecutionAuthorityReference(
         authority_id=minted.authority_id, authority_version=minted.authority_version
     )
@@ -586,7 +586,7 @@ async def test_minted_bindings_not_cached(
         await session.commit()
 
     assert minted_key not in resolver._bindings
-    assert ("op-regular", "1") in resolver._bindings
+    assert (ORG_A, "op-regular", "1") in resolver._bindings
 
     # Snapshot for minted run is still durable in DB
     async with factory() as session:
@@ -603,7 +603,7 @@ async def test_minted_bindings_not_cached(
         warmed_count = await cold_resolver.warm_from_snapshots(session)
     assert warmed_count == 1
     assert minted_key not in cold_resolver._bindings
-    assert ("op-regular", "1") in cold_resolver._bindings
+    assert (ORG_A, "op-regular", "1") in cold_resolver._bindings
 
 
 @pytest.mark.asyncio
@@ -1014,7 +1014,7 @@ async def test_load_authority_rejects_template_row_as_runnable_authority(
 
     loaded = await resolver.load_authority(tpl_ref, organization_id=ORG_A)
     assert loaded is None
-    assert ("tpl-not-runnable", "1") not in resolver._bindings
+    assert (ORG_A, "tpl-not-runnable", "1") not in resolver._bindings
 
     service = DirectExecutionService(
         masr_router=_matching_router(),
@@ -1117,8 +1117,8 @@ async def test_warm_from_snapshots_limit_skips_minted_in_sql(
     async with factory() as session:
         warmed = await cold.warm_from_snapshots(session, limit=1)
     assert warmed == 1
-    assert ("op-second", "1") in cold._bindings
-    assert (minted.authority_id, minted.authority_version) not in cold._bindings
+    assert (ORG_A, "op-second", "1") in cold._bindings
+    assert (ORG_A, minted.authority_id, minted.authority_version) not in cold._bindings
 
 
 @pytest.mark.asyncio

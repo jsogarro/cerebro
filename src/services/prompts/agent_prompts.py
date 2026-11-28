@@ -4,8 +4,13 @@ Agent-specific prompt templates.
 This module contains prompts for different research agents.
 """
 
+import hashlib
+import inspect
+from collections.abc import Iterable
+from functools import lru_cache
 from typing import Any
 
+from src.core.contracts.pinning import PinnedComponentKind, PinnedComponentVersion
 from src.services.prompts.base_prompts import (
     add_output_format,
     compose_prompt,
@@ -43,6 +48,42 @@ def get_agent_prompt_version(agent_type: str) -> str:
     if metadata is None:
         return "unversioned"
     return metadata["version"]
+
+
+@lru_cache(maxsize=32)
+def get_agent_prompt_pin(agent_type: str) -> PinnedComponentVersion | None:
+    """Return the verifiable prompt pin (version + template digest) for a worker type.
+
+    Returns ``None`` for worker types with no tracked prompt template rather than
+    fabricating a version or digest.
+    """
+    metadata = AGENT_PROMPT_TEMPLATE_METADATA.get(agent_type)
+    if metadata is None:
+        return None
+    template_name = metadata["template"]
+    template_fn = globals().get(template_name)
+    if template_fn is None:
+        return None
+    source = inspect.getsource(template_fn)
+    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    return PinnedComponentVersion(
+        kind=PinnedComponentKind.PROMPT,
+        component_id=f"{agent_type}:{template_name}",
+        version=metadata["version"],
+        content_sha256=digest,
+    )
+
+
+def collect_worker_prompt_pins(
+    worker_types: Iterable[str],
+) -> tuple[PinnedComponentVersion, ...]:
+    """Collect deduplicated, deterministic prompt pins for a run's planned workers."""
+    pins: list[PinnedComponentVersion] = []
+    for worker_type in sorted(set(worker_types)):
+        pin = get_agent_prompt_pin(worker_type)
+        if pin is not None:
+            pins.append(pin)
+    return tuple(pins)
 
 
 def generate_literature_agent_prompt(task: dict[str, Any]) -> str:
