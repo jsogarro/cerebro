@@ -28,7 +28,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -150,9 +150,6 @@ from .execution_authority_resolver import (
     serialize_execution_authority_binding,
     tenant_owns_authority,
 )
-
-if TYPE_CHECKING:
-    from ...ai_brain.providers.openrouter_provider import OpenRouterProvider
 
 logger = get_logger()
 
@@ -453,6 +450,8 @@ class ExecutionStatus:
     agent_results: dict[str, Any] = field(default_factory=dict)
     quality_scores: dict[str, float] = field(default_factory=dict)
     final_output: dict[str, Any] | None = None
+    verification_rounds: list[dict[str, Any]] = field(default_factory=list)
+    verification_summary: dict[str, Any] = field(default_factory=dict)
 
     # Timing
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -666,7 +665,6 @@ class DirectExecutionService:
         # ``close`` can wait for them instead of leaving a transaction running.
         self._shielded_writes: set[asyncio.Future[Any]] = set()
         self._workflow_tasks: dict[str, asyncio.Task[None]] = {}
-        self._fast_path_provider: OpenRouterProvider | None = None
         self.closed = False
         # Performance metrics
         self.execution_stats = {
@@ -1316,6 +1314,11 @@ class DirectExecutionService:
                 "run_id": run.run_id,
                 "task_id": task.task_id,
                 "attempt_id": attempt.attempt_id,
+                **(
+                    {"verification_rounds": execution_status.verification_rounds}
+                    if execution_status.verification_rounds
+                    else {}
+                ),
             },
         )
         return _FinalReport(artifact=artifact, text=text)
@@ -3526,9 +3529,12 @@ class DirectExecutionService:
     ) -> dict[str, Any]:
         """Return a terminal event payload, with the run's spend when it has a ledger."""
         ledger = execution_status._budget_ledger
+        enriched = dict(fields)
+        if execution_status.verification_rounds:
+            enriched["verification_rounds"] = execution_status.verification_rounds
         if ledger is None:
-            return fields
-        return {**fields, "usage": ledger.usage_payload()}
+            return enriched
+        return {**enriched, "usage": ledger.usage_payload()}
 
     @retry(
         stop=stop_after_attempt(_WORKFLOW_MAX_ATTEMPTS),
@@ -3672,10 +3678,26 @@ class DirectExecutionService:
             )
             execution_status.agent_results = plan_result.output
             execution_status.workers_used = plan_result.workers_used
+            raw_verification = getattr(plan_result, "verification_results", None)
+            has_verification = isinstance(raw_verification, Mapping) and bool(
+                raw_verification
+            )
+            if has_verification:
+                execution_status.verification_summary = dict(raw_verification)
+                raw_rounds = getattr(plan_result, "verification_rounds", ())
+                execution_status.verification_rounds = (
+                    list(raw_rounds) if isinstance(raw_rounds, list) else []
+                )
             if not plan_result.succeeded:
                 await self._fail_run_on_worker_outcomes(execution_status, plan_result)
                 return
-            execution_status.final_output = plan_result.output
+            if has_verification and isinstance(plan_result.output, dict):
+                execution_status.final_output = {
+                    **plan_result.output,
+                    "verification": dict(raw_verification),
+                }
+            else:
+                execution_status.final_output = plan_result.output
             outcome = await self._persist_transition(
                 execution_status,
                 run_target=RunStatus.SUCCEEDED,
@@ -4383,16 +4405,6 @@ class DirectExecutionService:
         await asyncio.gather(*self._shielded_writes, return_exceptions=True)
         await self._release_leases()
 
-        provider = self._fast_path_provider
-        self._fast_path_provider = None
-        if provider is not None:
-            try:
-                await provider.close()
-            except Exception as exc:
-                logger.warning(
-                    "direct_execution_fast_path_provider_shutdown_failed",
-                    error=type(exc).__name__,
-                )
         if self._owns_supervisor_bridge:
             try:
                 await self.supervisor_bridge.cleanup()

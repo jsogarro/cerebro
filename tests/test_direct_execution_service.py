@@ -809,17 +809,12 @@ async def test_application_owned_services_close_only_the_exact_instance() -> Non
 
 
 @pytest.mark.asyncio
-async def test_close_releases_lazy_fast_path_provider_exactly_once(
+async def test_direct_execution_service_has_no_dead_fast_path_provider_attribute(
     execution_service: DirectExecutionService,
 ) -> None:
-    provider = AsyncMock()
-    execution_service._fast_path_provider = provider
-
+    assert not hasattr(execution_service, "_fast_path_provider")
     await execution_service.close()
     await execution_service.close()
-
-    provider.close.assert_awaited_once()
-    assert execution_service._fast_path_provider is None
 
 
 @pytest.mark.asyncio

@@ -25,6 +25,11 @@ from src.agents.llm_worker_base import (
     render_upstream_evidence,
 )
 from src.agents.models import AgentResult, AgentTask
+from src.agents.supervisors.verification_loop import (
+    MAX_VERIFICATION_REVISION_ROUNDS,
+    extract_verifiable_text,
+    run_verification_loop,
+)
 from src.agents.tools.mediation import WORKER_SCOPE_CONTEXT_KEY
 from src.core.budget import (
     BUDGET_LEDGER_CONTEXT_KEY,
@@ -57,9 +62,15 @@ class ExecutionTopologyUnsupportedError(ValueError):
 
 
 WorkerExecutor = Callable[[WorkerAssignment, AgentTask], Awaitable[AgentResult]]
+PlanVerifier = Callable[
+    [WorkerAssignment, AgentTask, AgentResult], Awaitable[dict[str, Any]]
+]
 CapabilityChecker = Callable[[str], bool]
 UpstreamChecker = Callable[[str, int], bool]
 """``(worker_type, direct_parent_count)`` -> can that consumer use the data."""
+
+VERIFICATION_LOOP_EVALUATOR = "verification_loop"
+SUPPORTED_EVALUATOR_REQUIREMENTS = frozenset({VERIFICATION_LOOP_EVALUATOR})
 
 # Workflow definitions at an earlier major version ordered workers by edges
 # without delivering data; replaying them under the data contract would
@@ -209,6 +220,18 @@ class PlanExecutionResult:
     worker_results: dict[str, AgentResult]
     outcomes: dict[str, WorkerOutcome] = field(default_factory=dict)
     blocked_worker_ids: tuple[str, ...] = ()
+    verification_results: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    @property
+    def verification_rounds(self) -> list[dict[str, Any]]:
+        """Flat chronological list of per-worker verifier round records."""
+        rounds: list[dict[str, Any]] = []
+        for worker_id, record in self.verification_results.items():
+            history = record.get("revision_history") or []
+            for entry in history:
+                if isinstance(entry, dict):
+                    rounds.append({"worker_id": worker_id, **entry})
+        return rounds
 
     @property
     def succeeded(self) -> bool:
@@ -256,12 +279,14 @@ class ExecutionPlanTopologyExecutor:
         worker_executor: WorkerExecutor,
         capability_checker: CapabilityChecker,
         upstream_checker: UpstreamChecker | None = None,
+        verifier: PlanVerifier | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._clock = clock
         self._worker_executor = worker_executor
         self._capability_checker = capability_checker
         self._upstream_checker = upstream_checker
+        self._verifier = verifier
 
     def admit(self, plan: ExecutionPlan) -> None:
         """Reject unsupported authority synchronously, before any dispatch."""
@@ -337,9 +362,40 @@ class ExecutionPlanTopologyExecutor:
         dependencies = self._dependencies(plan)
         completed: dict[str, AgentResult] = {}
         outcomes: dict[str, WorkerOutcome] = {}
+        verification_results: dict[str, dict[str, Any]] = {}
+        verify_workers = (
+            VERIFICATION_LOOP_EVALUATOR in decision.evaluator_requirements
+            and self._verifier is not None
+        )
         pending = set(workers)
         preflight_failures: dict[str, WorkerOutcome] = {}
         semaphore = asyncio.Semaphore(decision.budget.max_parallel_tasks)
+
+        async def _invoke_once(
+            worker: WorkerAssignment, current_task: AgentTask
+        ) -> AgentResult | None:
+            worker_id = str(worker.worker_id)
+            remaining = (plan.deadline - self._clock()).total_seconds()
+            task_limit = decision.budget.task_timeout_seconds
+            code = "DEADLINE_EXCEEDED" if remaining <= task_limit else "TASK_TIMEOUT"
+            if remaining > 0:
+                try:
+                    async with asyncio.timeout(min(remaining, task_limit)) as limit:
+                        async with semaphore:
+                            ledger.ensure_not_exceeded()
+                            result = await self._worker_executor(worker, current_task)
+                except Exception:
+                    if not limit.expired():  # raised by the worker, not our limit
+                        raise
+                else:
+                    # A worker that swallows the cancellation must not turn
+                    # a late result into a success.
+                    if not limit.expired():
+                        return result
+            preflight_failures[worker_id] = WorkerOutcome(
+                worker_id, WorkerOutcomeStatus.TIMED_OUT, code
+            )
+            return None
 
         async def execute_worker(worker: WorkerAssignment) -> AgentResult | None:
             worker_id = str(worker.worker_id)
@@ -403,29 +459,48 @@ class ExecutionPlanTopologyExecutor:
                 timeout=decision.budget.task_timeout_seconds,
                 priority=task.priority,
             )
-            # One budget covers queueing and the call: a worker waiting on the
-            # semaphore cannot outlive the plan deadline.
-            remaining = (plan.deadline - self._clock()).total_seconds()
-            task_limit = decision.budget.task_timeout_seconds
-            code = "DEADLINE_EXCEEDED" if remaining <= task_limit else "TASK_TIMEOUT"
-            if remaining > 0:
-                try:
-                    async with asyncio.timeout(min(remaining, task_limit)) as limit:
-                        async with semaphore:
-                            ledger.ensure_not_exceeded()
-                            result = await self._worker_executor(worker, worker_task)
-                except Exception:
-                    if not limit.expired():  # raised by the worker, not our limit
-                        raise
-                else:
-                    # A worker that swallows the cancellation must not turn
-                    # a late result into a success.
-                    if not limit.expired():
-                        return result
-            preflight_failures[worker_id] = WorkerOutcome(
-                worker_id, WorkerOutcomeStatus.TIMED_OUT, code
+            if not verify_workers:
+                return await _invoke_once(worker, worker_task)
+
+            assert self._verifier is not None
+            verifier_cb = self._verifier
+
+            async def _run_round(
+                current_task: AgentTask, _round: int
+            ) -> AgentResult | None:
+                return await _invoke_once(worker, current_task)
+
+            async def _verify_round(
+                worker_result: AgentResult, _content: str, _round: int
+            ) -> dict[str, Any]:
+                ledger.ensure_not_exceeded()
+                return await verifier_cb(worker, worker_task, worker_result)
+
+            def _apply_feedback(
+                current_task: AgentTask, feedback_text: str, round_num: int
+            ) -> AgentTask:
+                base_query = str(current_task.input_data.get("query") or worker.objective)
+                return replace(
+                    current_task,
+                    input_data={
+                        **current_task.input_data,
+                        "query": base_query + feedback_text,
+                        "revision_round": round_num + 1,
+                    },
+                )
+
+            final_result, verification_record = await run_verification_loop(
+                worker_label=str(worker.worker_type),
+                initial_payload=worker_task,
+                run_worker=_run_round,
+                extract_content=lambda res: extract_verifiable_text(res.output),
+                run_verifier=_verify_round,
+                apply_feedback=_apply_feedback,
+                should_verify=lambda res: classify_worker_result(worker, res).succeeded,
+                max_rounds=MAX_VERIFICATION_REVISION_ROUNDS,
             )
-            return None
+            verification_results[worker_id] = verification_record
+            return final_result
 
         while pending:
             ready = sorted(
@@ -467,6 +542,7 @@ class ExecutionPlanTopologyExecutor:
             worker_results=completed,
             outcomes=outcomes,
             blocked_worker_ids=tuple(sorted(pending)),
+            verification_results=verification_results,
         )
 
     def _invocation_context(
@@ -493,8 +569,16 @@ class ExecutionPlanTopologyExecutor:
         decision = plan.routing_decision
         if len(decision.domains) != 1:
             return "v1 topology requires exactly one domain"
-        if decision.evaluator_requirements:
+        unsupported_evaluators = (
+            set(decision.evaluator_requirements) - SUPPORTED_EVALUATOR_REQUIREMENTS
+        )
+        if unsupported_evaluators:
             return "v1 topology does not support evaluator requirements"
+        if (
+            VERIFICATION_LOOP_EVALUATOR in decision.evaluator_requirements
+            and self._verifier is None
+        ):
+            return "verification_loop requires a configured verifier"
         if decision.stop_conditions != ("complete",):
             return "v1 topology requires the complete stop condition"
         if decision.budget.max_attempts_per_task > 1:
