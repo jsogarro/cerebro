@@ -1,7 +1,7 @@
 """Add episodic memory tables with tenant organization_id and FORCE RLS policies.
 
 Revision ID: d8e4f2a6c9b1
-Revises: b2d6f9a1c4e8
+Revises: c9f4a2d7e1b3
 Create Date: 2026-11-28
 
 Creates ``episodic_events`` and ``episodic_sessions`` so the runtime role
@@ -18,7 +18,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "d8e4f2a6c9b1"
-down_revision: str | Sequence[str] | None = "b2d6f9a1c4e8"
+down_revision: str | Sequence[str] | None = "c9f4a2d7e1b3"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
