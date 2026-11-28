@@ -259,7 +259,7 @@ async def start_critique(
         raise _error(status.HTTP_409_CONFLICT, "provider_terms_unverified")
     if not settings.GEMINI_API_KEY:
         raise _error(status.HTTP_503_SERVICE_UNAVAILABLE, "provider_not_configured")
-    check = await _completed_check(session, body.similarity_check_id, document_id, ids)
+    check = await _completed_check(session, body.similarity_check_id, document, ids)
     # A run that reads a check echoes the variant that names the extra data it sends,
     # and that variant is accepted only with a check named.
     required = service.CONSENTS[1] if check else service.CONSENTS[0]
@@ -391,7 +391,7 @@ async def list_critiques(
 async def _completed_check(
     session: AsyncSession,
     check_id: uuid.UUID | None,
-    document_id: uuid.UUID,
+    document: DocumentMeta,
     ids: OwnerIds,
 ) -> CheckView | None:
     """The caller's finished check on this document, or the error that says why not."""
@@ -403,10 +403,15 @@ async def _completed_check(
         user_id=ids.user_id,
         limit=1,
     )
-    if check is None or check.document_id != document_id:
+    if check is None or check.document_id != document.id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
     if check.status not in ("succeeded", "partial"):
         raise _error(status.HTTP_409_CONFLICT, "similarity_check_not_complete")
+    if (
+        check.document_text_sha256 is None
+        or check.document_text_sha256 != document.text_sha256
+    ):
+        raise _error(status.HTTP_409_CONFLICT, "document_digest_mismatch")
     return check
 
 
@@ -449,12 +454,18 @@ async def get_report(
     check = None
     if view.similarity_check_id is not None:
         ids = owner_ids(tenant)
-        check = await SimilarityRepository(session, _cipher()).get(
+        candidate = await SimilarityRepository(session, _cipher()).get(
             view.similarity_check_id,
             organization_id=ids.organization_id,
             user_id=ids.user_id,
             limit=1,
         )
+        if (
+            candidate is not None
+            and candidate.document_id == document.id
+            and candidate.document_text_sha256 == document.text_sha256
+        ):
+            check = candidate
     return Response(
         service.render_report(view, document.text_sha256, check),
         media_type="text/plain; charset=utf-8",

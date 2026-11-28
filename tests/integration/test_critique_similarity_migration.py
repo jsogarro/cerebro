@@ -74,6 +74,14 @@ def test_the_revision_is_the_single_head() -> None:
         line for line in _alembic("postgresql://x/y", "heads").splitlines() if line
     ]
     assert len(heads) == 1 and heads[0].startswith(REVISION)
+    revisions = list(
+        (REPO_ROOT / "alembic" / "versions").glob("*critique_similarity_check.py")
+    )
+    assert len(revisions) == 1
+    assert (
+        'down_revision: str | Sequence[str] | None = "c9d4a7e2b6f1"'
+        in revisions[0].read_text()
+    )
 
 
 async def test_the_column_is_a_nullable_uuid_that_detaches_on_delete(
@@ -89,6 +97,16 @@ async def test_the_column_is_a_nullable_uuid_that_detaches_on_delete(
         )
     ).one()
     assert tuple(column) == ("uuid", "YES")
+    digest_column = (
+        await connection.execute(
+            text(
+                "SELECT data_type, is_nullable FROM information_schema.columns "
+                "WHERE table_name = 'similarity_checks' "
+                "AND column_name = 'document_text_sha256'"
+            )
+        )
+    ).one()
+    assert tuple(digest_column) == ("character varying", "YES")
     action = await connection.scalar(
         text(
             "SELECT confdeltype FROM pg_constraint WHERE conname = "
@@ -207,8 +225,10 @@ async def test_downgrade_drops_the_column_and_upgrade_restores_it(url: str) -> N
             present = await connection.scalar(
                 text(
                     "SELECT count(*) FROM information_schema.columns WHERE "
-                    "table_name = 'document_critiques' AND "
-                    "column_name = 'similarity_check_id'"
+                    "(table_name = 'document_critiques' AND "
+                    "column_name = 'similarity_check_id') OR "
+                    "(table_name = 'similarity_checks' AND "
+                    "column_name = 'document_text_sha256')"
                 )
             )
             assert present == 0

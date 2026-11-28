@@ -34,7 +34,7 @@ from src.agents.critique.roles import ROLES
 from src.core.config import settings
 from src.core.memory_encryption import document_cipher
 from src.core.untrusted_text import sanitize_model_field
-from src.middleware.tenant_context import set_postgres_tenant_context
+from src.models.db.session import tenant_session
 from src.repositories.critique_repository import (
     CritiqueRepository,
     CritiqueView,
@@ -207,8 +207,7 @@ def make_work(
     similarity_check_id: uuid.UUID | None = None,
 ) -> Callable[[], Awaitable[PanelResult | None]]:
     async def work() -> PanelResult | None:
-        async with session_factory() as session:
-            await set_postgres_tenant_context(session, str(organization_id))
+        async with tenant_session(session_factory, organization_id) as session:
             cipher = document_cipher()
             document = await UploadedDocumentRepository(session, cipher).get_text(
                 document_id, organization_id=organization_id, user_id=user_id
@@ -223,9 +222,20 @@ def make_work(
                 )
         if document is None:
             raise LookupError("document unavailable")
-        # A check deleted since admission leaves nothing to read: the run goes ahead
-        # without it, and its report says the check has since been deleted.
-        context = build_reuse_context(document.text, check) if check else None
+        # A check deleted since admission (or whose recorded digest no longer matches)
+        # leaves nothing to attach: the run goes ahead without it.
+        matching_check = (
+            check
+            if check is not None
+            and check.document_id == document_id
+            and check.document_text_sha256 == document.text_sha256
+            else None
+        )
+        context = (
+            build_reuse_context(document.text, matching_check)
+            if matching_check is not None
+            else None
+        )
         try:
             return await run_panel(document, model=model, reuse_context=context)
         except TracingEnabledRefusal:

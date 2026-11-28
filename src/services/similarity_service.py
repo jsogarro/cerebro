@@ -175,6 +175,7 @@ class RunResult:
     matches: list[MatchRecord]
     coverage: dict[str, Any]
     status: str
+    document_text_sha256: str | None = None
 
 
 @dataclass
@@ -220,8 +221,8 @@ def _upload_candidate(document_id: uuid.UUID, filename: str, body: str) -> Candi
 
 async def _load_uploads(
     session_factory: SessionFactory, job: CheckJob
-) -> tuple[str, list[str], _Sources]:
-    """The document, its declared authors and the caller's own comparison corpora.
+) -> tuple[str, str, list[str], _Sources]:
+    """The document, its digest, its declared authors and the caller's own comparison corpora.
 
     One short session, closed before any long wait, so no pooled connection is held
     while retrieval or matching runs.
@@ -233,7 +234,11 @@ async def _load_uploads(
         repository = UploadedDocumentRepository(session, document_cipher())
         extracted = await repository.get_text(job.document_id, **owner)
         meta = await repository.get_meta(job.document_id, **owner)
-        if extracted is None or meta is None:
+        if (
+            extracted is None
+            or meta is None
+            or extracted.text_sha256 != meta.text_sha256
+        ):
             raise LookupError("document unavailable")
         wanted = [
             ("comparison", i)
@@ -261,7 +266,7 @@ async def _load_uploads(
                 )
                 if origin == "comparison":
                     sources.comparison_ids.add(str(other_id))
-    return extracted.text, meta.declared_authors, sources
+    return extracted.text, meta.text_sha256, meta.declared_authors, sources
 
 
 def _origin_of(candidate: Candidate, comparison_ids: set[str]) -> str:
@@ -480,7 +485,9 @@ class _Run:
 
     async def __call__(self) -> RunResult:
         options = self._job.options
-        body, declared, sources = await _load_uploads(self._session_factory, self._job)
+        body, digest, declared, sources = await _load_uploads(
+            self._session_factory, self._job
+        )
         retrieved = await self._open_sources(body, sources)
         rows = retrieved.rows
         for origin, count in sources.loaded.items():
@@ -537,7 +544,12 @@ class _Run:
             "partial_reasons": reasons,
             "terms_dropped_non_ascii": retrieved.terms_dropped,
         }
-        return RunResult(matches, coverage, "partial" if reasons else "succeeded")
+        return RunResult(
+            matches,
+            coverage,
+            "partial" if reasons else "succeeded",
+            document_text_sha256=digest,
+        )
 
 
 def make_work(
@@ -587,6 +599,9 @@ def make_persist(
             user_id=user_id,
             matches=kept,
         )
-        return status, {"coverage": coverage}
+        fields: dict[str, Any] = {"coverage": coverage}
+        if result.document_text_sha256 is not None:
+            fields["document_text_sha256"] = result.document_text_sha256
+        return status, fields
 
     return persist

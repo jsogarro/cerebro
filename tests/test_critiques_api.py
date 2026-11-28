@@ -1064,6 +1064,9 @@ async def test_a_cancelled_request_still_schedules_the_run_it_committed(
 # ---- 08: a similarity check as untrusted citations-reviewer input ------------------
 
 
+_UNSET: Any = object()
+
+
 async def make_check(
     factory: async_sessionmaker[AsyncSession],
     document_id: uuid.UUID,
@@ -1074,8 +1077,10 @@ async def make_check(
     matches: int = 0,
     title: str = "A Third Party Title",
     own_filename: str | None = None,
+    document_text_sha256: str | None = _UNSET,
 ) -> uuid.UUID:
     from src.models.db.similarity_check import SimilarityCheck
+    from src.models.db.uploaded_document import UploadedDocument
     from src.repositories.similarity_repository import (
         MatchRecord,
         NewCheck,
@@ -1117,6 +1122,10 @@ async def make_check(
             )
         )
     async with factory() as session:
+        digest = document_text_sha256
+        if digest is _UNSET:
+            doc = await session.get(UploadedDocument, document_id)
+            digest = doc.text_sha256 if doc is not None else None
         repository = SimilarityRepository(session, document_cipher())
         check = await repository.create(
             NewCheck(
@@ -1125,6 +1134,7 @@ async def make_check(
                 user_id=user,
                 options={},
                 policy_versions={},
+                document_text_sha256=digest,
             )
         )
         await repository.add_matches(
@@ -1154,9 +1164,17 @@ async def test_a_check_that_is_not_the_callers_or_not_for_this_document_is_404_b
 ) -> None:
     document_id = await make_document(factory)
     other_document = await make_document(factory)
-    foreign = await make_check(factory, document_id, org=ORG_B, user=USER_B)
+    foreign_tenant = await make_check(factory, document_id, org=ORG_B, user=USER_B)
+    foreign_owner_same_tenant = await make_check(
+        factory, document_id, org=ORG_A, user=USER_B
+    )
     elsewhere = await make_check(factory, other_document)
-    for check_id in (foreign, elsewhere, uuid.uuid4()):
+    for check_id in (
+        foreign_tenant,
+        foreign_owner_same_tenant,
+        elsewhere,
+        uuid.uuid4(),
+    ):
         response = await start(
             client, document_id, similarity_check_id=str(check_id), **V2
         )
@@ -1164,6 +1182,52 @@ async def test_a_check_that_is_not_the_callers_or_not_for_this_document_is_404_b
     await drain()
     assert model.prompts == [] and await count(factory, UsageLedger) == 0
     assert await count(factory, DocumentCritique) == 0
+
+
+@pytest.mark.parametrize("bad_digest", ["f" * 64, None])
+async def test_a_check_with_mismatched_or_missing_document_digest_is_409_before_any_call(
+    client: httpx.AsyncClient,
+    factory: async_sessionmaker[AsyncSession],
+    model: GatedModel,
+    bad_digest: str | None,
+) -> None:
+    document_id = await make_document(factory)
+    check_id = await make_check(factory, document_id, document_text_sha256=bad_digest)
+    response = await start(client, document_id, similarity_check_id=str(check_id), **V2)
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "document_digest_mismatch"
+    await drain()
+    assert model.prompts == [] and await count(factory, UsageLedger) == 0
+    assert await count(factory, DocumentCritique) == 0
+
+
+async def test_a_digest_mismatch_discovered_at_execution_withholds_the_reuse_block(
+    client: httpx.AsyncClient,
+    factory: async_sessionmaker[AsyncSession],
+    model: GatedModel,
+) -> None:
+    from src.models.db.similarity_check import SimilarityCheck
+
+    app.state.critique_semaphore = asyncio.Semaphore(0)
+    document_id = await make_document(factory)
+    check_id = await make_check(factory, document_id, matches=3)
+    response = await start(client, document_id, similarity_check_id=str(check_id), **V2)
+    assert response.status_code == 202
+    critique_id = response.json()["id"]
+    async with factory() as session:
+        check_row = await session.get(SimilarityCheck, check_id)
+        assert check_row is not None
+        check_row.document_text_sha256 = "0" * 64
+        await session.commit()
+    app.state.critique_semaphore.release()
+    await drain()
+    assert not any("REUSE-" in p for p in model.prompts)
+    async with factory() as session:
+        row = (await session.execute(select(DocumentCritique))).scalar_one()
+    assert row.prompt_versions == service.prompt_versions()
+    report = (await client.get(f"/api/v1/critiques/{critique_id}/report")).text
+    assert "could not be read" in report
+    assert "Sources searched:" not in report
 
 
 @pytest.mark.parametrize("status", ["queued", "running", "failed"])

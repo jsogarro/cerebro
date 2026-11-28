@@ -402,7 +402,7 @@ async def start_check(
     scope: ScopeDep,
     runner: RunnerDep,
 ) -> CheckAccepted:
-    await _owned_document(scope, document_id)
+    document = await _owned_document(scope, document_id)
     await _check_comparison_documents(scope, body, document_id)
     consented = (
         body.open_sources if body.open_sources and body.open_sources.enabled else None
@@ -410,7 +410,14 @@ async def start_check(
     if consented:
         await _check_open_sources(scope, consented, document_id)
     with _reserve_worker_slot(runner.state):
-        return await _schedule(scope, runner, document_id, body, consented is not None)
+        return await _schedule(
+            scope,
+            runner,
+            document_id,
+            body,
+            consented is not None,
+            document.text_sha256,
+        )
 
 
 async def _schedule(
@@ -419,6 +426,7 @@ async def _schedule(
     document_id: uuid.UUID,
     body: SimilarityRequest,
     open_sources: bool,
+    document_text_sha256: str,
 ) -> CheckAccepted:
     ids = scope.ids
     ledger_id, open_sources_ledger_id = await _admit(scope, open_sources=open_sources)
@@ -442,6 +450,7 @@ async def _schedule(
         consent_text_sha256=service.consent_sha256() if open_sources else None,
         ledger_id=ledger_id,
         open_sources_ledger_id=open_sources_ledger_id,
+        document_text_sha256=document_text_sha256,
     )
     try:
         row = await _repository(scope.session).create(new_check)
