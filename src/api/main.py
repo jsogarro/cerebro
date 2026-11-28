@@ -21,6 +21,7 @@ from structlog import get_logger
 
 from src.ai_brain.config.integration_service import ConfigurationIntegrationService
 from src.ai_brain.router.factory import MASRRuntime
+from src.ai_brain.router.masr import MASRouter
 from src.api.auth import router as auth_router
 from src.api.middleware.cost_drift import LLMCostDriftMiddleware
 from src.api.middleware.error_envelope import (
@@ -207,7 +208,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 },
                 "create_default_components": False,
             },
-            masr_router=masr_runtime.router,
+            masr_router=(
+                masr_runtime.router
+                if isinstance(masr_runtime.router, MASRouter)
+                else None
+            ),
         )
         await model_config_service.initialize()
         resources.push_async_callback(
