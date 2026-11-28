@@ -173,16 +173,23 @@ def _lifespan_binding() -> ExecutionAuthorityBinding:
 
 
 @pytest.mark.parametrize(
-    ("error", "code"),
+    ("error", "code", "expected_status"),
     [
-        (ExecutionAuthorityRequiredError("required"), "EXECUTION_AUTHORITY_REQUIRED"),
+        (
+            ExecutionAuthorityRequiredError("required"),
+            "EXECUTION_AUTHORITY_REQUIRED",
+            422,
+        ),
         (
             ExecutionAuthorityUnavailableError("unavailable"),
             "EXECUTION_AUTHORITY_UNAVAILABLE",
+            404,
         ),
     ],
 )
-def test_routed_query_authority_rejections_are_typed_422_before_execution(error, code):
+def test_routed_query_authority_rejections_are_typed_before_execution(
+    error, code, expected_status
+):
     backend = _RoutedBackend(error)
     test_app = FastAPI()
     test_app.include_router(query_api.router)
@@ -197,7 +204,7 @@ def test_routed_query_authority_rejections_are_typed_422_before_execution(error,
         json={"query": "Test routed authority"},
     )
 
-    assert response.status_code == 422
+    assert response.status_code == expected_status
     assert response.json() == {"detail": {"code": code}}
     assert backend.start_research_execution.await_count == 1
 

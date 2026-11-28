@@ -30,6 +30,7 @@ class _FakeExecutionService:
         self,
         project: object,
         context: dict[str, Any] | None = None,
+        **_kwargs: object,
     ) -> str:
         self.started_projects.append(project)
         return "fake-execution"
@@ -123,6 +124,10 @@ def test_research_endpoint_uses_non_concrete_dependency_override() -> None:
                     "domains": ["research"],
                 },
                 "user_id": "user-1",
+                "authority_reference": {
+                    "authority_id": "auth-1",
+                    "authority_version": "1",
+                },
             },
         )
 

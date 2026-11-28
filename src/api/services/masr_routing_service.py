@@ -255,6 +255,15 @@ class MASRRoutingService:
             )
             domain = domains[0] if domains else QueryDomain.GENERAL
 
+            from src.api.services.workflow_launch_service import (
+                compute_hierarchical_catalog_cost,
+            )
+
+            cost_result = compute_hierarchical_catalog_cost(
+                decision,
+                hierarchical_optimizer=self.cost_optimizer,
+            )
+
             response = RoutingDecisionResponse(
                 routing_id=routing_id,
                 domain=domain,
@@ -263,8 +272,8 @@ class MASRRoutingService:
                 collaboration_mode=decision.collaboration_mode,
                 supervisor_allocations=supervisor_allocations,
                 selected_models=selected_models,
-                estimated_cost=decision.estimated_cost,
-                estimated_latency_ms=decision.estimated_latency_ms,
+                estimated_cost=cost_result.estimated_cost,
+                estimated_latency_ms=None,
                 confidence_score=confidence_score,
                 reasoning=self._generate_reasoning(decision),
                 alternatives=self._get_alternatives(decision),
@@ -284,50 +293,63 @@ class MASRRoutingService:
         self, request: CostEstimationRequest
     ) -> CostEstimationResponse:
         """
-        Estimate cost for query execution with breakdown.
-
-        Args:
-            request: Cost estimation request
-
-        Returns:
-            CostEstimationResponse with detailed breakdown
+        Estimate cost for query execution using the hierarchical cost model and
+        pinned model catalog pricing (G16). No provider calls are made.
         """
-        decision = await self.router.route(request.query, strategy=request.strategy)
+        from src.ai_brain.router.routing_types import RoutingExecutionPolicy
+        from src.api.services.workflow_launch_service import (
+            compute_hierarchical_catalog_cost,
+        )
+
+        decision = await self.router.route(
+            request.query,
+            strategy=request.strategy,
+            execution_policy=RoutingExecutionPolicy.fixture(),
+        )
+
+        cost_result = compute_hierarchical_catalog_cost(
+            decision,
+            hierarchical_optimizer=self.cost_optimizer,
+        )
 
         breakdown = None
-        if request.include_breakdown:
-            breakdown = CostBreakdown(
-                model_costs=decision.estimated_cost * 0.7,
-                coordination_overhead=decision.estimated_cost * 0.2,
-                memory_operations=decision.estimated_cost * 0.1,
-                total_cost=decision.estimated_cost,
-                confidence_interval=(
-                    decision.estimated_cost * 0.8,
-                    decision.estimated_cost * 1.2,
+        if request.include_breakdown and cost_result.estimated_cost is not None:
+            variance = cost_result.cost_variance or 0.0
+            ci = (
+                (
+                    max(0.0, round(cost_result.estimated_cost - variance, 8)),
+                    round(cost_result.estimated_cost + variance, 8),
                 )
                 if request.include_confidence
-                else None,
+                else None
+            )
+            breakdown = CostBreakdown(
+                model_costs=cost_result.model_costs or 0.0,
+                coordination_overhead=cost_result.coordination_overhead or 0.0,
+                memory_operations=0.0,
+                supervisor_costs=cost_result.supervisor_costs or 0.0,
+                communication_costs=cost_result.communication_costs or 0.0,
+                total_cost=cost_result.estimated_cost,
+                confidence_interval=ci,
             )
 
         # Generate recommendations
         recommendations = self._generate_cost_recommendations(decision)
 
-        # Extract complexity
+        # Extract complexity & actual model tier from primary_model
         complexity_value = (
             decision.complexity_analysis.level.value
             if hasattr(decision.complexity_analysis, "level")
             else "moderate"
         )
-        model_tier = (
-            decision.optimization_result.model_tier
-            if hasattr(decision.optimization_result, "model_tier")
-            else ModelTier.STANDARD
-        )
-        worker_count = (
-            decision.agent_allocation.worker_count
-            if hasattr(decision.agent_allocation, "worker_count")
-            else 3
-        )
+        model_tier = ModelTier.STANDARD
+        primary_model = getattr(decision.optimization_result, "primary_model", None)
+        raw_tier = getattr(primary_model, "tier", None)
+        if raw_tier is not None:
+            try:
+                model_tier = ModelTier(raw_tier.value)
+            except ValueError:
+                model_tier = ModelTier.STANDARD
 
         model_tier_map = {
             ModelTier.BASIC: 1.0,
@@ -336,7 +358,7 @@ class MASRRoutingService:
             ModelTier.PREMIUM: 4.0,
         }
         return CostEstimationResponse(
-            estimated_cost=decision.estimated_cost,
+            estimated_cost=cost_result.estimated_cost,
             breakdown=breakdown,
             confidence_score=decision.confidence_score,
             cost_factors={
@@ -344,27 +366,34 @@ class MASRRoutingService:
                     complexity_value, 0.5, min_val=0.0, max_val=1.0
                 ),
                 "model_tier": float(model_tier_map.get(model_tier, 2.0)),
-                "supervisor_count": 1.0,
-                "total_workers": float(worker_count),
-                "refinement_rounds": 1.0,
+                "supervisor_count": float(cost_result.supervisor_count),
+                "total_workers": float(cost_result.worker_count),
+                "refinement_rounds": float(cost_result.refinement_rounds),
             },
             recommendations=recommendations,
+            cost_source=cost_result.cost_source,
+            pricing_provenance=cost_result.pricing_provenance,
+            score_kind="heuristic",
         )
 
     async def evaluate_strategies(
         self, request: StrategyEvaluationRequest
     ) -> StrategyEvaluationResponse:
         """
-        Evaluate and compare routing strategies.
+        Evaluate and compare routing strategies without making provider calls.
 
-        Args:
-            request: Strategy evaluation request
-
-        Returns:
-            StrategyEvaluationResponse with comparisons
+        Cost comes from pinned model catalog pricing and the hierarchical cost
+        model; unmeasured quality and latency are reported as ``None``.
         """
-        # Determine strategies to evaluate
-        strategies = request.strategies or list(RoutingStrategy)
+        from src.ai_brain.router.routing_types import RoutingExecutionPolicy
+        from src.api.services.workflow_launch_service import (
+            compute_hierarchical_catalog_cost,
+        )
+
+        # Determine strategies to evaluate (normalize string values from use_enum_values)
+        strategies = [
+            RoutingStrategy(s) for s in (request.strategies or list(RoutingStrategy))
+        ]
 
         # Evaluate each strategy
         comparisons = []
@@ -372,25 +401,32 @@ class MASRRoutingService:
         best_score = -1.0
 
         for strategy in strategies:
-            decision = await self.router.route(request.query, strategy=strategy)
-
-            cost = decision.estimated_cost
-            quality = decision.estimated_quality
-            latency_ms = decision.estimated_latency_ms
-
-            # Apply custom weights if provided
-            weights = request.weights or {"cost": 0.3, "quality": 0.5, "latency": 0.2}
-
-            cost_score = 1.0 / (1.0 + cost)
-            latency_score = 1.0 / (1.0 + latency_ms / 10000)
-
-            recommendation_score = (
-                weights.get("cost", 0.3) * cost_score
-                + weights.get("quality", 0.5) * quality
-                + weights.get("latency", 0.2) * latency_score
+            decision = await self.router.route(
+                request.query,
+                strategy=strategy,
+                execution_policy=RoutingExecutionPolicy.fixture(),
             )
+            cost_result = compute_hierarchical_catalog_cost(
+                decision,
+                hierarchical_optimizer=self.cost_optimizer,
+            )
+            cost = cost_result.estimated_cost
+            weights = request.weights or {"cost": 0.5, "heuristic": 0.5}
+            cost_weight = float(weights.get("cost", 0.5))
+            heuristic_weight = float(
+                weights.get("heuristic", weights.get("quality", 0.5))
+            )
+            total_weight = cost_weight + heuristic_weight
+            cost_score = (1.0 / (1.0 + cost)) if cost is not None else 0.0
+            heuristic_score = max(0.0, min(1.0, float(decision.confidence_score)))
+            recommendation_score = (
+                (cost_weight * cost_score + heuristic_weight * heuristic_score)
+                / total_weight
+                if total_weight > 0
+                else heuristic_score
+            )
+            recommendation_score = max(0.0, min(1.0, recommendation_score))
 
-            # Track best strategy
             if recommendation_score > best_score:
                 best_score = recommendation_score
                 best_strategy = strategy
@@ -398,11 +434,14 @@ class MASRRoutingService:
             comparison = StrategyComparison(
                 strategy=strategy,
                 estimated_cost=cost,
-                estimated_quality=quality,
-                estimated_latency_ms=latency_ms,
+                estimated_quality=None,
+                estimated_latency_ms=None,
                 pros=self._get_strategy_pros(strategy),
                 cons=self._get_strategy_cons(strategy),
                 recommendation_score=recommendation_score,
+                cost_source=cost_result.cost_source,
+                pricing_provenance=cost_result.pricing_provenance,
+                score_kind="heuristic",
             )
             comparisons.append(comparison)
 
@@ -711,7 +750,7 @@ class MASRRoutingService:
     def _get_alternatives(
         self, decision: RoutingDecision
     ) -> list[dict[str, Any]] | None:
-        """Get alternative routing options considered"""
+        """Get alternative routing strategies not selected (unmeasured unless evaluated)."""
         alternatives = []
 
         current_strategy = decision.routing_strategy
@@ -721,8 +760,9 @@ class MASRRoutingService:
                 alternatives.append(
                     {
                         "strategy": strategy.value,
-                        "estimated_cost": decision.estimated_cost * 0.9,
-                        "estimated_latency": decision.estimated_latency_ms * 0.9,
+                        "estimated_cost": None,
+                        "estimated_latency": None,
+                        "cost_source": "not_evaluated",
                         "reason_not_selected": self._get_rejection_reason(
                             strategy, current_strategy
                         ),

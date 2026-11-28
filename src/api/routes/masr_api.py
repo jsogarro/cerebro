@@ -5,9 +5,11 @@ REST API endpoints for MASR routing intelligence, following
 "MasRouter: Learning to Route LLMs" research patterns.
 """
 
+import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from structlog import get_logger
 
 from src.api.services.masr_routing_service import MASRRoutingService
 from src.auth.models import TokenPayload
@@ -27,6 +29,38 @@ from src.models.masr_api_models import (
     StrategyEvaluationRequest,
     StrategyEvaluationResponse,
 )
+
+logger = get_logger()
+
+
+def _masr_internal_error(
+    exc: Exception,
+    *,
+    operation: str,
+    error: str,
+    error_code: str,
+    suggestions: list[str],
+) -> HTTPException:
+    """Return a generic 500 MASR error with correlation ID and zero raw exception text."""
+    correlation_id = uuid.uuid4().hex
+    logger.error(
+        "masr_api_error",
+        operation=operation,
+        error_code=error_code,
+        correlation_id=correlation_id,
+        error_type=type(exc).__name__,
+        exc_info=exc,
+    )
+    return HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail=MASRErrorResponse(
+            error=error,
+            error_code=error_code,
+            details={"correlation_id": correlation_id},
+            suggestions=suggestions,
+        ).model_dump(mode="json"),
+    )
+
 
 router = APIRouter(
     prefix="/api/v1/masr",
@@ -88,6 +122,8 @@ async def get_routing_decision(
         return await routing_service.get_routing_decision(
             request, organization_id=token.organization_id
         )
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -99,14 +135,12 @@ async def get_routing_decision(
             ).model_dump(mode="json"),
         ) from e
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=MASRErrorResponse(
-                error="Internal routing error",
-                error_code="ROUTING_ERROR",
-                details={"error": str(e)},
-                suggestions=["Retry request", "Contact support if issue persists"],
-            ).model_dump(mode="json"),
+        raise _masr_internal_error(
+            e,
+            operation="get_routing_decision",
+            error="Internal routing error",
+            error_code="ROUTING_ERROR",
+            suggestions=["Retry request", "Contact support if issue persists"],
         ) from e
 
 
@@ -135,15 +169,15 @@ async def estimate_cost(
     """
     try:
         return await routing_service.estimate_cost(request)
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=MASRErrorResponse(
-                error="Cost estimation failed",
-                error_code="ESTIMATION_ERROR",
-                details={"error": str(e)},
-                suggestions=["Try simpler query", "Check strategy selection"],
-            ).model_dump(mode="json"),
+        raise _masr_internal_error(
+            e,
+            operation="estimate_cost",
+            error="Cost estimation failed",
+            error_code="ESTIMATION_ERROR",
+            suggestions=["Try simpler query", "Check strategy selection"],
         ) from e
 
 
@@ -171,15 +205,15 @@ async def evaluate_strategies(
     """
     try:
         return await routing_service.evaluate_strategies(request)
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=MASRErrorResponse(
-                error="Strategy evaluation failed",
-                error_code="EVALUATION_ERROR",
-                details={"error": str(e)},
-                suggestions=["Reduce number of strategies", "Simplify query"],
-            ).model_dump(mode="json"),
+        raise _masr_internal_error(
+            e,
+            operation="evaluate_strategies",
+            error="Strategy evaluation failed",
+            error_code="EVALUATION_ERROR",
+            suggestions=["Reduce number of strategies", "Simplify query"],
         ) from e
 
 
@@ -207,15 +241,15 @@ async def analyze_complexity(
     """
     try:
         return await routing_service.analyze_complexity(request)
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=MASRErrorResponse(
-                error="Complexity analysis failed",
-                error_code="ANALYSIS_ERROR",
-                details={"error": str(e)},
-                suggestions=["Simplify query", "Break into sub-queries"],
-            ).model_dump(mode="json"),
+        raise _masr_internal_error(
+            e,
+            operation="analyze_complexity",
+            error="Complexity analysis failed",
+            error_code="ANALYSIS_ERROR",
+            suggestions=["Simplify query", "Break into sub-queries"],
         ) from e
 
 
@@ -239,15 +273,15 @@ async def get_strategies(
     """
     try:
         return await routing_service.get_available_strategies()
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=MASRErrorResponse(
-                error="Failed to retrieve strategies",
-                error_code="STRATEGY_LIST_ERROR",
-                details={"error": str(e)},
-                suggestions=["Retry request"],
-            ).model_dump(mode="json"),
+        raise _masr_internal_error(
+            e,
+            operation="get_strategies",
+            error="Failed to retrieve strategies",
+            error_code="STRATEGY_LIST_ERROR",
+            suggestions=["Retry request"],
         ) from e
 
 
@@ -269,15 +303,15 @@ async def get_models(routing_service: MASRServiceDependency) -> ModelsListRespon
     """
     try:
         return await routing_service.get_available_models()
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=MASRErrorResponse(
-                error="Failed to retrieve models",
-                error_code="MODEL_LIST_ERROR",
-                details={"error": str(e)},
-                suggestions=["Retry request"],
-            ).model_dump(mode="json"),
+        raise _masr_internal_error(
+            e,
+            operation="get_models",
+            error="Failed to retrieve models",
+            error_code="MODEL_LIST_ERROR",
+            suggestions=["Retry request"],
         ) from e
 
 
@@ -300,6 +334,8 @@ async def submit_feedback(
         return await routing_service.submit_feedback(
             feedback, organization_id=token.organization_id
         )
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -311,14 +347,12 @@ async def submit_feedback(
             ).model_dump(mode="json"),
         ) from e
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=MASRErrorResponse(
-                error="Feedback submission failed",
-                error_code="FEEDBACK_ERROR",
-                details={"error": str(e)},
-                suggestions=["Retry submission"],
-            ).model_dump(mode="json"),
+        raise _masr_internal_error(
+            e,
+            operation="submit_feedback",
+            error="Feedback submission failed",
+            error_code="FEEDBACK_ERROR",
+            suggestions=["Retry submission"],
         ) from e
 
 
@@ -344,15 +378,15 @@ async def get_status(routing_service: MASRServiceDependency) -> RouterStatus:
     """
     try:
         return await routing_service.get_router_status()
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=MASRErrorResponse(
-                error="Failed to retrieve status",
-                error_code="STATUS_ERROR",
-                details={"error": str(e)},
-                suggestions=["Check service health"],
-            ).model_dump(mode="json"),
+        raise _masr_internal_error(
+            e,
+            operation="get_status",
+            error="Failed to retrieve status",
+            error_code="STATUS_ERROR",
+            suggestions=["Check service health"],
         ) from e
 
 

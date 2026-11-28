@@ -193,26 +193,25 @@ async def test_execution_status_results_and_resume_pin_legacy_error_details():
 
 
 @pytest.mark.asyncio
-async def test_routing_recommendation_comes_from_router_and_invalid_context_is_500():
+async def test_routing_recommendation_comes_from_router_and_invalid_context_is_400():
     from tests.test_issue_260_placeholder_values import _FakeRouter
 
     service = SimpleNamespace(router=_FakeRouter())
     strategies = await query_api.get_available_routing_strategies()
     recommendation = await query_api.get_routing_recommendation(
-        query="short query", context='{"domains": ["research"]}', service=service
+        query="short query", context='{"topic": "research"}', service=service
     )
 
     assert strategies["default_strategy"] == "balanced"
+    assert recommendation["eligible"] is True
     assert recommendation["query_analysis"]["complexity"] == "complex"
-    assert (
-        recommendation["routing_recommendation"]["suggested_strategy"]
-        == "quality_focused"
-    )
+    assert recommendation["routing_recommendation"]["suggested_strategy"] == "balanced"
+    assert recommendation["routing_recommendation"]["estimated_time_seconds"] is None
+    assert recommendation["routing_recommendation"]["estimated_quality"] is None
 
-    with pytest.raises(
-        HTTPException, match="Failed to generate routing recommendation"
-    ) as error:
+    with pytest.raises(HTTPException) as error:
         await query_api.get_routing_recommendation(
             query="query", context="not-json", service=service
         )
-    assert error.value.status_code == 500
+    assert error.value.status_code == 400
+    assert error.value.detail["code"] == "INVALID_CONTEXT"

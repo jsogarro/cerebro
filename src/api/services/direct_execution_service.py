@@ -2844,6 +2844,120 @@ class DirectExecutionService:
             return None
         return execution_id
 
+    async def _resolve_authority_binding(
+        self,
+        authority_reference: ExecutionAuthorityReference | None,
+        *,
+        organization_id: str | None = None,
+    ) -> ExecutionAuthorityBinding:
+        """Resolve execution authority asynchronously when the resolver supports it."""
+        if authority_reference is None or self.execution_authority_resolver is None:
+            return self._resolve_execution_authority(
+                authority_reference, organization_id=organization_id
+            )
+        resolve_async = getattr(
+            self.execution_authority_resolver, "resolve_async", None
+        )
+        if inspect.iscoroutinefunction(resolve_async):
+            return cast(
+                ExecutionAuthorityBinding,
+                await resolve_async(
+                    authority_reference, organization_id=organization_id
+                ),
+            )
+        return self._resolve_execution_authority(
+            authority_reference, organization_id=organization_id
+        )
+
+    async def prepare_research_execution(
+        self,
+        project: ResearchProject,
+        context: dict[str, Any] | None = None,
+        *,
+        execution_policy: RoutingExecutionPolicy | None = None,
+        fixture_result: dict[str, Any] | None = None,
+        authority_reference: ExecutionAuthorityReference | None = None,
+        organization_id: str | None = None,
+        session: Any | None = None,
+    ) -> AdmittedExecution:
+        """Admit a reference-backed run inside a caller-owned session without dispatching.
+
+        Allows atomic commit of a paired resource (such as ``research_projects``)
+        and ``agent_runs`` before calling :meth:`schedule_admitted_execution`.
+        """
+        if self.closed:
+            raise RuntimeError("Direct execution service is closed")
+
+        binding = await self._resolve_authority_binding(
+            authority_reference, organization_id=organization_id
+        )
+        run_id = binding.run.run_id
+        expected_query_sha256 = research_query_sha256(project.query.text)
+        expected_domains = normalize_research_domains(project.query.domains)
+
+        locally_known_execution_id = self._locally_known_execution_id(
+            run_id,
+            expected_query_sha256=expected_query_sha256,
+            expected_domains=expected_domains,
+        )
+        if locally_known_execution_id is not None:
+            existing_exec_id = await asyncio.shield(locally_known_execution_id)
+            existing_status = self.active_executions.get(existing_exec_id)
+            return AdmittedExecution(
+                execution_id=existing_exec_id,
+                run_id=run_id,
+                project_id=str(
+                    existing_status.project_id
+                    if existing_status is not None
+                    else project.id
+                ),
+                status=existing_status.status
+                if existing_status is not None
+                else "pending",
+                replayed=True,
+            )
+
+        durable_exec_id = await self._durably_recorded_execution_id(
+            run_id, organization_id=binding.run.tenant_id
+        )
+        if durable_exec_id is not None:
+            existing_status = self.active_executions.get(durable_exec_id)
+            self._check_replay_params(
+                existing_status,
+                expected_query_sha256=expected_query_sha256,
+                expected_domains=expected_domains,
+            )
+            return AdmittedExecution(
+                execution_id=durable_exec_id,
+                run_id=run_id,
+                project_id=str(
+                    existing_status.project_id
+                    if existing_status is not None
+                    else project.id
+                ),
+                status=existing_status.status
+                if existing_status is not None
+                else "pending",
+                replayed=True,
+            )
+
+        routing_decision = await self._propose_routing(
+            project,
+            binding=binding,
+            context=context,
+            execution_policy=execution_policy,
+        )
+        return await self.admit_trusted_execution(
+            project,
+            binding,
+            routing_decision,
+            context=context,
+            execution_policy=execution_policy,
+            fixture_result=fixture_result,
+            session=session,
+            dispatch=False,
+        )
+
     async def start_research_execution(
         self,
         project: ResearchProject,
@@ -2892,22 +3006,9 @@ class DirectExecutionService:
         if self.closed:
             raise RuntimeError("Direct execution service is closed")
 
-        if authority_reference is None or self.execution_authority_resolver is None:
-            binding = self._resolve_execution_authority(
-                authority_reference, organization_id=organization_id
-            )
-        else:
-            resolve_async = getattr(
-                self.execution_authority_resolver, "resolve_async", None
-            )
-            if inspect.iscoroutinefunction(resolve_async):
-                binding = await resolve_async(
-                    authority_reference, organization_id=organization_id
-                )
-            else:
-                binding = self._resolve_execution_authority(
-                    authority_reference, organization_id=organization_id
-                )
+        binding = await self._resolve_authority_binding(
+            authority_reference, organization_id=organization_id
+        )
         run_id = binding.run.run_id
         expected_query_sha256 = research_query_sha256(project.query.text)
         expected_domains = normalize_research_domains(project.query.domains)

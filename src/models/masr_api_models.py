@@ -130,8 +130,14 @@ class CostBreakdown(BaseModel):
     coordination_overhead: float = Field(description="Cost for coordination")
     memory_operations: float = Field(description="Cost for memory operations")
     total_cost: float = Field(description="Total estimated cost")
+    supervisor_costs: float = Field(
+        default=0.0, description="Supervisor instantiation and runtime costs"
+    )
+    communication_costs: float = Field(
+        default=0.0, description="Inter-agent TalkHier communication costs"
+    )
     confidence_interval: tuple[float, float] | None = Field(
-        default=None, description="95% confidence interval for cost"
+        default=None, description="Heuristic range around estimated cost"
     )
 
 
@@ -153,9 +159,19 @@ class RoutingDecisionResponse(BaseModel):
         description="Selected models for execution"
     )
 
-    estimated_cost: float = Field(description="Estimated total cost in USD")
-    estimated_latency_ms: int = Field(description="Estimated latency in milliseconds")
-    confidence_score: float = Field(ge=0, le=1, description="Routing confidence (0-1)")
+    estimated_cost: float | None = Field(
+        default=None,
+        description="Estimated total cost in USD from pinned catalog pricing",
+    )
+    estimated_latency_ms: int | None = Field(
+        default=None,
+        description="Measured latency in milliseconds, or null when unmeasured",
+    )
+    confidence_score: float = Field(
+        ge=0,
+        le=1,
+        description="Heuristic routing score (0-1), not measured success probability",
+    )
 
     reasoning: str = Field(description="Explanation of routing decision")
     alternatives: list[dict[str, Any]] | None = Field(
@@ -166,13 +182,28 @@ class RoutingDecisionResponse(BaseModel):
 class CostEstimationResponse(BaseModel):
     """Response with cost estimation and breakdown"""
 
-    estimated_cost: float = Field(description="Total estimated cost in USD")
+    estimated_cost: float | None = Field(
+        default=None,
+        description="Total estimated cost in USD from pinned catalog pricing",
+    )
     breakdown: CostBreakdown | None = Field(default=None, description="Cost breakdown")
     confidence_score: float = Field(
-        ge=0, le=1, description="Estimation confidence (0-1)"
+        ge=0, le=1, description="Heuristic routing score (0-1)"
     )
     cost_factors: dict[str, float] = Field(description="Individual cost factors")
     recommendations: list[str] = Field(description="Cost optimization recommendations")
+    cost_source: str = Field(
+        default="pinned_model_catalog",
+        description="Provenance of the pricing estimate ('pinned_model_catalog' or 'unpriced')",
+    )
+    pricing_provenance: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Pinned catalog model rate, digest, and planned topology counts",
+    )
+    score_kind: str = Field(
+        default="heuristic",
+        description="Identifies confidence_score as a heuristic score, not measured probability",
+    )
 
 
 class StrategyComparison(BaseModel):
@@ -181,13 +212,35 @@ class StrategyComparison(BaseModel):
     model_config = ConfigDict(use_enum_values=True)
 
     strategy: RoutingStrategy = Field(description="Routing strategy")
-    estimated_cost: float = Field(description="Estimated cost")
-    estimated_quality: float = Field(ge=0, le=1, description="Estimated quality (0-1)")
-    estimated_latency_ms: int = Field(description="Estimated latency")
+    estimated_cost: float | None = Field(
+        default=None, description="Estimated cost from pinned model catalog"
+    )
+    estimated_quality: float | None = Field(
+        default=None,
+        ge=0,
+        le=1,
+        description="Measured quality (0-1), or null when unmeasured",
+    )
+    estimated_latency_ms: int | None = Field(
+        default=None,
+        description="Measured latency in ms, or null when unmeasured",
+    )
     pros: list[str] = Field(description="Advantages of this strategy")
     cons: list[str] = Field(description="Disadvantages of this strategy")
     recommendation_score: float = Field(
-        ge=0, le=1, description="Recommendation score (0-1)"
+        ge=0, le=1, description="Heuristic recommendation score (0-1)"
+    )
+    cost_source: str = Field(
+        default="pinned_model_catalog",
+        description="Pricing source ('pinned_model_catalog' or 'unpriced')",
+    )
+    pricing_provenance: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Pinned catalog pricing metadata for this strategy",
+    )
+    score_kind: str = Field(
+        default="heuristic",
+        description="Identifies recommendation_score as a heuristic score",
     )
 
 

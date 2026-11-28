@@ -24,17 +24,18 @@ Research execution is the plan path: a research request is bound to a stored exe
 
 | Route | Behaviour |
 |---|---|
-| `POST /api/v1/query/research` | Builds a `ResearchProject` from the request, calls the research kernel with `authority_reference` and the caller's `organization_id` and returns an `IntelligentQueryResponse`. The kernel resolves the registered routed-research workflow, which calls `DirectExecutionService.start_research_execution`. |
-| `POST /api/v1/query/analyze`, `POST /api/v1/query/synthesize` | Build an `IntelligentQueryRequest` (analyze sets `routing_strategy` to `quality_focused` when `analysis_type` is `exhaustive`; synthesize sets `balanced`) and call `intelligent_research_query`. |
-| `POST /api/v1/query/literature`, `POST /api/v1/query/methodology`, `POST /api/v1/query/comparison` | Build an `IntelligentQueryRequest` from query parameters and call `intelligent_research_query`. They build the request without an `authority_reference`. |
-| `POST /api/v1/research/projects` | Creates a `research_projects` row, then calls `DirectExecutionService.start_research_execution(project, authority_reference=...)` when the request carries one, or `start_research_execution(project)` when it does not. |
+| `POST /api/v1/query/research` | For reference-free launches (no `authority_reference`), routes through `WorkflowLaunchService.launch` with required `Idempotency-Key` and authenticated `TenantContext`. When `authority_reference` is supplied, delegates to `start_intelligent_research` with fixed-run replay semantics. |
+| `POST /api/v1/query/analyze`, `POST /api/v1/query/synthesize` | Translate into `IntelligentQueryRequest` and route through the same launch/authority contract as `/research`, preserving typed HTTP errors and authenticated ownership. |
+| `POST /api/v1/query/literature`, `POST /api/v1/query/methodology`, `POST /api/v1/query/comparison` | Translate query parameters and optional `authority_reference` into `IntelligentQueryRequest` and forward `Idempotency-Key` through the same launch/authority contract as `/research`. |
+| `POST /api/v1/research/projects` | Defaults to explicit draft creation (`status=draft`, zero runs, idempotent with `Idempotency-Key`). When `auto_start=true`, `start=true`, or `workflow_id` is supplied, inserts the project and admits its run in one SQLAlchemy `SessionDep` transaction (`dispatch=False`), commits both together, then schedules post-commit; concurrent collisions roll back cleanly and return the winning pair. Admission failures roll back leaving zero projects and zero runs. |
+| `POST /api/v1/research/projects/{project_id}/start` | Admits and starts a governed run for an existing authorized project via `WorkflowLaunchService` (or explicit `authority_reference`), preserving the project untouched if admission fails. |
 | `POST /api/v1/research/projects/{project_id}/cancel` | Marks the project cancelled in the database and cancels the matching in-flight execution. |
 | `GET /api/v1/research/projects/{project_id}`, `GET .../progress`, `GET .../results` | Read project state from the database and from `active_executions`. |
 | `POST /api/v1/research/projects/{project_id}/refine` | Returns 501. |
 
 Request and response schemas are in [HTTP API](03-http-api.md); this page covers behaviour.
 
-`POST /api/v1/research/projects` calls `start_research_execution` without an `organization_id`. When the request carries an `authority_reference`, `enforce_authority_tenant` rejects a missing `organization_id` with `ExecutionAuthorityUnavailableError`; without one, `ExecutionAuthorityRequiredError` is raised first. Either way the start attempt raises. The route catches the exception, logs `Failed to start execution, project created but not started` and returns the created project with status `pending`. The query routes pass `organization_id=tenant_context.organization_id`.
+All launch routes share `src/api/services/launch_errors.py` (`map_launch_error` / `raise_launch_http_error`): malformed input or missing `Idempotency-Key` returns `400`/`422`, unauthenticated `401`, missing/invalid organization `403`, inaccessible authority or unknown workflow/foreign parent `404` (nondisclosing), idempotency/parameter/live-parent conflict `409`, capacity saturation or `RunCapExceededError` `429`, provider or persistence unavailability `503`, and unexpected bugs generic `500` with a `correlation_id` and no raw exception text.
 
 ## Execution authority
 

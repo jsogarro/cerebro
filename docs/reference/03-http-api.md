@@ -17,7 +17,7 @@ The FastAPI application in `src/api/main.py` serves the HTTP and WebSocket API u
 | MASR routing | Active | `/api/v1/masr/*` | `src/api/routes/masr_api.py` (`router`) |
 | Supervisors | Active | `/api/v1/supervisors/*` | `src/api/routes/supervisor_api.py` (`router`) |
 | TalkHier sessions | Active | `/api/v1/talkhier/*` | `src/api/routes/talkhier_api.py` (`router`) |
-| Workflow catalogue | Active | `GET /api/v1/workflows` | `src/api/routes/workflows.py` (`list_workflows`) |
+| Workflow catalogue | Active | `GET /api/v1/workflows`, `GET /api/v1/workflows/{workflow_id}` | `src/api/routes/workflows.py` (`list_workflows`, `get_workflow`) |
 | Run reads | Active | `GET /api/v1/runs`, `/runs/{run_id}` and its `/tasks`, `/artifacts`, `/evaluations`, `/event-history` | `src/api/routes/runs.py` (`router`) |
 | Run evidence | Active | `GET /api/v1/runs/{run_id}/evidence` | `src/api/routes/run_evidence.py` (`router`) |
 | Run event stream (SSE) | Active | `GET /api/v1/runs/{run_id}/events` | `src/api/routes/run_stream.py` (`stream_run_events`) |
@@ -33,7 +33,7 @@ The FastAPI application in `src/api/main.py` serves the HTTP and WebSocket API u
 
 **Middleware order.** The order is in the [architecture overview](01-architecture-overview.md#request-path). Authentication runs outside rate limiting and idempotency, so both read the caller identity that authentication sets on the request.
 
-**Authority reference.** Request bodies that start execution accept an `authority_reference` object with `authority_id` and `authority_version`. The schema marks it optional, but a request without it is refused with `EXECUTION_AUTHORITY_REQUIRED` and never starts. It is an opaque handle that a trusted resolver turns into the execution authority for the caller's organization; see [research execution](05-research-execution.md).
+**Authority reference and reference-free launch.** Request bodies that start execution accept either an explicit `authority_reference` (`authority_id` and `authority_version`) for fixed-run authority replay or omit it to launch through the trusted `WorkflowLaunchService` catalogue. Reference-free launches require an `Idempotency-Key` header (missing key returns `400` `IDEMPOTENCY_KEY_REQUIRED`). On the explicit reference path, an inaccessible or cross-tenant authority returns nondisclosing `404` `EXECUTION_AUTHORITY_UNAVAILABLE`; see [research execution](05-research-execution.md).
 
 **Idempotency-Key.** `IdempotencyMiddleware` acts only on `POST` requests that carry an `Idempotency-Key` header and whose path starts with `/api/v1/query` (the default `path_prefixes`, which `src/api/main.py` does not override).
 
@@ -130,7 +130,8 @@ Mounted at `/api/v1/research`. Every route except `/projects/{project_id}/refine
 
 | Method | Path | Purpose | Success status | Notable errors |
 |---|---|---|---|---|
-| `POST` | `/projects` | Create a project. The route attempts to start execution without an organization id, which the authority check refuses, so execution does not start; see [research execution](05-research-execution.md#entry-points). | 201 | 403 `user_id` differs from the token subject, 422, 500 |
+| `POST` | `/projects` | Create a project in explicit draft mode (default: one `DRAFT` project, zero runs; idempotent when `Idempotency-Key` is supplied) or atomic create-and-start mode (`auto_start=true`, `start=true`, `workflow_id`, or `authority_reference`). | 201 | 400 `IDEMPOTENCY_KEY_REQUIRED`, 403 `user_id` differs from the token subject, 404 unknown workflow/parent/authority, 409 idempotency/parent conflict, 422, 429, 503, 500 |
+| `POST` | `/projects/{project_id}/start` | Start a governed run against an existing authorized project. Preserves the project if admission fails. | 200 | 400 `IDEMPOTENCY_KEY_REQUIRED`, 404 project/workflow/parent/authority not found, 409, 422, 429, 503, 500 |
 | `GET` | `/projects` | List the caller's projects (`user_id`, `status`, `limit` 1-100 default 10, `offset`). | 200 | 403 `user_id` differs from the token subject |
 | `GET` | `/projects/{project_id}` | Return one project, refreshing its status from the in-process execution record. | 200 | 404 |
 | `GET` | `/projects/{project_id}/progress` | Return a `ResearchProgress`. | 200 | 404 |
@@ -146,11 +147,15 @@ Mounted at `/api/v1/research`. Every route except `/projects/{project_id}/refine
 |---|---|---|
 | `title` | string | 1 to 200 characters |
 | `query` | `ResearchQuery` | required |
-| `user_id` | string | 1 to 255 characters; must equal the token subject |
+| `user_id` | string or null | optional, deprecated; owner comes from the token and must match if supplied |
 | `scope` | `ResearchScope` or null | optional |
-| `authority_reference` | object or null | optional |
+| `authority_reference` | object or null | optional; triggers create-and-start on the reference authority path |
+| `auto_start`, `start` | boolean | optional (default `false`); triggers single-transaction create-and-start via `WorkflowLaunchService` |
+| `workflow_id`, `workflow_version` | string or null | optional; supplying `workflow_id` triggers create-and-start |
+| `dry_run` | boolean | optional (default `false`) |
+| `mode`, `budget`, `provider_policy_id`, `parent_run_id` | object / string or null | optional launch controls |
 
-The project row is created first. The route calls `start_research_execution` without an `organization_id`, so the start attempt is refused, the failure is logged and the project is returned with status `pending`; there is no error response for that case. `POST /api/v1/query/research` is the route that starts execution.
+By default (`auto_start=false`, `start=false`, `workflow_id=null`, `authority_reference=null`), `POST /projects` creates an explicit draft (`status=draft`, reported as `pending`) with zero runs, supporting optional `Idempotency-Key` deduplication via `creation_idempotency_key` and `creation_request_digest`. In create-and-start mode, the project insert and run admission share a single database transaction committed before dispatch; any admission or validation failure rolls back the transaction, leaving zero new projects and zero runs. Concurrent collisions on `uq_research_project_org_creation_idempotency` roll back and return the winning project and run handle when digests match, or `409` on digest mismatch.
 
 **`ResearchQuery`** (`src/models/research_project.py`).
 
@@ -225,19 +230,19 @@ Mounted at `/api/v1/query`; `get_current_token` is a router-level dependency. Ro
 
 | Method | Path | Purpose | Success status | Notable errors |
 |---|---|---|---|---|
-| `POST` | `/research` | Start a MASR-routed execution and return the routing decision and execution status. | 200 | 422 authority error, 500 |
-| `POST` | `/analyze` | Same flow with analysis options (`analysis_type`, `depth`). | 200 | 500 (including authority errors, which this route wraps) |
-| `POST` | `/synthesize` | Same flow with synthesis options (`synthesis_focus`, `narrative_style`, `citation_style`). | 200 | 500 (including authority errors, which this route wraps) |
+| `POST` | `/research` | Start a governed workflow run via `WorkflowLaunchService` (reference-free, requires `Idempotency-Key`) or via explicit `authority_reference`. | 200 | 400 `IDEMPOTENCY_KEY_REQUIRED`, 404, 409, 422, 429, 503, 500 |
+| `POST` | `/analyze` | Same launch/authority contract with analysis options (`analysis_type`, `depth`). | 200 | 400, 404, 409, 422, 429, 503, 500 |
+| `POST` | `/synthesize` | Same launch/authority contract with synthesis options (`synthesis_focus`, `narrative_style`, `citation_style`). | 200 | 400, 404, 409, 422, 429, 503, 500 |
 | `GET` | `/execution/{execution_id}/status` | Status of an execution in the caller's organization. | 200 | 404, 500 |
 | `GET` | `/execution/{execution_id}/results` | Results of an execution in the caller's organization: `final_output` when completed, `{"error": "Execution failed", "details": [...]}` when failed, otherwise `{"status", "progress"}`. | 200 | 404, 500 |
 | `POST` | `/execution/{project_id}/resume` | Refuse to resume: a checkpoint is a diagnostic snapshot. Start a new run instead. | none | 400 invalid UUID, 404 project not in the caller's organization, 409 `RESUME_UNSUPPORTED`, 500 |
-| `POST` | `/literature` | Convenience wrapper over `/research` (`query` of at least 10 characters, `max_sources` 10-200, `depth` default `comprehensive`). It builds the request without an `authority_reference`. | none | 422 `EXECUTION_AUTHORITY_REQUIRED`, 500 |
-| `POST` | `/methodology` | Convenience wrapper over `/research` (`research_type`: `quantitative`, `qualitative`, `mixed`). It builds the request without an `authority_reference`. | none | 422 `EXECUTION_AUTHORITY_REQUIRED`, 500 |
-| `POST` | `/comparison` | Convenience wrapper over `/research` (`comparison_focus`: `approaches`, `theories`, `methods`, `findings`). It builds the request without an `authority_reference`. | none | 422 `EXECUTION_AUTHORITY_REQUIRED`, 500 |
+| `POST` | `/literature` | Convenience wrapper over `/research` (`query` of at least 10 characters, `max_sources` 10-200, `depth` default `comprehensive`); supports reference-free launch with `Idempotency-Key` or explicit `authority_reference`. | 200 | 400, 404, 409, 422, 429, 503, 500 |
+| `POST` | `/methodology` | Convenience wrapper over `/research` (`research_type`: `quantitative`, `qualitative`, `mixed`); supports reference-free launch with `Idempotency-Key` or explicit `authority_reference`. | 200 | 400, 404, 409, 422, 429, 503, 500 |
+| `POST` | `/comparison` | Convenience wrapper over `/research` (`comparison_focus`: `approaches`, `theories`, `methods`, `findings`); supports reference-free launch with `Idempotency-Key` or explicit `authority_reference`. | 200 | 400, 404, 409, 422, 429, 503, 500 |
 | `GET` | `/routing/strategies` | Fixed description of the five routing strategies; see [Fixed responses](#fixed-responses). | 200 | none |
-| `GET` | `/routing/recommend` | Query-length-based recommendation; see [Fixed responses](#fixed-responses). | 200 | 500 |
+| `GET` | `/routing/recommend` | Catalog-constrained routing preview (`WorkflowLaunchService.preview`) with pinned model catalog pricing provenance, `null` for unmeasured time and quality, and explicitly labeled heuristic scores. Zero admission and zero provider calls. | 200 | 400 invalid JSON context, 404 unknown workflow, 422, 500 |
 
-`POST /research` (`IntelligentQueryRequest`) takes `query` (1 to 2000 characters), `domains`, `context`, `routing_strategy`, `quality_preference` and `cost_preference` (0 to 1), `enable_real_time_updates`, `timeout_seconds` (60 to 1800, default 300), `user_id`, `session_id` and `authority_reference`; the project owner is always the token's user, and `user_id` in the body is ignored. The response (`IntelligentQueryResponse`) reads `routing_decision`, `supervisor_type`, `selected_agents`, `estimated_cost`, `estimated_quality`, `results` and `quality_scores` from the execution status returned by the kernel; `confidence` and `routing_time_ms` are never set and are returned as `null`. The project that the call creates takes its `user_id` from the request body (default `api_user`), not from the token; the organization comes from the token.
+`POST /research` (`IntelligentQueryRequest`) takes `query` (1 to 2000 characters), `domains`, `context`, `routing_strategy`, `quality_preference` and `cost_preference` (0 to 1), `enable_real_time_updates`, `timeout_seconds` (60 to 1800, default 300), deprecated `user_id` (ignored; owner and organization always come from the authenticated token), `session_id`, `authority_reference`, and optional launch controls (`workflow_id`, `workflow_version`, `dry_run`, `mode`, `budget`, `provider_policy_id`, `parent_run_id`). The response (`IntelligentQueryResponse`) carries `run_id`, `execution_id`, `query_id`, `workflow_id`, `workflow_version`, `dry_run`, `replayed`, `parent_run_id`, and the execution status fields without fabricating unmeasured estimates.
 
 ## Agents
 
@@ -325,8 +330,9 @@ Mounted at `/api/v1/talkhier`. `get_current_token` is a dependency on every HTTP
 | Method | Path | Purpose | Success status | Notable errors |
 |---|---|---|---|---|
 | `GET` | `/api/v1/workflows` | Lists the enabled entries of the trusted workflow catalogue (`workflow_id`, `workflow_version`, `name`, `description`, `task_types`, `input_schema`, `output_schema`, `routing_policy_id`, `supports_dry_run`) and the catalogue's `catalog_hash`. | 200 | 401 |
+| `GET` | `/api/v1/workflows/{workflow_id}` | Returns one enabled workflow entry (optional `workflow_version` query parameter), or `404` `WORKFLOW_NOT_FOUND` when unknown or disabled. | 200 | 401, 404 |
 
-The catalogue is deployment configuration (`src/api/services/workflow_catalog.py`), validated at first use without a model call: an enabled entry whose collaboration mode is unsupported, whose worker is not registered or whose budget disagrees with its policy raises `WorkflowCatalogError`. `WorkflowLaunchService.select` (`src/api/services/workflow_launch_service.py`) resolves a `WorkflowLaunchRequest` against it. The request rejects unknown fields and ownership or authority keys (`user_id`, `tenant_id`, `authority_id` and the others in `RESERVED_LAUNCH_KEYS`), also inside `inputs`. Rejections carry `WorkflowLaunchRejectedError.http_status`: 400 missing idempotency key, 404 unknown or disabled workflow, 422 for a mode other than the workflow's (so `debate` is refused), a provider policy the workflow does not pin, or a budget above the catalogue ceiling. `dry_run` is part of the request and of the launch digest. `inputs` plus the objective must satisfy the workflow's `input_schema` (422 `INPUTS_INVALID`), and reserved keys are rejected at any depth and in any case. The mode hint is part of the launch digest. The first entry allows the `deepseek` provider only. The catalogue is loaded in the application lifespan, so an invalid enabled entry stops startup. No route launches a run yet.
+The catalogue is deployment configuration (`src/api/services/workflow_catalog.py`), validated at startup without a model call: an enabled entry whose collaboration mode is unsupported, whose worker is not registered or whose budget disagrees with its policy raises `WorkflowCatalogError`. `WorkflowLaunchService` (`src/api/services/workflow_launch_service.py`) resolves a `WorkflowLaunchRequest` against it and serves reference-free launches on `/api/v1/query/*` and `/api/v1/research/projects*`. The request rejects unknown fields and ownership or authority keys (`user_id`, `tenant_id`, `authority_id` and the others in `RESERVED_LAUNCH_KEYS`), also inside `inputs`. Rejections carry `WorkflowLaunchRejectedError.http_status`: 400 missing idempotency key, 401 unauthenticated, 403 missing/invalid organization, 404 unknown/disabled workflow or inaccessible/missing parent run, 409 idempotency digest conflict or active parent run, 422 for a mode other than the workflow's (so `debate` is refused), a provider policy the workflow does not pin, invalid inputs, unsupported domain/shape, or a budget above the catalogue ceiling. `dry_run` and `parent_run_id` are part of the request and of the launch digest. The first entry allows the `deepseek` provider only.
 
 ## Run reads
 

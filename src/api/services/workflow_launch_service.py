@@ -26,12 +26,14 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated, Any, cast
 
+from fastapi import HTTPException, Request, status
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.ai_brain.integration.execution_plan_topology import (
     ExecutionTopologyUnsupportedError,
 )
+from src.ai_brain.router.hierarchical_cost_model import HierarchicalCostOptimizer
 from src.ai_brain.router.routing_types import (
     RoutingExecutionPolicy,
     WorkflowShapeUnsupportedError,
@@ -72,6 +74,7 @@ from src.models.research_project import ResearchProject, ResearchQuery
 from src.repositories.run_config_snapshot_repository import RunConfigSnapshotRepository
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 from src.repositories.tenant_scope import normalize_organization_id
+from src.services.model_invocation import price_digest
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -246,6 +249,277 @@ class WorkflowLaunchResult:
     parent_run_id: str | None = None
     replayed: bool = False
     admitted: AdmittedExecution | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class HierarchicalCatalogCostResult:
+    """Honest cost estimate derived from pinned model catalog prices and topology."""
+
+    estimated_cost: float | None
+    cost_source: str
+    pricing_provenance: dict[str, Any]
+    model_costs: float | None
+    supervisor_costs: float | None
+    coordination_overhead: float | None
+    communication_costs: float | None
+    worker_count: int
+    supervisor_count: int
+    refinement_rounds: int
+    cost_variance: float | None
+
+
+@dataclass(frozen=True)
+class WorkflowLaunchPreview:
+    """Side-effect-free routing preview sharing launch catalog/selector eligibility."""
+
+    workflow_id: str
+    workflow_version: str
+    catalog_hash: str
+    eligible: bool
+    strategy: str
+    collaboration_mode: str
+    worker_types: tuple[str, ...]
+    supervisor_type: str | None
+    domains: tuple[str, ...]
+    complexity: str
+    estimated_cost: float | None
+    cost_source: str
+    pricing_provenance: dict[str, Any]
+    cost_breakdown: dict[str, float] | None
+    estimated_time_seconds: None = None
+    estimated_quality: None = None
+    heuristic_routing_score: float | None = None
+    score_kind: str = "heuristic"
+    rejection_code: str | None = None
+    rejection_reason: str | None = None
+
+
+def compute_hierarchical_catalog_cost(
+    decision: Any,
+    *,
+    worker_types: list[str] | tuple[str, ...] | None = None,
+    collaboration_mode: CollaborationMode | None = None,
+    supervisor_type: str | None = None,
+    catalog_hash: str | None = None,
+    workflow_id: str | None = None,
+    workflow_version: str | None = None,
+    hierarchical_optimizer: HierarchicalCostOptimizer | None = None,
+) -> HierarchicalCatalogCostResult:
+    """Compute an honest cost estimate from pinned catalog pricing and planned shape.
+
+    Single-worker modes (``FAST_PATH`` and ``DIRECT``) incur zero supervisor or
+    coordination overhead. Multi-worker modes (``PARALLEL`` and ``HIERARCHICAL``)
+    combine pinned per-worker model pricing with the ``HierarchicalCostOptimizer``
+    supervisor, coordination, and TalkHier communication calculators. When no
+    pinned model rate is available, returns ``estimated_cost=None`` with
+    ``cost_source="unpriced"`` rather than inventing a figure or assuming zero.
+    """
+    import math
+
+    from src.agents.supervisors.base_supervisor import SupervisionMode
+    from src.ai_brain.router.cost_optimizer import CostOptimizer
+    from src.ai_brain.router.query_analyzer import ComplexityLevel
+
+    optimization = getattr(decision, "optimization_result", None)
+    primary_model = getattr(optimization, "primary_model", None)
+    provider = getattr(primary_model, "provider", None)
+    model_name = getattr(
+        primary_model,
+        "name",
+        getattr(primary_model, "model_name", getattr(primary_model, "model", None)),
+    )
+    cost_per_1k = getattr(primary_model, "cost_per_1k_tokens", None)
+
+    allocation = getattr(decision, "agent_allocation", None)
+    resolved_workers = list(
+        worker_types
+        if worker_types is not None
+        else getattr(allocation, "worker_types", []) or []
+    )
+    worker_count = max(
+        len(resolved_workers),
+        int(getattr(allocation, "worker_count", 0) or 0),
+        1,
+    )
+    raw_mode = (
+        collaboration_mode
+        if collaboration_mode is not None
+        else getattr(decision, "collaboration_mode", CollaborationMode.FAST_PATH)
+    )
+    try:
+        resolved_mode = (
+            raw_mode
+            if isinstance(raw_mode, CollaborationMode)
+            else CollaborationMode(str(raw_mode))
+        )
+    except ValueError:
+        resolved_mode = CollaborationMode.FAST_PATH
+
+    single_worker = resolved_mode in {
+        CollaborationMode.FAST_PATH,
+        CollaborationMode.DIRECT,
+    }
+    supervisor_count = 0 if single_worker else 1
+    complexity_analysis = getattr(decision, "complexity_analysis", None)
+    complexity_level = getattr(complexity_analysis, "level", ComplexityLevel.MODERATE)
+    if not isinstance(complexity_level, ComplexityLevel):
+        try:
+            complexity_level = ComplexityLevel(str(complexity_level))
+        except ValueError:
+            complexity_level = ComplexityLevel.MODERATE
+
+    refinement_rounds = (
+        1
+        if single_worker
+        else (2 if complexity_level == ComplexityLevel.COMPLEX else 1)
+    )
+
+    valid_rate = (
+        isinstance(cost_per_1k, (int, float))
+        and not isinstance(cost_per_1k, bool)
+        and math.isfinite(float(cost_per_1k))
+        and float(cost_per_1k) >= 0.0
+    )
+    if not valid_rate:
+        provenance: dict[str, Any] = {
+            "source": "unpriced",
+            "provider": provider,
+            "model": model_name,
+            "worker_count": worker_count,
+            "supervisor_count": supervisor_count,
+            "refinement_rounds": refinement_rounds,
+        }
+        if catalog_hash is not None:
+            provenance["catalog_hash"] = catalog_hash
+        if workflow_id is not None:
+            provenance["workflow_id"] = workflow_id
+        if workflow_version is not None:
+            provenance["workflow_version"] = workflow_version
+        return HierarchicalCatalogCostResult(
+            estimated_cost=None,
+            cost_source="unpriced",
+            pricing_provenance=provenance,
+            model_costs=None,
+            supervisor_costs=None,
+            coordination_overhead=None,
+            communication_costs=None,
+            worker_count=worker_count,
+            supervisor_count=supervisor_count,
+            refinement_rounds=refinement_rounds,
+            cost_variance=None,
+        )
+
+    assert isinstance(cost_per_1k, (int, float))
+    rate = float(cost_per_1k)
+    opt_estimate = getattr(optimization, "estimated_cost", None)
+    estimated_tokens = int(
+        getattr(opt_estimate, "estimated_tokens", None)
+        or getattr(complexity_analysis, "estimated_tokens", None)
+        or 2000
+    )
+    per_worker_model_cost = (rate * estimated_tokens) / 1000.0
+    model_costs = round(per_worker_model_cost * worker_count, 8)
+
+    if single_worker:
+        supervisor_cost_total = 0.0
+        coordination_cost_total = 0.0
+        communication_cost_total = 0.0
+        total_cost = model_costs
+        variance = round(total_cost * 0.2, 8)
+    else:
+        from types import SimpleNamespace
+
+        from src.ai_brain.router.query_analyzer import ComplexityAnalysis
+
+        h_opt = hierarchical_optimizer or HierarchicalCostOptimizer(
+            base_cost_optimizer=CostOptimizer()
+        )
+        sup_type = (
+            supervisor_type
+            or getattr(allocation, "supervisor_type", None)
+            or "research"
+        )
+        analysis_for_opt = cast(
+            ComplexityAnalysis,
+            complexity_analysis
+            if complexity_analysis is not None
+            else SimpleNamespace(level=complexity_level),
+        )
+        estimated_runtime = h_opt._estimate_runtime_seconds(
+            analysis_for_opt, worker_count, refinement_rounds
+        )
+        sup_inst = h_opt.supervisor_calculator.calculate_supervisor_instantiation_cost(
+            sup_type, worker_count, complexity_level
+        )
+        sup_runtime = h_opt.supervisor_calculator.calculate_supervisor_runtime_cost(
+            sup_type, estimated_runtime, refinement_rounds
+        )
+        supervisor_cost_total = round(sup_inst + sup_runtime, 8)
+
+        supervision_mode = (
+            SupervisionMode.PARALLEL
+            if resolved_mode == CollaborationMode.PARALLEL
+            else SupervisionMode.HYBRID
+        )
+        worker_inst = h_opt.worker_calculator.calculate_worker_instantiation_costs(
+            worker_count, resolved_workers or ["worker"], complexity_level
+        )
+        coord_overhead = h_opt.worker_calculator.calculate_coordination_overhead(
+            worker_count, supervision_mode, estimated_runtime
+        )
+        coordination_cost_total = round(worker_inst + coord_overhead, 8)
+
+        tokens_per_round = max(int(estimated_tokens / 2), 500)
+        comm_map = h_opt.communication_calculator.calculate_communication_costs(
+            tokens_per_round,
+            refinement_rounds,
+            worker_count,
+            enable_consensus_building=resolved_mode == CollaborationMode.HIERARCHICAL,
+        )
+        communication_cost_total = round(sum(comm_map.values()), 8)
+        total_cost = round(
+            model_costs
+            + supervisor_cost_total
+            + coordination_cost_total
+            + communication_cost_total,
+            8,
+        )
+        variance = round(
+            h_opt._calculate_cost_variance(total_cost, analysis_for_opt), 8
+        )
+
+    provenance = {
+        "source": "pinned_model_catalog",
+        "provider": provider,
+        "model": model_name,
+        "cost_per_1k_tokens_usd": rate,
+        "price_digest": price_digest(provider, model_name, rate),
+        "estimated_tokens_per_worker": estimated_tokens,
+        "worker_count": worker_count,
+        "supervisor_count": supervisor_count,
+        "refinement_rounds": refinement_rounds,
+        "hierarchical_model": not single_worker,
+    }
+    if catalog_hash is not None:
+        provenance["catalog_hash"] = catalog_hash
+    if workflow_id is not None:
+        provenance["workflow_id"] = workflow_id
+    if workflow_version is not None:
+        provenance["workflow_version"] = workflow_version
+
+    return HierarchicalCatalogCostResult(
+        estimated_cost=total_cost,
+        cost_source="pinned_model_catalog",
+        pricing_provenance=provenance,
+        model_costs=model_costs,
+        supervisor_costs=supervisor_cost_total,
+        coordination_overhead=coordination_cost_total,
+        communication_costs=communication_cost_total,
+        worker_count=worker_count,
+        supervisor_count=supervisor_count,
+        refinement_rounds=refinement_rounds,
+        cost_variance=variance,
+    )
 
 
 def _reject(code: str, status: int, message: str) -> WorkflowLaunchRejectedError:
@@ -545,9 +819,9 @@ class WorkflowLaunchService:
             )
         except (BudgetExceededError, ExecutionTopologyUnsupportedError) as exc:
             raise _reject(
-                getattr(exc, "code", "ADMISSION_REJECTED"),
+                str(getattr(exc, "code", "ADMISSION_REJECTED")),
                 422,
-                str(exc),
+                "request does not satisfy workflow budget or topology constraints",
             ) from exc
         except ValueError as exc:
             raise _reject(
@@ -634,6 +908,72 @@ class WorkflowLaunchService:
                 raise WorkflowParentActiveError()
             return
         raise WorkflowParentNotFoundError()
+
+    async def resolve_idempotent_replay(
+        self,
+        request: WorkflowLaunchRequest,
+        *,
+        tenant_context: TenantContext,
+        idempotency_key: IdempotencyKey | None,
+        session: AsyncSession | None = None,
+    ) -> WorkflowLaunchResult | None:
+        """Resolve a committed winning launch after a caller-owned session conflict.
+
+        Validates the canonical ``launch_digest`` (including requester, workflow,
+        objective, inputs, dry_run, mode, budget, provider policy, and parent run).
+        Returns ``None`` when no committed run exists for the key, or raises
+        ``WorkflowIdempotencyConflictError`` on any digest mismatch.
+        """
+        selection = self.select(
+            request,
+            requester=tenant_context.user_id,
+            idempotency_key=idempotency_key,
+        )
+        try:
+            normalized_org_str = str(
+                normalize_organization_id(tenant_context.organization_id)
+            )
+        except (ValueError, TypeError) as exc:
+            raise _reject(
+                "TENANT_CONTEXT_INVALID",
+                403,
+                "authenticated tenant organization is invalid",
+            ) from exc
+
+        if session is not None:
+            existing_run = await RunLifecycleRepository(
+                session
+            ).get_run_by_idempotency_key(
+                selection.idempotency_key,
+                organization_id=normalized_org_str,
+            )
+            if existing_run is None:
+                return None
+            return await self._resolve_existing_launch(
+                session,
+                existing_run,
+                selection=selection,
+                organization_id=normalized_org_str,
+            )
+
+        if self._session_factory is None:
+            return None
+        factory = cast("Callable[[], AsyncSession]", self._session_factory)
+        async with tenant_session(factory, normalized_org_str) as read_session:
+            existing_run = await RunLifecycleRepository(
+                read_session
+            ).get_run_by_idempotency_key(
+                selection.idempotency_key,
+                organization_id=normalized_org_str,
+            )
+            if existing_run is None:
+                return None
+            return await self._resolve_existing_launch(
+                read_session,
+                existing_run,
+                selection=selection,
+                organization_id=normalized_org_str,
+            )
 
     async def _resolve_collision(
         self,
@@ -839,6 +1179,179 @@ class WorkflowLaunchService:
                 "MODE_UNSUPPORTED", 422, "mode differs from the workflow's mode"
             )
 
+    def schedule_admitted(self, result: WorkflowLaunchResult) -> str | None:
+        """Schedule background execution after a caller-owned transaction commits."""
+        if result.replayed or result.admitted is None:
+            return None
+        if self._execution_service is None:
+            raise RuntimeError("WorkflowLaunchService requires an execution_service")
+        return self._execution_service.schedule_admitted_execution(result.admitted)
+
+    async def get_execution_status(
+        self, execution_id: str, *, organization_id: str
+    ) -> Any:
+        """Read execution status through the bound execution service."""
+        if self._execution_service is None:
+            return None
+        return await self._execution_service.get_execution_status(
+            execution_id, organization_id=organization_id
+        )
+
+    async def preview(
+        self,
+        request: WorkflowLaunchRequest,
+        *,
+        masr_router: Any | None = None,
+        context: dict[str, Any] | None = None,
+        strategy_override: Any | None = None,
+        hierarchical_optimizer: HierarchicalCostOptimizer | None = None,
+    ) -> WorkflowLaunchPreview:
+        """Preview routing and catalog-priced cost without admission or provider calls.
+
+        Applies the exact same catalog resolution, mode/provider/budget/schema checks,
+        and ``WorkflowShape`` eligibility rules as :meth:`launch`. Unmeasured time and
+        quality are always ``None``; heuristic scores are explicitly labeled.
+        """
+        selection = self.select(
+            request,
+            requester="preview",
+            idempotency_key="preview",
+        )
+        entry = selection.entry
+        router = masr_router or (
+            self._execution_service.masr_router
+            if self._execution_service is not None
+            else None
+        )
+        if router is None:
+            raise RuntimeError("WorkflowLaunchService preview requires a masr_router")
+
+        normalized_objective = request.objective.strip()
+        preview_context: dict[str, Any] = {
+            **dict(request.inputs),
+            **(context or {}),
+            "objective": normalized_objective,
+            "query": normalized_objective,
+            "domains": list(entry.domains),
+            "workflow_id": entry.workflow.workflow_definition_id,
+            "workflow_version": entry.workflow.workflow_version,
+        }
+        shape = entry.shape()
+        if strategy_override is not None:
+            from dataclasses import replace
+
+            strategy_val = getattr(strategy_override, "value", str(strategy_override))
+            shape = replace(shape, strategy=strategy_val)
+
+        try:
+            decision = await router.route(
+                query=normalized_objective,
+                context=preview_context,
+                execution_policy=RoutingExecutionPolicy.fixture(),
+                shape=shape,
+            )
+        except WorkflowShapeUnsupportedError as exc:
+            return WorkflowLaunchPreview(
+                workflow_id=entry.workflow.workflow_definition_id,
+                workflow_version=entry.workflow.workflow_version,
+                catalog_hash=self._catalog.catalog_hash,
+                eligible=False,
+                strategy=shape.strategy,
+                collaboration_mode=shape.collaboration_mode.value,
+                worker_types=tuple(shape.worker_types),
+                supervisor_type=None,
+                domains=tuple(entry.domains),
+                complexity="unknown",
+                estimated_cost=None,
+                cost_source="unpriced",
+                pricing_provenance={
+                    "source": "unpriced",
+                    "catalog_hash": self._catalog.catalog_hash,
+                    "workflow_id": entry.workflow.workflow_definition_id,
+                    "workflow_version": entry.workflow.workflow_version,
+                },
+                cost_breakdown=None,
+                estimated_time_seconds=None,
+                estimated_quality=None,
+                heuristic_routing_score=None,
+                score_kind="heuristic",
+                rejection_code="WORKFLOW_SHAPE_UNSUPPORTED",
+                rejection_reason=str(exc) or "query does not fit the selected workflow",
+            )
+
+        cost_result = compute_hierarchical_catalog_cost(
+            decision,
+            worker_types=shape.worker_types,
+            collaboration_mode=shape.collaboration_mode,
+            supervisor_type=getattr(
+                getattr(decision, "agent_allocation", None), "supervisor_type", None
+            ),
+            catalog_hash=self._catalog.catalog_hash,
+            workflow_id=entry.workflow.workflow_definition_id,
+            workflow_version=entry.workflow.workflow_version,
+            hierarchical_optimizer=hierarchical_optimizer,
+        )
+        complexity_analysis = getattr(decision, "complexity_analysis", None)
+        raw_level = getattr(complexity_analysis, "level", None)
+        complexity_str = (
+            str(getattr(raw_level, "value", raw_level))
+            if raw_level is not None
+            else "moderate"
+        )
+        raw_domains = getattr(complexity_analysis, "domains", None) or entry.domains
+        domains_tuple = tuple(str(getattr(d, "value", d)) for d in raw_domains)
+        raw_strategy = getattr(decision, "routing_strategy", shape.strategy)
+        strategy_str = str(getattr(raw_strategy, "value", raw_strategy))
+        raw_score = getattr(decision, "confidence_score", None)
+        heuristic_score = (
+            float(raw_score)
+            if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool)
+            else None
+        )
+        breakdown = (
+            {
+                "model_costs": cost_result.model_costs or 0.0,
+                "supervisor_costs": cost_result.supervisor_costs or 0.0,
+                "coordination_overhead": cost_result.coordination_overhead or 0.0,
+                "communication_costs": cost_result.communication_costs or 0.0,
+                "total_cost": cost_result.estimated_cost,
+            }
+            if cost_result.estimated_cost is not None
+            else None
+        )
+        single_worker = shape.collaboration_mode in {
+            CollaborationMode.FAST_PATH,
+            CollaborationMode.DIRECT,
+        }
+        return WorkflowLaunchPreview(
+            workflow_id=entry.workflow.workflow_definition_id,
+            workflow_version=entry.workflow.workflow_version,
+            catalog_hash=self._catalog.catalog_hash,
+            eligible=True,
+            strategy=strategy_str,
+            collaboration_mode=shape.collaboration_mode.value,
+            worker_types=tuple(shape.worker_types),
+            supervisor_type=(
+                None
+                if single_worker
+                else getattr(
+                    getattr(decision, "agent_allocation", None),
+                    "supervisor_type",
+                    None,
+                )
+            ),
+            domains=domains_tuple,
+            complexity=complexity_str,
+            estimated_cost=cost_result.estimated_cost,
+            cost_source=cost_result.cost_source,
+            pricing_provenance=cost_result.pricing_provenance,
+            cost_breakdown=breakdown,
+            estimated_time_seconds=None,
+            estimated_quality=None,
+            heuristic_routing_score=heuristic_score,
+            score_kind="heuristic",
+        )
+
     @staticmethod
     def _narrow(ceiling: ExecutionBudget, hint: BudgetHint | None) -> ExecutionBudget:
         if hint is None:
@@ -859,3 +1372,27 @@ class WorkflowLaunchService:
                 "BUDGET_EXPANSION", 422, "budget exceeds the catalogue ceiling"
             )
         return narrowed
+
+
+def get_application_workflow_launch_service(
+    request: Request,
+) -> WorkflowLaunchService:
+    """Resolve the lifespan-owned WorkflowLaunchService or fail closed with 503."""
+    service = getattr(request.app.state, "workflow_launch_service", None)
+    if not isinstance(service, WorkflowLaunchService):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "WORKFLOW_LAUNCH_UNAVAILABLE",
+                "message": "Workflow launch service is unavailable",
+            },
+        )
+    return service
+
+
+def get_optional_workflow_launch_service(
+    request: Request,
+) -> WorkflowLaunchService | None:
+    """Resolve the lifespan-owned WorkflowLaunchService when initialized."""
+    service = getattr(request.app.state, "workflow_launch_service", None)
+    return service if isinstance(service, WorkflowLaunchService) else None

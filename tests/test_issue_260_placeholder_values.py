@@ -101,26 +101,53 @@ def test_enabled_provider_without_key_is_unavailable(
 
 class _FakeRouter:
     def __init__(self) -> None:
-        self.calls: list[tuple[str, dict[str, Any], RoutingStrategy | None]] = []
+        self.calls: list[tuple[str, dict[str, Any], Any]] = []
 
     async def route(
         self,
         query: str,
         context: dict[str, Any] | None = None,
         strategy: RoutingStrategy | None = None,
+        execution_policy: Any | None = None,
+        shape: Any | None = None,
     ) -> Any:
-        self.calls.append((query, context or {}, strategy))
-        chosen = strategy or RoutingStrategy.QUALITY_FOCUSED
+        self.calls.append((query, context or {}, shape))
+        chosen = (
+            RoutingStrategy(shape.strategy)
+            if shape is not None
+            else (strategy or RoutingStrategy.QUALITY_FOCUSED)
+        )
         return SimpleNamespace(
             routing_strategy=chosen,
+            collaboration_mode=(
+                shape.collaboration_mode
+                if shape is not None
+                else CollaborationMode.FAST_PATH
+            ),
             estimated_cost=0.1234,
             estimated_latency_ms=4321,
             estimated_quality=0.77,
             confidence_score=0.66,
+            agent_allocation=SimpleNamespace(
+                supervisor_type="research",
+                worker_count=len(shape.worker_types) if shape is not None else 1,
+                worker_types=list(shape.worker_types)
+                if shape is not None
+                else ["literature_review"],
+            ),
+            optimization_result=SimpleNamespace(
+                primary_model=SimpleNamespace(
+                    provider="deepseek",
+                    name="deepseek-v3",
+                    cost_per_1k_tokens=0.002,
+                ),
+                estimated_cost=SimpleNamespace(estimated_tokens=2000),
+            ),
             complexity_analysis=SimpleNamespace(
                 level=ComplexityLevel.COMPLEX,
-                domains=["finance"],
-                recommended_agents={"synthesis": 2},
+                domains=["research"],
+                recommended_agents={"literature_review": 1},
+                estimated_tokens=2000,
             ),
         )
 
@@ -134,15 +161,24 @@ async def test_routing_recommendation_comes_from_the_router() -> None:
         query="q", context='{"k": 1}', service=service
     )
 
-    assert router.calls[0] == ("q", {"k": 1}, None)
+    assert result["eligible"] is True
+    assert router.calls[0][0] == "q"
+    assert router.calls[0][1]["k"] == 1
+    assert router.calls[0][2] is not None
     recommendation = result["routing_recommendation"]
-    assert recommendation["estimated_cost"] == 0.1234
-    assert recommendation["estimated_time_seconds"] == pytest.approx(4.321)
-    assert recommendation["estimated_quality"] == 0.77
-    assert recommendation["suggested_strategy"] == "quality_focused"
-    assert result["query_analysis"]["confidence"] == 0.66
-    assert result["query_analysis"]["estimated_domains"] == ["finance"]
-    assert "quality_focused" not in result["alternative_strategies"]
+    assert recommendation["estimated_cost"] == pytest.approx(0.004)
+    assert recommendation["cost_source"] == "pinned_model_catalog"
+    assert recommendation["pricing_provenance"]["provider"] == "deepseek"
+    assert recommendation["pricing_provenance"]["model"] == "deepseek-v3"
+    assert recommendation["estimated_time_seconds"] is None
+    assert recommendation["estimated_quality"] is None
+    assert recommendation["heuristic_routing_score"] == 0.66
+    assert recommendation["score_kind"] == "heuristic"
+    assert recommendation["suggested_strategy"] == "balanced"
+    assert result["query_analysis"]["heuristic_routing_score"] == 0.66
+    assert result["query_analysis"]["score_kind"] == "heuristic"
+    assert result["query_analysis"]["estimated_domains"] == ["research"]
+    assert "balanced" not in result["alternative_strategies"]
 
 
 def test_ws_health_timestamp_is_current() -> None:

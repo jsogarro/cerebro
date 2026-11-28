@@ -13,7 +13,7 @@ MASR (Multi-Agent System Router) turns a query into a routing decision: a comple
 | Routing strategies | Active | `MASRouter.route`, `POST /api/v1/masr/route` | `src/ai_brain/router/routing_types.py` (`RoutingStrategy`) |
 | Model selection and cost estimate | Active | `MASRouter.route` | `src/ai_brain/router/cost_optimizer.py` (`CostOptimizer`) |
 | `COST_MAX_PER_REQUEST` | Active | `settings_to_router_config` | `src/ai_brain/router/cost_optimizer.py` (`CostOptimizer.max_cost_per_request`) |
-| Hierarchical cost model | Not wired | none | `src/ai_brain/router/hierarchical_cost_model.py` (`HierarchicalCostOptimizer`) |
+| Hierarchical cost model | Active | `POST /api/v1/masr/estimate-cost`, `GET /api/v1/query/routing/recommend` | `src/ai_brain/router/hierarchical_cost_model.py`, `src/api/services/workflow_launch_service.py` (`compute_hierarchical_catalog_cost`) |
 | Routing decision cache | Active | `MASRouter.route` | `src/ai_brain/router/routing_cache.py` (`RoutingCacheManager`) |
 | Routing circuit breaker | Active | `MASRouter.route` | `src/core/tools/circuit.py` (`CircuitBreaker`) |
 | MASR HTTP API (8 routes) | Active | `/api/v1/masr/*` | `src/api/routes/masr_api.py` (`router`) |
@@ -126,7 +126,7 @@ The application constructs `MASRouter` with `model_config_manager=None` (`create
 
 ### Hierarchical cost model
 
-> **Not wired.** `HierarchicalCostOptimizer` estimates supervisor, worker-coordination and TalkHier communication costs. `MASRRoutingService` constructs one as `cost_optimizer` and never calls it; `calculate_hierarchical_costs`, `record_actual_cost` and `get_cost_model_stats` have no callers in `src`.
+`compute_hierarchical_catalog_cost` (`src/api/services/workflow_launch_service.py`) combines pinned model catalog pricing (`cost_per_1k_tokens`, pinned via `price_digest`) with `HierarchicalCostOptimizer` calculators for supervisor, worker coordination, and TalkHier communication overhead. Single-worker modes (`fast_path`, `direct`) incur zero supervisor or coordination overhead; multi-worker modes (`parallel`, `hierarchical`) include supervisor, coordination, and communication components derived from the planned composition. Unpriced routes return `estimated_cost: null` with `cost_source: "unpriced"` rather than assuming zero. Unmeasured latency and quality are returned as `null`, and heuristic scores are labeled `score_kind: "heuristic"`.
 
 ## Caching and circuit breaking
 
@@ -165,11 +165,11 @@ The models are in `src/models/masr_api_models.py`. The handlers are in `src/api/
 
 ### `POST /estimate-cost`
 
-`CostEstimationRequest` fields: `query`, `strategy`, `include_breakdown` (default `true`) and `include_confidence` (default `true`). `CostEstimationResponse` fields: `estimated_cost`, `breakdown`, `confidence_score`, `cost_factors` and `recommendations`. `breakdown` (`CostBreakdown`) splits the estimate into `model_costs` (70%), `coordination_overhead` (20%) and `memory_operations` (10%) with `total_cost`, and adds `confidence_interval` of 0.8 to 1.2 times the estimate when `include_confidence` is set. `cost_factors` has the keys `query_complexity`, `model_tier`, `supervisor_count`, `total_workers` and `refinement_rounds`.
+`CostEstimationRequest` fields: `query`, `strategy`, `include_breakdown` (default `true`) and `include_confidence` (default `true`). `CostEstimationResponse` fields: `estimated_cost`, `breakdown`, `confidence_score`, `cost_factors`, `recommendations`, `cost_source`, `pricing_provenance` and `score_kind` (`"heuristic"`). `breakdown` (`CostBreakdown`) is computed by `compute_hierarchical_catalog_cost` from pinned catalog pricing and `HierarchicalCostOptimizer` (`model_costs`, `supervisor_costs`, `coordination_overhead`, `communication_costs`, `memory_operations`, `total_cost` and optional heuristic `confidence_interval`). No provider calls are made.
 
 ### `POST /evaluate-strategies`
 
-`StrategyEvaluationRequest` fields: `query`, `strategies` (all five when omitted) and `weights` (keys `cost`, `quality`, `latency`; defaults 0.3, 0.5 and 0.2). The service calls `MASRouter.route` once per strategy and scores each result as `weights.cost / (1 + cost) + weights.quality * quality + weights.latency / (1 + latency_ms / 10000)`. `StrategyEvaluationResponse` fields: `comparisons` (`StrategyComparison`: `strategy`, `estimated_cost`, `estimated_quality`, `estimated_latency_ms`, `pros`, `cons`, `recommendation_score`), `recommended_strategy`, `reasoning` and `trade_offs`.
+`StrategyEvaluationRequest` fields: `query`, `strategies` (all five when omitted) and `weights`. The service runs `MASRouter.route` in fixture mode once per strategy, computes catalog-priced hierarchical costs via `compute_hierarchical_catalog_cost`, reports unmeasured `estimated_quality` and `estimated_latency_ms` as `null`, and returns `StrategyComparison` entries carrying `cost_source`, `pricing_provenance` and `score_kind: "heuristic"`.
 
 ### `POST /analyze-complexity`
 
@@ -199,7 +199,7 @@ The models are in `src/models/masr_api_models.py`. The handlers are in `src/api/
 
 ### Errors
 
-Handlers raise `HTTPException` with `detail` set to a `MASRErrorResponse` (`error`, `error_code`, `details`, `suggestions`, `timestamp`), so the JSON body is `{"detail": {...}}`. `POST /route` and `POST /feedback` turn a `ValueError` into 400; every other exception, and every exception on the remaining routes, becomes 500 and `details.error` carries the exception text.
+Handlers raise `HTTPException` with `detail` set to a `MASRErrorResponse` (`error`, `error_code`, `details`, `suggestions`, `timestamp`). `POST /route` and `POST /feedback` turn a `ValueError` into 400; unexpected exceptions return 500 with `details: {"correlation_id": ...}` and never include raw exception text.
 
 | Route | Error codes |
 |---|---|

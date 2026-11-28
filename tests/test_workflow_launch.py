@@ -1166,3 +1166,1267 @@ async def test_compiler_value_error_maps_to_typed_422_plan_compile_failed(
         assert "internal compiler detail" not in str(exc_info.value)
     finally:
         await exec_service.close()
+
+
+# ---------------------------------------------------------------------------
+# P02-C: Public launch adapters, single-transaction create-and-start,
+# honest routing preview & G16 cost model, and typed HTTP error semantics
+# ---------------------------------------------------------------------------
+
+
+def _build_p02c_app(
+    launch_service: WorkflowLaunchService,
+    exec_service: DirectExecutionService,
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    tenant_holder: dict[str, TenantContext],
+) -> FastAPI:
+    from fastapi import HTTPException
+    from fastapi.exceptions import RequestValidationError
+
+    from src.api.middleware.error_envelope import (
+        http_exception_handler,
+        validation_exception_handler,
+    )
+    from src.api.routes import masr_api, query_api, research, workflows
+    from src.api.services.direct_execution_service import (
+        get_application_direct_execution_service,
+    )
+    from src.api.services.masr_routing_service import MASRRoutingService
+    from src.api.services.research_kernel import (
+        compose_application_research_kernel,
+        get_application_research_kernel,
+    )
+    from src.api.services.workflow_launch_service import (
+        get_optional_workflow_launch_service,
+    )
+    from src.middleware.tenant_context import get_tenant_context
+    from tests.fixtures.authenticated_caller import allow_authenticated
+
+    test_app = FastAPI()
+    test_app.add_exception_handler(HTTPException, http_exception_handler)  # type: ignore[arg-type]
+    test_app.add_exception_handler(RequestValidationError, validation_exception_handler)  # type: ignore[arg-type]
+    test_app.include_router(query_api.router)
+    test_app.include_router(research.router, prefix="/api/v1")
+    test_app.include_router(workflows.router, prefix="/api/v1")
+    test_app.include_router(masr_api.router)
+    allow_authenticated(test_app)
+
+    masr_service = MASRRoutingService(router=exec_service.masr_router)
+    test_app.state.workflow_launch_service = launch_service
+    test_app.state.direct_execution_service = exec_service
+    test_app.state.masr_routing_service = masr_service
+
+    async def _repo_dep() -> AsyncIterator[ResearchRepository]:
+        async with factory() as session:
+            try:
+                yield ResearchRepository(session)
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+
+    test_app.dependency_overrides[get_tenant_context] = lambda: tenant_holder["ctx"]
+    test_app.dependency_overrides[get_application_direct_execution_service] = lambda: (
+        exec_service
+    )
+    test_app.dependency_overrides[get_application_research_kernel] = lambda: (
+        compose_application_research_kernel(exec_service)
+    )
+    test_app.dependency_overrides[get_optional_workflow_launch_service] = lambda: (
+        launch_service
+    )
+    test_app.dependency_overrides[research.get_research_repo] = _repo_dep
+    test_app.dependency_overrides[masr_api.get_masr_routing_service] = lambda: (
+        masr_service
+    )
+    return test_app
+
+
+@pytest.mark.asyncio
+async def test_query_api_reference_free_launch_idempotency_and_ownership(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    import httpx
+
+    launch_service, exec_service, bridge = _stack(sqlite_factory)
+    holder = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    app = _build_p02c_app(
+        launch_service, exec_service, sqlite_factory, tenant_holder=holder
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            # Missing Idempotency-Key -> 400 IDEMPOTENCY_KEY_REQUIRED
+            missing = await client.post(
+                "/api/v1/query/research",
+                json={"query": "Summarize recent literature on sleep and memory"},
+            )
+            assert missing.status_code == 400
+            assert missing.json()["error"]["code"] == "IDEMPOTENCY_KEY_REQUIRED"
+            assert bridge.admit_calls == 0
+
+            # Valid reference-free launch with forged body user_id -> owner is token USER_A
+            first = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "http-q-1"},
+                json={
+                    "query": "Summarize recent literature on sleep and memory",
+                    "user_id": "forged-victim-user",
+                    "dry_run": True,
+                },
+            )
+            assert first.status_code == 200, first.text
+            body1 = first.json()
+            assert body1["run_id"]
+            assert body1["execution_id"]
+            assert body1["workflow_id"] == DEFAULT_RESEARCH_WORKFLOW_ID
+            assert body1["replayed"] is False
+            assert body1["dry_run"] is True
+            assert bridge.admit_calls == 1
+
+            await _wait_settled(exec_service, body1["execution_id"])
+
+            async with sqlite_factory() as session:
+                run_row = await RunLifecycleRepository(session).get_run(
+                    body1["run_id"], organization_id=ORG_A
+                )
+                assert run_row is not None
+                assert run_row.requested_by == USER_A
+
+            # Exact replay -> same run/execution, zero second admission
+            replay = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "http-q-1"},
+                json={
+                    "query": "Summarize recent literature on sleep and memory",
+                    "user_id": "another-ignored-user",
+                    "dry_run": True,
+                },
+            )
+            assert replay.status_code == 200, replay.text
+            body2 = replay.json()
+            assert body2["replayed"] is True
+            assert body2["run_id"] == body1["run_id"]
+            assert body2["execution_id"] == body1["execution_id"]
+            assert bridge.admit_calls == 1
+
+            # Changed query on same key -> 409 nondisclosing
+            conflict = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "http-q-1"},
+                json={
+                    "query": "Different research question altogether",
+                    "dry_run": True,
+                },
+            )
+            assert conflict.status_code == 409
+            assert conflict.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+            assert "sleep and memory" not in conflict.text.lower()
+
+            # Reserved key in context -> 422
+            forged = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "http-q-forged"},
+                json={
+                    "query": "Summarize sleep literature",
+                    "context": {"authority_id": "forged"},
+                },
+            )
+            assert forged.status_code == 422
+
+            # Foreign parent -> nondisclosing 404
+            holder["ctx"] = TenantContext(user_id=USER_B, organization_id=ORG_B)
+            foreign_parent = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "http-q-foreign-parent"},
+                json={
+                    "query": "Summarize recent literature on sleep and memory",
+                    "parent_run_id": body1["run_id"],
+                },
+            )
+            assert foreign_parent.status_code == 404
+            assert foreign_parent.json()["error"]["code"] == "PARENT_RUN_NOT_FOUND"
+
+            # Owner restart from terminal parent -> 200 with parent_run_id persisted
+            holder["ctx"] = TenantContext(user_id=USER_A, organization_id=ORG_A)
+            child = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "http-q-child-1"},
+                json={
+                    "query": "Summarize recent literature on sleep and memory",
+                    "parent_run_id": body1["run_id"],
+                },
+            )
+            assert child.status_code == 200, child.text
+            assert child.json()["parent_run_id"] == body1["run_id"]
+            assert child.json()["run_id"] != body1["run_id"]
+            await _wait_settled(exec_service, child.json()["execution_id"])
+    finally:
+        await exec_service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        (
+            "/api/v1/query/analyze",
+            {"query": "Examine recent sleep literature", "user_id": "spoof"},
+        ),
+        (
+            "/api/v1/query/synthesize",
+            {"query": "Synthesize sleep literature", "user_id": "spoof"},
+        ),
+        ("/api/v1/query/literature?query=recent+sleep+literature+review", None),
+        ("/api/v1/query/methodology?query=sleep+memory+methodology+study", None),
+        ("/api/v1/query/comparison?query=compare+sleep+memory+findings", None),
+    ],
+)
+async def test_query_convenience_adapters_use_shared_launch_contract(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+    path: str,
+    payload: dict[str, Any] | None,
+) -> None:
+    import httpx
+
+    launch_service, exec_service, bridge = _stack(sqlite_factory)
+    holder = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    app = _build_p02c_app(
+        launch_service, exec_service, sqlite_factory, tenant_holder=holder
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            # Missing Idempotency-Key -> 400
+            no_key = await client.post(path, json=payload)
+            assert no_key.status_code == 400
+            assert no_key.json()["error"]["code"] == "IDEMPOTENCY_KEY_REQUIRED"
+
+            ok = await client.post(
+                path,
+                headers={"Idempotency-Key": f"conv-{uuid.uuid4().hex}"},
+                json=payload,
+            )
+            assert ok.status_code == 200, ok.text
+            run_id = ok.json()["run_id"]
+            assert run_id
+            await _wait_settled(exec_service, ok.json()["execution_id"])
+
+            async with sqlite_factory() as session:
+                run_row = await RunLifecycleRepository(session).get_run(
+                    run_id, organization_id=ORG_A
+                )
+                assert run_row is not None
+                assert run_row.requested_by == USER_A
+            assert bridge.admit_calls == 1
+    finally:
+        await exec_service.close()
+
+
+@pytest.mark.asyncio
+async def test_research_draft_vs_create_and_start_and_existing_project_start(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    import httpx
+
+    launch_service, exec_service, bridge = _stack(sqlite_factory)
+    holder = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    app = _build_p02c_app(
+        launch_service, exec_service, sqlite_factory, tenant_holder=holder
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            # 1. Explicit draft creation: 1 DRAFT project, 0 runs, idempotent on Idempotency-Key
+            draft_payload = {
+                "title": "Sleep Draft",
+                "query": {
+                    "text": "Summarize sleep and memory literature",
+                    "domains": ["research"],
+                },
+            }
+            draft1 = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "draft-key-1"},
+                json=draft_payload,
+            )
+            assert draft1.status_code == 201, draft1.text
+            assert draft1.json()["status"] == "pending"
+            assert draft1.json()["metadata"]["creation_mode"] == "draft"
+            assert bridge.admit_calls == 0
+
+            draft2 = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "draft-key-1"},
+                json=draft_payload,
+            )
+            assert draft2.status_code == 201
+            assert draft2.json()["id"] == draft1.json()["id"]
+            assert draft2.json()["metadata"]["replayed"] is True
+
+            # Changed draft payload on same key -> 409
+            draft_conflict = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "draft-key-1"},
+                json={**draft_payload, "title": "Different Title"},
+            )
+            assert draft_conflict.status_code == 409
+
+            async with sqlite_factory() as session:
+                assert (
+                    len(
+                        (await session.execute(select(DBResearchProject)))
+                        .scalars()
+                        .all()
+                    )
+                    == 1
+                )
+                assert (
+                    len((await session.execute(select(AgentRun))).scalars().all()) == 0
+                )
+
+            # 2. Create-and-start missing Idempotency-Key -> 400, 0 new projects, 0 runs
+            no_key = await client.post(
+                "/api/v1/research/projects",
+                json={**draft_payload, "title": "No Key Start", "auto_start": True},
+            )
+            assert no_key.status_code == 400
+            assert no_key.json()["error"]["code"] == "IDEMPOTENCY_KEY_REQUIRED"
+
+            # 3. Create-and-start admission failure (unknown workflow / debate mode / unsupported domain)
+            #    leaves ZERO new projects and ZERO runs!
+            for bad_key, bad_extra, expected_status in [
+                ("bad-wf", {"workflow_id": "unknown.wf"}, 404),
+                ("bad-mode", {"auto_start": True, "mode": "debate"}, 422),
+                (
+                    "bad-domain",
+                    {
+                        "auto_start": True,
+                        "query": {
+                            "text": "Write a blog post and analyze quarterly revenue data",
+                            "domains": ["content"],
+                        },
+                    },
+                    422,
+                ),
+            ]:
+                bad_resp = await client.post(
+                    "/api/v1/research/projects",
+                    headers={"Idempotency-Key": bad_key},
+                    json={**draft_payload, "title": f"Fail {bad_key}", **bad_extra},
+                )
+                assert bad_resp.status_code == expected_status, bad_resp.text
+
+            async with sqlite_factory() as session:
+                assert (
+                    len(
+                        (await session.execute(select(DBResearchProject)))
+                        .scalars()
+                        .all()
+                    )
+                    == 1
+                )
+                assert (
+                    len((await session.execute(select(AgentRun))).scalars().all()) == 0
+                )
+
+            # 4. Valid create-and-start commits project + run in ONE transaction
+            started = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "cas-key-1"},
+                json={
+                    **draft_payload,
+                    "title": "Atomic Launch Project",
+                    "auto_start": True,
+                    "dry_run": True,
+                },
+            )
+            assert started.status_code == 201, started.text
+            started_body = started.json()
+            assert started_body["status"] == "in_progress"
+            assert started_body["metadata"]["run_id"]
+            assert started_body["metadata"]["execution_id"]
+            assert bridge.admit_calls == 1
+            await _wait_settled(exec_service, started_body["metadata"]["execution_id"])
+
+            # Lost-response retry returns exact same project + run without second dispatch
+            retry = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "cas-key-1"},
+                json={
+                    **draft_payload,
+                    "title": "Atomic Launch Project",
+                    "auto_start": True,
+                    "dry_run": True,
+                },
+            )
+            assert retry.status_code == 201
+            assert retry.json()["id"] == started_body["id"]
+            assert (
+                retry.json()["metadata"]["run_id"] == started_body["metadata"]["run_id"]
+            )
+            assert retry.json()["metadata"]["replayed"] is True
+            assert bridge.admit_calls == 1
+
+            # 5. Starting an existing authorized project preserves project if admission fails
+            draft_id = draft1.json()["id"]
+            # Foreign tenant cannot start ORG_A's project -> 404
+            holder["ctx"] = TenantContext(user_id=USER_B, organization_id=ORG_B)
+            foreign_start = await client.post(
+                f"/api/v1/research/projects/{draft_id}/start",
+                headers={"Idempotency-Key": "start-foreign"},
+                json={},
+            )
+            assert foreign_start.status_code == 404
+
+            # Owner fails admission (debate mode -> 422); draft project remains intact in DRAFT!
+            holder["ctx"] = TenantContext(user_id=USER_A, organization_id=ORG_A)
+            bad_start = await client.post(
+                f"/api/v1/research/projects/{draft_id}/start",
+                headers={"Idempotency-Key": "start-bad-mode"},
+                json={"mode": "debate"},
+            )
+            assert bad_start.status_code == 422
+
+            check_draft = await client.get(f"/api/v1/research/projects/{draft_id}")
+            assert check_draft.status_code == 200
+            assert check_draft.json()["status"] == "pending"
+
+            # Valid start on existing project creates run and updates project status
+            ok_start = await client.post(
+                f"/api/v1/research/projects/{draft_id}/start",
+                headers={"Idempotency-Key": "start-ok-1"},
+                json={"dry_run": True},
+            )
+            assert ok_start.status_code == 200, ok_start.text
+            assert ok_start.json()["id"] == draft_id
+            assert ok_start.json()["status"] == "in_progress"
+            assert ok_start.json()["metadata"]["run_id"]
+            await _wait_settled(
+                exec_service, ok_start.json()["metadata"]["execution_id"]
+            )
+    finally:
+        await exec_service.close()
+
+
+def test_typed_http_error_mappings_never_leak_raw_exception_text() -> None:
+    from sqlalchemy.exc import OperationalError
+
+    from src.agents.llm_worker_base import PlanProviderUnavailableError
+    from src.api.services.direct_execution_service import (
+        RunAdmissionError,
+        RunParamsConflictError,
+    )
+    from src.api.services.execution_authority_resolver import (
+        ExecutionAuthorityRequiredError,
+    )
+    from src.api.services.launch_errors import map_launch_error
+    from src.repositories.run_lifecycle_repository import RunCapExceededError
+
+    secret = "SECRET-DB-PASSWORD-LEAK-CHECK-991"
+    cases: list[tuple[Exception, int]] = [
+        (
+            WorkflowLaunchRejectedError("IDEMPOTENCY_KEY_REQUIRED", 400, "missing key"),
+            400,
+        ),
+        (
+            WorkflowLaunchRejectedError(
+                "AUTHENTICATION_REQUIRED", 401, "auth required"
+            ),
+            401,
+        ),
+        (
+            WorkflowLaunchRejectedError("TENANT_CONTEXT_REQUIRED", 403, "org required"),
+            403,
+        ),
+        (WorkflowParentNotFoundError(), 404),
+        (ExecutionAuthorityUnavailableError(secret), 404),
+        (WorkflowIdempotencyConflictError(), 409),
+        (WorkflowParentActiveError(), 409),
+        (RunParamsConflictError(secret), 409),
+        (RunIdempotencyConflictError(secret), 409),
+        (ExecutionAuthorityRequiredError(secret), 422),
+        (RunCapExceededError("RUN_CAP_EXCEEDED", secret), 429),
+        (RuntimeError(f"Maximum concurrent executions (50) reached: {secret}"), 429),
+        (PlanProviderUnavailableError(secret), 503),
+        (RunAdmissionError(secret), 503),
+        (OperationalError("SELECT 1", {}, Exception(secret)), 503),
+        (RuntimeError(secret), 500),
+    ]
+    for exc, expected_status in cases:
+        mapped = map_launch_error(exc, operation="test_op")
+        assert mapped.status_code == expected_status, (exc, mapped.status_code)
+        assert secret not in str(mapped.detail)
+        if expected_status == 500:
+            assert isinstance(mapped.detail, dict)
+            assert mapped.detail["details"]["correlation_id"]
+
+
+@pytest.mark.asyncio
+async def test_honest_routing_preview_and_g16_hierarchical_cost_model(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    import httpx
+
+    from src.ai_brain.router.query_analyzer import ComplexityLevel
+    from src.ai_brain.router.routing_types import AgentAllocation, RoutingStrategy
+    from src.api.services.workflow_launch_service import (
+        compute_hierarchical_catalog_cost,
+    )
+    from src.core.contracts import CollaborationMode
+
+    launch_service, exec_service, bridge = _stack(sqlite_factory)
+    holder = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    app = _build_p02c_app(
+        launch_service, exec_service, sqlite_factory, tenant_holder=holder
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            # 1. Routing recommendation preview: zero admission, zero provider calls,
+            #    null unmeasured time/quality, pinned catalog pricing provenance.
+            rec = await client.get(
+                "/api/v1/query/routing/recommend",
+                params={"query": "Summarize recent literature on sleep and memory"},
+            )
+            assert rec.status_code == 200, rec.text
+            body = rec.json()
+            assert body["eligible"] is True
+            assert body["workflow_id"] == DEFAULT_RESEARCH_WORKFLOW_ID
+            assert len(body["catalog_hash"]) == 64
+            primary = body["routing_recommendation"]
+            assert primary["estimated_time_seconds"] is None
+            assert primary["estimated_quality"] is None
+            assert primary["cost_source"] == "pinned_model_catalog"
+            assert primary["estimated_cost"] > 0
+            assert primary["pricing_provenance"]["price_digest"]
+            assert primary["pricing_provenance"]["worker_count"] == 1
+            assert primary["pricing_provenance"]["supervisor_count"] == 0
+            assert primary["score_kind"] == "heuristic"
+            assert bridge.admit_calls == 0
+
+            # Ineligible multi-domain query matches launch candidate eligibility
+            ineligible = await client.get(
+                "/api/v1/query/routing/recommend",
+                params={
+                    "query": "Write a blog post and analyze quarterly revenue data"
+                },
+            )
+            assert ineligible.status_code == 200, ineligible.text
+            assert ineligible.json()["eligible"] is False
+            assert ineligible.json()["rejection_code"] == "WORKFLOW_SHAPE_UNSUPPORTED"
+
+            # 2. /api/v1/masr/estimate-cost uses G16 hierarchical cost model & provenance
+            est = await client.post(
+                "/api/v1/masr/estimate-cost",
+                json={
+                    "query": "Conduct a comprehensive multi-stage research study on neural scaling laws"
+                },
+            )
+            assert est.status_code == 200, est.text
+            est_body = est.json()
+            assert est_body["cost_source"] == "pinned_model_catalog"
+            assert est_body["pricing_provenance"]["price_digest"]
+            assert est_body["score_kind"] == "heuristic"
+            assert est_body["breakdown"]["total_cost"] == pytest.approx(
+                est_body["estimated_cost"]
+            )
+
+            # 3. /api/v1/masr/evaluate-strategies reports null unmeasured quality/latency
+            ev = await client.post(
+                "/api/v1/masr/evaluate-strategies",
+                json={
+                    "query": "Summarize recent literature on sleep",
+                    "strategies": ["balanced", "cost_efficient"],
+                },
+            )
+            assert ev.status_code == 200, ev.text
+            for comp in ev.json()["comparisons"]:
+                assert comp["estimated_quality"] is None
+                assert comp["estimated_latency_ms"] is None
+                assert comp["cost_source"] == "pinned_model_catalog"
+                assert comp["score_kind"] == "heuristic"
+
+            # 4. Direct G16 hierarchical vs single-worker cost composition check
+            base_decision = await exec_service.masr_router.route(
+                query="Summarize sleep research",
+                strategy=RoutingStrategy.BALANCED,
+                execution_policy=RoutingExecutionPolicy.fixture(),
+            )
+            single_cost = compute_hierarchical_catalog_cost(
+                base_decision,
+                worker_types=["literature_review"],
+                collaboration_mode=CollaborationMode.FAST_PATH,
+            )
+            hier_decision = dataclasses.replace(
+                base_decision,
+                collaboration_mode=CollaborationMode.HIERARCHICAL,
+                agent_allocation=AgentAllocation(
+                    supervisor_type="research",
+                    worker_count=3,
+                    worker_types=["literature_review", "methodology", "synthesis"],
+                ),
+            )
+            hier_decision.complexity_analysis.level = ComplexityLevel.COMPLEX
+            hier_cost = compute_hierarchical_catalog_cost(
+                hier_decision,
+                worker_types=["literature_review", "methodology", "synthesis"],
+                collaboration_mode=CollaborationMode.HIERARCHICAL,
+                supervisor_type="research",
+            )
+            assert single_cost.supervisor_costs == 0.0
+            assert single_cost.coordination_overhead == 0.0
+            assert single_cost.communication_costs == 0.0
+            assert hier_cost.supervisor_count == 1
+            assert hier_cost.worker_count == 3
+            assert (hier_cost.supervisor_costs or 0.0) > 0.0
+            assert (hier_cost.coordination_overhead or 0.0) > 0.0
+            assert (hier_cost.communication_costs or 0.0) > 0.0
+            assert (hier_cost.estimated_cost or 0.0) > (
+                single_cost.estimated_cost or 0.0
+            )
+
+            # 5. Unpriced model fails honestly with estimated_cost=None (never assumed 0)
+            unpriced_decision = SimpleNamespace(
+                optimization_result=SimpleNamespace(
+                    primary_model=SimpleNamespace(provider="custom", name="unpriced-x")
+                ),
+                agent_allocation=AgentAllocation(
+                    supervisor_type="research",
+                    worker_count=1,
+                    worker_types=["literature_review"],
+                ),
+                collaboration_mode=CollaborationMode.FAST_PATH,
+                complexity_analysis=base_decision.complexity_analysis,
+            )
+            unpriced = compute_hierarchical_catalog_cost(unpriced_decision)
+            assert unpriced.estimated_cost is None
+            assert unpriced.cost_source == "unpriced"
+
+            # 6. MASR 500 error never leaks raw exception text
+            secret_err = "MASR-INTERNAL-SECRET-8821"
+            app.state.masr_routing_service.estimate_cost = AsyncMock(  # type: ignore[method-assign]
+                side_effect=RuntimeError(secret_err)
+            )
+            err_resp = await client.post(
+                "/api/v1/masr/estimate-cost",
+                json={"query": "boom"},
+            )
+            assert err_resp.status_code == 500
+            assert secret_err not in err_resp.text
+            assert err_resp.json()["error"]["details"]["correlation_id"]
+    finally:
+        await exec_service.close()
+
+
+@pytest.mark.asyncio
+async def test_h1_start_rejects_cross_project_and_cross_endpoint_key_and_preserves_terminal_status(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    import httpx
+
+    launch_service, exec_service, bridge = _stack(sqlite_factory)
+    holder = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    app = _build_p02c_app(
+        launch_service, exec_service, sqlite_factory, tenant_holder=holder
+    )
+    objective = "Summarize recent literature on sleep and memory"
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            # Create two draft projects with identical objective
+            p1 = (
+                await client.post(
+                    "/api/v1/research/projects",
+                    json={
+                        "title": "Project 1",
+                        "query": {"text": objective, "domains": ["research"]},
+                    },
+                )
+            ).json()
+            p2 = (
+                await client.post(
+                    "/api/v1/research/projects",
+                    json={
+                        "title": "Project 2",
+                        "query": {"text": objective, "domains": ["research"]},
+                    },
+                )
+            ).json()
+
+            # Start Project 1 with key k1
+            start_p1 = await client.post(
+                f"/api/v1/research/projects/{p1['id']}/start",
+                headers={"Idempotency-Key": "k-proj-1"},
+                json={"dry_run": True},
+            )
+            assert start_p1.status_code == 200, start_p1.text
+            p1_run_id = start_p1.json()["metadata"]["run_id"]
+            await _wait_settled(
+                exec_service, start_p1.json()["metadata"]["execution_id"]
+            )
+            assert bridge.admit_calls == 1
+
+            # Cross-project reuse: starting Project 2 with Project 1's key -> 409, Project 2 untouched
+            hijack_p2 = await client.post(
+                f"/api/v1/research/projects/{p2['id']}/start",
+                headers={"Idempotency-Key": "k-proj-1"},
+                json={"dry_run": True},
+            )
+            assert hijack_p2.status_code == 409, hijack_p2.text
+            assert hijack_p2.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+            # Cross-endpoint reuse: launch /query/research with k-query-1, then try /projects/{p2}/start
+            q_resp = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "k-query-1"},
+                json={"query": objective, "dry_run": True},
+            )
+            assert q_resp.status_code == 200, q_resp.text
+            await _wait_settled(exec_service, q_resp.json()["execution_id"])
+            assert bridge.admit_calls == 2
+
+            hijack_from_query = await client.post(
+                f"/api/v1/research/projects/{p2['id']}/start",
+                headers={"Idempotency-Key": "k-query-1"},
+                json={"dry_run": True},
+            )
+            assert hijack_from_query.status_code == 409, hijack_from_query.text
+            assert hijack_from_query.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+            # Verify Project 2 remained untouched in DRAFT (status="pending", no workflow_id/run_id)
+            async with sqlite_factory() as session:
+                p2_row = await session.get(DBResearchProject, uuid.UUID(p2["id"]))
+                assert p2_row is not None
+                assert p2_row.status == ProjectStatus.DRAFT
+                assert p2_row.workflow_id is None
+                assert "run_id" not in (p2_row.project_metadata or {})
+
+            # Mark Project 1 COMPLETED in DB, then replay POST /projects/{p1}/start with k-proj-1
+            async with sqlite_factory() as session:
+                p1_row = await session.get(DBResearchProject, uuid.UUID(p1["id"]))
+                assert p1_row is not None
+                p1_row.status = ProjectStatus.COMPLETED
+                await session.commit()
+
+            replay_p1 = await client.post(
+                f"/api/v1/research/projects/{p1['id']}/start",
+                headers={"Idempotency-Key": "k-proj-1"},
+                json={"dry_run": True},
+            )
+            assert replay_p1.status_code == 200, replay_p1.text
+            assert replay_p1.json()["status"] == "completed"
+            assert replay_p1.json()["metadata"]["replayed"] is True
+            assert replay_p1.json()["metadata"]["run_id"] == p1_run_id
+            assert bridge.admit_calls == 2
+
+            # Confirm DB status was NOT regressed back to IN_PROGRESS
+            async with sqlite_factory() as session:
+                p1_row = await session.get(DBResearchProject, uuid.UUID(p1["id"]))
+                assert p1_row is not None
+                assert p1_row.status == ProjectStatus.COMPLETED
+    finally:
+        await exec_service.close()
+
+
+@pytest.mark.asyncio
+async def test_h2_start_coalesces_concurrent_integrity_error_race(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from sqlalchemy.exc import IntegrityError
+
+    launch_service, exec_service, bridge = _stack(sqlite_factory)
+    holder = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    app = _build_p02c_app(
+        launch_service, exec_service, sqlite_factory, tenant_holder=holder
+    )
+    objective = "Summarize recent literature on sleep and memory"
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            p1 = (
+                await client.post(
+                    "/api/v1/research/projects",
+                    json={
+                        "title": "Race Project",
+                        "query": {"text": objective, "domains": ["research"]},
+                    },
+                )
+            ).json()
+
+            # Winning start commits project update + agent_runs
+            winner = await client.post(
+                f"/api/v1/research/projects/{p1['id']}/start",
+                headers={"Idempotency-Key": "k-race-1"},
+                json={"dry_run": True},
+            )
+            assert winner.status_code == 200, winner.text
+            win_body = winner.json()
+            await _wait_settled(exec_service, win_body["metadata"]["execution_id"])
+            assert bridge.admit_calls == 1
+
+            # Simulate a concurrent racing loser that passed precheck before winner committed
+            # and hits IntegrityError on INSERT into agent_runs.
+            async def _raise_integrity(*_args: Any, **_kwargs: Any) -> Any:
+                raise IntegrityError(
+                    "INSERT INTO agent_runs",
+                    {},
+                    Exception("UNIQUE constraint failed: agent_runs.idempotency_key"),
+                )
+
+            monkeypatch.setattr(launch_service, "launch", _raise_integrity)
+
+            # Identical retry coalesces onto the winner with replayed=True and 0 new dispatches.
+            coalesced = await client.post(
+                f"/api/v1/research/projects/{p1['id']}/start",
+                headers={"Idempotency-Key": "k-race-1"},
+                json={"dry_run": True},
+            )
+            assert coalesced.status_code == 200, coalesced.text
+            assert coalesced.json()["id"] == p1["id"]
+            assert coalesced.json()["metadata"]["replayed"] is True
+            assert (
+                coalesced.json()["metadata"]["run_id"] == win_body["metadata"]["run_id"]
+            )
+            assert (
+                coalesced.json()["metadata"]["execution_id"]
+                == win_body["metadata"]["execution_id"]
+            )
+            assert bridge.admit_calls == 1
+
+            # Conflicting payload (dry_run=False) hitting IntegrityError still fails closed with 409.
+            mismatch = await client.post(
+                f"/api/v1/research/projects/{p1['id']}/start",
+                headers={"Idempotency-Key": "k-race-1"},
+                json={"dry_run": False},
+            )
+            assert mismatch.status_code == 409
+            assert mismatch.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+    finally:
+        await exec_service.close()
+
+
+@pytest.mark.asyncio
+async def test_h3_create_and_start_cross_action_key_collision_leaves_zero_orphan_project(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    import httpx
+
+    launch_service, exec_service, bridge = _stack(sqlite_factory)
+    holder = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    app = _build_p02c_app(
+        launch_service, exec_service, sqlite_factory, tenant_holder=holder
+    )
+    objective = "Summarize recent literature on sleep and memory"
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            # Pre-seed agent_runs via /query/research under the exact create-project namespaced key
+            seeded = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "create-project:k-cross"},
+                json={"query": objective, "dry_run": True},
+            )
+            assert seeded.status_code == 200, seeded.text
+            await _wait_settled(exec_service, seeded.json()["execution_id"])
+            assert bridge.admit_calls == 1
+
+            # Now call POST /projects create-and-start with Idempotency-Key: k-cross and same objective
+            conflict = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "k-cross"},
+                json={
+                    "title": "Orphan Candidate",
+                    "query": {"text": objective, "domains": ["research"]},
+                    "auto_start": True,
+                    "dry_run": True,
+                },
+            )
+            assert conflict.status_code == 409, conflict.text
+            assert conflict.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+            assert bridge.admit_calls == 1
+
+            # Zero orphan research_projects rows exist!
+            async with sqlite_factory() as session:
+                projects = (
+                    (await session.execute(select(DBResearchProject))).scalars().all()
+                )
+                assert projects == []
+    finally:
+        await exec_service.close()
+
+
+@pytest.mark.asyncio
+async def test_m1_authority_reference_create_and_start_commits_atomically_and_is_idempotent(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from sqlalchemy.exc import OperationalError
+
+    launch_service, exec_service, bridge = _stack(sqlite_factory)
+    holder = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    app = _build_p02c_app(
+        launch_service, exec_service, sqlite_factory, tenant_holder=holder
+    )
+    objective = "Summarize recent literature on sleep and memory"
+
+    # Seed valid fast_path authority rows in ORG_A that pass real topology admission
+    from src.core.contracts import (
+        ExecutionBudget,
+        FallbackMode,
+        ProviderModelPolicy,
+        ProviderModelRoute,
+        WorkerAssignment,
+    )
+    from src.models.execution_authority import ExecutionAuthorityBinding
+    from tests.integration.crash_fixtures import _AllocStub, _RoutingDecisionStub
+
+    def _fast_path_binding(run_id: str, authority_id: str) -> ExecutionAuthorityBinding:
+        now = datetime.now(UTC)
+        raw = ExecutionAuthorityBinding.create_for_test(
+            authority_id=authority_id,
+            authority_version="1",
+            run_id=run_id,
+            workflow_definition_id="workflow-1",
+            routing_policy_id="policy-1",
+            strategy="balanced",
+            collaboration_mode="fast_path",
+            domains=("research",),
+            supervisor_id=None,
+            supervisor_type=None,
+            workers=(
+                WorkerAssignment(
+                    worker_id="worker-1",
+                    worker_type="literature_review",
+                    objective="Find sources",
+                    output_schema={"type": "object"},
+                    permission_scopes=(),
+                    tool_allowlist=(),
+                ),
+            ),
+            edges=(),
+            provider_model_policy=ProviderModelPolicy(
+                primary=ProviderModelRoute(provider="gemini", model="gemini-2.5-pro"),
+                fallback_mode=FallbackMode.FAIL_CLOSED,
+                fallbacks=(),
+                provider_allowlist=("gemini",),
+                model_allowlist=("gemini-2.5-pro",),
+            ),
+            budget=ExecutionBudget(
+                max_cost_usd=Decimal("1.00"),
+                max_total_tokens=10000,
+                max_tool_invocations=0,
+                max_parallel_tasks=1,
+                max_attempts_per_task=1,
+                task_timeout_seconds=60,
+            ),
+            stop_conditions=("complete",),
+            evaluator_requirements=(),
+            deadline=now + timedelta(minutes=10),
+            compiled_at=now,
+        )
+        return dataclasses.replace(
+            raw,
+            run=raw.run.model_copy(update={"tenant_id": ORG_A}),
+        )
+
+    binding_fail = _fast_path_binding("m1-run-fail", "m1-auth-fail")
+    binding_ok = _fast_path_binding("m1-run-ok", "m1-auth-ok")
+    async with sqlite_factory() as session:
+        auth_repo = ExecutionAuthorityRepository(session)
+        await auth_repo.create(binding_fail, organization_id=ORG_A, is_template=False)
+        await auth_repo.create(binding_ok, organization_id=ORG_A, is_template=False)
+        await session.commit()
+
+    exec_service.masr_router.route = AsyncMock(  # type: ignore[method-assign]
+        return_value=_RoutingDecisionStub(
+            collaboration_mode="fast_path",
+            agent_allocation=_AllocStub(
+                supervisor_type="research",
+                worker_count=1,
+                worker_types=["literature_review"],
+            ),
+        )
+    )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            # 1. Commit failure rolls back BOTH project and run with zero background dispatch!
+            from src.api.routes import research as research_route
+
+            original_safe_commit = research_route._safe_commit
+
+            async def _boom_commit(_repo: Any) -> None:
+                raise OperationalError("COMMIT", {}, Exception("simulated commit fail"))
+
+            monkeypatch.setattr(research_route, "_safe_commit", _boom_commit)
+            failed = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "m1-fail-key"},
+                json={
+                    "title": "Rollback Auth Project",
+                    "query": {"text": objective, "domains": ["research"]},
+                    "authority_reference": {
+                        "authority_id": "m1-auth-fail",
+                        "authority_version": "1",
+                    },
+                },
+            )
+            assert failed.status_code == 503
+            assert bridge.execute_calls == 0
+
+            async with sqlite_factory() as session:
+                assert (
+                    await session.execute(select(DBResearchProject))
+                ).scalars().all() == []
+                assert (await session.execute(select(AgentRun))).scalars().all() == []
+
+            # 2. Restored commit persists project + run atomically, dispatches once, and replays idempotently
+            monkeypatch.setattr(research_route, "_safe_commit", original_safe_commit)
+            payload = {
+                "title": "Atomic Auth Project",
+                "query": {"text": objective, "domains": ["research"]},
+                "authority_reference": {
+                    "authority_id": "m1-auth-ok",
+                    "authority_version": "1",
+                },
+            }
+            created = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "m1-ok-key"},
+                json=payload,
+            )
+            assert created.status_code == 201, created.text
+            created_body = created.json()
+            assert created_body["status"] == "in_progress"
+            assert created_body["metadata"]["run_id"] == "m1-run-ok"
+            await _wait_settled(exec_service, created_body["metadata"]["execution_id"])
+            assert bridge.execute_calls == 1
+
+            replayed = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "m1-ok-key"},
+                json=payload,
+            )
+            assert replayed.status_code == 201, replayed.text
+            assert replayed.json()["id"] == created_body["id"]
+            assert replayed.json()["metadata"]["replayed"] is True
+            assert bridge.execute_calls == 1
+
+            conflict = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "m1-ok-key"},
+                json={**payload, "title": "Different Auth Title"},
+            )
+            assert conflict.status_code == 409
+    finally:
+        await exec_service.close()
+
+
+@pytest.mark.asyncio
+async def test_m2_budget_and_topology_errors_never_leak_internal_details_in_422(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    import httpx
+
+    from src.ai_brain.integration.execution_plan_topology import (
+        ExecutionTopologyUnsupportedError,
+    )
+    from src.core.budget import BudgetDimension, BudgetExceededError
+
+    launch_service, exec_service, _bridge = _stack(sqlite_factory)
+    holder = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    app = _build_p02c_app(
+        launch_service, exec_service, sqlite_factory, tenant_holder=holder
+    )
+    secret = "INTERNAL-PRICING-ENGINE-SECRET-7741"
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            for exc in (
+                BudgetExceededError(
+                    BudgetDimension.COST,
+                    limit=1,
+                    used=2,
+                    detail=f"cannot price: {secret}",
+                ),
+                ExecutionTopologyUnsupportedError(
+                    f"internal topology detail: {secret}"
+                ),
+            ):
+                exec_service.admit_trusted_execution = AsyncMock(side_effect=exc)  # type: ignore[method-assign]
+                resp = await client.post(
+                    "/api/v1/query/research",
+                    headers={"Idempotency-Key": f"m2-{uuid.uuid4().hex}"},
+                    json={"query": "Summarize recent literature on sleep and memory"},
+                )
+                assert resp.status_code == 422, resp.text
+                assert secret not in resp.text
+    finally:
+        await exec_service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "launch_only_extra",
+    [
+        {"mode": "debate"},
+        {"dry_run": True},
+        {"parent_run_id": "run-123"},
+        {"workflow_version": "1"},
+        {"budget": {"max_total_tokens": 1000}},
+        {"provider_policy_id": "research.single-worker.policy"},
+    ],
+)
+async def test_m3_draft_mode_rejects_launch_only_options_with_422(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+    launch_only_extra: dict[str, Any],
+) -> None:
+    import httpx
+
+    launch_service, exec_service, bridge = _stack(sqlite_factory)
+    holder = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    app = _build_p02c_app(
+        launch_service, exec_service, sqlite_factory, tenant_holder=holder
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            resp = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": f"m3-{uuid.uuid4().hex}"},
+                json={
+                    "title": "Invalid Draft Options",
+                    "query": {
+                        "text": "Summarize sleep and memory literature",
+                        "domains": ["research"],
+                    },
+                    **launch_only_extra,
+                },
+            )
+            assert resp.status_code == 422, resp.text
+            assert resp.json()["error"]["code"] == "LAUNCH_OPTIONS_REQUIRE_START"
+            assert bridge.admit_calls == 0
+
+            # Explicit default values (dry_run=False, mode=None) remain valid draft requests.
+            ok_draft = await client.post(
+                "/api/v1/research/projects",
+                json={
+                    "title": "Explicit Default Draft",
+                    "query": {
+                        "text": "Summarize sleep and memory literature",
+                        "domains": ["research"],
+                    },
+                    "dry_run": False,
+                    "mode": None,
+                },
+            )
+            assert ok_draft.status_code == 201, ok_draft.text
+    finally:
+        await exec_service.close()
+
+
+@pytest.mark.asyncio
+async def test_l1_masr_preserves_http_exception_and_l2_query_convenience_bounds_and_domains(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    import httpx
+    from fastapi import HTTPException
+
+    launch_service, exec_service, bridge = _stack(sqlite_factory)
+    holder = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    app = _build_p02c_app(
+        launch_service, exec_service, sqlite_factory, tenant_holder=holder
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            # L1: HTTPException raised inside MASRRoutingService must not become 500
+            app.state.masr_routing_service.estimate_cost = AsyncMock(  # type: ignore[method-assign]
+                side_effect=HTTPException(status_code=403, detail="forbidden")
+            )
+            masr_resp = await client.post(
+                "/api/v1/masr/estimate-cost",
+                json={"query": "test"},
+            )
+            assert masr_resp.status_code == 403
+
+            # L2a: near-2000-char query on convenience endpoints returns 422, never 500
+            long_query = "a" * 1990
+            for path in (
+                "/api/v1/query/literature",
+                "/api/v1/query/methodology",
+                "/api/v1/query/comparison",
+            ):
+                resp = await client.post(
+                    path,
+                    params={"query": long_query},
+                    headers={"Idempotency-Key": f"l2-long-{uuid.uuid4().hex}"},
+                )
+                assert resp.status_code == 422, (path, resp.status_code, resp.text)
+
+            # L2b: unsupported domain on reference-free launch returns 422; supported domain is hashed
+            bad_dom = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "l2-bad-dom"},
+                json={
+                    "query": "Summarize recent literature on sleep and memory",
+                    "domains": ["finance"],
+                },
+            )
+            assert bad_dom.status_code == 422, bad_dom.text
+            assert bad_dom.json()["error"]["code"] == "WORKFLOW_SHAPE_UNSUPPORTED"
+            assert bridge.admit_calls == 0
+
+            good_dom = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "l2-good-dom"},
+                json={
+                    "query": "Summarize recent literature on sleep and memory",
+                    "domains": ["research"],
+                    "dry_run": True,
+                },
+            )
+            assert good_dom.status_code == 200, good_dom.text
+            await _wait_settled(exec_service, good_dom.json()["execution_id"])
+
+            # Replaying same key without domains conflicts because domains are bound in launch_digest
+            dom_conflict = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "l2-good-dom"},
+                json={
+                    "query": "Summarize recent literature on sleep and memory",
+                    "domains": [],
+                    "dry_run": True,
+                },
+            )
+            assert dom_conflict.status_code == 409
+    finally:
+        await exec_service.close()

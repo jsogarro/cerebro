@@ -28,7 +28,6 @@ VERBS = "get|post|put|patch|delete|head|options"
 KNOWN_UNSERVED = {
     ("POST", "/runs"),
     ("POST", "/runs/{}/cancel"),
-    ("GET", "/workflows/{}"),
 }
 
 _RUN_RESOURCE_CALL = re.compile(r"fetchRunCollection\(\s*runId,\s*'([\w-]+)'")

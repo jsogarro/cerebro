@@ -127,6 +127,7 @@ async def test_create_research_project_sets_tenant_boundaries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = _Repo()
+    repo.project.status = ProjectStatus.DRAFT
     monkeypatch.setattr(
         research,
         "get_direct_execution_service",
@@ -143,7 +144,8 @@ async def test_create_research_project_sets_tenant_boundaries(
     assert repo.created is not None
     assert repo.created["user_id"] == "user-123"
     assert repo.created["organization_id"] == "org-123"
-    assert repo.updated[0]["organization_id"] == "org-123"
+    assert repo.created["status"] == ProjectStatus.DRAFT
+    assert repo.updated == []
 
 
 @pytest.mark.asyncio
