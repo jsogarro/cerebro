@@ -19,7 +19,9 @@ from starlette.responses import Response
 from starlette.routing import Route
 from structlog import get_logger
 
+from src.agents.llm_worker_base import LLMWorkerAgentBase
 from src.ai_brain.config.integration_service import ConfigurationIntegrationService
+from src.ai_brain.memory.factory import create_memory_system
 from src.ai_brain.router.factory import MASRRuntime
 from src.ai_brain.router.masr import MASRouter
 from src.api.auth import router as auth_router
@@ -46,6 +48,7 @@ from src.api.routes import (
     documents,
     health,
     masr_api,
+    memory,
     query_api,
     reports,
     research,
@@ -165,6 +168,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Startup
     logger.info("Starting Research Platform API", environment=settings.ENVIRONMENT)
     require_document_key(settings)
+    memory_system = create_memory_system(settings)
     verify_snapshot_storage(
         Path(settings.SOURCE_SNAPSHOT_DIR),
         require_existing=settings.ENVIRONMENT == "production",
@@ -186,7 +190,39 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         resources.push_async_callback(
             _close_lifespan_resource, "jwt_service", close_jwt_service
         )
-        masr_runtime = await MASRRuntime.create(settings)
+
+        if memory_system is not None:
+            await memory_system.initialize()
+            resources.push_async_callback(
+                _close_lifespan_resource,
+                "memory_system",
+                memory_system.close,
+            )
+            app.state.memory_system = memory_system
+            resources.callback(
+                _remove_app_state_if_owned,
+                app,
+                "memory_system",
+                memory_system,
+            )
+            previous_procedural_memory = LLMWorkerAgentBase.procedural_memory
+            LLMWorkerAgentBase.procedural_memory = memory_system.procedural_memory
+            resources.callback(
+                setattr,
+                LLMWorkerAgentBase,
+                "procedural_memory",
+                previous_procedural_memory,
+            )
+
+        masr_runtime = await MASRRuntime.create(
+            settings,
+            episodic_memory=(
+                memory_system.episodic_memory if memory_system is not None else None
+            ),
+            procedural_memory=(
+                memory_system.procedural_memory if memory_system is not None else None
+            ),
+        )
         resources.push_async_callback(
             _close_lifespan_resource,
             "masr_runtime",
@@ -722,6 +758,7 @@ if settings.ENABLE_METRICS:
 app.include_router(health.router, tags=["health"])
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(users.router, prefix="/api/v1")
+app.include_router(memory.router, prefix="/api/v1")
 app.include_router(admin_security.router, prefix="/api/v1")
 app.include_router(research.router, prefix="/api/v1", tags=["research"])
 app.include_router(reports.router, prefix="/api/v1", tags=["reports"])

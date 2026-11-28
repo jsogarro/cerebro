@@ -89,6 +89,10 @@ class DocumentEncryptionUnavailable(RuntimeError):  # noqa: N818
     """No usable ``DOCUMENT_ENCRYPTION_KEY``; a disabled cipher would store plaintext."""
 
 
+class MemoryEncryptionUnavailable(RuntimeError):  # noqa: N818
+    """No usable ``MEMORY_ENCRYPTION_KEY``; a disabled cipher would store plaintext."""
+
+
 def document_cipher() -> MemoryEncryption:
     """Return the cipher for uploaded-document columns, or fail closed."""
     from src.core.config import settings
@@ -101,4 +105,81 @@ def document_cipher() -> MemoryEncryption:
     return cipher
 
 
-__all__ = ["DocumentEncryptionUnavailable", "MemoryEncryption", "document_cipher"]
+def resolve_memory_encryption_key(config: Any | None = None) -> str:
+    """Resolve the configured memory encryption key without inventing one."""
+    if config is None:
+        from src.core.config import settings
+
+        config = settings
+    return (
+        getattr(config, "MEMORY_ENCRYPTION_KEY", "").strip()
+        or os.getenv("MEMORY_ENCRYPTION_KEY", "").strip()
+        or getattr(config, "DOCUMENT_ENCRYPTION_KEY", "").strip()
+    )
+
+
+def memory_cipher(config: Any | None = None) -> MemoryEncryption:
+    """Return the fail-closed cipher for persisted memory payloads.
+
+    Refuses to return an unencrypted cipher or invent an ephemeral key.
+    """
+    raw_key = resolve_memory_encryption_key(config)
+    if not raw_key:
+        raise MemoryEncryptionUnavailable("MEMORY_ENCRYPTION_KEY is not set")
+    try:
+        cipher = MemoryEncryption(raw_key, env_fallback=False)
+    except (TypeError, ValueError) as exc:
+        raise MemoryEncryptionUnavailable(
+            "MEMORY_ENCRYPTION_KEY is not a valid Fernet key"
+        ) from exc
+    if not cipher.enabled:
+        raise MemoryEncryptionUnavailable("MEMORY_ENCRYPTION_KEY is not set")
+    return cipher
+
+
+def require_memory_key(
+    config: Any,
+    *,
+    require_encryption: bool | None = None,
+) -> MemoryEncryption | None:
+    """Validate memory encryption settings when any memory tier is enabled.
+
+    In non-development environments (or when ``require_encryption=True``), a
+    missing key raises ``MemoryEncryptionUnavailable`` to fail startup closed.
+    An invalid key always fails closed regardless of environment.
+    """
+    any_enabled = bool(
+        getattr(config, "WORKING_MEMORY_ENABLED", False)
+        or getattr(config, "EPISODIC_MEMORY_ENABLED", False)
+        or getattr(config, "SEMANTIC_MEMORY_ENABLED", False)
+        or getattr(config, "PROCEDURAL_MEMORY_ENABLED", False)
+    )
+    if not any_enabled:
+        return None
+
+    raw_key = resolve_memory_encryption_key(config)
+    if raw_key:
+        return memory_cipher(config)
+
+    must_encrypt = (
+        require_encryption
+        if require_encryption is not None
+        else getattr(config, "ENVIRONMENT", "development")
+        not in {"development", "test"}
+    )
+    if must_encrypt:
+        raise MemoryEncryptionUnavailable(
+            "MEMORY_ENCRYPTION_KEY (or DOCUMENT_ENCRYPTION_KEY) is required when memory is enabled"
+        )
+    return None
+
+
+__all__ = [
+    "DocumentEncryptionUnavailable",
+    "MemoryEncryption",
+    "MemoryEncryptionUnavailable",
+    "document_cipher",
+    "memory_cipher",
+    "require_memory_key",
+    "resolve_memory_encryption_key",
+]

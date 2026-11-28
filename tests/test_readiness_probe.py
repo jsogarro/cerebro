@@ -67,6 +67,7 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
     def call(
         db_error: Exception | None = None,
         redis_error: Exception | None = None,
+        qdrant_error: Exception | None = None,
         audit_running: bool = True,
         jwt_error: Exception | None = None,
     ) -> Any:
@@ -79,7 +80,12 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
                 raise jwt_error
             return object()
 
+        async def check_qdrant() -> None:
+            if qdrant_error:
+                raise qdrant_error
+
         monkeypatch.setattr(health, "get_jwt_service", get_jwt_service)
+        monkeypatch.setattr(health, "_check_qdrant", check_qdrant)
         monkeypatch.setattr(
             health, "get_session_factory", lambda: lambda: _Session(db_error)
         )
@@ -104,6 +110,7 @@ def test_ready_when_both_dependencies_answer(probe: Any) -> None:
     assert _dependency_checks(response) == {
         "database": "ok",
         "redis": "ok",
+        "qdrant": "ok",
         "audit_logger": "ok",
         "jwt_keys": "ok",
         "snapshot_store": "ok",
@@ -117,6 +124,7 @@ def test_database_failure_is_503(probe: Any) -> None:
     assert _dependency_checks(response) == {
         "database": "unavailable",
         "redis": "ok",
+        "qdrant": "ok",
         "audit_logger": "ok",
         "jwt_keys": "ok",
         "snapshot_store": "ok",
@@ -129,11 +137,34 @@ def test_redis_failure_is_503(probe: Any) -> None:
     assert _dependency_checks(response) == {
         "database": "ok",
         "redis": "unavailable",
+        "qdrant": "ok",
         "audit_logger": "ok",
         "jwt_keys": "ok",
         "snapshot_store": "ok",
     }
     assert clients[0].closed
+
+
+def test_qdrant_failure_is_503(probe: Any) -> None:
+    response, _ = probe(qdrant_error=ConnectionError("qdrant down"))
+    assert response.status_code == 503
+    assert _dependency_checks(response) == {
+        "database": "ok",
+        "redis": "ok",
+        "qdrant": "unavailable",
+        "audit_logger": "ok",
+        "jwt_keys": "ok",
+        "snapshot_store": "ok",
+    }
+
+
+def test_qdrant_disabled_reports_disabled_and_stays_200(
+    probe: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(health.settings, "SEMANTIC_MEMORY_ENABLED", False)
+    response, _ = probe(qdrant_error=ConnectionError("qdrant down"))
+    assert response.status_code == 200
+    assert response.json()["checks"]["qdrant"] == "disabled"
 
 
 def test_missing_production_snapshot_dir_is_503(

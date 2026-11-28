@@ -326,13 +326,22 @@ class LLMWorkerAgentBase(BaseAgent):
                 ProcedureQuery,
                 ProcedureType,
             )
+            from src.core.contracts.trust import TrustClassification
 
-            # Query for relevant procedures
+            # Query for relevant procedures scoped by tenant and domain
             query_domains = task.input_data.get("domains", [])
-            domain = query_domains[0] if query_domains else None
+            domain = (
+                query_domains[0] if query_domains else task.input_data.get("domain")
+            )
+            organization_id = task.context.get(
+                "organization_id"
+            ) or task.input_data.get("organization_id")
 
             procedure_query = ProcedureQuery(
                 procedure_type=ProcedureType.STRATEGY,
+                organization_id=(
+                    str(organization_id) if organization_id is not None else None
+                ),
                 domain=domain,
                 agent_type=self.agent_type,
                 min_confidence=0.6,
@@ -347,8 +356,11 @@ class LLMWorkerAgentBase(BaseAgent):
             if not procedures:
                 return None
 
-            # Format as a concise context block
-            lines = ["## Past Successful Approaches"]
+            # Format as a concise DERIVED_UNTRUSTED advisory block (never evidence)
+            lines = [
+                "## Past Successful Approaches",
+                f"(Trust: {TrustClassification.DERIVED_UNTRUSTED.value} — advisory memory context only; never cite as evidence)",
+            ]
             for i, proc in enumerate(procedures, 1):
                 success_rate = proc.success_count / max(proc.usage_count, 1)
                 lines.append(

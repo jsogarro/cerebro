@@ -51,6 +51,8 @@ class Procedure:
     parameters: dict[str, Any] = field(default_factory=dict)
 
     # Context and applicability
+    organization_id: str | None = None
+    user_id: str | None = None
     domain: str | None = None
     agent_type: str | None = None
     task_types: list[str] = field(default_factory=list)
@@ -80,6 +82,8 @@ class ProcedureQuery:
     """Query parameters for procedure retrieval."""
 
     procedure_type: ProcedureType | None = None
+    organization_id: str | None = None
+    user_id: str | None = None
     domain: str | None = None
     agent_type: str | None = None
     task_types: list[str] | None = None
@@ -104,6 +108,7 @@ class ProceduralMemoryManager:
     def __init__(self, config: dict[str, Any]):
         """Initialize procedural memory manager."""
         self.config = config
+        self.enabled: bool = bool(config.get("enabled", True))
 
         # Storage configuration
         self.storage_backend = config.get("storage_backend", "json_file")
@@ -124,6 +129,9 @@ class ProceduralMemoryManager:
 
     async def initialize(self) -> None:
         """Initialize the procedural memory system."""
+        if not self.enabled:
+            logger.info("Procedural memory is disabled by configuration")
+            return
 
         try:
             await self._load_procedures()
@@ -135,18 +143,18 @@ class ProceduralMemoryManager:
             self.procedures = {}
 
     async def store_procedure(self, procedure: Procedure) -> bool:
-        """
-        Store a procedure in procedural memory.
-
-        Args:
-            procedure: Procedure to store
-
-        Returns:
-            True if stored successfully
-        """
+        """Store a procedure in procedural memory."""
+        if not self.enabled:
+            return False
 
         try:
             procedure.last_updated = datetime.now()
+            if procedure.organization_id is None and isinstance(
+                procedure.metadata, dict
+            ):
+                procedure.organization_id = procedure.metadata.get("organization_id")
+            if procedure.user_id is None and isinstance(procedure.metadata, dict):
+                procedure.user_id = procedure.metadata.get("user_id")
 
             # Store in memory
             self.procedures[procedure.id] = procedure
@@ -163,20 +171,24 @@ class ProceduralMemoryManager:
             return False
 
     async def retrieve_procedures(self, query: ProcedureQuery) -> list[Procedure]:
-        """
-        Retrieve procedures based on query parameters.
-
-        Args:
-            query: Query parameters
-
-        Returns:
-            List of matching procedures
-        """
+        """Retrieve procedures based on query parameters."""
+        if not self.enabled:
+            return []
 
         matching_procedures = []
 
         for procedure in self.procedures.values():
-            # Apply filters
+            # Apply tenant and scope filters
+            proc_org = procedure.organization_id or procedure.metadata.get(
+                "organization_id"
+            )
+            if query.organization_id is not None and proc_org != query.organization_id:
+                continue
+
+            proc_user = procedure.user_id or procedure.metadata.get("user_id")
+            if query.user_id is not None and proc_user != query.user_id:
+                continue
+
             if (
                 query.procedure_type
                 and procedure.procedure_type != query.procedure_type
@@ -217,14 +229,68 @@ class ProceduralMemoryManager:
         self.retrieve_count += 1
         return matching_procedures[: query.limit]
 
-    async def delete_by_user_id(self, user_id: str) -> int:
-        """Delete procedures associated with a user."""
+    async def get_procedure(
+        self, procedure_id: str, *, organization_id: str
+    ) -> Procedure | None:
+        """Retrieve one procedure only if owned by ``organization_id``."""
+        procedure = self.procedures.get(procedure_id)
+        if procedure is None:
+            return None
+        proc_org = procedure.organization_id or procedure.metadata.get(
+            "organization_id"
+        )
+        return procedure if proc_org == organization_id else None
 
-        procedure_ids = [
-            procedure_id
-            for procedure_id, procedure in self.procedures.items()
-            if procedure.metadata.get("user_id") == user_id
-        ]
+    async def update_procedure(
+        self, procedure_id: str, updates: dict[str, Any], *, organization_id: str
+    ) -> bool:
+        """Update a procedure only if owned by ``organization_id``."""
+        procedure = await self.get_procedure(
+            procedure_id, organization_id=organization_id
+        )
+        if procedure is None:
+            return False
+        for key, value in updates.items():
+            if key in {"id", "organization_id", "user_id"}:
+                continue
+            if hasattr(procedure, key):
+                setattr(procedure, key, value)
+        procedure.last_updated = datetime.now()
+        await self._persist_procedures()
+        return True
+
+    async def delete_procedure(
+        self, procedure_id: str, *, organization_id: str
+    ) -> bool:
+        """Delete a procedure only if owned by ``organization_id``."""
+        procedure = await self.get_procedure(
+            procedure_id, organization_id=organization_id
+        )
+        if procedure is None:
+            return False
+        del self.procedures[procedure_id]
+        await self._persist_procedures()
+        return True
+
+    async def delete_by_user_id(
+        self, user_id: str, *, organization_id: str | None = None
+    ) -> int:
+        """Delete procedures associated with a user (optionally scoped to org)."""
+        if not self.enabled:
+            return 0
+
+        procedure_ids = []
+        for procedure_id, procedure in self.procedures.items():
+            proc_user = procedure.user_id or procedure.metadata.get("user_id")
+            if proc_user != user_id:
+                continue
+            if organization_id is not None:
+                proc_org = procedure.organization_id or procedure.metadata.get(
+                    "organization_id"
+                )
+                if proc_org != organization_id:
+                    continue
+            procedure_ids.append(procedure_id)
         for procedure_id in procedure_ids:
             del self.procedures[procedure_id]
         if procedure_ids:
@@ -259,6 +325,8 @@ class ProceduralMemoryManager:
             steps=steps,
             conditions=context.get("conditions", {}),
             parameters=context.get("parameters", {}),
+            organization_id=episode_data.get("organization_id"),
+            user_id=episode_data.get("user_id"),
             domain=episode_data.get("domain"),
             agent_type=episode_data.get("agent_type"),
             task_types=[episode_data.get("task_type", "general")],
@@ -268,6 +336,10 @@ class ProceduralMemoryManager:
             last_used=datetime.now(),
             learned_from=[episode_data.get("episode_id", "unknown")],
             confidence=self._calculate_initial_confidence(performance_score, success),
+            metadata={
+                "organization_id": episode_data.get("organization_id"),
+                "user_id": episode_data.get("user_id"),
+            },
         )
 
         # Store the procedure
@@ -388,11 +460,14 @@ class ProceduralMemoryManager:
         task_type: str,
         domain: str | None = None,
         agent_type: str | None = None,
+        *,
+        organization_id: str | None = None,
     ) -> Procedure | None:
         """Get the best procedure for a specific task."""
 
         query = ProcedureQuery(
             procedure_type=ProcedureType.WORKFLOW,
+            organization_id=organization_id,
             domain=domain,
             agent_type=agent_type,
             task_types=[task_type],
@@ -511,7 +586,9 @@ class ProceduralMemoryManager:
         if self.storage_backend == "json_file":
             import os
 
-            os.makedirs(os.path.dirname(self.storage_path), exist_ok=True)
+            parent = os.path.dirname(self.storage_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
 
             data = {}
             for proc_id, procedure in self.procedures.items():

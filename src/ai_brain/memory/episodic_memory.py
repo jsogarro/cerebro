@@ -22,7 +22,7 @@ from typing import Any
 
 from structlog import get_logger
 
-from src.core.memory_encryption import MemoryEncryption
+from src.core.memory_encryption import MemoryEncryption, MemoryEncryptionUnavailable
 
 logger = get_logger()
 
@@ -172,8 +172,10 @@ class Episode:
 
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
     session_id: str = ""
+    organization_id: str | None = None
     user_id: str | None = None
     agent_id: str | None = None
+    domain: str | None = None
 
     # Event details
     event_type: EventType = EventType.USER_MESSAGE
@@ -200,8 +202,10 @@ class EpisodeQuery:
     """Query parameters for episode retrieval."""
 
     session_id: str | None = None
+    organization_id: str | None = None
     user_id: str | None = None
     agent_id: str | None = None
+    domain: str | None = None
     event_types: list[EventType] | None = None
     start_time: datetime | None = None
     end_time: datetime | None = None
@@ -227,6 +231,7 @@ class EpisodicMemoryManager:
     def __init__(self, config: dict[str, Any]):
         """Initialize episodic memory manager."""
         self.config = config
+        self.enabled: bool = bool(config.get("enabled", True))
 
         # Database configuration
         self.database_url: str | None = config.get("database_url")
@@ -240,6 +245,14 @@ class EpisodicMemoryManager:
         self.max_size: int = config.get("max_size", 10000)
         self.cleanup_interval: int = config.get("cleanup_interval", 300)
         self._encryption = MemoryEncryption(config.get("encryption_key"))
+        if (
+            config.get("require_encryption")
+            and self.enabled
+            and not self._encryption.enabled
+        ):
+            raise MemoryEncryptionUnavailable(
+                "Episodic memory requires MEMORY_ENCRYPTION_KEY when encryption is enforced"
+            )
 
         # Database components
         self.engine: Any = None
@@ -255,6 +268,9 @@ class EpisodicMemoryManager:
 
     async def initialize(self) -> None:
         """Initialize the episodic memory system."""
+        if not self.enabled:
+            logger.info("Episodic memory is disabled by configuration")
+            return
 
         if self.database_url and HAS_SQLALCHEMY:
             try:
@@ -284,17 +300,16 @@ class EpisodicMemoryManager:
             logger.warning("Using fallback storage for episodic memory")
 
     async def store_episode(self, episode: Episode) -> bool:
-        """
-        Store an episode in episodic memory.
-
-        Args:
-            episode: Episode to store
-
-        Returns:
-            True if stored successfully
-        """
+        """Store an episode in episodic memory."""
+        if not self.enabled:
+            return False
 
         try:
+            if episode.organization_id is None and isinstance(episode.metadata, dict):
+                episode.organization_id = episode.metadata.get("organization_id")
+            if episode.domain is None and isinstance(episode.metadata, dict):
+                episode.domain = episode.metadata.get("domain")
+
             if self.engine and self.session_factory:
                 await self._store_episode_db(episode)
             else:
@@ -309,15 +324,9 @@ class EpisodicMemoryManager:
             return False
 
     async def retrieve_episodes(self, query: EpisodeQuery) -> list[Episode]:
-        """
-        Retrieve episodes based on query parameters.
-
-        Args:
-            query: Query parameters
-
-        Returns:
-            List of matching episodes
-        """
+        """Retrieve episodes based on query parameters."""
+        if not self.enabled:
+            return []
 
         if self.engine and self.session_factory:
             episodes = await self._retrieve_episodes_db(query)
@@ -327,6 +336,91 @@ class EpisodicMemoryManager:
         self.read_count += 1
         logger.debug(f"Retrieved {len(episodes)} episodes")
         return episodes
+
+    async def get_episode(
+        self, episode_id: str, *, organization_id: str
+    ) -> Episode | None:
+        """Retrieve one episode only if owned by ``organization_id``."""
+        if not self.enabled:
+            return None
+        if self.engine and self.session_factory:
+            from sqlalchemy import select
+
+            async with self.session_factory() as session:
+                result = await session.execute(
+                    select(EpisodicEvent).where(EpisodicEvent.id == episode_id)
+                )
+                db_episode = result.scalar_one_or_none()
+                if db_episode is None:
+                    return None
+                episode = self._episode_from_db(db_episode)
+                return episode if episode.organization_id == organization_id else None
+
+        for stored in self._fallback_storage:
+            if stored.id == episode_id:
+                episode = self._decrypt_episode_from_storage(stored)
+                return episode if episode.organization_id == organization_id else None
+        return None
+
+    async def update_episode(
+        self, episode_id: str, updates: dict[str, Any], *, organization_id: str
+    ) -> bool:
+        """Update an existing episode only if owned by ``organization_id``."""
+        existing = await self.get_episode(episode_id, organization_id=organization_id)
+        if existing is None:
+            return False
+        for key, value in updates.items():
+            if key in {"id", "organization_id", "user_id"}:
+                continue
+            if hasattr(existing, key):
+                setattr(existing, key, value)
+        encrypted = self._encrypt_episode_for_storage(existing)
+        if self.engine and self.session_factory:
+            from sqlalchemy import select
+
+            async with self.session_factory() as session:
+                result = await session.execute(
+                    select(EpisodicEvent).where(EpisodicEvent.id == episode_id)
+                )
+                db_episode = result.scalar_one_or_none()
+                if db_episode is None:
+                    return False
+                db_episode.event_data = encrypted.event_data
+                db_episode.context = encrypted.context
+                db_episode.user_feedback = encrypted.user_feedback
+                db_episode.tags = encrypted.tags
+                db_episode.event_metadata = encrypted.metadata
+                db_episode.quality_score = encrypted.quality_score
+                db_episode.success = encrypted.success
+                await session.commit()
+                return True
+
+        for index, stored in enumerate(self._fallback_storage):
+            if stored.id == episode_id:
+                self._fallback_storage[index] = encrypted
+                return True
+        return False
+
+    async def delete_episode(self, episode_id: str, *, organization_id: str) -> bool:
+        """Delete one episode only if owned by ``organization_id``."""
+        existing = await self.get_episode(episode_id, organization_id=organization_id)
+        if existing is None:
+            return False
+        if self.engine and self.session_factory:
+            async with self.session_factory() as session:
+                result = await session.execute(
+                    text("DELETE FROM episodic_events WHERE id = :episode_id"),
+                    {"episode_id": episode_id},
+                )
+                await session.commit()
+                return (result.rowcount or 0) > 0
+
+        original = len(self._fallback_storage)
+        self._fallback_storage = [
+            entry for entry in self._fallback_storage if entry.id != episode_id
+        ]
+        self._fallback_accessed_at.pop(episode_id, None)
+        return len(self._fallback_storage) < original
 
     async def get_session_summary(self, session_id: str) -> dict[str, Any] | None:
         """Get summary statistics for a session."""
@@ -605,8 +699,10 @@ class EpisodicMemoryManager:
                     asc(getattr(EpisodicEvent, query.order_by))
                 )
 
-            # Limit and offset
-            db_query = db_query.offset(query.offset).limit(query.limit)
+            # Limit and offset (applied after post-filters when tenant/domain filtering)
+            post_filter = query.organization_id is not None or query.domain is not None
+            if not post_filter:
+                db_query = db_query.offset(query.offset).limit(query.limit)
 
             # Execute query
             result = await session.execute(db_query)
@@ -614,44 +710,55 @@ class EpisodicMemoryManager:
 
             episodes: list[Episode] = []
             for db_episode in db_episodes:
-                episode = self._decrypt_episode_from_storage(
-                    Episode(
-                        id=str(db_episode.id),
-                        session_id=str(db_episode.session_id),
-                        user_id=str(db_episode.user_id) if db_episode.user_id else None,
-                        agent_id=str(db_episode.agent_id)
-                        if db_episode.agent_id
-                        else None,
-                        event_type=EventType(str(db_episode.event_type)),
-                        event_data=dict(db_episode.event_data)
-                        if db_episode.event_data
-                        else {},
-                        context=dict(db_episode.context) if db_episode.context else {},
-                        timestamp=db_episode.timestamp,
-                        duration_ms=int(db_episode.duration_ms)
-                        if db_episode.duration_ms
-                        else None,
-                        sequence_number=int(db_episode.sequence_number)
-                        if db_episode.sequence_number
-                        else None,
-                        success=bool(db_episode.success)
-                        if db_episode.success is not None
-                        else None,
-                        quality_score=float(db_episode.quality_score)
-                        if db_episode.quality_score
-                        else None,
-                        user_feedback=str(db_episode.user_feedback)
-                        if db_episode.user_feedback
-                        else None,
-                        tags=list(db_episode.tags) if db_episode.tags else [],
-                        metadata=dict(db_episode.event_metadata)
-                        if db_episode.event_metadata
-                        else {},
-                    )
-                )
+                episode = self._episode_from_db(db_episode)
+                if (
+                    query.organization_id is not None
+                    and episode.organization_id != query.organization_id
+                ):
+                    continue
+                if query.domain is not None:
+                    episode_domain = episode.domain or episode.metadata.get("domain")
+                    if episode_domain != query.domain:
+                        continue
                 episodes.append(episode)
 
+            if post_filter:
+                return episodes[query.offset : query.offset + query.limit]
             return episodes
+
+    def _episode_from_db(self, db_episode: Any) -> Episode:
+        """Build and decrypt an ``Episode`` from an ORM row."""
+        return self._decrypt_episode_from_storage(
+            Episode(
+                id=str(db_episode.id),
+                session_id=str(db_episode.session_id),
+                user_id=str(db_episode.user_id) if db_episode.user_id else None,
+                agent_id=str(db_episode.agent_id) if db_episode.agent_id else None,
+                event_type=EventType(str(db_episode.event_type)),
+                event_data=dict(db_episode.event_data) if db_episode.event_data else {},
+                context=dict(db_episode.context) if db_episode.context else {},
+                timestamp=db_episode.timestamp,
+                duration_ms=int(db_episode.duration_ms)
+                if db_episode.duration_ms
+                else None,
+                sequence_number=int(db_episode.sequence_number)
+                if db_episode.sequence_number
+                else None,
+                success=bool(db_episode.success)
+                if db_episode.success is not None
+                else None,
+                quality_score=float(db_episode.quality_score)
+                if db_episode.quality_score
+                else None,
+                user_feedback=str(db_episode.user_feedback)
+                if db_episode.user_feedback
+                else None,
+                tags=list(db_episode.tags) if db_episode.tags else [],
+                metadata=dict(db_episode.event_metadata)
+                if db_episode.event_metadata
+                else {},
+            )
+        )
 
     def _store_episode_fallback(self, episode: Episode) -> None:
         """Store episode in fallback storage."""
@@ -662,17 +769,31 @@ class EpisodicMemoryManager:
     def _retrieve_episodes_fallback(self, query: EpisodeQuery) -> list[Episode]:
         """Retrieve episodes from fallback storage."""
 
-        episodes = list(self._fallback_storage)
+        episodes = [
+            self._decrypt_episode_from_storage(e) for e in self._fallback_storage
+        ]
 
         # Apply filters
         if query.session_id:
             episodes = [e for e in episodes if e.session_id == query.session_id]
+
+        if query.organization_id is not None:
+            episodes = [
+                e for e in episodes if e.organization_id == query.organization_id
+            ]
 
         if query.user_id:
             episodes = [e for e in episodes if e.user_id == query.user_id]
 
         if query.agent_id:
             episodes = [e for e in episodes if e.agent_id == query.agent_id]
+
+        if query.domain is not None:
+            episodes = [
+                e
+                for e in episodes
+                if (e.domain or e.metadata.get("domain")) == query.domain
+            ]
 
         if query.event_types:
             episodes = [e for e in episodes if e.event_type in query.event_types]
@@ -699,14 +820,22 @@ class EpisodicMemoryManager:
         now = datetime.now()
         for episode in selected:
             self._fallback_accessed_at[episode.id] = now
-        return [self._decrypt_episode_from_storage(episode) for episode in selected]
+        return selected
 
-    async def delete_by_user_id(self, user_id: str) -> int:
+    async def delete_by_user_id(
+        self, user_id: str, *, organization_id: str | None = None
+    ) -> int:
         """Delete episodic memory associated with a user."""
+        if not self.enabled:
+            return 0
 
         if self.engine and self.session_factory:
-            return await self._delete_by_user_id_db(user_id)
-        return self._delete_by_user_id_fallback(user_id)
+            if organization_id is None:
+                return await self._delete_by_user_id_db(user_id)
+            return await self._delete_by_user_id_and_org_db(user_id, organization_id)
+        return self._delete_by_user_id_fallback(
+            user_id, organization_id=organization_id
+        )
 
     async def _delete_by_user_id_db(self, user_id: str) -> int:
         """Delete episodic database rows for a user."""
@@ -724,13 +853,49 @@ class EpisodicMemoryManager:
             await session.commit()
             return (events.rowcount or 0) + (sessions.rowcount or 0)
 
-    def _delete_by_user_id_fallback(self, user_id: str) -> int:
-        """Delete fallback episodes for a user."""
+    async def _delete_by_user_id_and_org_db(
+        self, user_id: str, organization_id: str
+    ) -> int:
+        """Delete episodic database rows matching both user and organization."""
+        assert self.session_factory is not None
+        from sqlalchemy import select
+
+        async with self.session_factory() as session:
+            result = await session.execute(
+                select(EpisodicEvent).where(EpisodicEvent.user_id == user_id)
+            )
+            matching_ids = [
+                str(row.id)
+                for row in result.scalars().all()
+                if self._episode_from_db(row).organization_id == organization_id
+            ]
+            deleted = 0
+            for episode_id in matching_ids:
+                res = await session.execute(
+                    text("DELETE FROM episodic_events WHERE id = :episode_id"),
+                    {"episode_id": episode_id},
+                )
+                deleted += res.rowcount or 0
+            await session.commit()
+            return deleted
+
+    def _delete_by_user_id_fallback(
+        self, user_id: str, *, organization_id: str | None = None
+    ) -> int:
+        """Delete fallback episodes for a user (optionally scoped to org)."""
 
         original_count = len(self._fallback_storage)
-        self._fallback_storage = [
-            episode for episode in self._fallback_storage if episode.user_id != user_id
-        ]
+        kept: list[Episode] = []
+        for stored in self._fallback_storage:
+            if stored.user_id != user_id:
+                kept.append(stored)
+                continue
+            if organization_id is not None:
+                decrypted = self._decrypt_episode_from_storage(stored)
+                if decrypted.organization_id != organization_id:
+                    kept.append(stored)
+                    continue
+        self._fallback_storage = kept
         retained_ids = {episode.id for episode in self._fallback_storage}
         self._fallback_accessed_at = {
             episode_id: accessed_at
@@ -741,13 +906,18 @@ class EpisodicMemoryManager:
 
     def _encrypt_episode_for_storage(self, episode: Episode) -> Episode:
         """Return an episode copy with sensitive payload fields encrypted."""
+        metadata = dict(episode.metadata or {})
+        if episode.organization_id is not None:
+            metadata["organization_id"] = episode.organization_id
+        if episode.domain is not None:
+            metadata["domain"] = episode.domain
 
         return replace(
             episode,
             event_data=self._encryption.encrypt_data(episode.event_data),
             context=self._encryption.encrypt_data(episode.context),
             user_feedback=self._encryption.encrypt_text(episode.user_feedback),
-            metadata=self._encryption.encrypt_data(episode.metadata),
+            metadata=self._encryption.encrypt_data(metadata),
         )
 
     def _decrypt_episode_from_storage(self, episode: Episode) -> Episode:
@@ -756,12 +926,16 @@ class EpisodicMemoryManager:
         event_data = self._encryption.decrypt_data(episode.event_data)
         context = self._encryption.decrypt_data(episode.context)
         metadata = self._encryption.decrypt_data(episode.metadata)
+        clean_metadata = metadata if isinstance(metadata, dict) else {}
         return replace(
             episode,
+            organization_id=episode.organization_id
+            or clean_metadata.get("organization_id"),
+            domain=episode.domain or clean_metadata.get("domain"),
             event_data=event_data if isinstance(event_data, dict) else {},
             context=context if isinstance(context, dict) else {},
             user_feedback=self._encryption.decrypt_text(episode.user_feedback),
-            metadata=metadata if isinstance(metadata, dict) else {},
+            metadata=clean_metadata,
         )
 
     def _evict_fallback_if_needed(self) -> None:

@@ -13,8 +13,11 @@ resources:
   # (`research-platform-secrets`).
   - external-secrets.yaml
   - pvc-source-snapshots.yaml
+  - pvc-qdrant.yaml
   - deployment-api.yaml
+  - statefulset-qdrant.yaml
   - service.yaml
+  - service-qdrant.yaml
   - ingress.yaml
   - hpa.yaml
   - networkpolicy.yaml
@@ -24,6 +27,8 @@ resources:
 # A tag is never deployed.
 images:
   - name: gcr.io/PROJECT_ID/research-platform-api
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+  - name: qdrant/qdrant
     digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
 
 configMapGenerator:

@@ -68,6 +68,8 @@ services:
       - SKIP_MIGRATIONS=1
       - MAINTENANCE_DATABASE_URL=postgresql+asyncpg://cerebro_maint:maint-dev-only@postgres:5432/research_db
       - REDIS_URL=redis://redis:6379/0
+      - SEMANTIC_MEMORY_VECTOR_DB_URL=http://qdrant:6333
+      - MEMORY_ENCRYPTION_KEY=${MEMORY_ENCRYPTION_KEY:-ZTJlLW9ubHkta2V5LW5vdC1mb3ItcmVhbC11c2UtMDE=}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - SECRET_KEY=${SECRET_KEY:-development-only-secret-key-32-chars}
       - ENVIRONMENT=development
@@ -85,6 +87,8 @@ services:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      qdrant:
         condition: service_healthy
     networks:
       - research-network
@@ -130,6 +134,26 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    networks:
+      - research-network
+    restart: unless-stopped
+
+  # Qdrant Vector Database (Semantic Memory)
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    ports:
+      - "${QDRANT_HOST_PORT:-6333}:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     networks:
       - research-network
     restart: unless-stopped
@@ -224,3 +248,4 @@ volumes:
   source_snapshots:
   postgres_data:
   redis_data:
+  qdrant_data:

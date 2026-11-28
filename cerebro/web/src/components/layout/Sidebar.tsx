@@ -3,6 +3,7 @@ import { NavLink } from "react-router-dom";
 import {
     BarChart2,
     Brain,
+    Database,
     DollarSign,
     FileClock,
     FlaskConical,
@@ -17,6 +18,7 @@ import { ThemeToggle } from "./ThemeToggle";
 const primaryNavigation = [
     { name: "Workflows", href: "/app/workflows", icon: ScrollText, marker: "01" },
     { name: "Runs", href: "/app/runs", icon: FileClock, marker: "02" },
+    { name: "Memory", href: "/app/memory", icon: Database, marker: "03" },
 ];
 
 const legacyNavigation = [

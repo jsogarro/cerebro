@@ -19,7 +19,8 @@ from typing import Any
 
 from structlog import get_logger
 
-from src.core.memory_encryption import MemoryEncryption
+from src.ai_brain.memory.qdrant_http import MemoryStoreUnavailableError
+from src.core.memory_encryption import MemoryEncryption, MemoryEncryptionUnavailable
 from src.core.telemetry import count_tokens, telemetry_enabled
 from src.utils.async_helpers import BackgroundTaskTracker
 from src.utils.serialization import deserialize_from_cache, serialize_for_cache
@@ -58,6 +59,7 @@ class ConversationContext:
     """Conversation context stored in working memory."""
 
     session_id: str
+    organization_id: str | None = None
     user_id: str | None = None
     agent_id: str | None = None
     messages: list[dict[str, Any]] = field(default_factory=list)
@@ -82,24 +84,36 @@ class WorkingMemoryManager:
     def __init__(self, config: dict[str, Any]):
         """Initialize working memory manager."""
         self.config = config
+        self.enabled = bool(config.get("enabled", True))
 
         # Redis configuration
+        self._redis_configured = bool(config.get("redis_url"))
         self.redis_url = config.get("redis_url", "redis://localhost:6379/0")
         self.key_prefix = config.get("key_prefix", "cerebro:working:")
 
         # Memory configuration
         self.default_ttl = config.get("default_ttl", 3600)  # 1 hour
+        self.conversation_ttl = config.get("conversation_ttl", 7200)  # 2 hours
+        self.max_messages_in_context = config.get("max_messages_in_context", 50)
         self.max_size = config.get("max_size", 1000)
         self.max_memory_mb = config.get("max_memory_mb", 512)
         self.cleanup_interval = config.get("cleanup_interval", 300)  # 5 minutes
         self._memory_fallback: dict[str, WorkingMemoryItem] = {}
         self._encryption = MemoryEncryption(config.get("encryption_key"))
+        if (
+            config.get("require_encryption")
+            and self.enabled
+            and not self._encryption.enabled
+        ):
+            raise MemoryEncryptionUnavailable(
+                "Working memory requires MEMORY_ENCRYPTION_KEY when encryption is enforced"
+            )
 
         # Redis client
         self.redis_client = None
-        if REDIS_AVAILABLE and redis_module:
+        if self.enabled and REDIS_AVAILABLE and redis_module:
             self.redis_client = redis_module.from_url(self.redis_url)
-        else:
+        elif self.enabled:
             logger.warning("Redis not available, using in-memory fallback")
 
         # Background tasks
@@ -159,6 +173,9 @@ class WorkingMemoryManager:
 
     async def initialize(self) -> None:
         """Initialize the working memory system."""
+        if not self.enabled:
+            logger.info("Working memory is disabled by configuration")
+            return
         if self.redis_client:
             try:
                 # Test Redis connection
@@ -182,29 +199,28 @@ class WorkingMemoryManager:
         ttl: int | None = None,
         tags: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
+        *,
+        organization_id: str | None = None,
+        user_id: str | None = None,
     ) -> bool:
-        """
-        Store an item in working memory.
-
-        Args:
-            key: Storage key
-            value: Value to store
-            ttl: Time-to-live in seconds (None = default TTL)
-            tags: Optional tags for categorization
-            metadata: Optional metadata
-
-        Returns:
-            True if stored successfully
-        """
+        """Store an item in working memory."""
+        if not self.enabled:
+            return False
 
         try:
+            item_metadata = dict(metadata or {})
+            if organization_id is not None:
+                item_metadata["organization_id"] = organization_id
+            if user_id is not None:
+                item_metadata["user_id"] = user_id
+
             item = WorkingMemoryItem(
                 key=key,
                 value=value,
                 expires_at=datetime.now()
                 + timedelta(seconds=self.default_ttl if ttl is None else ttl),
                 tags=tags or [],
-                metadata=metadata or {},
+                metadata=item_metadata,
             )
 
             # Store in Redis or fallback
@@ -225,16 +241,12 @@ class WorkingMemoryManager:
             logger.error(f"Failed to store working memory item {key}: {e}")
             return False
 
-    async def retrieve(self, key: str) -> Any | None:
-        """
-        Retrieve an item from working memory.
-
-        Args:
-            key: Storage key
-
-        Returns:
-            Stored value or None if not found
-        """
+    async def retrieve(
+        self, key: str, *, organization_id: str | None = None
+    ) -> Any | None:
+        """Retrieve an item from working memory (tenant-checked when org given)."""
+        if not self.enabled:
+            return None
 
         try:
             if self.redis_client:
@@ -242,7 +254,10 @@ class WorkingMemoryManager:
             else:
                 item = self._retrieve_fallback(key)
 
-            if item:
+            if item and (
+                organization_id is None
+                or item.metadata.get("organization_id") == organization_id
+            ):
                 self.hit_count += 1
 
                 item.access_count += 1
@@ -262,10 +277,99 @@ class WorkingMemoryManager:
             self.miss_count += 1
             return None
 
-    async def delete(self, key: str) -> bool:
-        """Delete an item from working memory."""
-
+    async def get_item(
+        self, key: str, *, organization_id: str
+    ) -> WorkingMemoryItem | None:
+        """Retrieve a full working-memory item only if owned by ``organization_id``."""
+        if not self.enabled:
+            return None
         try:
+            item = (
+                await self._retrieve_redis(key)
+                if self.redis_client
+                else self._retrieve_fallback(key)
+            )
+        except (RedisError, OSError) as e:
+            logger.error(f"Failed to fetch working memory item {key}: {e}")
+            return None
+        if item is None or item.metadata.get("organization_id") != organization_id:
+            return None
+        return item
+
+    async def list_items(
+        self,
+        *,
+        organization_id: str,
+        user_id: str | None = None,
+        limit: int = 50,
+    ) -> list[WorkingMemoryItem]:
+        """List working-memory items owned strictly by ``organization_id``."""
+        if not self.enabled:
+            return []
+        matched: list[WorkingMemoryItem] = []
+        if self.redis_client:
+            all_keys = await self.redis_client.keys(f"{self.key_prefix}*")
+            for redis_key in all_keys:
+                clean_key = (
+                    redis_key.decode()
+                    if isinstance(redis_key, bytes)
+                    else str(redis_key)
+                ).replace(self.key_prefix, "", 1)
+                item = await self._retrieve_redis(clean_key)
+                if item is None:
+                    continue
+                if item.metadata.get("organization_id") != organization_id:
+                    continue
+                if user_id is not None and not self._item_belongs_to_user(
+                    item, user_id, organization_id=organization_id
+                ):
+                    continue
+                matched.append(item)
+        else:
+            now = datetime.now()
+            for item in list(self._memory_fallback.values()):
+                if item.expires_at and now > item.expires_at:
+                    continue
+                if item.metadata.get("organization_id") != organization_id:
+                    continue
+                if user_id is not None and not self._item_belongs_to_user(
+                    item, user_id, organization_id=organization_id
+                ):
+                    continue
+                matched.append(item)
+        matched.sort(key=lambda entry: entry.created_at, reverse=True)
+        return matched[:limit]
+
+    async def update_item(
+        self,
+        key: str,
+        value: Any,
+        *,
+        organization_id: str,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> bool:
+        """Update an existing working-memory item only if owned by ``organization_id``."""
+        existing = await self.get_item(key, organization_id=organization_id)
+        if existing is None:
+            return False
+        merged_metadata = {**existing.metadata, **(metadata or {})}
+        merged_metadata["organization_id"] = organization_id
+        return await self.store(
+            key,
+            value,
+            tags=existing.tags if tags is None else tags,
+            metadata=merged_metadata,
+            organization_id=organization_id,
+        )
+
+    async def delete(self, key: str, *, organization_id: str | None = None) -> bool:
+        """Delete an item from working memory (tenant-checked when org given)."""
+        try:
+            if organization_id is not None:
+                existing = await self.get_item(key, organization_id=organization_id)
+                if existing is None:
+                    return False
             if self.redis_client:
                 result = await self.redis_client.delete(self._make_key(key))
                 return result > 0
@@ -298,22 +402,25 @@ class WorkingMemoryManager:
         return await self.store(
             key=key,
             value=asdict(context),
-            ttl=self.config.get("conversation_ttl", 7200),  # 2 hours
+            ttl=self.conversation_ttl,
             tags=["conversation", "context"],
             metadata={
+                "organization_id": context.organization_id,
                 "user_id": context.user_id,
                 "agent_id": context.agent_id,
                 "message_count": len(context.messages),
             },
+            organization_id=context.organization_id,
+            user_id=context.user_id,
         )
 
     async def retrieve_conversation_context(
-        self, session_id: str
+        self, session_id: str, *, organization_id: str | None = None
     ) -> ConversationContext | None:
         """Retrieve conversation context from working memory."""
 
         key = f"conversation:{session_id}"
-        context_data = await self.retrieve(key)
+        context_data = await self.retrieve(key, organization_id=organization_id)
 
         if context_data:
             try:
@@ -467,8 +574,17 @@ class WorkingMemoryManager:
 
         return matching_keys
 
-    async def delete_by_user_id(self, user_id: str) -> int:
+    async def delete_by_user_id(
+        self, user_id: str, *, organization_id: str | None = None
+    ) -> int:
         """Delete working-memory items associated with a user."""
+        if not self.enabled:
+            return 0
+
+        if self._redis_configured and self.redis_client is None:
+            raise MemoryStoreUnavailableError(
+                "Working memory Redis store is configured but unreachable during erasure"
+            )
 
         deleted_count = 0
 
@@ -476,15 +592,23 @@ class WorkingMemoryManager:
             pattern = f"{self.key_prefix}*"
             all_keys = await self.redis_client.keys(pattern)
             for redis_key in all_keys:
-                clean_key = redis_key.decode().replace(self.key_prefix, "")
+                clean_key = (
+                    redis_key.decode()
+                    if isinstance(redis_key, bytes)
+                    else str(redis_key)
+                ).replace(self.key_prefix, "", 1)
                 item = await self._retrieve_redis(clean_key)
-                if item and self._item_belongs_to_user(item, user_id):
+                if item and self._item_belongs_to_user(
+                    item, user_id, organization_id=organization_id
+                ):
                     deleted_count += 1 if await self.delete(clean_key) else 0
         else:
             keys_to_delete = [
                 key
                 for key, item in self._memory_fallback.items()
-                if self._item_belongs_to_user(item, user_id)
+                if self._item_belongs_to_user(
+                    item, user_id, organization_id=organization_id
+                )
             ]
             for key in keys_to_delete:
                 del self._memory_fallback[key]
@@ -652,12 +776,27 @@ class WorkingMemoryManager:
             del self._memory_fallback[lru_key]
 
     @staticmethod
-    def _item_belongs_to_user(item: WorkingMemoryItem, user_id: str) -> bool:
-        """Check common working-memory user ownership locations."""
-
-        return item.metadata.get("user_id") == user_id or (
+    def _item_belongs_to_user(
+        item: WorkingMemoryItem,
+        user_id: str,
+        *,
+        organization_id: str | None = None,
+    ) -> bool:
+        """Check common working-memory user (and optional org) ownership locations."""
+        user_match = item.metadata.get("user_id") == user_id or (
             isinstance(item.value, dict) and item.value.get("user_id") == user_id
         )
+        if not user_match:
+            return False
+        if organization_id is not None:
+            org_value = item.metadata.get("organization_id") or (
+                item.value.get("organization_id")
+                if isinstance(item.value, dict)
+                else None
+            )
+            if org_value != organization_id:
+                return False
+        return True
 
     async def _update_access_stats(self, key: str, item: WorkingMemoryItem) -> None:
         """Update access statistics for an item."""

@@ -21,13 +21,9 @@ async def test_readiness_reports_database_and_redis_ok():
     assert checks["redis"] == "ok"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="P16: Qdrant is not a readiness dependency",
-)
 async def test_readiness_reports_qdrant():
-    assert "qdrant" in await _checks()
+    checks = await _checks()
+    assert checks["qdrant"] == "ok"
 
 
 @pytest.mark.xfail(

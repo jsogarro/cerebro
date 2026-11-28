@@ -251,6 +251,7 @@ class Settings(BaseSettings):
     MODEL_ROUTER_ENABLE_FALLBACK: bool = True
 
     # Multi-Tier Memory Configuration
+    MEMORY_ENCRYPTION_KEY: str = ""
     MEMORY_ENABLE_CROSS_TIER: bool = True
     MEMORY_MAX_RECALL_ITEMS: int = 10
     MEMORY_CONSOLIDATION_INTERVAL: int = 3600  # 1 hour

@@ -22,14 +22,53 @@ from typing import Any
 
 from structlog import get_logger
 
+from src.core.contracts.trust import TrustClassification
 from src.core.telemetry import count_tokens, telemetry_enabled
 
 from .episodic_memory import Episode, EpisodeQuery, EpisodicMemoryManager, EventType
-from .procedural_memory import ProceduralMemoryManager, Procedure
+from .procedural_memory import (
+    ProceduralMemoryManager,
+    Procedure,
+    ProcedureQuery,
+    ProcedureType,
+)
+from .qdrant_http import MemoryStoreUnavailableError
 from .semantic_memory import SemanticMemoryManager
 from .working_memory import ConversationContext, WorkingMemoryManager
 
+try:
+    from redis.exceptions import RedisError as _RedisError
+except ImportError:
+    _RedisError = OSError  # type: ignore[assignment, misc]
+
+try:
+    from sqlalchemy.exc import SQLAlchemyError as _SQLAlchemyError
+except ImportError:
+    _SQLAlchemyError = OSError  # type: ignore[assignment, misc]
+
+_PURGE_STORE_ERRORS: tuple[type[Exception], ...] = (
+    MemoryStoreUnavailableError,
+    _RedisError,
+    _SQLAlchemyError,
+    OSError,
+)
+
 logger = get_logger()
+
+
+class MemoryPurgeIncompleteError(RuntimeError):
+    """Raised when GDPR memory erasure cannot purge every configured tier."""
+
+    def __init__(
+        self,
+        *,
+        deleted: dict[str, int],
+        failed_stores: dict[str, str],
+    ) -> None:
+        self.deleted = deleted
+        self.failed_stores = failed_stores
+        stores = ", ".join(sorted(failed_stores))
+        super().__init__(f"Memory erasure incomplete; failed stores: {stores}")
 
 
 class MemoryTier(Enum):
@@ -46,6 +85,7 @@ class MemoryContext:
     """Context for memory operations."""
 
     session_id: str | None = None
+    organization_id: str | None = None
     user_id: str | None = None
     agent_id: str | None = None
     domain: str | None = None
@@ -62,6 +102,7 @@ class MemoryResult:
     relevance_score: float
     timestamp: datetime
     metadata: dict[str, Any] = field(default_factory=dict)
+    trust_classification: TrustClassification = TrustClassification.DERIVED_UNTRUSTED
 
 
 @dataclass
@@ -74,6 +115,7 @@ class IntelligentRecall:
     applicable_procedures: list[Procedure] = field(default_factory=list)
     confidence_score: float = 0.0
     recall_reasoning: str = ""
+    trust_classification: TrustClassification = TrustClassification.DERIVED_UNTRUSTED
 
 
 class MultiTierMemorySystem:
@@ -338,18 +380,42 @@ class MultiTierMemorySystem:
         domain: str | None = None,
         source: str | None = None,
         confidence: float = 1.0,
+        *,
+        organization_id: str | None = None,
+        user_id: str | None = None,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> str:
         """Store knowledge in semantic memory."""
         return await self.semantic_memory.store_knowledge(
-            content, domain=domain, source=source, confidence=confidence
+            content,
+            domain=domain,
+            source=source,
+            confidence=confidence,
+            tags=tags,
+            organization_id=organization_id,
+            user_id=user_id,
+            metadata=metadata,
         )
 
     async def retrieve_knowledge(
-        self, query: str, domain: str | None = None, limit: int = 5
+        self,
+        query: str,
+        domain: str | None = None,
+        limit: int = 5,
+        *,
+        organization_id: str | None = None,
+        user_id: str | None = None,
+        min_similarity: float = 0.7,
     ) -> list[dict[str, Any]]:
         """Retrieve relevant knowledge."""
         return await self.semantic_memory.retrieve_knowledge(
-            query, domain=domain, limit=limit
+            query,
+            domain=domain,
+            limit=limit,
+            min_similarity=min_similarity,
+            organization_id=organization_id,
+            user_id=user_id,
         )
 
     async def get_best_procedure(
@@ -357,10 +423,15 @@ class MultiTierMemorySystem:
         task_type: str,
         domain: str | None = None,
         agent_type: str | None = None,
+        *,
+        organization_id: str | None = None,
     ) -> Procedure | None:
         """Get best procedure for a task."""
         return await self.procedural_memory.get_best_procedure_for_task(
-            task_type, domain=domain, agent_type=agent_type
+            task_type,
+            domain=domain,
+            agent_type=agent_type,
+            organization_id=organization_id,
         )
 
     async def learn_from_interaction(
@@ -382,13 +453,21 @@ class MultiTierMemorySystem:
         # Store episodic memory
         episode = Episode(
             session_id=context.session_id or "unknown",
+            organization_id=context.organization_id,
             user_id=context.user_id,
             agent_id=context.agent_id,
+            domain=context.domain,
             event_type=EventType.LEARNING_EVENT,
             event_data=interaction_data,
             success=success,
             quality_score=performance_score,
             tags=context.tags,
+            metadata={
+                "organization_id": context.organization_id,
+                "domain": context.domain,
+                "task_type": context.task_type,
+                "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+            },
         )
 
         results["episodic_stored"] = await self.episodic_memory.store_episode(episode)
@@ -404,6 +483,8 @@ class MultiTierMemorySystem:
                     domain=context.domain,
                     source="learned_interaction",
                     confidence=performance_score,
+                    organization_id=context.organization_id,
+                    user_id=context.user_id,
                 )
                 results["knowledge_extracted"] = True
 
@@ -412,6 +493,8 @@ class MultiTierMemorySystem:
             procedure_id = await self.procedural_memory.learn_from_episode(
                 {
                     **interaction_data,
+                    "organization_id": context.organization_id,
+                    "user_id": context.user_id,
                     "domain": context.domain,
                     "agent_type": context.agent_id,
                     "task_type": context.task_type,
@@ -484,18 +567,436 @@ class MultiTierMemorySystem:
             "procedural_memory": procedural_stats,
         }
 
-    async def purge_user_data(self, user_id: str) -> dict[str, int]:
-        """Purge user-scoped data from memory tiers that store user interactions."""
+    async def purge_user_data(
+        self, user_id: str, *, organization_id: str | None = None
+    ) -> dict[str, int]:
+        """Purge user-scoped data from every enabled memory tier.
 
-        working_deleted = await self.working_memory.delete_by_user_id(user_id)
-        episodic_deleted = await self.episodic_memory.delete_by_user_id(user_id)
-        semantic_deleted = await self.semantic_memory.delete_by_user_id(user_id)
-        procedural_deleted = await self.procedural_memory.delete_by_user_id(user_id)
+        Raises ``MemoryPurgeIncompleteError`` if any configured backend fails
+        or is unreachable so callers never misreport an incomplete erasure as 0.
+        """
+        deleted: dict[str, int] = {}
+        failed_stores: dict[str, str] = {}
+
+        tiers: tuple[tuple[str, Any], ...] = (
+            ("working_memory", self.working_memory),
+            ("episodic_memory", self.episodic_memory),
+            ("semantic_memory", self.semantic_memory),
+            ("procedural_memory", self.procedural_memory),
+        )
+        for name, manager in tiers:
+            try:
+                deleted[name] = await manager.delete_by_user_id(
+                    user_id, organization_id=organization_id
+                )
+            except _PURGE_STORE_ERRORS as exc:
+                failed_stores[name] = str(exc)
+
+        if failed_stores:
+            raise MemoryPurgeIncompleteError(
+                deleted=deleted, failed_stores=failed_stores
+            )
+        return deleted
+
+    async def create_tenant_entry(
+        self,
+        *,
+        organization_id: str,
+        user_id: str,
+        tier: str,
+        content: str,
+        domain: str | None = None,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Store one org-scoped entry in the requested tier."""
+        import uuid as _uuid
+
+        safe_metadata = {
+            k: v
+            for k, v in (metadata or {}).items()
+            if k not in {"organization_id", "user_id"}
+        }
+        safe_metadata["organization_id"] = organization_id
+        safe_metadata["user_id"] = user_id
+        safe_metadata["trust_classification"] = (
+            TrustClassification.DERIVED_UNTRUSTED.value
+        )
+        if domain is not None:
+            safe_metadata["domain"] = domain
+        clean_tags = list(tags or [])
+        created_at = datetime.now()
+
+        if tier == MemoryTier.SEMANTIC.value:
+            item_id = await self.semantic_memory.store_knowledge(
+                content,
+                domain=domain,
+                tags=clean_tags,
+                source="api",
+                organization_id=organization_id,
+                user_id=user_id,
+                metadata=safe_metadata,
+            )
+            if not item_id:
+                raise MemoryStoreUnavailableError(
+                    "Failed to store semantic memory entry"
+                )
+            return {
+                "id": item_id,
+                "tier": tier,
+                "content": content,
+                "domain": domain,
+                "tags": clean_tags,
+                "created_at": created_at.isoformat(),
+                "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+                "metadata": safe_metadata,
+            }
+
+        if tier == MemoryTier.WORKING.value:
+            key = str(_uuid.uuid4())
+            ok = await self.working_memory.store(
+                key,
+                {
+                    "content": content,
+                    "domain": domain,
+                    "organization_id": organization_id,
+                    "user_id": user_id,
+                },
+                tags=clean_tags,
+                metadata=safe_metadata,
+                organization_id=organization_id,
+                user_id=user_id,
+            )
+            if not ok:
+                raise MemoryStoreUnavailableError(
+                    "Failed to store working memory entry"
+                )
+            return {
+                "id": key,
+                "tier": tier,
+                "content": content,
+                "domain": domain,
+                "tags": clean_tags,
+                "created_at": created_at.isoformat(),
+                "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+                "metadata": safe_metadata,
+            }
+
+        if tier == MemoryTier.EPISODIC.value:
+            episode = Episode(
+                session_id=f"org:{organization_id}",
+                organization_id=organization_id,
+                user_id=user_id,
+                domain=domain,
+                event_type=EventType.USER_MESSAGE,
+                event_data={"content": content},
+                tags=clean_tags,
+                metadata=safe_metadata,
+            )
+            ok = await self.episodic_memory.store_episode(episode)
+            if not ok:
+                raise MemoryStoreUnavailableError(
+                    "Failed to store episodic memory entry"
+                )
+            return {
+                "id": episode.id,
+                "tier": tier,
+                "content": content,
+                "domain": domain,
+                "tags": clean_tags,
+                "created_at": episode.timestamp.isoformat(),
+                "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+                "metadata": safe_metadata,
+            }
+
+        if tier == MemoryTier.PROCEDURAL.value:
+            procedure = Procedure(
+                name=content[:120],
+                procedure_type=ProcedureType.STRATEGY,
+                organization_id=organization_id,
+                user_id=user_id,
+                domain=domain,
+                parameters={"content": content},
+                tags=clean_tags,
+                metadata=safe_metadata,
+            )
+            ok = await self.procedural_memory.store_procedure(procedure)
+            if not ok:
+                raise MemoryStoreUnavailableError(
+                    "Failed to store procedural memory entry"
+                )
+            return {
+                "id": procedure.id,
+                "tier": tier,
+                "content": content,
+                "domain": domain,
+                "tags": clean_tags,
+                "created_at": procedure.created_at.isoformat(),
+                "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+                "metadata": safe_metadata,
+            }
+
+        raise ValueError(f"Unsupported memory tier: {tier}")
+
+    async def list_tenant_entries(
+        self,
+        *,
+        organization_id: str,
+        tier: str | None = None,
+        domain: str | None = None,
+        query: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """List or search tenant-scoped memory entries across one or all tiers."""
+        selected_tiers = {tier} if tier is not None else {t.value for t in MemoryTier}
+        entries: list[dict[str, Any]] = []
+        needle = query.strip().lower() if query else None
+
+        if MemoryTier.SEMANTIC.value in selected_tiers and self.semantic_memory.enabled:
+            if needle:
+                semantic_hits = await self.semantic_memory.retrieve_knowledge(
+                    needle,
+                    domain=domain,
+                    limit=limit,
+                    min_similarity=0.0,
+                    organization_id=organization_id,
+                )
+                for hit in semantic_hits:
+                    entries.append(
+                        {
+                            "id": str(hit["id"]),
+                            "tier": MemoryTier.SEMANTIC.value,
+                            "content": str(hit["content"]),
+                            "domain": hit.get("domain"),
+                            "tags": list(hit.get("tags") or []),
+                            "created_at": str(hit["created_at"]),
+                            "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+                            "metadata": {
+                                "embedding_provenance": hit.get("embedding_provenance"),
+                                "similarity": hit.get("similarity"),
+                                "source": hit.get("source"),
+                            },
+                        }
+                    )
+            else:
+                semantic_items = await self.semantic_memory.list_items(
+                    organization_id=organization_id,
+                    domain=domain,
+                    limit=limit,
+                )
+                for item in semantic_items:
+                    entries.append(self._serialize_semantic_item(item))
+
+        if MemoryTier.WORKING.value in selected_tiers and self.working_memory.enabled:
+            working_items = await self.working_memory.list_items(
+                organization_id=organization_id,
+                limit=limit,
+            )
+            for working_item in working_items:
+                entry = self._serialize_working_item(working_item)
+                if domain is not None and entry["domain"] != domain:
+                    continue
+                if needle and needle not in entry["content"].lower():
+                    continue
+                entries.append(entry)
+
+        if MemoryTier.EPISODIC.value in selected_tiers and self.episodic_memory.enabled:
+            episodes = await self.episodic_memory.retrieve_episodes(
+                EpisodeQuery(
+                    organization_id=organization_id,
+                    domain=domain,
+                    limit=limit,
+                )
+            )
+            for episode in episodes:
+                entry = self._serialize_episode(episode)
+                if needle and needle not in entry["content"].lower():
+                    continue
+                entries.append(entry)
+
+        if (
+            MemoryTier.PROCEDURAL.value in selected_tiers
+            and self.procedural_memory.enabled
+        ):
+            procedures = await self.procedural_memory.retrieve_procedures(
+                ProcedureQuery(
+                    organization_id=organization_id,
+                    domain=domain,
+                    limit=limit,
+                )
+            )
+            for procedure in procedures:
+                entry = self._serialize_procedure(procedure)
+                if needle and needle not in entry["content"].lower():
+                    continue
+                entries.append(entry)
+
+        entries.sort(key=lambda item: item["created_at"], reverse=True)
+        return entries[:limit]
+
+    async def get_tenant_entry(
+        self,
+        entry_id: str,
+        *,
+        organization_id: str,
+        tier: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch one memory entry only if owned by ``organization_id``."""
+        selected = {tier} if tier is not None else {t.value for t in MemoryTier}
+
+        if MemoryTier.SEMANTIC.value in selected and self.semantic_memory.enabled:
+            item = await self.semantic_memory.get_item(
+                entry_id, organization_id=organization_id
+            )
+            if item is not None:
+                return self._serialize_semantic_item(item)
+
+        if MemoryTier.WORKING.value in selected and self.working_memory.enabled:
+            w_item = await self.working_memory.get_item(
+                entry_id, organization_id=organization_id
+            )
+            if w_item is not None:
+                return self._serialize_working_item(w_item)
+
+        if MemoryTier.EPISODIC.value in selected and self.episodic_memory.enabled:
+            episode = await self.episodic_memory.get_episode(
+                entry_id, organization_id=organization_id
+            )
+            if episode is not None:
+                return self._serialize_episode(episode)
+
+        if MemoryTier.PROCEDURAL.value in selected and self.procedural_memory.enabled:
+            procedure = await self.procedural_memory.get_procedure(
+                entry_id, organization_id=organization_id
+            )
+            if procedure is not None:
+                return self._serialize_procedure(procedure)
+
+        return None
+
+    async def delete_tenant_entry(
+        self,
+        entry_id: str,
+        *,
+        organization_id: str,
+        tier: str | None = None,
+    ) -> bool:
+        """Delete one memory entry only if owned by ``organization_id``."""
+        selected = {tier} if tier is not None else {t.value for t in MemoryTier}
+
+        if (
+            MemoryTier.SEMANTIC.value in selected
+            and self.semantic_memory.enabled
+            and await self.semantic_memory.delete_item(
+                entry_id, organization_id=organization_id
+            )
+        ):
+            return True
+
+        if (
+            MemoryTier.WORKING.value in selected
+            and self.working_memory.enabled
+            and await self.working_memory.delete(
+                entry_id, organization_id=organization_id
+            )
+        ):
+            return True
+
+        if (
+            MemoryTier.EPISODIC.value in selected
+            and self.episodic_memory.enabled
+            and await self.episodic_memory.delete_episode(
+                entry_id, organization_id=organization_id
+            )
+        ):
+            return True
+
+        return bool(
+            MemoryTier.PROCEDURAL.value in selected
+            and self.procedural_memory.enabled
+            and await self.procedural_memory.delete_procedure(
+                entry_id, organization_id=organization_id
+            )
+        )
+
+    @staticmethod
+    def _serialize_semantic_item(item: Any) -> dict[str, Any]:
         return {
-            "working_memory": working_deleted,
-            "episodic_memory": episodic_deleted,
-            "semantic_memory": semantic_deleted,
-            "procedural_memory": procedural_deleted,
+            "id": item.id,
+            "tier": MemoryTier.SEMANTIC.value,
+            "content": item.content,
+            "domain": item.domain,
+            "tags": list(item.tags),
+            "created_at": item.created_at.isoformat(),
+            "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+            "metadata": {
+                **item.metadata,
+                "embedding_provenance": item.embedding_provenance,
+                "source": item.source,
+            },
+        }
+
+    @staticmethod
+    def _serialize_working_item(item: Any) -> dict[str, Any]:
+        content = (
+            str(item.value.get("content", item.value))
+            if isinstance(item.value, dict)
+            else str(item.value)
+        )
+        domain = item.metadata.get("domain") or (
+            item.value.get("domain") if isinstance(item.value, dict) else None
+        )
+        return {
+            "id": item.key,
+            "tier": MemoryTier.WORKING.value,
+            "content": content,
+            "domain": domain,
+            "tags": list(item.tags),
+            "created_at": item.created_at.isoformat(),
+            "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+            "metadata": dict(item.metadata),
+        }
+
+    @staticmethod
+    def _serialize_episode(episode: Episode) -> dict[str, Any]:
+        content = (
+            str(episode.event_data.get("content"))
+            if "content" in episode.event_data
+            else str(episode.event_data)
+        )
+        return {
+            "id": episode.id,
+            "tier": MemoryTier.EPISODIC.value,
+            "content": content,
+            "domain": episode.domain or episode.metadata.get("domain"),
+            "tags": list(episode.tags),
+            "created_at": episode.timestamp.isoformat(),
+            "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+            "metadata": {
+                **episode.metadata,
+                "event_type": episode.event_type.value,
+                "quality_score": episode.quality_score,
+            },
+        }
+
+    @staticmethod
+    def _serialize_procedure(procedure: Procedure) -> dict[str, Any]:
+        content = str(procedure.parameters.get("content") or procedure.name)
+        return {
+            "id": procedure.id,
+            "tier": MemoryTier.PROCEDURAL.value,
+            "content": content,
+            "domain": procedure.domain,
+            "tags": list(procedure.tags),
+            "created_at": procedure.created_at.isoformat(),
+            "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+            "metadata": {
+                **procedure.metadata,
+                "name": procedure.name,
+                "procedure_type": procedure.procedure_type.value,
+                "confidence": procedure.confidence,
+                "usage_count": procedure.usage_count,
+            },
         }
 
     async def _store_in_working_memory(
@@ -507,12 +1008,14 @@ class MultiTierMemorySystem:
             return True  # No session to store
 
         conv_context = await self.working_memory.retrieve_conversation_context(
-            context.session_id
+            context.session_id,
+            organization_id=context.organization_id,
         )
 
         if not conv_context:
             conv_context = ConversationContext(
                 session_id=context.session_id,
+                organization_id=context.organization_id,
                 user_id=context.user_id,
                 agent_id=context.agent_id,
             )
@@ -537,13 +1040,20 @@ class MultiTierMemorySystem:
 
         episode = Episode(
             session_id=context.session_id or "unknown",
+            organization_id=context.organization_id,
             user_id=context.user_id,
             agent_id=context.agent_id,
+            domain=context.domain,
             event_type=EventType.AGENT_RESPONSE,  # Default type
             event_data=interaction_data,
             quality_score=performance_score,
             tags=context.tags,
-            metadata={"domain": context.domain, "task_type": context.task_type},
+            metadata={
+                "organization_id": context.organization_id,
+                "domain": context.domain,
+                "task_type": context.task_type,
+                "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+            },
         )
 
         return await self.episodic_memory.store_episode(episode)
@@ -562,6 +1072,8 @@ class MultiTierMemorySystem:
                 domain=context.domain,
                 source="interaction",
                 confidence=0.8,
+                organization_id=context.organization_id,
+                user_id=context.user_id,
             )
             return bool(knowledge_id)
 
@@ -585,6 +1097,8 @@ class MultiTierMemorySystem:
 
         episode_data = {
             **interaction_data,
+            "organization_id": context.organization_id,
+            "user_id": context.user_id,
             "domain": context.domain,
             "agent_type": context.agent_id,
             "task_type": context.task_type,
@@ -628,7 +1142,8 @@ class MultiTierMemorySystem:
 
         if context.session_id:
             conv_context = await self.working_memory.retrieve_conversation_context(
-                context.session_id
+                context.session_id,
+                organization_id=context.organization_id,
             )
 
             if conv_context:
@@ -647,7 +1162,12 @@ class MultiTierMemorySystem:
                             timestamp=datetime.fromisoformat(
                                 message.get("timestamp", datetime.now().isoformat())
                             ),
-                            metadata={"session_id": context.session_id},
+                            metadata={
+                                "session_id": context.session_id,
+                                "organization_id": context.organization_id,
+                                "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+                            },
+                            trust_classification=TrustClassification.DERIVED_UNTRUSTED,
                         )
                         results.append(result)
 
@@ -660,8 +1180,10 @@ class MultiTierMemorySystem:
 
         # Query recent episodes
         episode_query = EpisodeQuery(
+            organization_id=context.organization_id,
             user_id=context.user_id,
             agent_id=context.agent_id,
+            domain=context.domain,
             start_time=datetime.now() - timedelta(days=7),
             limit=5,
         )
@@ -679,7 +1201,13 @@ class MultiTierMemorySystem:
                     content=episode,
                     relevance_score=0.6,  # Medium relevance
                     timestamp=episode.timestamp,
-                    metadata={"episode_id": episode.id},
+                    metadata={
+                        "episode_id": episode.id,
+                        "organization_id": episode.organization_id,
+                        "domain": episode.domain,
+                        "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+                    },
+                    trust_classification=TrustClassification.DERIVED_UNTRUSTED,
                 )
                 results.append(result)
 
@@ -691,7 +1219,11 @@ class MultiTierMemorySystem:
         results = []
 
         knowledge_items = await self.semantic_memory.retrieve_knowledge(
-            query, domain=context.domain, limit=3
+            query,
+            domain=context.domain,
+            limit=3,
+            organization_id=context.organization_id,
+            user_id=context.user_id,
         )
 
         for item in knowledge_items:
@@ -700,7 +1232,13 @@ class MultiTierMemorySystem:
                 content=item,
                 relevance_score=item["similarity"],
                 timestamp=datetime.fromisoformat(item["created_at"]),
-                metadata={"domain": item["domain"]},
+                metadata={
+                    "domain": item["domain"],
+                    "organization_id": item.get("organization_id"),
+                    "embedding_provenance": item.get("embedding_provenance"),
+                    "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+                },
+                trust_classification=TrustClassification.DERIVED_UNTRUSTED,
             )
             results.append(result)
 
@@ -716,6 +1254,7 @@ class MultiTierMemorySystem:
                 context.task_type,
                 domain=context.domain,
                 agent_type=context.agent_id,
+                organization_id=context.organization_id,
             )
 
             if procedure:
@@ -724,7 +1263,13 @@ class MultiTierMemorySystem:
                     content=procedure,
                     relevance_score=procedure.confidence,
                     timestamp=procedure.last_updated,
-                    metadata={"procedure_id": procedure.id},
+                    metadata={
+                        "procedure_id": procedure.id,
+                        "organization_id": procedure.organization_id,
+                        "domain": procedure.domain,
+                        "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+                    },
+                    trust_classification=TrustClassification.DERIVED_UNTRUSTED,
                 )
                 results.append(result)
 
@@ -828,6 +1373,7 @@ class MultiTierMemorySystem:
 __all__ = [
     "IntelligentRecall",
     "MemoryContext",
+    "MemoryPurgeIncompleteError",
     "MemoryResult",
     "MemoryTier",
     "MultiTierMemorySystem",

@@ -162,29 +162,6 @@ async def test_application_database_role_is_subject_to_row_level_security(db):
     assert not (role["rolsuper"] or role["rolbypassrls"]), dict(role)
 
 
-def _missing(packet: str, what: str) -> pytest.MarkDecorator:
-    return pytest.mark.xfail(
-        strict=True, raises=AssertionError, reason=f"{packet}: {what}"
-    )
-
-
-_MISSING_READ_ROUTES = [
-    pytest.param(
-        "/api/v1/memory",
-        marks=_missing("P16", "GET /api/v1/memory missing"),
-        id="memory",
-    ),
-]
-
-
-@pytest.mark.parametrize("path", _MISSING_READ_ROUTES)
-async def test_read_route_exists_for_isolation_check(client, new_account, path):
-    await require_operation(client, await new_account("alice"), "GET", path)
-    pytest.fail(
-        "route landed: assert Bob cannot read Alice's rows through it, then drop the xfail"
-    )
-
-
 @pytest.mark.parametrize(
     ("path", "lists_rows"),
     [
@@ -254,3 +231,46 @@ async def test_documents_listing_is_served(client, new_account):
     foreign = await client.get("/api/v1/documents", headers=bob.headers)
     assert foreign.status_code == 200, foreign.status_code
     assert foreign.json() == []
+
+
+async def test_memory_is_invisible_across_organizations(client, new_account):
+    alice, bob = await new_account("alice"), await new_account("bob")
+    created = await client.post(
+        "/api/v1/memory",
+        headers=alice.headers,
+        json={
+            "tier": "semantic",
+            "content": "Alice organization private memory fact",
+            "domain": "research",
+            "tags": ["isolation"],
+        },
+    )
+    assert created.status_code == 201, created.text
+    memory_id = created.json()["id"]
+    assert created.json()["trust_classification"] == "derived_untrusted"
+
+    own_list = await client.get("/api/v1/memory", headers=alice.headers)
+    assert own_list.status_code == 200, own_list.text
+    assert [item["id"] for item in own_list.json()["items"]] == [memory_id]
+
+    own_detail = await client.get(f"/api/v1/memory/{memory_id}", headers=alice.headers)
+    assert own_detail.status_code == 200, own_detail.text
+    assert own_detail.json()["id"] == memory_id
+
+    bob_list = await client.get("/api/v1/memory", headers=bob.headers)
+    assert bob_list.status_code == 200, bob_list.text
+    assert bob_list.json()["items"] == []
+
+    bob_detail = await client.get(f"/api/v1/memory/{memory_id}", headers=bob.headers)
+    assert bob_detail.status_code == 404, bob_detail.text
+
+    bob_delete = await client.delete(f"/api/v1/memory/{memory_id}", headers=bob.headers)
+    assert bob_delete.status_code == 404, bob_delete.text
+
+    alice_delete = await client.delete(
+        f"/api/v1/memory/{memory_id}", headers=alice.headers
+    )
+    assert alice_delete.status_code == 204, alice_delete.text
+    assert (
+        await client.get(f"/api/v1/memory/{memory_id}", headers=alice.headers)
+    ).status_code == 404

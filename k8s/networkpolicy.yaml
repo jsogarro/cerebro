@@ -39,6 +39,13 @@ spec:
   - to:
     - podSelector:
         matchLabels:
+          app: qdrant
+    ports:
+    - protocol: TCP
+      port: 6333
+  - to:
+    - podSelector:
+        matchLabels:
           app: temporal
     ports:
     - protocol: TCP
