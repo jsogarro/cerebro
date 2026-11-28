@@ -333,6 +333,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             if "sqlite" in settings.DATABASE_URL:
                 from src.models.db.base import Base
                 from src.models.db.evaluation_result import AgentEvaluationResult
+                from src.models.db.experiment import (
+                    Experiment,
+                    ExperimentAnalysis,
+                    ExperimentAssignment,
+                    ExperimentResult,
+                    ExperimentVariant,
+                )
                 from src.models.db.model_call_reservation import ModelCallReservation
                 from src.models.db.research_project import ResearchProject as DBProject
                 from src.models.db.research_result import ResearchResult
@@ -360,6 +367,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                         AgentRunEventOutbox,
                         AgentEvaluationResult,
                         ModelCallReservation,
+                        Experiment,
+                        ExperimentVariant,
+                        ExperimentAssignment,
+                        ExperimentResult,
+                        ExperimentAnalysis,
                     ]
                     if t.__tablename__ in Base.metadata.tables
                 ]
@@ -456,6 +468,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             session_factory=durable_session_factory,
             maintenance_session_factory=maintenance_session_factory,
             event_publisher=event_publisher,
+            workflow_catalog=workflow_catalog,
         )
         # Tests may explicitly place a trusted resolver on application state
         # before entering this lifespan, which takes priority. Otherwise,
@@ -500,13 +513,21 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             from src.api.services.adaptive_outcome_outbox_handler import (
                 AdaptiveOutcomeOutboxHandler,
             )
+            from src.api.services.experiment_outcome_handler import (
+                ExperimentOutcomeOutboxHandler,
+            )
             from src.api.services.outbox_relay import OutboxHandler, OutboxRelay
+            from src.core.evaluation.events import EXPERIMENT_OUTCOME_DESTINATION
 
             outbox_handlers: dict[str, OutboxHandler] = {
                 ADAPTIVE_OUTCOME_DESTINATION: AdaptiveOutcomeOutboxHandler(
                     session_factory=durable_session_factory,
                     outcome_recorder=RoutingOutcomeRecorder(masr_runtime.router),
-                )
+                ),
+                EXPERIMENT_OUTCOME_DESTINATION: ExperimentOutcomeOutboxHandler(
+                    session_factory=durable_session_factory,
+                    catalog=workflow_catalog,
+                ),
             }
             if settings.EVALUATION_DISPATCH_ENABLED:
                 from src.api.services.evaluation_outbox_handler import (

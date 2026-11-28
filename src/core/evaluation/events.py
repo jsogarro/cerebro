@@ -6,6 +6,7 @@ from typing import Final
 EVALUATION_DESTINATION: Final = "evaluation"
 EVALUATION_TRIGGER_EVENT: Final = "run.succeeded"
 ADAPTIVE_OUTCOME_DESTINATION: Final = "adaptive_outcome"
+EXPERIMENT_OUTCOME_DESTINATION: Final = "experiment_outcome"
 TERMINAL_RUN_EVENTS: Final[frozenset[str]] = frozenset(
     {
         "run.succeeded",
