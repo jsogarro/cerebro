@@ -6,8 +6,10 @@ import {
   adaptEvidence,
   adaptEvidenceCollection,
   adaptRun,
+  adaptRunCollection,
   adaptTask,
   runRefetchInterval,
+  runsRefetchInterval,
   subresourceRefetchInterval,
 } from '../../src/api/runs';
 import {
@@ -133,15 +135,50 @@ test.describe('workbench transport contracts', () => {
 
   test('polls only active, valid run contracts and stops after bounded failures', () => {
     const running = adaptRun(workbenchContractFixtures.runs.running);
+    const cancelling = adaptRun({
+      ...workbenchContractFixtures.runs.running,
+      status: 'cancelling',
+    });
+    const succeeded = adaptRun({
+      ...workbenchContractFixtures.runs.completed,
+      status: 'succeeded',
+    });
     const completed = adaptRun(workbenchContractFixtures.runs.completed);
 
+    expect(cancelling.value?.status).toBe('cancelling');
+    expect(cancelling.presentation.state).toBe('ready');
+    expect(succeeded.value?.status).toBe('completed');
+    expect(succeeded.presentation.state).toBe('ready');
+
     expect(runRefetchInterval(running, 0)).toBe(2_000);
+    expect(runRefetchInterval(cancelling, 0)).toBe(2_000);
     expect(runRefetchInterval(running, 3)).toBe(false);
     expect(runRefetchInterval(completed, 0)).toBe(false);
+    expect(runRefetchInterval(succeeded, 0)).toBe(false);
     expect(runRefetchInterval(adaptRun(partialRunFixture), 0)).toBe(false);
     expect(subresourceRefetchInterval('running', 0)).toBe(2_000);
+    expect(subresourceRefetchInterval('cancelling', 0)).toBe(2_000);
     expect(subresourceRefetchInterval('running', 3)).toBe(false);
     expect(subresourceRefetchInterval('completed', 0)).toBe(false);
+    expect(
+      runsRefetchInterval(
+        adaptRunCollection({
+          items: [
+            { ...workbenchContractFixtures.runs.running, status: 'cancelling' },
+            { ...workbenchContractFixtures.runs.completed, status: 'succeeded' },
+          ],
+        }),
+        0,
+      ),
+    ).toBe(2_000);
+    expect(
+      runsRefetchInterval(
+        adaptRunCollection({
+          items: [{ ...workbenchContractFixtures.runs.completed, status: 'succeeded' }],
+        }),
+        0,
+      ),
+    ).toBe(false);
   });
 
   test('adapts evaluation explanation from explanation, rationale, or default text', () => {

@@ -1,6 +1,6 @@
 # CLI and web clients
 
-Two clients talk to the HTTP API: the `research-cli` command-line tool in `src/cli/` and the React workbench in `cerebro/web/`. Both authenticate with a bearer token. The CLI takes it from `RESEARCH_AUTH_TOKEN`; the workbench has a `/login` page (linked from the landing page) and a sign-out button in the header. The login page posts credentials and an optional authenticator or recovery code (`totp_code`) to `POST /api/v1/auth/login` and stores the access token, and every `/app` route redirects to `/login` without one. Signing out calls `POST /api/v1/auth/logout`, clears the stored token and query cache, and returns to `/login`. The access token is not refreshed: a `401` on any authenticated API call clears it and returns the browser to `/login`. The run launch and cancel buttons call routes the API does not mount.
+Two clients talk to the HTTP API: the `research-cli` command-line tool in `src/cli/` and the React workbench in `cerebro/web/`. Both authenticate with a bearer token. The CLI takes it from `RESEARCH_AUTH_TOKEN`; the workbench has a `/login` page (linked from the landing page) and a sign-out button in the header. The login page posts credentials and an optional authenticator or recovery code (`totp_code`) to `POST /api/v1/auth/login` and stores the access token, and every `/app` route redirects to `/login` without one. Signing out calls `POST /api/v1/auth/logout`, clears the stored token and query cache, and returns to `/login`. The access token is not refreshed: a `401` on any authenticated API call clears it and returns the browser to `/login`. The run launch and cancel buttons call the mounted `POST /api/v1/runs` and `POST /api/v1/runs/{run_id}/cancel` routes.
 
 ## Summary
 
@@ -11,7 +11,7 @@ Two clients talk to the HTTP API: the `research-cli` command-line tool in `src/c
 | `research-platform` script | Not wired | `research-platform` | `src/research_platform/__init__.py` (`main`) |
 | Web workbench: sign-in and sign-out | Active | `/login`, header sign-out | `cerebro/web/src/pages/Login.tsx`, `cerebro/web/src/api/session.ts` |
 | Web workbench: research projects, agents list | Active | `/app/research`, `/app/agents` | `cerebro/web/src/api/research.ts`, `cerebro/web/src/api/agents.ts` |
-| Web workbench: workflows, runs, run detail | Partly wired | `/app/workflows`, `/app/runs`, `/app/runs/:id` | `cerebro/web/src/api/workflows.ts`, `cerebro/web/src/api/runs.ts` |
+| Web workbench: workflows, runs, run detail | Active | `/app/workflows`, `/app/runs`, `/app/runs/:id` | `cerebro/web/src/api/workflows.ts`, `cerebro/web/src/api/runs.ts` |
 | Web workbench: dashboard, memory, QA, costs, benchmarks, settings | Not wired | `/app/dashboard`, `/app/memory`, `/app/qa`, `/app/costs`, `/app/benchmarks`, `/app/settings` | `cerebro/web/src/pages/` |
 | Playwright end-to-end suite | Active | `npm run test:e2e` | `cerebro/web/tests/e2e/` |
 
@@ -147,14 +147,14 @@ The compose `web` service builds `cerebro/web/Dockerfile` (a Node 20 build stage
 
 ### Pages
 
-> **Not wired.** The run form and the run cancel button call routes the API does not mount. The API mounts `GET /api/v1/workflows` (the catalogue listing) and the read-only run routes (`GET /api/v1/runs`, `/runs/{id}` and its `/tasks`, `/evidence`, `/artifacts`, `/evaluations`, `/event-history`), but no `POST /api/v1/runs`, no `/api/v1/runs/{id}/cancel`, and no `GET /api/v1/workflows/{id}`. The run detail page reads history from `/event-history`; `GET /api/v1/runs/{run_id}/events` streams server-sent events and the client does not call it. The dashboard, memory, QA, costs and benchmarks pages never call the API and show a "not available" notice instead of figures. The memory page stays reachable at `/app/memory` but has no sidebar link; the agents page has no log panel. The settings page has a switch with no handler.
+> **Partly wired.** The API mounts the workflow catalogue routes (`GET /api/v1/workflows`, `GET /api/v1/workflows/{id}`), run launch and cancellation (`POST /api/v1/runs`, `POST /api/v1/runs/{id}/cancel`), and the read-only run routes (`GET /api/v1/runs`, `/runs/{id}` and its `/tasks`, `/evidence`, `/artifacts`, `/evaluations`, `/event-history`). The run detail page reads history from `/event-history`; `GET /api/v1/runs/{run_id}/events` streams server-sent events and the client does not call it. The dashboard, memory, QA, costs and benchmarks pages never call the API and show a "not available" notice instead of figures. The memory page stays reachable at `/app/memory` but has no sidebar link; the agents page has no log panel. The settings page has a switch with no handler.
 
 | Route | Page | Backend calls | Backed |
 |---|---|---|---|
 | `/` | `Landing` | none | static |
 | `/app` | redirect to `/app/workflows` | none | static |
-| `/app/workflows` | `Workflows` | `GET /api/v1/workflows`; `POST /api/v1/runs` from the run form | Partly. `GET /api/v1/workflows` is mounted; `POST /api/v1/runs` is not, so the page cannot start a run. |
-| `/app/runs` | `Runs` | `GET /api/v1/runs`; `POST /api/v1/runs/{id}/cancel` | Partly. The list is mounted; cancel is not. |
+| `/app/workflows` | `Workflows` | `GET /api/v1/workflows`; `POST /api/v1/runs` from the run form | Yes. `GET /api/v1/workflows` and `POST /api/v1/runs` (with `Idempotency-Key`) are mounted. |
+| `/app/runs` | `Runs` | `GET /api/v1/runs`; `POST /api/v1/runs/{id}/cancel` | Yes. Both list and cancel routes are mounted. |
 | `/app/runs/:id` | `RunDetail` | `GET /api/v1/runs/{id}`, `/tasks`, `/event-history`, `/evidence`, `/artifacts`, `/evaluations` | Reads are mounted. The client pages `event-history` and `evidence` with `next_cursor` (up to 50 pages of 200 rows) and reads the remaining sub-resources (`tasks`, `artifacts`, `evaluations`) as one page of up to 200 rows (the response's `truncated` is not surfaced). Where the API has no objective, event summary or evaluation explanation the adapters show a placeholder. |
 | `/login` | `Login` | `POST /api/v1/auth/login` | Yes |
 | `/app/dashboard` | `Dashboard` | none | not available notice |

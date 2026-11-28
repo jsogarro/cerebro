@@ -762,3 +762,626 @@ async def test_evaluation_dispatch_defaults_enabled_with_deterministic_evaluator
             .all()
         )
     assert EVALUATION_DESTINATION not in off_dests
+
+
+@pytest.mark.asyncio
+async def test_post_runs_project_id_validation_and_symmetric_idempotency_conflicts(
+    mounted_stack,
+) -> None:
+    client, factory, _exec_service, bridge = mounted_stack
+
+    async def _create_project(org: str, user: str, title: str) -> str:
+        resp = await client.post(
+            "/api/v1/research/projects",
+            headers=_auth(org, user),
+            json={
+                "title": title,
+                "query": {
+                    "text": "Summarize recent literature on sleep and memory",
+                    "domains": ["research"],
+                },
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        return str(resp.json()["id"])
+
+    p1 = await _create_project(ORG_A, USER_A1, "Project One")
+    p2 = await _create_project(ORG_A, USER_A1, "Project Two")
+    p_foreign = await _create_project(ORG_B, USER_B1, "Foreign Project")
+
+    base = {
+        "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+        "objective": "Summarize recent literature on sleep and memory",
+        "dry_run": True,
+    }
+
+    # Unknown and foreign-org project_id -> identical nondisclosing 404.
+    unknown_resp = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key="proj-unknown"),
+        json={**base, "project_id": str(uuid.uuid4())},
+    )
+    foreign_resp = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key="proj-foreign"),
+        json={**base, "project_id": p_foreign},
+    )
+    assert unknown_resp.status_code == 404, unknown_resp.text
+    assert foreign_resp.status_code == 404, foreign_resp.text
+    assert foreign_resp.json() == unknown_resp.json()
+    assert bridge.admit_calls == 0
+
+    # Launch bound to P1.
+    bound = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key="proj-sym-p1"),
+        json={**base, "project_id": p1},
+    )
+    assert bound.status_code == 201, bound.text
+    run_p1 = bound.json()["run_id"]
+    assert bound.json()["replayed"] is False
+    await _wait_run_terminal(factory, run_p1)
+
+    # Exact replay with P1 -> 201 replayed=True, zero second dispatch.
+    replay_p1 = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key="proj-sym-p1"),
+        json={**base, "project_id": p1},
+    )
+    assert replay_p1.status_code == 201, replay_p1.text
+    assert replay_p1.json()["run_id"] == run_p1
+    assert replay_p1.json()["replayed"] is True
+    assert bridge.admit_calls == 1
+
+    # P1 -> None must fail closed with 409 IDEMPOTENCY_CONFLICT.
+    drop_project = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key="proj-sym-p1"),
+        json=base,
+    )
+    assert drop_project.status_code == 409, drop_project.text
+    assert drop_project.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+    # P1 -> P2 must fail closed with 409 IDEMPOTENCY_CONFLICT.
+    swap_project = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key="proj-sym-p1"),
+        json={**base, "project_id": p2},
+    )
+    assert swap_project.status_code == 409, swap_project.text
+    assert swap_project.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+    # Launch without project_id (None).
+    unbound = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key="proj-sym-none"),
+        json=base,
+    )
+    assert unbound.status_code == 201, unbound.text
+    run_none = unbound.json()["run_id"]
+    assert unbound.json()["replayed"] is False
+    await _wait_run_terminal(factory, run_none)
+
+    # None -> None replays cleanly.
+    replay_none = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key="proj-sym-none"),
+        json=base,
+    )
+    assert replay_none.status_code == 201, replay_none.text
+    assert replay_none.json()["run_id"] == run_none
+    assert replay_none.json()["replayed"] is True
+
+    # None -> P1 must fail closed with 409 IDEMPOTENCY_CONFLICT.
+    add_project = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key="proj-sym-none"),
+        json={**base, "project_id": p1},
+    )
+    assert add_project.status_code == 409, add_project.text
+    assert add_project.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+
+@pytest.mark.asyncio
+async def test_post_runs_concurrent_same_key_coalesces_integrity_error_and_conflicts_on_mismatch(
+    mounted_stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, factory, exec_service, bridge = mounted_stack
+    original_route = exec_service.masr_router.route
+
+    async def _run_raced_pair(
+        key: str, payload_a: dict[str, Any], payload_b: dict[str, Any]
+    ) -> tuple[httpx.Response, httpx.Response]:
+        entered = 0
+        both_past_precheck = asyncio.Event()
+
+        async def _synchronized_route(*args: Any, **kwargs: Any) -> Any:
+            nonlocal entered
+            entered += 1
+            if entered >= 2:
+                both_past_precheck.set()
+            await asyncio.wait_for(both_past_precheck.wait(), timeout=2.0)
+            return await original_route(*args, **kwargs)
+
+        monkeypatch.setattr(exec_service.masr_router, "route", _synchronized_route)
+        try:
+            resp_a, resp_b = await asyncio.gather(
+                client.post(
+                    "/api/v1/runs",
+                    headers=_auth(ORG_A, USER_A1, idem_key=key),
+                    json=payload_a,
+                ),
+                client.post(
+                    "/api/v1/runs",
+                    headers=_auth(ORG_A, USER_A1, idem_key=key),
+                    json=payload_b,
+                ),
+            )
+        finally:
+            monkeypatch.setattr(exec_service.masr_router, "route", original_route)
+        return resp_a, resp_b
+
+    same_payload = {
+        "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+        "objective": "Summarize recent literature on sleep and memory",
+        "dry_run": True,
+    }
+    resp_a, resp_b = await _run_raced_pair(
+        "concurrent-same-key", same_payload, same_payload
+    )
+    assert resp_a.status_code == 201, resp_a.text
+    assert resp_b.status_code == 201, resp_b.text
+    assert resp_a.json()["run_id"] == resp_b.json()["run_id"]
+    assert sorted([resp_a.json()["replayed"], resp_b.json()["replayed"]]) == [
+        False,
+        True,
+    ]
+    await _wait_run_terminal(factory, resp_a.json()["run_id"])
+    assert bridge.execute_calls == 1
+
+    # Mismatched body racing on the same key: one wins (201), loser gets 409.
+    mismatch_a, mismatch_b = await _run_raced_pair(
+        "concurrent-mismatch-key",
+        {
+            "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+            "objective": "Summarize literature on topic alpha",
+            "dry_run": True,
+        },
+        {
+            "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+            "objective": "Summarize literature on topic beta",
+            "dry_run": True,
+        },
+    )
+    statuses = sorted([mismatch_a.status_code, mismatch_b.status_code])
+    assert statuses == [201, 409], (mismatch_a.text, mismatch_b.text)
+    winner = mismatch_a if mismatch_a.status_code == 201 else mismatch_b
+    loser = mismatch_b if mismatch_a.status_code == 201 else mismatch_a
+    assert loser.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+    assert winner.json()["run_id"] not in loser.text
+    await _wait_run_terminal(factory, winner.json()["run_id"])
+
+
+@pytest.mark.asyncio
+async def test_post_runs_cancel_recovers_from_queued_to_running_transition_race(
+    mounted_stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.api.services.direct_execution_service import ExecutionStatus
+    from src.core.contracts import Attempt, Run, Task
+    from src.core.contracts.states import AttemptStatus, RunStatus, TaskStatus
+
+    client, factory, exec_service, _bridge = mounted_stack
+    now = datetime.now(UTC)
+
+    # 1) In-process QUEUED snapshot racing against a durable row that already moved to RUNNING.
+    run_id = "race-inproc-queued-to-running"
+    task_id = "task-race-inproc"
+    attempt_id = "attempt-race-inproc"
+    exec_id = "exec-race-inproc"
+    async with factory() as session:
+        session.add(
+            AgentRun(
+                run_id=run_id,
+                tenant_id=ORG_A,
+                organization_id=uuid.UUID(ORG_A),
+                workflow_definition_id=DEFAULT_RESEARCH_WORKFLOW_ID,
+                workflow_definition_version="1",
+                routing_policy_id="research.single-worker.policy",
+                routing_policy_version="1",
+                idempotency_key=f"idem-{run_id}",
+                requested_by=USER_A1,
+                status="running",
+                started_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            AgentRunTask(
+                task_id=task_id,
+                run_id=run_id,
+                organization_id=uuid.UUID(ORG_A),
+                task_key=exec_id,
+                task_type="research",
+                objective="Test cancel race",
+                idempotency_key=f"idem-{task_id}",
+                status="running",
+                started_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            AgentTaskAttempt(
+                attempt_id=attempt_id,
+                task_id=task_id,
+                run_id=run_id,
+                organization_id=uuid.UUID(ORG_A),
+                ordinal=1,
+                idempotency_key=f"idem-{attempt_id}",
+                status="running",
+                started_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        await session.commit()
+
+    stale_run_contract = Run(
+        run_id=run_id,
+        tenant_id=ORG_A,
+        workflow_definition_id=DEFAULT_RESEARCH_WORKFLOW_ID,
+        workflow_definition_version="1",
+        routing_policy_id="research.single-worker.policy",
+        routing_policy_version="1",
+        idempotency_key=f"idem-{run_id}",
+        requested_by=USER_A1,
+        status=RunStatus.QUEUED,
+        created_at=now,
+        updated_at=now,
+    )
+    stale_task_contract = Task(
+        task_id=task_id,
+        run_id=run_id,
+        task_key=exec_id,
+        task_type="research",
+        objective="Test cancel race",
+        idempotency_key=f"idem-{task_id}",
+        status=TaskStatus.READY,
+        created_at=now,
+        updated_at=now,
+    )
+    stale_attempt_contract = Attempt(
+        attempt_id=attempt_id,
+        task_id=task_id,
+        ordinal=1,
+        idempotency_key=f"idem-{attempt_id}",
+        status=AttemptStatus.CREATED,
+        created_at=now,
+        updated_at=now,
+    )
+    live_exec = ExecutionStatus(
+        execution_id=exec_id,
+        project_id=str(uuid.uuid4()),
+        status="pending",
+        organization_id=ORG_A,
+        run_id=run_id,
+    )
+    live_exec._run = stale_run_contract
+    live_exec._task = stale_task_contract
+    live_exec._attempt = stale_attempt_contract
+    exec_service.active_executions[exec_id] = live_exec
+    exec_service._execution_ids_by_run_id[run_id] = exec_id
+
+    gate = asyncio.Event()
+    workflow_task = asyncio.create_task(gate.wait())
+    exec_service._workflow_tasks[exec_id] = workflow_task
+
+    try:
+        resp = await client.post(
+            f"/api/v1/runs/{run_id}/cancel", headers=_auth(ORG_A, USER_A1)
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["status"] == "cancelling"
+        assert resp.json()["cancellation_requested_at"] is not None
+        await asyncio.sleep(0)
+        assert workflow_task.cancelled()
+    finally:
+        if not workflow_task.done():
+            workflow_task.cancel()
+        exec_service._workflow_tasks.pop(exec_id, None)
+        exec_service.active_executions.pop(exec_id, None)
+        exec_service._execution_ids_by_run_id.pop(run_id, None)
+
+    # 2) Durable-only QUEUED -> RUNNING race between rehydration and persist commit.
+    durable_race_id = "race-durable-queued-to-running"
+    durable_task_id = "task-race-durable"
+    durable_attempt_id = "attempt-race-durable"
+    async with factory() as session:
+        session.add(
+            AgentRun(
+                run_id=durable_race_id,
+                tenant_id=ORG_A,
+                organization_id=uuid.UUID(ORG_A),
+                workflow_definition_id=DEFAULT_RESEARCH_WORKFLOW_ID,
+                workflow_definition_version="1",
+                routing_policy_id="research.single-worker.policy",
+                routing_policy_version="1",
+                idempotency_key=f"idem-{durable_race_id}",
+                requested_by=USER_A1,
+                status="queued",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            AgentRunTask(
+                task_id=durable_task_id,
+                run_id=durable_race_id,
+                organization_id=uuid.UUID(ORG_A),
+                task_key="exec-race-durable",
+                task_type="research",
+                objective="Test durable cancel race",
+                idempotency_key=f"idem-{durable_task_id}",
+                status="ready",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            AgentTaskAttempt(
+                attempt_id=durable_attempt_id,
+                task_id=durable_task_id,
+                run_id=durable_race_id,
+                organization_id=uuid.UUID(ORG_A),
+                ordinal=1,
+                idempotency_key=f"idem-{durable_attempt_id}",
+                status="created",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        await session.commit()
+
+    original_persist = exec_service._persist_cancellation
+    injected_race = False
+
+    async def _advance_to_running_once(execution_status: ExecutionStatus) -> Any:
+        nonlocal injected_race
+        if not injected_race and execution_status.run_id == durable_race_id:
+            injected_race = True
+            async with factory() as db:
+                row = (
+                    await db.execute(
+                        select(AgentRun).where(AgentRun.run_id == durable_race_id)
+                    )
+                ).scalar_one()
+                task_row = (
+                    await db.execute(
+                        select(AgentRunTask).where(
+                            AgentRunTask.task_id == durable_task_id
+                        )
+                    )
+                ).scalar_one()
+                attempt_row = (
+                    await db.execute(
+                        select(AgentTaskAttempt).where(
+                            AgentTaskAttempt.attempt_id == durable_attempt_id
+                        )
+                    )
+                ).scalar_one()
+                row.status = "running"
+                row.started_at = now
+                task_row.status = "running"
+                task_row.started_at = now
+                attempt_row.status = "running"
+                attempt_row.started_at = now
+                await db.commit()
+        return await original_persist(execution_status)
+
+    monkeypatch.setattr(exec_service, "_persist_cancellation", _advance_to_running_once)
+    durable_resp = await client.post(
+        f"/api/v1/runs/{durable_race_id}/cancel", headers=_auth(ORG_A, USER_A1)
+    )
+    assert injected_race is True
+    assert durable_resp.status_code == 200, durable_resp.text
+    assert durable_resp.json()["status"] == "cancelling"
+    assert durable_resp.json()["cancellation_requested_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_post_runs_cancel_durable_only_rehydrated_with_task_and_attempt(
+    mounted_stack,
+) -> None:
+    client, factory, exec_service, _bridge = mounted_stack
+    now = datetime.now(UTC)
+    run_id = "remote-rehydrated-running"
+    task_id = "task-remote-rehydrated"
+    attempt_id = "attempt-remote-rehydrated"
+
+    async with factory() as session:
+        session.add(
+            AgentRun(
+                run_id=run_id,
+                tenant_id=ORG_A,
+                organization_id=uuid.UUID(ORG_A),
+                workflow_definition_id=DEFAULT_RESEARCH_WORKFLOW_ID,
+                workflow_definition_version="1",
+                routing_policy_id="research.single-worker.policy",
+                routing_policy_version="1",
+                idempotency_key=f"idem-{run_id}",
+                requested_by=USER_A1,
+                status="running",
+                started_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            AgentRunTask(
+                task_id=task_id,
+                run_id=run_id,
+                organization_id=uuid.UUID(ORG_A),
+                task_key="exec-remote-rehydrated",
+                task_type="research",
+                objective="Multi-replica durable cancel",
+                idempotency_key=f"idem-{task_id}",
+                status="running",
+                started_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            AgentTaskAttempt(
+                attempt_id=attempt_id,
+                task_id=task_id,
+                run_id=run_id,
+                organization_id=uuid.UUID(ORG_A),
+                ordinal=1,
+                idempotency_key=f"idem-{attempt_id}",
+                status="running",
+                started_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        await session.commit()
+
+    assert run_id not in exec_service._execution_ids_by_run_id
+
+    resp = await client.post(
+        f"/api/v1/runs/{run_id}/cancel", headers=_auth(ORG_A, USER_A1)
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "cancelling"
+    assert resp.json()["cancellation_requested_at"] is not None
+
+    async with factory() as session:
+        run_row = (
+            await session.execute(select(AgentRun).where(AgentRun.run_id == run_id))
+        ).scalar_one()
+        task_row = (
+            await session.execute(
+                select(AgentRunTask).where(AgentRunTask.task_id == task_id)
+            )
+        ).scalar_one()
+        attempt_row = (
+            await session.execute(
+                select(AgentTaskAttempt).where(
+                    AgentTaskAttempt.attempt_id == attempt_id
+                )
+            )
+        ).scalar_one()
+        assert run_row.status == "cancelling"
+        assert task_row.status == "cancelling"
+        assert attempt_row.status == "cancelling"
+
+
+@pytest.mark.asyncio
+async def test_research_results_prefers_latest_linked_run_and_skips_invalidated_artifacts(
+    mounted_stack,
+) -> None:
+    client, factory, exec_service, _bridge = mounted_stack
+
+    created_project = await client.post(
+        "/api/v1/research/projects",
+        headers=_auth(ORG_A, USER_A1),
+        json={
+            "title": "Ordering & Invalidation Study",
+            "query": {
+                "text": "Summarize recent literature on sleep and memory",
+                "domains": ["research"],
+            },
+        },
+    )
+    assert created_project.status_code == 201, created_project.text
+    project_id = created_project.json()["id"]
+
+    # First run R1 linked to the project and pinned in project_metadata["run_id"].
+    first = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key="proj-order-r1"),
+        json={
+            "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+            "objective": "Summarize recent literature on sleep and memory",
+            "dry_run": True,
+            "project_id": project_id,
+        },
+    )
+    assert first.status_code == 201, first.text
+    r1_id = first.json()["run_id"]
+    assert (await _wait_run_terminal(factory, r1_id)).status == "succeeded"
+
+    async with factory() as session:
+        from datetime import timedelta
+
+        proj_row = (
+            await session.execute(
+                select(DBResearchProject).where(
+                    DBResearchProject.id == uuid.UUID(project_id)
+                )
+            )
+        ).scalar_one()
+        proj_row.project_metadata = {
+            **dict(proj_row.project_metadata or {}),
+            "run_id": r1_id,
+        }
+        r1_tasks = (
+            (
+                await session.execute(
+                    select(AgentRunTask).where(AgentRunTask.run_id == r1_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for t in r1_tasks:
+            t.created_at = t.created_at - timedelta(seconds=10)
+        await session.commit()
+
+    # Second, newer run R2 launched via POST /api/v1/runs with project_id.
+    await asyncio.sleep(0.02)
+    second = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key="proj-order-r2"),
+        json={
+            "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+            "objective": "Summarize recent literature on sleep and memory",
+            "dry_run": True,
+            "project_id": project_id,
+        },
+    )
+    assert second.status_code == 201, second.text
+    r2_id = second.json()["run_id"]
+    assert (await _wait_run_terminal(factory, r2_id)).status == "succeeded"
+
+    exec_service.active_executions.clear()
+
+    # Must return R2 (the newer run), not be shadowed by stale project_metadata["run_id"] == R1.
+    latest = await client.get(
+        f"/api/v1/research/projects/{project_id}/results",
+        headers=_auth(ORG_A, USER_A1),
+    )
+    assert latest.status_code == 200, latest.text
+    assert latest.json()["run_id"] == r2_id
+
+    # Mark R2's research_report artifact invalidated -> must be excluded and fall back to R1.
+    async with factory() as session:
+        r2_artifact = (
+            await session.execute(
+                select(AgentArtifact).where(
+                    AgentArtifact.run_id == r2_id,
+                    AgentArtifact.kind == "research_report",
+                )
+            )
+        ).scalar_one()
+        r2_artifact.status = "invalidated"
+        await session.commit()
+
+    after_invalidation = await client.get(
+        f"/api/v1/research/projects/{project_id}/results",
+        headers=_auth(ORG_A, USER_A1),
+    )
+    assert after_invalidation.status_code == 200, after_invalidation.text
+    assert after_invalidation.json()["run_id"] == r1_id

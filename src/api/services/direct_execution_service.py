@@ -4011,6 +4011,159 @@ class DirectExecutionService:
 
         return False
 
+    async def _finalize_local_cancellation(
+        self,
+        execution: ExecutionStatus,
+        *,
+        refreshed: ExecutionStatus | None = None,
+    ) -> None:
+        if refreshed is not None:
+            execution._run = refreshed._run
+            execution._task = refreshed._task
+            execution._attempt = refreshed._attempt
+        execution.status = "cancelled"
+        execution.current_phase = "cancelled"
+        workflow_task = self._workflow_tasks.get(execution.execution_id)
+        if workflow_task is not None:
+            workflow_task.cancel()
+        await self._publish_progress_update(execution)
+
+    async def _cancel_durable_run(
+        self,
+        run_id: str,
+        *,
+        organization_id: str,
+        local_execution: ExecutionStatus | None = None,
+        max_attempts: int = 3,
+    ) -> bool | None:
+        terminal_statuses = {s.value for s in TERMINAL_RUN_STATUSES}
+        for _ in range(max_attempts):
+            try:
+                async with self._tenant_session(organization_id) as session:
+                    repo = RunLifecycleRepository(session)
+                    run_row = await repo.get_run(
+                        run_id, organization_id=organization_id
+                    )
+                    if run_row is None:
+                        return True if local_execution is not None else None
+                    if (
+                        run_row.status == RunStatus.CANCELLING.value
+                        or run_row.status in terminal_statuses
+                    ):
+                        if (
+                            local_execution is not None
+                            and run_row.status == RunStatus.CANCELLING.value
+                        ):
+                            await self._finalize_local_cancellation(local_execution)
+                        return True
+                    rehydrated = await self._rehydrate_execution(repo, run_row)
+                    if rehydrated is None:
+                        now = datetime.now(UTC)
+                        reason = "Execution cancelled by request"
+
+                        def _aware(value: datetime | None) -> datetime | None:
+                            if value is None or value.tzinfo is not None:
+                                return value
+                            return value.replace(tzinfo=UTC)
+
+                        stamps = [
+                            _aware(getattr(run_row, name))
+                            for name in (
+                                "created_at",
+                                "updated_at",
+                                "started_at",
+                                "completed_at",
+                                "cancellation_requested_at",
+                            )
+                        ]
+                        created_at = min(
+                            (s for s in stamps if s is not None), default=now
+                        )
+                        updated_at = max(
+                            (s for s in stamps if s is not None), default=now
+                        )
+                        transition_at = max(now, updated_at)
+                        run_contract = Run.model_validate(
+                            {
+                                "run_id": run_row.run_id,
+                                "tenant_id": run_row.tenant_id,
+                                "workflow_definition_id": run_row.workflow_definition_id,
+                                "workflow_definition_version": run_row.workflow_definition_version,
+                                "routing_policy_id": run_row.routing_policy_id,
+                                "routing_policy_version": run_row.routing_policy_version,
+                                "idempotency_key": run_row.idempotency_key,
+                                "requested_by": run_row.requested_by,
+                                "status": run_row.status,
+                                "created_at": created_at,
+                                "updated_at": updated_at,
+                                "started_at": _aware(run_row.started_at),
+                                "completed_at": _aware(run_row.completed_at),
+                                "status_reason": run_row.status_reason,
+                                "cancellation_requested_at": _aware(
+                                    run_row.cancellation_requested_at
+                                ),
+                                "cancellation_reason": run_row.cancellation_reason,
+                            }
+                        ).request_cancellation(at=transition_at, reason=reason)
+                        try:
+                            await repo.record_run_transition(
+                                run_contract, organization_id=organization_id
+                            )
+                        except InvalidTransitionError:
+                            continue
+                        await self._append_event(
+                            session,
+                            run=run_contract,
+                            event_type="run.cancellation_requested",
+                            payload={"reason": reason},
+                            occurred_at=transition_at,
+                        )
+                        await session.commit()
+                        if local_execution is not None:
+                            await self._finalize_local_cancellation(local_execution)
+                        return True
+            except (SQLAlchemyError, OSError) as exc:
+                raise RunAdmissionError(
+                    "cancellation persistence is temporarily unavailable"
+                ) from exc
+
+            outcome = await self._persist_cancellation(rehydrated)
+            if outcome is DurableWriteOutcome.UNAVAILABLE:
+                raise RunAdmissionError(
+                    "cancellation persistence is temporarily unavailable"
+                )
+            if outcome is DurableWriteOutcome.RECORDED:
+                if local_execution is not None:
+                    await self._finalize_local_cancellation(
+                        local_execution, refreshed=rehydrated
+                    )
+                return True
+
+        try:
+            async with self._tenant_session(organization_id) as session:
+                final_row = await RunLifecycleRepository(session).get_run(
+                    run_id, organization_id=organization_id
+                )
+        except (SQLAlchemyError, OSError) as exc:
+            raise RunAdmissionError(
+                "cancellation persistence is temporarily unavailable"
+            ) from exc
+        if final_row is None:
+            return True if local_execution is not None else None
+        if (
+            final_row.status == RunStatus.CANCELLING.value
+            or final_row.status in terminal_statuses
+        ):
+            if (
+                local_execution is not None
+                and final_row.status == RunStatus.CANCELLING.value
+            ):
+                await self._finalize_local_cancellation(local_execution)
+            return True
+        raise RunAdmissionError(
+            "cancellation could not be recorded after concurrent state change"
+        )
+
     async def cancel_run(self, run_id: str, *, organization_id: str) -> bool | None:
         """Idempotently request cancellation of a tenant-scoped durable run.
 
@@ -4045,98 +4198,22 @@ class DirectExecutionService:
                         "cancellation persistence is temporarily unavailable"
                     )
                 if outcome is DurableWriteOutcome.RECORDED:
-                    execution.status = "cancelled"
-                    execution.current_phase = "cancelled"
-                    workflow_task = self._workflow_tasks.get(execution.execution_id)
-                    if workflow_task is not None:
-                        workflow_task.cancel()
-                    await self._publish_progress_update(execution)
+                    await self._finalize_local_cancellation(execution)
+                elif (
+                    outcome is DurableWriteOutcome.REJECTED
+                    and self.session_factory is not None
+                ):
+                    return await self._cancel_durable_run(
+                        run_id,
+                        organization_id=organization_id,
+                        local_execution=execution,
+                    )
             return True
 
         if not self.session_factory:
             return None
 
-        try:
-            async with self._tenant_session(organization_id) as session:
-                repo = RunLifecycleRepository(session)
-                run_row = await repo.get_run(run_id, organization_id=organization_id)
-                if run_row is None:
-                    return None
-                if run_row.status == RunStatus.CANCELLING.value or run_row.status in {
-                    s.value for s in TERMINAL_RUN_STATUSES
-                }:
-                    return True
-                rehydrated = await self._rehydrate_execution(repo, run_row)
-                if rehydrated is None:
-                    now = datetime.now(UTC)
-                    reason = "Execution cancelled by request"
-
-                    def _aware(value: datetime | None) -> datetime | None:
-                        if value is None or value.tzinfo is not None:
-                            return value
-                        return value.replace(tzinfo=UTC)
-
-                    stamps = [
-                        _aware(getattr(run_row, name))
-                        for name in (
-                            "created_at",
-                            "updated_at",
-                            "started_at",
-                            "completed_at",
-                            "cancellation_requested_at",
-                        )
-                    ]
-                    created_at = min((s for s in stamps if s is not None), default=now)
-                    updated_at = max((s for s in stamps if s is not None), default=now)
-                    transition_at = max(now, updated_at)
-                    run_contract = Run.model_validate(
-                        {
-                            "run_id": run_row.run_id,
-                            "tenant_id": run_row.tenant_id,
-                            "workflow_definition_id": run_row.workflow_definition_id,
-                            "workflow_definition_version": run_row.workflow_definition_version,
-                            "routing_policy_id": run_row.routing_policy_id,
-                            "routing_policy_version": run_row.routing_policy_version,
-                            "idempotency_key": run_row.idempotency_key,
-                            "requested_by": run_row.requested_by,
-                            "status": run_row.status,
-                            "created_at": created_at,
-                            "updated_at": updated_at,
-                            "started_at": _aware(run_row.started_at),
-                            "completed_at": _aware(run_row.completed_at),
-                            "status_reason": run_row.status_reason,
-                            "cancellation_requested_at": _aware(
-                                run_row.cancellation_requested_at
-                            ),
-                            "cancellation_reason": run_row.cancellation_reason,
-                        }
-                    ).request_cancellation(at=transition_at, reason=reason)
-                    try:
-                        await repo.record_run_transition(
-                            run_contract, organization_id=organization_id
-                        )
-                    except InvalidTransitionError:
-                        return True
-                    await self._append_event(
-                        session,
-                        run=run_contract,
-                        event_type="run.cancellation_requested",
-                        payload={"reason": reason},
-                        occurred_at=transition_at,
-                    )
-                    await session.commit()
-                    return True
-        except (SQLAlchemyError, OSError) as exc:
-            raise RunAdmissionError(
-                "cancellation persistence is temporarily unavailable"
-            ) from exc
-
-        outcome = await self._persist_cancellation(rehydrated)
-        if outcome is DurableWriteOutcome.UNAVAILABLE:
-            raise RunAdmissionError(
-                "cancellation persistence is temporarily unavailable"
-            )
-        return True
+        return await self._cancel_durable_run(run_id, organization_id=organization_id)
 
     async def list_active_executions(self) -> list[ExecutionStatus]:
         return [

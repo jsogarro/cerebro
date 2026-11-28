@@ -17,7 +17,7 @@ from typing import Any, Generic, TypeVar
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.contracts import RunEventCursor
+from src.core.contracts import ArtifactStatus, RunEventCursor
 from src.core.evaluation.registry import build_default_registry, evaluation_states
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.evaluation_result_repository import EvaluationResultRepository
@@ -487,7 +487,12 @@ class RunReadService:
         artifacts = await self._artifacts.list_artifacts_for_run(
             run_id, organization_id=self._org
         )
-        reports = [a for a in artifacts if a.kind == RESEARCH_REPORT_ARTIFACT_KIND]
+        reports = [
+            a
+            for a in artifacts
+            if a.kind == RESEARCH_REPORT_ARTIFACT_KIND
+            and a.status != ArtifactStatus.INVALIDATED.value
+        ]
         for artifact in reversed(reports):
             metadata = (
                 artifact.metadata_ if isinstance(artifact.metadata_, dict) else {}
@@ -518,16 +523,15 @@ class RunReadService:
         execution_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Read the latest persisted ``research_report`` artifact linked to a project."""
-        candidates: list[str] = []
-        if run_id:
+        candidates = list(
+            await self._runs.find_latest_run_ids_for_project(
+                project_id,
+                organization_id=self._org,
+                execution_id=execution_id,
+            )
+        )
+        if run_id and run_id not in candidates:
             candidates.append(run_id)
-        for linked_run_id in await self._runs.find_latest_run_ids_for_project(
-            project_id,
-            organization_id=self._org,
-            execution_id=execution_id,
-        ):
-            if linked_run_id not in candidates:
-                candidates.append(linked_run_id)
         for candidate_run_id in candidates:
             report = await self.latest_research_report(candidate_run_id)
             if report is not None:

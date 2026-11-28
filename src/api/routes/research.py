@@ -746,6 +746,7 @@ async def start_research_project(
                 launch_request,
                 tenant_context=tenant_context,
                 idempotency_key=raw_idem_key,
+                project_id=str(project_id),
                 session=session,
             )
             if winner is None or winner.project_id != str(project_id):

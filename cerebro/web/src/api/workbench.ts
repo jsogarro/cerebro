@@ -9,6 +9,7 @@ export interface OriginValue<T> {
 export type LifecycleState =
   | 'pending'
   | 'running'
+  | 'cancelling'
   | 'completed-with-warnings'
   | 'failed'
   | 'cancelled'
@@ -87,6 +88,14 @@ export const lifecycleSemantics: Record<LifecycleState, StateSemantics> = {
     description: 'The work is currently in progress.',
     tone: 'informative',
     iconKey: 'activity',
+    isSuccess: false,
+    isTerminal: false,
+  },
+  cancelling: {
+    label: 'Cancelling',
+    description: 'Cancellation has been requested and the work is stopping.',
+    tone: 'caution',
+    iconKey: 'ban',
     isSuccess: false,
     isTerminal: false,
   },
@@ -487,14 +496,19 @@ export function parseLifecycleState(value: unknown): {
   if (typeof value !== 'string') return { state: 'unknown', raw: null };
   const normalized = normalizeToken(value);
   const aliases: Record<string, LifecycleState> = {
+    created: 'pending',
     queued: 'pending',
     pending: 'pending',
     'in-progress': 'running',
     retrying: 'running',
     running: 'running',
+    cancelling: 'cancelling',
+    canceling: 'cancelling',
     'completed-with-warnings': 'completed-with-warnings',
     failed: 'failed',
     cancelled: 'cancelled',
+    canceled: 'cancelled',
+    succeeded: 'completed',
     completed: 'completed',
   };
   return { state: aliases[normalized] ?? 'unknown', raw: aliases[normalized] ? null : value };
