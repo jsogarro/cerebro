@@ -26,13 +26,8 @@ async def test_readiness_reports_qdrant():
     assert checks["qdrant"] == "ok"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="P22: grammar checker is not a readiness dependency",
-)
 async def test_readiness_reports_grammar_checker():
-    assert "grammar" in await _checks()
+    assert (await _checks())["grammar"] in {"ok", "unavailable", "disabled"}
 
 
 async def test_readiness_reports_observed_provider_state():

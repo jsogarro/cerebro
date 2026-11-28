@@ -75,6 +75,33 @@ async def _check_snapshot_store() -> None:
     )
 
 
+def _grammar_http_client(timeout: float) -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=timeout)
+
+
+async def _check_grammar() -> str:
+    url = settings.GRAMMAR_CHECK_URL.strip()
+    if not url:
+        return "disabled"
+    probe_url = f"{url.rstrip('/')}/v2/languages"
+    try:
+        async with _grammar_http_client(_PROBE_TIMEOUT_SECONDS) as client:
+            response = await asyncio.wait_for(
+                client.get(probe_url), timeout=_PROBE_TIMEOUT_SECONDS
+            )
+    except (
+        httpx.HTTPError,
+        httpx.InvalidURL,
+        TimeoutError,
+        OSError,
+        RuntimeError,
+        ValueError,
+    ):
+        logger.warning("Readiness check failed: grammar", exc_info=True)
+        return "unavailable"
+    return "ok" if response.status_code == status.HTTP_200_OK else "unavailable"
+
+
 async def _probe(name: str, check: Callable[[], Awaitable[None]]) -> str:
     try:
         await asyncio.wait_for(check(), timeout=_PROBE_TIMEOUT_SECONDS)
@@ -104,8 +131,9 @@ async def readiness_check(request: Request) -> JSONResponse:
         "snapshot_store": await _probe("snapshot_store", _check_snapshot_store),
     }
     ready = all(v == "ok" for v in checks.values())
-    # Informational checks: neither Qdrant nor LLM providers gate pod rotation
-    # (core runs degrade gracefully without Qdrant; memory CRUD fails closed with 503).
+    # Informational checks: neither Qdrant, LLM providers, nor the grammar
+    # checker may take the pod out of rotation (core runs degrade gracefully
+    # without Qdrant or grammar checks; readiness never probes a provider).
     checks["qdrant"] = (
         await _probe("qdrant", _check_qdrant)
         if settings.SEMANTIC_MEMORY_ENABLED
@@ -114,6 +142,7 @@ async def readiness_check(request: Request) -> JSONResponse:
     checks["providers"] = observed_provider_state(
         getattr(request.app.state, "gemini_service", None)
     )
+    checks["grammar"] = await _check_grammar()
     return JSONResponse(
         status_code=status.HTTP_200_OK
         if ready
