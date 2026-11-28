@@ -6,7 +6,7 @@ Two clients talk to the HTTP API: the `research-cli` command-line tool in `src/c
 
 | Feature | Status | Entry point | Source |
 |---|---|---|---|
-| `research-cli` commands (`agents`, `projects`, `config`, `health`, `completion`) | Active | `research-cli` | `src/cli/main.py` (`cli`) |
+| `research-cli` commands (`agents`, `authority`, `projects`, `runs`, `tokens`, `config`, `health`, `completion`) | Active | `research-cli` | `src/cli/main.py` (`cli`) |
 | Progress streaming over WebSocket | Active | `research-cli projects progress ID --stream` | `src/cli/websocket_client.py` (`CLIWebSocketClient`) |
 | `research-platform` script | Not wired | `research-platform` | `src/research_platform/__init__.py` (`main`) |
 | Web workbench: sign-in and sign-out | Active | `/login`, header sign-out | `cerebro/web/src/pages/Login.tsx`, `cerebro/web/src/api/session.ts` |
@@ -38,7 +38,7 @@ The `api` service publishes host port `${API_HOST_PORT:-8000}`, so a CLI install
 | `RESEARCH_OUTPUT_FORMAT` | `table` | One of `table`, `json`, `yaml`, `csv`. |
 | `RESEARCH_VERBOSE` | `false` | `true`, `1` or `yes` enables verbose output. |
 | `RESEARCH_COLOR` | `true` | `true`, `1` or `yes` keeps colored output. |
-| `RESEARCH_MAX_RETRIES` | `3` | Attempts for a request that fails at the transport level. |
+| `RESEARCH_MAX_RETRIES` | `3` | Retry attempts after the initial try for a request that fails at the transport level (`>= 0`). |
 | `RESEARCH_AUTH_TOKEN` | none | Sent as `Authorization: Bearer <token>`. |
 
 The `--format` option always has a value (its default is `table`) and is applied after the configuration loads, so it overrides `RESEARCH_OUTPUT_FORMAT` and a saved `output_format` on every run. Pass `--format` to choose another format.
@@ -46,16 +46,16 @@ The `--format` option always has a value (its default is `table`) and is applied
 `research-cli config` takes an action:
 
 - `show [KEY]` prints the whole configuration or one key.
-- `set KEY VALUE` changes a value for the current process only. Setting `max_retries` has no effect, because the retry decorator reads `config.max_retries` when `src/cli/client.py` is imported. `verbose` and `color` accept `true`, `1`, `yes`; `api_timeout` and `max_retries` are integers.
+- `set KEY VALUE` changes a value for the current process only. `verbose` and `color` accept `true`, `1`, `yes`; `api_timeout` and `max_retries` (`>= 0`) are integers and take effect on subsequent requests. Setting `api_key` is rejected with a deprecation message.
 - `save` writes the configuration to `~/.research-cli.env`.
 
 Because `set` does not persist, use `--api-url`, an exported `RESEARCH_*` variable or `config save` after exporting the variable to keep a setting.
 
-The client retries only `httpx.TransportError` and `httpx.TimeoutException`, with exponential backoff between 4 and 10 seconds. HTTP error responses are raised at once and not retried.
+The client retries only `httpx.TransportError` and `httpx.TimeoutException` up to `max_retries` times after the initial attempt, with exponential backoff between 4 and 10 seconds. HTTP error responses are raised at once and not retried.
 
 ### Authentication
 
-`RESEARCH_AUTH_TOKEN` is sent as `Authorization: Bearer`. The API reads only the bearer header; the CLI has no API-key option.
+`RESEARCH_AUTH_TOKEN` is sent as `Authorization: Bearer`. The API reads only the bearer header. Configuring `RESEARCH_API_KEY` without `RESEARCH_AUTH_TOKEN` fails locally before any network request with a deprecation error; an API key is never sent as `X-API-Key` or reinterpreted as a bearer token.
 
 Every command except `health` needs a token; `/health` and `/ready` are public. Obtain a token from the login route (see [authentication and tenancy](04-authentication-and-tenancy.md)) and export it as `RESEARCH_AUTH_TOKEN`.
 
@@ -107,9 +107,23 @@ A failed API call in an `agents` or `projects` command prints an error and exits
 Notes on individual commands:
 
 - **`create`** works in three modes. With `--file`, a `.yaml`, `.yml` or `.json` file holds one project or a list of projects, each with `title`, `query_text` and `domains` (`depth_level` defaults to `comprehensive`), and the command prints a created/failed summary. With `--interactive`, it prompts for each value. Otherwise `--title`, `--query` and `--domains` are all required. `--scope` values are parsed to booleans, integers, floats or bracketed lists when they look like them.
-- **`progress`** prints the current progress once. `--watch` polls every `--interval` seconds until `progress_percentage` reaches 100. `--stream` opens a WebSocket to `/ws/cli/{project_id}` with the token in a `token` query parameter and prints updates as they arrive; when the connection fails it falls back to polling. `--watch` and `--stream` cannot be combined.
-- **`results`** prints the results as JSON. With `--output` it writes a file: JSON for `--format json`, YAML for `--format yaml` and the Python `str()` of the results for `--format table`. `--format csv` raises an uncaught `TypeError`, because the writer calls `f.write` on a dictionary.
-- **`refine`** exits with an error when no scope parameter is given.
+- **`progress`** prints the current progress once. `--watch` polls every `--interval` seconds until `progress_percentage` reaches 100. `--stream` probes `/ws/health` over HTTP when verbose, opens a WebSocket to `/ws/cli/{project_id}` with the token in a `token` query parameter, prints an accurate stopped message when retries are exhausted or disabled, and falls back to polling when streaming fails. `--watch` and `--stream` cannot be combined.
+- **`results`** prints results in the selected `--format` (JSON by default, YAML for `yaml`, RFC-4180 CSV for `csv`). With `--output` it writes the formatted results to disk in the chosen format.
+- **`refine`** sends an unwrapped `ResearchScope` payload (placing custom `-s key=value` pairs in `parameters`), persists the scope on the project, and exits with an error when no scope parameter is given or when a run is active (`409`).
+
+**`research-cli runs`**
+
+| Command | Arguments and options | Calls |
+|---|---|---|
+| `list` | `--limit`/`-l`; `--cursor`; `--workflow-id`; `--status`/`-s` | `GET /api/v1/runs` |
+| `get` | `RUN_ID` | `GET /api/v1/runs/{id}` |
+| `detail` | `RUN_ID`; `--limit`/`-l` | `GET /api/v1/runs/{id}`, `/tasks`, `/artifacts`, `/evaluations` |
+| `history` | `RUN_ID`; `--limit`/`-l`; `--cursor`; `--follow`/`-F`; `--max-reconnects` | `GET /api/v1/runs/{id}/event-history` (or SSE `/api/v1/runs/{id}/events` with `--follow`) |
+| `follow` | `RUN_ID`; `--cursor`; `--max-reconnects` | `GET /api/v1/runs/{id}/events` (SSE) |
+| `evaluations` | `RUN_ID`; `--limit`/`-l` | `GET /api/v1/runs/{id}/evaluations` |
+| `cancel` | `RUN_ID`; `--force`/`-f` | `POST /api/v1/runs/{id}/cancel` |
+
+`runs detail` and `runs evaluations` report unevaluated dimensions explicitly as `not_attempted`. `runs history --follow` and `runs follow` send the bearer token in the `Authorization` header (never the URL), deduplicate replayed frames by `idempotency_key`, resume using `Last-Event-ID` across bounded reconnects, stop on terminal run events, and exit non-zero with the last cursor when reconnects are exhausted. `runs cancel` prints the server's returned status (`cancelling`, `cancelled`, or terminal state) without claiming a vendor refund.
 
 ### Output formats
 
@@ -174,7 +188,7 @@ The compose `web` service builds `cerebro/web/Dockerfile` (a Node 20 build stage
 
 - `pyproject.toml`: `[project.scripts]` entries `research-cli` and `research-platform`
 - `src/cli/main.py`: root group, `config`, `health`, `completion`
-- `src/cli/commands/agents.py`, `src/cli/commands/projects.py`: command groups
+- `src/cli/commands/agents.py`, `src/cli/commands/authority.py`, `src/cli/commands/projects.py`, `src/cli/commands/runs.py`, `src/cli/commands/tokens.py`: command groups
 - `src/cli/client.py`: `ResearchAPIClient`, `APIError`, retry policy, token subject decoding
 - `src/cli/config.py`: `CLIConfig` and the `RESEARCH_*` variables
 - `src/cli/formatters.py`: `OutputFormatter` for table, JSON, YAML and CSV

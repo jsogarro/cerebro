@@ -26,7 +26,7 @@ The FastAPI application in `src/api/main.py` serves the HTTP and WebSocket API u
 | Idempotency keys | Active | `Idempotency-Key` header on `POST /api/v1/query/*` | `src/api/middleware/idempotency.py` (`IdempotencyMiddleware`) |
 | Rate limiting | Active | every HTTP request outside the exempt paths | `src/api/middleware/rate_limiter.py` (`RateLimitMiddleware`) |
 | MASR WebSocket | Not wired | none | `src/api/routes/masr_api.py` (commented-out `@router.websocket("/ws")`) |
-| Scope refinement | Not wired | `POST /api/v1/research/projects/{project_id}/refine` | `src/api/routes/research.py` (`refine_research_scope`) |
+| Scope refinement | Active | `POST /api/v1/research/projects/{project_id}/refine` | `src/api/routes/research.py` (`refine_research_scope`) |
 
 ## Conventions
 
@@ -76,7 +76,7 @@ The domain routers add `get_current_token` as a router-level or route-level depe
 | `/api/v1/auth` | `src/api/auth/auth_router.py` | none; per-route as listed | no | [Auth](#auth) |
 | `/api/v1/users` | `src/api/routes/users.py` | none; route uses `get_current_active_user` | no | [Users](#users) |
 | `/api/v1/memory` | `src/api/routes/memory.py` | none; routes use `get_tenant_context` | yes | [Memory](#memory) |
-| `/api/v1/research` | `src/api/routes/research.py` | none; `get_tenant_context` on routes except `refine`, which has only the token dependency | yes | [Research projects](#research-projects) |
+| `/api/v1/research` | `src/api/routes/research.py` | none; `get_tenant_context` on every route | yes | [Research projects](#research-projects) |
 | `/api/v1/reports` | `src/api/routes/reports.py` | none; `get_tenant_context` on routes | yes | [Reports](#reports) |
 | `/api/v1` (`/documents/{document_id}/grammar`, `/reports/{report_id}/grammar`) | `src/api/routes/grammar.py` | none; `get_tenant_context` on routes | yes | [Grammar](#grammar) |
 | `/api/v1/query` | `src/api/routes/query_api.py` | `get_current_token` | per route | [Query](#query) |
@@ -98,7 +98,7 @@ The domain routers add `get_current_token` as a router-level or route-level depe
 | `GET` | `/ready` | Probes the database (`SELECT 1`), Redis (`PING`), Qdrant (`/readyz`, or `disabled` when `SEMANTIC_MEMORY_ENABLED=false`), the audit logger (its flush task is running), the JWT signing keys (the shared `JWTService` loads) and snapshot storage, each with a 2-second timeout. Returns `{"status": "ready" \| "not_ready", "service", "checks": {"database", "redis", "qdrant", "audit_logger", "jwt_keys", "snapshot_store", "providers"}}`. `providers` is informational and never affects the status code. | 200 | 503 when any required check is `unavailable` |
 | `GET` | `/live` | Returns `{"status": "alive"}`. | 200 | none |
 | `GET` | `/metrics` | Prometheus exposition from `prometheus_client.make_asgi_app()`. Requires the metrics credential (`aud` `cerebro-metrics`, permission `metrics:read`); mounted only when `ENABLE_METRICS` is true. | 200 | 401, 403 |
-| `GET` | `/ws/health` | WebSocket service statistics; see [Fixed responses](#fixed-responses). | 200 | none |
+| `GET` | `/ws/health` | WebSocket service statistics and dynamic UTC response timestamp. | 200 | none |
 
 ## Auth
 
@@ -140,7 +140,7 @@ Behaviour and the rows deleted are in [authentication and tenancy](04-authentica
 
 ## Research projects
 
-Mounted at `/api/v1/research`. Every route except `/projects/{project_id}/refine` resolves `get_tenant_context`, so the token needs an `organization_id` claim (otherwise `403`). `refine` depends only on `get_current_token`.
+Mounted at `/api/v1/research`. Every route resolves `get_tenant_context`, so the token needs an `organization_id` claim (otherwise `403`).
 
 | Method | Path | Purpose | Success status | Notable errors |
 |---|---|---|---|---|
@@ -150,7 +150,7 @@ Mounted at `/api/v1/research`. Every route except `/projects/{project_id}/refine
 | `GET` | `/projects/{project_id}` | Return one project, refreshing its status from the in-process execution record. | 200 | 404 |
 | `GET` | `/projects/{project_id}/progress` | Return a `ResearchProgress`. | 200 | 404 |
 | `POST` | `/projects/{project_id}/cancel` | Mark the project cancelled and cancel an in-flight execution when one exists. | 204 | 404 |
-| `POST` | `/projects/{project_id}/refine` | Not wired; returns 501. | 501 | 501 for any valid token |
+| `POST` | `/projects/{project_id}/refine` | Persist a refined `ResearchScope` on the project (merging explicitly supplied fields into any stored scope and committing before responding). Rejected with `409` when the project is in progress or has an active non-terminal run. | 200 | 404 project missing or outside caller tenant/user, 409 `PROJECT_RUN_ACTIVE`, 422 |
 | `GET` | `/projects/{project_id}/results` | Return legacy persisted `research_results` rows, the latest durable `research_report` artifact for a linked run (surviving API restarts), or in-process execution results. | 200 | 404 when the project is missing or has no results yet |
 
 `project_id` is a UUID.
@@ -189,6 +189,7 @@ By default (`auto_start=false`, `start=false`, `workflow_id=null`, `authority_re
 | `languages` | list of strings | `["en"]` |
 | `geographic_scope` | list of strings | empty |
 | `max_sources` | integer | 50; 1 to 1000 |
+| `parameters` | object | empty |
 
 **`ResearchProject` response.**
 
@@ -199,7 +200,7 @@ By default (`auto_start=false`, `start=false`, `workflow_id=null`, `authority_re
 | `query` | `ResearchQuery` | |
 | `user_id` | string | |
 | `status` | enum | `pending`, `planning`, `in_progress`, `completed`, `failed`, `cancelled`; a stored draft is reported as `pending` |
-| `scope` | `ResearchScope` or null | returned by create; null on reads |
+| `scope` | `ResearchScope` or null | hydrated from persisted project metadata when set |
 | `plan` | object or null | |
 | `created_at`, `updated_at` | datetime | |
 | `started_at`, `completed_at` | datetime or null | |
@@ -469,8 +470,6 @@ The failed-login lockout is a separate counter described in [authentication and 
 These routes return values that do not come from live computation.
 
 - `GET /api/v1/query/routing/strategies` returns a literal description of five strategies (`speed_first`, `cost_efficient`, `quality_focused`, `balanced`, `adaptive`) and `default_strategy` `balanced`.
-- `GET /ws/health` returns `websocket_manager.get_stats()` plus the current UTC `timestamp` (see [durable runs and events](08-durable-runs-and-events.md#project-progress-websockets)).
-- `POST /api/v1/research/projects/{project_id}/refine` always returns `501`.
 - `POST /api/v1/masr/feedback` acknowledges a known routing id with `status: accepted`, `learning_updated: false`, `recorded: false` and `eligible: false`; the feedback values are discarded. An unknown routing id returns `400` `INVALID_FEEDBACK`.
 
 ## Source map
