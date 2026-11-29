@@ -21,6 +21,7 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -61,6 +62,9 @@ class DocumentCritique(Base):
         DateTime(timezone=True), nullable=False
     )
     reserved_units: Mapped[int] = mapped_column(Integer, nullable=False)
+    captured_deletion_generation: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     # The usage_ledger row this run was admitted under, released if it never starts.
     ledger_id: Mapped[uuid.UUID | None] = mapped_column(UUID(), nullable=True)
     # The similarity check this run read; cleared if that check is later deleted.
@@ -132,6 +136,8 @@ class CritiqueFinding(Base):
             _in("match_kind", MATCH_KINDS), name="ck_critique_findings_match_kind"
         ),
         Index("ix_critique_findings_critique", "critique_id"),
+        # Lets a revision item's composite foreign key pin a finding to its critique.
+        UniqueConstraint("critique_id", "id", name="uq_critique_findings_critique_id"),
     )
 
 

@@ -13,7 +13,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import UTC, date, datetime
 from typing import Any
 
 from sqlalchemy import select, text
@@ -26,6 +26,7 @@ from src.core.config import settings
 from src.core.memory_encryption import document_cipher
 from src.core.untrusted_text import sanitize_model_field, strip_invisible
 from src.middleware.tenant_context import set_postgres_tenant_context
+from src.models.db.similarity_check import SIMILARITY_CHECKS
 from src.models.db.uploaded_document import UploadedDocument
 from src.models.db.user import User
 from src.repositories.similarity_repository import (
@@ -36,7 +37,13 @@ from src.repositories.similarity_repository import (
 )
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 from src.services import scholarly_retrieval
-from src.services.document_jobs import JobLimits, Outcome, SessionFactory
+from src.services.document_fence import is_fence_intact
+from src.services.document_jobs import (
+    DependentPersist,
+    JobLimits,
+    Outcome,
+    SessionFactory,
+)
 from src.services.scholarly_retrieval import (
     EgressEvent,
     RealTime,
@@ -464,6 +471,15 @@ class _Run:
             # Switched off after the check was admitted: nothing leaves the server.
             rows["openalex"]["failures"] = {"open_sources_disabled": 1}
             return _Retrieved(rows)
+        if not await is_fence_intact(
+            self._session_factory,
+            document_id=self._job.document_id,
+            organization_id=self._job.organization_id,
+            user_id=self._job.user_id,
+            table=SIMILARITY_CHECKS,
+            job_id=self._job.check_id,
+        ):
+            raise asyncio.CancelledError("document deletion fence invalidated")
         retrieved = await self._retrieve(
             body,
             budget=RetrievalBudget(deadline_s=RETRIEVAL_DEADLINE_S),
@@ -567,20 +583,39 @@ def _searched(origin: str, row: dict[str, Any], options: dict[str, Any]) -> bool
     return bool(row["candidates"] or row["skipped_budget"])
 
 
+def dependent_documents(result: RunResult) -> tuple[uuid.UUID, ...]:
+    """Comparison/own-upload document ids referenced by ``result`` matches."""
+    return tuple(
+        sorted({m.source_document_id for m in result.matches if m.source_document_id})
+    )
+
+
 def make_persist(
     *, check_id: uuid.UUID, organization_id: uuid.UUID, user_id: uuid.UUID
-) -> Callable[[AsyncSession, RunResult], Awaitable[Outcome]]:
-    async def persist(session: AsyncSession, result: RunResult) -> Outcome:
+) -> DependentPersist[RunResult]:
+    async def persist(
+        session: AsyncSession,
+        result: RunResult,
+        *,
+        live_dependents: set[uuid.UUID] | None = None,
+    ) -> Outcome:
         wanted = {m.source_document_id for m in result.matches if m.source_document_id}
-        live = set(
-            (
+        if live_dependents is not None:
+            live = live_dependents
+        elif wanted:
+            now = datetime.now(UTC)
+            live = set(
                 await session.scalars(
-                    select(UploadedDocument.id).where(UploadedDocument.id.in_(wanted))
+                    select(UploadedDocument.id).where(
+                        UploadedDocument.id.in_(wanted),
+                        UploadedDocument.organization_id == organization_id,
+                        UploadedDocument.user_id == user_id,
+                        UploadedDocument.expires_at > now,
+                    )
                 )
             )
-            if wanted
-            else ()
-        )
+        else:
+            live = set()
         gone = wanted - live
         kept = [m for m in result.matches if m.source_document_id not in gone]
         coverage, status = result.coverage, result.status

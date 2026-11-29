@@ -92,6 +92,7 @@ def require_document_key(config: Settings) -> None:
     if (
         config.DOCUMENT_UPLOADS_ENABLED
         or config.DOCUMENT_CRITIQUE_ENABLED
+        or config.DOCUMENT_REVISION_ENABLED
         or config.SIMILARITY_CHECKS_ENABLED
     ):
         key = config.DOCUMENT_ENCRYPTION_KEY.strip()

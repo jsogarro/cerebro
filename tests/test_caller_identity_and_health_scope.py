@@ -202,6 +202,80 @@ async def test_gdpr_erase_does_not_claim_memory_purged_when_none_attached(
 
 
 @pytest.mark.asyncio
+async def test_gdpr_erasure_keeps_db_commit_when_memory_purge_fails() -> None:
+    import json
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from fastapi.responses import JSONResponse
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    from src.api.routes import users
+    from src.models.db.generated_report import GeneratedReport
+    from src.models.db.research_project import ResearchProject
+    from src.models.db.research_result import ResearchResult
+    from src.models.db.similarity_check import EgressEvent
+    from src.models.db.uploaded_document import UploadedDocument, UsageLedger
+    from src.models.db.user import User
+    from src.models.db.workflow_checkpoint import WorkflowCheckpoint
+
+    class _Jwt:
+        async def revoke_all_user_tokens(self, user_id: str) -> int:
+            return 1
+
+    class _FailingMemory:
+        async def purge_user_data(self, user_id: str) -> dict[str, int]:
+            raise RuntimeError("redis down")
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        for model in (
+            User,
+            ResearchProject,
+            GeneratedReport,
+            ResearchResult,
+            WorkflowCheckpoint,
+            UploadedDocument,
+            UsageLedger,
+            EgressEvent,
+        ):
+            await conn.run_sync(model.__table__.create)
+    user_id = uuid4()
+    async with AsyncSession(engine) as session:
+        session.add(
+            User(
+                id=user_id,
+                email="failmem@example.com",
+                username="failmem",
+                hashed_password="x",
+            )
+        )
+        await session.commit()
+    async with AsyncSession(engine) as session:
+        response = await users.delete_user_gdpr(
+            user_id,
+            db=session,
+            memory_system=_FailingMemory(),  # type: ignore[arg-type]
+            audit_logger=None,
+            current_user=SimpleNamespace(id=user_id, is_superuser=False),  # type: ignore[arg-type]
+            jwt_service=_Jwt(),  # type: ignore[arg-type]
+        )
+    async with AsyncSession(engine) as session:
+        assert await session.get(User, user_id) is None
+    await engine.dispose()
+
+    assert isinstance(response, JSONResponse)
+    assert response.status_code == 503
+    body = json.loads(bytes(response.body))
+    assert body["erasure_status"] == "incomplete"
+    assert body["deleted"]["users"] == 1
+    assert body["memory_purged"] is False
+    assert body["failed_stores"] == {"memory": "erasure_failed"}
+    assert body["deleted"]["memory"] is None
+    assert body["not_erased"]["memory"].startswith("incomplete:")
+
+
+@pytest.mark.asyncio
 async def test_system_health_label_ignores_other_tenants_failures() -> None:
     service = AgentExecutionService()
     failed = AgentExecutionResponse.model_construct(

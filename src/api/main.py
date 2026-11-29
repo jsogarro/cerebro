@@ -55,6 +55,7 @@ from src.api.routes import (
     query_api,
     reports,
     research,
+    revisions,
     run_evidence,
     run_stream,
     runs,
@@ -83,6 +84,7 @@ from src.security.security_headers import SecurityHeadersMiddleware
 from src.services.critique_service import CRITIQUE_PER_WORKER_CONCURRENCY
 from src.services.document_ingestion import require_document_key, run_purge_loop
 from src.services.document_jobs import cancel_all
+from src.services.revision_service import REVISION_PER_WORKER_CONCURRENCY
 from src.services.similarity_service import SIMILARITY_PER_WORKER_CONCURRENCY
 
 logger = get_logger()
@@ -542,6 +544,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         app.state.critique_semaphore = asyncio.Semaphore(
             CRITIQUE_PER_WORKER_CONCURRENCY
         )
+        app.state.revision_semaphore = asyncio.Semaphore(
+            REVISION_PER_WORKER_CONCURRENCY
+        )
         app.state.similarity_semaphore = asyncio.Semaphore(
             SIMILARITY_PER_WORKER_CONCURRENCY
         )
@@ -798,6 +803,7 @@ app.include_router(reports.router, prefix="/api/v1", tags=["reports"])
 app.include_router(workflows.router, prefix="/api/v1", tags=["workflows"])
 app.include_router(documents.router, prefix="/api/v1")
 app.include_router(critiques.router, prefix="/api/v1")
+app.include_router(revisions.router, prefix="/api/v1")
 app.include_router(similarity_checks.router, prefix="/api/v1")
 app.include_router(grammar.router, prefix="/api/v1")
 # Agent Framework APIs (Research-Informed)

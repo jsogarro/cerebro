@@ -32,6 +32,7 @@ from src.models.db.similarity_check import (
 from src.models.db.uploaded_document import UploadedDocument
 from src.repositories.tenant_scope import normalize_organization_id, scope_to_owner
 from src.repositories.uploaded_document_repository import UndecryptableDocumentError
+from src.services.document_fence import lock_documents
 from src.services.document_jobs import flip_if_stale, is_stale, stale_cutoff
 
 # Retrieval's 180 s, matching's 120 s, paraphrase's 120 s and a 120 s margin, so the
@@ -88,6 +89,7 @@ class NewCheck:
     ledger_id: uuid.UUID | None = None
     open_sources_ledger_id: uuid.UUID | None = None
     document_text_sha256: str | None = None
+    captured_deletion_generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -207,6 +209,7 @@ class SimilarityRepository:
             open_sources_ledger_id=new.open_sources_ledger_id,
             coverage={},
             policy_versions=new.policy_versions,
+            captured_deletion_generation=new.captured_deletion_generation,
             created_at=datetime.now(UTC),
         )
         self._session.add(row)
@@ -471,6 +474,19 @@ class SimilarityRepository:
     async def delete(
         self, check_id: uuid.UUID, *, organization_id: uuid.UUID, user_id: uuid.UUID
     ) -> bool:
+        document_id = await self._session.scalar(
+            self._owned(
+                select(SimilarityCheck.document_id).where(
+                    SimilarityCheck.id == check_id
+                ),
+                SimilarityCheck,
+                organization_id,
+                user_id,
+            )
+        )
+        if document_id is None:
+            return False
+        await lock_documents(self._session, [document_id])
         row = (
             await self._session.execute(
                 self._owned(

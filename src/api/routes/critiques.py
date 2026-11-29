@@ -47,6 +47,7 @@ from src.repositories.uploaded_document_repository import (
     UploadedDocumentRepository,
 )
 from src.services import critique_service as service
+from src.services import revision_service
 from src.services.document_jobs import (
     MODEL_ADMIT_LOCK,
     MODEL_JOB_KINDS,
@@ -157,7 +158,15 @@ def _error(code: int, name: str, details: Any = None) -> HTTPException:
     detail: dict[str, Any] = {"code": name}
     if details is not None:
         detail["details"] = details
-    return HTTPException(status_code=code, detail=detail)
+    return HTTPException(
+        status_code=code, detail=detail, headers={"Cache-Control": NO_STORE}
+    )
+
+
+def _missing() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND, headers={"Cache-Control": NO_STORE}
+    )
 
 
 async def _enabled(
@@ -165,7 +174,7 @@ async def _enabled(
 ) -> None:
     """Runs after authentication and before the body is parsed, so a dark feature is a 404."""
     if not settings.DOCUMENT_CRITIQUE_ENABLED:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        raise _missing()
     response.headers["Cache-Control"] = NO_STORE
 
 
@@ -196,7 +205,7 @@ async def _owned_document(
         document_id, organization_id=ids.organization_id, user_id=ids.user_id
     )
     if document is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        raise _missing()
     return document
 
 
@@ -235,6 +244,7 @@ async def critique_config(
             {"version": c.version, "sha256": c.sha256, "text": c.text}
             for c in service.CONSENTS
         ],
+        "revision": revision_service.consent_summary(),
     }
 
 
@@ -316,13 +326,14 @@ async def start_critique(
                 consent_text_version=consent.version,
                 consent_text_sha256=consent.sha256,
                 reserved_units=units,
+                captured_deletion_generation=document.deletion_generation,
                 ledger_id=ledger_id,
                 similarity_check_id=check_id,
             )
         except IntegrityError:
             # The check (or the document) was deleted after validation; the ledger row
             # rolls back with this request, so nothing is reserved.
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND) from None
+            raise _missing() from None
         critique_id, created_at = row.id, row.created_at
 
         def schedule() -> None:
@@ -331,6 +342,8 @@ async def start_critique(
                     table=DOCUMENT_CRITIQUES,
                     job_id=critique_id,
                     organization_id=ids.organization_id,
+                    document_id=document_id,
+                    user_id=ids.user_id,
                     created_at=created_at,
                     deadline_s=CRITIQUE_DEADLINE_S,
                     session_factory=session_factory,
@@ -342,6 +355,7 @@ async def start_critique(
                         user_id=ids.user_id,
                         model=model,
                         similarity_check_id=check_id,
+                        critique_id=critique_id,
                     ),
                     persist=service.make_persist(
                         critique_id=critique_id,
@@ -404,7 +418,7 @@ async def _completed_check(
         limit=1,
     )
     if check is None or check.document_id != document.id:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        raise _missing()
     if check.status not in ("succeeded", "partial"):
         raise _error(status.HTTP_409_CONFLICT, "similarity_check_not_complete")
     if (
@@ -424,7 +438,7 @@ async def _owned_critique(
         critique_id, organization_id=ids.organization_id, user_id=ids.user_id
     )
     if view is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        raise _missing()
     return view, await _owned_document(session, view.document_id, ids)
 
 
@@ -491,7 +505,7 @@ async def delete_critique(
     if not await _repository(session).delete(
         critique_id, organization_id=ids.organization_id, user_id=ids.user_id
     ):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        raise _missing()
     await session.commit()
     # Stop the model call too; its quota stays spent.
     # ponytail: a delete and re-create that lands on another worker briefly frees an org
@@ -501,6 +515,10 @@ async def delete_critique(
         task
         for task in request.app.state.document_jobs
         if task.get_name() == f"critique:{critique_id}"
+        # The critique's revisions go with it, so their model calls stop too.
+        or task.get_name().startswith(f"revision:{critique_id}:")
     }
     await cancel_all(running)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+    return Response(
+        status_code=status.HTTP_204_NO_CONTENT, headers={"Cache-Control": NO_STORE}
+    )

@@ -982,3 +982,98 @@ async def seed_user(factory: async_sessionmaker[AsyncSession]) -> None:
             )
         )
         await session.commit()
+
+
+async def test_make_persist_reuses_live_dependents_without_requerying(
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from src.models.db.similarity_check import SIMILARITY_CHECKS
+    from src.models.db.uploaded_document import UploadedDocument
+    from src.repositories.similarity_repository import MatchRecord
+    from src.services.document_jobs import run_job
+
+    target = await make_document(factory)
+    kept = await make_document(factory, text=other_text("kk"), filename="kept.txt")
+    gone = await make_document(factory, text=other_text("gg"), filename="gone.txt")
+
+    async with factory() as session:
+        row = await SimilarityRepository(session, document_cipher()).create(
+            NewCheck(
+                target,
+                ORG_A,
+                USER_A,
+                {"comparison_document_ids": [str(kept), str(gone)]},
+                service.policy_versions(),
+                captured_deletion_generation=0,
+            )
+        )
+        await session.commit()
+        check_id, created = row.id, row.created_at
+
+    def _match(doc_id: uuid.UUID, title: str) -> MatchRecord:
+        return MatchRecord(
+            kind="verbatim",
+            attribution="unattributed",
+            from_user_upload=True,
+            doc_start=0,
+            doc_end=20,
+            tokens=4,
+            source_origin="comparison",
+            source_document_id=doc_id,
+            source_id=str(doc_id),
+            source_title=title,
+            source_year=None,
+            source_licence={},
+            source_text_kind="full_text",
+            src_start=0,
+            src_end=20,
+            source_excerpt="excerpt",
+        )
+
+    async def work() -> service.RunResult:
+        # Delete `gone` before _finish locks dependents.
+        async with factory() as session:
+            doc = await session.get(UploadedDocument, gone)
+            assert doc is not None
+            await session.delete(doc)
+            await session.commit()
+        return service.RunResult(
+            matches=[_match(kept, "kept.txt"), _match(gone, "gone.txt")],
+            coverage={"unavailable_sources": 0, "partial_reasons": []},
+            status="succeeded",
+        )
+
+    seen_live: list[set[uuid.UUID] | None] = []
+    inner_persist = service.make_persist(
+        check_id=check_id, organization_id=ORG_A, user_id=USER_A
+    )
+
+    async def spy_persist(
+        session: AsyncSession,
+        result: service.RunResult,
+        *,
+        live_dependents: set[uuid.UUID] | None = None,
+    ) -> Any:
+        seen_live.append(live_dependents)
+        return await inner_persist(session, result, live_dependents=live_dependents)
+
+    await run_job(
+        table=SIMILARITY_CHECKS,
+        job_id=check_id,
+        organization_id=ORG_A,
+        document_id=target,
+        user_id=USER_A,
+        dependent_document_ids=service.dependent_documents,
+        created_at=created,
+        deadline_s=SIMILARITY_DEADLINE_S,
+        session_factory=factory,
+        semaphore=asyncio.Semaphore(1),
+        work=work,
+        persist=spy_persist,
+    )
+
+    assert seen_live == [{kept}]
+    view = await read_check(factory, check_id)
+    assert [m.source_title for m in view.matches] == ["kept.txt"]
+    assert view.status == "partial"
+    assert "source_unavailable" in view.coverage["partial_reasons"]

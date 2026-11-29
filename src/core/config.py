@@ -114,6 +114,8 @@ class Settings(BaseSettings):
     # Critique of an uploaded document. It sends the text to a third-party model, so
     # it stays dark until the owner records the date the provider's terms were checked.
     DOCUMENT_CRITIQUE_ENABLED: bool = False
+    # Proposed revisions of a finished critique send windows of the text to the same provider.
+    DOCUMENT_REVISION_ENABLED: bool = False
     PROVIDER_TERMS_VERIFIED_ON: str = ""
     # Self-hosted LanguageTool HTTP endpoint (empty string keeps grammar routes dark).
     GRAMMAR_CHECK_URL: str = ""

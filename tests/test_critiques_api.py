@@ -751,7 +751,7 @@ async def test_no_critique_route_accepts_text_in_its_body() -> None:
     }
     bodies = 0
     for path, methods in schema["paths"].items():
-        if "critique" not in path:
+        if "critique" not in path or "/revisions" in path:
             continue
         for operation in methods.values():
             content = operation.get("requestBody", {}).get("content", {})
@@ -821,6 +821,15 @@ async def test_every_read_is_marked_not_cacheable(
     ):
         response = await client.get(url)
         assert response.headers["cache-control"] == "no-store", url
+    missing = await client.get(f"/api/v1/critiques/{uuid.uuid4()}")
+    assert missing.status_code == 404
+    assert missing.headers["cache-control"] == "no-store"
+    mismatch = await start(client, document_id, model_id="wrong")
+    assert mismatch.status_code == 409
+    assert mismatch.headers["cache-control"] == "no-store"
+    deleted = await client.delete(f"/api/v1/critiques/{critique_id}")
+    assert deleted.status_code == 204
+    assert deleted.headers["cache-control"] == "no-store"
 
 
 async def test_the_list_carries_summaries_without_a_findings_field(

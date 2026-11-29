@@ -63,6 +63,9 @@ class UploadedDocument(Base):
     expires_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
+    deletion_generation: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -73,6 +76,10 @@ class UploadedDocument(Base):
             name="ck_uploaded_documents_media_type",
         ),
         CheckConstraint("char_count > 0", name="ck_uploaded_documents_char_count"),
+        CheckConstraint(
+            "deletion_generation >= 0",
+            name="ck_uploaded_documents_deletion_generation",
+        ),
         Index(
             "ix_uploaded_documents_owner_created",
             "organization_id",

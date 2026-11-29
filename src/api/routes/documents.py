@@ -35,6 +35,7 @@ from src.services.document_ingestion import (
     extract_upload,
     store_document,
 )
+from src.services.document_jobs import cancel_all
 
 router = APIRouter(prefix="/documents", tags=["documents"])
 
@@ -239,14 +240,25 @@ async def get_document(
 @router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_document(
     document_id: uuid.UUID,
+    request: Request,
     session: AsyncSession = SessionDep,
     tenant: TenantContext = Depends(get_tenant_context),
 ) -> Response:
     ids = owner_ids(tenant)
-    deleted = await UploadedDocumentRepository(session, None).delete(
+    deleted, names = await UploadedDocumentRepository(
+        session, None
+    ).delete_with_job_prefixes(
         document_id, organization_id=ids.organization_id, user_id=ids.user_id
     )
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
     await session.commit()
+    # Stop the model calls too; their quota stays spent. Only this worker's tasks are
+    # visible here, as for the other deletes.
+    running = {
+        task
+        for task in getattr(request.app.state, "document_jobs", ())
+        if task.get_name().startswith(names)
+    }
+    await cancel_all(running)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

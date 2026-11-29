@@ -17,9 +17,8 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import cache
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
-from langchain_core.exceptions import OutputParserException
 from langchain_core.output_parsers import PydanticOutputParser
 from pydantic import BaseModel, ValidationError
 from structlog import get_logger
@@ -258,7 +257,7 @@ def template_sha256(role: Role, reuse: bool = False) -> str:
     return hashlib.sha256(template.encode()).hexdigest()
 
 
-def _classify_finish(reason: str) -> tuple[str, str | None] | None:
+def classify_finish(reason: str) -> tuple[str, str | None] | None:
     """Return a terminal (status, error_type), or None when the reply may be parsed."""
     if reason == "STOP":
         return None
@@ -272,7 +271,7 @@ def _classify_finish(reason: str) -> tuple[str, str | None] | None:
     )
 
 
-def _unfence(text: str) -> str:
+def unfence(text: str) -> str:
     """Strip one surrounding ``` fence (with an optional json tag); linear, no regex."""
     body = text.strip()
     if len(body) >= 6 and body.startswith("```") and body.endswith("```"):
@@ -281,21 +280,21 @@ def _unfence(text: str) -> str:
     return body
 
 
-def _parse(text: str) -> RoleOutput | Literal["truncated"] | None:
+def parse_json_reply(text: str, schema: type[_M]) -> _M | Literal["truncated"] | None:
     """Parsed output; ``"truncated"`` when well-formed JSON lacks ``complete``; None to retry."""
-    body = _unfence(text)
     try:
-        raw = json.loads(body)
+        raw = json.loads(unfence(text))
     except (ValueError, RecursionError):
         return None
     if isinstance(raw, dict) and raw.get("complete") is not True:
         return "truncated"
     try:
-        return _PARSER.parse(body)
-    except (OutputParserException, ValidationError):
+        return schema.model_validate(raw)
+    except ValidationError:
         return None
 
 
+_M = TypeVar("_M", bound=BaseModel)
 _Span = tuple[str, int, int, int, str]
 
 
@@ -485,9 +484,9 @@ async def _run_role(
             tokens_in = (tokens_in or 0) + reply.input_tokens
         if reply.output_tokens is not None:
             tokens_out = (tokens_out or 0) + reply.output_tokens
-        if terminal := _classify_finish(finish):
+        if terminal := classify_finish(finish):
             return result(terminal[0], error_type=terminal[1])
-        parsed = _parse(reply.text)
+        parsed = parse_json_reply(reply.text, RoleOutput)
         if parsed == "truncated":
             return result("truncated")
         if parsed is not None:

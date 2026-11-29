@@ -30,6 +30,11 @@ from src.repositories.tenant_scope import (
     normalize_organization_id,
     scope_to_owner,
 )
+from src.services.document_fence import (
+    AsyncHook,
+    fence_and_delete_documents,
+    fence_and_delete_documents_with_prefixes,
+)
 
 MAX_LIST = 50
 _BODY_COLUMNS = (defer(UploadedDocument.text_enc), defer(UploadedDocument.pages))
@@ -50,6 +55,7 @@ class DocumentMeta:
     text_sha256: str
     expires_at: datetime
     created_at: datetime
+    deletion_generation: int = 0
 
 
 class UndecryptableDocumentError(ValueError):
@@ -94,6 +100,7 @@ class UploadedDocumentRepository:
             text_sha256=row.text_sha256,
             expires_at=row.expires_at,
             created_at=row.created_at,
+            deletion_generation=row.deletion_generation,
         )
 
     async def create(
@@ -200,24 +207,77 @@ class UploadedDocumentRepository:
                 continue
         return metas
 
-    async def delete(
-        self, document_id: uuid.UUID, *, organization_id: uuid.UUID, user_id: uuid.UUID
-    ) -> bool:
-        row = await self._get(document_id, organization_id, user_id)
-        if row is None:
-            return False
-        await self._session.delete(row)
-        await self._session.flush()
-        return True
+    async def delete_with_job_prefixes(
+        self,
+        document_id: uuid.UUID,
+        *,
+        organization_id: uuid.UUID,
+        user_id: uuid.UUID,
+        on_fenced: AsyncHook | None = None,
+    ) -> tuple[bool, tuple[str, ...]]:
+        row_id = (
+            await self._session.execute(
+                self._owned(
+                    select(UploadedDocument.id)
+                    .where(
+                        UploadedDocument.id == document_id,
+                        UploadedDocument.expires_at > datetime.now(UTC),
+                    )
+                    .with_for_update(),
+                    organization_id,
+                    user_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if row_id is None:
+            return False, ()
+        deleted, prefixes = await fence_and_delete_documents_with_prefixes(
+            self._session,
+            [row_id],
+            cascade_only=False,
+            on_fenced=on_fenced,
+        )
+        return deleted > 0, prefixes
 
-    async def purge_expired(self, now: datetime) -> int:
-        """Delete every expired document across all owners.
+    async def delete(
+        self,
+        document_id: uuid.UUID,
+        *,
+        organization_id: uuid.UUID,
+        user_id: uuid.UUID,
+        on_fenced: AsyncHook | None = None,
+    ) -> bool:
+        deleted, _ = await self.delete_with_job_prefixes(
+            document_id,
+            organization_id=organization_id,
+            user_id=user_id,
+            on_fenced=on_fenced,
+        )
+        return deleted
+
+    async def purge_expired(
+        self, now: datetime, *, on_fenced: AsyncHook | None = None
+    ) -> int:
+        """Delete every expired document across all owners using the deletion-fence protocol.
 
         On Postgres only the maintenance role's policies admit this, and only
         for expired rows.
         """
-        result = await self._session.execute(
-            delete(UploadedDocument).where(UploadedDocument.expires_at <= now)
+        expired_ids = list(
+            (
+                await self._session.scalars(
+                    select(UploadedDocument.id)
+                    .where(UploadedDocument.expires_at <= now)
+                    .order_by(UploadedDocument.id)
+                    .with_for_update()
+                )
+            ).all()
+        )
+        purged = await fence_and_delete_documents(
+            self._session,
+            expired_ids,
+            cascade_only=(self._session.get_bind().dialect.name == "postgresql"),
+            on_fenced=on_fenced,
         )
         # Audit rows outlive their check but not the documents' retention window.
         await self._session.execute(
@@ -226,7 +286,7 @@ class UploadedDocumentRepository:
                 <= now - timedelta(days=settings.DOCUMENT_RETENTION_DAYS)
             )
         )
-        return result.rowcount  # type: ignore[attr-defined,no-any-return]
+        return purged
 
 
 class UsageLedgerRepository:

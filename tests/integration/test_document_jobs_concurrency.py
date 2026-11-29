@@ -14,6 +14,7 @@ from testcontainers.postgres import PostgresContainer
 
 from src.models.db.base import Base
 from src.models.db.document_critique import DOCUMENT_CRITIQUES, DocumentCritique
+from src.models.db.document_revision import DocumentRevision
 from src.models.db.uploaded_document import UploadedDocument, UsageLedger
 from src.models.db.user import User
 from src.repositories.critique_repository import active_model_jobs
@@ -399,3 +400,97 @@ async def test_two_runs_of_one_row_run_work_once(factory: Factory) -> None:
         )
     )
     assert calls == 1
+
+
+async def add_revision(
+    session: AsyncSession, critique_id: uuid.UUID, org: uuid.UUID, age_s: float = 0
+) -> None:
+    created = datetime.now(UTC) - timedelta(seconds=age_s)
+    session.add(
+        DocumentRevision(
+            critique_id=critique_id,
+            organization_id=org,
+            user_id=USERS[org],
+            status="running",
+            model_id="m",
+            temperature=0.2,
+            consent_text_version="v",
+            consent_text_sha256="0",
+            consent_recorded_at=created,
+            reserved_units=1,
+            counts={},
+            created_at=created,
+        )
+    )
+
+
+async def admit_revision(
+    factory: Factory, critique_id: uuid.UUID, limits: JobLimits, **kw: Any
+) -> bool:
+    """The revision route's sequence: admit under the shared lock, insert, commit."""
+    async with factory() as session:
+        try:
+            await admit(
+                session,
+                kind="revision",
+                organization_id=ORG,
+                user_id=USERS[ORG],
+                units=10,
+                limits=limits,
+                count_active=active_model_jobs,
+                lock=kw.pop("lock", MODEL_ADMIT_LOCK),
+                budget_kinds=MODEL_JOB_KINDS,
+            )
+        except QuotaExceeded:
+            await session.commit()
+            return False
+        await add_revision(session, critique_id, ORG)
+        await session.commit()
+        return True
+
+
+async def test_a_critique_and_a_revision_race_for_the_last_org_slot_and_one_wins(
+    factory: Factory,
+) -> None:
+    document = await document_for(factory, ORG)
+    limits = JobLimits(per_org_concurrent=2)
+    shared = {"lock": MODEL_ADMIT_LOCK, "budget_kinds": MODEL_JOB_KINDS}
+    assert await admit_critique(factory, document, limits, **shared)
+    async with factory() as session:
+        critique_id = (await session.execute(select(DocumentCritique.id))).scalar_one()
+    results = await asyncio.gather(
+        admit_critique(factory, document, limits, **shared),
+        admit_revision(factory, critique_id, limits),
+    )
+    assert results.count(True) == 1
+
+
+async def test_an_admitted_revision_counts_toward_the_next_critique_admission(
+    factory: Factory,
+) -> None:
+    document = await document_for(factory, ORG)
+    limits = JobLimits(per_org_concurrent=2)
+    assert await admit_critique(factory, document, limits)
+    async with factory() as session:
+        critique_id = (await session.execute(select(DocumentCritique.id))).scalar_one()
+    assert await admit_revision(factory, critique_id, limits)
+    assert not await admit_critique(factory, document, limits)
+
+
+async def test_a_revision_older_than_its_deadline_is_stale_and_a_1100_s_one_is_not(
+    factory: Factory,
+) -> None:
+    document = await document_for(factory, ORG)
+    async with factory() as session:
+        critique_id = await add_critique(session, document, ORG, status="succeeded")
+        await add_revision(session, critique_id, ORG, age_s=1_100)
+        await session.commit()
+        now = datetime.now(UTC)
+        assert await active_model_jobs(session, ORG, now) == 1
+        await session.execute(
+            DocumentRevision.__table__.update().values(
+                created_at=now - timedelta(seconds=1_400)
+            )
+        )
+        await session.commit()
+        assert await active_model_jobs(session, ORG, now) == 0
