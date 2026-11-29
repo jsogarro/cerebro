@@ -166,7 +166,8 @@ def _is_ephemeral_snapshot_path(raw: str) -> bool:
 def _check_snapshot_storage(docs: list[dict[str, Any]]) -> Iterable[str]:
     configmaps = _configmap_data(docs)
     for dep in (d for d in docs if d["kind"] == "Deployment"):
-        who = f"Deployment/{dep['metadata']['name']}"
+        dep_name = dep["metadata"]["name"]
+        who = f"Deployment/{dep_name}"
         spec = _pod_spec(dep)
         volumes = {v["name"]: v for v in spec.get("volumes", [])}
         for c in spec["containers"]:
@@ -182,8 +183,12 @@ def _check_snapshot_storage(docs: list[dict[str, Any]]) -> Iterable[str]:
                     val = env_item.get("value")
                     if val is not None:
                         snapshot_dir = val
+            # Stateless helper deployments (e.g. LanguageTool) do not store
+            # source snapshots; enforce PVC backing on the API workload and on
+            # any container that declares SOURCE_SNAPSHOT_DIR.
             if not snapshot_dir:
-                yield f"{who}: container {c['name']!r} is missing SOURCE_SNAPSHOT_DIR"
+                if dep_name == "research-api":
+                    yield f"{who}: container {c['name']!r} is missing SOURCE_SNAPSHOT_DIR"
                 continue
             if _is_ephemeral_snapshot_path(snapshot_dir):
                 yield f"{who}: SOURCE_SNAPSHOT_DIR {snapshot_dir!r} must be a non-ephemeral absolute path"

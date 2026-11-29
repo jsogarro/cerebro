@@ -81,6 +81,7 @@ services:
       - ADAPTIVE_ROUTING_ENABLED=${ADAPTIVE_ROUTING_ENABLED:-false}
       - MEMORY_INFORMED_ROUTING_ENABLED=${MEMORY_INFORMED_ROUTING_ENABLED:-false}
       - MCP_SERVER_ENABLED=${MCP_SERVER_ENABLED:-true}
+      - GRAMMAR_CHECK_URL=${GRAMMAR_CHECK_URL:-}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -92,6 +93,7 @@ services:
         condition: service_healthy
     networks:
       - research-network
+      - grammar-net
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8000/ready"]
@@ -240,9 +242,30 @@ services:
       retries: 12
       start_period: 10s
 
+  # Opt-in self-hosted LanguageTool grammar checker (no host ports, no internet egress)
+  languagetool:
+    image: erikvl87/languagetool:6.8@sha256:ef8fa12cbd485166c9ceeb7139d76d56d07707a624da6bb1fc1fbb5411750527
+    profiles:
+      - grammar
+    environment:
+      - Java_Xms=256m
+      - Java_Xmx=1g
+    networks:
+      - grammar-net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8010/v2/languages"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
 networks:
   research-network:
     driver: bridge
+  grammar-net:
+    driver: bridge
+    internal: true
 
 volumes:
   source_snapshots:

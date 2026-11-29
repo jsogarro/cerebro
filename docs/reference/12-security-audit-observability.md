@@ -157,7 +157,7 @@ All four probes are in the public-route allowlist.
 |---|---|
 | `GET /health` | `200` `{"status": "healthy", "service": "research-platform-api"}` |
 | `GET /live` | `200` `{"status": "alive"}` |
-| `GET /ready` | `200` `{"status": "ready", "service": ..., "checks": {"database": "ok", "redis": "ok", "audit_logger": "ok", "jwt_keys": "ok", "providers": "unknown"}}` when a `SELECT 1` on Postgres, a `PING` on Redis, a running audit-logger flush task and a loadable JWT key pair each succeed within 2 seconds. Otherwise `503` with `"status": "not_ready"` and `"unavailable"` for each failed check. `providers` is `unknown` or `unconfigured`, is never probed and never changes the status code. |
+| `GET /ready` | `200` `{"status": "ready", "service": ..., "checks": {"database": "ok", "redis": "ok", "audit_logger": "ok", "jwt_keys": "ok", "snapshot_store": "ok", "providers": "unknown", "grammar": "disabled"}}` when a `SELECT 1` on Postgres, a `PING` on Redis, a running audit-logger flush task, a loadable JWT key pair and the snapshot store each succeed within 2 seconds. Otherwise `503` with `"status": "not_ready"` and `"unavailable"` for each failed gating check. `providers` (observed breaker state) and `grammar` (`disabled` when `GRAMMAR_CHECK_URL` is blank, otherwise `ok` or `unavailable` from a bounded `/v2/languages` probe) are informational and never change the status code. |
 | `GET /ws/health` | `200` `{"status": "healthy", "websocket_stats": ..., "timestamp": ...}`. `websocket_stats` comes from the connection manager. `timestamp` is a fixed string, not the current time (see [durable runs and events](08-durable-runs-and-events.md#project-progress-websockets)). |
 
 ## Tracing

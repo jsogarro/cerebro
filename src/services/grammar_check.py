@@ -9,11 +9,13 @@ for the research paper loop.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import re
 import time
 from bisect import bisect_right
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -832,3 +834,195 @@ def apply_patches(
     if protected_span_texts(updated) != before_protected:
         return text, False
     return updated, True
+
+
+PATH_A_GRAMMAR_TIMEOUT_S = 15.0
+_MAX_SUMMARY_OUTPUTS = 32
+_SUMMARY_KEY_MAX_CHARS = 100
+_SUMMARY_KEY_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
+_logger = logging.getLogger(__name__)
+
+
+def _sanitize_summary_key(raw: str, used: set[str]) -> str:
+    """Bound and sanitize a plan output key before writing it to run events."""
+    cleaned, _ = sanitize_model_field(raw, _SUMMARY_KEY_MAX_CHARS)
+    safe = _SUMMARY_KEY_UNSAFE_RE.sub("_", cleaned).strip("_")
+    base = (safe or "output")[:_SUMMARY_KEY_MAX_CHARS]
+    candidate = base
+    suffix = 2
+    while candidate in used:
+        tag = f"_{suffix}"
+        candidate = f"{base[: _SUMMARY_KEY_MAX_CHARS - len(tag)]}{tag}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
+
+
+def _extract_plan_content_strings(
+    plan_output: Mapping[str, Any] | None,
+) -> list[tuple[str, str]]:
+    """Extract deterministic ``(output_key, text)`` pairs from plan outputs."""
+    if not isinstance(plan_output, Mapping):
+        return []
+    extracted: list[tuple[str, str]] = []
+    for key in sorted(plan_output, key=str):
+        value = plan_output[key]
+        if isinstance(value, str) and value.strip():
+            extracted.append((str(key), value))
+        elif isinstance(value, Mapping):
+            content = value.get("content")
+            if isinstance(content, str) and content.strip():
+                extracted.append((str(key), content))
+    return extracted
+
+
+def _summary_payload(
+    *,
+    status: Literal["checked", "not_checked", "disabled"],
+    reason: str | None = None,
+    engine_version: str | None = None,
+    checked_outputs: int = 0,
+    major: int = 0,
+    minor: int = 0,
+    by_output: dict[str, dict[str, int]] | None = None,
+    omitted_outputs: int = 0,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "status": status,
+        "reason": reason,
+        "engine": ENGINE_NAME,
+        "engine_version": engine_version,
+        "checked_outputs": checked_outputs,
+        "major": major,
+        "minor": minor,
+        "findings_count": major + minor,
+    }
+    if by_output is not None:
+        payload["by_output"] = by_output
+    if omitted_outputs > 0:
+        payload["omitted_outputs"] = omitted_outputs
+    return payload
+
+
+async def _summarize_plan_grammar_inner(
+    plan_output: Mapping[str, Any] | None,
+    *,
+    timeout_s: float,
+    language: str,
+) -> dict[str, Any]:
+    if not settings.GRAMMAR_CHECK_URL.strip():
+        return _summary_payload(status="disabled")
+
+    items = _extract_plan_content_strings(plan_output)
+    if not items:
+        return _summary_payload(status="checked", by_output={})
+
+    omitted_outputs = max(0, len(items) - _MAX_SUMMARY_OUTPUTS)
+    deadline = time.monotonic() + timeout_s
+    engine_version: str | None = None
+    major = 0
+    minor = 0
+    checked_outputs = 0
+    by_output: dict[str, dict[str, int]] = {}
+    used_keys: set[str] = set()
+
+    for key, text in items[:_MAX_SUMMARY_OUTPUTS]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _summary_payload(
+                status="not_checked",
+                reason="timeout",
+                engine_version=engine_version,
+                checked_outputs=checked_outputs,
+                major=major,
+                minor=minor,
+                omitted_outputs=omitted_outputs,
+            )
+        try:
+            # Enforce a true wall-clock ceiling; scalar httpx timeouts bound each
+            # phase independently and can stall longer on slow-drip responses.
+            result = await asyncio.wait_for(
+                check_text(
+                    text,
+                    annotate_markdown,
+                    language,
+                    timeout_s=remaining,
+                ),
+                timeout=remaining,
+            )
+        except (httpx.TimeoutException, TimeoutError):
+            return _summary_payload(
+                status="not_checked",
+                reason="timeout",
+                engine_version=engine_version,
+                checked_outputs=checked_outputs,
+                major=major,
+                minor=minor,
+                omitted_outputs=omitted_outputs,
+            )
+        except (httpx.HTTPError, httpx.InvalidURL, OSError, RuntimeError, ValueError):
+            return _summary_payload(
+                status="not_checked",
+                reason="unavailable",
+                engine_version=engine_version,
+                checked_outputs=checked_outputs,
+                major=major,
+                minor=minor,
+                omitted_outputs=omitted_outputs,
+            )
+
+        if result.status == "disabled":
+            return _summary_payload(status="disabled")
+        if result.status != "checked":
+            return _summary_payload(
+                status="not_checked",
+                reason=result.reason or "unavailable",
+                engine_version=engine_version or result.engine_version,
+                checked_outputs=checked_outputs,
+                major=major,
+                minor=minor,
+                omitted_outputs=omitted_outputs,
+            )
+
+        if result.engine_version is not None:
+            engine_version = result.engine_version
+        out_major = sum(1 for f in result.findings if f.severity == "major")
+        out_minor = len(result.findings) - out_major
+        major += out_major
+        minor += out_minor
+        checked_outputs += 1
+        by_output[_sanitize_summary_key(key, used_keys)] = {
+            "major": out_major,
+            "minor": out_minor,
+            "checked_chars": result.checked_chars,
+        }
+
+    return _summary_payload(
+        status="checked",
+        engine_version=engine_version,
+        checked_outputs=checked_outputs,
+        major=major,
+        minor=minor,
+        by_output=by_output,
+        omitted_outputs=omitted_outputs,
+    )
+
+
+async def summarize_plan_grammar(
+    plan_output: Mapping[str, Any] | None,
+    *,
+    timeout_s: float = PATH_A_GRAMMAR_TIMEOUT_S,
+    language: str = "en-US",
+) -> dict[str, Any]:
+    """Record-only grammar summary over Path A worker outputs; fails open."""
+    try:
+        return await _summarize_plan_grammar_inner(
+            plan_output,
+            timeout_s=timeout_s,
+            language=language,
+        )
+    except Exception:
+        # Advisory post-execution summary must never fail or trigger @retry on
+        # an already-succeeded workflow; asyncio.CancelledError still propagates.
+        _logger.warning("Path A grammar summary failed unexpectedly", exc_info=True)
+        return _summary_payload(status="not_checked", reason="unexpected_error")
