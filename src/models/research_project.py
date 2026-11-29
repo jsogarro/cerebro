@@ -73,6 +73,7 @@ class ResearchScope(BaseModel):
     languages: list[str] = Field(default_factory=lambda: ["en"])
     geographic_scope: list[str] = Field(default_factory=list)
     max_sources: int = Field(default=50, ge=1, le=1000)
+    parameters: dict[str, Any] = Field(default_factory=dict)
 
 
 class AgentTask(BaseModel):

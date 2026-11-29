@@ -7,6 +7,7 @@ real-time updates instead of polling the API.
 
 import asyncio
 import json
+import os
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -23,7 +24,7 @@ from structlog import get_logger
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 from websockets.legacy.client import WebSocketClientProtocol
 
-from src.cli.config import config
+from src.cli.config import API_KEY_DEPRECATION_ERROR, config
 from src.cli.formatters import (
     OutputFormatter,
     print_error,
@@ -89,6 +90,12 @@ class CLIWebSocketClient:
         Returns:
             True if connection successful, False otherwise
         """
+        if not self.token and (
+            config.api_key_configured or os.getenv("RESEARCH_API_KEY")
+        ):
+            print_error(API_KEY_DEPRECATION_ERROR)
+            return False
+
         try:
             ws_url = self._ws_url(endpoint)
             self._log(f"Connecting to {self._ws_url(endpoint, with_token=False)}")
@@ -311,15 +318,23 @@ class CLIWebSocketClient:
 
         except ConnectionClosed:
             if not self._shutdown and _retries_used < config.max_retries:
-                print_warning("Connection lost. Reconnecting...")
+                next_attempt = _retries_used + 1
+                print_warning(
+                    f"Connection lost. Reconnecting ({next_attempt}/{config.max_retries})..."
+                )
                 await asyncio.sleep(min(2**_retries_used, 10))
                 await self.disconnect()
                 self._shutdown = False
                 return await self.stream_progress(
-                    project_id, formatter, message_handler, _retries_used + 1
+                    project_id, formatter, message_handler, next_attempt
                 )
             if not self._shutdown:
-                print_error("Connection lost and retries exhausted.")
+                print_error(
+                    "Connection lost; streaming stopped after exhausting reconnect attempts."
+                    if config.max_retries > 0
+                    else "Connection lost; streaming stopped."
+                )
+            return False
 
         except KeyboardInterrupt:
             print_info("Stopped streaming")
@@ -329,6 +344,7 @@ class CLIWebSocketClient:
                 print_error(f"Streaming error: {e}")
             else:
                 print_error("Streaming error. Use --verbose for details.")
+            return False
 
         finally:
             await self.disconnect()
@@ -388,6 +404,11 @@ class CLIWebSocketClient:
                 except (ValueError, KeyError, TypeError) as e:
                     if self.verbose:
                         self._log(f"Error processing log message: {e}")
+
+        except ConnectionClosed:
+            if not self._shutdown:
+                print_warning("WebSocket connection closed; log streaming stopped.")
+            return False
 
         except KeyboardInterrupt:
             print_info("Stopped streaming logs")

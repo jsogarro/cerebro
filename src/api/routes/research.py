@@ -33,7 +33,6 @@ from src.api.services.workflow_launch_service import (
     WorkflowLaunchService,
     get_optional_workflow_launch_service,
 )
-from src.middleware.auth_middleware import get_current_token
 from src.middleware.tenant_context import TenantContext, get_tenant_context
 from src.models.db.research_project import ProjectStatus
 from src.models.db.session import SessionDep, scope_to_organization
@@ -47,6 +46,7 @@ from src.models.research_project import (
 )
 from src.qa.legacy_annotation import annotate_legacy_results
 from src.repositories.research_repository import ResearchRepository
+from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 
 logger = get_logger()
 router = APIRouter(prefix="/research")
@@ -89,6 +89,25 @@ def _to_research_status(status: ProjectStatus) -> ResearchStatus:
     return ResearchStatus(status.value)
 
 
+def _initial_project_metadata(
+    creation_mode: str, scope: ResearchScope | None
+) -> dict[str, Any]:
+    metadata: dict[str, Any] = {"creation_mode": creation_mode}
+    if scope is not None:
+        metadata["scope"] = scope.model_dump(mode="json")
+    return metadata
+
+
+def _persisted_scope(metadata: dict[str, Any]) -> ResearchScope | None:
+    raw = metadata.get("scope")
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return ResearchScope.model_validate(raw)
+    except ValueError:
+        return None
+
+
 def _db_project_to_response(
     db_project: Any,
     *,
@@ -103,12 +122,13 @@ def _db_project_to_response(
     metadata = dict(getattr(db_project, "project_metadata", None) or {})
     if replayed is not None:
         metadata["replayed"] = replayed
+    resolved_scope = scope if scope is not None else _persisted_scope(metadata)
     return ResearchProject(
         id=db_project.id,
         title=db_project.title,
         query=ResearchQuery(**query_data),
         user_id=str(db_project.user_id),
-        scope=scope,
+        scope=resolved_scope,
         status=_to_research_status(db_project.status),
         created_at=db_project.created_at,
         updated_at=db_project.updated_at,
@@ -330,7 +350,7 @@ async def create_research_project(
                 "organization_id": tenant_context.organization_id,
                 "domains": request.scope.domains if request.scope else [],
                 "status": ProjectStatus.DRAFT,
-                "project_metadata": {"creation_mode": "draft"},
+                "project_metadata": _initial_project_metadata("draft", request.scope),
             }
             if creation_key is not None:
                 create_kwargs["creation_idempotency_key"] = creation_key
@@ -390,7 +410,9 @@ async def create_research_project(
                 "organization_id": tenant_context.organization_id,
                 "domains": request.scope.domains if request.scope else [],
                 "status": ProjectStatus.DRAFT,
-                "project_metadata": {"creation_mode": "create_and_start"},
+                "project_metadata": _initial_project_metadata(
+                    "create_and_start", request.scope
+                ),
             }
             if creation_key is not None:
                 auth_create_kwargs["creation_idempotency_key"] = creation_key
@@ -548,7 +570,9 @@ async def create_research_project(
                 status=ProjectStatus.IN_PROGRESS,
                 creation_idempotency_key=creation_key,
                 creation_request_digest=creation_digest,
-                project_metadata={"creation_mode": "create_and_start"},
+                project_metadata=_initial_project_metadata(
+                    "create_and_start", request.scope
+                ),
             )
             project = _db_project_to_response(db_project, scope=request.scope)
             launch_result = await resolved_launch_service.launch(
@@ -985,19 +1009,122 @@ async def cancel_research_project(
     )
 
 
-@router.post("/projects/{project_id}/refine", dependencies=[Depends(get_current_token)])
+_ACTIVE_EXECUTION_STATUSES = frozenset(
+    {"created", "queued", "pending", "planning", "running", "in_progress", "cancelling"}
+)
+
+
+def _merge_research_scope(
+    existing: ResearchScope | None, incoming: ResearchScope
+) -> ResearchScope:
+    """Merge explicitly supplied fields from ``incoming`` over any stored scope."""
+    if existing is None:
+        return incoming
+    merged = existing.model_dump(mode="json")
+    updates = incoming.model_dump(mode="json", include=incoming.model_fields_set)
+    if "parameters" in updates and isinstance(merged.get("parameters"), dict):
+        updates["parameters"] = {**merged["parameters"], **updates["parameters"]}
+    merged.update(updates)
+    return ResearchScope.model_validate(merged)
+
+
+async def _project_has_active_run(
+    db_project: Any,
+    *,
+    project_id: UUID,
+    repo: ResearchRepository,
+    tenant_context: TenantContext,
+    execution_service: DirectExecutionService,
+) -> bool:
+    if db_project.status == ProjectStatus.IN_PROGRESS:
+        return True
+
+    resolved_exec = _resolved_execution_service(execution_service)
+    for execution in resolved_exec.active_executions.values():
+        if (
+            execution.project_id == str(project_id)
+            and str(getattr(execution, "status", "")).lower()
+            in _ACTIVE_EXECUTION_STATUSES
+        ):
+            return True
+
+    session = getattr(repo, "session", None)
+    if session is not None:
+        try:
+            UUID(tenant_context.organization_id)
+        except (ValueError, TypeError):
+            return False
+        project_meta = getattr(db_project, "project_metadata", None)
+        linked_run_id = (
+            project_meta.get("run_id") if isinstance(project_meta, dict) else None
+        )
+        return await RunLifecycleRepository(session).has_active_run_for_project(
+            str(project_id),
+            organization_id=tenant_context.organization_id,
+            run_id=linked_run_id if isinstance(linked_run_id, str) else None,
+            execution_id=getattr(db_project, "workflow_id", None),
+        )
+    return False
+
+
+@router.post("/projects/{project_id}/refine", response_model=ResearchProject)
 async def refine_research_scope(
     project_id: UUID,
     scope: ResearchScope,
+    repo: ResearchRepository = Depends(get_research_repo),
+    tenant_context: TenantContext = Depends(get_tenant_context),
+    execution_service: DirectExecutionService = _EXECUTION_SERVICE_DEPENDENCY,
 ) -> ResearchProject:
-    """Refine the scope of an existing research project."""
-    # TODO: Update project scope
-    # TODO: Adjust Temporal workflow
-
-    raise HTTPException(
-        status_code=http_status.HTTP_501_NOT_IMPLEMENTED,
-        detail="Scope refinement not yet implemented",
+    """Persist a refined research scope when no run is active for the project."""
+    db_project = await repo.get_for_user(
+        project_id,
+        user_id=tenant_context.user_id,
+        organization_id=tenant_context.organization_id,
     )
+    if not db_project:
+        raise HTTPException(
+            status_code=http_status.HTTP_404_NOT_FOUND,
+            detail=f"Research project {project_id} not found",
+        )
+
+    if await _project_has_active_run(
+        db_project,
+        project_id=project_id,
+        repo=repo,
+        tenant_context=tenant_context,
+        execution_service=execution_service,
+    ):
+        raise HTTPException(
+            status_code=http_status.HTTP_409_CONFLICT,
+            detail={
+                "code": "PROJECT_RUN_ACTIVE",
+                "message": "Cannot refine scope while a run is active for this project",
+            },
+        )
+
+    existing_metadata = dict(getattr(db_project, "project_metadata", None) or {})
+    merged_scope = _merge_research_scope(_persisted_scope(existing_metadata), scope)
+    db_project.project_metadata = {
+        **existing_metadata,
+        "scope": merged_scope.model_dump(mode="json"),
+    }
+    if "domains" in scope.model_fields_set:
+        db_project.domains = list(merged_scope.domains)
+
+    session = getattr(repo, "session", None)
+    if session is not None and hasattr(session, "flush"):
+        await session.flush()
+    await _safe_commit(repo)
+    if session is not None and hasattr(session, "refresh"):
+        await session.refresh(db_project)
+
+    logger.info(
+        "Refined research project scope",
+        project_id=str(project_id),
+        user_id=tenant_context.user_id,
+        organization_id=tenant_context.organization_id,
+    )
+    return _db_project_to_response(db_project, scope=merged_scope)
 
 
 @router.get("/projects/{project_id}/results")

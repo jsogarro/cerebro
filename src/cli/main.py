@@ -13,6 +13,7 @@ from src.cli import __version__
 from src.cli.commands.agents import agents_group
 from src.cli.commands.authority import authority_group
 from src.cli.commands.projects import projects_group
+from src.cli.commands.runs import runs_group
 from src.cli.commands.tokens import tokens_group
 from src.cli.config import config
 from src.cli.formatters import OutputFormatter
@@ -88,7 +89,7 @@ def config_command(
         # Show configuration
         if key:
             # Show specific key
-            if hasattr(cli_config, key):
+            if hasattr(cli_config, key) and key != "api_key_configured":
                 click.echo(f"{key}: {getattr(cli_config, key)}")
             else:
                 click.echo(f"Unknown configuration key: {key}")
@@ -104,7 +105,13 @@ def config_command(
             click.echo("Usage: research-cli config set <key> <value>")
             raise Exit(1)
 
-        if not hasattr(cli_config, key):
+        if key == "api_key":
+            click.echo(
+                "RESEARCH_API_KEY / api_key is no longer supported; set auth_token (RESEARCH_AUTH_TOKEN) instead."
+            )
+            raise Exit(1)
+
+        if not hasattr(cli_config, key) or key == "api_key_configured":
             click.echo(f"Unknown configuration key: {key}")
             raise Exit(1)
 
@@ -114,6 +121,8 @@ def config_command(
                 value_to_set = value.lower() in ["true", "1", "yes"]
             elif key in ["api_timeout", "max_retries"]:
                 value_to_set = int(value)
+                if key == "max_retries" and value_to_set < 0:
+                    raise ValueError("max_retries must be >= 0")
             else:
                 value_to_set = value
 
@@ -171,6 +180,7 @@ def health_check(ctx: Context) -> None:
 cli.add_command(agents_group)
 cli.add_command(authority_group)
 cli.add_command(projects_group)
+cli.add_command(runs_group)
 cli.add_command(tokens_group)
 
 

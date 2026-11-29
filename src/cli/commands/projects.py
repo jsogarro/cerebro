@@ -418,9 +418,7 @@ def get_results(ctx: Context, project_id: UUID, output: str | None) -> None:
                     )
                     print_success(f"Results saved to {output_path}")
                 else:
-                    import json
-
-                    click.echo(json.dumps(results, indent=2, default=str))
+                    click.echo(formatter.format_results(results))
 
             except APIError as e:
                 if e.status_code == 404:

@@ -368,6 +368,48 @@ class RunLifecycleRepository:
                 ordered.append(run_id)
         return ordered
 
+    async def has_active_run_for_project(
+        self,
+        project_id: str,
+        *,
+        organization_id: uuid.UUID | str,
+        run_id: str | None = None,
+        execution_id: str | None = None,
+    ) -> bool:
+        """Return True when any tenant-scoped run linked to ``project_id`` is non-terminal."""
+        normalized_org = normalize_organization_id(organization_id)
+        task_predicates = [AgentRunTask.input["project_id"].as_string() == project_id]
+        if execution_id:
+            task_predicates.append(AgentRunTask.task_key == execution_id)
+
+        linked_task_exists = scope_to_organization(
+            select(1)
+            .select_from(AgentRunTask)
+            .where(
+                AgentRunTask.run_id == AgentRun.run_id,
+                or_(*task_predicates),
+            ),
+            AgentRunTask.organization_id,
+            normalized_org,
+        ).exists()
+
+        run_match = (
+            or_(AgentRun.run_id == run_id, linked_task_exists)
+            if run_id
+            else linked_task_exists
+        )
+        query = scope_to_organization(
+            select(AgentRun.run_id)
+            .where(
+                AgentRun.status.in_(_ACTIVE_RUN_VALUES),
+                run_match,
+            )
+            .limit(1),
+            AgentRun.organization_id,
+            normalized_org,
+        )
+        return (await self.session.execute(query)).scalar_one_or_none() is not None
+
     async def get_attempts_for_run(
         self,
         run_id: str,
