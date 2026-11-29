@@ -13,17 +13,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 K8S_API_DEPLOYMENT = REPO_ROOT / "k8s" / "deployment-api.yaml"
 PROD_COMPOSE = REPO_ROOT / "docker-compose.production.yml"
 
-_K8S_SIZE_RE = re.compile(r"^[1-9]\d*(?:k|[MGTPE]|[KMGTPE]i)?$")
-_COMPOSE_SIZE_OPT_RE = re.compile(r"^size=[1-9]\d*[kmgKMG]?$")
-
-
-def _load_api_deployment() -> dict[str, Any]:
-    docs = [
-        doc
-        for doc in yaml.safe_load_all(K8S_API_DEPLOYMENT.read_text(encoding="utf-8"))
-        if doc
-    ]
-    return next(doc for doc in docs if doc.get("kind") == "Deployment")
+_K8S_SIZE_RE = re.compile(r"[1-9]\d*(?:k|[MGTPE]|[KMGTPE]i)?")
+_COMPOSE_SIZE_RE = re.compile(r"[1-9]\d*[kmgKMG]?")
 
 
 def _load_prod_compose() -> dict[str, Any]:
@@ -33,7 +24,9 @@ def _load_prod_compose() -> dict[str, Any]:
 
 
 def _api_pod_spec() -> dict[str, Any]:
-    return _load_api_deployment()["spec"]["template"]["spec"]
+    docs = yaml.safe_load_all(K8S_API_DEPLOYMENT.read_text(encoding="utf-8"))
+    deployment = next(d for d in docs if d and d.get("kind") == "Deployment")
+    return deployment["spec"]["template"]["spec"]
 
 
 def test_k8s_api_pod_security_context_is_hardened() -> None:
@@ -51,32 +44,24 @@ def test_k8s_api_container_security_context_is_hardened() -> None:
 
     assert any(c.get("name") == "api" for c in containers)
 
+    def eff(sc: dict[str, Any], key: str) -> Any:
+        return sc[key] if sc.get(key) is not None else pod_sc.get(key)
+
     for container in [*init_containers, *containers]:
         name = container.get("name")
         sc = container.get("securityContext") or {}
 
-        run_as_non_root = (
-            sc["runAsNonRoot"]
-            if sc.get("runAsNonRoot") is not None
-            else pod_sc.get("runAsNonRoot")
+        assert eff(sc, "runAsNonRoot") is True, (
+            f"{name}: effective runAsNonRoot must be True"
         )
-        assert run_as_non_root is True, f"{name}: effective runAsNonRoot must be True"
 
-        run_as_user = (
-            sc["runAsUser"]
-            if sc.get("runAsUser") is not None
-            else pod_sc.get("runAsUser")
-        )
+        run_as_user = eff(sc, "runAsUser")
         if run_as_user is not None:
             assert type(run_as_user) is int and run_as_user > 0, (
                 f"{name}: effective runAsUser must be non-zero, got {run_as_user!r}"
             )
 
-        seccomp = (
-            sc["seccompProfile"]
-            if sc.get("seccompProfile") is not None
-            else pod_sc.get("seccompProfile")
-        )
+        seccomp = eff(sc, "seccompProfile")
         assert isinstance(seccomp, dict) and seccomp.get("type") == "RuntimeDefault", (
             f"{name}: effective seccompProfile.type must be RuntimeDefault, got {seccomp!r}"
         )
@@ -161,26 +146,26 @@ def test_prod_compose_api_has_readonly_root_and_sized_tmpfs() -> None:
     tmpfs_entries = api.get("tmpfs") or []
     assert isinstance(tmpfs_entries, list) and tmpfs_entries
 
-    tmp_entries: list[list[str]] = []
+    tmp_count = 0
     for entry in tmpfs_entries:
         assert isinstance(entry, str), f"expected string tmpfs entry, got {entry!r}"
         mount_path, _, raw_opts = entry.partition(":")
         opts = [opt.strip() for opt in raw_opts.split(",") if opt.strip()]
-        size_opts = [opt for opt in opts if opt.split("=", 1)[0].strip() == "size"]
-        assert len(size_opts) == 1 and _COMPOSE_SIZE_OPT_RE.fullmatch(size_opts[0]), (
-            f"tmpfs entry must declare exactly one positive size= option, got {entry!r}"
+        assert sum(opt.split("=", 1)[0].strip() == "size" for opt in opts) == 1, (
+            f"tmpfs entry must declare exactly one size= option, got {entry!r}"
+        )
+        kv = dict(opt.split("=", 1) for opt in opts if "=" in opt)
+        assert _COMPOSE_SIZE_RE.fullmatch(kv.get("size", "")), (
+            f"tmpfs entry must declare a positive size= option, got {entry!r}"
         )
         if mount_path == "/tmp":
-            tmp_entries.append(opts)
+            tmp_count += 1
+            assert sum(opt.split("=", 1)[0].strip() == "mode" for opt in opts) == 1
+            assert kv == {"size": "256m", "mode": "1777"}, (
+                f"expected /tmp size=256m,mode=1777, got {entry!r}"
+            )
 
-    assert len(tmp_entries) == 1, (
-        f"expected single /tmp tmpfs entry, got {len(tmp_entries)}"
-    )
-    tmp_opts = tmp_entries[0]
-    size_opts = [opt for opt in tmp_opts if opt.split("=", 1)[0].strip() == "size"]
-    mode_opts = [opt for opt in tmp_opts if opt.split("=", 1)[0].strip() == "mode"]
-    assert size_opts == ["size=256m"], f"expected /tmp size=256m, got {size_opts!r}"
-    assert mode_opts == ["mode=1777"], f"expected /tmp mode=1777, got {mode_opts!r}"
+    assert tmp_count == 1, f"expected single /tmp tmpfs entry, got {tmp_count}"
 
 
 def test_prod_compose_has_no_mcp_server_service() -> None:
