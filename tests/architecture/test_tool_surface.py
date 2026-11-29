@@ -76,6 +76,12 @@ FORBIDDEN_MODULES: frozenset[str] = frozenset(
         "ensurepip",
         "docker",
         "cffi",
+        "invoke",
+        "plumbum",
+        "paramiko",
+        "asyncssh",
+        "ptyprocess",
+        "fabric",
     }
 )
 
@@ -106,6 +112,11 @@ FORBIDDEN_ANY_ATTRS: frozenset[str] = frozenset(
         "read_pickle",
         "unsafe_load",
         "full_load",
+        "Loader",
+        "UnsafeLoader",
+        "FullLoader",
+        "unsafe_load_all",
+        "full_load_all",
         "load_module",
     }
 )
@@ -535,6 +546,12 @@ def test_tool_spec_extractor_catches_name_forms(
         ("import ensurepip", "import ensurepip"),
         ("import docker", "import docker"),
         ("import cffi", "import cffi"),
+        ("import invoke", "import invoke"),
+        ("import plumbum", "import plumbum"),
+        ("import paramiko", "import paramiko"),
+        ("import asyncssh", "import asyncssh"),
+        ("import ptyprocess", "import ptyprocess"),
+        ("import fabric", "import fabric"),
         ("import runpy", "import runpy"),
         ("import posix", "import posix"),
         ("from os import system", "os.system"),
@@ -590,6 +607,11 @@ def test_tool_spec_extractor_catches_name_forms(
         ("pd.read_pickle(p)", "read_pickle"),
         ("yaml.unsafe_load(s)", "unsafe_load"),
         ("yaml.full_load(s)", "full_load"),
+        ("yaml.load(s, Loader=yaml.Loader)", "Loader"),
+        ("yaml.load(s, Loader=yaml.UnsafeLoader)", "UnsafeLoader"),
+        ("yaml.load(s, Loader=yaml.FullLoader)", "FullLoader"),
+        ("yaml.unsafe_load_all(s)", "unsafe_load_all"),
+        ("yaml.full_load_all(s)", "full_load_all"),
         ("loader.load_module('m')", "load_module"),
     ],
 )
@@ -602,14 +624,17 @@ def test_scanner_ignores_benign_lookalikes() -> None:
     sample = """
 import re
 import platform
+import yaml
 
-def ok(tool, task, cursor):
+def ok(tool, task, cursor, text):
     re.compile("abc")
     tool.execute()
     cursor.execute("select 1")
     platform.system()
     getattr(task, "id", "")
     os.environ.get("HOME")
+    yaml.safe_load(text)
+    yaml.load(text, Loader=yaml.SafeLoader)
 """
     assert _scan_source(sample, "src/agents/tools/x.py") == []
 
