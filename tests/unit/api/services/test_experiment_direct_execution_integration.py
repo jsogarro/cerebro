@@ -543,7 +543,12 @@ async def test_des_records_sticky_assignment_and_terminal_outcome_with_tenant_is
 
 
 @pytest.mark.asyncio
-async def test_experiment_handler_defers_while_eval_pending_then_falls_back() -> None:
+async def test_experiment_handler_defers_while_eval_pending_then_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.core.config import settings
+
+    monkeypatch.setattr(settings, "EVALUATION_DISPATCH_ENABLED", False)
     catalog = get_test_workflow_catalog()
     binding = _make_binding(
         run_id="run-defer-1",
@@ -665,9 +670,12 @@ async def test_experiment_handler_defers_while_eval_pending_then_falls_back() ->
 
 
 @pytest.mark.asyncio
-async def test_handler_final_attempt_ignores_partial_passed_eval_when_unsettled() -> (
-    None
-):
+async def test_handler_final_attempt_ignores_partial_passed_eval_when_unsettled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.core.config import settings
+
+    monkeypatch.setattr(settings, "EVALUATION_DISPATCH_ENABLED", False)
     catalog = get_test_workflow_catalog()
     binding = _make_binding(
         run_id="run-partial-eval-1",
@@ -798,10 +806,13 @@ async def test_handler_final_attempt_ignores_partial_passed_eval_when_unsettled(
 
 
 @pytest.mark.asyncio
-async def test_handler_handles_orphaned_experiment_and_skips_duplicate_analysis() -> (
-    None
-):
+async def test_handler_handles_orphaned_experiment_and_skips_duplicate_analysis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.core.config import settings
     from src.core.evaluation.events import ADAPTIVE_OUTCOME_DESTINATION
+
+    monkeypatch.setattr(settings, "EVALUATION_DISPATCH_ENABLED", False)
 
     catalog = get_test_workflow_catalog()
     binding_ok = _make_binding(
@@ -930,7 +941,12 @@ async def test_handler_handles_orphaned_experiment_and_skips_duplicate_analysis(
 
 
 @pytest.mark.asyncio
-async def test_handler_marks_workflow_launch_dry_run_as_fixture_mode() -> None:
+async def test_handler_marks_workflow_launch_dry_run_as_fixture_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.core.config import settings
+
+    monkeypatch.setattr(settings, "EVALUATION_DISPATCH_ENABLED", False)
     catalog = get_test_workflow_catalog()
     binding = _make_binding(
         run_id="run-dry-launch-1",

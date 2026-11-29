@@ -1,7 +1,7 @@
 """Add organization tenancy, per-org experiment name uniqueness, run_id result uniqueness, and FORCE RLS to experiment tables.
 
 Revision ID: d8f2a9c4b6e1
-Revises: c4e8a1b3d5f7
+Revises: d8e4f2a6c9b1
 Create Date: 2026-11-28
 """
 
@@ -12,7 +12,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "d8f2a9c4b6e1"
-down_revision: str | Sequence[str] | None = "c4e8a1b3d5f7"
+down_revision: str | Sequence[str] | None = "d8e4f2a6c9b1"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
