@@ -1,7 +1,8 @@
-import { useEffect, useRef, type ReactNode } from 'react';
-import { ArrowLeft, FileClock, History, RotateCcw } from 'lucide-react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { ArrowLeft, Ban, FileClock, History, RotateCcw } from 'lucide-react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
+  useCancelRun,
   useRun,
   useRunArtifacts,
   useRunEvaluations,
@@ -225,25 +226,40 @@ export function RunDetail() {
   const { id = '' } = useParams();
   const navigate = useNavigate();
   const runQuery = useRun(id);
+  const cancelMutation = useCancelRun();
+  const [cancelError, setCancelError] = useState<string | null>(null);
   const runState = resolveState(runQuery);
   const run = runQuery.data?.value ?? null;
   const subresourceOptions = { runStatus: run?.status };
   const tasksQuery = useRunTasks(id, subresourceOptions);
   const eventsQuery = useRunEvents(id, subresourceOptions);
   const evidenceQuery = useRunEvidence(id, subresourceOptions);
-  const artifactsQuery = useRunArtifacts(id, subresourceOptions);
   const evaluationsQuery = useRunEvaluations(id, subresourceOptions);
+  const awaitingPostTerminalEval =
+    run?.status === 'completed' && evaluationsQuery.data?.hasPendingEvaluations === true;
+  const artifactsQuery = useRunArtifacts(id, {
+    runStatus: run?.status,
+    keepPolling: awaitingPostTerminalEval,
+  });
 
   const tasksState = resolveState(tasksQuery);
   const eventsState = resolveState(eventsQuery);
   const evidenceState = resolveState(evidenceQuery);
   const artifactsState = resolveState(artifactsQuery);
   const evaluationsState = resolveState(evaluationsQuery);
+  const previousAwaitingPostTerminalEval = useRef(false);
   const previousLifecycle = useRef<{
     runId: string;
     status: NonNullable<typeof run>['status'];
   } | null>(null);
   const lifecycleAnnouncer = useRef<HTMLParagraphElement>(null);
+
+  useEffect(() => {
+    if (previousAwaitingPostTerminalEval.current && !awaitingPostTerminalEval) {
+      void Promise.all([artifactsQuery.refetch(), evidenceQuery.refetch()]);
+    }
+    previousAwaitingPostTerminalEval.current = awaitingPostTerminalEval;
+  }, [artifactsQuery, awaitingPostTerminalEval, evidenceQuery]);
 
   useEffect(() => {
     if (!run) return;
@@ -309,14 +325,37 @@ export function RunDetail() {
     overview = (
       <div className="space-y-5">
         {runState === 'partial' ? <IssuesBanner heading="Some run fields could not be interpreted." issues={runQuery.data?.presentation.issues ?? []} /> : null}
-        <div className="flex flex-wrap items-center gap-3">
-          <StatusBadge semantics={lifecycleSemantics[run.status]} rawValue={run.rawStatus} />
-          <Badge variant="outline">
-            {modeLabel[run.mode] ?? run.mode}
-            {run.rawMode ? ` (reported as "${run.rawMode}")` : ''}
-          </Badge>
-          {run.mode === 'fixture' ? <span className="workbench-provenance workbench-provenance-fixture">Controlled fixture context</span> : null}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <StatusBadge semantics={lifecycleSemantics[run.status]} rawValue={run.rawStatus} />
+            <Badge variant="outline">
+              {modeLabel[run.mode] ?? run.mode}
+              {run.rawMode ? ` (reported as "${run.rawMode}")` : ''}
+            </Badge>
+            {run.mode === 'fixture' ? <span className="workbench-provenance workbench-provenance-fixture">Controlled fixture context</span> : null}
+          </div>
+          {run.status === 'pending' || run.status === 'running' ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="gap-1.5"
+              disabled={cancelMutation.isPending}
+              onClick={async () => {
+                setCancelError(null);
+                try {
+                  await cancelMutation.mutateAsync(run.id);
+                } catch (error) {
+                  setCancelError(describeQueryError(error));
+                }
+              }}
+            >
+              <Ban aria-hidden="true" className="h-4 w-4" />
+              {cancelMutation.isPending ? 'Cancelling…' : 'Cancel run'}
+            </Button>
+          ) : null}
         </div>
+        {cancelError ? <p role="alert" className="text-sm text-destructive">{cancelError}</p> : null}
         <dl className="run-overview-grid">
           <div><dt>Run ID</dt><dd className="font-mono">{run.id}</dd></div>
           <div><dt>Workflow / version</dt><dd>{run.workflowId} <span className="font-mono text-xs">v{run.workflowVersion}</span></dd></div>
@@ -347,14 +386,58 @@ export function RunDetail() {
               (run.artifactReferencesReported && !run.artifactIds.includes(artifact.id)),
           )
           .map((artifact) => `Artifact ${artifact.id} is not owned and referenced by this run.`);
-  const primaryArtifact =
+  const ownedArtifacts =
     run === null
-      ? null
-      : (artifactsQuery.data?.items ?? []).find(
+      ? []
+      : (artifactsQuery.data?.items ?? []).filter(
           (artifact) =>
             artifact.runId === run.id &&
             (!run.artifactReferencesReported || run.artifactIds.includes(artifact.id)),
-        ) ?? null;
+        );
+  const rawPrimaryArtifact =
+    ownedArtifacts.find((artifact) => artifact.type === 'research_report') ??
+    ownedArtifacts.find((artifact) => artifact.claims.length > 0 || artifact.content !== null) ??
+    ownedArtifacts[0] ??
+    null;
+  const liveClaimsForPrimaryArtifact =
+    rawPrimaryArtifact !== null
+      ? (evaluationsQuery.data?.claimSupports ?? []).filter(
+          (claim) => claim.artifactId === rawPrimaryArtifact.id,
+        )
+      : [];
+  const shouldOverlayLiveClaims =
+    rawPrimaryArtifact !== null &&
+    liveClaimsForPrimaryArtifact.length > 0 &&
+    (rawPrimaryArtifact.claims.length === 0 ||
+      evaluationsQuery.dataUpdatedAt >= artifactsQuery.dataUpdatedAt);
+  const mergedPrimaryClaims = shouldOverlayLiveClaims
+    ? (() => {
+        const liveById = new Map(
+          liveClaimsForPrimaryArtifact.map((claim) => [claim.claimId, claim]),
+        );
+        const updated = rawPrimaryArtifact.claims.map(
+          (claim) => liveById.get(claim.claimId) ?? claim,
+        );
+        const existingIds = new Set(rawPrimaryArtifact.claims.map((claim) => claim.claimId));
+        const appended = liveClaimsForPrimaryArtifact.filter(
+          (claim) => !existingIds.has(claim.claimId),
+        );
+        return [...updated, ...appended];
+      })()
+    : (rawPrimaryArtifact?.claims ?? []);
+  const primaryArtifact =
+    rawPrimaryArtifact !== null && shouldOverlayLiveClaims
+      ? {
+          ...rawPrimaryArtifact,
+          claims: mergedPrimaryClaims,
+          evidenceIds: Array.from(
+            new Set([
+              ...rawPrimaryArtifact.evidenceIds,
+              ...mergedPrimaryClaims.flatMap((claim) => claim.evidenceIds),
+            ]),
+          ),
+        }
+      : rawPrimaryArtifact;
   const referencedEvidenceIds = new Set([
     ...(primaryArtifact?.evidenceIds ?? []),
     ...(primaryArtifact?.claims.flatMap((claim) => claim.evidenceIds) ?? []),
@@ -554,10 +637,26 @@ export function RunDetail() {
           <p className="workbench-kicker">Independent assessment</p>
           <h3 id="run-evaluation-heading" className="mt-1 font-editorial text-2xl">Evaluation ledger</h3>
           <div className="mt-4">
-            {evaluationStateNotice}
+            {evaluationsState === 'empty' &&
+            (evaluationsQuery.data?.evaluatorStates ?? []).some(
+              (entry) => entry.status === 'not-attempted',
+            ) ? null : (
+              evaluationStateNotice
+            )}
             {evaluationsState === 'partial' ? <IssuesBanner heading="Some evaluation fields could not be interpreted." issues={evaluationsQuery.data?.presentation.issues ?? []} className="mb-4" /> : null}
             <IssuesBanner heading="Some evaluation records failed run-integrity checks." issues={evaluationIntegrityIssues} className="mb-4" />
-            {(evaluationsState === 'ready' || evaluationsState === 'partial') && evaluationsQuery.data ? <RunEvaluationPanel evaluations={inspectableEvaluations} /> : null}
+            {(evaluationsState === 'ready' ||
+              evaluationsState === 'partial' ||
+              (evaluationsState === 'empty' &&
+                (evaluationsQuery.data?.evaluatorStates ?? []).some(
+                  (entry) => entry.status === 'not-attempted',
+                ))) &&
+            evaluationsQuery.data ? (
+              <RunEvaluationPanel
+                evaluations={inspectableEvaluations}
+                evaluatorStates={evaluationsQuery.data.evaluatorStates}
+              />
+            ) : null}
           </div>
         </section>
 

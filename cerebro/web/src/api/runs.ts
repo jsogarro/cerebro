@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import axios from 'axios';
 import { apiClient } from './client';
 import {
   adaptOperationalMetrics,
@@ -23,6 +24,7 @@ import {
   type Evaluation,
   type EvaluationSeverity,
   type EvaluationState,
+  type EvaluatorStateSummary,
   type Event,
   type Evidence,
   type LifecycleState,
@@ -151,6 +153,7 @@ export interface RunListFilters {
 
 export interface RunSubresourceOptions {
   runStatus?: LifecycleState;
+  keepPolling?: boolean;
 }
 
 export const runKeys = {
@@ -577,10 +580,12 @@ export function adaptClaimSupport(value: unknown): ResourceContract<ClaimSupport
       evidenceIds,
       status: normalizedStatus,
       rawStatus,
-      verificationMethod: readString(value, 'verification_method'),
+      verificationMethod:
+        readString(value, 'verification_method') ?? readString(value, 'evaluator_id'),
       score: adaptOriginValue<number>(value.score, 'number'),
       explanation: required.values.explanation,
-      verifiedAt: optionalTimestamp(value, 'verified_at'),
+      verifiedAt:
+        optionalTimestamp(value, 'verified_at') ?? optionalTimestamp(value, 'evaluated_at'),
     },
     presentation: presentation.ready(issues),
   };
@@ -623,7 +628,13 @@ export function adaptArtifact(value: unknown): ResourceContract<Artifact> {
     return { value: null, presentation: presentation.malformed(required.issues) };
   }
   const issues: string[] = [];
-  const validation = parseArtifactValidation(value.validation_status ?? value.validation);
+  const rawValidation = value.validation_status ?? value.validation;
+  const validation =
+    rawValidation !== undefined
+      ? parseArtifactValidation(rawValidation)
+      : value.status === 'final'
+        ? { state: 'valid' as ArtifactValidationState, raw: null }
+        : parseArtifactValidation(rawValidation);
   if (validation.state === 'unknown') {
     issues.push(unknownStateIssue('artifact validation', validation.raw));
   }
@@ -645,10 +656,11 @@ export function adaptArtifact(value: unknown): ResourceContract<Artifact> {
       schemaVersion: required.values.schema_version,
       workflowId: required.values.workflow_id,
       workflowVersion: required.values.workflow_version,
-      generatingTaskId: readString(value, 'generating_task_id'),
+      generatingTaskId:
+        readString(value, 'generating_task_id') ?? readString(value, 'task_id'),
       generatingPhase: readString(value, 'generating_phase'),
       createdAt: optionalTimestamp(value, 'created_at'),
-      contentHash: readString(value, 'content_hash'),
+      contentHash: readString(value, 'content_hash') ?? readString(value, 'content_sha256'),
       evidenceIds: referenceIds(value.evidence_ids),
       validation: validation.state,
       rawValidation: validation.raw,
@@ -675,10 +687,17 @@ function parseEvaluationState(value: unknown): {
     warning: 'warning',
     failed: 'failed',
     fail: 'failed',
+    error: 'error',
+    abstained: 'abstained',
+    'not-attempted': 'not-attempted',
     'not-run': 'not-run',
     skipped: 'not-run',
   };
-  return { state: aliases[normalized] ?? 'unknown', raw: aliases[normalized] ? null : value };
+  const state = aliases[normalized] ?? 'unknown';
+  return {
+    state,
+    raw: state === 'unknown' || normalized !== state ? value : null,
+  };
 }
 
 function parseEvaluationSeverity(value: unknown): {
@@ -726,7 +745,16 @@ export function adaptEvaluation(value: unknown): ResourceContract<Evaluation> {
     return { value: null, presentation: presentation.malformed(required.issues) };
   }
   const status = parseEvaluationState(value.status);
-  const severity = parseEvaluationSeverity(value.severity);
+  const derivedSeverity: EvaluationSeverity =
+    status.state === 'failed' || status.state === 'error'
+      ? 'error'
+      : status.state === 'warning'
+        ? 'warning'
+        : 'info';
+  const severity =
+    value.severity !== undefined
+      ? parseEvaluationSeverity(value.severity)
+      : { severity: derivedSeverity, raw: null };
   const rawMethod = readString(value, 'method');
   const normalizedMethod = rawMethod === null ? null : normalizeToken(rawMethod);
   const method =
@@ -741,6 +769,8 @@ export function adaptEvaluation(value: unknown): ResourceContract<Evaluation> {
     issues.push(unknownStateIssue('evaluation severity', severity.raw));
   }
   if (method === 'unknown') issues.push(unknownStateIssue('evaluation method', rawMethod));
+  const explicitArtifactIds = referenceIds(value.artifact_ids);
+  const singleArtifactId = readString(value, 'artifact_id');
   return {
     value: {
       id: required.values.evaluation_id,
@@ -757,22 +787,70 @@ export function adaptEvaluation(value: unknown): ResourceContract<Evaluation> {
         readString(value, 'explanation') ??
         readString(value, 'rationale') ??
         'No evaluation explanation provided.',
-      artifactIds: referenceIds(value.artifact_ids),
+      artifactIds:
+        explicitArtifactIds.length > 0
+          ? explicitArtifactIds
+          : singleArtifactId
+            ? [singleArtifactId]
+            : [],
       evidenceIds: referenceIds(value.evidence_ids),
       metrics: adaptEvaluationMetrics(value.metrics),
-      evaluatedAt: optionalTimestamp(value, 'evaluated_at'),
+      evaluatedAt:
+        optionalTimestamp(value, 'evaluated_at') ?? optionalTimestamp(value, 'completed_at'),
     },
     presentation: presentation.ready(issues),
   };
 }
 
-export function adaptEvaluationCollection(value: unknown): CollectionContract<Evaluation> {
-  return adaptCollection(
+export interface EvaluationCollectionContract extends CollectionContract<Evaluation> {
+  hasPendingEvaluations?: boolean;
+  evaluatorStates?: readonly EvaluatorStateSummary[];
+  claimSupports?: readonly ClaimSupport[];
+}
+
+export function adaptEvaluationCollection(value: unknown): EvaluationCollectionContract {
+  const base = adaptCollection(
     value,
     ['items', 'evaluations', 'results'],
     'Evaluations',
     adaptEvaluation,
   );
+  if (!isRecord(value)) return base;
+  const states = Array.isArray(value.evaluator_states) ? value.evaluator_states : null;
+  const evaluatorStates: EvaluatorStateSummary[] =
+    states === null
+      ? []
+      : states.flatMap((entry) => {
+          if (!isRecord(entry)) return [];
+          const evaluatorId = readString(entry, 'evaluator_id');
+          const evaluatorVersion = readString(entry, 'evaluator_version');
+          const dimension = readString(entry, 'dimension');
+          if (evaluatorId === null || evaluatorVersion === null || dimension === null) {
+            return [];
+          }
+          const parsed = parseEvaluationState(entry.status);
+          return [
+            {
+              evaluatorId,
+              evaluatorVersion,
+              dimension,
+              status: parsed.state,
+              rawStatus: parsed.raw,
+            },
+          ];
+        });
+  const hasPendingEvaluations =
+    states !== null && evaluatorStates.some((entry) => entry.status === 'not-attempted');
+  const rawClaimSupports = Array.isArray(value.claim_supports) ? value.claim_supports : [];
+  const claimSupports = rawClaimSupports.flatMap((item) => {
+    const adapted = adaptClaimSupport(item);
+    return adapted.value !== null ? [adapted.value] : [];
+  });
+  return {
+    ...base,
+    ...(states !== null ? { hasPendingEvaluations, evaluatorStates } : {}),
+    ...(rawClaimSupports.length > 0 ? { claimSupports } : {}),
+  };
 }
 
 function runParams(filters: RunListFilters): Record<string, string | number> {
@@ -872,12 +950,12 @@ const MAX_COLLECTION_PAGES = 50;
  * `evidence`) are followed while the server reports `has_more`; the others
  * return one bounded page.
  */
-async function fetchRunCollection<T>(
+async function fetchRunCollection<T, C extends CollectionContract<T> = CollectionContract<T>>(
   runId: string,
   resource: string,
-  adapter: (value: unknown) => CollectionContract<T>,
+  adapter: (value: unknown) => C,
   signal?: AbortSignal,
-): Promise<CollectionContract<T>> {
+): Promise<C> {
   const items: unknown[] = [];
   let cursor: string | undefined;
   let lastData: Record<string, unknown> = {};
@@ -901,12 +979,133 @@ async function fetchRunCollection<T>(
   return adapter({ ...lastData, items });
 }
 
+const EXCERPT_CACHE_LIMIT = 500;
+const EXCERPT_FETCH_CONCURRENCY = 4;
+const resolvedExcerptCache = new Map<
+  string,
+  { availability: string; excerpt: string | null }
+>();
+
+function rememberResolvedExcerpt(
+  cacheKey: string,
+  value: { availability: string; excerpt: string | null },
+): void {
+  if (resolvedExcerptCache.size >= EXCERPT_CACHE_LIMIT) {
+    const oldestKey = resolvedExcerptCache.keys().next().value;
+    if (oldestKey !== undefined) resolvedExcerptCache.delete(oldestKey);
+  }
+  resolvedExcerptCache.set(cacheKey, value);
+}
+
+function isAbortLikeError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted || axios.isCancel(error)) return true;
+  return error instanceof Error && (error.name === 'AbortError' || error.name === 'CanceledError');
+}
+
+async function fetchEvidenceExcerpt(
+  runId: string,
+  evidenceId: string,
+  contentSha256: string | null,
+  signal?: AbortSignal,
+): Promise<{ availability: string; excerpt: string | null } | null> {
+  const cacheKey = `${runId}:${evidenceId}:${contentSha256 ?? ''}`;
+  const cached = resolvedExcerptCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  try {
+    const { data } = await apiClient.get<unknown>(
+      `/runs/${encodeURIComponent(runId)}/evidence/${encodeURIComponent(evidenceId)}/excerpt`,
+      { handleErrorLocally: true, signal },
+    );
+    if (!isRecord(data)) return null;
+    const availability = readString(data, 'availability') ?? 'unavailable';
+    const excerpt = typeof data.excerpt === 'string' ? data.excerpt : null;
+    const resolved = { availability, excerpt };
+    if (availability === 'available' && excerpt !== null) {
+      rememberResolvedExcerpt(cacheKey, resolved);
+    }
+    return resolved;
+  } catch (error) {
+    if (isAbortLikeError(error, signal)) throw error;
+    if (axios.isAxiosError(error)) {
+      return { availability: 'unavailable', excerpt: null };
+    }
+    throw error;
+  }
+}
+
+async function mapWithConcurrency<T, R>(
+  values: readonly T[],
+  concurrency: number,
+  worker: (value: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(values.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(concurrency, 1), values.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < values.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await worker(values[index]!);
+      }
+    }),
+  );
+  return results;
+}
+
 export const fetchRunTasks = (runId: string, signal?: AbortSignal) =>
   fetchRunCollection(runId, 'tasks', adaptTaskCollection, signal);
 export const fetchRunEvents = (runId: string, signal?: AbortSignal) =>
   fetchRunCollection(runId, 'event-history', adaptEventCollection, signal);
-export const fetchRunEvidence = (runId: string, signal?: AbortSignal) =>
-  fetchRunCollection(runId, 'evidence', adaptEvidenceCollection, signal);
+
+export async function fetchRunEvidence(
+  runId: string,
+  signal?: AbortSignal,
+): Promise<CollectionContract<Evidence>> {
+  const items: unknown[] = [];
+  let cursor: string | undefined;
+  let lastData: Record<string, unknown> = {};
+  for (let page = 0; page < MAX_COLLECTION_PAGES; page += 1) {
+    const { data } = await apiClient.get<unknown>(
+      `/runs/${encodeURIComponent(runId)}/evidence`,
+      {
+        params: { limit: COLLECTION_PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
+        handleErrorLocally: true,
+        signal,
+      },
+    );
+    if (!isRecord(data) || !Array.isArray(data.items)) {
+      return adaptEvidenceCollection(data);
+    }
+    lastData = data;
+    items.push(...data.items);
+    if (data.has_more !== true || typeof data.next_cursor !== 'string') break;
+    cursor = data.next_cursor;
+  }
+  const enriched = await mapWithConcurrency(
+    items,
+    EXCERPT_FETCH_CONCURRENCY,
+    async (item) => {
+      if (!isRecord(item)) return item;
+      const hasAvailability = 'availability' in item || 'availability_status' in item;
+      const hasExcerpt = 'excerpt' in item;
+      const evidenceId = readString(item, 'evidence_id') ?? readString(item, 'id');
+      if (hasAvailability || hasExcerpt || evidenceId === null) return item;
+      const contentSha256 =
+        readString(item, 'content_sha256') ?? readString(item, 'content_hash');
+      const resolved = await fetchEvidenceExcerpt(runId, evidenceId, contentSha256, signal);
+      if (resolved === null) return item;
+      return {
+        ...item,
+        availability: resolved.availability,
+        excerpt: resolved.excerpt,
+      };
+    },
+  );
+  return adaptEvidenceCollection({ ...lastData, items: enriched });
+}
+
 export const fetchRunArtifacts = (runId: string, signal?: AbortSignal) =>
   fetchRunCollection(runId, 'artifacts', adaptArtifactCollection, signal);
 export const fetchRunEvaluations = (runId: string, signal?: AbortSignal) =>
@@ -1032,10 +1231,10 @@ export function useCancelRun() {
   });
 }
 
-function useRunSubresource<T>(
+function useRunSubresource<T, C extends CollectionContract<T> = CollectionContract<T>>(
   runId: string,
   queryKey: readonly unknown[],
-  queryFn: (id: string, signal?: AbortSignal) => Promise<CollectionContract<T>>,
+  queryFn: (id: string, signal?: AbortSignal) => Promise<C>,
   options: RunSubresourceOptions,
 ) {
   return useQuery({
@@ -1045,7 +1244,11 @@ function useRunSubresource<T>(
     staleTime: 2_000,
     retry: 2,
     refetchInterval: (query) =>
-      subresourceRefetchInterval(options.runStatus, query.state.fetchFailureCount),
+      query.state.fetchFailureCount >= MAX_POLL_FAILURES
+        ? false
+        : options.keepPolling
+          ? ACTIVE_POLL_INTERVAL_MS
+          : subresourceRefetchInterval(options.runStatus, query.state.fetchFailureCount),
     refetchIntervalInBackground: false,
   });
 }
@@ -1058,5 +1261,23 @@ export const useRunEvidence = (runId: string, options: RunSubresourceOptions = {
   useRunSubresource(runId, runKeys.evidence(runId), fetchRunEvidence, options);
 export const useRunArtifacts = (runId: string, options: RunSubresourceOptions = {}) =>
   useRunSubresource(runId, runKeys.artifacts(runId), fetchRunArtifacts, options);
-export const useRunEvaluations = (runId: string, options: RunSubresourceOptions = {}) =>
-  useRunSubresource(runId, runKeys.evaluations(runId), fetchRunEvaluations, options);
+export function useRunEvaluations(runId: string, options: RunSubresourceOptions = {}) {
+  return useQuery({
+    queryKey: runKeys.evaluations(runId),
+    queryFn: ({ signal }) => fetchRunEvaluations(runId, signal),
+    enabled: runId.length > 0,
+    staleTime: 2_000,
+    retry: 2,
+    refetchInterval: (query) => {
+      if (query.state.fetchFailureCount >= MAX_POLL_FAILURES) return false;
+      if (
+        options.runStatus === 'completed' &&
+        query.state.data?.hasPendingEvaluations === true
+      ) {
+        return ACTIVE_POLL_INTERVAL_MS;
+      }
+      return subresourceRefetchInterval(options.runStatus, query.state.fetchFailureCount);
+    },
+    refetchIntervalInBackground: false,
+  });
+}

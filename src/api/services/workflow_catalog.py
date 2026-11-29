@@ -29,6 +29,10 @@ from src.core.contracts import (
 )
 from src.core.contracts.base import ContractId, ContractModel
 from src.core.kernel.component_keys import AGENT_KEYS
+from src.core.tools.outbound import (
+    ACADEMIC_SEARCH_OUTBOUND_HOSTS,
+    CITATION_OUTBOUND_HOSTS,
+)
 
 DEFAULT_RESEARCH_WORKFLOW_ID = "research.single-worker"
 DEFAULT_RESEARCH_WORKFLOW_VERSION = "1"
@@ -48,6 +52,9 @@ class WorkflowCatalogEntry(ContractModel):
     routing_policy: RoutingPolicy
     domains: tuple[ContractId, ...]
     budget_ceiling: ExecutionBudget
+    permission_scopes: tuple[ContractId, ...] = ()
+    tool_allowlist: tuple[ContractId, ...] = ()
+    allowed_outbound_hosts: tuple[str, ...] = ()
     enabled: bool = True
     worker_ids: tuple[ContractId, ...] = ()
     supervisor_id: ContractId | None = None
@@ -219,6 +226,16 @@ def default_workflow_entries() -> tuple[WorkflowCatalogEntry, ...]:
             routing_policy=policy,
             domains=("research",),
             budget_ceiling=_RESEARCH_BUDGET,
+            permission_scopes=("research:read",),
+            tool_allowlist=(
+                "mcp.academic_search",
+                "mcp.build_knowledge_graph",
+                "mcp.format_citations",
+            ),
+            allowed_outbound_hosts=(
+                *ACADEMIC_SEARCH_OUTBOUND_HOSTS,
+                *CITATION_OUTBOUND_HOSTS,
+            ),
         ),
     )
 

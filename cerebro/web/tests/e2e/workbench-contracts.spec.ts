@@ -3,6 +3,7 @@ import {
   adaptArtifact,
   adaptClaimSupport,
   adaptEvaluation,
+  adaptEvaluationCollection,
   adaptEvidence,
   adaptEvidenceCollection,
   adaptRun,
@@ -210,6 +211,65 @@ test.describe('workbench transport contracts', () => {
       rationale: null,
     });
     expect(withNeither.value?.explanation).toBe('No evaluation explanation provided.');
+  });
+
+  test('keeps evaluation error, failed, abstained, and not_attempted states distinct', () => {
+    const base = {
+      evaluation_id: 'eval-state',
+      run_id: 'run-1',
+      evaluator_id: 'fixture.claim_support',
+      evaluator_version: '1',
+      method: 'deterministic',
+    };
+
+    expect(adaptEvaluation({ ...base, status: 'passed' }).value).toMatchObject({
+      status: 'passed',
+      rawStatus: null,
+    });
+    expect(adaptEvaluation({ ...base, status: 'failed' }).value).toMatchObject({
+      status: 'failed',
+      rawStatus: null,
+      severity: 'error',
+    });
+    expect(adaptEvaluation({ ...base, status: 'error' }).value).toMatchObject({
+      status: 'error',
+      rawStatus: null,
+      severity: 'error',
+    });
+    expect(adaptEvaluation({ ...base, status: 'abstained' }).value).toMatchObject({
+      status: 'abstained',
+      rawStatus: null,
+    });
+    expect(adaptEvaluation({ ...base, status: 'not_attempted' }).value).toMatchObject({
+      status: 'not-attempted',
+      rawStatus: null,
+    });
+    expect(adaptEvaluation({ ...base, status: 'skipped' }).value).toMatchObject({
+      status: 'not-run',
+      rawStatus: 'skipped',
+    });
+
+    const collection = adaptEvaluationCollection({
+      items: [],
+      evaluator_states: [
+        {
+          evaluator_id: 'fixture.claim_support',
+          evaluator_version: '1',
+          dimension: 'claim_support',
+          status: 'not_attempted',
+        },
+      ],
+    });
+    expect(collection.hasPendingEvaluations).toBe(true);
+    expect(collection.evaluatorStates).toEqual([
+      {
+        evaluatorId: 'fixture.claim_support',
+        evaluatorVersion: '1',
+        dimension: 'claim_support',
+        status: 'not-attempted',
+        rawStatus: null,
+      },
+    ]);
   });
 
   test('propagates top-level run_id onto evidence items in adaptEvidenceCollection', () => {

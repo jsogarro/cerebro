@@ -30,7 +30,15 @@ export type AvailabilityState =
   | 'malformed'
   | 'unknown';
 
-export type EvaluationState = 'passed' | 'warning' | 'failed' | 'not-run' | 'unknown';
+export type EvaluationState =
+  | 'passed'
+  | 'warning'
+  | 'failed'
+  | 'error'
+  | 'abstained'
+  | 'not-attempted'
+  | 'not-run'
+  | 'unknown';
 export type EvaluationSeverity = 'info' | 'warning' | 'error' | 'unknown';
 export type ArtifactValidationState =
   | 'valid'
@@ -438,6 +446,14 @@ export interface Artifact {
   rawValidation: string | null;
   content: unknown | null;
   claims: readonly ClaimSupport[];
+}
+
+export interface EvaluatorStateSummary {
+  evaluatorId: string;
+  evaluatorVersion: string;
+  dimension: string;
+  status: EvaluationState;
+  rawStatus: string | null;
 }
 
 export interface Evaluation {

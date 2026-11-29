@@ -169,6 +169,7 @@ async def test_application_database_role_is_subject_to_row_level_security(db):
         ("/api/v1/runs/{run_id}", False),
         ("/api/v1/runs/{run_id}/tasks", True),
         ("/api/v1/runs/{run_id}/evidence", True),
+        ("/api/v1/runs/{run_id}/evidence/{evidence_id}/excerpt", False),
         ("/api/v1/runs/{run_id}/artifacts", True),
         ("/api/v1/runs/{run_id}/evaluations", False),
         ("/api/v1/runs/{run_id}/event-history", False),
@@ -178,6 +179,7 @@ async def test_application_database_role_is_subject_to_row_level_security(db):
         "detail",
         "tasks",
         "evidence",
+        "evidence-excerpt",
         "artifacts",
         "evaluations",
         "event-history",
@@ -190,7 +192,7 @@ async def test_run_read_route_is_served_and_isolated(
     run_id, evidence_id = await seed_run_with_evidence(db, alice.org_id)
     await require_operation(client, alice, "GET", path)
 
-    url = path.format(run_id=run_id)
+    url = path.format(run_id=run_id, evidence_id=evidence_id)
     own = await client.get(url, headers=alice.headers)
     assert own.status_code == 200, own.text
     if lists_rows:

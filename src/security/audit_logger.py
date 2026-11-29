@@ -37,6 +37,24 @@ from src.services.cache.cache_manager import CacheManager
 _REJECTION_QUEUE_SIZE = 256
 _REJECTION_WINDOW = 60.0
 _ALERT_SUPPRESSION = 900.0
+_VARCHAR_LIMITS: dict[str, int] = {
+    "action": 100,
+    "user_agent": 500,
+    "request_id": 100,
+    "ip_address": 45,
+    "event_category": 50,
+    "username": 100,
+    "email": 255,
+    "actor_username": 100,
+    "resource_type": 50,
+    "resource_id": 255,
+    "resource_name": 255,
+    "result": 50,
+    "session_id": 255,
+    "country": 100,
+    "city": 100,
+    "reviewed_by": 255,
+}
 
 
 class AuditPersistenceError(RuntimeError):
@@ -415,10 +433,19 @@ class AuditLogger:
 
     @staticmethod
     def _as_columns(log_entry: dict[str, Any]) -> dict[str, Any]:
-        """Map the public metadata argument to the ORM attribute name."""
+        """Map a buffered entry to ORM columns bounded to AuditLog limits."""
         entry = dict(log_entry)
         if "metadata" in entry:
             entry["event_metadata"] = _json_safe_value(entry.pop("metadata"))
+        for column, limit in _VARCHAR_LIMITS.items():
+            value = entry.get(column)
+            if isinstance(value, str) and len(value) > limit:
+                if column == "action":
+                    existing = entry.get("event_metadata")
+                    meta = dict(existing) if isinstance(existing, Mapping) else {}
+                    meta["full_action"] = value
+                    entry["event_metadata"] = meta
+                entry[column] = value[:limit]
         user_uuid = _subject_uuid(entry.get("user_id"))
         # A token can outlive its user. Resolve the FK inside the INSERT so a
         # deleted (or non-UUID) user yields NULL instead of failing the flush.

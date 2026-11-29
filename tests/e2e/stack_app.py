@@ -9,6 +9,9 @@ import json
 from src.agents.critique.model import ModelReply
 from src.api.main import app
 from src.api.routes.critiques import get_review_model
+from tests.e2e.fixture_workbench import install_fixture_workbench_adapters
+
+install_fixture_workbench_adapters()
 
 _REPLY = json.dumps(
     {

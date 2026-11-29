@@ -105,3 +105,94 @@ class TestAuditLogger:
         assert "summary" in report
         assert "violations" in report
         assert "recommendations" in report
+
+    def test_as_columns_truncates_oversized_action_and_user_agent(self) -> None:
+        """Oversized action and user_agent are bounded to AuditLog VARCHAR limits."""
+        long_action = (
+            "GET /api/v1/runs/550e8400-e29b-41d4-a716-446655440000"
+            f"/evidence/evidence-{'a' * 40}/excerpt"
+        )
+        assert len(long_action) == 120
+        long_user_agent = f"Mozilla/5.0 {'x' * 600}"
+        caller_metadata = {"phase": "outcome"}
+        log_entry: dict[str, Any] = {
+            "event_type": AuditEventType.DATA_ACCESSED,
+            "action": long_action,
+            "user_agent": long_user_agent,
+            "request_id": "r" * 150,
+            "ip_address": "1" * 60,
+            "event_category": "c" * 80,
+            "username": "u" * 150,
+            "email": f"{'e' * 250}@example.com",
+            "actor_username": "a" * 150,
+            "resource_type": "t" * 80,
+            "resource_id": "i" * 300,
+            "resource_name": "n" * 300,
+            "result": "s" * 80,
+            "session_id": "d" * 300,
+            "country": "k" * 150,
+            "city": "y" * 150,
+            "reviewed_by": "b" * 300,
+            "metadata": caller_metadata,
+        }
+
+        columns = AuditLogger._as_columns(log_entry)
+
+        assert columns["action"] == long_action[:100]
+        assert len(columns["action"]) == 100
+        assert columns["user_agent"] == long_user_agent[:500]
+        assert len(columns["user_agent"]) == 500
+        assert len(columns["request_id"]) == 100
+        assert len(columns["ip_address"]) == 45
+        assert len(columns["event_category"]) == 50
+        assert len(columns["username"]) == 100
+        assert len(columns["email"]) == 255
+        assert len(columns["actor_username"]) == 100
+        assert len(columns["resource_type"]) == 50
+        assert len(columns["resource_id"]) == 255
+        assert len(columns["resource_name"]) == 255
+        assert len(columns["result"]) == 50
+        assert len(columns["session_id"]) == 255
+        assert len(columns["country"]) == 100
+        assert len(columns["city"]) == 100
+        assert len(columns["reviewed_by"]) == 255
+        assert columns["event_metadata"] == {
+            "phase": "outcome",
+            "full_action": long_action,
+        }
+        assert caller_metadata == {"phase": "outcome"}
+
+    def test_as_columns_preserves_full_action_when_metadata_absent_and_skips_short_action(
+        self,
+    ) -> None:
+        """Truncated action creates metadata when missing; short action omits full_action."""
+        long_action = f"GET /api/v1/runs/{'a' * 100}"
+        columns_truncated = AuditLogger._as_columns(
+            {"event_type": AuditEventType.DATA_ACCESSED, "action": long_action}
+        )
+        assert columns_truncated["action"] == long_action[:100]
+        assert columns_truncated["event_metadata"] == {"full_action": long_action}
+
+        caller_event_metadata = {"phase": "admission"}
+        columns_with_event_meta = AuditLogger._as_columns(
+            {
+                "event_type": AuditEventType.DATA_ACCESSED,
+                "action": long_action,
+                "event_metadata": caller_event_metadata,
+            }
+        )
+        assert columns_with_event_meta["event_metadata"] == {
+            "phase": "admission",
+            "full_action": long_action,
+        }
+        assert caller_event_metadata == {"phase": "admission"}
+
+        columns_short = AuditLogger._as_columns(
+            {
+                "event_type": AuditEventType.DATA_ACCESSED,
+                "action": "GET /api/v1/runs",
+                "metadata": {"phase": "outcome"},
+            }
+        )
+        assert columns_short["action"] == "GET /api/v1/runs"
+        assert columns_short["event_metadata"] == {"phase": "outcome"}

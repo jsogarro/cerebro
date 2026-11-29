@@ -1,0 +1,172 @@
+"""Deterministic test-only adapter seams for the offline fixture workbench.
+
+Plugs into the provider component registry and academic search tool seam only
+when imported by ``tests.e2e.stack_app`` (used by ``docker-compose.e2e.yml``
+and ``scripts/run_fixture_workbench.sh``). Every run still traverses real HTTP
+routing, ``WorkflowLaunchService`` admission, ``DirectExecutionService``
+persistence, ``LiteratureReviewAgent``, ``ToolBoundary`` grant/audit checks,
+``SearchEvidenceRecorder``, ``FilesystemSnapshotStore``, ``research_report``
+persistence, and ``ClaimSupportEvaluationService`` containment evaluation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Final
+
+from src.agents import llm_worker_base
+from src.agents.integrations import mcp_tool_specs
+from src.ai_brain.providers.base_provider import (
+    BaseProvider,
+    ModelCapability,
+    ModelRequest,
+    ModelResponse,
+)
+from src.api.services import component_catalog
+from src.core.acquisition.search_result import source_text
+
+FIXTURE_HOLD_SENTINEL: Final[str] = "[fixture:hold-for-cancel]"
+FIXTURE_MANIFEST_PATH: Final[Path] = (
+    Path(__file__).resolve().parent / "fixtures" / "claim_support_manifest.json"
+)
+
+FIXTURE_SOURCE_TITLE: Final[str] = (
+    "Controlled Spatiotemporal Graph Benchmark for Quarterly Corporate Revenue"
+)
+FIXTURE_SOURCE_ABSTRACT: Final[str] = (
+    "Across five controlled corporate filings, spatiotemporal graph neural "
+    "network benchmark cohorts reduced quarterly revenue forecast error by "
+    "14 percent relative to autoregressive baselines under identical feature budgets."
+)
+FIXTURE_SOURCE_RECORD: Final[dict[str, Any]] = {
+    "id": "fixture-stgnn-2026-001",
+    "source": "arxiv",
+    "title": FIXTURE_SOURCE_TITLE,
+    "abstract": FIXTURE_SOURCE_ABSTRACT,
+    "authors": ["Fixture Researcher"],
+    "year": 2026,
+    "venue": "Controlled Fixture Archive",
+    "url": "https://fixture.cerebro.local/papers/stgnn-revenue-2026",
+    "doi": "10.5555/cerebro-fixture-001",
+    "relevance_score": 0.98,
+}
+FIXTURE_SOURCE_TEXT: Final[str] = source_text(FIXTURE_SOURCE_RECORD)
+FIXTURE_SOURCE_SHA256: Final[str] = hashlib.sha256(
+    FIXTURE_SOURCE_TEXT.encode("utf-8")
+).hexdigest()
+
+FIXTURE_SUPPORTED_CLAIM: Final[str] = (
+    "Synthetic ST-GNN benchmark cohorts reduced quarterly revenue forecast error "
+    "by 14 percent across five controlled filings."
+)
+FIXTURE_EXACT_QUOTE: Final[str] = (
+    "reduced quarterly revenue forecast error by 14 percent"
+)
+
+
+class FixtureAcademicSearchTool:
+    """Deterministic zero-network search tool returning the synthetic source."""
+
+    async def execute(self, **kwargs: Any) -> dict[str, Any]:
+        query = str(kwargs.get("query") or "")
+        databases = list(kwargs.get("databases") or ["arxiv"])
+        if not query:
+            return {"success": False, "error": "Query is required"}
+        payload: dict[str, Any] = {
+            "success": True,
+            "results": [dict(FIXTURE_SOURCE_RECORD)],
+            "query": query,
+            "total": 1,
+            "filters_applied": {},
+            "excluded": {"out_of_range": 0, "unknown_year": 0},
+        }
+        if len(databases) == 1:
+            payload["source"] = databases[0]
+        else:
+            payload["sources"] = databases
+        return payload
+
+
+class FixtureDeepSeekProvider(BaseProvider):
+    """Deterministic zero-network provider for offline fixture runs."""
+
+    def _get_provider_name(self) -> str:
+        return "deepseek"
+
+    def _get_supported_capabilities_legacy(self) -> list[ModelCapability]:
+        return [
+            ModelCapability.TEXT_GENERATION,
+            ModelCapability.CHAT,
+            ModelCapability.ANALYSIS,
+            ModelCapability.REASONING,
+        ]
+
+    def _get_supported_models_legacy(self) -> list[str]:
+        return [
+            "deepseek-v3",
+            "deepseek-chat",
+            "deepseek-reasoner",
+            "deepseek-coder",
+            "deepseek-math",
+        ]
+
+    def _get_model_context_window_legacy(self, model_name: str) -> int:
+        return 64_000
+
+    def _get_model_cost_legacy(self, model_name: str) -> float:
+        return 0.0
+
+    async def generate(
+        self, request: ModelRequest, model_name: str | None = None
+    ) -> ModelResponse:
+        if FIXTURE_HOLD_SENTINEL in (request.prompt or ""):
+            await asyncio.sleep(30)
+
+        payload = {
+            "literature_analysis": {
+                "key_findings": [
+                    f"Fixture synthesis begins. {FIXTURE_SUPPORTED_CLAIM} "
+                    "Further external validation remains outside this controlled fixture."
+                ],
+                "research_gaps": [
+                    "Live macroeconomic regime shifts are excluded from the controlled fixture corpus."
+                ],
+                "methodologies_used": ["Controlled fixture synthesis"],
+                "quality_assessment": "Grounded in the pinned synthetic fixture snapshot.",
+            }
+        }
+        content = json.dumps(payload, sort_keys=True)
+        response = ModelResponse(
+            request_id=request.request_id,
+            content=content,
+            model_name=model_name or "deepseek-v3",
+            provider=self.provider_name,
+            prompt_tokens=120,
+            completion_tokens=60,
+            total_tokens=180,
+            latency_ms=1,
+            confidence_score=0.95,
+            success=True,
+            cost_estimate=0.0,
+            finish_reason="stop",
+        )
+        return await self._postprocess_response(response, request)
+
+
+def install_fixture_workbench_adapters() -> None:
+    """Register the deterministic provider and search seams for fixture runs."""
+    component_catalog._PROVIDER_COMPONENTS["deepseek"] = FixtureDeepSeekProvider
+    component_catalog.get_default_component_registry.cache_clear()
+    llm_worker_base._PLAN_ROUTERS.clear()
+
+    def _fixture_academic_search(self: mcp_tool_specs.ResearchToolSet) -> Any:
+        if self._academic_search is None:
+            self._academic_search = FixtureAcademicSearchTool()
+        return self._academic_search
+
+    mcp_tool_specs.ResearchToolSet.academic_search = property(  # type: ignore[assignment]
+        _fixture_academic_search
+    )

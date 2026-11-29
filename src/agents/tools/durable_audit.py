@@ -39,6 +39,14 @@ from src.repositories.tenant_scope import (
 )
 from src.repositories.tool_invocation_repository import ToolInvocationRepository
 
+
+def _utc(value: datetime | None) -> datetime | None:
+    """Stamp UTC on naive timestamps returned by SQLite timezone-aware columns."""
+    if value is None or value.tzinfo is not None:
+        return value
+    return value.replace(tzinfo=UTC)
+
+
 _REPLAYABLE_TERMINAL_STATUSES: Final[tuple[str, ...]] = tuple(
     status.value
     for status in (
@@ -501,7 +509,7 @@ class SessionToolAuditStore:
             ("idempotency_key", row.idempotency_key, invocation.idempotency_key),
             ("input_trust", row.input_trust, invocation.input_trust.value),
             ("producer_kind", row.producer_kind, invocation.producer_kind.value),
-            ("requested_at", row.requested_at, invocation.requested_at),
+            ("requested_at", _utc(row.requested_at), _utc(invocation.requested_at)),
             ("schema_version", row.contract_schema_version, invocation.schema_version),
         )
         for field_name, persisted_value, requested_value in immutable_fields:
@@ -578,10 +586,10 @@ class SessionToolAuditStore:
             prompt_binding=SessionToolAuditStore._prompt_binding(row),
             error_code=row.error_code,
             status_reason=row.status_reason,
-            requested_at=row.requested_at,
-            completed_at=row.completed_at,
+            requested_at=_utc(row.requested_at) or row.requested_at,
+            completed_at=_utc(row.completed_at),
             lease_owner_id=row.lease_owner_id,
-            lease_expires_at=row.lease_expires_at,
+            lease_expires_at=_utc(row.lease_expires_at),
         )
 
     @staticmethod
