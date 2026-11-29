@@ -40,13 +40,13 @@ The `docker-compose.yml` stack runs these services.
 | `postgres` | `postgres:16-alpine`, initialised from `docker/init.sql`. |
 | `redis` | `redis:7-alpine` with `--appendonly yes`. The API's idempotency store and rate-limit store connect to it through `REDIS_URL`. |
 | `web` | The React workbench built from `cerebro/web`, served by its own nginx on container port 8080. |
-| `nginx` | A reverse proxy built from `docker/nginx/nginx.conf`. It answers `/health` itself, proxies `/api/` and `/ws` to the `api` upstream, serves `/docs` from its own static root and proxies every other path to the `web` upstream. |
+| `nginx` | A reverse proxy built from `docker/nginx/nginx.conf`. It proxies `/health`, `/ready`, `/api/` and `/ws` to the `api` upstream, serves `/docs` from its own static root and proxies every other path to the `web` upstream. |
 | `pgadmin`, `redis-commander` | Development tools in the `dev-tools` profile. |
 
 ```mermaid
 flowchart LR
     client([Client]) --> nginx
-    nginx -->|"/api/ and /ws"| api
+    nginx -->|"/health, /ready, /api/ and /ws"| api
     nginx -->|"all other paths"| web
     api --> postgres[(Postgres)]
     api --> redis[(Redis)]
@@ -62,12 +62,12 @@ See the [deployment guide](../deployment-monitoring-guide.md) for how the servic
 2. Builds the MASR runtime with `MASRRuntime.create(settings)` and stores it on `app.state.masr_runtime`.
 3. Initialises the shared `event_publisher`. A failure is logged and startup continues.
 4. Calls `init_db()`. On success the flag `database_initialized` is true. `init_db` creates the engine and session factory and runs `SELECT 1`; if that probe fails it closes the engine and re-raises, and `lifespan` catches the exception, logs `Database initialization failed` and continues with `database_initialized` false.
-5. When `DATABASE_URL` contains `sqlite`, creates these tables with `Base.metadata.create_all`: `research_projects`, `research_results`, `workflow_checkpoints`, `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_run_config_snapshots`, `agent_run_events` and `agent_run_event_outbox`. On Postgres `lifespan` creates no tables; the schema comes from the migrations in `alembic/versions`.
+5. When `DATABASE_URL` contains `sqlite`, creates these tables with `Base.metadata.create_all`: `research_projects`, `research_results`, `workflow_checkpoints`, `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_run_config_snapshots`, `agent_run_events`, `agent_run_event_outbox`, `agent_evaluation_results`, `model_call_reservations`, `experiments`, `experiment_variants`, `experiment_assignments`, `experiment_results` and `experiment_analyses`. On Postgres `lifespan` creates no tables; the schema comes from the migrations in `alembic/versions`.
 6. Creates `GeminiService` only when `GEMINI_API_KEY` is set. Otherwise it logs that agents use fallback responses.
 7. Builds the component registry with `build_application_component_registry()`.
 8. Looks up the session factory with `get_session_factory()` when `database_initialized` is true; a failure leaves `durable_session_factory` as `None`.
 9. Calls `configure_direct_execution_service(gemini_service=..., masr_router=masr_runtime.router, component_registry=..., session_factory=durable_session_factory, event_publisher=event_publisher)`.
-10. Sets the execution authority resolver on the service: a resolver already present on `app.state.execution_authority_resolver` wins; otherwise, with a session factory, it builds a `PersistedExecutionAuthorityResolver` and warms it with `warm_from_snapshots`; without a session factory the resolver is `None`.
+10. Sets the execution authority resolver on the service: a resolver already present on `app.state.execution_authority_resolver` wins; otherwise, with a maintenance session factory, it builds a `PersistedExecutionAuthorityResolver` (using `maintenance_session_factory` and `write_session_factory=durable_session_factory`) without warming historical snapshots at startup, resolving authorities via tenant-scoped async DB lookups (`resolve_async`); without a session factory the resolver is `None`.
 11. With a session factory, calls `restore_active_executions()` and then creates and starts an `OutboxRelay(session_factory=..., event_publisher=...)`. Without a session factory neither runs.
 12. Creates and starts `AuditLogger(session_factory=durable_session_factory)` and stores it on `app.state.audit_logger`.
 13. Stores the `DirectExecutionService` on `app.state.direct_execution_service`.
@@ -78,7 +78,7 @@ See the [deployment guide](../deployment-monitoring-guide.md) for how the servic
 
 When the database is unavailable at startup, the service runs with no session factory: runs are held in process memory only, no durable rows or events are written, the outbox relay does not start and `execution_authority_resolver` is `None`, so the API refuses every request that starts a research execution with `EXECUTION_AUTHORITY_UNAVAILABLE` (or `EXECUTION_AUTHORITY_REQUIRED` when it carries no authority reference).
 
-On shutdown, `lifespan` first closes `websocket_manager`, then shuts down Langfuse with a 5 second timeout, then closes the resources registered above in reverse order of registration. A failure while closing one resource is logged and does not stop the others (`_close_lifespan_resource`). The lifespan does not call `close_db`.
+On shutdown, `lifespan` first closes `websocket_manager`, then shuts down Langfuse with a 5 second timeout, then closes the resources registered above in reverse order of registration. A failure while closing one resource is logged and does not stop the others (`_close_lifespan_resource`). When `lifespan` opened the database engine itself, it registers `close_db` with the exit stack so shutdown closes the engine and its pool.
 
 ## Request path
 
@@ -86,16 +86,17 @@ The table lists the middleware outermost first, which is the order a request mee
 
 | Position | Middleware | Registered as |
 |---|---|---|
-| 1 | `CORSMiddleware` | `app.add_middleware`, registered last |
-| 2 | `SecurityHeadersMiddleware` | `app.middleware("http")`, with HSTS enabled when `ENVIRONMENT` is not `development` |
-| 3 | `log_rejected_requests` | `app.middleware("http")` |
-| 4 | `AuthMiddleware` | `app.add_middleware` |
-| 5 | `LLMCostDriftMiddleware` | `app.add_middleware` |
-| 6 | `RateLimitMiddleware` | `app.add_middleware`, with `ResilientRateLimitStore(RedisRateLimitStore(...))`, `requests_per_minute=settings.MAX_REQUESTS_PER_MINUTE` and `enabled=settings.ENABLE_RATE_LIMITING` |
-| 7 | `AuditTrailMiddleware` | `app.middleware("http")` |
-| 8 | `IdempotencyMiddleware` | `app.add_middleware`, registered first, with `ResilientIdempotencyStore(RedisIdempotencyStore(...))` |
+| 1 | `McpOriginMiddleware` | `app.add_middleware`, registered last; rejects disallowed `Origin` headers on `/mcp` with 403 before CORS or authentication |
+| 2 | `CORSMiddleware` | `app.add_middleware`, inside `McpOriginMiddleware` for `/mcp` and outermost for all other routes |
+| 3 | `SecurityHeadersMiddleware` | `app.middleware("http")`, with HSTS enabled when `ENVIRONMENT` is not `development` |
+| 4 | `log_rejected_requests` | `app.middleware("http")` |
+| 5 | `AuthMiddleware` | `app.add_middleware` |
+| 6 | `LLMCostDriftMiddleware` | `app.add_middleware` |
+| 7 | `RateLimitMiddleware` | `app.add_middleware`, with `ResilientRateLimitStore(RedisRateLimitStore(...))`, `requests_per_minute=settings.MAX_REQUESTS_PER_MINUTE` and `enabled=settings.ENABLE_RATE_LIMITING` |
+| 8 | `AuditTrailMiddleware` | `app.middleware("http")` |
+| 9 | `IdempotencyMiddleware` | `app.add_middleware`, registered first, with `ResilientIdempotencyStore(RedisIdempotencyStore(...))` |
 
-CORS terminates browser preflight requests before authentication. `AuthMiddleware` validates the JWT for every request except the exact method-and-path pairs in `PUBLIC_ROUTE_ALLOWLIST` (`src/middleware/auth_middleware.py`). Audit sits inside authentication and rate limiting, so a request they reject does not cause a durable audit write.
+`McpOriginMiddleware` guards `/mcp` against disallowed browser origins before CORS, and `CORSMiddleware` terminates browser preflight requests on other routes before authentication. `AuthMiddleware` validates a JWT for every request except the exact method-and-path pairs in `PUBLIC_ROUTE_ALLOWLIST` (`src/middleware/auth_middleware.py`), and accepts Personal Access Tokens (`PAT_PREFIX`, validated through `PersonalAccessTokenService`) exclusively on `/mcp` (rejecting PATs on all other paths with 401). Audit sits inside authentication and rate limiting, so a request they reject does not cause a durable audit write.
 
 Three exception handlers return the error envelope from `src/api/middleware/error_envelope.py`: `HTTPException`, `RequestValidationError` and `Exception`.
 
@@ -106,22 +107,34 @@ Routers mounted by `src/api/main.py`:
 | none (`/health`, `/ready`, `/live`) | `src/api/routes/health.py` |
 | `/api/v1/auth` | `src/api/auth/auth_router.py` |
 | `/api/v1/users` | `src/api/routes/users.py` |
+| `/api/v1/memory` | `src/api/routes/memory.py` |
+| `/api/v1/admin` | `src/api/routes/admin_security.py` |
 | `/api/v1/research` | `src/api/routes/research.py` |
 | `/api/v1/reports` | `src/api/routes/reports.py` |
+| `/api/v1` (`/workflows`, `/workflows/{workflow_id}`) | `src/api/routes/workflows.py` |
+| `/api/v1/documents` | `src/api/routes/documents.py` |
+| `/api/v1` (`/critique-config`, `/documents/.../critiques`, `/critiques/...`) | `src/api/routes/critiques.py` |
+| `/api/v1` (`/documents/.../revisions`, `/revisions/...`) | `src/api/routes/revisions.py` |
+| `/api/v1` (`/similarity-config`, `/documents/.../similarity-checks`, `/similarity-checks/...`) | `src/api/routes/similarity_checks.py` |
+| `/api/v1` (`/documents/{document_id}/grammar`, `/reports/{report_id}/grammar`) | `src/api/routes/grammar.py` |
 | `/api/v1/query` | `src/api/routes/query_api.py` |
 | `/api/v1/agents` | `src/api/routes/agent_api.py` |
 | `/api/v1/masr` | `src/api/routes/masr_api.py` |
 | `/api/v1/supervisors` | `src/api/routes/supervisor_api.py` |
 | `/api/v1/talkhier` | `src/api/routes/talkhier_api.py` |
 | none (`/ws`, `/ws/projects/{project_id}`, `/ws/cli/{project_id}`, `/ws/runs/{run_id}`, `/ws/health`) | `src/api/routes/websocket.py` |
+| `/api/v1` (`/runs/{run_id}/evidence`, `/runs/{run_id}/evidence/{evidence_id}/excerpt`) | `src/api/routes/run_evidence.py` |
 | `/api/v1` (`/runs/{run_id}/events`) | `src/api/routes/run_stream.py` |
-| `/metrics` | Prometheus ASGI app from `prometheus_client.make_asgi_app` |
+| `/api/v1/runs` | `src/api/routes/runs.py` |
+| `/api/v1/costs` | `src/api/routes/costs.py` |
+| `/metrics` (when `ENABLE_METRICS` is true) | Prometheus ASGI app from `prometheus_client.make_asgi_app` |
+| `/mcp` (mounted during `lifespan` when `MCP_SERVER_ENABLED` is true) | stateless Streamable HTTP FastMCP sub-app from `src/mcp/server.py` |
 
 See [HTTP API](03-http-api.md) for the request and response contracts and [authentication and tenancy](04-authentication-and-tenancy.md) for the identity model.
 
 ## Execution paths
 
-**(a) The plan path.** `POST /api/v1/query/research` (and its `/analyze` and `/synthesize` wrappers) call `DirectExecutionService.start_research_execution`; the `/literature`, `/methodology` and `/comparison` wrappers build their request without an `authority_reference`, so their start attempt is refused with `EXECUTION_AUTHORITY_REQUIRED` (see [research execution](05-research-execution.md#entry-points)); `POST /api/v1/research/projects` calls it too, without an `organization_id`, so that start attempt is refused (see [research execution](05-research-execution.md#entry-points)). The service resolves an execution authority binding and asks MASR for a routing proposal (`_propose_routing`). It compiles the proposal against the binding with `ExecutionPlanCompiler`, validates the plan with `MASRSupervisorBridge.admit_execution_plan`, admits the run in the database (`_admit_run`) and starts a background task. The task calls `MASRSupervisorBridge.execute_execution_plan`, which delegates to `ExecutionPlanTopologyExecutor`. That executor runs plan-local worker instances directly: it does not consult MASR, supervisors, LangGraph StateGraphs or the verification gate. [Research execution](05-research-execution.md) documents this path step by step.
+**(a) The plan path.** `POST /api/v1/query/research` and its `/analyze`, `/synthesize`, `/literature`, `/methodology` and `/comparison` wrappers all share the launch and authority contract: reference-free launches (omitting `authority_reference`) route through `WorkflowLaunchService.launch` (requiring `Idempotency-Key` and authenticated `TenantContext`, minting a run-specific `ExecutionAuthorityBinding` from `ExecutableWorkflowCatalog` and admitting through `DirectExecutionService.admit_trusted_execution`), while requests supplying an explicit `authority_reference` call `DirectExecutionService.start_research_execution` with fixed-run replay semantics. `POST /api/v1/research/projects` defaults to explicit draft creation (`status=draft`, zero runs), and when `auto_start=true`, `start=true`, `workflow_id` or `authority_reference` is supplied, creates the project and admits its run passing the authenticated tenant `organization_id` (via `WorkflowLaunchService` or `DirectExecutionService.prepare_research_execution`/`start_research_execution`); `POST /api/v1/research/projects/{project_id}/start` starts a governed run on an existing project via the same paths (see [research execution](05-research-execution.md#entry-points)). The service resolves or mints an execution authority binding and asks MASR for a routing proposal (`_propose_routing`). It compiles the proposal against the binding with `ExecutionPlanCompiler`, validates the plan with `MASRSupervisorBridge.admit_execution_plan`, admits the run in the database (`_admit_run`) and starts a background task. The task calls `MASRSupervisorBridge.execute_execution_plan`, which delegates to `ExecutionPlanTopologyExecutor`. That executor runs plan-local worker instances directly: it does not consult MASR, supervisors or LangGraph `StateGraph`s; when a plan declares `verification_loop` in `evaluator_requirements`, it runs the configured `VerificationAgent` verifier loop (`MASRSupervisorBridge._verify_plan_worker_output`) over worker outputs. [Research execution](05-research-execution.md) documents this path step by step.
 
 ```mermaid
 flowchart TD

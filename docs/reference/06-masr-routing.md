@@ -21,7 +21,7 @@ MASR (Multi-Agent System Router) turns a query into a routing decision: a comple
 | `POST /api/v1/masr/feedback` | Active (labelled data only) | `MASRRoutingService.submit_feedback` | `src/api/services/masr_routing_service.py` (`LabelledRoutingFeedback`) |
 | History-based strategy heuristic | Active | `MASRouter._select_routing_strategy` | `src/ai_brain/router/routing_metrics.py` (`RoutingMetricsCollector.get_adaptive_strategy`) |
 | Adaptive worker allocation (Thompson sampling) | Off by default (dark recording active) | `ADAPTIVE_ROUTING_ENABLED=true` | `src/ai_brain/router/masr.py` (`MASRouter._get_adaptive_allocation_adjustment`) |
-| Memory-informed routing | Not wired | `MEMORY_INFORMED_ROUTING_ENABLED=true` | `src/ai_brain/router/masr.py` (`MASRouter._get_episodic_routing_prior`) |
+| Memory-informed routing | Off by default | `MEMORY_INFORMED_ROUTING_ENABLED=true` (memory attached in API `lifespan`) | `src/ai_brain/router/masr.py` (`MASRouter._get_episodic_routing_prior`) |
 | Routing outcome recorder | Active (dark recording) | `OutboxRelay` (`adaptive_outcome` destination) | `src/api/services/adaptive_outcome_outbox_handler.py`, `src/ai_brain/router/outcome_recorder.py` |
 | Adaptive routing metrics | Active | Prometheus registry | `src/ai_brain/router/routing_observability.py` |
 
@@ -29,7 +29,7 @@ MASR (Multi-Agent System Router) turns a query into a routing decision: a comple
 
 `MASRouter.route` returns a `RoutingDecision` (`src/ai_brain/router/masr.py`). The research execution path treats that decision as a proposal: `DirectExecutionService._propose_routing` asks MASR for it, and `ExecutionPlanCompiler.compile` (`src/ai_brain/router/execution_plan_compiler.py`) compares it with the trusted execution authority and rejects any mismatch in strategy, collaboration mode, worker types, supervisor type (not checked for `fast_path` and `direct`, which have no supervisor node), domains or provider and model routes. MASR cannot supply the worker list, provider policy or budget that the compiled `ExecutionPlan` carries. See [research execution](05-research-execution.md).
 
-`route` catches every `Exception` raised while routing, including a rejection by an open circuit breaker, and `_create_fallback_decision` returns a `DIRECT` decision with one worker of type `general`, supervisor type `general`, `confidence_score` 0.3, `fallback_strategy` `error_recovery` and the `llama3.3:70b` model specification.
+For unshaped routing (`shape=None`), `route` catches every `Exception` raised while routing, including a rejection by an open circuit breaker, and `_create_fallback_decision` returns a `DIRECT` decision with one worker of type `general`, supervisor type `general`, `confidence_score` 0.3, `fallback_strategy` `error_recovery` and the `llama3.3:70b` model specification. For shape-constrained routing (`shape` supplied, as on catalogue launches), `WorkflowShapeUnsupportedError` propagates directly and any other routing exception is raised as `WorkflowShapeUnsupportedError` instead of returning the fallback decision.
 
 ## Query analysis
 
@@ -130,7 +130,7 @@ In application startup (`src/api/main.py` lifespan), `ConfigurationIntegrationSe
 
 ## Caching and circuit breaking
 
-`RoutingCacheManager` (`src/ai_brain/router/routing_cache.py`) holds routing decisions in process memory when `MASR_ENABLE_CACHING` is `true` (default). The key is an MD5 hash of the lower-cased, stripped query, `context["user_id"]`, `context["domain"]`, the requested strategy and the constraints. `MASR_CACHE_MAX_SIZE` (default 1000) bounds the cache; when it is exceeded, the `MASR_CACHE_EVICTION_BATCH_SIZE` (default 100) entries with the oldest decision timestamp are removed. A cache hit does not refresh an entry. The cache is bypassed and never written when adaptive allocation is enabled or the request carries the fixture execution policy.
+`RoutingCacheManager` (`src/ai_brain/router/routing_cache.py`) holds routing decisions in process memory when `MASR_ENABLE_CACHING` is `true` (default). The key is an MD5 hash of the lower-cased, stripped query, `context["organization_id"]`, `context["user_id"]`, `context["domain"]`, the requested strategy and the constraints. `MASR_CACHE_MAX_SIZE` (default 1000) bounds the cache; when it is exceeded, the `MASR_CACHE_EVICTION_BATCH_SIZE` (default 100) entries with the oldest decision timestamp are removed. A cache hit does not refresh an entry. The cache is bypassed and never written when adaptive allocation is enabled or the request carries the fixture execution policy.
 
 `MASRouter` runs the whole routing body through the shared `CircuitBreaker` (`src/core/tools/circuit.py`, the same implementation `GeminiService` uses) with `circuit_failure_threshold` 5 and `circuit_timeout_seconds` 60 as its cooldown. While the breaker is open the pass is rejected, and `route` returns the fallback decision described under [Role in execution](#role-in-execution). After the cooldown the breaker admits one trial pass: its success closes the breaker, its failure reopens it, and a cancelled trial gives the slot back without counting as either. An outcome from a call admitted before the breaker opened is ignored, so a late success cannot close an open breaker. The breaker is exposed as `MASRouter.routing_circuit_breaker`.
 
@@ -257,7 +257,7 @@ Two offline scripts evaluate the allocation policy without enabling it; see the 
 - `src/ai_brain/router/query_analyzer.py`: `QueryComplexityAnalyzer`, `ComplexityAnalysis`, `QueryDomain`
 - `src/ai_brain/router/query_decomposer.py`: `QueryDecomposer`, `QueryDecomposition`
 - `src/ai_brain/router/cost_optimizer.py`: `CostOptimizer`, `OptimizationStrategy`, legacy model specifications
-- `src/ai_brain/router/hierarchical_cost_model.py`: `HierarchicalCostOptimizer` (unused)
+- `src/ai_brain/router/hierarchical_cost_model.py`: `HierarchicalCostOptimizer` (used by `MASRRoutingService` and `compute_hierarchical_catalog_cost` for catalogue cost estimation)
 - `src/ai_brain/router/routing_cache.py`: `RoutingCacheManager`
 - `src/ai_brain/router/routing_types.py`: `RoutingStrategy`, `AgentAllocation`, `RoutingExecutionPolicy`, adaptive metadata types
 - `src/ai_brain/router/routing_metrics.py`: `RoutingMetricsCollector`

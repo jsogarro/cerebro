@@ -17,9 +17,9 @@ Cerebro has 17 worker agents, four domain supervisors, a direct agent API and a 
 | Worker tool-call loop | Active | `LLMWorkerAgentBase.execute` | `src/agents/llm_worker_base.py` (`_execute_model_tool_call`) |
 | OpenRouter route for workers | Off by default | `MULTI_PROVIDER_ROUTING_ENABLED=true` | `src/agents/llm_worker_base.py` (`_build_legacy_openrouter_route`) |
 | Constraint pinning | Off by default | `ENABLE_CONSTRAINT_PINNING=true` | `src/agents/supervisors/base_supervisor.py` (`BaseSupervisor.execute`) |
-| Bounded parallel worker execution | Not wired | none | `src/agents/supervisors/base_supervisor.py` (`execute_workers_parallel`) |
+| Bounded parallel worker execution | Active (helper called by `broadcast_to_workers`; unused by supervisor graph nodes) | `BaseSupervisor.broadcast_to_workers` | `src/agents/supervisors/base_supervisor.py` (`execute_workers_parallel`) |
 | Supervisor refinement rounds | Not wired | none | `src/agents/supervisors/base_supervisor.py` (`coordinate_refinement_round`) |
-| Procedural memory context in worker prompts | Not wired | `MEMORY_INFORMED_ROUTING_ENABLED=true` | `src/agents/llm_worker_base.py` (`_get_procedural_context`) |
+| Procedural memory context in worker prompts | Off by default | `MEMORY_INFORMED_ROUTING_ENABLED=true` (`procedural_memory` attached in API `lifespan`) | `src/agents/llm_worker_base.py` (`_get_procedural_context`) |
 
 ## Domains, supervisors and workers
 
@@ -32,7 +32,7 @@ Cerebro has 17 worker agents, four domain supervisors, a direct agent API and a 
 | `methodology` | `MethodologyAgent` | `src/agents/methodology_agent.py` | research | research |
 | `synthesis` | `SynthesisAgent` | `src/agents/synthesis_agent.py` | research | research |
 | `citation` | `CitationAgent` | `src/agents/citation_agent.py` | research | research |
-| `content_planning` | `ContentPlanningAgent` | `src/agents/content_agents.py` | content | content (registered, never called) |
+| `content_planning` | `ContentPlanningAgent` | `src/agents/content_agents.py` | content | content |
 | `drafting` | `DraftingAgent` | `src/agents/content_agents.py` | content | content |
 | `editing` | `EditingAgent` | `src/agents/content_agents.py` | content | content |
 | `optimization` | `OptimizationAgent` | `src/agents/content_agents.py` | content | content |
@@ -76,7 +76,7 @@ The data classes are in `src/agents/models.py` and are frozen dataclasses:
 - **Structured output.** `_generate_structured_with_routing(prompt, schema, task)` routes the same way and validates against a Pydantic schema. `MethodologyAgent` and `SynthesisAgent` use it and return a built-in canned analysis, still with the status `success`, when structured generation raises.
 - **Tools.** A worker overrides `_register_tools(registry)`; only `DataAnalysisAgent` registers a tool (`ArithmeticTool`). The model requests a tool with exactly `{"tool_call": {"name": ..., "arguments": {...}}}`; anything else is ordinary text. One tool call per execution is allowed (`MAX_TOOL_MODEL_TURNS` is 2 model turns), a second request ends in a failed result with `error_type` `tool_loop_limit`. If `config["tool_allowlist"]` is present, tools outside it return `tool_not_allowed`. The call goes through `ToolRegistry.execute` with the task's identity, capability grants and budget. Workers built from an execution plan receive the live MCP tool path unless `MCP_TOOL_PATH_ENABLED=false` (default `true`). Other failure codes are `malformed_tool_call`, `tool_execution_error`, `tool_call_failed` and `final_generation_failed`. See [tool boundary and evidence](09-tool-boundary-and-evidence.md).
 
-> **Not wired.** `_get_procedural_context` would add a `Past Successful Approaches` block to the prompt when `MEMORY_INFORMED_ROUTING_ENABLED` is true and `LLMWorkerAgentBase.procedural_memory` is set. The class attribute is `None` and nothing in `src` assigns it, so no worker prompt carries procedural context.
+> **Off by default.** API startup (`src/api/main.py` lifespan) assigns `LLMWorkerAgentBase.procedural_memory = memory_system.procedural_memory` (restoring the previous value on shutdown). When `MEMORY_INFORMED_ROUTING_ENABLED` is `true`, `_get_procedural_context` retrieves tenant-scoped strategies using trusted `task.context["organization_id"]` (failing closed when absent) and appends a `DERIVED_UNTRUSTED` `Past Successful Approaches` advisory block to the worker prompt.
 
 ## Worker behaviour notes
 
@@ -105,7 +105,7 @@ Supervisors send each worker a TalkHier message; `CommunicationProtocol._send_me
 
 ## Supervisors
 
-`BaseSupervisor` (`src/agents/supervisors/base_supervisor.py`) extends `BaseAgent`. A subclass implements `_register_worker_types`, `_build_workflow_graph` and `_coordinate_workers`. `_build_workflow_graph` returns nothing; it compiles a LangGraph `StateGraph` onto `self.workflow_graph`. `execute` instantiates the registered workers from the component registry, builds a `SupervisionState`, runs the graph with `ainvoke` and returns an `AgentResult` whose `status` is `completed` when `consensus_score` reaches the supervisor's `quality_threshold` (default 0.85) and `partial` otherwise. The content and finance supervisors score at most `min(0.9, 0.5 + 0.1 * 3) = 0.8`, because three worker results are recorded, so with the default threshold they return `partial`; the analytics supervisor can reach 0.92. Its `output` holds `worker_results`, `supervision_quality` and `coordination_metadata`.
+`BaseSupervisor` (`src/agents/supervisors/base_supervisor.py`) extends `BaseAgent`. A subclass implements `_register_worker_types`, `_build_workflow_graph` and `_coordinate_workers`. `_build_workflow_graph` returns nothing; it compiles a LangGraph `StateGraph` onto `self.workflow_graph`. `execute` instantiates the registered workers from the component registry, builds a `SupervisionState`, runs the graph with `ainvoke` and returns an `AgentResult` whose `status` is `completed` when `consensus_score` reaches the supervisor's `quality_threshold` (default 0.85) and `partial` otherwise. The finance supervisor scores at most `min(0.9, 0.5 + 0.1 * 3) = 0.8`, because three worker results are recorded, so with the default threshold it returns `partial`; the content supervisor records up to four worker results and can reach `min(0.9, 0.5 + 0.1 * 4) = 0.9`, and the analytics supervisor can reach 0.92. Its `output` holds `worker_results`, `supervision_quality` and `coordination_metadata`.
 
 | Supervisor | Graph nodes in order |
 |---|---|
@@ -126,7 +126,7 @@ Every worker call in a supervisor phase goes through `_send_worker_verified`, wh
 
 `src/qa/mast.py` (`MASTLabeler`) labels each verification result with failure modes and returns them in `AgentResult.metadata` (`mast_failures`, `mast_confidence`, `verification_rounds`, `revision_history`). The labels are `FM-1.1` (disobey task specification), `FM-1.3` (step repetition), `FM-1.5` (unaware of termination conditions), `FM-2.6` (reasoning-action mismatch) and `FM-3.2` (no or incomplete verification).
 
-> **Not wired.** `BaseSupervisor.execute_workers_parallel` runs worker messages through `BoundedTaskRunner` with `max_parallel_workers` (default 5) and isolates worker failures. Every supervisor phase calls workers one at a time through `_send_worker_verified`, and nothing in `src` calls `execute_workers_parallel`.
+`BaseSupervisor.execute_workers_parallel` runs worker messages through `BoundedTaskRunner` with `max_parallel_workers` (default 5) and isolates worker failures. `BaseSupervisor.broadcast_to_workers` calls `execute_workers_parallel` (and `coordinate_refinement_round` calls `broadcast_to_workers`), while concrete supervisor graph phases call workers one at a time through `_send_worker_verified`.
 
 > **Not wired.** `BaseSupervisor.coordinate_refinement_round` broadcasts a refinement prompt to the workers and scores consensus. Nothing in `src` calls it.
 
@@ -202,7 +202,7 @@ The router in `src/api/routes/talkhier_api.py` is mounted at `/api/v1/talkhier` 
 
 > **Off by default.** With `ENABLE_CONSTRAINT_PINNING=true`, `BaseSupervisor.execute` extracts routing, QA, format and security constraints from the original query into a request-local `ConstraintRegistry` and logs the count and extraction time. `CONSTRAINT_TYPES` (a JSON array or comma-separated list of `routing`, `qa`, `format` and `security`; default all four) selects the types, and an unknown value stops startup.
 
-The registry is created per call and discarded after the log line. `ConstraintRegistry.inject` has no call site in `src`, so extracted constraints are never added back to a prompt: enabling the flag changes only the log output.
+When `total_extracted > 0`, `BaseSupervisor.execute` binds that request-local `ConstraintRegistry` in `_ACTIVE_CONSTRAINT_REGISTRY` (`ContextVar`) for the duration of `_execute_supervision_workflow` (resetting it in `finally`) and records `pinned_constraints_count` in `state.supervision_metadata`. `BaseSupervisor.send_message_to_worker` reads `_ACTIVE_CONSTRAINT_REGISTRY` and calls `active_registry.inject(talkhier_content.content)` so extracted constraints are injected into outgoing worker messages.
 
 ## Adding a domain
 
