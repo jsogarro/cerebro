@@ -12,7 +12,8 @@ Cerebro reads configuration from process environment variables, optional dotenv 
 | Database and Redis settings | Active | `get_settings()` | `src/core/config.py` (`Settings`) |
 | MASR settings | Active | `get_settings()` | `src/core/config.py` (`Settings`) |
 | Adaptive routing settings | Off by default | `get_settings()` | `src/core/config.py` (`Settings`) |
-| Memory-informed routing settings | Not wired | `get_settings()` | `src/core/config.py` (`Settings`) |
+| Memory-informed routing settings | Off by default | `get_settings()` | `src/core/config.py` (`Settings`), `src/ai_brain/router/factory.py`, `src/ai_brain/memory/factory.py` |
+| Multi-tier memory settings | Active | `create_memory_system()` | `src/ai_brain/memory/factory.py` |
 | Providers settings | Active | `get_settings()` | `src/core/config.py` (`Settings`) |
 | MCP tool path settings | Active | `get_settings()` | `src/core/config.py` (`Settings`) |
 | Evaluation run settings | Active (evaluation harness only) | `get_settings()` | `src/core/config.py` (`Settings`) |
@@ -24,7 +25,7 @@ Cerebro reads configuration from process environment variables, optional dotenv 
 | Report variables | Active | `create_report_settings()` | `src/services/report_config.py` (`ReportSettings`) |
 | CLI variables (`RESEARCH_*`) | Active | `research-cli` | `src/cli/config.py` (`CLIConfig.from_env`) |
 | Document encryption key (`DOCUMENT_ENCRYPTION_KEY`) | Active | `require_document_key` at startup, `document_cipher()` | `src/core/memory_encryption.py` (`document_cipher`), `src/services/document_ingestion.py` |
-| Memory encryption key (`MEMORY_ENCRYPTION_KEY`) | Not wired | the memory tiers only | `src/core/memory_encryption.py` (`MemoryEncryption`) |
+| Memory encryption key (`MEMORY_ENCRYPTION_KEY`) | Active | `require_memory_key` at startup, `memory_cipher()` | `src/core/memory_encryption.py` (`memory_cipher`, `require_memory_key`) |
 | Compose-level variables | Active | `docker compose` | `docker-compose.yml`, `docker-compose.production.yml` |
 
 ## How configuration loads
@@ -112,16 +113,38 @@ A field is listed here when a production module outside `src/core/config.py` rea
 | `ADAPTIVE_ROUTING_POLICY_VERSION` | `masr-adaptive-v1` | `src/ai_brain/router/factory.py` (`settings_to_router_config`, `create_masr_router`, `MASRRuntime.create`) | policy version of persisted adaptive state and of the evaluator eligibility policy |
 | `ADAPTIVE_ROUTING_ALLOWED_EVALUATORS` | `{}` | `src/ai_brain/router/factory.py` (`settings_to_router_config`, `create_masr_router`, `MASRRuntime.create`) | evaluator name to allowed versions, for `EvaluatorEligibilityPolicy`; a JSON object |
 
-### Memory-informed routing
+### Multi-tier memory and memory-informed routing
 
-> **Not wired.** Memory-informed routing is read from settings and passed to the router and workers. `MASRouter.episodic_memory` and `LLMWorkerAgentBase.procedural_memory` start as `None` and no production code assigns them, so enabling the flag changes nothing. See [MASR routing](06-masr-routing.md).
+> **Wired; memory-informed routing off by default.** `create_memory_system` in `src/ai_brain/memory/factory.py` constructs `MultiTierMemorySystem` in the API lifespan, attaches `app.state.memory_system`, wires `MASRouter.episodic_memory`, `MASRouter.procedural_memory` and `LLMWorkerAgentBase.procedural_memory`, and connects `SemanticMemoryManager` to Qdrant at `SEMANTIC_MEMORY_VECTOR_DB_URL`. `MEMORY_INFORMED_ROUTING_ENABLED` defaults to `false`; when `true`, `MASRouter` queries domain-filtered `DECISION_MADE` episodes and `LLMWorkerAgentBase` injects `derived_untrusted` procedural context.
 
 | Setting | Default | Read by | Effect |
 |---|---|---|---|
-| `MEMORY_INFORMED_ROUTING_ENABLED` | `false` | `src/ai_brain/router/factory.py` (`settings_to_router_config`), `src/agents/llm_worker_base.py` (`_get_procedural_context`) | `create_masr_router` raises at startup when it is true; see the note above |
-| `MEMORY_ROUTING_MAX_WORKER_ADJUST` | `2` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | copied into router configuration; consumed only by the memory path above |
-| `MEMORY_ROUTING_FRESHNESS_DAYS` | `30` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | copied into router configuration; consumed only by the memory path above |
-| `MEMORY_PROMPT_MAX_PROCEDURES` | `3` | `src/ai_brain/router/factory.py` (`settings_to_router_config`), `src/agents/llm_worker_base.py` (`_get_procedural_context`) | limit on procedure lines in the prompt; reached only when a procedural memory exists |
+| `MEMORY_ENCRYPTION_KEY` | empty | `src/core/memory_encryption.py` (`memory_cipher`, `require_memory_key`), `src/ai_brain/memory/factory.py` | Fernet key (or comma-separated rotation list) encrypting working and episodic memory payloads; fails startup closed in non-development environments when any memory tier is enabled |
+| `MEMORY_ENABLE_CROSS_TIER` | `true` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | enables cross-tier retrieval across all four tiers |
+| `MEMORY_MAX_RECALL_ITEMS` | `10` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | maximum items returned per `intelligent_recall` |
+| `MEMORY_CONSOLIDATION_INTERVAL` | `3600` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | seconds between background memory consolidation passes |
+| `WORKING_MEMORY_ENABLED` | `true` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | enables Redis-backed working memory tier |
+| `WORKING_MEMORY_DEFAULT_TTL` | `3600` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | default item TTL in seconds |
+| `WORKING_MEMORY_CONVERSATION_TTL` | `7200` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | conversation context TTL in seconds |
+| `WORKING_MEMORY_MAX_MESSAGES_IN_CONTEXT` | `50` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | maximum messages retained per conversation context |
+| `WORKING_MEMORY_MAX_MEMORY_MB` | `512` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | configured working-memory budget in MB |
+| `WORKING_MEMORY_CLEANUP_INTERVAL` | `300` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | seconds between working-memory expiry sweeps |
+| `EPISODIC_MEMORY_ENABLED` | `true` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | enables episodic memory tier |
+| `EPISODIC_MEMORY_RETENTION_DAYS` | `90` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | days episodes are retained before cleanup |
+| `EPISODIC_MEMORY_MAX_SESSION_DURATION_HOURS` | `24` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | maximum episodic session duration in hours |
+| `SEMANTIC_MEMORY_ENABLED` | `true` | `src/ai_brain/memory/factory.py` (`build_memory_config`), `src/api/routes/health.py` (`readiness_check`) | enables Qdrant semantic memory tier and `/ready` Qdrant probe |
+| `SEMANTIC_MEMORY_VECTOR_DB_URL` | `http://localhost:6333` | `src/ai_brain/memory/factory.py` (`build_memory_config`), `src/api/routes/health.py` (`_check_qdrant`) | Qdrant base URL for semantic vector storage and readiness probes |
+| `SEMANTIC_MEMORY_COLLECTION_NAME` | `cerebro_semantic` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | Qdrant collection name |
+| `SEMANTIC_MEMORY_EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | optional local sentence-transformer model name (falls back to offline `deterministic_hash_v1`) |
+| `SEMANTIC_MEMORY_EMBEDDING_DIMENSION` | `384` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | vector dimension for Qdrant collection and offline embeddings |
+| `PROCEDURAL_MEMORY_ENABLED` | `true` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | enables procedural memory tier |
+| `PROCEDURAL_MEMORY_STORAGE_PATH` | `data/procedural_memory.json` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | JSON storage path for learned procedures |
+| `PROCEDURAL_MEMORY_MIN_CONFIDENCE` | `0.7` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | minimum confidence threshold for task procedure lookup |
+| `PROCEDURAL_MEMORY_MIN_USAGE_PROMOTION` | `5` | `src/ai_brain/memory/factory.py` (`build_memory_config`) | minimum usage count before procedure promotion |
+| `MEMORY_INFORMED_ROUTING_ENABLED` | `false` | `src/ai_brain/router/factory.py` (`settings_to_router_config`, `create_masr_router`), `src/agents/llm_worker_base.py` (`_get_procedural_context`) | enables episodic routing priors and procedural prompt context; raises if enabled without attached memory |
+| `MEMORY_ROUTING_MAX_WORKER_ADJUST` | `2` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | max ±N worker adjustment from episodic prior |
+| `MEMORY_ROUTING_FRESHNESS_DAYS` | `30` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | decay window in days for episodic routing priors |
+| `MEMORY_PROMPT_MAX_PROCEDURES` | `3` | `src/ai_brain/router/factory.py` (`settings_to_router_config`), `src/agents/llm_worker_base.py` (`_get_procedural_context`) | limit on `derived_untrusted` procedure lines injected into worker prompts |
 
 ### Providers
 
@@ -188,7 +211,7 @@ See [LLM providers](10-llm-providers.md) for how workers choose a provider.
 
 > **Not wired.** These fields are declared on `Settings`, and some are copied into `get_ai_brain_config()`. No production code reads them (the only caller of `get_ai_brain_config` reads just its `providers` entries), so setting them changes nothing.
 
-The table lists 96 rows: 95 fields of `Settings` and `OTEL_EXPORTER_OTLP_ENDPOINT`, which `Settings` does not declare. Together with the 62 `Settings` rows above they account for 157 of the 168 fields of `Settings`; the ten `DOCUMENT_*` fields are described in [uploaded documents](11a-documents.md) and `PROVIDER_TERMS_VERIFIED_ON` is not listed on this page.
+The table lists 67 rows: 66 fields of `Settings` and `OTEL_EXPORTER_OTLP_ENDPOINT`, which `Settings` does not declare. Together with the 87 wired `Settings` rows above they document the core fields on `Settings` (with the `DOCUMENT_*` fields described in [uploaded documents](11a-documents.md)).
 
 | Setting | Default | Family |
 |---|---|---|
@@ -221,27 +244,6 @@ The table lists 96 rows: 95 fields of `Settings` and `OTEL_EXPORTER_OTLP_ENDPOIN
 | `MODEL_ROUTER_HEALTH_CHECK_INTERVAL` | `300` | Provider switches and model router |
 | `MODEL_ROUTER_MAX_RETRIES` | `1` | Maximum attempts for one governed model call. Attempts beyond the first are taken only after a transport error the provider documents as unbilled; each has its own reservation |
 | `MODEL_ROUTER_ENABLE_FALLBACK` | `true` | Provider switches and model router |
-| `MEMORY_ENABLE_CROSS_TIER` | `true` | Memory tiers |
-| `MEMORY_MAX_RECALL_ITEMS` | `10` | Memory tiers |
-| `MEMORY_CONSOLIDATION_INTERVAL` | `3600` | Memory tiers |
-| `WORKING_MEMORY_ENABLED` | `true` | Memory tiers |
-| `WORKING_MEMORY_DEFAULT_TTL` | `3600` | Memory tiers |
-| `WORKING_MEMORY_MAX_MEMORY_MB` | `512` | Memory tiers |
-| `WORKING_MEMORY_CLEANUP_INTERVAL` | `300` | Memory tiers |
-| `WORKING_MEMORY_CONVERSATION_TTL` | `7200` | Memory tiers |
-| `WORKING_MEMORY_MAX_MESSAGES_IN_CONTEXT` | `50` | Memory tiers |
-| `EPISODIC_MEMORY_ENABLED` | `true` | Memory tiers |
-| `EPISODIC_MEMORY_RETENTION_DAYS` | `90` | Memory tiers |
-| `EPISODIC_MEMORY_MAX_SESSION_DURATION_HOURS` | `24` | Memory tiers |
-| `SEMANTIC_MEMORY_ENABLED` | `true` | Memory tiers |
-| `SEMANTIC_MEMORY_VECTOR_DB_URL` | `http://localhost:6333` | Memory tiers |
-| `SEMANTIC_MEMORY_COLLECTION_NAME` | `cerebro_semantic` | Memory tiers |
-| `SEMANTIC_MEMORY_EMBEDDING_MODEL` | `all-MiniLM-L6-v2` | Memory tiers |
-| `SEMANTIC_MEMORY_EMBEDDING_DIMENSION` | `384` | Memory tiers |
-| `PROCEDURAL_MEMORY_ENABLED` | `true` | Memory tiers |
-| `PROCEDURAL_MEMORY_STORAGE_PATH` | `data/procedural_memory.json` | Memory tiers |
-| `PROCEDURAL_MEMORY_MIN_CONFIDENCE` | `0.7` | Memory tiers |
-| `PROCEDURAL_MEMORY_MIN_USAGE_PROMOTION` | `5` | Memory tiers |
 | `AGENTS_MAX_CONCURRENT` | `20` | Agent system |
 | `AGENTS_MAX_SUPERVISORS` | `5` | Agent system |
 | `AGENTS_ENABLE_DYNAMIC_SPAWNING` | `true` | Agent system |
@@ -360,7 +362,7 @@ See [CLI and web clients](13-cli-and-web-clients.md) for the commands.
 
 ### Memory encryption
 
-> **Not wired.** The `MemoryEncryption` class is live, but only through `document_cipher()` above, which ignores `MEMORY_ENCRYPTION_KEY`. The `MEMORY_ENCRYPTION_KEY` fallback is read only by `WorkingMemoryManager` and `EpisodicMemoryManager`, which no production code constructs.
+`MEMORY_ENCRYPTION_KEY` (default empty; falls back to `DOCUMENT_ENCRYPTION_KEY` when unset) is a Fernet key or comma-separated rotation list. `memory_cipher()` fails closed with `MemoryEncryptionUnavailable` whenever no valid key is configured, and `require_memory_key()` (called during API lifespan startup via `create_memory_system()`) refuses startup in non-development environments when any memory tier is enabled and no valid key is present. An invalid key fails startup closed in every environment.
 
 ### Database migrations
 

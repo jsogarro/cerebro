@@ -112,7 +112,7 @@ The middleware also deletes `Server`, `X-Powered-By`, `X-AspNet-Version` and `X-
 
 `MemoryEncryption` encrypts payloads and text with Fernet (a comma-separated key list rotates keys) and passes data through unchanged when no key is set. It is live through `document_cipher()`, which builds it from `DOCUMENT_ENCRYPTION_KEY` with no environment fallback and raises `DocumentEncryptionUnavailable` when the key is blank. The repositories for `uploaded_documents`, `critique_findings` and `similarity_matches` use it for their `*_enc` columns, and the API lifespan calls `require_document_key` so that enabling a document feature without a key stops startup. See [configuration](02-configuration.md#document-encryption).
 
-> **Not wired.** The memory-tier use of `MemoryEncryption` (the `MEMORY_ENCRYPTION_KEY` fallback in `WorkingMemoryManager` and `EpisodicMemoryManager`) has no production caller, because no production code constructs the memory tiers. See [not wired](15-not-wired.md).
+`WorkingMemoryManager` and `EpisodicMemoryManager` use `MemoryEncryption` through `memory_cipher()` and `require_memory_key()`, constructed during API lifespan startup from `MEMORY_ENCRYPTION_KEY`. When any memory tier is enabled in non-development environments, a missing or invalid `MEMORY_ENCRYPTION_KEY` raises `MemoryEncryptionUnavailable` and stops startup; an invalid key fails closed in every environment.
 
 ## Request limits and client address
 

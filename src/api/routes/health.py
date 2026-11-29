@@ -7,6 +7,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+import httpx
 import redis.asyncio as redis
 from fastapi import APIRouter, Request, status
 from fastapi.responses import JSONResponse
@@ -55,6 +56,16 @@ async def _check_jwt_keys() -> None:
     await get_jwt_service()
 
 
+async def _check_qdrant() -> None:
+    base_url = settings.SEMANTIC_MEMORY_VECTOR_DB_URL.rstrip("/")
+    async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT_SECONDS) as client:
+        response = await client.get(f"{base_url}/readyz")
+        if response.status_code == status.HTTP_404_NOT_FOUND:
+            response = await client.get(f"{base_url}/healthz")
+        if response.status_code != status.HTTP_200_OK:
+            raise RuntimeError(f"qdrant returned status {response.status_code}")
+
+
 async def _check_snapshot_store() -> None:
     await asyncio.to_thread(
         verify_snapshot_storage,
@@ -67,7 +78,14 @@ async def _check_snapshot_store() -> None:
 async def _probe(name: str, check: Callable[[], Awaitable[None]]) -> str:
     try:
         await asyncio.wait_for(check(), timeout=_PROBE_TIMEOUT_SECONDS)
-    except (SQLAlchemyError, RedisError, OSError, RuntimeError, AttributeError):
+    except (
+        SQLAlchemyError,
+        RedisError,
+        httpx.HTTPError,
+        OSError,
+        RuntimeError,
+        AttributeError,
+    ):
         logger.warning("Readiness check failed: %s", name, exc_info=True)
         return "unavailable"
     return "ok"
@@ -75,8 +93,8 @@ async def _probe(name: str, check: Callable[[], Awaitable[None]]) -> str:
 
 @router.get("/ready", status_code=status.HTTP_200_OK)
 async def readiness_check(request: Request) -> JSONResponse:
-    """Readiness check endpoint for Kubernetes: 503 unless every dependency answers."""
-    checks = {
+    """Readiness check endpoint for Kubernetes: 503 unless core dependencies answer."""
+    checks: dict[str, str] = {
         "database": await _probe("database", _check_database),
         "redis": await _probe("redis", _check_redis),
         "audit_logger": await _probe(
@@ -86,8 +104,13 @@ async def readiness_check(request: Request) -> JSONResponse:
         "snapshot_store": await _probe("snapshot_store", _check_snapshot_store),
     }
     ready = all(v == "ok" for v in checks.values())
-    # Informational: readiness never probes a provider (a probe spends tokens) and
-    # a provider outage must not take the pod out of rotation.
+    # Informational checks: neither Qdrant nor LLM providers gate pod rotation
+    # (core runs degrade gracefully without Qdrant; memory CRUD fails closed with 503).
+    checks["qdrant"] = (
+        await _probe("qdrant", _check_qdrant)
+        if settings.SEMANTIC_MEMORY_ENABLED
+        else "disabled"
+    )
     checks["providers"] = observed_provider_state(
         getattr(request.app.state, "gemini_service", None)
     )

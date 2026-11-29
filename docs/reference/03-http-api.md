@@ -10,6 +10,7 @@ The FastAPI application in `src/api/main.py` serves the HTTP and WebSocket API u
 | Prometheus metrics | Active | `GET /metrics` (metrics credential required) | `src/api/main.py` |
 | Authentication | Active | `/api/v1/auth/*` | `src/api/auth/auth_router.py` (`router`) |
 | User data erasure | Active | `DELETE /api/v1/users/{user_id}/gdpr` | `src/api/routes/users.py` (`delete_user_gdpr`) |
+| Memory (tenant-scoped) | Active | `/api/v1/memory`, `/api/v1/memory/{memory_id}` | `src/api/routes/memory.py` (`router`) |
 | Research projects | Active | `/api/v1/research/*` | `src/api/routes/research.py` (`router`) |
 | Reports | Active | `/api/v1/reports/*` | `src/api/routes/reports.py` (`router`) |
 | Query (MASR-routed execution) | Active | `/api/v1/query/*` | `src/api/routes/query_api.py` (`router`) |
@@ -74,6 +75,7 @@ The domain routers add `get_current_token` as a router-level or route-level depe
 | none (`/health`, `/ready`, `/live`) | `src/api/routes/health.py` | none | no | [Health and metrics](#health-and-metrics) |
 | `/api/v1/auth` | `src/api/auth/auth_router.py` | none; per-route as listed | no | [Auth](#auth) |
 | `/api/v1/users` | `src/api/routes/users.py` | none; route uses `get_current_active_user` | no | [Users](#users) |
+| `/api/v1/memory` | `src/api/routes/memory.py` | none; routes use `get_tenant_context` | yes | [Memory](#memory) |
 | `/api/v1/research` | `src/api/routes/research.py` | none; `get_tenant_context` on routes except `refine`, which has only the token dependency | yes | [Research projects](#research-projects) |
 | `/api/v1/reports` | `src/api/routes/reports.py` | none; `get_tenant_context` on routes | yes | [Reports](#reports) |
 | `/api/v1/query` | `src/api/routes/query_api.py` | `get_current_token` | per route | [Query](#query) |
@@ -92,7 +94,7 @@ The domain routers add `get_current_token` as a router-level or route-level depe
 | Method | Path | Purpose | Success status | Notable errors |
 |---|---|---|---|---|
 | `GET` | `/health` | Returns `{"status": "healthy", "service": "research-platform-api"}`. | 200 | none |
-| `GET` | `/ready` | Probes the database (`SELECT 1`), Redis (`PING`), the audit logger (its flush task is running) and the JWT signing keys (the shared `JWTService` loads), each with a 2-second timeout. Returns `{"status": "ready" \| "not_ready", "service", "checks": {"database", "redis", "audit_logger", "jwt_keys", "providers"}}`. The first four are `ok` or `unavailable`. `providers` is informational and never affects the status code: `unconfigured` when no provider is enabled, `unknown` when a provider is configured but its breaker is not observable, otherwise the circuit state of the application's Gemini service (`closed`, `half_open` or `open`); an open breaker past its cooldown reads as `half_open`, since the next call will be a trial. Nothing probes a provider, and no other provider keeps a breaker. | 200 | 503 when any of the first four checks is `unavailable` |
+| `GET` | `/ready` | Probes the database (`SELECT 1`), Redis (`PING`), Qdrant (`/readyz`, or `disabled` when `SEMANTIC_MEMORY_ENABLED=false`), the audit logger (its flush task is running), the JWT signing keys (the shared `JWTService` loads) and snapshot storage, each with a 2-second timeout. Returns `{"status": "ready" \| "not_ready", "service", "checks": {"database", "redis", "qdrant", "audit_logger", "jwt_keys", "snapshot_store", "providers"}}`. `providers` is informational and never affects the status code. | 200 | 503 when any required check is `unavailable` |
 | `GET` | `/live` | Returns `{"status": "alive"}`. | 200 | none |
 | `GET` | `/metrics` | Prometheus exposition from `prometheus_client.make_asgi_app()`. Requires the metrics credential (`aud` `cerebro-metrics`, permission `metrics:read`); mounted only when `ENABLE_METRICS` is true. | 200 | 401, 403 |
 | `GET` | `/ws/health` | WebSocket service statistics; see [Fixed responses](#fixed-responses). | 200 | none |
@@ -120,7 +122,18 @@ All routes are mounted at `/api/v1/auth`. Behaviour, request fields and token ha
 
 | Method | Path | Purpose | Success status | Notable errors |
 |---|---|---|---|---|
-| `DELETE` | `/api/v1/users/{user_id}/gdpr` | Erase a user's account and dependent rows. The caller must be that user or a superuser. | 200 | 403, 503 token store unavailable |
+| `DELETE` | `/api/v1/users/{user_id}/gdpr` | Erase a user's account, dependent DB rows, and memory across all tiers (including Qdrant vectors). Commits DB erasure first; if a configured memory store is unreachable, returns `503` with `erasure_status: "incomplete"` and `failed_stores` rather than silently reporting zero. The caller must be that user or a superuser. | 200 | 403, 503 token store unavailable or memory erasure incomplete |
+
+## Memory
+
+All routes are mounted at `/api/v1/memory`, require an authenticated tenant context (`get_tenant_context`), derive `organization_id` and `user_id` exclusively from the token, and label recalled content `derived_untrusted`.
+
+| Method | Path | Purpose | Success status | Notable errors |
+|---|---|---|---|---|
+| `GET` | `/api/v1/memory` | List or search caller's organization-scoped memory entries (`tier`, `domain`, `q`, `limit` query params). | 200 | 401, 403, 503 |
+| `POST` | `/api/v1/memory` | Store an organization-scoped memory entry in the requested tier (`working`, `episodic`, `semantic`, `procedural`). | 201 | 401, 403, 422, 503 |
+| `GET` | `/api/v1/memory/{memory_id}` | Fetch one memory entry owned by the caller's organization. Foreign organization IDs return `404`. | 200 | 401, 403, 404, 503 |
+| `DELETE` | `/api/v1/memory/{memory_id}` | Delete one memory entry (including Qdrant vector when semantic) owned by the caller's organization. Foreign organization IDs return `404`. | 204 | 401, 403, 404, 503 |
 
 Behaviour and the rows deleted are in [authentication and tenancy](04-authentication-and-tenancy.md).
 

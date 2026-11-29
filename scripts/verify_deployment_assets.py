@@ -36,6 +36,7 @@ def _exposes_metrics(path: str, path_type: str | None) -> bool:
 
 # Kinds whose ``metadata.namespace`` must equal the Namespace object's name.
 CLUSTER_SCOPED = {"Namespace", "ClusterSecretStore", "ClusterRole"}
+WORKLOAD_KINDS = {"Deployment", "StatefulSet"}
 
 
 def render(directory: Path) -> list[dict[str, Any]]:
@@ -69,8 +70,8 @@ def _secret_names(docs: list[dict[str, Any]]) -> set[str]:
 def _check_references(docs: list[dict[str, Any]]) -> Iterable[str]:
     named = {(d["kind"], d["metadata"]["name"]) for d in docs}
     secrets = _secret_names(docs)
-    for dep in (d for d in docs if d["kind"] == "Deployment"):
-        who = f"Deployment/{dep['metadata']['name']}"
+    for dep in (d for d in docs if d["kind"] in WORKLOAD_KINDS):
+        who = f"{dep['kind']}/{dep['metadata']['name']}"
         spec = _pod_spec(dep)
         if ("ServiceAccount", spec.get("serviceAccountName")) not in named:
             yield f"{who}: serviceAccountName {spec.get('serviceAccountName')!r} not rendered"
@@ -92,15 +93,16 @@ def _check_references(docs: list[dict[str, Any]]) -> Iterable[str]:
 
 
 def _check_networking(docs: list[dict[str, Any]]) -> Iterable[str]:
+    workloads = [d for d in docs if d["kind"] in WORKLOAD_KINDS]
     deployments = [d for d in docs if d["kind"] == "Deployment"]
     services = {d["metadata"]["name"]: d for d in docs if d["kind"] == "Service"}
-    for dep in deployments:
+    for dep in workloads:
         selector = dep["spec"]["selector"]["matchLabels"]
         if not selector.items() <= _labels(dep).items():
-            yield f"Deployment/{dep['metadata']['name']}: selector does not match pod labels"
+            yield f"{dep['kind']}/{dep['metadata']['name']}: selector does not match pod labels"
     for name, svc in services.items():
         selector = svc["spec"]["selector"]
-        matched = [d for d in deployments if selector.items() <= _labels(d).items()]
+        matched = [d for d in workloads if selector.items() <= _labels(d).items()]
         if not matched:
             yield f"Service/{name}: selector matches no Deployment pod"
             continue
@@ -211,8 +213,8 @@ def _check_snapshot_storage(docs: list[dict[str, Any]]) -> Iterable[str]:
 def _check_workloads(
     docs: list[dict[str, Any]], allow_placeholder_digest: bool
 ) -> Iterable[str]:
-    for dep in (d for d in docs if d["kind"] == "Deployment"):
-        who = f"Deployment/{dep['metadata']['name']}"
+    for dep in (d for d in docs if d["kind"] in WORKLOAD_KINDS):
+        who = f"{dep['kind']}/{dep['metadata']['name']}"
         for c in _pod_spec(dep)["containers"]:
             image = c["image"]
             if not DIGEST.search(image):

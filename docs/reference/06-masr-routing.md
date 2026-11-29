@@ -239,7 +239,7 @@ Two offline scripts evaluate the allocation policy without enabling it; see the 
 
 ## Memory-informed routing
 
-> **Not wired.** `MEMORY_INFORMED_ROUTING_ENABLED` (default `false`) is read into `MASRouter.memory_informed_routing_enabled`, but `MASRouter.episodic_memory` and `MASRouter.procedural_memory` are initialised to `None` and nothing assigns them, so `_get_episodic_routing_prior` would return `None`. `create_masr_router` therefore raises `ValueError` at startup when the flag is true (outside fixture mode) rather than letting it do nothing. See [not wired](15-not-wired.md).
+> **Off by default.** The API lifespan attaches `MultiTierMemorySystem.episodic_memory` and `procedural_memory` to `MASRouter` (and `procedural_memory` to `LLMWorkerAgentBase`). `MASRouter.route` records `DECISION_MADE` episodes with domain and organization metadata when `organization_id` is present in the routing context. `MEMORY_INFORMED_ROUTING_ENABLED` defaults to `false`; when `true`, `MASRouter` bypasses the decision cache and queries tenant- and domain-scoped `DECISION_MADE` episodes (failing closed when `organization_id` is absent), and `LLMWorkerAgentBase` injects `derived_untrusted` procedural context from trusted `task.context["organization_id"]`. `create_masr_router` raises `ValueError` if `MEMORY_INFORMED_ROUTING_ENABLED` is `true` without an attached memory manager.
 
 ## Routing outcomes and metrics
 

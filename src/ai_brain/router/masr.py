@@ -559,6 +559,7 @@ class MASRouter:
                     cached_decision = (
                         None
                         if self.adaptive_routing_enabled
+                        or self.memory_informed_routing_enabled
                         or effective_policy.fixture_mode
                         or shape is not None
                         else self.cache_manager.check_cache(
@@ -640,7 +641,7 @@ class MASRouter:
                     # Step 3.5: Query episodic memory for routing prior (if enabled)
                     episodic_prior = (
                         await self._get_episodic_routing_prior(
-                            complexity_analysis, query
+                            complexity_analysis, query, context=context
                         )
                         if effective_policy.memory_routing_allowed
                         else None
@@ -714,6 +715,7 @@ class MASRouter:
                     if (
                         shape is None
                         and not self.adaptive_routing_enabled
+                        and not self.memory_informed_routing_enabled
                         and not effective_policy.fixture_mode
                         and pinned_snapshot.catalog_hash
                         == self._catalog_snapshot.catalog_hash
@@ -726,6 +728,11 @@ class MASRouter:
 
                     # Store in history for learning
                     self.metrics_collector.add_to_history(decision)
+
+                    # Emit DECISION_MADE episode with domain metadata when an
+                    # episodic memory manager is attached (G18).
+                    if not effective_policy.fixture_mode:
+                        await self._record_decision_episode(decision, context)
 
                     # Decisions alone are not outcomes.  Outcome-free learning is
                     # intentionally quarantined; only record_routing_outcome may
@@ -917,24 +924,97 @@ class MASRouter:
         # Default to parallel for moderate complexity
         return CollaborationMode.PARALLEL
 
+    async def _record_decision_episode(
+        self,
+        decision: RoutingDecision,
+        context: dict[str, Any] | None = None,
+    ) -> bool:
+        """Persist a ``DECISION_MADE`` episode with domain and tenant metadata."""
+        if self.episodic_memory is None:
+            return False
+        import inspect
+
+        store_fn = getattr(self.episodic_memory, "store_episode", None)
+        if not inspect.iscoroutinefunction(store_fn):
+            return False
+
+        try:
+            from src.ai_brain.memory.episodic_memory import Episode, EventType
+            from src.core.contracts.trust import TrustClassification
+
+            ctx = context or {}
+            organization_id = ctx.get("organization_id")
+            if not organization_id:
+                return False
+            domains = [
+                self._domain_name(d) for d in decision.complexity_analysis.domains
+            ]
+            primary_domain = domains[0] if domains else None
+            user_id = ctx.get("user_id")
+            session_id = str(ctx.get("session_id") or decision.query_id)
+
+            episode = Episode(
+                session_id=session_id,
+                organization_id=str(organization_id),
+                user_id=str(user_id) if user_id is not None else None,
+                agent_id="masr_router",
+                domain=primary_domain,
+                event_type=EventType.DECISION_MADE,
+                event_data={
+                    "query_id": decision.query_id,
+                    "worker_count": decision.agent_allocation.worker_count,
+                    "collaboration_mode": decision.collaboration_mode.value,
+                    "routing_strategy": decision.routing_strategy.value,
+                    "domains": domains,
+                    "domain": primary_domain,
+                },
+                quality_score=decision.estimated_quality,
+                metadata={
+                    "domain": primary_domain,
+                    "organization_id": str(organization_id),
+                    "trust_classification": TrustClassification.DERIVED_UNTRUSTED.value,
+                },
+            )
+            return bool(await store_fn(episode))
+        except (OSError, RuntimeError, TypeError, ValueError) as e:
+            logger.debug(f"decision_episode_record_failed (graceful fallback): {e}")
+            return False
+
     async def _get_episodic_routing_prior(
-        self, complexity_analysis: ComplexityAnalysis, query: str
+        self,
+        complexity_analysis: ComplexityAnalysis,
+        query: str,
+        context: dict[str, Any] | None = None,
     ) -> int | None:
         """Query episodic memory for past routing decisions on similar queries.
 
-        Returns suggested worker_count adjustment (positive or negative) or None if
-        memory is unavailable/disabled/empty.
+        Fails closed when ``organization_id`` is absent from ``context`` so
+        routing priors never cross tenant boundaries (C4). Filters by primary
+        domain (G18). Returns suggested worker_count or None if unavailable/empty.
         """
         if not self.memory_informed_routing_enabled:
             return None
         if self.episodic_memory is None:
             return None
 
+        ctx = context or {}
+        organization_id = ctx.get("organization_id")
+        if not organization_id:
+            return None
+        org_str = str(organization_id)
+
         try:
             from src.ai_brain.memory.episodic_memory import EpisodeQuery, EventType
 
-            # Query recent similar routing decisions
+            primary_domain = (
+                self._domain_name(complexity_analysis.domains[0])
+                if complexity_analysis.domains
+                else None
+            )
+
             episode_query = EpisodeQuery(
+                organization_id=org_str,
+                domain=primary_domain,
                 event_types=[EventType.DECISION_MADE],
                 start_time=datetime.now()
                 - timedelta(days=self.memory_routing_freshness_days),
@@ -945,10 +1025,21 @@ class MASRouter:
             if not episodes:
                 return None
 
-            # Extract worker_count and quality from past episodes
             adjustments: list[float] = []
             total_weight = 0.0
             for episode in episodes:
+                if episode.organization_id != org_str:
+                    continue
+                episode_domain = episode.domain or (episode.metadata or {}).get(
+                    "domain"
+                )
+                if (
+                    primary_domain is not None
+                    and episode_domain is not None
+                    and episode_domain != primary_domain
+                ):
+                    continue
+
                 event_data = episode.event_data or {}
                 worker_count = event_data.get("worker_count")
                 quality_score = episode.quality_score
@@ -957,7 +1048,6 @@ class MASRouter:
                 if worker_count is None or quality_score is None:
                     continue
 
-                # Freshness decay: exponential decay over freshness_days
                 freshness_weight = max(
                     0.0, 1.0 - (age_days / self.memory_routing_freshness_days)
                 )
@@ -968,14 +1058,12 @@ class MASRouter:
             if not adjustments or total_weight == 0:
                 return None
 
-            # Weighted average
             avg_worker_count = sum(adjustments) / total_weight
             # The prior is a nudge, not a replacement: cap the adjustment
             # (we'll apply this as a delta from the analytic baseline)
             return round(avg_worker_count)
 
-        except Exception as e:
-            # Resilient: log and return None (no memory influence)
+        except (OSError, RuntimeError, TypeError, ValueError) as e:
             logger.debug(f"episodic_routing_prior failed (graceful fallback): {e}")
             return None
 

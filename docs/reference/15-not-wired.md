@@ -6,7 +6,6 @@ This page lists code and settings present in the repository that no production p
 
 | Feature | Status | Entry point | Source |
 |---|---|---|---|
-| Multi-tier memory | Not wired | none | `src/ai_brain/memory/` |
 | A/B experimentation framework | Not wired | none | `src/ai_brain/experimentation/statistical/`, `src/models/db/experiment.py` |
 | Learning and self-improvement | Not wired | none | `src/ai_brain/learning/supervision_feedback.py` |
 | Supervisor configuration manager | Not wired | none | `src/ai_brain/config/supervisor_config.py` |
@@ -19,21 +18,6 @@ This page lists code and settings present in the repository that no production p
 | MCP server | Wired | `src/api/main.py` mount `/mcp` (`MCP_SERVER_ENABLED`) | `src/mcp/server.py` |
 | Model-call journal owner | Not wired | none | `src/repositories/model_call_reservation_repository.py`, `src/services/model_invocation.py` |
 | Circuit state for providers other than Gemini | Not wired | none | `src/core/provider_readiness.py` |
-
-## Multi-tier memory
-
-> **Not wired.** `MultiTierMemorySystem` composes `WorkingMemoryManager`, `EpisodicMemoryManager`, `SemanticMemoryManager` and `ProceduralMemoryManager`. No production code constructs `MultiTierMemorySystem`, and `app.state.memory_system`, which `get_memory_system` in `src/api/routes/users.py` reads, is never assigned.
-
-Consequences of the missing assignment:
-
-- `MASRouter.episodic_memory`, `MASRouter.procedural_memory` and `LLMWorkerAgentBase.procedural_memory` stay `None`. The memory-informed worker adjustment in `MASRouter` and the procedural-memory prompt context in `LLMWorkerAgentBase` return `None` when their manager is `None`, so `MEMORY_INFORMED_ROUTING_ENABLED=true` changes nothing.
-- The memory purge branch of the user-erasure route never runs, because `get_memory_system` always returns `None`.
-
-Modules: `src/ai_brain/memory/multi_tier_memory.py`, `working_memory.py`, `episodic_memory.py`, `semantic_memory.py`, `procedural_memory.py`. The working and episodic managers also use `MemoryEncryption` through its `MEMORY_ENCRYPTION_KEY` fallback; the class itself is live for uploaded documents through `document_cipher()` (see [configuration](02-configuration.md#document-encryption)).
-
-Settings: `WORKING_MEMORY_*`, `EPISODIC_MEMORY_*`, `SEMANTIC_MEMORY_*`, `PROCEDURAL_MEMORY_*`, `MEMORY_ENABLE_CROSS_TIER`, `MEMORY_MAX_RECALL_ITEMS` and `MEMORY_CONSOLIDATION_INTERVAL` are read only by `Settings.get_ai_brain_config`, whose single caller reads only its `providers` entry. `MEMORY_INFORMED_ROUTING_ENABLED` (default `false`), `MEMORY_ROUTING_MAX_WORKER_ADJUST`, `MEMORY_ROUTING_FRESHNESS_DAYS` and `MEMORY_PROMPT_MAX_PROCEDURES` are read, but only the memory paths above use them.
-
-Tests that exercise it: `tests/test_memory_architecture_ttl.py`, `tests/test_context_compaction_telemetry.py`, `tests/test_pii_privacy.py`.
 
 ## A/B experimentation framework
 
@@ -110,7 +94,7 @@ No remaining orphan modules.
 
 ## Unbacked web pages
 
-All web client HTTP endpoints (including `GET /api/v1/workflows`, `POST /api/v1/runs`, `POST /api/v1/runs/{run_id}/cancel`, and the run read routes) are mounted. The web workbench's dashboard, memory, QA, costs and benchmarks pages call no API and show a "not available" notice, and the memory page has no sidebar link. The run read routes return no `mode`, `inputs` or child id lists, because the run row stores none of them; the adapters show a placeholder objective, event summary and evaluation explanation where the API has none. `DirectExecutionService` still writes `str(exception)` (up to 500 characters) as a run's `status_reason` and the exception text under `error` in `run.attempt_failed` event payloads; the read routes replace anything outside a fixed set of reasons with `execution failed`, but the stored rows, the SSE stream and the WebSocket stream still carry the raw text until the writer records a typed code. The page-by-page table is in [CLI and web clients](13-cli-and-web-clients.md).
+All web client HTTP endpoints (including `GET /api/v1/workflows`, `POST /api/v1/runs`, `POST /api/v1/runs/{run_id}/cancel`, and the run read routes) are mounted. The web workbench's dashboard, QA, costs and benchmarks pages call no API and show a "not available" notice; the memory page is backed by `/api/v1/memory` and linked from the sidebar. The run read routes return no `mode`, `inputs` or child id lists, because the run row stores none of them; the adapters show a placeholder objective, event summary and evaluation explanation where the API has none. `DirectExecutionService` still writes `str(exception)` (up to 500 characters) as a run's `status_reason` and the exception text under `error` in `run.attempt_failed` event payloads; the read routes replace anything outside a fixed set of reasons with `execution failed`, but the stored rows, the SSE stream and the WebSocket stream still carry the raw text until the writer records a typed code. The page-by-page table is in [CLI and web clients](13-cli-and-web-clients.md).
 
 ## MCP server
 
@@ -124,7 +108,6 @@ With no `trace_parent` supplied, `invoke_model` opens no provider span even with
 
 ## Source map
 
-- `src/ai_brain/memory/`: the four memory managers and `MultiTierMemorySystem`
 - `src/ai_brain/experimentation/`: the adaptive allocation engine `MASRouter` uses, its statistical engine and the offline `eval/` gate
 - `src/models/db/experiment.py`: the five experiment tables
 - `src/ai_brain/learning/supervision_feedback.py`: `SupervisionFeedbackLearner`

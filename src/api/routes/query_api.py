@@ -28,6 +28,7 @@ from fastapi import (
 from pydantic import BaseModel, Field
 from structlog import get_logger
 
+from src.auth.models import TokenPayload
 from src.middleware.auth_middleware import get_current_token
 
 from ...ai_brain.router.masr import RoutingStrategy
@@ -988,6 +989,7 @@ async def get_routing_recommendation(
     workflow_launch_service: WorkflowLaunchService | None = (
         _WORKFLOW_LAUNCH_SERVICE_DEPENDENCY
     ),
+    token: TokenPayload = Depends(get_current_token),
 ) -> dict[str, Any]:
     """
     Get an honest catalog-constrained routing preview without admission or provider calls.
@@ -1019,6 +1021,11 @@ async def get_routing_recommendation(
                 )
             parsed_context = loaded
 
+        parsed_context.pop("organization_id", None)
+        preview_context = dict(parsed_context)
+        if isinstance(token, TokenPayload) and token.organization_id is not None:
+            preview_context["organization_id"] = token.organization_id
+
         resolved_workflow_id = (
             workflow_id
             if isinstance(workflow_id, str)
@@ -1042,7 +1049,7 @@ async def get_routing_recommendation(
         primary_preview = await launch_service.preview(
             preview_request,
             masr_router=service.router,
-            context=parsed_context,
+            context=preview_context,
             hierarchical_optimizer=hierarchical_optimizer,
         )
 
@@ -1070,7 +1077,7 @@ async def get_routing_recommendation(
                 alt_preview = await launch_service.preview(
                     preview_request,
                     masr_router=service.router,
-                    context=parsed_context,
+                    context=preview_context,
                     strategy_override=strategy,
                     hierarchical_optimizer=hierarchical_optimizer,
                 )

@@ -7,10 +7,14 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.ai_brain.memory.multi_tier_memory import MultiTierMemorySystem
+from src.ai_brain.memory.multi_tier_memory import (
+    MemoryPurgeIncompleteError,
+    MultiTierMemorySystem,
+)
 from src.auth.jwt_service import JWTService, JWTServiceUnavailableError
 from src.middleware.auth_middleware import get_current_active_user, get_jwt_service
 from src.middleware.tenant_context import set_postgres_tenant_context
@@ -53,7 +57,7 @@ _RETAINED = {
 }
 
 
-@router.delete("/{user_id}/gdpr")
+@router.delete("/{user_id}/gdpr", response_model=None)
 async def delete_user_gdpr(
     user_id: UUID,
     db: AsyncSession = SessionDep,
@@ -61,7 +65,7 @@ async def delete_user_gdpr(
     audit_logger: AuditLogger | None = Depends(get_audit_logger),
     current_user: User = Depends(get_current_active_user),
     jwt_service: JWTService = Depends(get_jwt_service),
-) -> dict[str, Any]:
+) -> dict[str, Any] | JSONResponse:
     """Delete user data from database records and memory tiers.
 
     Only the user themselves or a superuser may erase an account's data.
@@ -128,18 +132,41 @@ async def delete_user_gdpr(
     )
     user_result = await db.execute(delete(User).where(User.id == user_id))
 
-    # With no memory system attached nothing was purged, so say that rather
-    # than report zero deletions as a completed erase.
-    memory_deleted = (
-        await memory_system.purge_user_data(user_id_text)
-        if memory_system is not None
-        else None
-    )
-
-    # Record the erasure only once it is durable, so the audit trail never
-    # reports a deletion that rolled back. An audit failure after the commit
-    # must not turn a completed erasure into an error response.
+    # Commit database erasure first so FORCE RLS tenant scoping is durable before
+    # touching external memory stores (Redis, Qdrant, procedural JSON).
     await db.commit()
+
+    # With no memory system attached nothing was purged, so say that rather
+    # than report zero deletions as a completed erase. If a configured memory
+    # store is unreachable, return an explicit incomplete outcome instead of 0.
+    memory_deleted: dict[str, int] | None = None
+    failed_stores: dict[str, str] = {}
+    memory_purged = False
+    if memory_system is not None:
+        try:
+            if isinstance(memory_system, MultiTierMemorySystem):
+                memory_deleted = await memory_system.purge_user_data(
+                    user_id_text,
+                    organization_id=(
+                        str(organization_id) if organization_id is not None else None
+                    ),
+                )
+            else:
+                memory_deleted = await memory_system.purge_user_data(user_id_text)
+            memory_purged = True
+        except MemoryPurgeIncompleteError as exc:
+            memory_deleted = exc.deleted
+            allowed_codes = {"store_unavailable", "erasure_failed"}
+            failed_stores = {
+                store: (code if code in allowed_codes else "store_unavailable")
+                for store, code in exc.failed_stores.items()
+            }
+            logger.error(
+                "GDPR memory erasure incomplete for user %s: %s",
+                user_id_text,
+                sorted(failed_stores),
+            )
+
     audit_recorded = False
     if audit_logger is not None:
         await audit_logger.log_event(
@@ -148,7 +175,11 @@ async def delete_user_gdpr(
             user_id=user_id,
             resource_type="user",
             resource_id=user_id_text,
-            metadata={"erased_by": str(current_user.id)},
+            metadata={
+                "erased_by": str(current_user.id),
+                "memory_purged": memory_purged,
+                "failed_stores": sorted(failed_stores),
+            },
         )
         try:
             await audit_logger.flush_buffer()
@@ -159,12 +190,18 @@ async def delete_user_gdpr(
     not_erased = dict(_RETAINED)
     if memory_system is None:
         not_erased["memory"] = "not_configured: no memory backend is attached"
+    elif failed_stores:
+        not_erased["memory"] = "incomplete: unreachable or failed stores: " + ", ".join(
+            sorted(failed_stores)
+        )
 
-    return {
+    payload: dict[str, Any] = {
         "user_id": user_id_text,
+        "erasure_status": "incomplete" if failed_stores else "complete",
         "not_erased": not_erased,
         "audit_recorded": audit_recorded,
-        "memory_purged": memory_system is not None,
+        "memory_purged": memory_purged,
+        "failed_stores": failed_stores,
         "deleted": {
             # SQLAlchemy 2.x: Result.rowcount is valid for DELETE/UPDATE; mypy stub gap.
             "users": user_result.rowcount or 0,  # type: ignore[attr-defined]
@@ -178,6 +215,12 @@ async def delete_user_gdpr(
             "memory": memory_deleted,
         },
     }
+    if failed_stores:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content=payload,
+        )
+    return payload
 
 
 __all__ = ["get_audit_logger", "get_memory_system", "router"]

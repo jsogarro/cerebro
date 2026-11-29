@@ -16,6 +16,8 @@ from structlog import get_logger
 
 if TYPE_CHECKING:
     from src.ai_brain.config.model_config_manager import ModelConfigManager
+    from src.ai_brain.memory.episodic_memory import EpisodicMemoryManager
+    from src.ai_brain.memory.procedural_memory import ProceduralMemoryManager
 
 from .adaptive_state_store import (
     AdaptiveStateStore,
@@ -151,12 +153,16 @@ def create_masr_router(
     fixture_mode: bool = False,
     adaptive_state_store: AdaptiveStateStore | None = None,
     model_config_manager: ModelConfigManager | None = None,
+    episodic_memory: EpisodicMemoryManager | None = None,
+    procedural_memory: ProceduralMemoryManager | None = None,
 ) -> MASRouter:
     """Create a settings-backed router without performing I/O."""
 
-    # No code attaches episodic memory to the router, so the flag could only
-    # ever be a silent no-op.
-    if settings.MEMORY_INFORMED_ROUTING_ENABLED and not fixture_mode:
+    if (
+        settings.MEMORY_INFORMED_ROUTING_ENABLED
+        and not fixture_mode
+        and episodic_memory is None
+    ):
         raise ValueError(
             "MEMORY_INFORMED_ROUTING_ENABLED is set but no memory is attached "
             "to the router; unset it"
@@ -168,12 +174,15 @@ def create_masr_router(
             settings.ADAPTIVE_ROUTING_ALLOWED_EVALUATORS
         ),
     )
-    return MASRouter(
+    router = MASRouter(
         config=settings_to_router_config(settings, fixture_mode=fixture_mode),
         model_config_manager=model_config_manager,
         adaptive_state_store=adaptive_state_store,
         outcome_eligibility_policy=policy,
     )
+    router.episodic_memory = episodic_memory
+    router.procedural_memory = procedural_memory
+    return router
 
 
 def _default_redis_client_factory(url: str) -> ClosableRedisClient:
@@ -201,6 +210,8 @@ class MASRRuntime:
         fixture_mode: bool = False,
         redis_client_factory: RedisClientFactory = _default_redis_client_factory,
         model_config_manager: ModelConfigManager | None = None,
+        episodic_memory: EpisodicMemoryManager | None = None,
+        procedural_memory: ProceduralMemoryManager | None = None,
     ) -> MASRRuntime:
         """Build the runtime and restore durable state when Thompson is enabled."""
 
@@ -227,6 +238,8 @@ class MASRRuntime:
                 fixture_mode=fixture_mode,
                 adaptive_state_store=state_store,
                 model_config_manager=model_config_manager,
+                episodic_memory=episodic_memory,
+                procedural_memory=procedural_memory,
             )
             state_status = await router.initialize_adaptive_state()
             return cls(

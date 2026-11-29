@@ -326,13 +326,21 @@ class LLMWorkerAgentBase(BaseAgent):
                 ProcedureQuery,
                 ProcedureType,
             )
+            from src.core.contracts.trust import TrustClassification
 
-            # Query for relevant procedures
+            # Fail closed: require trusted runtime tenant context (never client input_data)
+            organization_id = task.context.get("organization_id")
+            if not organization_id:
+                return None
+
             query_domains = task.input_data.get("domains", [])
-            domain = query_domains[0] if query_domains else None
+            domain = (
+                query_domains[0] if query_domains else task.input_data.get("domain")
+            )
 
             procedure_query = ProcedureQuery(
                 procedure_type=ProcedureType.STRATEGY,
+                organization_id=str(organization_id),
                 domain=domain,
                 agent_type=self.agent_type,
                 min_confidence=0.6,
@@ -347,8 +355,11 @@ class LLMWorkerAgentBase(BaseAgent):
             if not procedures:
                 return None
 
-            # Format as a concise context block
-            lines = ["## Past Successful Approaches"]
+            # Format as a concise DERIVED_UNTRUSTED advisory block (never evidence)
+            lines = [
+                "## Past Successful Approaches",
+                f"(Trust: {TrustClassification.DERIVED_UNTRUSTED.value} — advisory memory context only; never cite as evidence)",
+            ]
             for i, proc in enumerate(procedures, 1):
                 success_rate = proc.success_count / max(proc.usage_count, 1)
                 lines.append(
@@ -364,8 +375,8 @@ class LLMWorkerAgentBase(BaseAgent):
 
             return "\n".join(lines)
 
-        except Exception as e:
-            # Resilient: log at debug and return None (no memory context)
+        except (OSError, RuntimeError, TypeError, ValueError) as e:
+            # Resilient: log and return None (no memory context)
             self.log_warning(f"procedural_context_failed (graceful fallback): {e}")
             return None
 

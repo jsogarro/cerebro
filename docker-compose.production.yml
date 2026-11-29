@@ -56,6 +56,8 @@ services:
       - SKIP_MIGRATIONS=1
       - MAINTENANCE_DATABASE_URL=postgresql+asyncpg://cerebro_maint:${CEREBRO_MAINT_PASSWORD:?}@postgres:5432/research_db
       - REDIS_URL=redis://:${REDIS_PASSWORD}@redis:6379/0
+      - SEMANTIC_MEMORY_VECTOR_DB_URL=http://qdrant:6333
+      - MEMORY_ENCRYPTION_KEY=${MEMORY_ENCRYPTION_KEY:?}
       # Direct execution uses the FastAPI-owned in-process MASR runtime.
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       - ENVIRONMENT=production
@@ -81,6 +83,8 @@ services:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      qdrant:
         condition: service_healthy
     networks:
       - cerebro-prod
@@ -174,6 +178,36 @@ services:
         reservations:
           memory: 256M
           cpus: "0.2"
+    security_opt:
+      - no-new-privileges:true
+
+  # Qdrant Vector Database (Production)
+  qdrant:
+    image: qdrant/qdrant:v1.13.4
+    container_name: cerebro-qdrant-prod
+    restart: always
+    user: "1000:1000"
+    volumes:
+      - qdrant_data_prod:/qdrant/storage
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - cerebro-prod
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: "1.0"
+        reservations:
+          memory: 512M
+          cpus: "0.25"
     security_opt:
       - no-new-privileges:true
 
@@ -308,6 +342,9 @@ volumes:
     driver: local
   redis_data_prod:
     name: cerebro-redis-data-prod
+    driver: local
+  qdrant_data_prod:
+    name: cerebro-qdrant-data-prod
     driver: local
   source_snapshots_prod:
     name: cerebro-source-snapshots-prod

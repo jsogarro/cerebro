@@ -120,6 +120,7 @@ class RoutingCacheManager:
         """
         cache_data = {
             "query": query.lower().strip(),
+            "organization_id": context.get("organization_id") if context else None,
             "user_id": context.get("user_id") if context else None,
             "domain": context.get("domain") if context else None,
             # ``strategy`` may be an enum or a bare string; normalize to str so

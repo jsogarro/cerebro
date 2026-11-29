@@ -75,9 +75,14 @@ class TalkHierSessionCoordinator:
         self,
         query: str,
         domains: list[str],
+        *,
+        organization_id: str | None = None,
     ) -> RoutingDecision:
         """Get routing decision from MASR."""
-        return await self.masr_router.route(query, context={"domains": domains})
+        context: dict[str, Any] = {"domains": domains}
+        if organization_id is not None:
+            context["organization_id"] = organization_id
+        return await self.masr_router.route(query, context=context)
 
     async def create_supervisor(
         self,

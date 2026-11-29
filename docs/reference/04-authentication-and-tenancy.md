@@ -146,7 +146,7 @@ Tokens carry `roles` and `permissions` lists (see [Auth endpoints](#auth-endpoin
 3. Commit, then emit an `ACCOUNT_DELETED` audit event (feeds the `account_deletions` count of the GDPR compliance report) when `app.state.audit_logger` is attached.
 4. Return `{"user_id", "deleted": {...counts, memory}, "not_erased": {...}, "audit_recorded"}`. `audit_recorded` is false when no audit logger is attached or the event could not be persisted; the erasure is already committed, so that failure is logged rather than returned as an error. `not_erased` names every store the route does not erase: `audit_logs` and `agent_runs` are retained (the audit trail keeps denormalized username/email and the subject id), and `memory` is reported `not_configured` when no memory backend is attached.
 
-> **Not wired.** `MultiTierMemorySystem.purge_user_data` is called only when `app.state.memory_system` is a `MultiTierMemorySystem` (`get_memory_system`). Nothing in `src` assigns `app.state.memory_system`, so no memory is purged: the response carries `memory_purged: false` and `deleted.memory: null`.
+The API lifespan attaches `app.state.memory_system` via `create_memory_system(settings)`. After committing the PostgreSQL deletes, `delete_user_gdpr` calls `MultiTierMemorySystem.purge_user_data(user_id, organization_id=...)`, which erases working (Redis), episodic (`episodic_events` and `episodic_sessions`), semantic (Qdrant), and procedural entries and reports per-tier counts under `deleted.memory`. If any configured store is unavailable or fails, the route returns HTTP `503` with `erasure_status: "incomplete"`, `memory_purged: false`, and sanitized error codes in `failed_stores` (`store_unavailable` or `erasure_failed`).
 
 ## Settings with no effect
 

@@ -185,18 +185,18 @@ test.describe('pages show no invented data', () => {
         '42 MB',
     ];
 
-    for (const route of ['/app/dashboard', '/app/memory', '/app/qa', '/app/costs', '/app/benchmarks']) {
+    for (const route of ['/app/dashboard', '/app/qa', '/app/costs', '/app/benchmarks']) {
         test(`${route} states that no data is available`, async ({ page }) => {
             await mockApi(page);
-            let memoryRequested = false;
+            let legacyMemoryRequested = false;
             page.on('request', (r) => {
-                if (r.url().includes('/memory/nodes')) memoryRequested = true;
+                if (r.url().includes('/memory/nodes')) legacyMemoryRequested = true;
             });
             await page.goto(route);
             await expect(page.getByText('Data unavailable')).toBeVisible();
             const body = await page.locator('main').innerText();
             for (const figure of fixedFigures) expect(body).not.toContain(figure);
-            expect(memoryRequested).toBe(false);
+            expect(legacyMemoryRequested).toBe(false);
         });
     }
 
@@ -208,13 +208,26 @@ test.describe('pages show no invented data', () => {
         await expect(page.getByText(/api key/i)).toHaveCount(0);
     });
 
-    test('navigation hides memory and logs', async ({ page }) => {
+    test('navigation exposes memory and hides logs', async ({ page }) => {
         await mockApi(page);
         await page.goto('/app/workflows');
         const nav = page.getByRole('navigation', { name: 'Legacy and developer navigation' });
         await expect(nav.getByRole('link', { name: 'Research' })).toBeVisible();
-        await expect(page.getByRole('link', { name: /^memory$/i })).toHaveCount(0);
+        await expect(page.getByRole('link', { name: /^memory$/i })).toBeVisible();
         await expect(page.getByRole('link', { name: /logs/i })).toHaveCount(0);
+    });
+
+    test('/app/memory lists, views, and deletes entries via /api/v1/memory', async ({ page }) => {
+        await mockApi(page);
+        await page.goto('/app/memory');
+        await expect(page.getByRole('heading', { name: 'Memory' })).toBeVisible();
+        await expect(page.getByText('Supplier risk threshold updated')).toBeVisible();
+
+        await page.getByRole('button', { name: 'View memory entry MEM-101' }).click();
+        await expect(page.getByLabel('Selected memory entry detail')).toBeVisible();
+
+        await page.getByRole('button', { name: 'Delete memory entry MEM-101' }).click();
+        await expect(page.getByText('No memory entries found')).toBeVisible();
     });
 });
 

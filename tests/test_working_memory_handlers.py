@@ -15,7 +15,7 @@ class FakeRedis:
     async def _fail(self, *args: Any, **kwargs: Any) -> Any:
         raise self.error
 
-    ping = setex = get = delete = exists = keys = info = ttl = _fail
+    ping = setex = get = delete = exists = keys = scan = info = ttl = _fail
 
 
 def manager_with(error: Exception) -> WorkingMemoryManager:

@@ -355,6 +355,7 @@ def test_lifespan_wires_model_config_service_and_cleans_up(
     monkeypatch.setattr(settings, "GEMINI_API_KEY", None)
     monkeypatch.setattr(settings, "ADAPTIVE_ROUTING_ENABLED", False)
     monkeypatch.setattr(settings, "LANGFUSE_ENABLED", False)
+    monkeypatch.setattr(settings, "SEMANTIC_MEMORY_ENABLED", False)
     monkeypatch.setattr(db_session, "init_db", AsyncMock())
     monkeypatch.setattr(event_publisher, "initialize", AsyncMock())
     monkeypatch.setattr(event_publisher, "shutdown", AsyncMock())
