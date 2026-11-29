@@ -50,7 +50,6 @@ from src.core.budget import (
     get_daily_budget_alert_tracker,
 )
 from src.core.config import settings
-from src.core.constants import DEFAULT_AGENT_TIMEOUT, MAX_RETRY_ATTEMPTS
 from src.core.observability import (
     run_cancellation_delay_seconds,
     run_ownership_expired_total,
@@ -627,9 +626,6 @@ class DirectExecutionService:
 
         # Service configuration
         self.max_concurrent_executions = 50
-        self.default_timeout_seconds = DEFAULT_AGENT_TIMEOUT
-        self.enable_retry = True
-        self.max_retries = MAX_RETRY_ATTEMPTS
 
         # Durable-write resilience. A lifecycle write is retried a bounded
         # number of times before it is treated as unavailable; a terminal
@@ -4469,45 +4465,6 @@ class DirectExecutionService:
                 )
 
 
-# Legacy compatibility functions for migration
-async def create_research_plan(project_data: dict[str, Any]) -> dict[str, Any]:
-    """Legacy function for compatibility during migration."""
-    logger.warning(
-        "Using legacy create_research_plan - should migrate to direct execution"
-    )
-
-    return {
-        "plan_created": True,
-        "project_id": project_data.get("id"),
-        "note": "Migrated from Temporal to direct execution",
-        "timestamp": datetime.now().isoformat(),
-    }
-
-
-async def execute_agent_task(agent_task_data: dict[str, Any]) -> dict[str, Any]:
-    """Legacy function for compatibility during migration."""
-    logger.warning("Using legacy execute_agent_task - should use supervisor execution")
-
-    return {
-        "task_completed": True,
-        "agent_type": agent_task_data.get("agent_type", "unknown"),
-        "note": "Migrated from Temporal activity to supervisor execution",
-        "timestamp": datetime.now().isoformat(),
-    }
-
-
-async def aggregate_results(results_data: dict[str, Any]) -> dict[str, Any]:
-    """Legacy function for compatibility during migration."""
-    logger.warning("Using legacy aggregate_results - handled by supervisors now")
-
-    return {
-        "aggregation_completed": True,
-        "results_count": len(results_data.get("results", [])),
-        "note": "Migrated from Temporal activity to supervisor result aggregation",
-        "timestamp": datetime.now().isoformat(),
-    }
-
-
 # Global service instance (would be properly injected in production)
 _direct_execution_service: DirectExecutionService | None = None
 
@@ -4592,12 +4549,8 @@ __all__ = [
     "DirectExecutionService",
     "DurableWriteOutcome",
     "ExecutionStatus",
-    "aggregate_results",
     "close_direct_execution_service",
     "configure_direct_execution_service",
-    # Legacy compatibility exports
-    "create_research_plan",
-    "execute_agent_task",
     "get_application_direct_execution_service",
     "get_direct_execution_service",
 ]

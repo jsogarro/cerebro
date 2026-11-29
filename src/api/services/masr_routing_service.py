@@ -18,9 +18,7 @@ if TYPE_CHECKING:
     from src.ai_brain.config.integration_service import ConfigurationIntegrationService
 
 from src.ai_brain.config.model_schemas import ModelTier, RoutingStrategy
-from src.ai_brain.config.supervisor_config import SupervisorConfigurationManager
 from src.ai_brain.integration.masr_supervisor_bridge import MASRSupervisorBridge
-from src.ai_brain.learning.supervision_feedback import SupervisionFeedbackLearner
 from src.ai_brain.router.hierarchical_cost_model import HierarchicalCostOptimizer
 from src.ai_brain.router.masr import MASRouter, RoutingDecision
 from src.ai_brain.router.query_analyzer import (
@@ -87,7 +85,7 @@ class MASRRoutingService:
     - Cost estimation and optimization
     - Strategy evaluation and selection
     - Query complexity analysis
-    - Learning and feedback integration
+    - Labelled routing feedback capture
     """
 
     def __init__(
@@ -125,8 +123,6 @@ class MASRRoutingService:
         self.cost_optimizer = HierarchicalCostOptimizer(
             base_cost_optimizer=base_cost_optimizer
         )
-        self.config_manager = SupervisorConfigurationManager()
-        self.feedback_learner = SupervisionFeedbackLearner()
 
         # Tracking and metrics
         self.routing_history: OrderedDict[str, RoutingDecision] = OrderedDict()

@@ -6,11 +6,8 @@ This page lists code and settings present in the repository that no production p
 
 | Feature | Status | Entry point | Source |
 |---|---|---|---|
-| A/B experimentation framework | Not wired | none | `src/ai_brain/experimentation/statistical/`, `src/models/db/experiment.py` |
-| Learning and self-improvement | Not wired | none | `src/ai_brain/learning/supervision_feedback.py` |
-| Supervisor configuration manager | Not wired | none | `src/ai_brain/config/supervisor_config.py` |
-| Stub packages | Not wired | none | `src/research_platform/` |
-| Orphan modules | Not wired | none | see [Orphan modules](#orphan-modules) |
+| A/B experimentation tables | Not wired | none | `src/models/db/experiment.py` |
+| Learning and self-improvement settings | Not wired | none | `src/core/config.py` |
 | Dead execution attributes | Not wired | none | `src/core/config.py` |
 | Settings with no effect | Not wired | none | `src/core/config.py` (`Settings`) |
 | Unbacked web pages | Not wired | none | `cerebro/web/src/api/` |
@@ -18,23 +15,15 @@ This page lists code and settings present in the repository that no production p
 | Model-call journal owner | Not wired | none | `src/repositories/model_call_reservation_repository.py`, `src/services/model_invocation.py` |
 | Circuit state for providers other than Gemini | Not wired | none | `src/core/provider_readiness.py` |
 
-## A/B experimentation framework
+## A/B experimentation tables
 
-> **Not wired.** `statistical/enhanced_statistical_engine.py` (`FrequentistAnalyzer`, `BayesianAnalyzer`, `EnhancedStatisticalEngine`) has no production caller apart from `MultiBanditOptimizer` and `BanditAlgorithm`, which `core/adaptive_allocation_engine.py` uses. `MASRouter` records terminal run outcomes into `AdaptiveAllocationEngine` in dark mode while `ADAPTIVE_ROUTING_ENABLED` defaults to `false` (leaving route selection unchanged). The offline evaluation and promotion scripts (`scripts/run_adaptive_routing_eval.py`, `scripts/evaluate_adaptive_routing_promotion.py`) are standalone entry points for `src/ai_brain/experimentation/eval/`. See [MASR routing](06-masr-routing.md).
+> **Not wired.** The five tables `experiments`, `experiment_variants`, `experiment_assignments`, `experiment_results` and `experiment_analyses` are defined in `src/models/db/experiment.py` and created by Alembic migrations. No repository and no route reads or writes them.
 
-The five tables `experiments`, `experiment_variants`, `experiment_assignments`, `experiment_results` and `experiment_analyses` are defined in `src/models/db/experiment.py` and created by Alembic migrations. No repository and no route reads or writes them.
+The remaining experimentation modules are active: `MultiBanditOptimizer` and `BanditAlgorithm` in `src/ai_brain/experimentation/statistical/enhanced_statistical_engine.py` back `AdaptiveAllocationEngine`, which `MASRouter` updates in dark mode while `ADAPTIVE_ROUTING_ENABLED` defaults to `false`, and `scripts/run_adaptive_routing_eval.py` and `scripts/evaluate_adaptive_routing_promotion.py` invoke `src/ai_brain/experimentation/eval/`. See [MASR routing](06-masr-routing.md).
 
-Tests that exercise it: `tests/unit/ai_brain/experimentation/test_continuous_beta_update.py`.
+## Learning and self-improvement settings
 
-## Learning and self-improvement
-
-> **Not wired.** `SupervisionFeedbackLearner` in `src/ai_brain/learning/supervision_feedback.py` records execution feedback and recommends routing strategies. `MASRRoutingService.__init__` assigns one to `self.feedback_learner`, and no code calls a method on it.
-
-`SELF_IMPROVEMENT_REFLECTION_FREQUENCY`, `SELF_IMPROVEMENT_PERFORMANCE_THRESHOLD`, `SELF_IMPROVEMENT_ENABLE_PROMPT_OPTIMIZATION`, `FINE_TUNING_ENABLED`, `FINE_TUNING_MIN_EXAMPLES`, `FINE_TUNING_QUALITY_THRESHOLD` and `FINE_TUNING_AUTO_TRIGGER` are read only by `Settings.get_ai_brain_config`.
-
-## Supervisor configuration manager
-
-> **Not wired.** `src/ai_brain/config/supervisor_config.py` is imported by `MASRRoutingService`, which stores a `SupervisorConfigurationManager` in `self.config_manager`; nothing reads that attribute. The YAML model catalog (`configs/models/`, `ModelConfigManager`, and `ConfigurationIntegrationService`) is wired into application startup and `MASRouter` — see [MASR routing](06-masr-routing.md).
+> **Not wired.** `SELF_IMPROVEMENT_REFLECTION_FREQUENCY`, `SELF_IMPROVEMENT_PERFORMANCE_THRESHOLD`, `SELF_IMPROVEMENT_ENABLE_PROMPT_OPTIMIZATION`, `FINE_TUNING_ENABLED`, `FINE_TUNING_MIN_EXAMPLES`, `FINE_TUNING_QUALITY_THRESHOLD` and `FINE_TUNING_AUTO_TRIGGER` are read only by `Settings.get_ai_brain_config`.
 
 ## Delegation brief and prompt identity
 
@@ -47,14 +36,6 @@ Tests that exercise it: `tests/unit/ai_brain/experimentation/test_continuous_bet
 
 > **Always fails.** The talkhier, agents-execute and supervisor-pool paths construct `LiteratureReviewAgent` with no MCP integration, so they have no search tool and every call ends `failed` with `INSUFFICIENT_EVIDENCE` (reason `search_unavailable`).
 
-## Stub packages
-
-> **Not wired.** This package is a script target with no other caller.
-
-| Package | Contents |
-|---|---|
-| `src/research_platform/` | `main()`, the `research-platform` script target; see [CLI and web clients](13-cli-and-web-clients.md) |
-
 ## Evaluation dispatch and results
 
 > **Deterministic dispatch enabled by default; optional passes gated.** `EVALUATION_DISPATCH_ENABLED` defaults to `true`, so `run.succeeded` appends an `evaluation` outbox row and runs the registered deterministic evaluators (`ClaimsCoverageEvaluator` by default; the fixture claim-support pass when `CLAIM_SUPPORT_FIXTURE_MANIFEST` is set; the four citation checks when `CITATION_CORPUS` is set). With neither optional manifest/corpus configured, no claim ever leaves `not_attempted` and no live semantic judge exists. Setting `EVALUATION_DISPATCH_ENABLED=false` opts out of outbox dispatch. `AdaptiveOutcomeOutboxHandler` reads canonical terminal evaluation rows via `EvaluationResultRepository.list_evaluations_for_run` (`trigger="run.succeeded"`) for dark adaptive outcome recording. `GET /api/v1/runs/{run_id}/evaluations` (`RunReadService.evaluations`) reads stored rows through `EvaluationResultRepository.list_evaluations_for_run`, computes per-evaluator status through `evaluation_states` (`src/core/evaluation/registry.py`) reporting `not_attempted` for registered evaluators with no stored row, and returns the latest stored `ClaimSupportView` verdicts in `claim_supports` (and bound per-artifact `claims` on `GET /api/v1/runs/{run_id}/artifacts`). A run-bound report reads only the latest claim-support rows (not the evaluation rows) to bind its citations.
@@ -66,10 +47,6 @@ A report without a `run_id` keeps its project or caller citations as supplied an
 ## Labelled MASR feedback export
 
 > **No export or read route.** `POST /api/v1/masr/feedback` validates tenant ownership of `routing_id` and stores manual feedback in `MASRRoutingService.labelled_feedback` (bounded in-memory deque, lost on restart, never fed into live learning). `MASRRoutingService.get_labelled_feedback()` has no production caller or export route yet.
-
-## Orphan modules
-
-No remaining orphan modules.
 
 ## Dead execution attributes
 
@@ -97,11 +74,7 @@ With no `trace_parent` supplied, `invoke_model` opens no provider span even with
 
 ## Source map
 
-- `src/ai_brain/experimentation/`: the adaptive allocation engine `MASRouter` uses, its statistical engine and the offline `eval/` gate
 - `src/models/db/experiment.py`: the five experiment tables
-- `src/ai_brain/learning/supervision_feedback.py`: `SupervisionFeedbackLearner`
-- `src/ai_brain/config/supervisor_config.py`: `SupervisorConfigurationManager` (stored on `MASRRoutingService.config_manager`, never read)
-- `src/research_platform/`: stub packages
 - `tests/architecture/test_module_reachability.py`: import-graph test that lists the modules no entry point reaches
 - `src/repositories/model_call_reservation_repository.py`: the journal with no owner
 
