@@ -439,5 +439,7 @@ async def test_main_lifespan_registers_the_evaluation_handler_only_when_enabled(
         pass
 
     assert sorted(captured) == (
-        ["adaptive_outcome", "evaluation"] if enabled else ["adaptive_outcome"]
+        ["adaptive_outcome", "evaluation", "experiment_outcome"]
+        if enabled
+        else ["adaptive_outcome", "experiment_outcome"]
     )
