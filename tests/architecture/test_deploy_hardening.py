@@ -67,7 +67,7 @@ def test_k8s_api_tmp_emptydir_has_size_limit() -> None:
 
     assert isinstance(empty_dir, dict)
     size_limit = empty_dir.get("sizeLimit")
-    assert isinstance(size_limit, str) and _K8S_SIZE_RE.match(size_limit), (
+    assert isinstance(size_limit, str) and _K8S_SIZE_RE.fullmatch(size_limit), (
         f"expected positive Kubernetes quantity for /tmp sizeLimit, got {size_limit!r}"
     )
 
@@ -107,7 +107,7 @@ def test_prod_compose_api_has_readonly_root_and_sized_tmpfs() -> None:
     )
     _, _, raw_opts = tmp_entries[0].partition(":")
     opts = [opt.strip() for opt in raw_opts.split(",") if opt.strip()]
-    assert any(_COMPOSE_SIZE_OPT_RE.match(opt) for opt in opts), (
+    assert any(_COMPOSE_SIZE_OPT_RE.fullmatch(opt) for opt in opts), (
         f"/tmp tmpfs must declare a positive size= option, got {tmp_entries[0]!r}"
     )
 
@@ -129,7 +129,8 @@ def test_prod_compose_has_no_mcp_server_service() -> None:
         ("0", False),
         ("256mi", False),
         ("-1", False),
+        ("256Mi\n", False),
     ],
 )
 def test_k8s_size_regex(value: str, expected: bool) -> None:
-    assert bool(_K8S_SIZE_RE.match(value)) is expected
+    assert bool(_K8S_SIZE_RE.fullmatch(value)) is expected
