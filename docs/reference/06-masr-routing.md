@@ -183,7 +183,7 @@ The models are in `src/models/masr_api_models.py`. The handlers are in `src/api/
 
 ### `POST /feedback`
 
-`MASRRoutingService.submit_feedback` stores accepted submissions as `LabelledRoutingFeedback` records in a bounded in-memory buffer (`labelled_feedback`, capacity 1000) tagged with the caller's `organization_id` and `eligible_for_live_learning=False`. It never calls `MASRouter.record_routing_outcome` or `_update_performance_from_feedback`, and never alters live routing weights or bandit state.
+`MASRRoutingService.submit_feedback` stores accepted submissions as `LabelledRoutingFeedback` records in a bounded in-memory buffer (`labelled_feedback`, capacity 1000, lost on restart) tagged with the caller's `organization_id` and `eligible_for_live_learning=False`. It never calls `MASRouter.record_routing_outcome` or `_update_performance_from_feedback`, and never alters live routing weights or bandit state. `MASRRoutingService.get_labelled_feedback()` has no HTTP export or read route.
 
 `RoutingFeedback` fields: `routing_id`, `actual_cost`, `actual_latency_ms`, `quality_score` (0 to 1), `user_satisfaction` (0 to 1, optional), `error_occurred` and `error_message`. An unknown `routing_id` returns 400 with the code `INVALID_FEEDBACK`. A known one stores the labelled record and returns the acknowledgment: `status` `accepted`, `routing_id`, `feedback_processed` `true`, `learning_updated` `false`, `recorded` `false`, `eligible` `false`, `duplicate` `false`, `source` `manual` and `reason` `manual_feedback_has_no_executed_allocation_or_evaluator_proof`.
 

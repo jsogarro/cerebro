@@ -83,7 +83,7 @@ A failure raises `RunAdmissionError` and nothing is started. `agent_runs` is uni
 | `run.failed` | `failed` | an attempt fails after `_WORKFLOW_MAX_ATTEMPTS` (3) attempts |
 | `run.budget_exceeded` | `failed` | a `BudgetExceededError` ends the run immediately |
 
-A failed attempt that is followed by another attempt records a `run.attempt_failed` event and no status change; the run stays `running`. A terminal attempt gets a `journaled_result` of `final_output`, `agent_results` and `errors`. On `succeeded`, the same transaction writes the final-report artifact and its claim-support rows (see [tool boundary and evidence](09-tool-boundary-and-evidence.md)).
+A failed attempt that is followed by another attempt records a `run.attempt_failed` event and no status change; the run stays `running`. On unhandled workflow exceptions, `DirectExecutionService` writes `str(exception)` (up to 500 characters) as `status_reason` and records the exception text under `error` in `run.attempt_failed` event payloads; `RunReadService` replaces values outside its fixed public-reason set with `execution failed`, while the stored rows, SSE stream and WebSocket stream carry the recorded text. A terminal attempt gets a `journaled_result` of `final_output`, `agent_results` and `errors`. On `succeeded`, the same transaction writes the final-report artifact and its claim-support rows (see [tool boundary and evidence](09-tool-boundary-and-evidence.md)).
 
 Each lifecycle write returns a `DurableWriteOutcome`:
 

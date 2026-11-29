@@ -7,7 +7,7 @@ These documents describe the implemented system: the FastAPI application, the ex
 | Page | Covers |
 |---|---|
 | [Architecture overview](reference/01-architecture-overview.md) | Processes, application assembly, middleware order, mounted routers, execution paths, the component registry and the contracts package |
-| [Configuration](reference/02-configuration.md) | The settings production code reads, the 95 declared settings that have no effect and components that read their own variables |
+| [Configuration](reference/02-configuration.md) | The settings production code reads and components that read their own variables |
 | [HTTP API](reference/03-http-api.md) | Conventions, the public-route allowlist, every mounted route group, error envelope and fixed responses |
 | [Authentication and tenancy](reference/04-authentication-and-tenancy.md) | RS256 JWTs, `AuthMiddleware`, WebSocket tokens, organization claims and tenant isolation |
 | [Research execution](reference/05-research-execution.md) | Execution authority, routing proposal, plan compilation, admission, topology execution, status, cancellation and checkpoints |
@@ -19,9 +19,9 @@ These documents describe the implemented system: the FastAPI application, the ex
 | [Reports](reference/11-reports.md) | Report generation, output formats, storage and the `/api/v1/reports` routes |
 | [Uploaded documents](reference/11a-documents.md) | Document upload routes, limits, retention and the dark-launch settings |
 | [Security, audit and observability](reference/12-security-audit-observability.md) | Audit trail, security headers, log redaction, Prometheus metrics and Langfuse tracing |
-| [CLI and web clients](reference/13-cli-and-web-clients.md) | The `research-cli` commands and the React workbench, including the pages that call routes the API does not mount |
+| [CLI and web clients](reference/13-cli-and-web-clients.md) | The `research-cli` commands and the React workbench, including pages that show a not-available notice |
 | [Data model and persistence](reference/14-data-model-and-persistence.md) | Tables, models, repositories, migrations and the tenant filter |
-| [Code that is not wired](reference/15-not-wired.md) | Code and settings with no production caller |
+| [Model invocation and journal contract](reference/16-model-invocation-contract.md) | Governed external model calls, durable call reservations, settlement, reconciliation and provider telemetry |
 
 ## Guides
 
@@ -42,7 +42,7 @@ New here: read [development setup](development-setup-guide.md), then [architectu
 
 - **Active**: a production caller reaches the feature on the default configuration.
 - **Off by default**: a production caller reaches the feature only when a setting whose default disables it is changed.
-- **Not wired**: the code is present and no production caller reaches it. [Code that is not wired](reference/15-not-wired.md) collects these.
+- **Not wired**: the code is present and no production caller reaches it; each owning reference page notes any such code inline.
 
 A label can carry a condition in parentheses, such as **Active (optional profile)**, **Active (PostgreSQL only)** or **Active (analysis only)**. The feature is Active when the condition holds, and the page says what the condition leaves out.
 

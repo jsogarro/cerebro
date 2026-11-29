@@ -131,7 +131,7 @@ A worker with direct predecessors receives their validated outputs in the reserv
 
 `RESERVED_RUNTIME_INPUT_KEYS` (`upstream_results`, `previous_result`, `agent_outputs`, `background`) belong to the runtime: client-supplied values for them are dropped before a worker is called, and `objective`, `output_schema`, `permission_scopes`, `tool_allowlist` and `provider_model_policy` are always set from the plan.
 
-Each worker's task context carries a `DelegationContract` brief (`src/agents/delegation_contract.py`), which `brief_for_worker` builds from the assignment: the objective (a blank one is replaced by a generic line), the output schema, the tool allowlist and the permission scopes. `LLMWorkerAgentBase._generate_with_routing` and `_generate_structured_with_routing`, the entry every LLM worker's model call passes through, append it as a `<delegation_brief>` block with each field escaped onto a single line. A context value that is not a `DelegationContract` instance is ignored, so a client-supplied dict is never rendered. `FinancialCalculatorAgent` makes no model call and so receives no brief. The brief is not part of the recorded prompt identity.
+Each worker's task context carries a `DelegationContract` brief (`src/agents/delegation_contract.py`), which `brief_for_worker` builds from the assignment: the objective (a blank one is replaced by a generic line), the output schema, the tool allowlist and the permission scopes. `LLMWorkerAgentBase._generate_with_routing` and `_generate_structured_with_routing`, the entry every LLM worker's model call passes through, append it as a `<delegation_brief>` block with each field escaped onto a single line. A context value that is not a `DelegationContract` instance is ignored, so a client-supplied dict is never rendered. `FinancialCalculatorAgent` makes no model call and so receives no brief. Admission pins tracked worker prompt template versions and SHA-256 source digests in `agent_run_config_snapshots.pinned_versions` and `configuration["prompt_pins"]`; `<delegation_brief>` is appended after the agent builds its prompt and is not separately hashed into per-call `PromptBinding`.
 
 ## Fixture mode
 
@@ -185,11 +185,11 @@ Progress updates are published to subscribed WebSocket clients when the executio
 
 These fields are always the following on this path: `quality_scores` is `{}` (nothing on the plan path writes it), `confidence`, `routing_time_ms`, `routing_accuracy`, `cost_accuracy` and `completed_at` are `null`, `query_id` is the generated project id and `execution_time_seconds` and `total_time_seconds` both carry `ExecutionStatus.execution_time_seconds`. Use `GET .../status` for the recorded routing decision and plan summary.
 
-## Multi-domain queries and the provider fast path
+## Multi-domain queries and merge configuration
 
-> **Not wired.** `DirectExecutionService` carries dead attributes and the multi-domain merge settings are read nowhere; the list is in [not wired](15-not-wired.md#dead-execution-attributes). The topology executor rejects plans with more than one domain.
+`ExecutionPlanTopologyExecutor.admit` accepts multi-domain plans (`len(domains) > 1`) when the collaboration mode is `HIERARCHICAL` or `PARALLEL`, the plan assigns at least one worker per domain, and `resolve_multi_domain_merge_config()` (`src/ai_brain/integration/multi_domain_merge.py`) validates `MULTI_DOMAIN_MERGE_STRATEGY` (`concat` or `llm`) and `MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT`. Single-worker modes (`DIRECT`, `FAST_PATH`) and `DEBATE` reject multi-domain plans with `multi-domain plans require hierarchical or parallel mode`. Multi-domain `synthesis` merge nodes bound each upstream domain output to `MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT` characters and merge using the configured strategy.
 
-`QueryAnalyzer` attaches a `QueryDecomposition` to the complexity analysis when `QueryAnalyzer` identifies more than one domain and `general` is not among them. No code in `src/api` reads that decomposition. A multi-domain query is rejected before any work starts, in one of two ways: when the binding lists one domain, `ExecutionPlanCompiler` raises `MASR proposal domains do not match authority`; when the binding lists several, `ExecutionPlanTopologyExecutor.admit` raises `v1 topology requires exactly one domain`.
+`QueryComplexityAnalyzer` (`src/ai_brain/router/query_analyzer.py`) attaches a `QueryDecomposition` to `ComplexityAnalysis.decomposition` when it identifies more than one domain and `general` is not among them; no code in `src/api` reads that decomposition. When a binding lists a different domain set than MASR proposes, `ExecutionPlanCompiler.compile` rejects the drift with `MASR proposal domains do not match authority`.
 
 ## Source map
 

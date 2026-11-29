@@ -27,9 +27,8 @@ Cerebro is a FastAPI application that accepts research queries, routes each one 
 | CLI | Active | `research-cli` | `src/cli/main.py` (`cli`), `pyproject.toml` (`[project.scripts]`) |
 | Web workbench | Active (partly backed; see [CLI and web clients](13-cli-and-web-clients.md)) | `web` compose service | `cerebro/web`, `docker-compose.yml` |
 | Persistence | Active | `init_db` during `lifespan` | `src/models/db/session.py` (`init_db`, `get_session_factory`) |
-| Code that is not wired | Not wired | none | see [not wired](15-not-wired.md) |
 
-Subsystems are detailed on their own pages ([documentation index](../README.md)). Code with no production caller is listed in [not wired](15-not-wired.md); two instances belong here: the citation contract module (`src/core/contracts/citation.py`) and the execution-policy fixture mode of `DirectExecutionService`; the second is described in [research execution](05-research-execution.md).
+Subsystems are detailed on their own pages ([documentation index](../README.md)). Any feature without a production caller (such as the execution-policy fixture mode of `DirectExecutionService`) is noted on its owning reference page (see [research execution](05-research-execution.md#fixture-mode)).
 
 ## Processes
 
@@ -181,7 +180,7 @@ flowchart TD
 | `redaction.py` | `SecretRef`, `redact`, `boundary_digest`, `snapshot_digest` | [tool boundary and evidence](09-tool-boundary-and-evidence.md) |
 | `provenance.py` | `ToolInvocation`, `Artifact`, `Evidence`, `ClaimSupport`, `PromptBinding` | [tool boundary and evidence](09-tool-boundary-and-evidence.md) |
 | `locators.py` | `Locator`, `parse_locator` | [tool boundary and evidence](09-tool-boundary-and-evidence.md) |
-| `citation.py` | `CitationMetadata`, `CitationRecord`, `CitationBindingResult` | [not wired](15-not-wired.md) |
+| `citation.py` | `CitationMetadata`, `CitationRecord`, `CitationBindingResult` | [tool boundary and evidence](09-tool-boundary-and-evidence.md#citation-binding-and-validators), [reports](11-reports.md#run-bound-citations) |
 
 ## LangGraph usage
 

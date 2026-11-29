@@ -23,9 +23,7 @@ The API records an audit trail of requests, sets browser security headers on eve
 | Langfuse tracing | Off by default | `LANGFUSE_ENABLED` | `src/core/tracing.py` |
 | Context-compaction telemetry | Off by default | `ENABLE_CONTEXT_COMPACTION_TELEMETRY` | `src/core/telemetry.py` |
 | OpenTelemetry tracing | Off by default | `ENABLE_TRACING`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME` | `src/core/otel.py`, `src/api/main.py` |
-| Tracing verification script | Active | `invoke_model` also opens a `model_call` generation per real provider attempt under a caller-supplied trace id (`ModelInvocationContext.trace_parent`) through `start_model_attempt` and `end_model_attempt`. It records metadata and usage, never prompt, response or error text, and a failing backend changes no result or cost. No production owner supplies a trace id yet ([not wired](15-not-wired.md#model-call-journal-owner)).
-
-`python scripts/verify_tracing.py` | `scripts/verify_tracing.py` |
+| Tracing verification script | Active | `python scripts/verify_tracing.py` | `scripts/verify_tracing.py` |
 | Sanitizer probe script | Active | `python scripts/red_team_security_probe.py` | `scripts/red_team_security_probe.py` |
 
 ## Audit trail
@@ -160,11 +158,15 @@ All four probes are in the public-route allowlist.
 | `GET /ready` | `200` `{"status": "ready", "service": ..., "checks": {"database": "ok", "redis": "ok", "audit_logger": "ok", "jwt_keys": "ok", "snapshot_store": "ok", "providers": "unknown", "grammar": "disabled"}}` when a `SELECT 1` on Postgres, a `PING` on Redis, a running audit-logger flush task, a loadable JWT key pair and the snapshot store each succeed within 2 seconds. Otherwise `503` with `"status": "not_ready"` and `"unavailable"` for each failed gating check. `providers` (observed breaker state) and `grammar` (`disabled` when `GRAMMAR_CHECK_URL` is blank, otherwise `ok` or `unavailable` from a bounded `/v2/languages` probe) are informational and never change the status code. |
 | `GET /ws/health` | `200` `{"status": "healthy", "websocket_stats": ..., "timestamp": ...}`. `websocket_stats` comes from the connection manager. `timestamp` is a fixed string, not the current time (see [durable runs and events](08-durable-runs-and-events.md#project-progress-websockets)). |
 
+`checks.providers` comes from `observed_provider_state(app.state.gemini_service)` (`src/core/provider_readiness.py`). It returns `unconfigured` when no provider is enabled, the application `GeminiService` circuit breaker state when Gemini is configured, and `unknown` when only DeepSeek, Llama or OpenRouter are configured (none of those providers keeps a circuit breaker, and separate `GeminiService` instances built by workers, TalkHier or supervisor coordination keep their own breakers).
+
 ## Tracing
 
 > **Off by default.** With `LANGFUSE_ENABLED=true`, Langfuse tracing records MASR routing decisions as `span` observations and OpenRouter provider calls as nested `generation` observations. It also needs `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`; `LANGFUSE_HOST` is optional and defaults to Langfuse cloud.
 
 `src/core/tracing.py` builds the client lazily and every Langfuse call is guarded, so a tracing failure never reaches the caller: with tracing disabled, keys missing or the SDK failing, the context managers yield `None` and the traced code runs unchanged. The trace input is the query after `redact_pii`, cut to 500 characters, and the trace id is derived from the query id. The `lifespan` in `src/api/main.py` pre-initialises the client in a worker thread when `LANGFUSE_ENABLED` is true and, on shutdown, calls `shutdown_langfuse` with a 5 second timeout to flush pending traces and stop the export threads.
+
+`invoke_model` (`src/services/model_invocation.py`) opens two per-attempt telemetry hooks on every real provider attempt: an OpenTelemetry `chat` span via `trace_provider_span` (`src/core/otel.py`) whenever `ENABLE_TRACING=true`, and a Langfuse `model_call` generation via `start_model_attempt` and `end_model_attempt` (`src/core/tracing.py`) when `LANGFUSE_ENABLED=true` and `ModelInvocationContext.trace_parent` is set. Both record metadata and usage (never prompt, response or error text), and a failing backend changes no result or cost. `DirectExecutionService._invocation_context_entry` supplies the durable journal, lease guard, fencing token and attempt reference for production research runs, and leaves `trace_parent` as `None`, so production runs emit OpenTelemetry `chat` spans when `ENABLE_TRACING=true` and emit no Langfuse `model_call` generations yet (see [model invocation and journal contract](16-model-invocation-contract.md)).
 
 `python scripts/verify_tracing.py` routes one query through `MASRouter`. With tracing disabled it checks that no client is created and exits non-zero if one is. With tracing enabled, a `None` client only prints a warning and the script still ends with `Verification PASSED` and exit status 0; only an exception raised while routing exits non-zero.
 
