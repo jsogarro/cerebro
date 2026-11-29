@@ -128,7 +128,7 @@ Every worker call in a supervisor phase goes through `_send_worker_verified`, wh
 
 `BaseSupervisor.execute_workers_parallel` runs worker messages through `BoundedTaskRunner` with `max_parallel_workers` (default 5) and isolates worker failures. `BaseSupervisor.broadcast_to_workers` calls `execute_workers_parallel` (and `coordinate_refinement_round` calls `broadcast_to_workers`), while concrete supervisor graph phases call workers one at a time through `_send_worker_verified`.
 
-> **Not wired.** `BaseSupervisor.coordinate_refinement_round` broadcasts a refinement prompt to the workers (via `broadcast_to_workers` and `execute_workers_parallel`) and scores consensus. Nothing in `src/` calls `coordinate_refinement_round` or `broadcast_to_workers`, so that helper chain has no production caller.
+> **Not wired.** `BaseSupervisor.coordinate_refinement_round` broadcasts a refinement prompt to the workers (via `broadcast_to_workers` and `execute_workers_parallel`) and scores consensus. `coordinate_refinement_round` has no production caller, so this helper chain is unreachable from production entry points.
 
 ### Where supervisors run
 
