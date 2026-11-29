@@ -47,6 +47,7 @@ class MASRSettings(Protocol):
     MAX_PARALLEL_WORKERS: int
     AGENTS_MAX_WORKERS_PER_SUPERVISOR: int
     COST_MAX_PER_REQUEST: float
+    COST_OPTIMIZATION_ENABLED: bool
     MEMORY_INFORMED_ROUTING_ENABLED: bool
     MEMORY_ROUTING_MAX_WORKER_ADJUST: int
     MEMORY_ROUTING_FRESHNESS_DAYS: int
@@ -106,7 +107,10 @@ def settings_to_router_config(
         "max_agents": settings.AGENTS_MAX_WORKERS_PER_SUPERVISOR,
         "max_cost": settings.COST_MAX_PER_REQUEST,
         # The optimizer reads its own key; without it the ceiling stops at MASR.
-        "cost_optimizer": {"max_cost_per_request": settings.COST_MAX_PER_REQUEST},
+        "cost_optimizer": {
+            "max_cost_per_request": settings.COST_MAX_PER_REQUEST,
+            "enabled": settings.COST_OPTIMIZATION_ENABLED,
+        },
         "memory_informed_routing_enabled": (
             False if fixture_mode else settings.MEMORY_INFORMED_ROUTING_ENABLED
         ),

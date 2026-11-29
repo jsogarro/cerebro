@@ -98,6 +98,9 @@ A field is listed here when a production module outside `src/core/config.py` rea
 | `COST_MAX_PER_REQUEST` | `0.1` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | copied to `MASRouter.cost_threshold` and to `CostOptimizer.max_cost_per_request`, the ceiling the optimizer applies per request |
 | `MULTI_DOMAIN_MERGE_STRATEGY` | `concat` | `src/ai_brain/integration/multi_domain_merge.py` (`resolve_multi_domain_merge_config`) | merge strategy (`concat` or `llm`) used by multi-domain `synthesis` plan nodes |
 | `MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT` | `4000` | `src/ai_brain/integration/multi_domain_merge.py` (`resolve_multi_domain_merge_config`) | maximum characters retained per upstream domain output before merging |
+| `COST_OPTIMIZATION_ENABLED` | `true` | `src/ai_brain/router/factory.py` (`settings_to_router_config`), `src/ai_brain/router/cost_optimizer.py` (`CostOptimizer.optimize`), `src/api/services/cost_read_service.py` | enables cost-minimized and cost-weighted model selection; when `false`, `CostOptimizer` bypasses cost weighting and selects the highest-quality model |
+| `COST_DAILY_BUDGET_LIMIT` | `100.0` | `src/api/services/direct_execution_service.py`, `src/repositories/model_call_reservation_repository.py`, `src/api/services/cost_read_service.py` | per-organization UTC daily spend cap (USD) enforced before run admission (`429 DAILY_SPEND_CAP_EXCEEDED`) and before model-call reservation; unknown and open reservations count conservatively against the cap |
+| `COST_ENABLE_BUDGET_ALERTS` | `true` | `src/core/budget.py`, `src/api/services/direct_execution_service.py`, `src/repositories/model_call_reservation_repository.py`, `src/api/services/cost_read_service.py` | emits one daily budget threshold alert per organization and UTC day when counted spend reaches 80% of `COST_DAILY_BUDGET_LIMIT`; when `false`, alert emission is suppressed |
 
 ### Adaptive routing
 
@@ -282,11 +285,8 @@ The table lists the declared-only `Settings` fields. Together with the wired `Se
 | `CLOUD_RUN_MEMORY_LIMIT` | `4Gi` | Cloud Run, performance and cost |
 | `PERF_ENABLE_PROFILING` | `false` | Cloud Run, performance and cost |
 | `PERF_METRICS_RETENTION_DAYS` | `30` | Cloud Run, performance and cost |
-| `PERF_SLOW_QUERY_THRESHOLD_MS` | `1000` | Cloud Run, performance and cost |
-| `PERF_ENABLE_QUERY_OPTIMIZATION` | `true` | Cloud Run, performance and cost |
-| `COST_OPTIMIZATION_ENABLED` | `true` | Cloud Run, performance and cost |
-| `COST_DAILY_BUDGET_LIMIT` | `100.0` | Cloud Run, performance and cost |
-| `COST_ENABLE_BUDGET_ALERTS` | `true` | Cloud Run, performance and cost |
+| `PERF_SLOW_QUERY_THRESHOLD_MS` | `1000` | Cloud Run and performance |
+| `PERF_ENABLE_QUERY_OPTIMIZATION` | `true` | Cloud Run and performance |
 | `DEV_ENABLE_AI_BRAIN_DEBUG` | `false` | Development switches |
 | `DEV_ENABLE_MEMORY_DEBUG` | `false` | Development switches |
 | `DEV_ENABLE_ROUTING_DEBUG` | `false` | Development switches |
@@ -303,7 +303,7 @@ Notes on specific rows:
 - `LOG_LEVEL` is the minimum level of the structlog events the API process emits (`configure_logging` in `src/core/observability.py`, called when `src.api.main` is imported). It takes a standard level name in any case; any other value stops the process at startup. Uvicorn's own access and error logs do not follow it.
 - `DEEPSEEK_ENABLED`, `LLAMA_ENABLED`, `GEMINI_ENABLED` and `OPENROUTER_ENABLED` are emitted into the provider configuration, but `_build_plan_route` overwrites `enabled` with true and no other path reads them. `MODEL_PROVIDERS_ENABLED` is emitted as `providers["enabled"]`, which no code reads.
 - `MODEL_ROUTER_*` values are not passed to `ModelRouter`, which reads `health_check_interval`, `max_retries` and `enable_fallback` from its own configuration dictionary with its own defaults.
-- `CLOUD_RUN_*`, `PERF_*`, `COST_DAILY_BUDGET_LIMIT`, `COST_ENABLE_BUDGET_ALERTS` and `COST_OPTIMIZATION_ENABLED` configure nothing. `COST_MAX_PER_REQUEST` is the only `COST_*` field read (see the MASR table).
+- `CLOUD_RUN_*` and `PERF_*` configure nothing. All four `COST_*` settings are active (see the MASR table).
 - `AI_BRAIN_ENABLED` and `AI_BRAIN_MODE` are read only by `Settings.is_ai_brain_mode` and `Settings.is_research_only_mode`, which have no callers.
 
 ## Environment variables read outside Settings

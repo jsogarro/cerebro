@@ -73,6 +73,7 @@ from src.models.db.capability import AgentCapabilityGrant
 from src.models.db.claim_support import AgentClaimSupport
 from src.models.db.evidence import AgentEvidence
 from src.models.db.execution_authority import AgentExecutionAuthority
+from src.models.db.model_call_reservation import ModelCallReservation
 from src.models.db.research_project import ProjectStatus
 from src.models.db.research_project import ResearchProject as DBResearchProject
 from src.models.db.research_result import ResearchResult
@@ -111,6 +112,7 @@ _TABLES = [
     AgentArtifact.__table__,
     AgentEvidence.__table__,
     AgentClaimSupport.__table__,
+    ModelCallReservation.__table__,
 ]
 
 

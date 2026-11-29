@@ -58,6 +58,7 @@ from src.core.kernel import (
 from src.core.kernel.component_keys import SUPERVISOR_KEYS
 from src.models.db.base import Base
 from src.models.db.capability import AgentCapabilityGrant
+from src.models.db.model_call_reservation import ModelCallReservation
 from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
 from src.models.execution_authority import (
     ExecutionAuthorityBinding,
@@ -362,6 +363,7 @@ class TestDirectExecutionService:
             AgentRun.__table__,
             AgentRunTask.__table__,
             AgentTaskAttempt.__table__,
+            ModelCallReservation.__table__,
         ]
 
         async with engine.begin() as connection:
@@ -486,6 +488,7 @@ class TestDirectExecutionService:
             AgentRunTask.__table__,
             AgentTaskAttempt.__table__,
             AgentCapabilityGrant.__table__,
+            ModelCallReservation.__table__,
         ]
         async with engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all, tables=tables)

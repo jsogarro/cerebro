@@ -52,7 +52,7 @@ from src.api.services.workflow_catalog import (
     ExecutableWorkflowCatalog,
     WorkflowCatalogEntry,
 )
-from src.core.budget import BudgetExceededError
+from src.core.budget import BudgetExceededError, DailySpendCapExceededError
 from src.core.contracts import (
     COLLABORATION_MODE_SUPPORT,
     CollaborationMode,
@@ -827,6 +827,12 @@ class WorkflowLaunchService:
                 selection=selection,
                 organization_id=normalized_org_str,
             )
+        except DailySpendCapExceededError as exc:
+            raise _reject(
+                exc.code,
+                429,
+                "organization daily spend cap exceeded",
+            ) from exc
         except (BudgetExceededError, ExecutionTopologyUnsupportedError) as exc:
             raise _reject(
                 str(getattr(exc, "code", "ADMISSION_REJECTED")),

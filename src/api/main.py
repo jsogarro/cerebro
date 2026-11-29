@@ -45,6 +45,7 @@ from src.api.middleware.rate_limiter import (
 from src.api.routes import (
     admin_security,
     agent_api,
+    costs,
     critiques,
     documents,
     grammar,
@@ -817,6 +818,7 @@ app.include_router(websocket.router, tags=["websocket"])
 app.include_router(run_evidence.router, prefix="/api/v1", tags=["run-evidence"])
 app.include_router(run_stream.router, prefix="/api/v1", tags=["run-stream"])
 app.include_router(runs.router, prefix="/api/v1", tags=["runs"])
+app.include_router(costs.router, prefix="/api/v1", tags=["costs"])
 
 
 async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:

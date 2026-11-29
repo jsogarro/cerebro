@@ -45,6 +45,9 @@ from src.core.budget import (
     BUDGET_LEDGER_CONTEXT_KEY,
     BudgetExceededError,
     BudgetLedger,
+    DailySpendCapExceededError,
+    check_daily_spend_cap,
+    get_daily_budget_alert_tracker,
 )
 from src.core.config import settings
 from src.core.constants import DEFAULT_AGENT_TIMEOUT, MAX_RETRY_ATTEMPTS
@@ -67,6 +70,7 @@ from src.repositories.claim_support_repository import ClaimSupportRepository
 from src.repositories.model_call_reservation_repository import (
     ModelCallReservationRepository,
     OwnerLostError,
+    get_org_daily_spend,
 )
 from src.repositories.research_repository import ResearchRepository
 from src.repositories.run_config_snapshot_repository import (
@@ -945,6 +949,19 @@ class DirectExecutionService:
             max_concurrent_per_org=settings.RUN_MAX_CONCURRENT_PER_ORG,
             max_daily_per_org=settings.RUN_MAX_DAILY_PER_ORG,
         )
+        daily_limit = Decimal(str(settings.COST_DAILY_BUDGET_LIMIT))
+        daily_spend = await get_org_daily_spend(session, binding.run.tenant_id, now=now)
+        get_daily_budget_alert_tracker().maybe_emit(
+            organization_id=str(binding.run.tenant_id),
+            counted_cost_usd=daily_spend.total_counted_cost_usd,
+            daily_limit_usd=daily_limit,
+            enabled=settings.COST_ENABLE_BUDGET_ALERTS,
+            now=now,
+        )
+        check_daily_spend_cap(
+            daily_spend.as_snapshot(),
+            daily_limit_usd=daily_limit,
+        )
         await repo.record_run_transition(
             queued_run, organization_id=binding.run.tenant_id
         )
@@ -1125,7 +1142,7 @@ class DirectExecutionService:
             raise RunAdmissionError(
                 f"run {binding.run.run_id!r} could not be admitted durably"
             ) from exc
-        except RunCapExceededError:
+        except (RunCapExceededError, DailySpendCapExceededError):
             raise
         except Exception as exc:
             logger.warning(
@@ -1662,6 +1679,7 @@ class DirectExecutionService:
                 max_tokens=budget.max_total_tokens if budget else 0,
                 max_cost_usd=budget.max_cost_usd if budget else Decimal(0),
             ),
+            daily_limit_usd=Decimal(str(settings.COST_DAILY_BUDGET_LIMIT)),
         )
 
     def _invocation_context_entry(
@@ -3649,8 +3667,26 @@ class DirectExecutionService:
             # One ledger per execution: workflow retries draw on the budget
             # already spent.
             if execution_status._budget_ledger is None:
+                authoritative_org_id = (
+                    execution_status._run.tenant_id
+                    if execution_status._run is not None
+                    else execution_status.organization_id
+                )
+                initial_daily_spend = None
+                if self.session_factory and authoritative_org_id:
+                    async with self._tenant_session(
+                        authoritative_org_id
+                    ) as spend_session:
+                        initial_daily_spend = (
+                            await get_org_daily_spend(
+                                spend_session, authoritative_org_id
+                            )
+                        ).as_snapshot()
                 execution_status._budget_ledger = BudgetLedger(
-                    execution_plan.routing_decision.budget
+                    execution_plan.routing_decision.budget,
+                    daily_limit_usd=Decimal(str(settings.COST_DAILY_BUDGET_LIMIT)),
+                    initial_daily_spend=initial_daily_spend,
+                    organization_id=authoritative_org_id,
                 )
             plan_task = AgentTask(
                 id=f"research_{project.id}_{execution_status.execution_id}",
