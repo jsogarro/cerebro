@@ -78,6 +78,7 @@ The domain routers add `get_current_token` as a router-level or route-level depe
 | `/api/v1/memory` | `src/api/routes/memory.py` | none; routes use `get_tenant_context` | yes | [Memory](#memory) |
 | `/api/v1/research` | `src/api/routes/research.py` | none; `get_tenant_context` on routes except `refine`, which has only the token dependency | yes | [Research projects](#research-projects) |
 | `/api/v1/reports` | `src/api/routes/reports.py` | none; `get_tenant_context` on routes | yes | [Reports](#reports) |
+| `/api/v1` (`/documents/{document_id}/grammar`, `/reports/{report_id}/grammar`) | `src/api/routes/grammar.py` | none; `get_tenant_context` on routes | yes | [Grammar](#grammar) |
 | `/api/v1/query` | `src/api/routes/query_api.py` | `get_current_token` | per route | [Query](#query) |
 | `/api/v1/agents` | `src/api/routes/agent_api.py` | `get_current_token` | per route | [Agents](#agents) |
 | `/api/v1/masr` | `src/api/routes/masr_api.py` | `get_current_token` | no | [MASR](#masr) |
@@ -236,6 +237,15 @@ Mounted at `/api/v1/reports`; every route is tenant-scoped, and every route answ
 | `POST` | `/search` | Search reports by term, type and minimum quality score. | 200 | 403, 503 |
 | `DELETE` | `/{report_id}` | Delete a report. | 204 | 404, 503 |
 | `GET` | `/{report_id}/integrity` | Verify the stored files of a report. | 200 | 503, 500 |
+
+## Grammar
+
+Mounted under `/api/v1`; both routes are owner-scoped (`get_tenant_context`), set `Cache-Control: no-store`, compute findings on read without persistence, and return `404` when `GRAMMAR_CHECK_URL` is blank. Accepted `language` values are `en-US` (default) and `en-GB`; any other value returns `422`. Concurrency is bounded to two in-flight checks per worker (`429` `grammar_busy` when full).
+
+| Method | Path | Purpose | Success status | Notable errors |
+|---|---|---|---|---|
+| `GET` | `/documents/{document_id}/grammar` | Check an uploaded document (`language=en-US\|en-GB`). Findings carry exact character offsets (`raw_start`, `raw_end`), verbatim `text`, and `page` when page spans exist. | 200 | 404 dark/missing/expired/unowned, 422 invalid language or exceeds `GRAMMAR_MAX_CHARS`, 429 `grammar_busy`, 503 `grammar_checker_unavailable` |
+| `GET` | `/reports/{report_id}/grammar` | Check the stored Markdown format of a report (`language=en-US\|en-GB`). Findings carry `section` from Markdown headings. | 200 | 404 dark/missing/unowned, 409 `markdown_format_missing`, 422 invalid language or exceeds `GRAMMAR_MAX_CHARS`, 429 `grammar_busy`, 503 `grammar_checker_unavailable` |
 
 ## Query
 
@@ -465,7 +475,7 @@ These routes return values that do not come from live computation.
 ## Source map
 
 - `src/api/main.py`: application, middleware registration, router mounts, exception handlers, `docs_url`.
-- `src/api/routes/`: one module per router: `health.py`, `users.py`, `research.py`, `reports.py`, `query_api.py`, `agent_api.py`, `masr_api.py`, `supervisor_api.py`, `talkhier_api.py`, `runs.py`, `run_evidence.py`, `run_stream.py`, `workflows.py`, `websocket.py`.
+- `src/api/routes/`: one module per router: `health.py`, `users.py`, `research.py`, `reports.py`, `grammar.py`, `query_api.py`, `agent_api.py`, `masr_api.py`, `supervisor_api.py`, `talkhier_api.py`, `runs.py`, `run_evidence.py`, `run_stream.py`, `workflows.py`, `websocket.py`.
 - `src/api/auth/auth_router.py`: `/api/v1/auth` routes.
 - `src/api/middleware/error_envelope.py`: error envelope, status-to-code map, handlers.
 - `src/api/middleware/idempotency.py`: `Idempotency-Key` handling and stores.

@@ -19,6 +19,7 @@ Cerebro reads configuration from process environment variables, optional dotenv 
 | Evaluation run settings | Active (evaluation harness only) | `get_settings()` | `src/core/config.py` (`Settings`) |
 | Constraint pinning settings | Off by default | `get_settings()` | `src/core/config.py` (`Settings`) |
 | Tracing and telemetry settings | Off by default | `get_settings()` | `src/core/config.py` (`Settings`) |
+| Grammar checker settings | Off by default | `get_settings()` | `src/core/config.py` (`Settings`) |
 | WebSocket development bypass settings | Off by default | `get_settings()` | `src/core/config.py` (`Settings`) |
 | Declared-only `Settings` fields | Not wired | none | `src/core/config.py` (`Settings`) |
 | Gemini client variables (`GEMINI_MODEL` and related) | Wired | `GeminiConfig.from_env` | `src/services/gemini_config.py` (`GeminiConfig.from_env`) |
@@ -200,6 +201,15 @@ A field is listed here when a production module outside `src/core/config.py` rea
 | `LANGFUSE_PUBLIC_KEY` | unset | `src/core/tracing.py` (`_initialize_langfuse`) | required when enabled; with a missing key the client is not created and a warning is logged |
 | `LANGFUSE_SECRET_KEY` | unset | `src/core/tracing.py` (`_initialize_langfuse`) | required when enabled; same rule as the public key |
 | `LANGFUSE_HOST` | unset | `src/core/tracing.py` (`_initialize_langfuse`) | Langfuse server URL; unset uses Langfuse cloud |
+
+### Grammar checker
+
+> **Off by default.** When `GRAMMAR_CHECK_URL` is blank, the document and report grammar routes return `404` and the research paper loop records `status: "disabled"`.
+
+| Setting | Default | Read by | Effect |
+|---|---|---|---|
+| `GRAMMAR_CHECK_URL` | `""` | `src/services/grammar_check.py` (`check_text`), `src/api/routes/grammar.py` (`_require_enabled`), `src/agents/supervisors/research_quality_validator.py` (`_run_copyedit_pass`) | base URL of the self-hosted LanguageTool HTTP service; blank keeps grammar checking dark |
+| `GRAMMAR_MAX_CHARS` | `400000` | `src/services/grammar_check.py` (`check_text`), `src/api/routes/grammar.py` (`_run_checked`) | maximum character length accepted for grammar checking (`too_long` / `422` above this limit) |
 
 Notes on the provider rows:
 

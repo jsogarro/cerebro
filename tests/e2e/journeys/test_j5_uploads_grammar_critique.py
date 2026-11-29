@@ -32,10 +32,26 @@ async def test_manuscript_upload_is_stored(client, new_account):
     assert "text" not in body
 
 
-@_missing("P22", "no grammar route is served")
+@_missing("P22", "LanguageTool sidecar is not wired in the e2e stack yet")
 async def test_grammar_findings_have_correct_slices(client, new_account):
-    await require_path_containing(client, await new_account("alice"), "grammar")
-    pytest.fail("grammar landed: assert each finding's slice equals the quoted text")
+    alice = await new_account("alice")
+    uploaded = await client.post(
+        "/api/v1/documents",
+        headers=alice.headers,
+        files={"file": ("manuscript.txt", MANUSCRIPT, "text/plain")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()["id"]
+    response = await client.get(
+        f"/api/v1/documents/{document_id}/grammar",
+        headers=alice.headers,
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["findings"], body
+    raw = MANUSCRIPT.decode()
+    for finding in body["findings"]:
+        assert raw[finding["raw_start"] : finding["raw_end"]] == finding["text"]
 
 
 async def test_critique_runs_on_a_fixture_model(client, new_account):

@@ -62,4 +62,30 @@ class ResearchPaper(BaseModel):
     revision_count: int = Field(default=0, description="Number of revisions made")
 
 
-__all__ = ["PaperReview", "ResearchPaper", "ReviewFeedback"]
+class CopyeditPatch(BaseModel):
+    """A bounded span replacement for one eligible grammar finding."""
+
+    id: str = Field(description="Identifier of the eligible grammar finding")
+    replacement: str = Field(
+        max_length=200,
+        description="Replacement text for the exact matched span",
+    )
+
+
+class CopyeditPatches(BaseModel):
+    """Structured list of span patches returned by the copyedit pass."""
+
+    patches: list[CopyeditPatch] = Field(
+        default_factory=list,
+        max_length=40,
+        description="At most 40 bounded span patches",
+    )
+
+
+__all__ = [
+    "CopyeditPatch",
+    "CopyeditPatches",
+    "PaperReview",
+    "ResearchPaper",
+    "ReviewFeedback",
+]

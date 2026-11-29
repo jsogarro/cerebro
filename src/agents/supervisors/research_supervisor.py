@@ -175,6 +175,11 @@ class ResearchSupervisor(BaseSupervisor):
         )
 
         self.workflow_graph.add_node(
+            "copyedit_paper",
+            self._create_langgraph_node("copyedit_paper", self._copyedit_paper_phase),
+        )
+
+        self.workflow_graph.add_node(
             "evaluate_consensus",
             self._create_langgraph_node(
                 "evaluate_consensus",
@@ -192,19 +197,20 @@ class ResearchSupervisor(BaseSupervisor):
         self.workflow_graph.add_edge("coordinate_citation", "draft_paper")
         self.workflow_graph.add_edge("draft_paper", "graduate_review")
 
-        # Conditional edge: review passes → consensus, review fails → revise
+        # Conditional edge: review passes → bounded copyedit → consensus; review fails → revise
         self.workflow_graph.add_conditional_edges(
             "graduate_review",
             self._should_revise_paper,
             {
                 "revise": "revise_paper",
-                "accept": "evaluate_consensus",
+                "accept": "copyedit_paper",
             },
         )
         self.workflow_graph.add_edge(
             "revise_paper",
             "graduate_review",
         )  # Loop back to review
+        self.workflow_graph.add_edge("copyedit_paper", "evaluate_consensus")
 
         # Conditional edge for refinement
         self.workflow_graph.add_conditional_edges(
@@ -501,6 +507,13 @@ Write in formal, graduate-level academic prose. No bullet points. Connected para
     ) -> dict[str, Any]:
         """Revise the paper based on reviewer feedback."""
         return await self.quality_validator.revise_paper(langgraph_state)
+
+    async def _copyedit_paper_phase(
+        self,
+        langgraph_state: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Apply at most one bounded copyedit pass after graduate review acceptance."""
+        return await self.quality_validator.copyedit_paper(langgraph_state)
 
     def _should_revise_paper(self, langgraph_state: dict[str, Any]) -> str:
         """Determine if the paper needs revision based on review."""

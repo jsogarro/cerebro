@@ -47,6 +47,7 @@ from src.api.routes import (
     agent_api,
     critiques,
     documents,
+    grammar,
     health,
     masr_api,
     memory,
@@ -527,6 +528,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             SIMILARITY_PER_WORKER_CONCURRENCY
         )
         app.state.similarity_reserved = 0
+        app.state.grammar_semaphore = asyncio.Semaphore(
+            grammar.GRAMMAR_PER_WORKER_CONCURRENCY
+        )
         resources.push_async_callback(cancel_all, app.state.document_jobs)
 
         audit_logger = AuditLogger(session_factory=durable_session_factory)
@@ -777,6 +781,7 @@ app.include_router(workflows.router, prefix="/api/v1", tags=["workflows"])
 app.include_router(documents.router, prefix="/api/v1")
 app.include_router(critiques.router, prefix="/api/v1")
 app.include_router(similarity_checks.router, prefix="/api/v1")
+app.include_router(grammar.router, prefix="/api/v1")
 # Agent Framework APIs (Research-Informed)
 app.include_router(
     query_api.router, tags=["intelligent-query"]
