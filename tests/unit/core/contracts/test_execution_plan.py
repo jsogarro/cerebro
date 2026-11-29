@@ -108,7 +108,7 @@ def test_collaboration_support_matrix_has_one_explicit_state_per_mode() -> None:
         CollaborationMode.DIRECT: CollaborationModeSupport.IMPLEMENTED,
         CollaborationMode.PARALLEL: CollaborationModeSupport.IMPLEMENTED,
         CollaborationMode.HIERARCHICAL: CollaborationModeSupport.IMPLEMENTED,
-        CollaborationMode.DEBATE: CollaborationModeSupport.EXPLICITLY_REJECTED,
+        CollaborationMode.DEBATE: CollaborationModeSupport.IMPLEMENTED,
         CollaborationMode.ENSEMBLE: CollaborationModeSupport.EXPLICITLY_REJECTED,
     }
     assert set(COLLABORATION_MODE_SUPPORT) == set(CollaborationMode)

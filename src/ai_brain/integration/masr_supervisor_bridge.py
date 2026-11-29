@@ -21,13 +21,23 @@ from typing import Any, cast
 
 from structlog import get_logger
 
+from src.agents.delegation_contract import DELEGATION_BRIEF_CONTEXT_KEY
 from src.agents.integrations.mcp_integration import MCPIntegration
-from src.agents.llm_worker_base import adapt_upstream_input, supports_upstream
+from src.agents.llm_worker_base import (
+    PlanProviderUnavailableError,
+    adapt_upstream_input,
+    supports_upstream,
+)
+from src.agents.supervisors.verification_loop import (
+    extract_issues_from_report,
+    extract_verifiable_text,
+    parse_verdict,
+)
 from src.agents.tools.durable_audit import SessionToolAuditStore
-from src.agents.tools.mediation import ToolCallIdentity
+from src.agents.tools.mediation import WORKER_SCOPE_CONTEXT_KEY, ToolCallIdentity
 from src.core.acquisition.search_evidence import SearchEvidenceRecorder
 from src.core.acquisition.snapshots import FilesystemSnapshotStore
-from src.core.budget import BUDGET_LEDGER_CONTEXT_KEY
+from src.core.budget import BUDGET_LEDGER_CONTEXT_KEY, BudgetExceededError
 from src.core.capabilities import CAPABILITY_GRANTS_CONTEXT_KEY
 from src.core.config import settings
 from src.core.kernel import TypedRegistry
@@ -38,6 +48,7 @@ from src.core.kernel.component_keys import (
 )
 from src.core.tools import ToolAuditStore
 from src.core.types import HealthCheckDict
+from src.services.model_invocation import DeadlineExceededError
 
 from ...agents.models import AgentResult, AgentTask
 from ...agents.supervisors.base_supervisor import BaseSupervisor
@@ -612,6 +623,7 @@ class MASRSupervisorBridge:
             worker_executor=self._execute_plan_worker,
             capability_checker=self._has_plan_worker_capability,
             upstream_checker=self._plan_worker_supports_upstream,
+            verifier=self._verify_plan_worker_output,
         )
 
     def _has_plan_worker_capability(self, worker_type: str) -> bool:
@@ -695,6 +707,108 @@ class MASRSupervisorBridge:
             task, input_data=adapt_upstream_input(worker_class, task.input_data)
         )
         return await worker_instance.execute(task)
+
+    async def _verify_plan_worker_output(
+        self,
+        worker: WorkerAssignment,
+        worker_task: AgentTask,
+        worker_result: AgentResult,
+        round_num: int = 1,
+    ) -> dict[str, Any]:
+        """Run the registered VerificationAgent over a plan worker's output."""
+        content = extract_verifiable_text(worker_result.output)
+        if not content.strip():
+            return {
+                "verdict": "revise",
+                "report": "Worker produced empty content.",
+                "issues": ["1. Worker produced empty content."],
+            }
+        try:
+            verification_cls = self.component_registry.resolve(
+                AGENT_KEYS["verification"]
+            )
+            verification_agent = verification_cls(
+                gemini_service=self.gemini_service,
+                cache_client=None,
+                config={
+                    "component_registry": self.component_registry,
+                    "permission_scopes": [],
+                    "tool_allowlist": [],
+                },
+            )
+            # Strip the target worker's delegation brief so the verifier never
+            # inherits the worker's role instructions, and scope its worker key.
+            verifier_context = {
+                key: value
+                for key, value in worker_task.context.items()
+                if key != DELEGATION_BRIEF_CONTEXT_KEY
+            }
+            base_scope = str(
+                verifier_context.get(WORKER_SCOPE_CONTEXT_KEY) or worker_task.id
+            )
+            verifier_context[WORKER_SCOPE_CONTEXT_KEY] = (
+                f"{base_scope}:verify:{round_num}"
+            )
+            verification_task = AgentTask(
+                id=f"{worker_task.id}:verify:{round_num}",
+                agent_type="verification",
+                input_data={
+                    "query": str(
+                        worker_task.input_data.get("query") or worker.objective
+                    ),
+                    "content": content,
+                    "provider_model_policy": worker_task.input_data.get(
+                        "provider_model_policy"
+                    ),
+                },
+                context=verifier_context,
+                timeout=worker_task.timeout,
+                priority=worker_task.priority,
+            )
+            verification_result = await verification_agent.execute(verification_task)
+            if str(verification_result.status).lower() not in {"success", "completed"}:
+                return {
+                    "verdict": "failed",
+                    "verifier_failed": True,
+                    "failure_code": "VERIFIER_FAILED",
+                    "report": "Verification agent did not succeed.",
+                    "issues": [],
+                }
+            report_text = str(verification_result.output.get("content", ""))
+            return {
+                "verdict": parse_verdict(report_text),
+                "report": report_text,
+                "issues": extract_issues_from_report(report_text),
+            }
+        except (
+            BudgetExceededError,
+            PlanProviderUnavailableError,
+            DeadlineExceededError,
+            asyncio.CancelledError,
+            TimeoutError,
+        ):
+            raise
+        except (
+            RuntimeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            LookupError,
+            OSError,
+        ) as exc:
+            logger.error(
+                "plan_worker_verification_failed",
+                worker_id=str(worker.worker_id),
+                round=round_num,
+                error=str(exc),
+            )
+            return {
+                "verdict": "failed",
+                "verifier_failed": True,
+                "failure_code": "VERIFIER_FAILED",
+                "report": "Verification execution failed.",
+                "issues": [],
+            }
 
     def admit_execution_plan(self, execution_plan: ExecutionPlan) -> None:
         """Synchronously validate plan-backed execution before service state exists."""

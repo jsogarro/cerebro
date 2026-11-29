@@ -13,6 +13,7 @@ from collections.abc import Collection, Iterable
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import lru_cache
+from typing import Any
 
 from src.ai_brain.integration.execution_plan_topology import schema_rejection_reason
 from src.ai_brain.router.routing_types import WorkflowShape
@@ -21,6 +22,7 @@ from src.core.contracts import (
     CollaborationMode,
     CollaborationModeSupport,
     ExecutionBudget,
+    RoutingEdge,
     RoutingPolicy,
     WorkflowControlMode,
     WorkflowDefinition,
@@ -30,6 +32,9 @@ from src.core.kernel.component_keys import AGENT_KEYS
 
 DEFAULT_RESEARCH_WORKFLOW_ID = "research.single-worker"
 DEFAULT_RESEARCH_WORKFLOW_VERSION = "1"
+TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID = "research.verified-synthesis"
+TEST_MULTI_DOMAIN_WORKFLOW_ID = "research.multi-domain"
+TEST_DEBATE_WORKFLOW_ID = "research.debate"
 
 
 class WorkflowCatalogError(ValueError):
@@ -44,6 +49,11 @@ class WorkflowCatalogEntry(ContractModel):
     domains: tuple[ContractId, ...]
     budget_ceiling: ExecutionBudget
     enabled: bool = True
+    worker_ids: tuple[ContractId, ...] = ()
+    supervisor_id: ContractId | None = None
+    supervisor_type: ContractId | None = None
+    edges: tuple[RoutingEdge, ...] = ()
+    evaluator_requirements: tuple[ContractId, ...] = ()
 
     def shape(self) -> WorkflowShape:
         """The execution shape routing must produce for this entry."""
@@ -55,6 +65,7 @@ class WorkflowCatalogEntry(ContractModel):
             collaboration_mode=CollaborationMode(policy.collaboration_mode),
             worker_types=tuple(policy.worker_types),
             provider_allowlist=tuple(policy.provider_allowlist),
+            supervisor_type=self.supervisor_type,
         )
 
     @property
@@ -80,12 +91,30 @@ def _check_executable(entry: WorkflowCatalogEntry, registered: Collection[str]) 
         raise WorkflowCatalogError(f"{label}: unknown collaboration mode") from None
     if COLLABORATION_MODE_SUPPORT[mode] is not CollaborationModeSupport.IMPLEMENTED:
         raise WorkflowCatalogError(f"{label}: unsupported collaboration mode")
-    if len(entry.domains) != 1 or not policy.worker_types:
+    if not entry.domains or not policy.worker_types:
         raise WorkflowCatalogError(f"{label}: needs one domain and a worker")
-    if mode in {CollaborationMode.FAST_PATH, CollaborationMode.DIRECT} and (
-        len(policy.worker_types) != 1
-    ):
-        raise WorkflowCatalogError(f"{label}: {mode.value} takes exactly one worker")
+    if mode in {CollaborationMode.FAST_PATH, CollaborationMode.DIRECT}:
+        if len(entry.domains) != 1:
+            raise WorkflowCatalogError(f"{label}: {mode.value} needs one domain")
+        if len(policy.worker_types) != 1:
+            raise WorkflowCatalogError(
+                f"{label}: {mode.value} takes exactly one worker"
+            )
+    elif len(entry.domains) > 1:
+        if mode not in {CollaborationMode.HIERARCHICAL, CollaborationMode.PARALLEL}:
+            raise WorkflowCatalogError(
+                f"{label}: multi-domain requires hierarchical or parallel mode"
+            )
+        if len(policy.worker_types) < len(entry.domains):
+            raise WorkflowCatalogError(
+                f"{label}: multi-domain needs at least one worker per domain"
+            )
+    if mode == CollaborationMode.DEBATE and len(policy.worker_types) < 3:
+        raise WorkflowCatalogError(f"{label}: debate takes at least three workers")
+    if entry.worker_ids and len(entry.worker_ids) != len(policy.worker_types):
+        raise WorkflowCatalogError(
+            f"{label}: worker_ids length must match worker_types"
+        )
     unknown = set(policy.worker_types) - set(registered)
     if unknown:
         raise WorkflowCatalogError(f"{label}: unregistered workers {sorted(unknown)}")
@@ -194,6 +223,199 @@ def default_workflow_entries() -> tuple[WorkflowCatalogEntry, ...]:
     )
 
 
+def test_only_workflow_entries() -> tuple[WorkflowCatalogEntry, ...]:
+    """Trusted test-only variants exercising verification, synthesis, multi-domain, and debate.
+
+    Production launches continue to expose only :func:`default_workflow_entries`
+    until multi-worker comparison evidence justifies promotion.
+    """
+    verified_budget = ExecutionBudget(
+        max_cost_usd=Decimal("1.00"),
+        max_total_tokens=60_000,
+        max_tool_invocations=10,
+        max_parallel_tasks=2,
+        max_attempts_per_task=1,
+        task_timeout_seconds=120,
+    )
+    multi_budget = ExecutionBudget(
+        max_cost_usd=Decimal("1.00"),
+        max_total_tokens=80_000,
+        max_tool_invocations=10,
+        max_parallel_tasks=3,
+        max_attempts_per_task=1,
+        task_timeout_seconds=120,
+    )
+    input_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {"objective": {"type": "string", "minLength": 1}},
+        "required": ["objective"],
+    }
+
+    verified_entry = WorkflowCatalogEntry(
+        workflow=WorkflowDefinition(
+            workflow_definition_id=TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+            workflow_version="2",
+            name="Verified synthesis research (test-only)",
+            description=(
+                "Runs a worker with the bounded verification QA loop followed by "
+                "a synthesis plan node."
+            ),
+            control_mode=WorkflowControlMode.PREDEFINED,
+            task_types=("research", "synthesis"),
+            input_schema=input_schema,
+            output_schema={"type": "object"},
+            default_routing_policy_id="research.verified-synthesis.policy",
+            default_routing_policy_version="2",
+            created_at=_PINNED_AT,
+        ),
+        routing_policy=RoutingPolicy(
+            routing_policy_id="research.verified-synthesis.policy",
+            routing_policy_version="2",
+            strategy="balanced",
+            collaboration_mode=CollaborationMode.HIERARCHICAL.value,
+            worker_types=("drafting", "synthesis"),
+            max_parallel_tasks=2,
+            max_attempts_per_task=1,
+            task_timeout_seconds=verified_budget.task_timeout_seconds,
+            provider_allowlist=("deepseek",),
+        ),
+        domains=("research",),
+        budget_ceiling=verified_budget,
+        worker_ids=("draft", "synthesis"),
+        supervisor_id="supervisor-research",
+        supervisor_type="research",
+        edges=(
+            RoutingEdge(
+                source_node_id="supervisor-research",
+                target_node_id="draft",
+                relation="delegates",
+            ),
+            RoutingEdge(
+                source_node_id="draft",
+                target_node_id="synthesis",
+                relation="depends_on",
+            ),
+        ),
+        evaluator_requirements=("verification_loop",),
+    )
+
+    multi_domain_entry = WorkflowCatalogEntry(
+        workflow=WorkflowDefinition(
+            workflow_definition_id=TEST_MULTI_DOMAIN_WORKFLOW_ID,
+            workflow_version="2",
+            name="Multi-domain merge research (test-only)",
+            description=(
+                "Runs per-domain workers and merges their bounded outputs through "
+                "a synthesis merge node."
+            ),
+            control_mode=WorkflowControlMode.PREDEFINED,
+            task_types=("research", "analytics", "synthesis"),
+            input_schema=input_schema,
+            output_schema={"type": "object"},
+            default_routing_policy_id="research.multi-domain.policy",
+            default_routing_policy_version="2",
+            created_at=_PINNED_AT,
+        ),
+        routing_policy=RoutingPolicy(
+            routing_policy_id="research.multi-domain.policy",
+            routing_policy_version="2",
+            strategy="balanced",
+            collaboration_mode=CollaborationMode.HIERARCHICAL.value,
+            worker_types=("drafting", "data_analysis", "synthesis"),
+            max_parallel_tasks=3,
+            max_attempts_per_task=1,
+            task_timeout_seconds=multi_budget.task_timeout_seconds,
+            provider_allowlist=("deepseek",),
+        ),
+        domains=("research", "analytics"),
+        budget_ceiling=multi_budget,
+        worker_ids=("domain-research", "domain-analytics", "merge"),
+        supervisor_id="supervisor-multi",
+        supervisor_type="research",
+        edges=(
+            RoutingEdge(
+                source_node_id="supervisor-multi",
+                target_node_id="domain-research",
+                relation="delegates",
+            ),
+            RoutingEdge(
+                source_node_id="supervisor-multi",
+                target_node_id="domain-analytics",
+                relation="delegates",
+            ),
+            RoutingEdge(
+                source_node_id="domain-research",
+                target_node_id="merge",
+                relation="depends_on",
+            ),
+            RoutingEdge(
+                source_node_id="domain-analytics",
+                target_node_id="merge",
+                relation="depends_on",
+            ),
+        ),
+    )
+
+    debate_entry = WorkflowCatalogEntry(
+        workflow=WorkflowDefinition(
+            workflow_definition_id=TEST_DEBATE_WORKFLOW_ID,
+            workflow_version="2",
+            name="Debate adjudication research (test-only)",
+            description=(
+                "Runs proponent, critic, and synthesis adjudicator nodes in a "
+                "bounded debate topology."
+            ),
+            control_mode=WorkflowControlMode.PREDEFINED,
+            task_types=("research", "debate"),
+            input_schema=input_schema,
+            output_schema={"type": "object"},
+            default_routing_policy_id="research.debate.policy",
+            default_routing_policy_version="2",
+            created_at=_PINNED_AT,
+        ),
+        routing_policy=RoutingPolicy(
+            routing_policy_id="research.debate.policy",
+            routing_policy_version="2",
+            strategy="balanced",
+            collaboration_mode=CollaborationMode.DEBATE.value,
+            worker_types=("drafting", "editing", "synthesis"),
+            max_parallel_tasks=3,
+            max_attempts_per_task=1,
+            task_timeout_seconds=multi_budget.task_timeout_seconds,
+            provider_allowlist=("deepseek",),
+        ),
+        domains=("research",),
+        budget_ceiling=multi_budget,
+        worker_ids=("proponent", "critic", "adjudicator"),
+        supervisor_id="supervisor-debate",
+        supervisor_type="research",
+        edges=(
+            RoutingEdge(
+                source_node_id="supervisor-debate",
+                target_node_id="proponent",
+                relation="delegates",
+            ),
+            RoutingEdge(
+                source_node_id="proponent",
+                target_node_id="critic",
+                relation="critiques",
+            ),
+            RoutingEdge(
+                source_node_id="proponent",
+                target_node_id="adjudicator",
+                relation="adjudicates",
+            ),
+            RoutingEdge(
+                source_node_id="critic",
+                target_node_id="adjudicator",
+                relation="adjudicates",
+            ),
+        ),
+    )
+
+    return (verified_entry, multi_domain_entry, debate_entry)
+
+
 @lru_cache(maxsize=1)
 def get_workflow_catalog() -> ExecutableWorkflowCatalog:
     """Validate the deployment catalogue once against the registered workers."""
@@ -203,6 +425,21 @@ def get_workflow_catalog() -> ExecutableWorkflowCatalog:
     registry = get_default_component_registry()
     return ExecutableWorkflowCatalog(
         default_workflow_entries(),
+        registered_workers=[
+            name for name, key in AGENT_KEYS.items() if key in registry.keys
+        ],
+    )
+
+
+@lru_cache(maxsize=1)
+def get_test_workflow_catalog() -> ExecutableWorkflowCatalog:
+    """Catalogue combining production defaults with trusted test-only variants."""
+
+    from src.api.services.component_catalog import get_default_component_registry
+
+    registry = get_default_component_registry()
+    return ExecutableWorkflowCatalog(
+        (*default_workflow_entries(), *test_only_workflow_entries()),
         registered_workers=[
             name for name, key in AGENT_KEYS.items() if key in registry.keys
         ],

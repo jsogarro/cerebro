@@ -9,10 +9,9 @@ This page lists code and settings present in the repository that no production p
 | A/B experimentation framework | Not wired | none | `src/ai_brain/experimentation/statistical/`, `src/models/db/experiment.py` |
 | Learning and self-improvement | Not wired | none | `src/ai_brain/learning/supervision_feedback.py` |
 | Supervisor configuration manager | Not wired | none | `src/ai_brain/config/supervisor_config.py` |
-| Prompt manager and versioning | Not wired | none | `src/prompts/` |
 | Stub packages | Not wired | none | `src/research_platform/` |
 | Orphan modules | Not wired | none | see [Orphan modules](#orphan-modules) |
-| Dead execution attributes | Not wired | none | `src/api/services/direct_execution_service.py`, `src/core/config.py` |
+| Dead execution attributes | Not wired | none | `src/core/config.py` |
 | Settings with no effect | Not wired | none | `src/core/config.py` (`Settings`) |
 | Unbacked web pages | Not wired | none | `cerebro/web/src/api/` |
 | MCP server | Wired | `src/api/main.py` mount `/mcp` (`MCP_SERVER_ENABLED`) | `src/mcp/server.py` |
@@ -36,14 +35,6 @@ Tests that exercise it: `tests/unit/ai_brain/experimentation/test_continuous_bet
 ## Supervisor configuration manager
 
 > **Not wired.** `src/ai_brain/config/supervisor_config.py` is imported by `MASRRoutingService`, which stores a `SupervisorConfigurationManager` in `self.config_manager`; nothing reads that attribute. The YAML model catalog (`configs/models/`, `ModelConfigManager`, and `ConfigurationIntegrationService`) is wired into application startup and `MASRouter` — see [MASR routing](06-masr-routing.md).
-
-## Prompt manager and versioning
-
-> **Not wired.** `PromptManager` in `src/prompts/manager.py` loads YAML templates from `src/prompts/templates/` (`agents`, `refinement`, `supervisors`, `workers`). The only production reference is `BaseSupervisor.coordinate_refinement_round`, which calls `get_prompt_manager()` with no configuration. That call raises `ValueError` because nothing initialises the manager, and no production code calls `coordinate_refinement_round`.
-
-`src/prompts/versioning.py` (`PromptVersionManager`) is imported by `UnifiedExperimentManager`, which is itself not wired, and re-exported by `src/prompts/__init__.py`, which loads whenever `src.prompts.manager` is imported. No code constructs or calls it. The prompts the agents send come from Python modules under `src/services/prompts/`, imported by `src/agents/base.py`, `src/agents/literature_review_agent.py`, `src/agents/comparative_analysis_agent.py` and `src/services/gemini_service.py`. Prompt identity pinning is part of the tool boundary; see [tool boundary and evidence](09-tool-boundary-and-evidence.md).
-
-Tests that exercise it: `tests/test_prompt_safety.py`, `tests/test_cache_ttl_expiry.py`.
 
 ## Delegation brief and prompt identity
 
@@ -82,11 +73,9 @@ No remaining orphan modules.
 
 ## Dead execution attributes
 
-> **Not wired.** Three names in the execution path and the settings are defined and never read. The live execution path is described in [research execution](05-research-execution.md).
+> **Not wired.** Two settings in `Settings` are declared without active readers under `src/`. The live execution path is described in [research execution](05-research-execution.md).
 
-- `DirectExecutionService._fast_path_provider` is initialised to `None`, never assigned a provider and only closed and reset in `close`.
-- `Settings.TEMPORAL_HOST` and `Settings.OTEL_EXPORTER_OTLP_ENDPOINT` have no reader under `src/` outside `get_ai_brain_config` (tracked in #297; `config/production.py` and `config/staging.py` read their own copies).
-- `Settings.MULTI_DOMAIN_MERGE_STRATEGY` (default `concat`) and `Settings.MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT` (default 4000) are read by no code under `src/`.
+- `Settings.TEMPORAL_HOST` and `Settings.OTEL_EXPORTER_OTLP_ENDPOINT` have no reader under `src/` outside `get_ai_brain_config` (`config/production.py` and `config/staging.py` read their own copies).
 
 ## Settings with no effect
 
@@ -112,10 +101,8 @@ With no `trace_parent` supplied, `invoke_model` opens no provider span even with
 - `src/models/db/experiment.py`: the five experiment tables
 - `src/ai_brain/learning/supervision_feedback.py`: `SupervisionFeedbackLearner`
 - `src/ai_brain/config/supervisor_config.py`: `SupervisorConfigurationManager` (stored on `MASRRoutingService.config_manager`, never read)
-- `src/prompts/`: `PromptManager`, versioning, templates
 - `src/research_platform/`: stub packages
 - `tests/architecture/test_module_reachability.py`: import-graph test that lists the modules no entry point reaches
-- `src/api/services/direct_execution_service.py`: the dead execution attributes
 - `src/repositories/model_call_reservation_repository.py`: the journal with no owner
 
 ## Circuit state for providers other than Gemini

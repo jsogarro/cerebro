@@ -221,7 +221,6 @@ _DOMAIN_SUPERVISOR_NAMES = {
     "general": "research",
     "multimodal": "content",
     "research": "research",
-    "service": "service",
 }
 
 _PROVIDER_COMPONENTS: dict[str, type[BaseProvider]] = {

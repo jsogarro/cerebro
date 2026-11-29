@@ -39,8 +39,6 @@ API_SERVICE_WEBSOCKET_MODULES = [
 REPOSITORY_PROMPT_PLATFORM_MODULES = [
     SRC_DIR / "repositories" / "base.py",
     SRC_DIR / "repositories" / "report_repository.py",
-    SRC_DIR / "prompts" / "manager.py",
-    SRC_DIR / "prompts" / "versioning.py",
 ]
 MCP_MODULES = [
     SRC_DIR / "mcp" / "tools" / "academic_search_tool.py",

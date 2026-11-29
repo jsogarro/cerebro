@@ -6,7 +6,6 @@ one (a bug) that must reach the caller.
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,7 +20,6 @@ from src.cli.websocket_client import CLIWebSocketClient
 from src.core import telemetry, tracing
 from src.mcp.academic_filters import AcademicSearchFilters
 from src.mcp.tools.academic_search_tool import AcademicSearchTool
-from src.prompts.manager import PromptManager
 
 
 class TestRevokeToken:
@@ -161,43 +159,3 @@ class TestAcademicSearchBackends:
     ) -> None:
         tool.client.get.return_value = SimpleNamespace(status_code=200, text="<oops")
         assert await tool._search_arxiv("q", 5, AcademicSearchFilters()) == []
-
-
-class TestPromptManager:
-    @pytest.fixture
-    def manager(self, tmp_path: Path) -> PromptManager:
-        return PromptManager({"templates_dir": str(tmp_path)})
-
-    async def test_register_template_error_propagates(
-        self, manager: PromptManager
-    ) -> None:
-        with pytest.raises(AttributeError):
-            await manager.register_template(object())  # type: ignore[arg-type]
-
-    async def test_update_performance_error_propagates(
-        self, manager: PromptManager
-    ) -> None:
-        manager._templates["t"] = SimpleNamespace(  # type: ignore[assignment]
-            metadata=SimpleNamespace(usage_count="many")
-        )
-        with pytest.raises(TypeError):
-            await manager.update_template_performance("t", True, 0.5, 10)
-
-    async def test_unparseable_template_file_is_skipped(
-        self, manager: PromptManager, tmp_path: Path
-    ) -> None:
-        (tmp_path / "bad.yaml").write_text("a: [unclosed")
-        await manager._load_all_templates()
-        assert manager._templates == {}
-
-    async def test_unexpected_load_error_propagates(
-        self, manager: PromptManager, tmp_path: Path
-    ) -> None:
-        (tmp_path / "any.yaml").write_text("a: 1")
-        with (
-            patch.object(
-                manager, "_load_template_file", side_effect=RuntimeError("bug")
-            ),
-            pytest.raises(RuntimeError, match="bug"),
-        ):
-            await manager._load_all_templates()

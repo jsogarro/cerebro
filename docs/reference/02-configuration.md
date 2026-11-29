@@ -95,6 +95,8 @@ A field is listed here when a production module outside `src/core/config.py` rea
 | `MASR_FAST_PATH_ENABLED` | `true` | `src/ai_brain/router/masr.py` (`MASRouter._should_use_fast_path`) | allows simple single-domain queries to bypass orchestration |
 | `AGENTS_MAX_WORKERS_PER_SUPERVISOR` | `10` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | `max_agents`, the upper bound on agents per query |
 | `COST_MAX_PER_REQUEST` | `0.1` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | copied to `MASRouter.cost_threshold` and to `CostOptimizer.max_cost_per_request`, the ceiling the optimizer applies per request |
+| `MULTI_DOMAIN_MERGE_STRATEGY` | `concat` | `src/ai_brain/integration/multi_domain_merge.py` (`resolve_multi_domain_merge_config`) | merge strategy (`concat` or `llm`) used by multi-domain `synthesis` plan nodes |
+| `MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT` | `4000` | `src/ai_brain/integration/multi_domain_merge.py` (`resolve_multi_domain_merge_config`) | maximum characters retained per upstream domain output before merging |
 
 ### Adaptive routing
 
@@ -253,8 +255,6 @@ The table lists 67 rows: 66 fields of `Settings` and `OTEL_EXPORTER_OTLP_ENDPOIN
 | `HIERARCHICAL_ENABLE_AUTO_SCALING` | `true` | Agent system |
 | `HIERARCHICAL_SCALE_UP_THRESHOLD` | `0.8` | Agent system |
 | `HIERARCHICAL_SCALE_DOWN_THRESHOLD` | `0.3` | Agent system |
-| `MULTI_DOMAIN_MERGE_STRATEGY` | `concat` | Agent system |
-| `MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT` | `4000` | Agent system |
 | `SELF_IMPROVEMENT_REFLECTION_FREQUENCY` | `100` | Learning and fine-tuning |
 | `SELF_IMPROVEMENT_PERFORMANCE_THRESHOLD` | `0.8` | Learning and fine-tuning |
 | `SELF_IMPROVEMENT_ENABLE_PROMPT_OPTIMIZATION` | `true` | Learning and fine-tuning |

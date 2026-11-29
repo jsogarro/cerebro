@@ -143,7 +143,12 @@ class SynthesisAgent(LLMWorkerAgentBase):
     def _generate_cache_key(self, task: AgentTask) -> str:
         """Generate a cache key for the task."""
         agent_outputs = task.input_data.get("agent_outputs", {})
-        key_parts = [self.get_agent_type(), str(sorted(agent_outputs.keys()))]
+        revision_feedback = str(task.context.get("revision_feedback") or "")
+        key_parts = [
+            self.get_agent_type(),
+            str(sorted(agent_outputs.keys())),
+            revision_feedback,
+        ]
         key_string = "|".join(key_parts)
         return hashlib.md5(key_string.encode()).hexdigest()
 

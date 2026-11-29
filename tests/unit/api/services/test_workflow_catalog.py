@@ -43,7 +43,7 @@ def test_catalog_hash_is_stable_and_tracks_content():
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
-        ({"collaboration_mode": "debate"}, "unsupported collaboration mode"),
+        ({"collaboration_mode": "ensemble"}, "unsupported collaboration mode"),
         ({"collaboration_mode": "nonsense"}, "unknown collaboration mode"),
         ({"worker_types": ("research_specialist",)}, "unregistered workers"),
         (

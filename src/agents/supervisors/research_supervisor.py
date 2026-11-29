@@ -77,6 +77,9 @@ class ResearchSupervisor(BaseSupervisor):
         self.max_sources = config.get("max_sources", 50) if config else 50
         self.citation_style = config.get("citation_style", "APA") if config else "APA"
         self.max_paper_revisions = config.get("max_paper_revisions", 2) if config else 2
+        self.max_refinement_rounds = max(
+            1, int(config.get("max_refinement_rounds", 2) if config else 2)
+        )
         self.query_planner = ResearchQueryPlanner(
             self.research_depth,
             self.max_sources,
@@ -514,10 +517,12 @@ Write in formal, graduate-level academic prose. No bullet points. Connected para
         """Determine if another refinement round is needed."""
         state = langgraph_state["supervision_state"]
 
-        # Continue if consensus below threshold and rounds available
+        # SupervisionState starts at round 1 and evaluate_consensus increments
+        # after each pass, so round <= max_refinement_rounds allows up to
+        # max_refinement_rounds total passes.
         if (
             state.consensus_score < self.quality_threshold
-            and state.refinement_round < 1
+            and state.refinement_round <= self.max_refinement_rounds
         ):
             logger.info(
                 "research_workflow_refinement_continuing",

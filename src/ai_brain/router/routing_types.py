@@ -37,6 +37,7 @@ class WorkflowShape:
     collaboration_mode: CollaborationMode
     worker_types: tuple[str, ...]
     provider_allowlist: tuple[str, ...]
+    supervisor_type: str | None = None
 
 
 class AdaptiveRoutingStatus(StrEnum):
