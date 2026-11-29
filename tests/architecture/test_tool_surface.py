@@ -34,12 +34,14 @@ SCAN_PATHS: tuple[Path, ...] = (
 )
 
 MCP_SERVER = REPO_ROOT / "src" / "mcp" / "server.py"
+MCP_TOOL_SPECS = REPO_ROOT / "src" / "agents" / "integrations" / "mcp_tool_specs.py"
 
 FORBIDDEN_MODULES: frozenset[str] = frozenset(
     {
         "subprocess",
         "_posixsubprocess",
         "pickle",
+        "_pickle",
         "marshal",
         "shelve",
         "dill",
@@ -58,6 +60,12 @@ FORBIDDEN_MODULES: frozenset[str] = frozenset(
         "pexpect",
         "sh",
         "webbrowser",
+        "timeit",
+        "cProfile",
+        "profile",
+        "pdb",
+        "pkgutil",
+        "zipimport",
     }
 )
 
@@ -97,6 +105,9 @@ FORBIDDEN_OS_EXACT: frozenset[str] = frozenset(
 FORBIDDEN_OS_PREFIXES: tuple[str, ...] = ("exec", "spawn")
 
 GUARDED_MODULES: tuple[str, ...] = ("os", "builtins", "sys")
+FORBIDDEN_GUARDED_ATTRS: frozenset[str] = frozenset(
+    {"__dict__", "__getattribute__", "__getattr__"}
+)
 
 # (repo-relative path, exact call source): (expected count, justification)
 # Keyed on the call source so changing the vetted call's argument fails too;
@@ -137,6 +148,17 @@ EXPECTED_MCP_SERVER_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+EXPECTED_BOUNDARY_TOOL_SPECS: frozenset[str] = frozenset(
+    {
+        "TOOL_ACADEMIC_SEARCH",
+        "TOOL_ANALYZE_STATISTICS",
+        "TOOL_BUILD_KNOWLEDGE_GRAPH",
+        "TOOL_DATETIME_INFO",
+        "TOOL_FORMAT_CITATIONS",
+        "TOOL_UNIT_CONVERSION",
+    }
+)
+
 
 @dataclass(frozen=True)
 class Finding:
@@ -158,6 +180,10 @@ def _module_aliases(tree: ast.AST) -> dict[str, str]:
             for alias in node.names:
                 if alias.name in GUARDED_MODULES and alias.asname:
                     aliases[alias.asname] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            for alias in node.names:
+                if alias.name in GUARDED_MODULES:
+                    aliases[alias.asname or alias.name] = alias.name
     return aliases
 
 
@@ -190,13 +216,16 @@ def _attribute_symbols(node: ast.Attribute, aliases: dict[str, str]) -> list[str
     base = node.value
     if isinstance(base, ast.Name):
         module = aliases.get(base.id)
-    elif isinstance(base, ast.Attribute) and base.attr == "os":
-        module = "os"
+    elif isinstance(base, ast.Attribute):
+        stripped = base.attr.lstrip("_")
+        module = stripped if stripped in GUARDED_MODULES else None
     else:
         module = None
+    if module is not None and attr in FORBIDDEN_GUARDED_ATTRS:
+        return [attr]
     if module == "os" and _is_forbidden_os_attr(attr):
         return [f"os.{attr}"]
-    if module == "builtins" and (attr in FORBIDDEN_BUILTINS or attr == "__dict__"):
+    if module == "builtins" and attr in FORBIDDEN_BUILTINS:
         return [attr]
     if module == "sys" and attr == "modules":
         return ["sys.modules"]
@@ -322,18 +351,114 @@ def test_mcp_tool_modules_match_snapshot() -> None:
     assert set(mcp_tools._MODULES) == EXPECTED_MCP_MODULES
 
 
+def _extract_mcp_server_tools(source: str) -> tuple[set[str], int]:
+    tree = ast.parse(source)
+    decorator_nodes: set[ast.AST] = set()
+    registered: set[str] = set()
+    fastmcp_calls = 0
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            for decorator in node.decorator_list:
+                decorator_nodes.add(decorator)
+                callee = (
+                    decorator.func if isinstance(decorator, ast.Call) else decorator
+                )
+                if isinstance(callee, ast.Attribute) and callee.attr == "tool":
+                    registered.add(node.name)
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if (isinstance(func, ast.Name) and func.id == "FastMCP") or (
+            isinstance(func, ast.Attribute) and func.attr == "FastMCP"
+        ):
+            fastmcp_calls += 1
+        if (
+            node not in decorator_nodes
+            and isinstance(func, ast.Attribute)
+            and func.attr in {"add_tool", "tool"}
+        ):
+            arg0 = node.args[0] if node.args else None
+            registered.add(arg0.id if isinstance(arg0, ast.Name) else "<call>")
+
+    return registered, fastmcp_calls
+
+
 def test_mcp_server_tool_names_match_snapshot() -> None:
-    tree = ast.parse(MCP_SERVER.read_text(encoding="utf-8"))
-    registered = {
-        node.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-        and any(
-            ast.unparse(decorator).startswith("mcp.tool")
-            for decorator in node.decorator_list
-        )
-    }
+    registered, fastmcp_calls = _extract_mcp_server_tools(
+        MCP_SERVER.read_text(encoding="utf-8")
+    )
+    assert fastmcp_calls == 1
     assert registered == EXPECTED_MCP_SERVER_TOOLS
+
+
+@pytest.mark.parametrize(
+    ("snippet", "expected_tools"),
+    [
+        ("@server.tool()\ndef f():\n    pass\n", {"f"}),
+        ("@app.tool\nasync def f():\n    pass\n", {"f"}),
+        ("x.add_tool(f)\n", {"f"}),
+        ("mcp.tool()(f)\n", {"<call>"}),
+    ],
+)
+def test_mcp_server_tool_extractor_catches_registration_forms(
+    snippet: str, expected_tools: set[str]
+) -> None:
+    tools, _ = _extract_mcp_server_tools(snippet)
+    assert tools == expected_tools
+
+
+def test_mcp_server_tool_extractor_counts_fastmcp_instances() -> None:
+    _, count = _extract_mcp_server_tools('a = FastMCP("a")\nb = FastMCP("b")\n')
+    assert count == 2
+
+
+def _extract_tool_spec_names(source: str) -> list[str]:
+    tree = ast.parse(source)
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_tool_spec = (isinstance(func, ast.Name) and func.id == "ToolSpec") or (
+            isinstance(func, ast.Attribute) and func.attr == "ToolSpec"
+        )
+        if not is_tool_spec:
+            continue
+        name_kw = next(
+            (kw.value for kw in node.keywords if kw.arg == "name"),
+            None,
+        )
+        if name_kw is not None:
+            names.append(ast.unparse(name_kw))
+        elif node.args:
+            names.append(ast.unparse(node.args[0]))
+        else:
+            names.append("<call>")
+    return names
+
+
+def test_boundary_tool_specs_match_snapshot() -> None:
+    names = _extract_tool_spec_names(MCP_TOOL_SPECS.read_text(encoding="utf-8"))
+    assert len(names) == len(EXPECTED_BOUNDARY_TOOL_SPECS)
+    assert set(names) == EXPECTED_BOUNDARY_TOOL_SPECS
+
+
+@pytest.mark.parametrize(
+    ("snippet", "expected"),
+    [
+        ("ToolSpec(name=TOOL_X, version='1')", ["TOOL_X"]),
+        ("mod.ToolSpec(name='extra')", ["'extra'"]),
+        ("ToolSpec('pos', '1')", ["'pos'"]),
+        ("ToolSpec(**kw)", ["<call>"]),
+    ],
+)
+def test_tool_spec_extractor_catches_name_forms(
+    snippet: str, expected: list[str]
+) -> None:
+    assert _extract_tool_spec_names(snippet) == expected
 
 
 @pytest.mark.parametrize(
@@ -342,12 +467,22 @@ def test_mcp_server_tool_names_match_snapshot() -> None:
         ("import subprocess", "import subprocess"),
         ("import importlib.util", "import importlib"),
         ("from pickle import loads", "import pickle"),
+        ("import _pickle", "import _pickle"),
+        ("import timeit", "import timeit"),
+        ("import cProfile", "import cProfile"),
+        ("import profile", "import profile"),
+        ("import pdb", "import pdb"),
+        ("import pkgutil", "import pkgutil"),
+        ("import zipimport", "import zipimport"),
         ("import runpy", "import runpy"),
         ("import posix", "import posix"),
         ("from os import system", "os.system"),
         ("from builtins import compile as c", "compile"),
         ("from sys import modules", "sys.modules"),
         ("import os as _os\n_os.system('id')", "os.system"),
+        ("from shutil import os as o\no.system('id')", "os.system"),
+        ("from posixpath import os as o\no.system('id')", "os.system"),
+        ("from shutil import sys as s\ns.modules['subprocess']", "sys.modules"),
         ("os.popen('id')", "os.popen"),
         ("os.execv('/bin/sh', [])", "os.execv"),
         ("os.spawnlp(0, 'sh')", "os.spawnlp"),
@@ -357,6 +492,9 @@ def test_mcp_server_tool_names_match_snapshot() -> None:
         ("x = os", "bare os"),
         ("getattr(os, 'system')('id')", "bare os"),
         ("import os.path as p\np.os.system('x')", "os.system"),
+        ("tempfile._os.system('id')", "os.system"),
+        ("shutil.sys.modules['subprocess']", "sys.modules"),
+        ("mod._builtins.eval(x)", "eval"),
         ("eval(x)", "eval"),
         ("exec(x)", "exec"),
         ("compile(x, '<f>', 'exec')", "compile"),
@@ -365,6 +503,11 @@ def test_mcp_server_tool_names_match_snapshot() -> None:
         ("list(map(eval, xs))", "eval"),
         ("builtins.eval(x)", "eval"),
         ("builtins.__dict__['eval']", "__dict__"),
+        ("os.__dict__['system']", "__dict__"),
+        ("os.__getattribute__('system')", "__getattribute__"),
+        ("os.__getattr__('system')", "__getattr__"),
+        ("sys.__dict__['modules']", "__dict__"),
+        ("builtins.__getattribute__('eval')", "__getattribute__"),
         ("__builtins__['eval']", "__builtins__"),
         ("globals()['ev' + 'al']", "globals"),
         ("vars(m)['system']", "vars"),
