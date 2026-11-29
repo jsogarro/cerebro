@@ -50,6 +50,7 @@ from src.core.budget import (
     get_daily_budget_alert_tracker,
 )
 from src.core.config import settings
+from src.core.evaluation.events import EXPERIMENT_OUTCOME_DESTINATION
 from src.core.observability import (
     run_cancellation_delay_seconds,
     run_ownership_expired_total,
@@ -66,6 +67,7 @@ from src.repositories.checkpoint_repository import (
     CheckpointRepository,
 )
 from src.repositories.claim_support_repository import ClaimSupportRepository
+from src.repositories.experiment_repository import ExperimentRepository
 from src.repositories.model_call_reservation_repository import (
     ModelCallReservationRepository,
     OwnerLostError,
@@ -158,6 +160,7 @@ from .execution_authority_resolver import (
     serialize_execution_authority_binding,
     tenant_owns_authority,
 )
+from .workflow_catalog import ExecutableWorkflowCatalog
 
 logger = get_logger()
 
@@ -379,6 +382,7 @@ class _DurableTransition:
     # calls) cannot commit without it, or the reverse. Must be idempotent: an
     # ambiguous commit re-runs it.
     in_transaction: Callable[[Any], Awaitable[None]] | None = None
+    extra_destinations: tuple[str, ...] = ()
 
 
 @dataclass
@@ -472,6 +476,7 @@ class ExecutionStatus:
     sub_routing_decisions: dict[str, dict[str, Any]] = field(default_factory=dict)
     supervisor_type: str | None = None
     workers_used: int = 0
+    experiment_assignment: dict[str, Any] | None = None
 
     # Error handling
     errors: list[str] = field(default_factory=list)
@@ -551,6 +556,7 @@ class DirectExecutionService:
         execution_plan_compiler: ExecutionPlanCompiler | None = None,
         capability_issuer: PlanCapabilityIssuer | None = None,
         maintenance_session_factory: Any | None = None,
+        workflow_catalog: ExecutableWorkflowCatalog | None = None,
     ):
         """Initialize direct execution service.
 
@@ -620,6 +626,7 @@ class DirectExecutionService:
             execution_plan_compiler or ExecutionPlanCompiler()
         )
         self.capability_issuer = capability_issuer or PlanCapabilityIssuer()
+        self.workflow_catalog = workflow_catalog
 
         # Execution tracking
         self.active_executions: dict[str, ExecutionStatus] = {}
@@ -999,18 +1006,39 @@ class DirectExecutionService:
                 grant,
                 organization_id=queued_run.tenant_id,
             )
+        assigned_experiment = await ExperimentRepository(
+            session, catalog=self.workflow_catalog
+        ).assign_for_run(
+            organization_id=binding.run.tenant_id,
+            subject_id=binding.run.requested_by,
+            workflow_id=binding.run.workflow_definition_id,
+            workflow_version=binding.run.workflow_definition_version,
+            run_id=binding.run.run_id,
+        )
+        effective_snapshot_metadata: Mapping[str, Any] | None = snapshot_metadata
+        admitted_payload: dict[str, Any] = {
+            "execution_id": execution_status.execution_id,
+            "task_id": task.task_id,
+            "attempt_id": attempt.attempt_id,
+        }
+        if assigned_experiment is not None:
+            experiment_meta = assigned_experiment.to_metadata()
+            execution_status.experiment_assignment = experiment_meta
+            merged_metadata = (
+                dict(snapshot_metadata) if snapshot_metadata is not None else {}
+            )
+            merged_metadata["experiment_assignment"] = experiment_meta
+            effective_snapshot_metadata = merged_metadata
+            admitted_payload["experiment_assignment"] = experiment_meta
+
         await self._persist_config_snapshot(
-            session, binding, extra_configuration=snapshot_metadata
+            session, binding, extra_configuration=effective_snapshot_metadata
         )
         await self._append_event(
             session,
             run=queued_run,
             event_type="run.admitted",
-            payload={
-                "execution_id": execution_status.execution_id,
-                "task_id": task.task_id,
-                "attempt_id": attempt.attempt_id,
-            },
+            payload=admitted_payload,
             occurred_at=now,
         )
         return fencing_token, capability_grants
@@ -1229,6 +1257,7 @@ class DirectExecutionService:
         payload: dict[str, Any],
         occurred_at: datetime,
         fencing_token: int | None = None,
+        extra_destinations: Sequence[str] = (),
     ) -> None:
         """Append one durable event and its outbox row within ``session``.
 
@@ -1260,7 +1289,7 @@ class DirectExecutionService:
             producer="direct_execution_service",
             deduplication_key=event_id,
             payload=payload,
-            destinations=("redis",),
+            destinations=("redis", *extra_destinations),
         )
 
     @staticmethod
@@ -1541,6 +1570,14 @@ class DirectExecutionService:
                 "agent_results": _journalable_value(execution_status.agent_results),
                 "errors": list(execution_status.errors),
             }
+        extra_destinations: tuple[str, ...] = (
+            (EXPERIMENT_OUTCOME_DESTINATION,)
+            if (
+                run.status in TERMINAL_RUN_STATUSES
+                and execution_status.experiment_assignment is not None
+            )
+            else ()
+        )
         transition = _DurableTransition(
             run=run,
             task=task,
@@ -1558,6 +1595,7 @@ class DirectExecutionService:
             final_report=final_report,
             fencing_token=execution_status._fencing_token if fenced else None,
             in_transaction=in_transaction,
+            extra_destinations=extra_destinations,
         )
 
         committed = await self._commit_transition(transition)
@@ -2264,6 +2302,7 @@ class DirectExecutionService:
                             event_type=transition.event_type,
                             payload=transition.payload,
                             occurred_at=transition.occurred_at,
+                            extra_destinations=transition.extra_destinations,
                         )
                         await session.commit()
                     except BaseException:
@@ -2835,6 +2874,16 @@ class DirectExecutionService:
         execution_status._task = task
         execution_status._attempt = attempt
         execution_status.capability_grants = capability_grants
+        if inspect.iscoroutinefunction(
+            getattr(lifecycle_repo.session, "execute", None)
+        ):
+            snapshot = await RunConfigSnapshotRepository(
+                lifecycle_repo.session
+            ).get_by_run(run_row.run_id, organization_id=organization_id)
+            if snapshot is not None and isinstance(snapshot.configuration, dict):
+                exp_meta = snapshot.configuration.get("experiment_assignment")
+                if isinstance(exp_meta, dict):
+                    execution_status.experiment_assignment = dict(exp_meta)
         if run_row.status == RunStatus.SUCCEEDED.value:
             execution_status.progress_percentage = 100.0
         if journaled:
@@ -4493,6 +4542,7 @@ def configure_direct_execution_service(
     session_factory: Any | None = None,
     maintenance_session_factory: Any | None = None,
     event_publisher: EventPublisher | None = None,
+    workflow_catalog: ExecutableWorkflowCatalog | None = None,
 ) -> DirectExecutionService:
     """Create an application-owned service without changing legacy globals.
 
@@ -4510,6 +4560,7 @@ def configure_direct_execution_service(
         session_factory=session_factory,
         maintenance_session_factory=maintenance_session_factory,
         event_publisher=event_publisher,
+        workflow_catalog=workflow_catalog,
     )
 
 

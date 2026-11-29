@@ -34,7 +34,10 @@ from structlog import get_logger
 
 from src.api.services.event_publisher import EventPublisher
 from src.api.websocket.run_stream import RunStreamHub, run_stream_hub
-from src.core.evaluation.events import ADAPTIVE_OUTCOME_DESTINATION
+from src.core.evaluation.events import (
+    ADAPTIVE_OUTCOME_DESTINATION,
+    EXPERIMENT_OUTCOME_DESTINATION,
+)
 from src.core.observability import outbox_dead_lettered_total, outbox_rows
 from src.models.db.run_event import AgentRunEventOutbox, EventDeliveryStatus
 
@@ -171,12 +174,11 @@ class OutboxRelay:
         # a succeeded run can read its committed evaluation row in one pass.
         core = [r for r in rows if r.destination not in self.handlers]
         custom = [r for r in rows if r.destination in self.handlers]
-        primary_custom = [
-            r for r in custom if r.destination != ADAPTIVE_OUTCOME_DESTINATION
-        ]
-        post_custom = [
-            r for r in custom if r.destination == ADAPTIVE_OUTCOME_DESTINATION
-        ]
+        post_destinations = frozenset(
+            {ADAPTIVE_OUTCOME_DESTINATION, EXPERIMENT_OUTCOME_DESTINATION}
+        )
+        primary_custom = [r for r in custom if r.destination not in post_destinations]
+        post_custom = [r for r in custom if r.destination in post_destinations]
         delivered = 0
         for row in core:
             delivered += await self._deliver_and_finalize(row)
