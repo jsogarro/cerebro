@@ -252,9 +252,9 @@ class FormatCitationsOutput(_PermissiveOutput):
 class AnalyzeStatisticsInput(_ClosedInput):
     """The parameter set ``statistics_analyzer`` publishes, declared.
 
-    ``group1``/``group2`` serve ``t_test``, ``x``/``y`` serve ``correlation``,
-    and ``plot_type`` serves ``plot``. They used to travel as ``model_extra``,
-    which is how they reached the client without reaching the record.
+    ``group1``/``group2`` serve ``t_test``, ``x``/``y`` and ``series`` serve
+    ``correlation`` (with ``method``, ``alpha``, ``confidence_level``, and
+    ``min_n``), and ``plot_type`` serves ``plot``.
     """
 
     operation: str
@@ -263,6 +263,11 @@ class AnalyzeStatisticsInput(_ClosedInput):
     group2: list[JsonValue] | None = None
     x: list[JsonValue] | None = None
     y: list[JsonValue] | None = None
+    series: dict[str, list[JsonValue]] | None = None
+    method: Literal["spearman", "pearson"] | None = None
+    alpha: float | None = None
+    confidence_level: float | None = None
+    min_n: int | None = None
     plot_type: str | None = None
 
 
@@ -464,6 +469,11 @@ def build_specs(
                 ("group2", params.group2),
                 ("x", params.x),
                 ("y", params.y),
+                ("series", params.series),
+                ("method", params.method),
+                ("alpha", params.alpha),
+                ("confidence_level", params.confidence_level),
+                ("min_n", params.min_n),
                 ("plot_type", params.plot_type),
             )
             if value is not None

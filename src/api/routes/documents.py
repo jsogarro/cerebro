@@ -4,9 +4,10 @@ No route returns document text. Every read is scoped to the caller's
 organization and user; a miss is always 404.
 """
 
+import asyncio
 import json
 import uuid
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
@@ -15,8 +16,19 @@ from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Message
 
+from src.agents.comparative_analysis_agent import ComparativeAnalysisAgent
+from src.agents.integrations.mcp_integration import MCPIntegration
+from src.core.acquisition.tabular import (
+    TabularExtractionError,
+    extract_tabular_from_document,
+)
 from src.core.config import settings
 from src.core.memory_encryption import MemoryEncryption
+from src.mcp.tools.statistics_tool import (
+    CORRELATION_DISCLAIMER,
+    MAX_CORRELATION_COLUMNS,
+    MIN_CORRELATION_N,
+)
 from src.middleware.tenant_context import (
     TenantContext,
     get_tenant_context,
@@ -344,6 +356,146 @@ async def attach_document_evidence(
         status.HTTP_201_CREATED if attached.created else status.HTTP_200_OK
     )
     return AttachDocumentEvidenceOut.of(attached)
+
+
+class TabularCorrelationRequest(BaseModel):
+    columns: list[str] | None = None
+    method: Literal["spearman", "pearson"] = "spearman"
+    alpha: float = Field(default=0.05, gt=0.0, lt=1.0)
+    confidence_level: float = Field(default=0.95, gt=0.0, lt=1.0)
+    table_index: int = Field(default=0, ge=0)
+
+
+class CorrelationPairOut(BaseModel):
+    x_column: str
+    y_column: str
+    n: int
+    excluded_pairs: int
+    method: Literal["spearman", "pearson"]
+    r: float
+    p_value: float
+    p_adjusted: float
+    ci_low: float
+    ci_high: float
+    confidence_level: float
+    ci_method: str
+    alpha: float
+    significant: bool
+    disclaimer: str
+    interpretation: str
+
+
+class TabularCorrelationOut(BaseModel):
+    document_id: uuid.UUID
+    source_format: Literal["csv", "pdf_table"]
+    method: Literal["spearman", "pearson"]
+    correction: str
+    alpha: float
+    confidence_level: float
+    min_n: int
+    pair_count: int
+    disclaimer: str
+    dataset: dict[str, Any]
+    pairs: list[CorrelationPairOut]
+    narrative: str
+
+
+@router.post("/{document_id}/correlations", response_model=TabularCorrelationOut)
+async def correlate_document_table(
+    document_id: uuid.UUID,
+    body: TabularCorrelationRequest,
+    session: AsyncSession = SessionDep,
+    tenant: TenantContext = Depends(get_tenant_context),
+) -> TabularCorrelationOut:
+    _require_enabled()
+    ids = owner_ids(tenant)
+    repository = _repository(session)
+    meta = await repository.get_meta(
+        document_id, organization_id=ids.organization_id, user_id=ids.user_id
+    )
+    if meta is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    extracted = await repository.get_text(
+        document_id, organization_id=ids.organization_id, user_id=ids.user_id
+    )
+    if extracted is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    # Release the pooled DB connection before CPU-bound parsing and correlation.
+    await session.rollback()
+
+    if body.columns is not None:
+        if len(set(body.columns)) != len(body.columns):
+            raise _error(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid_columns")
+        if len(body.columns) > MAX_CORRELATION_COLUMNS:
+            raise _error(status.HTTP_422_UNPROCESSABLE_CONTENT, "too_many_columns")
+
+    try:
+        datasets = await asyncio.to_thread(
+            extract_tabular_from_document, extracted.text, meta.media_type
+        )
+    except TabularExtractionError as error:
+        raise _error(status.HTTP_422_UNPROCESSABLE_CONTENT, error.code) from None
+
+    if not datasets or body.table_index >= len(datasets):
+        raise _error(status.HTTP_422_UNPROCESSABLE_CONTENT, "no_tabular_data")
+
+    dataset = datasets[body.table_index]
+    selected_cols = (
+        list(body.columns)
+        if body.columns is not None
+        else list(dataset.numeric_series.keys())
+    )
+    if body.columns is not None:
+        unknown = [c for c in selected_cols if c not in dataset.numeric_series]
+        if unknown:
+            raise _error(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid_columns")
+    if len(selected_cols) < 2:
+        raise _error(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "insufficient_numeric_columns"
+        )
+    if len(selected_cols) > MAX_CORRELATION_COLUMNS:
+        raise _error(status.HTTP_422_UNPROCESSABLE_CONTENT, "too_many_columns")
+
+    agent = ComparativeAnalysisAgent(
+        config={"mcp_integration": MCPIntegration(enable_fallback=False)}
+    )
+    try:
+        analysis = await agent.analyze_tabular_correlation(
+            dataset,
+            columns=selected_cols,
+            method=body.method,
+            alpha=body.alpha,
+            confidence_level=body.confidence_level,
+        )
+    except ValueError as error:
+        msg = str(error).lower()
+        code = (
+            "constant_series"
+            if "constant" in msg
+            else "too_many_columns"
+            if "at most" in msg
+            else "invalid_columns"
+            if "duplicate" in msg
+            else "insufficient_sample_size"
+            if "paired observations" in msg
+            else "correlation_failed"
+        )
+        raise _error(status.HTTP_422_UNPROCESSABLE_CONTENT, code) from None
+
+    return TabularCorrelationOut(
+        document_id=document_id,
+        source_format=dataset.source_format,
+        method=analysis["method"],
+        correction=analysis["correction"],
+        alpha=analysis["alpha"],
+        confidence_level=analysis["confidence_level"],
+        min_n=analysis.get("min_n", MIN_CORRELATION_N),
+        pair_count=analysis["pair_count"],
+        disclaimer=analysis.get("disclaimer", CORRELATION_DISCLAIMER),
+        dataset=dataset.to_summary(),
+        pairs=[CorrelationPairOut(**pair) for pair in analysis["pairs"]],
+        narrative=analysis["narrative"],
+    )
 
 
 @router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)

@@ -32,7 +32,7 @@ LEDGER_KINDS = (
     "similarity_open_sources",
     "revision",
 )
-DOCUMENT_MEDIA_TYPES = ("pdf", "markdown", "plain")
+DOCUMENT_MEDIA_TYPES = ("pdf", "markdown", "plain", "csv")
 
 
 def _in(column: str, values: tuple[str, ...]) -> str:

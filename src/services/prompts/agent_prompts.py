@@ -164,10 +164,12 @@ def generate_comparative_agent_prompt(
         items = task.get("items", [])
         criteria = task.get("criteria", criteria or [])
         context = task.get("context", context or {})
+        correlation_summary = task.get("statistical_correlation_summary")
     else:
         items = task
         criteria = criteria or []
         context = context or {}
+        correlation_summary = None
 
     items_text = "\n".join(f"- {item}" for item in items)
     criteria_text = ", ".join(criteria)
@@ -180,6 +182,13 @@ Items to compare:
 
 Provide a comprehensive comparative analysis with comparison matrix, strengths/weaknesses, and recommendations.
 """
+
+    if correlation_summary:
+        task_description += (
+            "\n\nComputed statistical correlations (association, not causation; "
+            "preserve these exact figures and never claim causation):\n"
+            f"{correlation_summary}"
+        )
 
     if context:
         task_description += f"\n\nContext: {context}"

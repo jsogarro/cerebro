@@ -214,7 +214,7 @@ The "session only" repositories take an `AsyncSession` in the constructor and `o
 
 ## Migrations
 
-Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `d8f2a9c4b6e1`:
+Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `a1f4c8e2d9b7`:
 
 | Revision | Purpose |
 |---|---|
@@ -251,6 +251,7 @@ Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DA
 | `e8f2a4c6d9b1` | `uploaded_documents.deletion_generation` (`>= 0`, default `0`); `captured_deletion_generation` (default `0`) on `document_critiques`, `similarity_checks`, `document_revisions`; `cerebro_maint` `UPDATE (deletion_generation)` policy/grant on expired `uploaded_documents` |
 | `f7b2c8d9e3a4` | partial index `idx_agent_artifact_org_upload_uri` on `agent_artifacts (organization_id, storage_uri)` for `uploaded-document://` evidence artifacts |
 | `d8f2a9c4b6e1` | `organization_id` and FORCE row-level security on the five experiment tables, tenant-scoped `uq_experiments_org_name`, `experiment_results.run_id`, and partial unique index `uq_experiment_result_exp_metric_run` |
+| `a1f4c8e2d9b7` | extends `uploaded_documents.media_type` CHECK constraint (`ck_uploaded_documents_media_type`) to allow `'csv'` |
 
 Migrations that create row-level security or triggers do so inside an `_is_postgresql()` guard; on another dialect they create tables and indexes only.
 

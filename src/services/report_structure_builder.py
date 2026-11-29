@@ -179,6 +179,37 @@ class ReportStructureBuilder:
             for metric, value in comparisons["metrics"].items():
                 content += f"- {metric}: {value}\n"
 
+        correlation = comparisons.get("correlation_analysis")
+        if not correlation and isinstance(
+            comparisons.get("statistical_analysis"), dict
+        ):
+            correlation = comparisons["statistical_analysis"].get(
+                "correlation_analysis"
+            )
+        if isinstance(correlation, dict) and correlation.get("pairs"):
+            method_label = (
+                "Spearman"
+                if correlation.get("method", "spearman") == "spearman"
+                else "Pearson"
+            )
+            ci_pct = round(float(correlation.get("confidence_level", 0.95)) * 100)
+            disclaimer = str(
+                correlation.get("disclaimer", "association, not causation")
+            )
+            content += (
+                f"\n### Correlation Analysis ({method_label}, Holm-Bonferroni)\n"
+                f"Disclaimer: {disclaimer}.\n\n"
+            )
+            for pair in correlation["pairs"]:
+                content += (
+                    f"- {pair['x_column']} vs {pair['y_column']} (n={pair['n']}): "
+                    f"r={pair['r']:.4f}, {ci_pct}% CI "
+                    f"[{pair['ci_low']:.4f}, {pair['ci_high']:.4f}], "
+                    f"p={pair['p_value']:.4g}, "
+                    f"Holm-adjusted p={pair['p_adjusted']:.4g} "
+                    f"({disclaimer})\n"
+                )
+
         return ReportSection(title="Analysis", content=content, level=1)
 
     async def build_discussion_section(

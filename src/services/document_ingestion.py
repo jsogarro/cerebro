@@ -28,6 +28,7 @@ from src.core.acquisition.pdf_text import (
     _normalize,
     extractor_pin,
 )
+from src.core.acquisition.tabular import TabularExtractionError, parse_csv_tabular
 from src.core.config import Settings, settings
 from src.core.contracts.redaction import snapshot_digest
 from src.core.memory_encryption import (
@@ -65,6 +66,8 @@ _DECLARED_TYPES = {
     "application/pdf": "pdf",
     "text/markdown": "markdown",
     "text/plain": "plain",
+    "text/csv": "csv",
+    "application/csv": "csv",
 }
 _MAX_AUTHORS = 20
 _MAX_AUTHOR_CHARS = 100
@@ -116,7 +119,7 @@ def _is_text(raw: bytes) -> bool:
 
 
 def sniff_media_type(raw: bytes, declared: str) -> str:
-    """Return ``pdf``, ``markdown`` or ``plain``; the declared type must agree."""
+    """Return ``pdf``, ``markdown``, ``plain`` or ``csv``; declared type must agree."""
     wanted = _DECLARED_TYPES.get(declared.partition(";")[0].strip().lower())
     if wanted is None:
         raise DocumentIngestionError("unsupported_type")
@@ -292,6 +295,15 @@ def _extract_text(raw: bytes) -> tuple[ExtractedText, int]:
     )
 
 
+def _extract_csv(raw: bytes) -> tuple[ExtractedText, int]:
+    extracted, removed = _extract_text(raw)
+    try:
+        parse_csv_tabular(extracted.text)
+    except TabularExtractionError as error:
+        raise DocumentIngestionError(error.code) from None
+    return extracted, removed
+
+
 def _clean_filename(filename: str) -> str:
     name = filename.replace("\\", "/").rsplit("/", 1)[-1]
     name = "".join(c for c in name if unicodedata.category(c)[0] != "C")
@@ -316,6 +328,14 @@ async def _extract(
     if media_type == "pdf":
         extracted, removed = await extract_pdf_sandboxed(raw)
         return media_type, extracted, removed, extractor_pin().version
+    if media_type == "csv":
+        extracted, removed = await asyncio.to_thread(_extract_csv, raw)
+        return (
+            media_type,
+            extracted,
+            removed,
+            f"csv-utf8/normalizer-{NORMALIZER_VERSION}",
+        )
     extracted, removed = await asyncio.to_thread(_extract_text, raw)
     return media_type, extracted, removed, f"text-utf8/normalizer-{NORMALIZER_VERSION}"
 

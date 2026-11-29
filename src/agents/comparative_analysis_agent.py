@@ -7,6 +7,7 @@ across multiple criteria to provide recommendations.
 
 import hashlib
 import math
+from collections.abc import Sequence
 from typing import Any
 
 from structlog import get_logger
@@ -15,18 +16,23 @@ from src.agents.comparative_insight_synthesizer import ComparativeInsightSynthes
 from src.agents.comparative_matrix_builder import ComparisonMatrixBuilder
 from src.agents.comparative_similarity_analyzer import SimilarityAnalyzer
 from src.agents.comparative_theory_extractor import TheoryExtractor
+from src.agents.integrations.mcp_integration import MCPIntegration
 from src.agents.llm_worker_base import LLMWorkerAgentBase
 from src.agents.models import AgentResult, AgentTask
 from src.agents.tools.mediation import ToolCallIdentity
+from src.core.acquisition.tabular import TabularDataset
 from src.core.constants import LONG_TERM_CACHE_TTL
+from src.mcp.tools.statistics_tool import (
+    CORRELATION_DISCLAIMER,
+    MAX_CORRELATION_COLUMNS,
+    MIN_CORRELATION_N,
+    SUPPORTED_CORRELATION_METHODS,
+    format_correlation_narrative,
+)
 from src.services.parsers.json_parser import parse_json_response
 from src.services.prompts.agent_prompts import generate_comparative_agent_prompt
 
 logger = get_logger()
-
-# A coefficient on a handful of points looks authoritative and is not; the
-# owner-set floor stays until tabular ingestion lands.
-MIN_CORRELATION_N = 10
 
 
 class ComparativeAnalysisAgent(LLMWorkerAgentBase):
@@ -223,6 +229,15 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
             if rankings:
                 output["rankings"] = rankings
                 output["statistical_rankings"] = statistical_rankings
+
+            correlation_analysis = statistical_analysis.get("correlation_analysis")
+            if isinstance(correlation_analysis, dict) and correlation_analysis:
+                output["correlation_summary"] = correlation_analysis.get(
+                    "narrative"
+                ) or format_correlation_narrative(correlation_analysis)
+                output["correlation_disclaimer"] = correlation_analysis.get(
+                    "disclaimer", CORRELATION_DISCLAIMER
+                )
 
             if task.input_data.get("generate_visual"):
                 output["visual_data"] = self.matrix_builder.generate_visual_data(
@@ -498,12 +513,13 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
     @staticmethod
     def _correlation_series(
         comparison_data: Any, criteria: list[str]
-    ) -> tuple[list[float], list[float]] | None:
+    ) -> dict[str, list[float]] | None:
         """Validate ``comparison_data={criterion: [numbers]}``.
 
-        Returns the first two criteria's series, or None when there is nothing
-        to correlate (empty data, or fewer than two criteria). Anything else
-        malformed raises ``ValueError``.
+        Returns ordered numeric series for all criteria when at least two
+        criteria are present, or None when there is nothing to correlate
+        (empty data, or fewer than two criteria). Anything malformed or below
+        ``MIN_CORRELATION_N`` raises ``ValueError``.
         """
         if comparison_data == {}:
             return None
@@ -524,16 +540,82 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
                 )
         if len(criteria) < 2:
             return None
-        missing = [c for c in criteria[:2] if c not in comparison_data]
+        if len(set(criteria)) != len(criteria):
+            raise ValueError("Duplicate criteria are not allowed for correlation")
+        if len(criteria) > MAX_CORRELATION_COLUMNS:
+            raise ValueError(
+                f"At most {MAX_CORRELATION_COLUMNS} criteria may be correlated "
+                f"per request, got {len(criteria)}"
+            )
+        missing = [c for c in criteria if c not in comparison_data]
         if missing:
             raise ValueError(f"comparison_data has no series for criteria {missing}")
-        x, y = (comparison_data[c] for c in criteria[:2])
-        if len(x) != len(y) or len(x) < MIN_CORRELATION_N:
+        selected = {c: [float(v) for v in comparison_data[c]] for c in criteria}
+        lengths = {len(vals) for vals in selected.values()}
+        if len(lengths) != 1 or next(iter(lengths)) < MIN_CORRELATION_N:
+            length_list = ", ".join(str(len(vals)) for vals in selected.values())
             raise ValueError(
                 "comparison_data series for correlation must have equal length and "
-                f"at least {MIN_CORRELATION_N} points, got {len(x)} and {len(y)}"
+                f"at least {MIN_CORRELATION_N} points, got {length_list}"
             )
-        return x, y
+        return selected
+
+    async def analyze_tabular_correlation(
+        self,
+        dataset: TabularDataset,
+        *,
+        columns: Sequence[str] | None = None,
+        method: str = "spearman",
+        alpha: float = 0.05,
+        confidence_level: float = 0.95,
+        task: AgentTask | None = None,
+    ) -> dict[str, Any]:
+        """Run mediated multi-pair correlation on a parsed tabular dataset.
+
+        Uses Spearman by default (Pearson only when explicitly requested),
+        enforces ``n >= 10`` finite paired observations per pair, applies
+        Holm-Bonferroni across all pairs, and attaches confidence intervals and
+        the ``association, not causation`` disclaimer.
+        """
+        if method not in SUPPORTED_CORRELATION_METHODS:
+            raise ValueError(
+                f"Unsupported correlation method {method!r}; use 'spearman' or 'pearson'"
+            )
+        selected_cols = (
+            list(columns)
+            if columns is not None
+            else list(dataset.numeric_series.keys())
+        )
+        if len(set(selected_cols)) != len(selected_cols):
+            raise ValueError("Duplicate column names are not allowed for correlation")
+        if len(selected_cols) < 2:
+            raise ValueError(
+                "Tabular correlation requires at least two numeric columns"
+            )
+        if len(selected_cols) > MAX_CORRELATION_COLUMNS:
+            raise ValueError(
+                f"At most {MAX_CORRELATION_COLUMNS} columns may be correlated "
+                f"per request, got {len(selected_cols)}"
+            )
+        series_map = dataset.as_series_map(selected_cols)
+
+        integration = self.mcp_integration or MCPIntegration(enable_fallback=False)
+        result = await integration.analyze_statistics(
+            operation="correlation",
+            series=series_map,
+            method=method,
+            alpha=alpha,
+            confidence_level=confidence_level,
+            min_n=MIN_CORRELATION_N,
+            identity=ToolCallIdentity.from_agent_task(task),
+        )
+        if not result.get("success"):
+            detail = result.get("detail") or result.get("error") or "correlation failed"
+            raise ValueError(str(detail))
+        analysis: dict[str, Any] = dict(result.get("analysis", {}))
+        analysis.setdefault("disclaimer", CORRELATION_DISCLAIMER)
+        analysis.setdefault("narrative", format_correlation_narrative(analysis))
+        return analysis
 
     async def _perform_statistical_comparison(
         self, input_data: dict[str, Any], task: AgentTask | None = None
@@ -556,6 +638,14 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
         criteria = input_data.get("criteria", [])
         series = self._correlation_series(comparison_data, criteria)
 
+        method = str(input_data.get("correlation_method", "spearman"))
+        if method not in SUPPORTED_CORRELATION_METHODS:
+            raise ValueError(
+                f"Unsupported correlation_method {method!r}; use 'spearman' or 'pearson'"
+            )
+        alpha = float(input_data.get("alpha", 0.05))
+        confidence_level = float(input_data.get("confidence_level", 0.95))
+
         tests_performed = []
         descriptive_stats: dict[str, Any] = {}
         correlation_analysis: dict[str, Any] = {}
@@ -571,11 +661,13 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
                 descriptive_stats = descriptive_result.get("analysis", {})
 
         if series:
-            x, y = series
             correlation_result = await self.mcp_integration.analyze_statistics(
                 operation="correlation",
-                x=x,
-                y=y,
+                series=series,
+                method=method,
+                alpha=alpha,
+                confidence_level=confidence_level,
+                min_n=MIN_CORRELATION_N,
                 identity=ToolCallIdentity.from_agent_task(task),
             )
             # A degraded result carries stand-in content; keep none of it.
@@ -729,6 +821,11 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
         enhanced_input["statistical_insights"] = statistical_data.get(
             "tests_performed", []
         )
+        correlation_data = statistical_data.get("correlation_analysis")
+        if isinstance(correlation_data, dict) and correlation_data:
+            enhanced_input["statistical_correlation_summary"] = correlation_data.get(
+                "narrative"
+            ) or format_correlation_narrative(correlation_data)
         enhanced_input["data_quality"] = {
             "research_sources": research_data.get("total_found", 0),
             "statistical_tests": len(statistical_data.get("tests_performed", [])),

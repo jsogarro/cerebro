@@ -150,3 +150,22 @@ async def test_the_minimum_sample_size_is_accepted() -> None:
     result = await _agent()._perform_statistical_comparison(_input(GOOD))
 
     assert "correlation_analysis" in result["tests_performed"]
+
+
+@pytest.mark.parametrize(
+    "dup_criteria",
+    [
+        pytest.param(["cost", "cost"], id="duplicate-pair"),
+        pytest.param(["cost", "cost", "speed"], id="duplicate-triple"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_duplicate_criteria_are_rejected_loudly(dup_criteria: list[str]) -> None:
+    with pytest.raises(ValueError, match=r"(?i)duplicate"):
+        await _agent()._perform_statistical_comparison(
+            {
+                "items": ["A", "B"],
+                "criteria": dup_criteria,
+                "comparison_data": GOOD,
+            }
+        )
