@@ -6,13 +6,14 @@ import re
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 K8S_API_DEPLOYMENT = REPO_ROOT / "k8s" / "deployment-api.yaml"
 PROD_COMPOSE = REPO_ROOT / "docker-compose.production.yml"
 
-_K8S_SIZE_RE = re.compile(r"^[1-9]\d*(?:[KMGTPE]i?)?$")
+_K8S_SIZE_RE = re.compile(r"^[1-9]\d*(?:k|[MGTPE]|[KMGTPE]i)?$")
 _COMPOSE_SIZE_OPT_RE = re.compile(r"^size=[1-9]\d*[kmgKMG]?$")
 
 
@@ -114,3 +115,21 @@ def test_prod_compose_api_has_readonly_root_and_sized_tmpfs() -> None:
 def test_prod_compose_has_no_mcp_server_service() -> None:
     services = _load_prod_compose()["services"]
     assert "mcp-server" not in services
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("256Mi", True),
+        ("1Gi", True),
+        ("500k", True),
+        ("2G", True),
+        ("100Ki", True),
+        ("100K", False),
+        ("0", False),
+        ("256mi", False),
+        ("-1", False),
+    ],
+)
+def test_k8s_size_regex(value: str, expected: bool) -> None:
+    assert bool(_K8S_SIZE_RE.match(value)) is expected
