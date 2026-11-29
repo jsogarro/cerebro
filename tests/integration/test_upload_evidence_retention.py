@@ -247,7 +247,7 @@ async def test_partial_index_exists_and_round_trips_downgrade_upgrade(
         assert indexdef is not None
         assert "uploaded-document://%" in indexdef
 
-        _run([str(ALEMBIC), "downgrade", "-1"], migrated_url)
+        _run([str(ALEMBIC), "downgrade", "e8f2a4c6d9b1"], migrated_url)
         async with engine.connect() as conn:
             gone = (
                 await conn.execute(
