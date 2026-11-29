@@ -17,7 +17,7 @@ Cerebro has 17 worker agents, four domain supervisors, a direct agent API and a 
 | Worker tool-call loop | Active | `LLMWorkerAgentBase.execute` | `src/agents/llm_worker_base.py` (`_execute_model_tool_call`) |
 | OpenRouter route for workers | Off by default | `MULTI_PROVIDER_ROUTING_ENABLED=true` | `src/agents/llm_worker_base.py` (`_build_legacy_openrouter_route`) |
 | Constraint pinning | Off by default | `ENABLE_CONSTRAINT_PINNING=true` | `src/agents/supervisors/base_supervisor.py` (`BaseSupervisor.execute`) |
-| Bounded parallel worker execution | Active (helper called by `broadcast_to_workers`; unused by supervisor graph nodes) | `BaseSupervisor.broadcast_to_workers` | `src/agents/supervisors/base_supervisor.py` (`execute_workers_parallel`) |
+| Bounded parallel worker execution | Not wired | none (called only via `broadcast_to_workers` from `coordinate_refinement_round`) | `src/agents/supervisors/base_supervisor.py` (`execute_workers_parallel`, `broadcast_to_workers`) |
 | Supervisor refinement rounds | Not wired | none | `src/agents/supervisors/base_supervisor.py` (`coordinate_refinement_round`) |
 | Procedural memory context in worker prompts | Off by default | `MEMORY_INFORMED_ROUTING_ENABLED=true` (`procedural_memory` attached in API `lifespan`) | `src/agents/llm_worker_base.py` (`_get_procedural_context`) |
 
@@ -128,7 +128,7 @@ Every worker call in a supervisor phase goes through `_send_worker_verified`, wh
 
 `BaseSupervisor.execute_workers_parallel` runs worker messages through `BoundedTaskRunner` with `max_parallel_workers` (default 5) and isolates worker failures. `BaseSupervisor.broadcast_to_workers` calls `execute_workers_parallel` (and `coordinate_refinement_round` calls `broadcast_to_workers`), while concrete supervisor graph phases call workers one at a time through `_send_worker_verified`.
 
-> **Not wired.** `BaseSupervisor.coordinate_refinement_round` broadcasts a refinement prompt to the workers and scores consensus. Nothing in `src` calls it.
+> **Not wired.** `BaseSupervisor.coordinate_refinement_round` broadcasts a refinement prompt to the workers (via `broadcast_to_workers` and `execute_workers_parallel`) and scores consensus. Nothing in `src/` calls `coordinate_refinement_round` or `broadcast_to_workers`, so that helper chain has no production caller.
 
 ### Where supervisors run
 

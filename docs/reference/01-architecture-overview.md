@@ -114,7 +114,7 @@ Routers mounted by `src/api/main.py`:
 | `/api/v1` (`/workflows`, `/workflows/{workflow_id}`) | `src/api/routes/workflows.py` |
 | `/api/v1/documents` | `src/api/routes/documents.py` |
 | `/api/v1` (`/critique-config`, `/documents/.../critiques`, `/critiques/...`) | `src/api/routes/critiques.py` |
-| `/api/v1` (`/documents/.../revisions`, `/revisions/...`) | `src/api/routes/revisions.py` |
+| `/api/v1` (`/critiques/{critique_id}/revisions`, `/revisions/...`) | `src/api/routes/revisions.py` |
 | `/api/v1` (`/similarity-config`, `/documents/.../similarity-checks`, `/similarity-checks/...`) | `src/api/routes/similarity_checks.py` |
 | `/api/v1` (`/documents/{document_id}/grammar`, `/reports/{report_id}/grammar`) | `src/api/routes/grammar.py` |
 | `/api/v1/query` | `src/api/routes/query_api.py` |
