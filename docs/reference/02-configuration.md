@@ -221,6 +221,7 @@ A field is listed here when a production module outside `src/core/config.py` rea
 | `DOCUMENT_UPLOADS_PER_DAY` | `20` | `src/api/routes/documents.py` | per-organization daily upload cap |
 | `DOCUMENT_PURGE_INTERVAL_S` | `3600` | `src/api/main.py` (`_start_document_purge`) | interval in seconds between retention purge sweeps |
 | `DOCUMENT_CRITIQUE_ENABLED` | `false` | `src/api/routes/critiques.py`, `src/services/document_ingestion.py` | enables uploaded-document critique; requires `DOCUMENT_ENCRYPTION_KEY` and `PROVIDER_TERMS_VERIFIED_ON` |
+| `DOCUMENT_REVISION_ENABLED` | `false` | `src/api/routes/revisions.py`, `src/services/revision_service.py`, `src/services/document_ingestion.py` | enables uploaded-document revision routes and requires `DOCUMENT_ENCRYPTION_KEY` at startup |
 | `PROVIDER_TERMS_VERIFIED_ON` | `""` | `src/api/routes/critiques.py`, `src/api/routes/similarity_checks.py`, `src/services/similarity_service.py` | ISO date recording provider terms verification; gates outbound document critique and open-source similarity queries |
 | `OPENALEX_API_KEY` | unset | `src/services/scholarly_retrieval.py` | optional API key sent to OpenAlex for scholarly retrieval and similarity search |
 | `SIMILARITY_CHECKS_ENABLED` | `false` | `src/api/routes/similarity_checks.py`, `src/services/document_ingestion.py` | enables document similarity check routes; requires `DOCUMENT_ENCRYPTION_KEY` at startup |
