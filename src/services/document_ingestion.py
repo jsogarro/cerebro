@@ -36,7 +36,9 @@ from src.core.memory_encryption import (
     document_cipher,
 )
 from src.core.untrusted_text import strip_invisible
+from src.models.db.session import tenant_session
 from src.models.db.uploaded_document import UploadedDocument
+from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 
 logger = get_logger()
@@ -410,8 +412,39 @@ async def ingest(
     )
 
 
+async def _invalidate_purged_upload_artifacts(
+    app_session_factory: Callable[[], AsyncSession],
+    purged_rows: tuple[tuple[uuid.UUID, uuid.UUID], ...],
+    *,
+    purged_at: datetime,
+) -> None:
+    docs_by_org: dict[uuid.UUID, list[uuid.UUID]] = {}
+    for doc_id, org_id in purged_rows:
+        docs_by_org.setdefault(org_id, []).append(doc_id)
+
+    for org_id, doc_ids in docs_by_org.items():
+        try:
+            async with tenant_session(app_session_factory, org_id) as app_session:
+                await ArtifactRepository(app_session).invalidate_upload_artifacts(
+                    org_id,
+                    doc_ids,
+                    trigger="retention_expired",
+                    purged_at=purged_at,
+                )
+                await app_session.commit()
+        except (SQLAlchemyError, OSError) as error:
+            logger.warning(
+                "upload_evidence_invalidation_failed",
+                organization_id=str(org_id),
+                error=type(error).__name__,
+            )
+
+
 async def run_purge_loop(
-    session_factory: Callable[[], AsyncSession], interval_s: float
+    session_factory: Callable[[], AsyncSession],
+    interval_s: float,
+    *,
+    app_session_factory: Callable[[], AsyncSession] | None = None,
 ) -> None:
     """Delete expired documents now and then every ``interval_s``.
 
@@ -421,12 +454,20 @@ async def run_purge_loop(
     """
     while True:
         try:
+            now = datetime.now(UTC)
             async with session_factory() as session:
                 purged = await UploadedDocumentRepository(session, None).purge_expired(
-                    datetime.now(UTC)
+                    now
                 )
                 await session.commit()
-            logger.info("documents_purged", count=purged)
+            purged_rows = getattr(purged, "purged", ())
+            if purged_rows and app_session_factory is not None:
+                await _invalidate_purged_upload_artifacts(
+                    app_session_factory,
+                    purged_rows,
+                    purged_at=now,
+                )
+            logger.info("documents_purged", count=int(purged))
         except (SQLAlchemyError, OSError) as error:
             logger.warning("document_purge_failed", error=type(error).__name__)
         await asyncio.sleep(interval_s)

@@ -12,15 +12,20 @@ the evaluation summary commit together or not at all.
 """
 
 import hashlib
+import uuid
 from collections.abc import Sequence
 from typing import Final
 
 from src.core.acquisition.resolution import resolve
-from src.core.acquisition.snapshots import SnapshotStore
+from src.core.acquisition.snapshots import (
+    UPLOADED_DOCUMENT_URI_PREFIX,
+    SnapshotStore,
+    SourcePurgedError,
+)
 from src.core.claims.materiality import build_inventory
 from src.core.claims.recording import ClaimSupportRecorder
 from src.core.claims.resolution import ClaimSupportResolver
-from src.core.contracts import EvaluationResult, EvaluationStatus
+from src.core.contracts import ArtifactStatus, EvaluationResult, EvaluationStatus
 from src.core.contracts.redaction import snapshot_digest
 from src.core.evaluation.fixture_support import (
     FIXTURE_EVALUATOR_ID,
@@ -31,10 +36,16 @@ from src.core.evaluation.fixture_support import (
     judge,
 )
 from src.core.evaluation.registry import EvaluationContext
+from src.core.memory_encryption import (
+    DocumentEncryptionUnavailable,
+    MemoryEncryption,
+    document_cipher,
+)
 from src.models.db.evidence import AgentEvidence
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.claim_support_repository import ClaimSupportRepository
 from src.repositories.evidence_repository import EvidenceRepository
+from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 
 # Mirrors the metadata key ``DirectExecutionService`` stores the report text under.
 _CONTENT_KEY: Final = "content"
@@ -130,30 +141,100 @@ class ClaimSupportEvaluationService:
         rows = await EvidenceRepository(ctx.session).list_evidence_for_run(
             ctx.run_id, organization_id=ctx.organization_id
         )
-        artifacts = ArtifactRepository(ctx.session)
-        out = []
+        artifacts = await ArtifactRepository(ctx.session).get_artifacts_by_ids(
+            [row.snapshot_artifact_id for row in rows],
+            organization_id=ctx.organization_id,
+        )
+        out: list[EvidenceExcerpt] = []
         for row in rows:
-            snapshot = await artifacts.get_artifact(
-                row.snapshot_artifact_id, organization_id=ctx.organization_id
-            )
-            out.append(
-                EvidenceExcerpt(
-                    row.evidence_id,
-                    row.content_sha256,
-                    self._excerpt(row, snapshot.storage_uri) if snapshot else None,
+            snapshot = artifacts.get(row.snapshot_artifact_id)
+            if snapshot is None:
+                out.append(EvidenceExcerpt(row.evidence_id, row.content_sha256, None))
+                continue
+            if snapshot.storage_uri.startswith(UPLOADED_DOCUMENT_URI_PREFIX):
+                excerpt, purged = await self._read_upload_excerpt(
+                    ctx,
+                    row,
+                    snapshot.storage_uri,
+                    artifact_status=snapshot.status,
                 )
-            )
+                out.append(
+                    EvidenceExcerpt(
+                        row.evidence_id,
+                        row.content_sha256,
+                        excerpt,
+                        source_purged=purged,
+                    )
+                )
+                continue
+            try:
+                excerpt = self._read_store_excerpt(row, snapshot.storage_uri)
+            except SourcePurgedError:
+                out.append(
+                    EvidenceExcerpt(
+                        row.evidence_id,
+                        row.content_sha256,
+                        None,
+                        source_purged=True,
+                    )
+                )
+                continue
+            out.append(EvidenceExcerpt(row.evidence_id, row.content_sha256, excerpt))
         return out
 
-    def _excerpt(self, row: AgentEvidence, storage_uri: str) -> str | None:
-        """The cited span, or ``None`` if the snapshot no longer matches its digest."""
+    async def _read_upload_excerpt(
+        self,
+        ctx: EvaluationContext,
+        row: AgentEvidence,
+        storage_uri: str,
+        *,
+        artifact_status: str,
+    ) -> tuple[str | None, bool]:
+        if artifact_status == ArtifactStatus.INVALIDATED.value:
+            return None, True
+        raw_id = storage_uri.removeprefix(UPLOADED_DOCUMENT_URI_PREFIX)
+        try:
+            document_id = uuid.UUID(raw_id)
+        except ValueError:
+            return None, False
+        cipher: MemoryEncryption | None
+        try:
+            cipher = document_cipher()
+        except DocumentEncryptionUnavailable:
+            cipher = None
+        try:
+            extracted = await UploadedDocumentRepository(
+                ctx.session, cipher
+            ).get_text_for_evidence(document_id, organization_id=ctx.organization_id)
+        except DocumentEncryptionUnavailable:
+            return None, False
+        if extracted is None:
+            return None, True
+        data = extracted.text.encode("utf-8")
+        if snapshot_digest(data) != row.content_sha256:
+            return None, False
+        try:
+            return resolve(row.locator, data).decode("utf-8", errors="replace"), False
+        except ValueError:
+            return None, False
+
+    def _read_store_excerpt(self, row: AgentEvidence, storage_uri: str) -> str | None:
         try:
             data = self._store.get(storage_uri)
             if snapshot_digest(data) != row.content_sha256:
                 return None
             return resolve(row.locator, data).decode("utf-8", errors="replace")
+        except SourcePurgedError:
+            raise
         # SnapshotIntegrityError and the locator errors are all ValueErrors.
         except (OSError, LookupError, ValueError):
+            return None
+
+    def _excerpt(self, row: AgentEvidence, storage_uri: str) -> str | None:
+        """The cited span, or ``None`` if the snapshot no longer matches its digest."""
+        try:
+            return self._read_store_excerpt(row, storage_uri)
+        except SourcePurgedError:
             return None
 
     def _result(

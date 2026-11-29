@@ -10,11 +10,15 @@ updates the existing row rather than appending a new one, mirroring
 """
 
 import uuid
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import JSON, bindparam, cast, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.acquisition.snapshots import UPLOADED_DOCUMENT_URI_PREFIX
 from src.core.contracts import Artifact, ArtifactStatus
 from src.models.db.artifact import AgentArtifact
 from src.repositories.tenant_scope import (
@@ -154,6 +158,89 @@ class ArtifactRepository:
         await self.session.flush()
         await self.session.refresh(row)
         return row
+
+    async def get_artifacts_by_ids(
+        self, artifact_ids: Sequence[str], organization_id: OrganizationId
+    ) -> dict[str, AgentArtifact]:
+        """Fetch multiple artifact rows for one organization in a single query."""
+        normalized_organization_id = normalize_organization_id(organization_id)
+        unique_ids = list(dict.fromkeys(artifact_ids))
+        if not unique_ids:
+            return {}
+        query = select(AgentArtifact).where(
+            AgentArtifact.organization_id == normalized_organization_id,
+            AgentArtifact.artifact_id.in_(unique_ids),
+        )
+        result = await self.session.execute(query)
+        return {row.artifact_id: row for row in result.scalars().all()}
+
+    async def invalidate_upload_artifacts(
+        self,
+        organization_id: OrganizationId,
+        document_ids: Sequence[uuid.UUID],
+        *,
+        trigger: str,
+        purged_at: datetime | None = None,
+    ) -> int:
+        """Mark upload-backed snapshot artifacts as invalidated after source erasure."""
+        normalized_organization_id = normalize_organization_id(organization_id)
+        unique_doc_ids = list(dict.fromkeys(document_ids))
+        if not unique_doc_ids:
+            return 0
+
+        uris = [f"{UPLOADED_DOCUMENT_URI_PREFIX}{doc_id}" for doc_id in unique_doc_ids]
+        now = purged_at or datetime.now(UTC)
+        patch: dict[str, Any] = {
+            "source_purged": True,
+            "invalidation_reason": "source_purged",
+            "purge_trigger": trigger,
+            "purged_at": now.isoformat(),
+        }
+
+        if self.session.get_bind().dialect.name == "postgresql":
+            stmt = (
+                update(AgentArtifact)
+                .where(
+                    AgentArtifact.organization_id == normalized_organization_id,
+                    AgentArtifact.storage_uri.in_(uris),
+                    AgentArtifact.status != ArtifactStatus.INVALIDATED.value,
+                )
+                .values(
+                    status=ArtifactStatus.INVALIDATED.value,
+                    metadata_=cast(
+                        cast(AgentArtifact.metadata_, JSONB).op("||")(
+                            cast(bindparam("patch", value=patch, type_=JSON), JSONB)
+                        ),
+                        JSON,
+                    ),
+                    updated_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            result = await self.session.execute(stmt)
+            uri_set = set(uris)
+            for obj in list(self.session.identity_map.values()):
+                if (
+                    isinstance(obj, AgentArtifact)
+                    and obj.organization_id == normalized_organization_id
+                    and obj.storage_uri in uri_set
+                ):
+                    self.session.expire(obj)
+            return int(result.rowcount or 0)  # type: ignore[attr-defined]
+
+        query = select(AgentArtifact).where(
+            AgentArtifact.organization_id == normalized_organization_id,
+            AgentArtifact.storage_uri.in_(uris),
+            AgentArtifact.status != ArtifactStatus.INVALIDATED.value,
+        )
+        rows = list((await self.session.execute(query)).scalars().all())
+        for row in rows:
+            row.status = ArtifactStatus.INVALIDATED.value
+            row.metadata_ = {**(row.metadata_ or {}), **patch}
+            row.updated_at = now
+        if rows:
+            await self.session.flush()
+        return len(rows)
 
     async def _get_artifact_row(
         self, artifact_id: str, *, organization_id: OrganizationId = None

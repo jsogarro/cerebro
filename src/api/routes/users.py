@@ -28,6 +28,7 @@ from src.models.db.similarity_check import EgressEvent
 from src.models.db.uploaded_document import UploadedDocument, UsageLedger
 from src.models.db.user import User
 from src.models.db.workflow_checkpoint import WorkflowCheckpoint
+from src.repositories.artifact_repository import ArtifactRepository
 from src.security.audit_logger import AuditLogger, AuditPersistenceError
 from src.services.document_fence import (
     AsyncHook,
@@ -65,6 +66,32 @@ async def get_document_jobs(
     return jobs if isinstance(jobs, set) else None
 
 
+async def _erase_user_documents_with_orgs(
+    db: AsyncSession,
+    user_id: UUID,
+    *,
+    on_fenced: AsyncHook | None = None,
+) -> tuple[int, tuple[str, ...], list[tuple[UUID, UUID]]]:
+    """Fence-invalidate and delete all uploaded documents owned by ``user_id``."""
+    doc_rows = [
+        (row[0], row[1])
+        for row in (
+            await db.execute(
+                select(UploadedDocument.id, UploadedDocument.organization_id)
+                .where(UploadedDocument.user_id == user_id)
+                .order_by(UploadedDocument.id)
+                .with_for_update()
+            )
+        ).all()
+    ]
+    if not doc_rows:
+        return 0, (), []
+    deleted, prefixes = await fence_and_delete_documents_with_prefixes(
+        db, [row[0] for row in doc_rows], cascade_only=False, on_fenced=on_fenced
+    )
+    return deleted, prefixes, doc_rows[:deleted]
+
+
 async def erase_user_documents(
     db: AsyncSession,
     user_id: UUID,
@@ -72,27 +99,17 @@ async def erase_user_documents(
     on_fenced: AsyncHook | None = None,
 ) -> tuple[int, tuple[str, ...]]:
     """Fence-invalidate and delete all uploaded documents owned by ``user_id``."""
-    doc_ids = list(
-        (
-            await db.scalars(
-                select(UploadedDocument.id)
-                .where(UploadedDocument.user_id == user_id)
-                .order_by(UploadedDocument.id)
-                .with_for_update()
-            )
-        ).all()
+    deleted, prefixes, _ = await _erase_user_documents_with_orgs(
+        db, user_id, on_fenced=on_fenced
     )
-    if not doc_ids:
-        return 0, ()
-    return await fence_and_delete_documents_with_prefixes(
-        db, doc_ids, cascade_only=False, on_fenced=on_fenced
-    )
+    return deleted, prefixes
 
 
 # Stores that hold the user's identifier but are not touched by this route.
 _RETAINED = {
     "audit_logs": "retained: the audit trail keeps denormalized username/email and the subject id; user_id is nulled",
     "agent_runs": "retained: run records keep requested_by",
+    "agent_evidence": "retained: append-only digest and locator metadata only; backing uploaded document text is erased and linked artifacts are invalidated as source_purged",
 }
 
 
@@ -160,7 +177,11 @@ async def delete_user_gdpr(
     project_result = await db.execute(
         delete(ResearchProject).where(ResearchProject.user_id == user_id_text)
     )
-    documents_deleted, task_prefixes = await erase_user_documents(db, user_id)
+    (
+        documents_deleted,
+        task_prefixes,
+        purged_documents,
+    ) = await _erase_user_documents_with_orgs(db, user_id)
     ledger_result = await db.execute(
         delete(UsageLedger).where(UsageLedger.user_id == user_id)
     )
@@ -169,6 +190,21 @@ async def delete_user_gdpr(
         delete(EgressEvent).where(EgressEvent.user_id == user_id)
     )
     user_result = await db.execute(delete(User).where(User.id == user_id))
+
+    docs_by_org: dict[UUID, list[UUID]] = {}
+    for doc_id, org_id in purged_documents:
+        docs_by_org.setdefault(org_id, []).append(doc_id)
+
+    upload_evidence_artifacts_invalidated = 0
+    if docs_by_org:
+        artifact_repo = ArtifactRepository(db)
+        for org_id, doc_ids in docs_by_org.items():
+            await set_postgres_tenant_context(db, str(org_id))
+            upload_evidence_artifacts_invalidated += (
+                await artifact_repo.invalidate_upload_artifacts(
+                    org_id, doc_ids, trigger="gdpr_erasure"
+                )
+            )
 
     # Commit database erasure first so FORCE RLS tenant scoping is durable,
     # no PostgreSQL FOR UPDATE row lock is held across external memory/audit I/O,
@@ -249,6 +285,7 @@ async def delete_user_gdpr(
         "audit_recorded": audit_recorded,
         "memory_purged": memory_purged,
         "failed_stores": failed_stores,
+        "upload_evidence_artifacts_invalidated": upload_evidence_artifacts_invalidated,
         "deleted": {
             # SQLAlchemy 2.x: Result.rowcount is valid for DELETE/UPDATE; mypy stub gap.
             "users": user_result.rowcount or 0,  # type: ignore[attr-defined]

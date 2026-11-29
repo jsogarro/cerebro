@@ -33,19 +33,23 @@ import os
 import tempfile
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Protocol, final, runtime_checkable
+from typing import Final, Protocol, final, runtime_checkable
 from urllib.parse import unquote, urlparse
 
 from src.core.contracts.redaction import snapshot_digest
 
 __all__ = [
+    "UPLOADED_DOCUMENT_URI_PREFIX",
     "FilesystemSnapshotStore",
     "SnapshotIntegrityError",
     "SnapshotNotFoundError",
     "SnapshotStorageUnavailableError",
     "SnapshotStore",
+    "SourcePurgedError",
     "verify_snapshot_storage",
 ]
+
+UPLOADED_DOCUMENT_URI_PREFIX: Final[str] = "uploaded-document://"
 
 _READ_ONLY = 0o444
 _DIRECTORY = 0o755
@@ -122,6 +126,10 @@ class SnapshotIntegrityError(ValueError):
 
 class SnapshotNotFoundError(LookupError):
     """Raised when no snapshot is stored at a well-formed, in-store address."""
+
+
+class SourcePurgedError(SnapshotNotFoundError):
+    """Raised when an uploaded document backing evidence has been deleted, expired, or erased."""
 
 
 @runtime_checkable

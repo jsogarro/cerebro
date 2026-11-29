@@ -194,7 +194,12 @@ async def test_gdpr_erase_does_not_claim_memory_purged_when_none_attached(
     assert body["memory_purged"] is False
     assert body["deleted"]["memory"] is None
     assert body["not_erased"]["memory"].startswith("not_configured")
-    assert set(body["not_erased"]) == {"memory", "audit_logs", "agent_runs"}
+    assert set(body["not_erased"]) == {
+        "memory",
+        "audit_logs",
+        "agent_runs",
+        "agent_evidence",
+    }
     (event,) = audit.events
     assert event["event_type"] == AuditEventType.ACCOUNT_DELETED
     assert event["user_id"] == user_id
