@@ -48,8 +48,12 @@ FORBIDDEN_MODULES: frozenset[str] = frozenset(
         "cloudpickle",
         "joblib",
         "ctypes",
+        "_ctypes",
         "socket",
+        "_socket",
         "importlib",
+        "imp",
+        "_imp",
         "runpy",
         "code",
         "codeop",
@@ -66,6 +70,12 @@ FORBIDDEN_MODULES: frozenset[str] = frozenset(
         "pdb",
         "pkgutil",
         "zipimport",
+        "trace",
+        "pydoc",
+        "venv",
+        "ensurepip",
+        "docker",
+        "cffi",
     }
 )
 
@@ -86,6 +96,17 @@ FORBIDDEN_ANY_ATTRS: frozenset[str] = frozenset(
         "subprocess_exec",
         "subprocess_shell",
         "ProcessPoolExecutor",
+        "run_process",
+        "open_process",
+        "Popen",
+        "__globals__",
+        "__subclasses__",
+        "__builtins__",
+        "__code__",
+        "read_pickle",
+        "unsafe_load",
+        "full_load",
+        "load_module",
     }
 )
 
@@ -148,6 +169,10 @@ EXPECTED_MCP_SERVER_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+MCP_SERVER_TOOL_IMPORT_METHODS: frozenset[str] = frozenset(
+    {"mount", "add_provider", "from_fastapi", "from_openapi", "import_server"}
+)
+
 EXPECTED_BOUNDARY_TOOL_SPECS: frozenset[str] = frozenset(
     {
         "TOOL_ACADEMIC_SEARCH",
@@ -155,6 +180,7 @@ EXPECTED_BOUNDARY_TOOL_SPECS: frozenset[str] = frozenset(
         "TOOL_BUILD_KNOWLEDGE_GRAPH",
         "TOOL_DATETIME_INFO",
         "TOOL_FORMAT_CITATIONS",
+        "TOOL_SOURCE_FETCH",
         "TOOL_UNIT_CONVERSION",
     }
 )
@@ -182,8 +208,9 @@ def _module_aliases(tree: ast.AST) -> dict[str, str]:
                     aliases[alias.asname] = alias.name
         elif isinstance(node, ast.ImportFrom) and node.level == 0:
             for alias in node.names:
-                if alias.name in GUARDED_MODULES:
-                    aliases[alias.asname or alias.name] = alias.name
+                stripped = alias.name.lstrip("_")
+                if stripped in GUARDED_MODULES:
+                    aliases[alias.asname or alias.name] = stripped
     return aliases
 
 
@@ -375,13 +402,12 @@ def _extract_mcp_server_tools(source: str) -> tuple[set[str], int]:
             isinstance(func, ast.Attribute) and func.attr == "FastMCP"
         ):
             fastmcp_calls += 1
-        if (
-            node not in decorator_nodes
-            and isinstance(func, ast.Attribute)
-            and func.attr in {"add_tool", "tool"}
-        ):
-            arg0 = node.args[0] if node.args else None
-            registered.add(arg0.id if isinstance(arg0, ast.Name) else "<call>")
+        if node not in decorator_nodes and isinstance(func, ast.Attribute):
+            if func.attr in {"add_tool", "tool"}:
+                arg0 = node.args[0] if node.args else None
+                registered.add(arg0.id if isinstance(arg0, ast.Name) else "<call>")
+            elif func.attr in MCP_SERVER_TOOL_IMPORT_METHODS:
+                registered.add(f"<{func.attr}>")
 
     return registered, fastmcp_calls
 
@@ -401,6 +427,11 @@ def test_mcp_server_tool_names_match_snapshot() -> None:
         ("@app.tool\nasync def f():\n    pass\n", {"f"}),
         ("x.add_tool(f)\n", {"f"}),
         ("mcp.tool()(f)\n", {"<call>"}),
+        ("mcp.mount(sub)\n", {"<mount>"}),
+        ("mcp.add_provider(p)\n", {"<add_provider>"}),
+        ("FastMCP.from_fastapi(app)\n", {"<from_fastapi>"}),
+        ("FastMCP.from_openapi(spec)\n", {"<from_openapi>"}),
+        ("mcp.import_server(other)\n", {"<import_server>"}),
     ],
 )
 def test_mcp_server_tool_extractor_catches_registration_forms(
@@ -421,22 +452,20 @@ def _extract_tool_spec_names(source: str) -> list[str]:
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        func = node.func
-        is_tool_spec = (isinstance(func, ast.Name) and func.id == "ToolSpec") or (
-            isinstance(func, ast.Attribute) and func.attr == "ToolSpec"
-        )
-        if not is_tool_spec:
-            continue
         name_kw = next(
             (kw.value for kw in node.keywords if kw.arg == "name"),
             None,
         )
         if name_kw is not None:
             names.append(ast.unparse(name_kw))
-        elif node.args:
-            names.append(ast.unparse(node.args[0]))
-        else:
-            names.append("<call>")
+            continue
+        func = node.func
+        is_tool_spec = (isinstance(func, ast.Name) and func.id == "ToolSpec") or (
+            isinstance(func, ast.Attribute) and func.attr == "ToolSpec"
+        )
+        if not is_tool_spec:
+            continue
+        names.append(ast.unparse(node.args[0]) if node.args else "<call>")
     return names
 
 
@@ -453,6 +482,11 @@ def test_boundary_tool_specs_match_snapshot() -> None:
         ("mod.ToolSpec(name='extra')", ["'extra'"]),
         ("ToolSpec('pos', '1')", ["'pos'"]),
         ("ToolSpec(**kw)", ["<call>"]),
+        (
+            "hardened_source_fetch_tool(store=s, name=TOOL_SOURCE_FETCH)",
+            ["TOOL_SOURCE_FETCH"],
+        ),
+        ("snapshot_fetch_tool(store=s, name=TOOL_EXTRA)", ["TOOL_EXTRA"]),
     ],
 )
 def test_tool_spec_extractor_catches_name_forms(
@@ -474,6 +508,16 @@ def test_tool_spec_extractor_catches_name_forms(
         ("import pdb", "import pdb"),
         ("import pkgutil", "import pkgutil"),
         ("import zipimport", "import zipimport"),
+        ("import _ctypes", "import _ctypes"),
+        ("import _socket", "import _socket"),
+        ("import imp", "import imp"),
+        ("import _imp", "import _imp"),
+        ("import trace", "import trace"),
+        ("import pydoc", "import pydoc"),
+        ("import venv", "import venv"),
+        ("import ensurepip", "import ensurepip"),
+        ("import docker", "import docker"),
+        ("import cffi", "import cffi"),
         ("import runpy", "import runpy"),
         ("import posix", "import posix"),
         ("from os import system", "os.system"),
@@ -482,6 +526,8 @@ def test_tool_spec_extractor_catches_name_forms(
         ("import os as _os\n_os.system('id')", "os.system"),
         ("from shutil import os as o\no.system('id')", "os.system"),
         ("from posixpath import os as o\no.system('id')", "os.system"),
+        ("from tempfile import _os\n_os.system('id')", "os.system"),
+        ("from tempfile import _os as o\no.system('id')", "os.system"),
         ("from shutil import sys as s\ns.modules['subprocess']", "sys.modules"),
         ("os.popen('id')", "os.popen"),
         ("os.execv('/bin/sh', [])", "os.execv"),
@@ -517,6 +563,17 @@ def test_tool_spec_extractor_catches_name_forms(
         ("from asyncio import create_subprocess_shell", "create_subprocess_shell"),
         ("loop.subprocess_exec(p)", "subprocess_exec"),
         ("from concurrent.futures import ProcessPoolExecutor", "ProcessPoolExecutor"),
+        ("anyio.run_process(['id'])", "run_process"),
+        ("anyio.open_process(['id'])", "open_process"),
+        ("psutil.Popen(['id'])", "Popen"),
+        ("f.__globals__['os']", "__globals__"),
+        ("().__class__.__base__.__subclasses__()", "__subclasses__"),
+        ("f.__builtins__['eval']", "__builtins__"),
+        ("f.__code__", "__code__"),
+        ("pd.read_pickle(p)", "read_pickle"),
+        ("yaml.unsafe_load(s)", "unsafe_load"),
+        ("yaml.full_load(s)", "full_load"),
+        ("loader.load_module('m')", "load_module"),
     ],
 )
 def test_scanner_flags_execution_primitive(snippet: str, symbol: str) -> None:
