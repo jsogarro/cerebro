@@ -32,57 +32,125 @@ def _load_prod_compose() -> dict[str, Any]:
     return data
 
 
-def _api_pod_and_container() -> tuple[dict[str, Any], dict[str, Any]]:
-    pod_spec = _load_api_deployment()["spec"]["template"]["spec"]
-    container = next(c for c in pod_spec["containers"] if c.get("name") == "api")
-    return pod_spec, container
+def _api_pod_spec() -> dict[str, Any]:
+    return _load_api_deployment()["spec"]["template"]["spec"]
 
 
 def test_k8s_api_pod_security_context_is_hardened() -> None:
-    pod_spec, _ = _api_pod_and_container()
-    sc = pod_spec.get("securityContext") or {}
+    sc = _api_pod_spec().get("securityContext") or {}
 
     assert sc.get("runAsNonRoot") is True
     assert (sc.get("seccompProfile") or {}).get("type") == "RuntimeDefault"
 
 
 def test_k8s_api_container_security_context_is_hardened() -> None:
-    _, container = _api_pod_and_container()
-    sc = container.get("securityContext") or {}
+    pod_spec = _api_pod_spec()
+    pod_sc = pod_spec.get("securityContext") or {}
+    containers = pod_spec.get("containers") or []
+    init_containers = pod_spec.get("initContainers") or []
 
-    assert sc.get("allowPrivilegeEscalation") is False
-    assert sc.get("readOnlyRootFilesystem") is True
-    assert "ALL" in ((sc.get("capabilities") or {}).get("drop") or [])
+    assert any(c.get("name") == "api" for c in containers)
+
+    for container in [*init_containers, *containers]:
+        name = container.get("name")
+        sc = container.get("securityContext") or {}
+
+        run_as_non_root = (
+            sc["runAsNonRoot"]
+            if sc.get("runAsNonRoot") is not None
+            else pod_sc.get("runAsNonRoot")
+        )
+        assert run_as_non_root is True, f"{name}: effective runAsNonRoot must be True"
+
+        run_as_user = (
+            sc["runAsUser"]
+            if sc.get("runAsUser") is not None
+            else pod_sc.get("runAsUser")
+        )
+        if run_as_user is not None:
+            assert type(run_as_user) is int and run_as_user > 0, (
+                f"{name}: effective runAsUser must be non-zero, got {run_as_user!r}"
+            )
+
+        seccomp = (
+            sc["seccompProfile"]
+            if sc.get("seccompProfile") is not None
+            else pod_sc.get("seccompProfile")
+        )
+        assert isinstance(seccomp, dict) and seccomp.get("type") == "RuntimeDefault", (
+            f"{name}: effective seccompProfile.type must be RuntimeDefault, got {seccomp!r}"
+        )
+
+        assert sc.get("allowPrivilegeEscalation") is False, (
+            f"{name}: allowPrivilegeEscalation must be False"
+        )
+        assert sc.get("privileged") in (None, False), (
+            f"{name}: privileged must not be enabled"
+        )
+        assert sc.get("readOnlyRootFilesystem") is True, (
+            f"{name}: readOnlyRootFilesystem must be True"
+        )
+
+        caps = sc.get("capabilities") or {}
+        assert caps.get("drop") == ["ALL"], (
+            f"{name}: capabilities.drop must be ['ALL'], got {caps.get('drop')!r}"
+        )
+        assert not caps.get("add"), (
+            f"{name}: capabilities.add must be empty, got {caps.get('add')!r}"
+        )
 
 
-def test_k8s_api_tmp_emptydir_has_size_limit() -> None:
-    pod_spec, container = _api_pod_and_container()
+def test_k8s_api_emptydir_volumes_have_size_limits() -> None:
+    pod_spec = _api_pod_spec()
+    api = next(c for c in pod_spec["containers"] if c.get("name") == "api")
+    volumes = pod_spec.get("volumes") or []
+    volumes_by_name = {v["name"]: v for v in volumes}
+
+    empty_dirs = [v for v in volumes if "emptyDir" in v]
+    assert empty_dirs, "expected emptyDir volumes in api pod spec"
+
+    for volume in empty_dirs:
+        empty_dir = volume.get("emptyDir")
+        assert isinstance(empty_dir, dict), (
+            f"emptyDir volume {volume.get('name')!r} must be a mapping"
+        )
+        size_limit = empty_dir.get("sizeLimit")
+        assert isinstance(size_limit, str) and _K8S_SIZE_RE.fullmatch(size_limit), (
+            f"expected positive Kubernetes quantity for {volume.get('name')!r} "
+            f"sizeLimit, got {size_limit!r}"
+        )
+
     tmp_mount = next(
-        m for m in container.get("volumeMounts", []) if m.get("mountPath") == "/tmp"
+        m for m in api.get("volumeMounts", []) if m.get("mountPath") == "/tmp"
     )
-    tmp_volume = next(
-        v for v in pod_spec.get("volumes", []) if v.get("name") == tmp_mount["name"]
-    )
-    empty_dir = tmp_volume.get("emptyDir")
-
-    assert isinstance(empty_dir, dict)
-    size_limit = empty_dir.get("sizeLimit")
-    assert isinstance(size_limit, str) and _K8S_SIZE_RE.fullmatch(size_limit), (
-        f"expected positive Kubernetes quantity for /tmp sizeLimit, got {size_limit!r}"
-    )
+    assert volumes_by_name[tmp_mount["name"]]["emptyDir"]["sizeLimit"] == "256Mi"
+    assert volumes_by_name["procedural-memory"]["emptyDir"]["sizeLimit"] == "64Mi"
 
 
-def test_prod_compose_api_has_pids_limit_and_no_new_privileges() -> None:
+def test_prod_compose_api_has_pids_limit() -> None:
     # masr-router was removed when MASR moved in-process into api (#315).
     api = _load_prod_compose()["services"]["api"]
     pids_limit = api.get("pids_limit")
 
-    assert (
-        isinstance(pids_limit, int)
-        and not isinstance(pids_limit, bool)
-        and pids_limit > 0
-    ), f"expected positive integer pids_limit on api, got {pids_limit!r}"
-    assert "no-new-privileges:true" in (api.get("security_opt") or [])
+    assert type(pids_limit) is int and pids_limit == 256, (
+        f"expected pids_limit == 256 on api, got {pids_limit!r}"
+    )
+
+
+def test_prod_compose_api_security_options_are_hardened() -> None:
+    api = _load_prod_compose()["services"]["api"]
+
+    assert api.get("security_opt") == ["no-new-privileges:true"]
+    assert api.get("privileged") in (None, False)
+    assert not api.get("cap_add")
+
+    user = api.get("user")
+    if user is not None:
+        assert isinstance(user, (str, int)) and not isinstance(user, bool)
+        uid = str(user).split(":", 1)[0].strip()
+        assert (
+            uid and uid.lower() != "root" and not (uid.isdigit() and int(uid) == 0)
+        ), f"api must not run as root user, got {user!r}"
 
 
 def test_prod_compose_api_has_readonly_root_and_sized_tmpfs() -> None:
@@ -91,25 +159,28 @@ def test_prod_compose_api_has_readonly_root_and_sized_tmpfs() -> None:
     assert api.get("read_only") is True
 
     tmpfs_entries = api.get("tmpfs") or []
-    assert isinstance(tmpfs_entries, list)
-    assert not any(
-        isinstance(entry, str) and entry.split(":", 1)[0] == "/var/cache/nginx"
-        for entry in tmpfs_entries
-    ), f"unexpected /var/cache/nginx tmpfs on api: {tmpfs_entries!r}"
+    assert isinstance(tmpfs_entries, list) and tmpfs_entries
 
-    tmp_entries = [
-        entry
-        for entry in tmpfs_entries
-        if isinstance(entry, str) and entry.split(":", 1)[0] == "/tmp"
-    ]
+    tmp_entries: list[list[str]] = []
+    for entry in tmpfs_entries:
+        assert isinstance(entry, str), f"expected string tmpfs entry, got {entry!r}"
+        mount_path, _, raw_opts = entry.partition(":")
+        opts = [opt.strip() for opt in raw_opts.split(",") if opt.strip()]
+        size_opts = [opt for opt in opts if opt.split("=", 1)[0].strip() == "size"]
+        assert len(size_opts) == 1 and _COMPOSE_SIZE_OPT_RE.fullmatch(size_opts[0]), (
+            f"tmpfs entry must declare exactly one positive size= option, got {entry!r}"
+        )
+        if mount_path == "/tmp":
+            tmp_entries.append(opts)
+
     assert len(tmp_entries) == 1, (
-        f"expected single /tmp tmpfs entry, got {tmp_entries!r}"
+        f"expected single /tmp tmpfs entry, got {len(tmp_entries)}"
     )
-    _, _, raw_opts = tmp_entries[0].partition(":")
-    opts = [opt.strip() for opt in raw_opts.split(",") if opt.strip()]
-    assert any(_COMPOSE_SIZE_OPT_RE.fullmatch(opt) for opt in opts), (
-        f"/tmp tmpfs must declare a positive size= option, got {tmp_entries[0]!r}"
-    )
+    tmp_opts = tmp_entries[0]
+    size_opts = [opt for opt in tmp_opts if opt.split("=", 1)[0].strip() == "size"]
+    mode_opts = [opt for opt in tmp_opts if opt.split("=", 1)[0].strip() == "mode"]
+    assert size_opts == ["size=256m"], f"expected /tmp size=256m, got {size_opts!r}"
+    assert mode_opts == ["mode=1777"], f"expected /tmp mode=1777, got {mode_opts!r}"
 
 
 def test_prod_compose_has_no_mcp_server_service() -> None:

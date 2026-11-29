@@ -92,7 +92,8 @@ spec:
         emptyDir:
           sizeLimit: 256Mi
       - name: procedural-memory
-        emptyDir: {}
+        emptyDir:
+          sizeLimit: 64Mi
       - name: jwt-keys
         secret:
           secretName: research-platform-jwt-keys
