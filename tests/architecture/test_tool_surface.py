@@ -378,36 +378,53 @@ def test_mcp_tool_modules_match_snapshot() -> None:
     assert set(mcp_tools._MODULES) == EXPECTED_MCP_MODULES
 
 
-def _extract_mcp_server_tools(source: str) -> tuple[set[str], int]:
-    tree = ast.parse(source)
+def _decorated_tool_names(tree: ast.AST) -> tuple[set[str], set[ast.AST]]:
     decorator_nodes: set[ast.AST] = set()
     registered: set[str] = set()
-    fastmcp_calls = 0
-
     for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            for decorator in node.decorator_list:
-                decorator_nodes.add(decorator)
-                callee = (
-                    decorator.func if isinstance(decorator, ast.Call) else decorator
-                )
-                if isinstance(callee, ast.Attribute) and callee.attr == "tool":
-                    registered.add(node.name)
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        for decorator in node.decorator_list:
+            decorator_nodes.add(decorator)
+            callee = decorator.func if isinstance(decorator, ast.Call) else decorator
+            if isinstance(callee, ast.Attribute) and callee.attr == "tool":
+                registered.add(node.name)
+    return registered, decorator_nodes
+
+
+def _is_fastmcp_call(call: ast.Call) -> bool:
+    func = call.func
+    return (isinstance(func, ast.Name) and func.id == "FastMCP") or (
+        isinstance(func, ast.Attribute) and func.attr == "FastMCP"
+    )
+
+
+def _imperative_tool_name(call: ast.Call) -> str | None:
+    func = call.func
+    if not isinstance(func, ast.Attribute):
+        return None
+    if func.attr in {"add_tool", "tool"}:
+        arg0 = call.args[0] if call.args else None
+        return arg0.id if isinstance(arg0, ast.Name) else "<call>"
+    if func.attr in MCP_SERVER_TOOL_IMPORT_METHODS:
+        return f"<{func.attr}>"
+    return None
+
+
+def _extract_mcp_server_tools(source: str) -> tuple[set[str], int]:
+    tree = ast.parse(source)
+    registered, decorator_nodes = _decorated_tool_names(tree)
+    fastmcp_calls = 0
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        func = node.func
-        if (isinstance(func, ast.Name) and func.id == "FastMCP") or (
-            isinstance(func, ast.Attribute) and func.attr == "FastMCP"
-        ):
+        if _is_fastmcp_call(node):
             fastmcp_calls += 1
-        if node not in decorator_nodes and isinstance(func, ast.Attribute):
-            if func.attr in {"add_tool", "tool"}:
-                arg0 = node.args[0] if node.args else None
-                registered.add(arg0.id if isinstance(arg0, ast.Name) else "<call>")
-            elif func.attr in MCP_SERVER_TOOL_IMPORT_METHODS:
-                registered.add(f"<{func.attr}>")
+        if node not in decorator_nodes:
+            tool_name = _imperative_tool_name(node)
+            if tool_name is not None:
+                registered.add(tool_name)
 
     return registered, fastmcp_calls
 
