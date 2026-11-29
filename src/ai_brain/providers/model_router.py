@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 from structlog import get_logger
 
+from src.core.config import settings
 from src.core.kernel import TypedRegistry
 from src.core.kernel.component_keys import PROVIDER_KEYS
 
@@ -80,8 +81,8 @@ class ModelRouter:
 
         # Routing configuration
         self.health_check_interval = config.get(
-            "health_check_interval", 300
-        )  # 5 minutes
+            "health_check_interval", settings.MODEL_ROUTER_HEALTH_CHECK_INTERVAL
+        )
         self.max_retries = config.get("max_retries", 3)
         self.fallback_enabled = config.get("enable_fallback", True)
 

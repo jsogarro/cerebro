@@ -58,7 +58,7 @@ The `content` supervisor executes `content_planning` during `plan_content` via t
 `BaseAgent` (`src/agents/base.py`) is the abstract base for workers and supervisors. `BaseAgent.__init__(gemini_service=None, cache_client=None, config=None)` stores the three arguments, an optional `mcp_integration` taken from `config["mcp_integration"]` and metrics and state objects. Subclasses implement `execute(task) -> AgentResult` and `validate_result(result) -> bool`. Other members:
 
 - `handle_error(task, error)` returns a `failed` result with `output` `{"error", "error_type"}` and confidence 0.
-- `execute_with_retry(task)` applies `task.timeout` and validates the result; the retry decorator makes up to three attempts with exponential back-off between 1 and 10 seconds for `ConnectionError` and `TimeoutError`.
+- `execute_with_retry(task)` applies `task.timeout` and validates the result; it retries up to `AGENTS_MAX_RETRIES` attempts (default 3) with exponential back-off between 1 and 10 seconds for `ConnectionError` and `TimeoutError`, returning a `timeout` `AgentResult` once timeout retries are exhausted.
 - `cache_result` and `get_cached_result` use `cache_client`.
 - `build_execution_metadata` adds `agent_type`, `prompt_template` and `prompt_version`.
 

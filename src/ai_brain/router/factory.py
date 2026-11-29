@@ -46,6 +46,7 @@ class MASRSettings(Protocol):
     MASR_COMPLEXITY_THRESHOLDS: dict[str, float]
     MAX_PARALLEL_WORKERS: int
     AGENTS_MAX_WORKERS_PER_SUPERVISOR: int
+    AGENTS_DEFAULT_TIMEOUT: int
     COST_MAX_PER_REQUEST: float
     COST_OPTIMIZATION_ENABLED: bool
     MEMORY_INFORMED_ROUTING_ENABLED: bool
@@ -105,6 +106,7 @@ def settings_to_router_config(
         },
         "max_parallel": settings.MAX_PARALLEL_WORKERS,
         "max_agents": settings.AGENTS_MAX_WORKERS_PER_SUPERVISOR,
+        "default_agent_timeout": settings.AGENTS_DEFAULT_TIMEOUT,
         "max_cost": settings.COST_MAX_PER_REQUEST,
         # The optimizer reads its own key; without it the ceiling stops at MASR.
         "cost_optimizer": {

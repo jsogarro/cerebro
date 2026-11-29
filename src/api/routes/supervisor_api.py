@@ -326,6 +326,8 @@ async def orchestrate_multi_supervisor(
 
         return response
 
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         logger.error("multi_supervisor_orchestration_failed", error=str(e))
         raise HTTPException(

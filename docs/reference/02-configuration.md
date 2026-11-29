@@ -1,6 +1,6 @@
 # Configuration
 
-Cerebro reads configuration from process environment variables, optional dotenv files and defaults declared on the `Settings` class. A few components read their own variables outside `Settings`. This page separates the settings that production code reads from the fields that are declared and never read.
+Cerebro reads configuration from process environment variables, optional dotenv files and defaults declared on the `Settings` class. A few components read their own variables outside `Settings`. Every field declared on `Settings` is read by production code.
 
 ## Summary
 
@@ -10,18 +10,18 @@ Cerebro reads configuration from process environment variables, optional dotenv 
 | Application and HTTP settings | Active | `get_settings()` | `src/core/config.py` (`Settings`) |
 | Authentication settings | Active | `get_settings()` | `src/core/config.py` (`Settings`) |
 | Database and Redis settings | Active | `get_settings()` | `src/core/config.py` (`Settings`) |
+| Agent and supervisor execution settings | Active | `get_settings()` | `src/core/config.py` (`Settings`) |
 | MASR settings | Active | `get_settings()` | `src/core/config.py` (`Settings`) |
 | Adaptive routing settings | Off by default | `get_settings()` | `src/core/config.py` (`Settings`) |
 | Memory-informed routing settings | Off by default | `get_settings()` | `src/core/config.py` (`Settings`), `src/ai_brain/router/factory.py`, `src/ai_brain/memory/factory.py` |
 | Multi-tier memory settings | Active | `create_memory_system()` | `src/ai_brain/memory/factory.py` |
-| Providers settings | Active | `get_settings()` | `src/core/config.py` (`Settings`) |
-| MCP tool path settings | Active | `get_settings()` | `src/core/config.py` (`Settings`) |
-| Evaluation run settings | Active (evaluation harness only) | `get_settings()` | `src/core/config.py` (`Settings`) |
+| Providers and model router settings | Active | `get_settings()` | `src/core/config.py` (`Settings`) |
+| MCP server and tool path settings | Active | `get_settings()` | `src/core/config.py` (`Settings`) |
+| Uploaded documents, critique and similarity settings | Off by default | `get_settings()` | `src/core/config.py` (`Settings`) |
+| Evaluation run and dispatch settings | Off by default | `get_settings()` | `src/core/config.py` (`Settings`) |
 | Constraint pinning settings | Off by default | `get_settings()` | `src/core/config.py` (`Settings`) |
 | Tracing and telemetry settings | Off by default | `get_settings()` | `src/core/config.py` (`Settings`) |
 | Grammar checker settings | Off by default | `get_settings()` | `src/core/config.py` (`Settings`) |
-| WebSocket development bypass settings | Off by default | `get_settings()` | `src/core/config.py` (`Settings`) |
-| Declared-only `Settings` fields | Not wired | none | `src/core/config.py` (`Settings`) |
 | Gemini client variables (`GEMINI_MODEL` and related) | Wired | `GeminiConfig.from_env` | `src/services/gemini_config.py` (`GeminiConfig.from_env`) |
 | Report variables | Active | `create_report_settings()` | `src/services/report_config.py` (`ReportSettings`) |
 | CLI variables (`RESEARCH_*`) | Active | `research-cli` | `src/cli/config.py` (`CLIConfig.from_env`) |
@@ -46,18 +46,24 @@ List and mapping fields (`CORS_ORIGINS`, `TRUSTED_PROXIES`, `MASR_COMPLEXITY_WEI
 
 ## Settings read by code
 
-A field is listed here when a production module outside `src/core/config.py` reads it. Fields that production code does not read are in [Settings with no effect](#settings-with-no-effect).
+A field is listed here when a production module outside `src/core/config.py` reads it (or indexes its section of `get_ai_brain_config()`). Test coverage in `tests/test_effective_configuration.py` enforces that every field declared on `Settings` appears in one of the tables on this page and that [Settings with no effect](#settings-with-no-effect) remains empty.
 
 ### Application and HTTP
 
 | Setting | Default | Read by | Effect |
 |---|---|---|---|
-| `ENVIRONMENT` | `development` | `src/auth/jwt_service.py` (`JWTService.__init__`), `src/api/websocket/auth.py` (`verify_websocket_claims`, `verify_project_access`), `src/api/main.py` | `production` makes the JWT key files mandatory; any value other than `development` enables HSTS; `development` is a precondition of the WebSocket project-authorization bypass; `production` also arms the `SECRET_KEY` and `DATABASE_URL` validators |
+| `ENVIRONMENT` | `development` | `src/auth/jwt_service.py` (`JWTService.__init__`), `src/api/main.py` | `production` makes the JWT key files and `MAINTENANCE_DATABASE_URL` mandatory; any value other than `development` enables HSTS; `production` also arms the `SECRET_KEY` and `DATABASE_URL` validators |
 | `DEBUG` | `false` | `src/api/main.py` (`app` construction) | serves `/docs` and `/redoc` when true; both URLs are disabled when false |
+| `SECRET_KEY` | `MUST_SET_IN_ENV` (rejected by the validator) | `src/auth/mfa.py` (`hash_recovery_code`), `src/core/config.py` (`validate_secret_key`) | validated to be at least 32 characters (and not the placeholder in `production`); keys the HMAC-SHA256 of MFA recovery codes; JWT signing uses the RSA key pair |
+| `LOG_LEVEL` | `INFO` | `src/api/main.py`, `src/core/observability.py` (`configure_logging`) | minimum level of the structlog events the API process emits; any invalid level stops the process at startup; Uvicorn's own logs do not follow it |
+| `ENABLE_METRICS` | `true` | `src/api/main.py` | mounts the Prometheus `/metrics` ASGI endpoint when true |
 | `CORS_ORIGINS` | `["http://localhost:3000", "http://localhost:8000"]` | `src/api/main.py` (`CORSMiddleware`) | `allow_origins` of the CORS middleware; a JSON array |
 | `TRUSTED_PROXIES` | `[]` | `src/api/client_ip.py` (`client_ip`) | peers whose `X-Forwarded-For` header is believed; each entry is validated as an IP address or network; a JSON array |
 | `ENABLE_RATE_LIMITING` | `true` | `src/api/main.py` (`RateLimitMiddleware`) | `enabled` flag of the rate-limit middleware |
 | `MAX_REQUESTS_PER_MINUTE` | `100` | `src/api/main.py` (`RateLimitMiddleware`) | `requests_per_minute` of the rate-limit middleware |
+| `RUN_MAX_CONCURRENT_PER_ORG` | `5` | `src/api/services/direct_execution_service.py` | maximum active runs admitted per organization (`>= 1`) |
+| `RUN_MAX_DAILY_PER_ORG` | `100` | `src/api/services/direct_execution_service.py` | maximum runs admitted per organization per UTC day (`>= 1`) |
+| `OUTBOX_HANDLER_TIMEOUT_SECONDS` | `20.0` | `src/api/main.py` (`lifespan`) | per-call timeout bound on registered outbox handlers (kept under the 60 s claim lease); see [durable runs and events](08-durable-runs-and-events.md) |
 
 ### Authentication
 
@@ -72,6 +78,8 @@ A field is listed here when a production module outside `src/core/config.py` rea
 | `JWT_PUBLIC_KEY_PATH` | `/secrets/jwt_public.pem` | `src/middleware/auth_middleware.py` (`get_jwt_service`), `src/auth/jwt_service.py` | RS256 public key file; same rules as the private key |
 | `BCRYPT_ROUNDS` | `12` | `src/api/auth/auth_router.py` (`get_password_service`) | bcrypt cost factor |
 | `PASSWORD_MIN_LENGTH` | `12` | `src/api/auth/auth_router.py` (`get_password_service`) | minimum password length |
+| `PASSWORD_HISTORY_LIMIT` | `5` | `src/api/auth/auth_router.py` (`get_password_service`) | number of recent password hashes retained per user in Redis to reject reuse |
+| `CHECK_PASSWORD_BREACHES` | `true` | `src/api/auth/auth_router.py` (`get_password_service`) | enables Have I Been Pwned k-anonymity password breach checks on register, reset and change |
 | `ENABLE_MFA` | `false` | `src/api/auth/auth_router.py` (`_require_enrolment_enabled`) | allows new MFA enrolment; enforcement for enrolled accounts and `/mfa/disable` ignore it |
 | `MFA_ISSUER` | `ResearchPlatform` | `src/auth/mfa.py` (`provisioning_uri`) | issuer name in the TOTP provisioning URI |
 
@@ -83,18 +91,29 @@ A field is listed here when a production module outside `src/core/config.py` rea
 | `MAINTENANCE_DATABASE_URL` | unset | `src/models/db/session.py` (`get_maintenance_session_factory`), `src/api/main.py` (`lifespan`) | URL of the `cerebro_maint` role for the outbox relay, authority warm-up and upload purge. Required when `ENVIRONMENT=production`; elsewhere unset falls back to `DATABASE_URL` |
 | `REDIS_URL` | `redis://localhost:6379/0` | `src/api/main.py`, `src/api/auth/auth_router.py`, `src/middleware/auth_middleware.py`, `src/api/routes/health.py`, `src/api/services/event_publisher.py`, `src/ai_brain/router/factory.py` | Redis for rate limiting, idempotency, login throttling, token blacklist, event pub/sub, health probe and adaptive routing state |
 
+### Agent and supervisor execution
+
+| Setting | Default | Read by | Effect |
+|---|---|---|---|
+| `AGENTS_MAX_CONCURRENT` | `20` | `src/api/services/agent_execution_service.py` (`AgentExecutionService`) | maximum in-flight executions admitted by `AgentExecutionService` (`>= 1`) |
+| `AGENTS_MAX_SUPERVISORS` | `5` | `src/ai_brain/integration/masr_supervisor_bridge.py` (`ResourcePool`), `src/api/services/supervisor_coordination_service.py` (`orchestrate_multi_supervisor`) | maximum pooled supervisor instances per type and maximum supervisors allowed in a multi-supervisor orchestration request (`>= 1`) |
+| `AGENTS_MAX_WORKERS_PER_SUPERVISOR` | `10` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | `max_agents`, the upper bound on agents per query |
+| `AGENTS_DEFAULT_TIMEOUT` | `300` | `src/api/services/agent_execution_service.py`, `src/ai_brain/router/factory.py`, `src/ai_brain/router/masr.py`, `src/ai_brain/integration/masr_supervisor_bridge.py` | default timeout in seconds for direct agent executions (when omitted from the request), hierarchical MASR allocations (`timeout_seconds`) and `SupervisorExecutor.execute` (`>= 1`) |
+| `AGENTS_MAX_RETRIES` | `3` | `src/agents/base.py` (`BaseAgent.execute_with_retry`) | maximum attempts for callers invoking `BaseAgent.execute_with_retry` on transient `ConnectionError`/`TimeoutError` (`>= 1`) |
+| `MAX_PARALLEL_WORKERS` | `5` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | `max_parallel`, the upper bound on parallel workers per query |
+
 ### MASR
 
 | Setting | Default | Read by | Effect |
 |---|---|---|---|
-| `MAX_PARALLEL_WORKERS` | `5` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | `max_parallel`, the upper bound on parallel workers per query |
 | `MASR_DEFAULT_STRATEGY` | `balanced` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | `default_strategy` of the router |
 | `MASR_ENABLE_CACHING` | `true` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | routing-decision cache on or off |
 | `MASR_CACHE_MAX_SIZE` | `1000` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | routing cache capacity |
 | `MASR_CACHE_EVICTION_BATCH_SIZE` | `100` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | entries evicted per eviction pass |
 | `MASR_ENABLE_ADAPTIVE` | `true` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | older history-based strategy heuristic (`adaptive_strategy_enabled`); it applies once the metrics collector holds more than 100 history entries and never enables the Thompson-sampling allocator |
 | `MASR_FAST_PATH_ENABLED` | `true` | `src/ai_brain/router/masr.py` (`MASRouter._should_use_fast_path`) | allows simple single-domain queries to bypass orchestration |
-| `AGENTS_MAX_WORKERS_PER_SUPERVISOR` | `10` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | `max_agents`, the upper bound on agents per query |
+| `MASR_COMPLEXITY_WEIGHTS` | `linguistic` 0.15, `reasoning` 0.25, `domain` 0.20, `data` 0.15, `output` 0.15, `time` 0.05, `quality` 0.05 | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | dimension weights passed to `QueryComplexityAnalyzer`; a JSON object |
+| `MASR_COMPLEXITY_THRESHOLDS` | `simple` 0.12, `moderate` 0.22, `complex` 1.0 | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | level cutoffs (`simple < moderate`) passed to `QueryComplexityAnalyzer`; validated at startup; a JSON object |
 | `COST_MAX_PER_REQUEST` | `0.1` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | copied to `MASRouter.cost_threshold` and to `CostOptimizer.max_cost_per_request`, the ceiling the optimizer applies per request |
 | `MULTI_DOMAIN_MERGE_STRATEGY` | `concat` | `src/ai_brain/integration/multi_domain_merge.py` (`resolve_multi_domain_merge_config`) | merge strategy (`concat` or `llm`) used by multi-domain `synthesis` plan nodes |
 | `MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT` | `4000` | `src/ai_brain/integration/multi_domain_merge.py` (`resolve_multi_domain_merge_config`) | maximum characters retained per upstream domain output before merging |
@@ -152,37 +171,73 @@ A field is listed here when a production module outside `src/core/config.py` rea
 | `MEMORY_ROUTING_FRESHNESS_DAYS` | `30` | `src/ai_brain/router/factory.py` (`settings_to_router_config`) | decay window in days for episodic routing priors |
 | `MEMORY_PROMPT_MAX_PROCEDURES` | `3` | `src/ai_brain/router/factory.py` (`settings_to_router_config`), `src/agents/llm_worker_base.py` (`_get_procedural_context`) | limit on `derived_untrusted` procedure lines injected into worker prompts |
 
-### Providers
+### Providers and model router
 
 | Setting | Default | Read by | Effect |
 |---|---|---|---|
-| `GEMINI_API_KEY` | unset | `src/api/main.py` (`lifespan`), `src/agents/llm_worker_base.py` (`_ensure_gemini_service`), `src/api/services/talkhier_round_executor.py`, `src/api/services/supervisor_coordination_service.py`, `src/core/config.py` (`get_ai_brain_config`) consumed by `src/agents/llm_worker_base.py` (`_build_plan_route`) | API key for `GeminiService` and the Gemini provider; when unset the lifespan logs a warning and workers return fallback text |
-| `DEEPSEEK_API_KEY` | unset | `src/core/config.py` (`get_ai_brain_config`) consumed by `src/agents/llm_worker_base.py` (`_build_plan_route`) | key for the DeepSeek provider on plan-backed routes |
+| `MODEL_PROVIDERS_ENABLED` | `true` | `src/core/config.py` (`get_ai_brain_config()["providers"]`) | emitted as `providers["enabled"]` in `get_ai_brain_config()` |
+| `GEMINI_ENABLED` | `true` | `src/core/provider_readiness.py` (`provider_readiness`) | whether Gemini is reported as configured in provider availability checks |
+| `GEMINI_API_KEY` | unset | `src/api/main.py` (`lifespan`), `src/agents/llm_worker_base.py` (`_ensure_gemini_service`), `src/api/services/talkhier_round_executor.py`, `src/api/services/supervisor_coordination_service.py`, `src/core/provider_readiness.py`, `src/core/config.py` (`get_ai_brain_config`) | API key for `GeminiService` and the Gemini provider; when unset the lifespan logs a warning and non-plan workers return fallback text |
+| `GEMINI_DEFAULT_MODEL` | `gemini-pro` | `src/core/config.py` (`get_ai_brain_config`) consumed by `src/agents/llm_worker_base.py` (`_build_plan_route`) | `default_model` of the Gemini provider on plan-backed routes |
+| `DEEPSEEK_ENABLED` | `false` | `src/core/provider_readiness.py` (`provider_readiness`) | whether DeepSeek is reported as configured in provider availability checks |
+| `DEEPSEEK_API_KEY` | unset | `src/core/provider_readiness.py`, `src/core/config.py` (`get_ai_brain_config`) consumed by `src/agents/llm_worker_base.py` (`_build_plan_route`) | key for the DeepSeek provider on plan-backed routes |
 | `DEEPSEEK_ENDPOINT` | `https://api.deepseek.com/v1` | `src/core/config.py` (`get_ai_brain_config`) consumed by `src/agents/llm_worker_base.py` (`_build_plan_route`) | DeepSeek base URL on plan-backed routes |
 | `DEEPSEEK_DEFAULT_MODEL` | `deepseek-v3` | `src/core/config.py` (`get_ai_brain_config`) consumed by `src/agents/llm_worker_base.py` (`_build_plan_route`) | `default_model` of the DeepSeek provider on plan-backed routes |
+| `LLAMA_ENABLED` | `false` | `src/core/provider_readiness.py` (`provider_readiness`) | whether Llama is reported as configured in provider availability checks |
 | `LLAMA_ENDPOINT` | `http://localhost:11434` | `src/core/config.py` (`get_ai_brain_config`) consumed by `src/agents/llm_worker_base.py` (`_build_plan_route`) | Ollama base URL on plan-backed routes |
 | `LLAMA_DEFAULT_MODEL` | `llama3.3:70b` | `src/core/config.py` (`get_ai_brain_config`) consumed by `src/agents/llm_worker_base.py` (`_build_plan_route`) | `default_model` of the Llama provider on plan-backed routes |
 | `LLAMA_KEEP_ALIVE` | `5m` | `src/core/config.py` (`get_ai_brain_config`) consumed by `src/agents/llm_worker_base.py` (`_build_plan_route`) | `keep_alive` sent to Ollama on plan-backed routes |
-| `GEMINI_DEFAULT_MODEL` | `gemini-pro` | `src/core/config.py` (`get_ai_brain_config`) consumed by `src/agents/llm_worker_base.py` (`_build_plan_route`) | `default_model` of the Gemini provider on plan-backed routes |
-| `OPENROUTER_API_KEY` | unset | `src/agents/llm_worker_base.py` (`_build_legacy_openrouter_route`), `src/core/config.py` (`get_ai_brain_config`) consumed by `src/agents/llm_worker_base.py` (`_build_plan_route`) | key for the OpenRouter provider; the multi-provider route also needs `MULTI_PROVIDER_ROUTING_ENABLED` |
+| `OPENROUTER_ENABLED` | `false` | `src/core/provider_readiness.py`, `src/evals/cost_pilot.py` | whether OpenRouter is reported as configured in provider availability checks |
+| `OPENROUTER_API_KEY` | unset | `src/agents/llm_worker_base.py` (`_build_legacy_openrouter_route`), `src/core/provider_readiness.py`, `src/core/config.py` (`get_ai_brain_config`) consumed by `src/agents/llm_worker_base.py` (`_build_plan_route`) | key for the OpenRouter provider; the legacy multi-provider route also needs `MULTI_PROVIDER_ROUTING_ENABLED` |
 | `OPENROUTER_ENDPOINT` | `https://openrouter.ai/api/v1/chat/completions` | `src/agents/llm_worker_base.py` (`_build_legacy_openrouter_route`), `src/core/config.py` (`get_ai_brain_config`) consumed by `src/agents/llm_worker_base.py` (`_build_plan_route`) | OpenRouter chat-completions URL |
 | `OPENROUTER_TIER_MAPPING` | three tiers: `simple`, `balanced`, `complex` | `src/agents/llm_worker_base.py` (`_build_legacy_openrouter_route`), `src/core/config.py` (`get_ai_brain_config`) consumed by `src/agents/llm_worker_base.py` (`_build_plan_route`) | tier name to OpenRouter model slug; a JSON object |
 | `MULTI_PROVIDER_ROUTING_ENABLED` | `false` | `src/agents/llm_worker_base.py` (`_build_legacy_openrouter_route`) | with `OPENROUTER_API_KEY`, routes non-plan worker calls through a `ModelRouter` with OpenRouter |
+| `MODEL_ROUTER_HEALTH_CHECK_INTERVAL` | `300` | `src/ai_brain/providers/model_router.py` (`ModelRouter`), `src/agents/llm_worker_base.py` | seconds an observed provider failure suppresses calls in `ModelRouter._is_observed_unhealthy` (`>= 1`) |
+| `MODEL_ROUTER_MAX_RETRIES` | `1` | `src/services/model_invocation.py` (`ModelInvocationContext`), `src/api/services/direct_execution_service.py` | maximum attempts for one governed model call; attempts beyond the first occur only after an unbilled transport error and each has its own reservation |
 
-### MCP tool path
+### MCP server and tool path
 
-> **On by default.** Plan workers receive the mediated tool path (capability grants, audit store, source snapshots) unless `MCP_TOOL_PATH_ENABLED=false`. The bridge needs an explicit audit store or a session factory, otherwise `MASRSupervisorBridge._execute_plan_worker` raises `RuntimeError`; the API supplies its session factory only when the database initialized at startup.
+> **Tool path on by default; MCP server off by default.** Plan workers receive the mediated tool path (capability grants, audit store, source snapshots) unless `MCP_TOOL_PATH_ENABLED=false`. The bridge needs an explicit audit store or a session factory, otherwise `MASRSupervisorBridge._execute_plan_worker` raises `RuntimeError`; the API supplies its session factory only when the database initialized at startup.
 
 | Setting | Default | Read by | Effect |
 |---|---|---|---|
+| `MCP_SERVER_ENABLED` | `false` | `src/api/main.py` (`lifespan`) | mounts the stateless Streamable HTTP MCP server at `/mcp` when true |
 | `MCP_TOOL_PATH_ENABLED` | `true` | `src/ai_brain/integration/masr_supervisor_bridge.py` (`_mcp_tool_path_enabled`, `_execute_plan_worker`) | when true (the default), plan workers are configured with an `MCPIntegration` (capability grants, audit store, evidence recorder); when false, the bridge adds no such configuration |
 | `SOURCE_SNAPSHOT_DIR` | `data/source_snapshots` | `src/ai_brain/integration/masr_supervisor_bridge.py` (`_execute_plan_worker`) | root of the filesystem snapshot store for cited sources; the validator resolves a relative path against the working directory at startup |
 
-### Evaluation runs
+### Uploaded documents, critique and similarity
+
+> **Off by default.** See [uploaded documents](11a-documents.md) for the full ingestion, critique and similarity contract.
+
+| Setting | Default | Read by | Effect |
+|---|---|---|---|
+| `DOCUMENT_UPLOADS_ENABLED` | `false` | `src/api/routes/documents.py`, `src/services/document_ingestion.py` | enables document upload routes; requires a valid `DOCUMENT_ENCRYPTION_KEY` at startup |
+| `DOCUMENT_ENCRYPTION_KEY` | `""` | `src/core/memory_encryption.py` (`document_cipher`), `src/services/document_ingestion.py` (`require_document_key`) | Fernet key (or comma-separated rotation list) encrypting uploaded documents, critique/similarity rows and TOTP secrets |
+| `DOCUMENT_MAX_BYTES` | `20971520` (20 MiB) | `src/services/document_ingestion.py` | maximum accepted upload byte size |
+| `DOCUMENT_MAX_PAGES` | `300` | `src/services/document_ingestion.py` | maximum extracted PDF page count |
+| `DOCUMENT_MAX_CHARS` | `2000000` | `src/services/document_ingestion.py` | maximum extracted text character count |
+| `DOCUMENT_EXTRACT_TIMEOUT_S` | `60` | `src/services/document_ingestion.py` | timeout in seconds for document text extraction |
+| `DOCUMENT_RETENTION_DAYS` | `30` | `src/services/document_ingestion.py` | days uploaded documents are retained before scheduled purge |
+| `DOCUMENT_UPLOADS_PER_DAY` | `20` | `src/api/routes/documents.py` | per-organization daily upload cap |
+| `DOCUMENT_PURGE_INTERVAL_S` | `3600` | `src/api/main.py` (`_start_document_purge`) | interval in seconds between retention purge sweeps |
+| `DOCUMENT_CRITIQUE_ENABLED` | `false` | `src/api/routes/critiques.py`, `src/services/document_ingestion.py` | enables uploaded-document critique; requires `DOCUMENT_ENCRYPTION_KEY` and `PROVIDER_TERMS_VERIFIED_ON` |
+| `DOCUMENT_REVISION_ENABLED` | `false` | `src/api/routes/revisions.py`, `src/services/revision_service.py`, `src/services/document_ingestion.py` | enables uploaded-document revision routes and requires `DOCUMENT_ENCRYPTION_KEY` at startup |
+| `PROVIDER_TERMS_VERIFIED_ON` | `""` | `src/api/routes/critiques.py`, `src/api/routes/similarity_checks.py`, `src/services/similarity_service.py` | ISO date recording provider terms verification; gates outbound document critique and open-source similarity queries |
+| `OPENALEX_API_KEY` | unset | `src/services/scholarly_retrieval.py` | optional API key sent to OpenAlex for scholarly retrieval and similarity search |
+| `SIMILARITY_CHECKS_ENABLED` | `false` | `src/api/routes/similarity_checks.py`, `src/services/document_ingestion.py` | enables document similarity check routes; requires `DOCUMENT_ENCRYPTION_KEY` at startup |
+| `SIMILARITY_OPEN_SOURCES_ENABLED` | `false` | `src/api/routes/similarity_checks.py`, `src/services/similarity_service.py` | enables open-source scholarly similarity lookup alongside corpus checks |
+| `SIMILARITY_OPEN_SOURCE_GLOBAL_DAILY` | `50` | `src/services/similarity_service.py` | global UTC daily cap on open-source similarity checks |
+
+### Evaluation runs and dispatch
 
 | Setting | Default | Read by | Effect |
 |---|---|---|---|
 | `EVAL_RUN_DATABASE_URL` | unset | `src/evals/trial_setup.py` (`build_harvest_service`), `src/evals/cost_pilot.py` (`preflight`) | database the agent cost pilot writes its runs to; the API never reads it. The pilot refuses to start when it is unset or names the same database as `DATABASE_URL` (see [Live evaluations](../testing-guide.md#live-evaluations)) |
+| `EVALUATION_DISPATCH_ENABLED` | `true` | `src/api/main.py`, `src/repositories/run_event_repository.py` | adds an `evaluation` outbox destination to each `run.succeeded` event and registers the evaluation handler on the relay; see [durable runs and events](08-durable-runs-and-events.md) |
+| `CLAIM_SUPPORT_FIXTURE_MANIFEST` | unset | `src/core/evaluation/registry.py`, `src/api/routes/reports.py` | path to a pinned expert-labelled claim-support manifest; registers the fixture claim-support evaluator when set |
+| `CLAIM_SUPPORT_FIXTURE_MANIFEST_SHA256` | unset | `src/core/evaluation/registry.py`, `src/core/config.py` | pinned SHA-256 of `CLAIM_SUPPORT_FIXTURE_MANIFEST`; a mismatch or missing manifest path fails startup |
+| `CITATION_CORPUS` | unset | `src/core/evaluation/registry.py` | path to a pinned registry corpus for citation checks; unset leaves citation evaluators unregistered |
+| `CITATION_CORPUS_SHA256` | unset | `src/core/evaluation/registry.py`, `src/core/config.py` | pinned SHA-256 of `CITATION_CORPUS`; a mismatch or missing corpus path fails startup |
 
 ### Constraint pinning
 
@@ -227,84 +282,7 @@ See [LLM providers](10-llm-providers.md) for how workers choose a provider.
 
 ## Settings with no effect
 
-> **Not wired.** These fields are declared on `Settings`, and some are copied into `get_ai_brain_config()`. No production code reads them (the only caller of `get_ai_brain_config` reads just its `providers` entries), so setting them changes nothing.
-
-The table lists the declared-only `Settings` fields. Together with the wired `Settings` rows above they document the core fields on `Settings` (with the `DOCUMENT_*` fields described in [uploaded documents](11a-documents.md)).
-
-| Setting | Default | Family |
-|---|---|---|
-| `API_HOST` | `0.0.0.0` | Application and server |
-| `API_PORT` | `8000` | Application and server |
-| `API_WORKERS` | `4` | Application and server |
-| `SECRET_KEY` | `MUST_SET_IN_ENV` (rejected by the validator) | Application and server |
-| `LOG_LEVEL` | `INFO` | Application and server |
-| `TEMPORAL_HOST` | `localhost:7233` | Workers, MCP server and Temporal |
-| `TEMPORAL_NAMESPACE` | `default` | Workers, MCP server and Temporal |
-| `WORKER_CONCURRENCY` | `10` | Workers, MCP server and Temporal |
-| `TASK_TIMEOUT_SECONDS` | `300` | Workers and Temporal |
-| `ENABLE_METRICS` | `true` | Mounts `/metrics` when true |
-| `ENABLE_CACHE` | `true` | Monitoring and caching flags |
-| `JWT_ALGORITHM` | `RS256` | Authentication, sessions and OAuth |
-| `PASSWORD_HISTORY_LIMIT` | `5` | Authentication, sessions and OAuth |
-| `CHECK_PASSWORD_BREACHES` | `true` | Authentication, sessions and OAuth |
-| `SESSION_SECRET_KEY` | unset | Authentication, sessions and OAuth |
-| `SESSION_EXPIRE_HOURS` | `24` | Authentication, sessions and OAuth |
-| `RATE_LIMIT_REQUESTS` | `100` | Authentication, sessions and OAuth |
-| `RATE_LIMIT_PERIOD` | `60` | Authentication, sessions and OAuth |
-| `AI_BRAIN_ENABLED` | `true` | Brain mode switches |
-| `AI_BRAIN_MODE` | `hybrid` | Brain mode switches |
-| `MODEL_PROVIDERS_ENABLED` | `true` | Provider switches and model router |
-| `DEEPSEEK_ENABLED` | `false` | Provider switches and model router |
-| `LLAMA_ENABLED` | `false` | Provider switches and model router |
-| `GEMINI_ENABLED` | `true` | Provider switches and model router |
-| `OPENROUTER_ENABLED` | `false` | Provider switches and model router |
-| `MODEL_ROUTER_HEALTH_CHECK_INTERVAL` | `300` | Provider switches and model router |
-| `MODEL_ROUTER_MAX_RETRIES` | `1` | Maximum attempts for one governed model call. Attempts beyond the first are taken only after a transport error the provider documents as unbilled; each has its own reservation |
-| `MODEL_ROUTER_ENABLE_FALLBACK` | `true` | Provider switches and model router |
-| `AGENTS_MAX_CONCURRENT` | `20` | Agent system |
-| `AGENTS_MAX_SUPERVISORS` | `5` | Agent system |
-| `AGENTS_ENABLE_DYNAMIC_SPAWNING` | `true` | Agent system |
-| `AGENTS_DEFAULT_TIMEOUT` | `300` | Agent system |
-| `AGENTS_MAX_RETRIES` | `3` | Agent system |
-| `HIERARCHICAL_MAX_DEPTH` | `3` | Agent system |
-| `HIERARCHICAL_ENABLE_AUTO_SCALING` | `true` | Agent system |
-| `HIERARCHICAL_SCALE_UP_THRESHOLD` | `0.8` | Agent system |
-| `HIERARCHICAL_SCALE_DOWN_THRESHOLD` | `0.3` | Agent system |
-| `SELF_IMPROVEMENT_REFLECTION_FREQUENCY` | `100` | Learning and fine-tuning |
-| `SELF_IMPROVEMENT_PERFORMANCE_THRESHOLD` | `0.8` | Learning and fine-tuning |
-| `SELF_IMPROVEMENT_ENABLE_PROMPT_OPTIMIZATION` | `true` | Learning and fine-tuning |
-| `FINE_TUNING_ENABLED` | `false` | Learning and fine-tuning |
-| `FINE_TUNING_MIN_EXAMPLES` | `100` | Learning and fine-tuning |
-| `FINE_TUNING_QUALITY_THRESHOLD` | `0.9` | Learning and fine-tuning |
-| `FINE_TUNING_AUTO_TRIGGER` | `false` | Learning and fine-tuning |
-| `CLOUD_RUN_ENABLED` | `false` | Cloud Run, performance and cost |
-| `CLOUD_RUN_REGION` | `us-central1` | Cloud Run, performance and cost |
-| `CLOUD_RUN_MAX_INSTANCES` | `100` | Cloud Run, performance and cost |
-| `CLOUD_RUN_MIN_INSTANCES` | `1` | Cloud Run, performance and cost |
-| `CLOUD_RUN_CPU_LIMIT` | `2` | Cloud Run, performance and cost |
-| `CLOUD_RUN_MEMORY_LIMIT` | `4Gi` | Cloud Run, performance and cost |
-| `PERF_ENABLE_PROFILING` | `false` | Cloud Run, performance and cost |
-| `PERF_METRICS_RETENTION_DAYS` | `30` | Cloud Run, performance and cost |
-| `PERF_SLOW_QUERY_THRESHOLD_MS` | `1000` | Cloud Run and performance |
-| `PERF_ENABLE_QUERY_OPTIMIZATION` | `true` | Cloud Run and performance |
-| `DEV_ENABLE_AI_BRAIN_DEBUG` | `false` | Development switches |
-| `DEV_ENABLE_MEMORY_DEBUG` | `false` | Development switches |
-| `DEV_ENABLE_ROUTING_DEBUG` | `false` | Development switches |
-| `DEV_MOCK_PROVIDERS` | `false` | Development switches |
-| `DEV_MOCK_MEMORY` | `false` | Development switches |
-| `MASR_COMPLEXITY_WEIGHTS` | `linguistic` 0.15, `reasoning` 0.25, `domain` 0.20, `data` 0.15, `output` 0.15, `time` 0.05, `quality` 0.05 | MASR |
-| `MASR_COMPLEXITY_THRESHOLDS` | `simple` 0.12, `moderate` 0.22, `complex` 1.0 | MASR |
-
-Notes on specific rows:
-
-- `MASR_COMPLEXITY_WEIGHTS` and `MASR_COMPLEXITY_THRESHOLDS` reach `QueryComplexityAnalyzer` through `settings_to_router_config`; the level cutoffs are the `simple` and `moderate` values ([MASR routing](06-masr-routing.md#query-analysis)).
-- `SECRET_KEY` is never used for signing or encryption. Its validator still runs: it rejects any value shorter than 32 characters in every environment, which includes the placeholder default (in production the placeholder also gets its own error message), so the application cannot import `src.core.config` without a `SECRET_KEY` of at least 32 characters.
-- `JWT_ALGORITHM` is not read; `JWTService` fixes the algorithm at RS256.
-- `LOG_LEVEL` is the minimum level of the structlog events the API process emits (`configure_logging` in `src/core/observability.py`, called when `src.api.main` is imported). It takes a standard level name in any case; any other value stops the process at startup. Uvicorn's own access and error logs do not follow it.
-- `DEEPSEEK_ENABLED`, `LLAMA_ENABLED`, `GEMINI_ENABLED` and `OPENROUTER_ENABLED` are emitted into the provider configuration, but `_build_plan_route` overwrites `enabled` with true and no other path reads them. `MODEL_PROVIDERS_ENABLED` is emitted as `providers["enabled"]`, which no code reads.
-- `MODEL_ROUTER_*` values are not passed to `ModelRouter`, which reads `health_check_interval`, `max_retries` and `enable_fallback` from its own configuration dictionary with its own defaults.
-- `CLOUD_RUN_*` and `PERF_*` configure nothing. All four `COST_*` settings are active (see the MASR table).
-- `AI_BRAIN_ENABLED` and `AI_BRAIN_MODE` are read only by `Settings.is_ai_brain_mode` and `Settings.is_research_only_mode`, which have no callers.
+No remaining declared-only `Settings` fields. Every field declared on `Settings` in `src/core/config.py` is read by production code and listed under [Settings read by code](#settings-read-by-code).
 
 ## Environment variables read outside Settings
 
@@ -401,7 +379,7 @@ Compose interpolates these variables from the shell or an `.env` file next to th
 | `GRAFANA_PASSWORD` | none | `docker-compose.production.yml` | Grafana admin password |
 | `JWT_PRIVATE_KEY_FILE`, `JWT_PUBLIC_KEY_FILE` | none; compose stops with an error when either is unset | `docker-compose.production.yml` | host paths of the RSA key pair, exposed to the API as compose secrets and mounted at `/run/secrets` |
 
-The production compose file also sets literal environment entries that no code reads: `MASR_ENABLE_ROUTING`, `MASR_ENABLE_LEARNING`, `MASR_MAX_AGENTS` and `MASR_QUALITY_THRESHOLD`, all on the `api` service. The production image starts `uvicorn` with `--workers 1`.
+The production image starts `uvicorn` with `--workers 1`.
 
 ## Example environment files
 
@@ -411,11 +389,7 @@ The production compose file also sets literal environment entries that no code r
 | `.env.production.example` | production template; copy and fill in |
 | `.env.cli.example` | `research-cli` settings (`RESEARCH_*`); every key is read |
 
-`.env.example` holds 54 uncommented keys, plus the commented `SOURCE_SNAPSHOT_DIR`. 29 are read by code or interpolated by a compose file (including `OTEL_EXPORTER_OTLP_ENDPOINT`). The other 25 are read by nothing: `ALERT_EMAIL`, `ALERT_WEBHOOK_URL`, `API_HOST`, `API_PORT`, `API_WORKERS`, `AVAILABILITY_ZONE`, `DB_HOST`, `DB_NAME`, `DB_PORT`, `DB_USER`, `ENABLE_CACHE`, `INSTANCE_ID`, `JWT_ALGORITHM`, `MCP_TOOLS_ENABLED`, `REDIS_DB`, `REDIS_HOST`, `REDIS_PORT`, `REGION`, `SECRETS_PROVIDER`, `TASK_TIMEOUT_SECONDS`, `TEMPORAL_HOST`, `TEMPORAL_NAMESPACE`, `TEMPORAL_PORT`, `VALIDATE_ENV_VARS`, `WORKER_CONCURRENCY`.
-
-The file also sets values that differ from the code defaults: `DEBUG=true` (default false), and `ENABLE_RATE_LIMITING=false` (default true).
-
-`.env.production.example` holds 68 keys. 15 are read by code or interpolated by `docker-compose.production.yml`: `CORS_ORIGINS`, `DATABASE_URL`, `DB_PASSWORD`, `DEBUG`, `ENABLE_METRICS`, `ENABLE_RATE_LIMITING`, `ENVIRONMENT`, `GEMINI_API_KEY`, `GEMINI_MODEL`, `MAX_REQUESTS_PER_MINUTE`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `REDIS_PASSWORD`, `REDIS_URL` and `SECRET_KEY`, plus `LOG_LEVEL`. `GEMINI_MODEL=gemini-pro` overrides the default `gemini-2.5-flash` through `GeminiConfig.from_env`. The other 53 are read by nothing. The non-secret ones are `ALERT_EMAIL`, `ALERT_WEBHOOK_URL`, `API_HOST`, `API_PORT`, `API_WORKERS`, `AUDIT_LOG_FILE`, `AUDIT_LOGGING_ENABLED`, `AVAILABILITY_ZONE`, `BACKUP_ENABLED`, `BACKUP_RETENTION_DAYS`, `BACKUP_S3_BUCKET`, `CDN_ENABLED`, `CDN_URL`, `COMPRESSION_LEVEL`, `CSP_POLICY`, `DB_HOST`, `DB_NAME`, `DB_PORT`, `DB_USER`, `ENABLE_CACHE`, `ENABLE_HTTP2`, `ENABLE_KEEPALIVE`, `ENABLE_RESPONSE_COMPRESSION`, `INSTANCE_ID`, `JWT_ALGORITHM`, `JWT_EXPIRATION_MINUTES`, `KEEPALIVE_TIMEOUT`, `MAX_CONCURRENT_REQUESTS`, `MAX_REQUEST_SIZE`, `MAX_UPLOAD_SIZE`, `MAX_WEBSOCKET_CONNECTIONS`, `MCP_TOOLS_ENABLED`, `RATE_LIMIT_PER_DAY`, `RATE_LIMIT_PER_HOUR`, `RATE_LIMIT_PER_MINUTE`, `REDIS_DB`, `REDIS_HOST`, `REDIS_PORT`, `REGION`, `SECURITY_HEADERS_ENABLED`, `SSL_CA_FILE`, `SSL_CERT_FILE`, `TASK_TIMEOUT_SECONDS`, `TEMPORAL_HOST`, `TEMPORAL_NAMESPACE`, `TEMPORAL_PORT`, `VALIDATE_ENV_VARS` and `WORKER_CONCURRENCY`. The remainder are a JWT secret entry, a TLS key entry, `SECRETS_PROVIDER` and the secret-provider keys. JWT signing uses the RSA key files named by `JWT_PRIVATE_KEY_PATH` and `JWT_PUBLIC_KEY_PATH`, which the production compose file sets to `/run/secrets/jwt_private.pem` and `/run/secrets/jwt_public.pem`.
+Every uncommented key in `.env.example` and `.env.production.example` is either read by production code (`Settings` / `GeminiConfig.from_env`) or interpolated by `docker-compose.yml` / `docker-compose.production.yml`. `.env.example` sets two local-development overrides relative to `Settings` defaults: `DEBUG=true` (default `false`) and `ENABLE_RATE_LIMITING=false` (default `true`). JWT signing in production uses the RSA key files named by `JWT_PRIVATE_KEY_FILE` and `JWT_PUBLIC_KEY_FILE` (mounted by `docker-compose.production.yml` at `/run/secrets/jwt_private.pem` and `/run/secrets/jwt_public.pem`).
 
 ## Validation and environment-dependent behaviour
 
@@ -423,17 +397,20 @@ The file also sets values that differ from the code defaults: `DEBUG=true` (defa
 
 | Field | Rule |
 |---|---|
+| `MASR_COMPLEXITY_THRESHOLDS` | must contain `simple` and `moderate` with `simple < moderate` |
 | `TRUSTED_PROXIES` | every entry must parse as an IP address or network (`ipaddress.ip_network`, non-strict) |
 | `SOURCE_SNAPSHOT_DIR` | expanded (`~`) and resolved to an absolute path against the working directory |
 | `SECRET_KEY` | in `production` the placeholder `MUST_SET_IN_ENV` is rejected; in every environment a value shorter than 32 characters is rejected |
 | `DATABASE_URL` | in `production`, a URL containing `research:research123`, `postgres:postgres` or `:password@` is rejected |
 | `CONSTRAINT_TYPES` | a JSON array or comma-separated string is normalised to a list; every element must be one of `routing`, `qa`, `format`, `security`; an empty value loads as an empty list, which `ConstraintRegistry` replaces with all four types and logs `constraint_registry_empty_types_fallback` |
+| `CLAIM_SUPPORT_FIXTURE_MANIFEST_SHA256`, `CITATION_CORPUS_SHA256` | setting a digest without its corresponding path is rejected at startup |
+| `RUN_MAX_CONCURRENT_PER_ORG`, `RUN_MAX_DAILY_PER_ORG`, `AGENTS_MAX_CONCURRENT`, `AGENTS_MAX_SUPERVISORS`, `AGENTS_DEFAULT_TIMEOUT`, `AGENTS_MAX_RETRIES`, `MODEL_ROUTER_HEALTH_CHECK_INTERVAL` | must be `>= 1` |
 
 `ENVIRONMENT` changes:
 
 - `JWTService` treats `production` as requiring pre-provisioned RSA key files and fails closed when they are unreadable. Other values generate a key pair when the file is missing.
 - `SecurityHeadersMiddleware` receives `hsts_enabled=True` for every value except `development`.
-- The WebSocket project-authorization bypass requires exactly `development`.
+- `get_maintenance_session_factory` requires `MAINTENANCE_DATABASE_URL` in `production`.
 - The `SECRET_KEY` and `DATABASE_URL` validators apply their production rules.
 
 `DEBUG` controls only whether `/docs` and `/redoc` are served.
@@ -450,7 +427,3 @@ The file also sets values that differ from the code defaults: `DEBUG=true` (defa
 - `alembic/env.py`: `DATABASE_URL` for migrations
 - `.env.example`, `.env.production.example`, `.env.cli.example`: environment templates
 - `docker-compose.yml`, `docker-compose.production.yml`: compose-level variables and literal service environment
-
-`EVALUATION_DISPATCH_ENABLED` (default `true`) adds an `evaluation` outbox destination to each `run.succeeded` event and registers the evaluation handler on the relay. `OUTBOX_HANDLER_TIMEOUT_SECONDS` (default `20`) bounds each registered outbox handler call. See [durable runs and events](08-durable-runs-and-events.md).
-
-`CLAIM_SUPPORT_FIXTURE_MANIFEST` (default unset) is the path of an expert-labelled claim-support manifest and `CLAIM_SUPPORT_FIXTURE_MANIFEST_SHA256` its pinned hash; when the path is set, `build_default_registry` registers the fixture claim-support evaluator and startup fails if the hash does not match or the file is malformed, whether or not `EVALUATION_DISPATCH_ENABLED` is true (the lifespan builds the registry before reading that flag). A hash with no path is a startup error. `CITATION_CORPUS` and `CITATION_CORPUS_SHA256` do the same for the registry corpus the four citation checks read. With a variable unset, the evaluators it gates are not registered. See [tool boundary and evidence](09-tool-boundary-and-evidence.md).

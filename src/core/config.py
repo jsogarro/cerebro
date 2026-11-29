@@ -31,9 +31,6 @@ class Settings(BaseSettings):
     DEBUG: bool = False
 
     # API Configuration
-    API_HOST: str = "0.0.0.0"
-    API_PORT: int = 8000
-    API_WORKERS: int = 4
     SECRET_KEY: str = "MUST_SET_IN_ENV"  # Must be set via environment variable
 
     # CORS
@@ -56,16 +53,10 @@ class Settings(BaseSettings):
     # Redis
     REDIS_URL: str = "redis://localhost:6379/0"
 
-    # Temporal
-    TEMPORAL_HOST: str = "localhost:7233"
-    TEMPORAL_NAMESPACE: str = "default"
-
     # Gemini API
     GEMINI_API_KEY: str | None = None
 
     # Worker Configuration
-    WORKER_CONCURRENCY: int = 10
-    TASK_TIMEOUT_SECONDS: int = 300
     MAX_PARALLEL_WORKERS: int = 5
 
     # Per-organization run admission caps
@@ -89,7 +80,6 @@ class Settings(BaseSettings):
     ENABLE_METRICS: bool = True
 
     # Feature Flags
-    ENABLE_CACHE: bool = True
     ENABLE_RATE_LIMITING: bool = True
 
     # Uploaded documents. The key has no default: a feature flag with a blank
@@ -151,7 +141,6 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
 
     # JWT Authentication
-    JWT_ALGORITHM: str = "RS256"
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     # Scraper credential lifetime; rotate it before this elapses.
     METRICS_TOKEN_EXPIRE_DAYS: int = 90
@@ -165,23 +154,13 @@ class Settings(BaseSettings):
     PASSWORD_HISTORY_LIMIT: int = 5
     CHECK_PASSWORD_BREACHES: bool = True
 
-    # Session Configuration
-    SESSION_SECRET_KEY: str | None = None
-    SESSION_EXPIRE_HOURS: int = 24
-
     # Security Settings
-    RATE_LIMIT_REQUESTS: int = 100
-    RATE_LIMIT_PERIOD: int = 60
     ENABLE_MFA: bool = False
     MFA_ISSUER: str = "ResearchPlatform"
 
     # =====================================
     # AI BRAIN PLATFORM CONFIGURATION
     # =====================================
-
-    # AI Brain General Settings
-    AI_BRAIN_ENABLED: bool = True
-    AI_BRAIN_MODE: str = "hybrid"  # hybrid, research_only, brain_only
 
     # MASR (Multi-Agent System Router) Configuration
     MASR_DEFAULT_STRATEGY: str = (
@@ -258,9 +237,8 @@ class Settings(BaseSettings):
     )
 
     # Model Router Configuration
-    MODEL_ROUTER_HEALTH_CHECK_INTERVAL: int = 300  # 5 minutes
+    MODEL_ROUTER_HEALTH_CHECK_INTERVAL: int = Field(default=300, ge=1)  # 5 minutes
     MODEL_ROUTER_MAX_RETRIES: int = 1  # max attempts per governed model call
-    MODEL_ROUTER_ENABLE_FALLBACK: bool = True
 
     # Multi-Tier Memory Configuration
     MEMORY_ENCRYPTION_KEY: str = ""
@@ -325,60 +303,21 @@ class Settings(BaseSettings):
     )
 
     # Agent System Configuration
-    AGENTS_MAX_CONCURRENT: int = 20
-    AGENTS_MAX_SUPERVISORS: int = 5
+    AGENTS_MAX_CONCURRENT: int = Field(default=20, ge=1)
+    AGENTS_MAX_SUPERVISORS: int = Field(default=5, ge=1)
     AGENTS_MAX_WORKERS_PER_SUPERVISOR: int = 10
-    AGENTS_ENABLE_DYNAMIC_SPAWNING: bool = True
-    AGENTS_DEFAULT_TIMEOUT: int = 300  # 5 minutes
-    AGENTS_MAX_RETRIES: int = 3
-
-    # Hierarchical Agent Configuration
-    HIERARCHICAL_MAX_DEPTH: int = 3
-    HIERARCHICAL_ENABLE_AUTO_SCALING: bool = True
-    HIERARCHICAL_SCALE_UP_THRESHOLD: float = 0.8
-    HIERARCHICAL_SCALE_DOWN_THRESHOLD: float = 0.3
+    AGENTS_DEFAULT_TIMEOUT: int = Field(default=300, ge=1)  # 5 minutes
+    AGENTS_MAX_RETRIES: int = Field(default=3, ge=1)
 
     # Multi-Domain Merge Configuration
     MULTI_DOMAIN_MERGE_STRATEGY: str = "concat"  # concat | llm
     MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT: int = 4000
-
-    # Self-Improvement Configuration
-    SELF_IMPROVEMENT_REFLECTION_FREQUENCY: int = 100  # Every N queries
-    SELF_IMPROVEMENT_PERFORMANCE_THRESHOLD: float = 0.8
-    SELF_IMPROVEMENT_ENABLE_PROMPT_OPTIMIZATION: bool = True
-
-    # Fine-Tuning Configuration
-    FINE_TUNING_ENABLED: bool = False  # Disabled by default
-    FINE_TUNING_MIN_EXAMPLES: int = 100
-    FINE_TUNING_QUALITY_THRESHOLD: float = 0.9
-    FINE_TUNING_AUTO_TRIGGER: bool = False
-
-    # Google Cloud Run Configuration
-    CLOUD_RUN_ENABLED: bool = False
-    CLOUD_RUN_REGION: str = "us-central1"
-    CLOUD_RUN_MAX_INSTANCES: int = 100
-    CLOUD_RUN_MIN_INSTANCES: int = 1
-    CLOUD_RUN_CPU_LIMIT: str = "2"
-    CLOUD_RUN_MEMORY_LIMIT: str = "4Gi"
-
-    # Advanced Performance Settings
-    PERF_ENABLE_PROFILING: bool = False
-    PERF_METRICS_RETENTION_DAYS: int = 30
-    PERF_SLOW_QUERY_THRESHOLD_MS: int = 1000
-    PERF_ENABLE_QUERY_OPTIMIZATION: bool = True
 
     # Cost Optimization Settings
     COST_OPTIMIZATION_ENABLED: bool = True
     COST_MAX_PER_REQUEST: float = 0.10  # USD
     COST_DAILY_BUDGET_LIMIT: float = 100.0  # USD
     COST_ENABLE_BUDGET_ALERTS: bool = True
-
-    # Development and Debug Settings
-    DEV_ENABLE_AI_BRAIN_DEBUG: bool = False
-    DEV_ENABLE_MEMORY_DEBUG: bool = False
-    DEV_ENABLE_ROUTING_DEBUG: bool = False
-    DEV_MOCK_PROVIDERS: bool = False
-    DEV_MOCK_MEMORY: bool = False
 
     @field_validator("MASR_COMPLEXITY_THRESHOLDS")
     @classmethod
@@ -544,7 +483,6 @@ class Settings(BaseSettings):
             "model_router": {
                 "health_check_interval": self.MODEL_ROUTER_HEALTH_CHECK_INTERVAL,
                 "max_retries": self.MODEL_ROUTER_MAX_RETRIES,
-                "enable_fallback": self.MODEL_ROUTER_ENABLE_FALLBACK,
             },
             # Memory System Configuration
             "memory": {
@@ -585,76 +523,17 @@ class Settings(BaseSettings):
                 "max_concurrent": self.AGENTS_MAX_CONCURRENT,
                 "max_supervisors": self.AGENTS_MAX_SUPERVISORS,
                 "max_workers_per_supervisor": self.AGENTS_MAX_WORKERS_PER_SUPERVISOR,
-                "enable_dynamic_spawning": self.AGENTS_ENABLE_DYNAMIC_SPAWNING,
                 "default_timeout": self.AGENTS_DEFAULT_TIMEOUT,
                 "max_retries": self.AGENTS_MAX_RETRIES,
-                "hierarchical": {
-                    "max_depth": self.HIERARCHICAL_MAX_DEPTH,
-                    "enable_auto_scaling": self.HIERARCHICAL_ENABLE_AUTO_SCALING,
-                    "scale_up_threshold": self.HIERARCHICAL_SCALE_UP_THRESHOLD,
-                    "scale_down_threshold": self.HIERARCHICAL_SCALE_DOWN_THRESHOLD,
-                },
             },
-            # Learning and Improvement
-            "learning": {
-                "self_improvement": {
-                    "reflection_frequency": self.SELF_IMPROVEMENT_REFLECTION_FREQUENCY,
-                    "performance_threshold": self.SELF_IMPROVEMENT_PERFORMANCE_THRESHOLD,
-                    "enable_prompt_optimization": self.SELF_IMPROVEMENT_ENABLE_PROMPT_OPTIMIZATION,
-                },
-                "fine_tuning": {
-                    "enabled": self.FINE_TUNING_ENABLED,
-                    "min_examples": self.FINE_TUNING_MIN_EXAMPLES,
-                    "quality_threshold": self.FINE_TUNING_QUALITY_THRESHOLD,
-                    "auto_trigger": self.FINE_TUNING_AUTO_TRIGGER,
-                },
-            },
-            # Performance and Cost
-            "performance": {
-                "enable_profiling": self.PERF_ENABLE_PROFILING,
-                "metrics_retention_days": self.PERF_METRICS_RETENTION_DAYS,
-                "slow_query_threshold_ms": self.PERF_SLOW_QUERY_THRESHOLD_MS,
-                "enable_query_optimization": self.PERF_ENABLE_QUERY_OPTIMIZATION,
-            },
+            # Cost Optimization
             "cost_optimization": {
                 "enabled": self.COST_OPTIMIZATION_ENABLED,
                 "max_per_request": self.COST_MAX_PER_REQUEST,
                 "daily_budget_limit": self.COST_DAILY_BUDGET_LIMIT,
                 "enable_budget_alerts": self.COST_ENABLE_BUDGET_ALERTS,
             },
-            # Cloud Run Configuration
-            "cloud_run": {
-                "enabled": self.CLOUD_RUN_ENABLED,
-                "region": self.CLOUD_RUN_REGION,
-                "max_instances": self.CLOUD_RUN_MAX_INSTANCES,
-                "min_instances": self.CLOUD_RUN_MIN_INSTANCES,
-                "cpu_limit": self.CLOUD_RUN_CPU_LIMIT,
-                "memory_limit": self.CLOUD_RUN_MEMORY_LIMIT,
-            },
         }
-
-    def get_research_platform_config(self) -> dict[str, Any]:
-        """Get legacy research platform configuration for backward compatibility."""
-        return {
-            "database_url": self.DATABASE_URL,
-            "redis_url": self.REDIS_URL,
-            "gemini_api_key": self.GEMINI_API_KEY,
-            "temporal_host": self.TEMPORAL_HOST,
-            "temporal_namespace": self.TEMPORAL_NAMESPACE,
-            "enable_cache": self.ENABLE_CACHE,
-            "enable_rate_limiting": self.ENABLE_RATE_LIMITING,
-            "max_requests_per_minute": self.MAX_REQUESTS_PER_MINUTE,
-            "worker_concurrency": self.WORKER_CONCURRENCY,
-            "task_timeout_seconds": self.TASK_TIMEOUT_SECONDS,
-        }
-
-    def is_ai_brain_mode(self) -> bool:
-        """Check if running in AI Brain mode."""
-        return self.AI_BRAIN_ENABLED and self.AI_BRAIN_MODE in ["hybrid", "brain_only"]
-
-    def is_research_only_mode(self) -> bool:
-        """Check if running in research-only mode."""
-        return self.AI_BRAIN_MODE == "research_only"
 
 
 settings = Settings()

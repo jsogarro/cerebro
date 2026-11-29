@@ -311,7 +311,9 @@ class ResourcePool:
         self.component_registry = component_registry
 
         # Pool configuration
-        self.max_pool_size = self.config.get("max_pool_size", 10)
+        self.max_pool_size = self.config.get(
+            "max_pool_size", settings.AGENTS_MAX_SUPERVISORS
+        )
         self.idle_timeout = self.config.get("idle_timeout_seconds", 300)  # 5 minutes
 
         # Supervisor pools by type
@@ -485,6 +487,7 @@ class SupervisorExecutor:
 
         self.active_executions[execution_id] = result
 
+        supervisor: BaseSupervisor | None = None
         try:
             result.status = SupervisorExecutionStatus.INITIALIZING
             supervisor = await self.resource_pool.get_supervisor(
@@ -497,7 +500,10 @@ class SupervisorExecutor:
                 f"Executing task {task.id} with {config.supervisor_type} supervisor"
             )
 
-            agent_result = await supervisor.execute(task)
+            agent_result = await asyncio.wait_for(
+                supervisor.execute(task),
+                timeout=config.timeout_seconds,
+            )
 
             # Process result
             result.agent_result = agent_result
@@ -523,18 +529,37 @@ class SupervisorExecutor:
                 result.workers_used = len(coordination_metadata.get("workers_used", []))
 
             await self.resource_pool.return_supervisor(supervisor)
+            supervisor = None
 
             self.execution_stats["successful_executions"] += 1
 
             logger.info(f"Completed execution {execution_id} successfully")
 
+        except TimeoutError:
+            error_message = (
+                f"Supervisor execution timed out after {config.timeout_seconds}s"
+            )
+            logger.error(f"Execution {execution_id} failed: {error_message}")
+            result.status = SupervisorExecutionStatus.FAILED
+            result.errors.append(error_message)
+            self.execution_stats["failed_executions"] += 1
+
         except Exception as e:
             logger.error(f"Execution {execution_id} failed: {e}")
             result.status = SupervisorExecutionStatus.FAILED
-            result.errors.append(str(e))
+            result.errors.append(str(e) or type(e).__name__)
             self.execution_stats["failed_executions"] += 1
 
         finally:
+            if supervisor is not None and hasattr(supervisor, "close"):
+                try:
+                    await supervisor.close()
+                except Exception as close_err:
+                    logger.warning(
+                        f"Failed to close supervisor after execution {execution_id}: "
+                        f"{close_err}"
+                    )
+
             # Mark as completed and update stats
             result.mark_completed()
             self.execution_stats["total_executions"] += 1

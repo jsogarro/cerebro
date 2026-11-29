@@ -47,7 +47,7 @@ The run event stream (`/ws/runs/{run_id}`) additionally requires an `organizatio
 
 ## Tokens
 
-- **Algorithm.** `JWTService.algorithm` is the literal `RS256`. The `JWT_ALGORITHM` setting is not read.
+- **Algorithm.** `JWTService.algorithm` is the literal `RS256`.
 - **Keys.** `get_jwt_service` passes `JWT_PRIVATE_KEY_PATH` and `JWT_PUBLIC_KEY_PATH` (defaults `/secrets/jwt_private.pem` and `/secrets/jwt_public.pem`). If the private key file exists it is loaded. If it does not and `ENVIRONMENT` is not `production`, the service generates an RSA-2048 pair, tries to write it to the configured path and falls back to an in-memory key with a warning when the path is not writable. When `ENVIRONMENT` is `production`, a missing, unreadable, invalid or mismatched key file raises `RuntimeError`. The public key must match the private key in every environment.
 - **Lifetimes.** `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` (default 15) and `JWT_REFRESH_TOKEN_EXPIRE_DAYS` (default 7).
 - **Access token claims.** `sub`, `email`, `roles`, `permissions`, `organization_id`, `jti`, `iat`, `iat_ns`, `device_id`, `mfa`, `exp`, `token_type` (`access`).
@@ -148,11 +148,11 @@ Tokens carry `roles` and `permissions` lists (see [Auth endpoints](#auth-endpoin
 
 The API lifespan attaches `app.state.memory_system` via `create_memory_system(settings)`. After committing the PostgreSQL deletes, `delete_user_gdpr` calls `MultiTierMemorySystem.purge_user_data(user_id, organization_id=...)`, which erases working (Redis), episodic (`episodic_events` and `episodic_sessions`), semantic (Qdrant), and procedural entries and reports per-tier counts under `deleted.memory`. If any configured store is unavailable or fails, the route returns HTTP `503` with `erasure_status: "incomplete"`, `memory_purged: false`, and sanitized error codes in `failed_stores` (`store_unavailable` or `erasure_failed`).
 
-## Settings with no effect
+## Notes on authentication configuration
 
-> **Not wired.** These settings are declared in `src/core/config.py` (`Settings`) and read nowhere in `src`: `SESSION_SECRET_KEY`, `SESSION_EXPIRE_HOURS`, `JWT_ALGORITHM`, `RATE_LIMIT_REQUESTS` and `RATE_LIMIT_PERIOD`. MFA is opt-in per account. There are no OAuth login routes, no session-count limit and no session lifetime other than the token lifetimes.
+MFA is opt-in per account. There are no OAuth login routes, no session-count limit and no session lifetime other than the token lifetimes.
 
-`SECRET_KEY` is validated at startup (at least 32 characters; the placeholder value is rejected when `ENVIRONMENT` is `production`) and is not used for token signing, which uses the RSA key pair.
+`SECRET_KEY` is validated at startup (at least 32 characters; the placeholder value is rejected when `ENVIRONMENT` is `production`) and keys the HMAC-SHA256 of MFA recovery codes; token signing uses the RSA key pair.
 
 The `oauth_accounts` table (migration `5bf6a31d1957`) and its `OAuthAccount` model exist, and no route or service reads or writes them. The tables `mfa_settings` (replaced by the `users.totp_*` columns and `mfa_recovery_codes`, migration `c9d4a7e2b6f1`), `user_sessions`, `password_history` and `api_keys` are dropped by migration `f8c9d0e1a2b3`; password history lives in Redis and sessions are refresh records in Redis. See [configuration](02-configuration.md) for the full settings reference.
 

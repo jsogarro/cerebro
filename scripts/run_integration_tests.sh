@@ -77,7 +77,6 @@ echo -e "${YELLOW}========================================${NC}"
 # Set test environment variables
 export ENVIRONMENT=test
 export GEMINI_API_KEY=test-key
-export TEMPORAL_HOST=localhost:7234
 export REDIS_URL=redis://localhost:6380/15
 
 # Run tests with coverage

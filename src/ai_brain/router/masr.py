@@ -232,6 +232,9 @@ class MASRouter:
         # Agent allocation limits
         self.max_agents_per_query = self.config.get("max_agents", 10)
         self.max_parallel_workers = self.config.get("max_parallel", 5)
+        self.default_agent_timeout = self.config.get(
+            "default_agent_timeout", DEFAULT_AGENT_TIMEOUT
+        )
 
         # Store background task references to prevent GC
         self._background_tasks: set[asyncio.Task[Any]] = set()
@@ -1908,7 +1911,7 @@ class MASRouter:
                 worker_count=worker_count,
                 worker_types=self._get_specialized_worker_types(complexity_analysis),
                 max_parallel=min(worker_count, LOW_PARALLELISM),
-                timeout_seconds=DEFAULT_AGENT_TIMEOUT,
+                timeout_seconds=self.default_agent_timeout,
                 retry_attempts=MAX_RETRY_ATTEMPTS,
             )
 

@@ -216,7 +216,7 @@ Targets whose recipes reference only files and services that exist:
 
 | Target | What is missing |
 |---|---|
-| `setup`, `env-help` | a Temporal service. They print `Temporal UI: http://localhost:8080` and `TEMPORAL_HOST=localhost:7233`; `docker-compose.yml` defines no Temporal service |
+| `setup` | a Temporal service. It prints `Temporal UI: http://localhost:8080`; `docker-compose.yml` defines no Temporal service |
 
 ## Repository layout
 
