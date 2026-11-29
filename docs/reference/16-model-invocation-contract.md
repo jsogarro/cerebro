@@ -1,6 +1,6 @@
 # Model invocation and journal contract
 
-Every governed external model call passes through `invoke_model` in `src/services/model_invocation.py`. This page is the contract an owner (a research run, an evaluation job or a document job) satisfies to make governed calls. Only the research owner exists in production, and it supplies a ledger and a deadline but no journal (see [not wired](15-not-wired.md#model-call-journal-owner)).
+Every governed external model call passes through `invoke_model` in `src/services/model_invocation.py`. This page is the contract an owner (a research run, an evaluation job or a document job) satisfies to make governed calls. In production, `DirectExecutionService` (`src/api/services/direct_execution_service.py`) implements the research-run owner whenever a durable `session_factory` is configured: `_model_call_journal` constructs `ModelCallReservationRepository` with `ResearchRunJournalOwner` (`src/repositories/run_lifecycle_repository.py`) and `COST_DAILY_BUDGET_LIMIT`, `_invocation_context_entry` places a `ModelInvocationContext` carrying the ledger, journal, ownership guard, fencing token, attempt id and `MODEL_ROUTER_MAX_RETRIES` into the plan task context (leaving `trace_parent` as `None`), `ExecutionPlanTopologyExecutor._invocation_context` folds in the plan deadline, and both cancellation and `reconcile_expired_runs` settle open rows via `journal.reconcile_owner`. In memory-only mode (no `session_factory`), calls are governed by the ledger and deadline only. No `evaluation_job` or `document_job` `JournalOwner` exists yet in production.
 
 ## The context an owner supplies
 
@@ -12,7 +12,7 @@ Every governed external model call passes through `invoke_model` in `src/service
 | `journal` | A `CallJournal` (`ModelCallReservationRepository` satisfies it); durable reserve, marker and settle. |
 | `remaining_seconds` | Seconds left before the owner's deadline, or `None`. At zero or below, no call starts. Otherwise it bounds the provider request timeout. |
 | `guard` | Raises when the owner is cancelled or lost its lease. Checked before the reservation and again before the dispatch marker. |
-| `fencing_token` | Opaque; forwarded to every journal write so a stale owner cannot settle. |
+| `fencing_token` | Opaque; checked against the live owner's fencing token on `reserve` and `mark_may_have_sent`, recorded on the reservation row, and matched against that row's stored token (while `settlement_state` is `open`) on settlement. |
 | `attempt_ref` | Opaque owning attempt, trigger or worker reference recorded on the row. |
 | `max_attempts` | Attempts per call; default 1. A retry follows only an `UnbilledTransportError`, and each attempt has its own reservation and row. |
 | `trace_parent` | A Langfuse trace id, or `None`. |
@@ -38,7 +38,7 @@ Journal write failures after the call (`SQLAlchemyError`, `OSError`) are logged 
 
 `model_call_reservations` rows move `dispatch_state` `reserved` → `may_have_sent` and `settlement_state` `open` → exactly one of `settled_known`, `settled_unknown`, `released_unsent`. A second settlement of a closed row changes nothing and returns `False`.
 
-`ModelCallReservationRepository` is constructed with a session factory, an organization id and a `JournalOwner` whose `kind` is `research_run`, `evaluation_job` or `document_job`. `JournalOwner.lock` must select the owner row `FOR UPDATE` within the organization and return its `OwnerBudget` (ceilings, fencing token, liveness), raising `OwnerLostError` when the owner is missing. The repository serializes reservations on that lock and rejects any write whose fencing token differs from the owner's.
+`ModelCallReservationRepository` is constructed with a session factory, an organization id and a `JournalOwner` whose `kind` is `research_run`, `evaluation_job` or `document_job`. `JournalOwner.lock` must select the owner row `FOR UPDATE` within the organization and return its `OwnerBudget` (ceilings, fencing token, liveness), raising `OwnerLostError` when the owner is missing. `reserve` and `mark_may_have_sent` serialize on that lock and check that the owner is live and that any supplied `fencing_token` matches the owner's current fencing token (raising `OwnerLostError` otherwise). Settlement (`settle_known`, `settle_unknown`, `release_unsent`) does not lock or check the live owner row; instead it conditionally updates the reservation row only when `settlement_state` is `open` and the row's stored `fencing_token` matches the caller's token (returning `False` otherwise). `reconcile_owner` locks the owner row without checking a fencing token and closes every still-open row for that owner, so a stale owner's later settlement finds the row closed and changes nothing.
 
 `reconcile_owner` closes every open row of an interrupted owner: unmarked rows release as not sent, marked rows settle unknown and keep their reservation as an uncertain bound. It is idempotent. Uncertain spend is reported separately from known spend (`JournalTotals`) and is never recorded as provider-billed cost.
 

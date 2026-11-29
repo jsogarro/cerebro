@@ -23,7 +23,7 @@ API_PREFIX = "/api/v1"
 VERBS = "get|post|put|patch|delete|head|options"
 
 # All web client HTTP calls are backed by mounted server routes.
-KNOWN_UNSERVED: set[tuple[str, str]] = set()
+KNOWN_UNSERVED: frozenset[tuple[str, str]] = frozenset()
 
 _RUN_RESOURCE_CALL = re.compile(r"fetchRunCollection\(\s*runId,\s*'([\w-]+)'")
 _WS_PATH = re.compile(r"\$\{host\}(/ws[\w/]*)")

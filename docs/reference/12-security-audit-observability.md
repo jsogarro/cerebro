@@ -15,7 +15,7 @@ The API records an audit trail of requests, sets browser security headers on eve
 | Prompt-injection sanitizer | Active | MCP tool path (default on), constraint pinning (`ENABLE_CONSTRAINT_PINNING=true`) | `src/security/content_sanitizer.py` (`ContentSanitizer`) |
 | PII redaction for logs and traces | Active | log call sites, Langfuse trace input | `src/core/pii_redactor.py` (`redact_pii`) |
 | Uploaded-document encryption | Active | `document_cipher()` in the documents, critiques and similarity-checks routes and services | `src/core/memory_encryption.py` (`MemoryEncryption`, `document_cipher`) |
-| Memory-tier encryption | Not wired | none | `src/ai_brain/memory/working_memory.py`, `episodic_memory.py` |
+| Memory-tier encryption | Off by default (required outside `development`/`test`) | `create_memory_system()` / `require_memory_key()` in API `lifespan` (`MEMORY_ENCRYPTION_KEY`, fallback `DOCUMENT_ENCRYPTION_KEY`) | `src/core/memory_encryption.py`, `src/ai_brain/memory/factory.py`, `src/ai_brain/memory/working_memory.py`, `episodic_memory.py` |
 | Client address resolution | Active | audit, rate limiting, auth, login | `src/api/client_ip.py` (`client_ip`) |
 | Prometheus `/metrics` | Active | `GET /metrics` | `src/api/main.py`, `src/core/observability.py` |
 | LLM cost drift middleware | Active | every request | `src/api/middleware/cost_drift.py` (`LLMCostDriftMiddleware`) |
@@ -23,9 +23,7 @@ The API records an audit trail of requests, sets browser security headers on eve
 | Langfuse tracing | Off by default | `LANGFUSE_ENABLED` | `src/core/tracing.py` |
 | Context-compaction telemetry | Off by default | `ENABLE_CONTEXT_COMPACTION_TELEMETRY` | `src/core/telemetry.py` |
 | OpenTelemetry tracing | Off by default | `ENABLE_TRACING`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME` | `src/core/otel.py`, `src/api/main.py` |
-| Tracing verification script | Active | `invoke_model` also opens a `model_call` generation per real provider attempt under a caller-supplied trace id (`ModelInvocationContext.trace_parent`) through `start_model_attempt` and `end_model_attempt`. It records metadata and usage, never prompt, response or error text, and a failing backend changes no result or cost. No production owner supplies a trace id yet ([not wired](15-not-wired.md#model-call-journal-owner)).
-
-`python scripts/verify_tracing.py` | `scripts/verify_tracing.py` |
+| Tracing verification script | Active | `python scripts/verify_tracing.py` | `scripts/verify_tracing.py` |
 | Sanitizer probe script | Active | `python scripts/red_team_security_probe.py` | `scripts/red_team_security_probe.py` |
 
 ## Audit trail
@@ -76,9 +74,9 @@ The other keys in the default threshold map (`suspicious_activity`, `unauthorize
 
 ### Audit queries
 
-> **Not wired.** `AuditLogger.query_logs` filters `audit_logs` and `AuditLogger.generate_compliance_report` summarises a date range, but no route or other production code outside `AuditLogger` calls either (`generate_compliance_report` calls `query_logs`). The superuser-only `/admin` routes below read the tables directly. `generate_compliance_report` produces a summary only for `compliance_type="gdpr"`.
+> **Not wired.** `AuditLogger.query_logs` filters `audit_logs` and `AuditLogger.generate_compliance_report` summarises a date range, but no route or other production code outside `AuditLogger` calls either (`generate_compliance_report` calls `query_logs`). The superuser-only `/api/v1/admin` routes below read the tables directly. `generate_compliance_report` produces a summary only for `compliance_type="gdpr"`.
 
-`POST /admin/alerts/{alert_id}/acknowledge` (superuser only, with the other `/admin` reads) marks a `security_alerts` row `acknowledged` and records the acknowledging user's id in `acknowledged_by`; an unknown id returns 404.
+`POST /api/v1/admin/alerts/{alert_id}/acknowledge` (superuser only, with the other `/api/v1/admin` reads) marks a `security_alerts` row `acknowledged` and records the acknowledging user's id in `acknowledged_by`; an unknown id returns 404.
 
 ## Security headers
 
@@ -112,7 +110,7 @@ The middleware also deletes `Server`, `X-Powered-By`, `X-AspNet-Version` and `X-
 
 `MemoryEncryption` encrypts payloads and text with Fernet (a comma-separated key list rotates keys) and passes data through unchanged when no key is set. It is live through `document_cipher()`, which builds it from `DOCUMENT_ENCRYPTION_KEY` with no environment fallback and raises `DocumentEncryptionUnavailable` when the key is blank. The repositories for `uploaded_documents`, `critique_findings` and `similarity_matches` use it for their `*_enc` columns, and the API lifespan calls `require_document_key` so that enabling a document feature without a key stops startup. See [configuration](02-configuration.md#document-encryption).
 
-`WorkingMemoryManager` and `EpisodicMemoryManager` use `MemoryEncryption` through `memory_cipher()` and `require_memory_key()`, constructed during API lifespan startup from `MEMORY_ENCRYPTION_KEY`. When any memory tier is enabled in non-development environments, a missing or invalid `MEMORY_ENCRYPTION_KEY` raises `MemoryEncryptionUnavailable` and stops startup; an invalid key fails closed in every environment.
+`WorkingMemoryManager` and `EpisodicMemoryManager` use `MemoryEncryption`, configured during API lifespan startup via `create_memory_system()` (`src/ai_brain/memory/factory.py`), which calls `require_memory_key()` and `resolve_memory_encryption_key()`. Key resolution checks `Settings.MEMORY_ENCRYPTION_KEY`, then the `MEMORY_ENCRYPTION_KEY` environment variable, and falls back to `Settings.DOCUMENT_ENCRYPTION_KEY` when `MEMORY_ENCRYPTION_KEY` is empty, so a configured `DOCUMENT_ENCRYPTION_KEY` supplies the cipher when `MEMORY_ENCRYPTION_KEY` is unset. In default `development` (and `test`) environments, both keys default to empty and startup logs a warning while permitting unencrypted memory. When any memory tier is enabled outside `development`/`test`, a missing key raises `MemoryEncryptionUnavailable` and stops startup; an invalid Fernet key fails closed via `memory_cipher()` in every environment.
 
 ## Request limits and client address
 
@@ -157,14 +155,18 @@ All four probes are in the public-route allowlist.
 |---|---|
 | `GET /health` | `200` `{"status": "healthy", "service": "research-platform-api"}` |
 | `GET /live` | `200` `{"status": "alive"}` |
-| `GET /ready` | `200` `{"status": "ready", "service": ..., "checks": {"database": "ok", "redis": "ok", "audit_logger": "ok", "jwt_keys": "ok", "snapshot_store": "ok", "providers": "unknown", "grammar": "disabled"}}` when a `SELECT 1` on Postgres, a `PING` on Redis, a running audit-logger flush task, a loadable JWT key pair and the snapshot store each succeed within 2 seconds. Otherwise `503` with `"status": "not_ready"` and `"unavailable"` for each failed gating check. `providers` (observed breaker state) and `grammar` (`disabled` when `GRAMMAR_CHECK_URL` is blank, otherwise `ok` or `unavailable` from a bounded `/v2/languages` probe) are informational and never change the status code. |
-| `GET /ws/health` | `200` `{"status": "healthy", "websocket_stats": ..., "timestamp": ...}`. `websocket_stats` comes from the connection manager. `timestamp` is a fixed string, not the current time (see [durable runs and events](08-durable-runs-and-events.md#project-progress-websockets)). |
+| `GET /ready` | `200` `{"status": "ready", "service": ..., "checks": {"database": "ok", "redis": "ok", "audit_logger": "ok", "jwt_keys": "ok", "snapshot_store": "ok", "qdrant": "disabled", "providers": "unknown", "grammar": "disabled"}}` when a `SELECT 1` on Postgres, a `PING` on Redis, a running audit-logger flush task, a loadable JWT key pair and the snapshot store each succeed within 2 seconds. Otherwise `503` with `"status": "not_ready"` and `"unavailable"` for each failed gating check. `qdrant` (`disabled` when `SEMANTIC_MEMORY_ENABLED` is false, otherwise `ok` or `unavailable` from `/readyz` or `/healthz`), `providers` (observed breaker state) and `grammar` (`disabled` when `GRAMMAR_CHECK_URL` is blank, otherwise `ok` or `unavailable` from a bounded `/v2/languages` probe) are informational and never change the status code. |
+| `GET /ws/health` | `200` `{"status": "healthy", "websocket_stats": ..., "timestamp": ...}`. `websocket_stats` comes from the connection manager. `timestamp` is the current UTC ISO-8601 timestamp computed on each request (see [durable runs and events](08-durable-runs-and-events.md#project-progress-websockets)). |
+
+`checks.providers` comes from `observed_provider_state(app.state.gemini_service)` (`src/core/provider_readiness.py`). It returns `unconfigured` when no provider is enabled, the application `GeminiService` circuit breaker state when Gemini is configured, and `unknown` when only DeepSeek, Llama or OpenRouter are configured (none of those providers keeps a circuit breaker, and separate `GeminiService` instances built by workers, TalkHier or supervisor coordination keep their own breakers).
 
 ## Tracing
 
 > **Off by default.** With `LANGFUSE_ENABLED=true`, Langfuse tracing records MASR routing decisions as `span` observations and OpenRouter provider calls as nested `generation` observations. It also needs `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`; `LANGFUSE_HOST` is optional and defaults to Langfuse cloud.
 
-`src/core/tracing.py` builds the client lazily and every Langfuse call is guarded, so a tracing failure never reaches the caller: with tracing disabled, keys missing or the SDK failing, the context managers yield `None` and the traced code runs unchanged. The trace input is the query after `redact_pii`, cut to 500 characters, and the trace id is derived from the query id. The `lifespan` in `src/api/main.py` pre-initialises the client in a worker thread when `LANGFUSE_ENABLED` is true and, on shutdown, calls `shutdown_langfuse` with a 5 second timeout to flush pending traces and stop the export threads.
+`src/core/tracing.py` builds the client lazily. In its guarded context managers (`trace_masr_routing`, `trace_provider_call`) and lifecycle/metrics helpers (`record_provider_metrics`, `flush_langfuse`, `shutdown_langfuse`), Langfuse `Exception` failures are caught and never reach the caller: with tracing disabled, keys missing or the SDK failing, the context managers yield `None` and the traced code runs unchanged (by contrast, the per-attempt hooks `start_model_attempt` and `end_model_attempt` below catch only `_ATTEMPT_TELEMETRY_ERRORS`). The trace input is the query after `redact_pii`, cut to 500 characters, and the trace id is derived from the query id. The `lifespan` in `src/api/main.py` pre-initialises the client in a worker thread when `LANGFUSE_ENABLED` is true and, on shutdown, calls `shutdown_langfuse` with a 5 second timeout to flush pending traces and stop the export threads.
+
+`invoke_model` (`src/services/model_invocation.py`) opens two per-attempt telemetry hooks on every real provider attempt: an OpenTelemetry `chat` span via `trace_provider_span` (`src/core/otel.py`) whenever `ENABLE_TRACING=true`, and a Langfuse `model_call` generation via `start_model_attempt` and `end_model_attempt` (`src/core/tracing.py`) when `LANGFUSE_ENABLED=true` and `ModelInvocationContext.trace_parent` is set. Both record metadata and usage (never prompt, response or error text). OpenTelemetry exporter failures are isolated, while `start_model_attempt` and `end_model_attempt` catch `_ATTEMPT_TELEMETRY_ERRORS` (`httpx.HTTPError`, `OSError`, `ValueError`, `AttributeError` and `RuntimeError`) so those backend or SDK errors change no result, usage or journal write; any other exception from the Langfuse attempt hooks propagates. `DirectExecutionService._invocation_context_entry` supplies the durable journal, lease guard, fencing token and attempt reference for production research runs, and leaves `trace_parent` as `None`, so production runs emit OpenTelemetry `chat` spans when `ENABLE_TRACING=true` and emit no Langfuse `model_call` generations yet (see [model invocation and journal contract](16-model-invocation-contract.md)).
 
 `python scripts/verify_tracing.py` routes one query through `MASRouter`. With tracing disabled it checks that no client is created and exits non-zero if one is. With tracing enabled, a `None` client only prints a warning and the script still ends with `Verification PASSED` and exit status 0; only an exception raised while routing exits non-zero.
 

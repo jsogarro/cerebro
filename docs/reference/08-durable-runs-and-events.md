@@ -80,10 +80,10 @@ A failure raises `RunAdmissionError` and nothing is started. `agent_runs` is uni
 |---|---|---|
 | `run.started` | `running` | the workflow begins |
 | `run.succeeded` | `succeeded` | the plan finishes, or a fixture-mode run finishes |
-| `run.failed` | `failed` | an attempt fails after `_WORKFLOW_MAX_ATTEMPTS` (3) attempts |
+| `run.failed` | `failed` | a retryable exception exhausts `_WORKFLOW_MAX_ATTEMPTS` (3) attempts, a `PlanProviderUnavailableError` terminates the run on the first attempt without retry, or worker outcomes fail (`_fail_run_on_worker_outcomes`) without retry |
 | `run.budget_exceeded` | `failed` | a `BudgetExceededError` ends the run immediately |
 
-A failed attempt that is followed by another attempt records a `run.attempt_failed` event and no status change; the run stays `running`. A terminal attempt gets a `journaled_result` of `final_output`, `agent_results` and `errors`. On `succeeded`, the same transaction writes the final-report artifact and its claim-support rows (see [tool boundary and evidence](09-tool-boundary-and-evidence.md)).
+A retryable exception before `_WORKFLOW_MAX_ATTEMPTS` (excluding `BudgetExceededError`, `PlanProviderUnavailableError` and `asyncio.CancelledError`) writes a `run.attempt_failed` event (carrying `error` and `attempt` in its payload) with no status transition and re-raises while the run stays `running`. The terminal failure path (after the final retry, on `BudgetExceededError` or `PlanProviderUnavailableError`, or in `_fail_run_on_worker_outcomes`) transitions the run, task and attempt to `failed` (or `timed_out` for a worker-timeout attempt), sets `status_reason` to `(str(exception).strip() or "execution failed")[:500]` (or `"worker outcomes did not satisfy the plan"` for worker-outcome failures) and records `run.failed` or `run.budget_exceeded`. `RunReadService` replaces values outside its fixed public-reason set with `execution failed`, while the stored rows, SSE stream and WebSocket stream carry the recorded text. A terminal attempt gets a `journaled_result` of `final_output`, `agent_results` and `errors`. On `succeeded`, the same transaction writes the final-report artifact and its claim-support rows (see [tool boundary and evidence](09-tool-boundary-and-evidence.md)).
 
 Each lifecycle write returns a `DurableWriteOutcome`:
 
@@ -244,13 +244,13 @@ These endpoints deliver progress updates for a research project. They are separa
 
 > **Not wired.** `EventPublisher.publish_event` logs a debug line and delivers nothing. Its only caller is `RealTimeDashboard` in the experimentation package, which no other module imports.
 
-**Health.** `GET /ws/health` responds `{"status": "healthy", "websocket_stats": <get_stats()>, "timestamp": "2024-01-01T00:00:00Z"}`. The `timestamp` value is a fixed string, not the current time.
+**Health.** `GET /ws/health` responds `{"status": "healthy", "websocket_stats": <get_stats()>, "timestamp": "<UTC ISO-8601>"}`, computing the current UTC timestamp (`datetime.now(UTC).isoformat()`) on each request.
 
 **CLI streaming.** `research-cli projects progress <project-id> --stream` connects to `/ws/cli/{project_id}` through `CLIWebSocketClient` and falls back to polling when streaming fails; `--watch` polls. See [CLI and web clients](13-cli-and-web-clients.md).
 
 ## SQLite and PostgreSQL differences
 
-On SQLite the lifespan creates only the research and durable run tables (`research_projects`, `research_results`, `workflow_checkpoints`, `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_run_config_snapshots`, `agent_run_events`, `agent_run_event_outbox`), so the tool, capability, artifact, evidence and claim tables do not exist there. There are no row-level security policies and no append-only triggers; the ORM guard still blocks updates and deletes of `agent_run_events` and `agent_run_config_snapshots`. The sequence allocation, outbox claiming and streams use the same SQL. See [data model and persistence](14-data-model-and-persistence.md).
+On SQLite the lifespan creates only the subset of tables registered in `src/api/main.py` (`research_projects`, `research_results`, `workflow_checkpoints`, `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_run_config_snapshots`, `agent_run_events`, `agent_run_event_outbox`, `agent_evaluation_results`, `model_call_reservations`, `experiments`, `experiment_variants`, `experiment_assignments`, `experiment_results` and `experiment_analyses`), so the tool, capability, artifact, evidence and claim tables do not exist there. There are no row-level security policies and no append-only triggers; the ORM guard still blocks updates and deletes of `agent_run_events` and `agent_run_config_snapshots`. The sequence allocation, outbox claiming and streams use the same SQL. See [data model and persistence](14-data-model-and-persistence.md).
 
 ## Source map
 
