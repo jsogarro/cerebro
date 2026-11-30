@@ -89,9 +89,11 @@ spec:
           mountPath: /var/lib/cerebro/source_snapshots
       volumes:
       - name: tmp
-        emptyDir: {}
+        emptyDir:
+          sizeLimit: 256Mi
       - name: procedural-memory
-        emptyDir: {}
+        emptyDir:
+          sizeLimit: 64Mi
       - name: jwt-keys
         secret:
           secretName: research-platform-jwt-keys
