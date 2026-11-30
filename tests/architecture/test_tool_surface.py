@@ -14,14 +14,27 @@ the rule.
 from __future__ import annotations
 
 import ast
+import asyncio
+import functools
+import importlib
+import inspect
+import pkgutil
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
+import src.agents as agents_pkg
+from src.agents.integrations.mcp_tool_specs import build_specs
+from src.agents.tools.base_tool import AgentTool
 from src.agents.tools.registry import create_default_registry
+from src.core.acquisition.snapshots import SnapshotStore
+from src.core.tools.spec import ToolSpec
 from src.mcp import tools as mcp_tools
+from src.mcp.server import build_mcp_server
+from src.security.content_sanitizer import ContentSanitizer
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -30,11 +43,10 @@ SCAN_PATHS: tuple[Path, ...] = (
     REPO_ROOT / "src" / "core" / "tools",
     REPO_ROOT / "src" / "mcp" / "tools",
     REPO_ROOT / "src" / "agents" / "integrations",
+    REPO_ROOT / "src" / "agents" / "llm_worker_base.py",
+    REPO_ROOT / "src" / "agents" / "analytics_agents.py",
     REPO_ROOT / "src" / "mcp" / "server.py",
 )
-
-MCP_SERVER = REPO_ROOT / "src" / "mcp" / "server.py"
-MCP_TOOL_SPECS = REPO_ROOT / "src" / "agents" / "integrations" / "mcp_tool_specs.py"
 
 FORBIDDEN_MODULES: frozenset[str] = frozenset(
     {
@@ -86,7 +98,7 @@ FORBIDDEN_MODULES: frozenset[str] = frozenset(
 )
 
 FORBIDDEN_BUILTINS: frozenset[str] = frozenset(
-    {"eval", "exec", "compile", "__import__"}
+    {"eval", "exec", "compile", "__import__", "breakpoint"}
 )
 
 # Introspection that reaches builtins or modules by string, defeating a name scan.
@@ -115,6 +127,9 @@ FORBIDDEN_ANY_ATTRS: frozenset[str] = frozenset(
         "Loader",
         "UnsafeLoader",
         "FullLoader",
+        "CLoader",
+        "CUnsafeLoader",
+        "CFullLoader",
         "unsafe_load_all",
         "full_load_all",
         "load_module",
@@ -152,6 +167,20 @@ ALLOWLISTED_SITES: dict[tuple[str, str], tuple[int, str]] = {
         1,
         "Lazy export resolver imports only values from the fixed _MODULES map.",
     ),
+    (
+        "src/core/acquisition/fetch_tool.py",
+        "import socket",
+    ): (
+        1,
+        "Reads socket.SOCK_STREAM for DNS resolution inside SSRF-checked source.fetch.",
+    ),
+    (
+        "src/mcp/server.py",
+        "exc.code",
+    ): (
+        2,
+        "Reads domain exception error code string, not the stdlib code module.",
+    ),
 }
 
 EXPECTED_BUILTIN_TOOLS: frozenset[str] = frozenset(
@@ -162,14 +191,20 @@ EXPECTED_BUILTIN_TOOLS: frozenset[str] = frozenset(
     }
 )
 
-EXPECTED_MCP_MODULES: frozenset[str] = frozenset(
+EXPECTED_AGENT_TOOL_CLASSES: frozenset[str] = frozenset(
     {
-        "AcademicSearchTool",
-        "CitationTool",
-        "KnowledgeGraphTool",
-        "StatisticsTool",
+        "src.agents.tools.arithmetic_tool.ArithmeticTool",
+        "src.agents.tools.datetime_tool.DatetimeTool",
+        "src.agents.tools.unit_conversion_tool.UnitConversionTool",
     }
 )
+
+EXPECTED_MCP_MODULES: dict[str, str] = {
+    "AcademicSearchTool": "academic_search_tool",
+    "CitationTool": "citation_tool",
+    "KnowledgeGraphTool": "knowledge_graph_tool",
+    "StatisticsTool": "statistics_tool",
+}
 
 EXPECTED_MCP_SERVER_TOOLS: frozenset[str] = frozenset(
     {
@@ -180,19 +215,15 @@ EXPECTED_MCP_SERVER_TOOLS: frozenset[str] = frozenset(
     }
 )
 
-MCP_SERVER_TOOL_IMPORT_METHODS: frozenset[str] = frozenset(
-    {"mount", "add_provider", "from_fastapi", "from_openapi", "import_server"}
-)
-
-EXPECTED_BOUNDARY_TOOL_SPECS: frozenset[str] = frozenset(
+EXPECTED_BOUNDARY_TOOL_NAMES: frozenset[str] = frozenset(
     {
-        "TOOL_ACADEMIC_SEARCH",
-        "TOOL_ANALYZE_STATISTICS",
-        "TOOL_BUILD_KNOWLEDGE_GRAPH",
-        "TOOL_DATETIME_INFO",
-        "TOOL_FORMAT_CITATIONS",
-        "TOOL_SOURCE_FETCH",
-        "TOOL_UNIT_CONVERSION",
+        "datetime_info",
+        "mcp.academic_search",
+        "mcp.analyze_statistics",
+        "mcp.build_knowledge_graph",
+        "mcp.format_citations",
+        "source.fetch",
+        "unit_conversion",
     }
 )
 
@@ -230,6 +261,16 @@ def _import_symbols(node: ast.Import) -> list[str]:
     return [f"import {root}" for root in roots if root in FORBIDDEN_MODULES]
 
 
+def _guarded_import_from_symbols(module: str, names: list[str]) -> list[str]:
+    if module == "os":
+        return [f"os.{n}" for n in names if n == "*" or _is_forbidden_os_attr(n)]
+    if module == "builtins":
+        return [n for n in names if n == "*" or n in FORBIDDEN_BUILTINS]
+    if module == "sys":
+        return [f"sys.{n}" for n in names if n in {"*", "modules"}]
+    return []
+
+
 def _import_from_symbols(node: ast.ImportFrom) -> list[str]:
     if node.level != 0 or not node.module:
         return []
@@ -238,27 +279,25 @@ def _import_from_symbols(node: ast.ImportFrom) -> list[str]:
         return [f"import {root}"]
     names = [alias.name for alias in node.names]
     symbols = [n for n in names if n in FORBIDDEN_ANY_ATTRS]
-    if node.module == "os":
-        symbols += [f"os.{n}" for n in names if n == "*" or _is_forbidden_os_attr(n)]
-    elif node.module == "builtins":
-        symbols += [n for n in names if n == "*" or n in FORBIDDEN_BUILTINS]
-    elif node.module == "sys":
-        symbols += [f"sys.{n}" for n in names if n in {"*", "modules"}]
+    symbols += [
+        f"import {stripped}"
+        for n in names
+        if (stripped := n.lstrip("_")) in FORBIDDEN_MODULES
+    ]
+    symbols += _guarded_import_from_symbols(node.module, names)
     return symbols
 
 
-def _attribute_symbols(node: ast.Attribute, aliases: dict[str, str]) -> list[str]:
-    attr = node.attr
-    if attr in FORBIDDEN_ANY_ATTRS:
-        return [attr]
-    base = node.value
+def _guarded_base_module(base: ast.expr, aliases: dict[str, str]) -> str | None:
     if isinstance(base, ast.Name):
-        module = aliases.get(base.id)
-    elif isinstance(base, ast.Attribute):
+        return aliases.get(base.id)
+    if isinstance(base, ast.Attribute):
         stripped = base.attr.lstrip("_")
-        module = stripped if stripped in GUARDED_MODULES else None
-    else:
-        module = None
+        return stripped if stripped in GUARDED_MODULES else None
+    return None
+
+
+def _guarded_attr_symbols(module: str | None, attr: str) -> list[str]:
     if module is not None and attr in FORBIDDEN_GUARDED_ATTRS:
         return [attr]
     if module == "os" and _is_forbidden_os_attr(attr):
@@ -268,6 +307,26 @@ def _attribute_symbols(node: ast.Attribute, aliases: dict[str, str]) -> list[str
     if module == "sys" and attr == "modules":
         return ["sys.modules"]
     return []
+
+
+def _attribute_symbols(
+    node: ast.Attribute, aliases: dict[str, str], parent: ast.AST | None
+) -> list[str]:
+    attr = node.attr
+    if attr in FORBIDDEN_ANY_ATTRS:
+        return [attr]
+    stripped = attr.lstrip("_")
+    is_callee = isinstance(parent, ast.Call) and parent.func is node
+    if stripped in FORBIDDEN_MODULES and not is_callee:
+        return [f"attr {stripped}"]
+    is_attribute_base = isinstance(parent, ast.Attribute) and parent.value is node
+    if (
+        stripped in GUARDED_MODULES
+        and not is_attribute_base
+        and isinstance(node.ctx, ast.Load)
+    ):
+        return [f"bare {stripped}"]
+    return _guarded_attr_symbols(_guarded_base_module(node.value, aliases), attr)
 
 
 def _name_symbols(
@@ -309,7 +368,7 @@ def _scan_source(source: str, rel_path: str) -> list[Finding]:
         elif isinstance(node, ast.ImportFrom):
             symbols = _import_from_symbols(node)
         elif isinstance(node, ast.Attribute):
-            symbols = _attribute_symbols(node, aliases)
+            symbols = _attribute_symbols(node, aliases, parent)
         elif isinstance(node, ast.Name):
             symbols = _name_symbols(node, aliases, parent)
         elif isinstance(node, ast.Call):
@@ -330,37 +389,137 @@ def _scan_source(source: str, rel_path: str) -> list[Finding]:
     return [finding for _, _, finding in raw]
 
 
-def _scan_tool_surface() -> list[Finding]:
-    findings: list[Finding] = []
+def _all_subclasses(base: type[Any]) -> set[type[Any]]:
+    found: set[type[Any]] = set()
+    for subclass in base.__subclasses__():
+        found.add(subclass)
+        found.update(_all_subclasses(subclass))
+    return found
+
+
+def _concrete_agent_tools() -> list[type[AgentTool[Any]]]:
+    for _finder, module_name, _is_pkg in pkgutil.walk_packages(
+        agents_pkg.__path__, prefix=f"{agents_pkg.__name__}."
+    ):
+        importlib.import_module(module_name)
+    return sorted(
+        (
+            cls
+            for cls in _all_subclasses(AgentTool)
+            if cls.__module__.startswith("src.") and not inspect.isabstract(cls)
+        ),
+        key=lambda cls: f"{cls.__module__}.{cls.__qualname__}",
+    )
+
+
+class _StubSnapshotStore:
+    pass
+
+
+async def _stub_client() -> Any:
+    raise RuntimeError("tool surface test must not invoke tool clients")
+
+
+def _runtime_boundary_specs() -> tuple[ToolSpec, ...]:
+    return build_specs(
+        client=_stub_client,
+        sanitizer=ContentSanitizer(),
+        snapshot_store=cast(SnapshotStore, _StubSnapshotStore()),
+    )
+
+
+def _callable_source_file(fn: Any) -> Path:
+    target = fn
+    while isinstance(target, functools.partial):
+        target = target.func
+    target = inspect.unwrap(target)
+    if inspect.ismethod(target):
+        target = target.__func__
+    return _source_file(target)
+
+
+def _source_file(obj: Any) -> Path:
+    path_str = inspect.getsourcefile(obj)
+    assert path_str is not None, f"Could not resolve source file for {obj!r}"
+    return Path(path_str).resolve()
+
+
+class _StubKernel:
+    pass
+
+
+class _StubAuditLogger:
+    pass
+
+
+def _runtime_mcp_server_surface() -> tuple[
+    list[Any], list[Any], list[Any], list[Any], list[Any]
+]:
+    server = build_mcp_server(
+        kernel=cast(Any, _StubKernel()),
+        audit_logger=_StubAuditLogger(),
+    )
+
+    async def _collect() -> tuple[list[Any], list[Any], list[Any], list[Any]]:
+        return (
+            list(await server.list_tools()),
+            list(await server.list_resources()),
+            list(await server.list_resource_templates()),
+            list(await server.list_prompts()),
+        )
+
+    tools, resources, templates, prompts = asyncio.run(_collect())
+    routes = list(server._get_additional_http_routes())
+    return tools, resources, templates, prompts, routes
+
+
+def _collected_scan_files() -> list[Path]:
+    files: set[Path] = set()
     for scan_path in SCAN_PATHS:
         if scan_path.is_file():
-            py_files = [scan_path]
+            files.add(scan_path.resolve())
         else:
             assert scan_path.is_dir(), f"Missing scanned tool path: {scan_path}"
             py_files = sorted(scan_path.rglob("*.py"))
-        assert py_files, f"No Python files found under {scan_path}"
-        for path in py_files:
-            rel_path = path.relative_to(REPO_ROOT).as_posix()
-            findings.extend(_scan_source(path.read_text(encoding="utf-8"), rel_path))
+            assert py_files, f"No Python files found under {scan_path}"
+            files.update(path.resolve() for path in py_files)
+    files.update(_source_file(cls) for cls in _concrete_agent_tools())
+    files.update(
+        _callable_source_file(spec.handler) for spec in _runtime_boundary_specs()
+    )
+    mcp_tools_list, *_ = _runtime_mcp_server_surface()
+    for tool in mcp_tools_list:
+        fn = getattr(tool, "fn", None)
+        if fn is not None:
+            files.add(_callable_source_file(fn))
+    return sorted(files)
+
+
+def _scan_tool_surface() -> list[Finding]:
+    findings: list[Finding] = []
+    for path in _collected_scan_files():
+        rel_path = path.relative_to(REPO_ROOT).as_posix()
+        findings.extend(_scan_source(path.read_text(encoding="utf-8"), rel_path))
     return findings
 
 
 def _evaluate_findings(
     findings: list[Finding],
+    allowlist: dict[tuple[str, str], tuple[int, str]] = ALLOWLISTED_SITES,
 ) -> tuple[list[Finding], list[str]]:
     counts: Counter[tuple[str, str]] = Counter()
     disallowed: list[Finding] = []
     for finding in findings:
         key = (finding.rel_path, finding.source)
         counts[key] += 1
-        allowed = ALLOWLISTED_SITES.get(key)
+        allowed = allowlist.get(key)
         if allowed is None or counts[key] > allowed[0]:
             disallowed.append(finding)
 
     stale = [
         f"{rel_path} {source}: expected {expected_count} allowlisted site(s), "
         f"found {counts[(rel_path, source)]}"
-        for (rel_path, source), (expected_count, _reason) in ALLOWLISTED_SITES.items()
+        for (rel_path, source), (expected_count, _reason) in allowlist.items()
         if counts[(rel_path, source)] < expected_count
     ]
     return disallowed, stale
@@ -379,6 +538,13 @@ def test_tool_surface_has_no_forbidden_imports_or_execution_calls() -> None:
     )
 
 
+def test_agent_tool_subclasses_match_snapshot() -> None:
+    classes = {
+        f"{cls.__module__}.{cls.__qualname__}" for cls in _concrete_agent_tools()
+    }
+    assert classes == EXPECTED_AGENT_TOOL_CLASSES
+
+
 def test_builtin_tool_names_match_snapshot() -> None:
     registry = create_default_registry()
     registered = {tool["name"] for tool in registry.list_tools()}
@@ -386,141 +552,31 @@ def test_builtin_tool_names_match_snapshot() -> None:
 
 
 def test_mcp_tool_modules_match_snapshot() -> None:
-    assert set(mcp_tools._MODULES) == EXPECTED_MCP_MODULES
-
-
-def _decorated_tool_names(tree: ast.AST) -> tuple[set[str], set[ast.AST]]:
-    decorator_nodes: set[ast.AST] = set()
-    registered: set[str] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-            continue
-        for decorator in node.decorator_list:
-            decorator_nodes.add(decorator)
-            callee = decorator.func if isinstance(decorator, ast.Call) else decorator
-            if isinstance(callee, ast.Attribute) and callee.attr == "tool":
-                registered.add(node.name)
-    return registered, decorator_nodes
-
-
-def _is_fastmcp_call(call: ast.Call) -> bool:
-    func = call.func
-    return (isinstance(func, ast.Name) and func.id == "FastMCP") or (
-        isinstance(func, ast.Attribute) and func.attr == "FastMCP"
-    )
-
-
-def _imperative_tool_name(call: ast.Call) -> str | None:
-    func = call.func
-    if not isinstance(func, ast.Attribute):
-        return None
-    if func.attr in {"add_tool", "tool"}:
-        arg0 = call.args[0] if call.args else None
-        return arg0.id if isinstance(arg0, ast.Name) else "<call>"
-    if func.attr in MCP_SERVER_TOOL_IMPORT_METHODS:
-        return f"<{func.attr}>"
-    return None
-
-
-def _extract_mcp_server_tools(source: str) -> tuple[set[str], int]:
-    tree = ast.parse(source)
-    registered, decorator_nodes = _decorated_tool_names(tree)
-    fastmcp_calls = 0
-
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        if _is_fastmcp_call(node):
-            fastmcp_calls += 1
-        if node not in decorator_nodes:
-            tool_name = _imperative_tool_name(node)
-            if tool_name is not None:
-                registered.add(tool_name)
-
-    return registered, fastmcp_calls
+    assert mcp_tools._MODULES == EXPECTED_MCP_MODULES
+    for class_name, module_name in EXPECTED_MCP_MODULES.items():
+        resolved = getattr(mcp_tools, class_name)
+        assert resolved.__name__ == class_name
+        assert resolved.__module__ == f"src.mcp.tools.{module_name}"
+    missing = "not_a_tool"
+    with pytest.raises(AttributeError):
+        getattr(mcp_tools, missing)
 
 
 def test_mcp_server_tool_names_match_snapshot() -> None:
-    registered, fastmcp_calls = _extract_mcp_server_tools(
-        MCP_SERVER.read_text(encoding="utf-8")
-    )
-    assert fastmcp_calls == 1
-    assert registered == EXPECTED_MCP_SERVER_TOOLS
-
-
-@pytest.mark.parametrize(
-    ("snippet", "expected_tools"),
-    [
-        ("@server.tool()\ndef f():\n    pass\n", {"f"}),
-        ("@app.tool\nasync def f():\n    pass\n", {"f"}),
-        ("x.add_tool(f)\n", {"f"}),
-        ("mcp.tool()(f)\n", {"<call>"}),
-        ("mcp.mount(sub)\n", {"<mount>"}),
-        ("mcp.add_provider(p)\n", {"<add_provider>"}),
-        ("FastMCP.from_fastapi(app)\n", {"<from_fastapi>"}),
-        ("FastMCP.from_openapi(spec)\n", {"<from_openapi>"}),
-        ("mcp.import_server(other)\n", {"<import_server>"}),
-    ],
-)
-def test_mcp_server_tool_extractor_catches_registration_forms(
-    snippet: str, expected_tools: set[str]
-) -> None:
-    tools, _ = _extract_mcp_server_tools(snippet)
-    assert tools == expected_tools
-
-
-def test_mcp_server_tool_extractor_counts_fastmcp_instances() -> None:
-    _, count = _extract_mcp_server_tools('a = FastMCP("a")\nb = FastMCP("b")\n')
-    assert count == 2
-
-
-def _extract_tool_spec_names(source: str) -> list[str]:
-    tree = ast.parse(source)
-    names: list[str] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        name_kw = next(
-            (kw.value for kw in node.keywords if kw.arg == "name"),
-            None,
-        )
-        if name_kw is not None:
-            names.append(ast.unparse(name_kw))
-            continue
-        func = node.func
-        is_tool_spec = (isinstance(func, ast.Name) and func.id == "ToolSpec") or (
-            isinstance(func, ast.Attribute) and func.attr == "ToolSpec"
-        )
-        if not is_tool_spec:
-            continue
-        names.append(ast.unparse(node.args[0]) if node.args else "<call>")
-    return names
+    tools, resources, templates, prompts, routes = _runtime_mcp_server_surface()
+    tool_names = [tool.name for tool in tools]
+    assert len(tool_names) == len(EXPECTED_MCP_SERVER_TOOLS)
+    assert set(tool_names) == EXPECTED_MCP_SERVER_TOOLS
+    assert resources == []
+    assert templates == []
+    assert prompts == []
+    assert routes == []
 
 
 def test_boundary_tool_specs_match_snapshot() -> None:
-    names = _extract_tool_spec_names(MCP_TOOL_SPECS.read_text(encoding="utf-8"))
-    assert len(names) == len(EXPECTED_BOUNDARY_TOOL_SPECS)
-    assert set(names) == EXPECTED_BOUNDARY_TOOL_SPECS
-
-
-@pytest.mark.parametrize(
-    ("snippet", "expected"),
-    [
-        ("ToolSpec(name=TOOL_X, version='1')", ["TOOL_X"]),
-        ("mod.ToolSpec(name='extra')", ["'extra'"]),
-        ("ToolSpec('pos', '1')", ["'pos'"]),
-        ("ToolSpec(**kw)", ["<call>"]),
-        (
-            "hardened_source_fetch_tool(store=s, name=TOOL_SOURCE_FETCH)",
-            ["TOOL_SOURCE_FETCH"],
-        ),
-        ("snapshot_fetch_tool(store=s, name=TOOL_EXTRA)", ["TOOL_EXTRA"]),
-    ],
-)
-def test_tool_spec_extractor_catches_name_forms(
-    snippet: str, expected: list[str]
-) -> None:
-    assert _extract_tool_spec_names(snippet) == expected
+    names = [spec.name for spec in _runtime_boundary_specs()]
+    assert len(names) == len(EXPECTED_BOUNDARY_TOOL_NAMES)
+    assert set(names) == EXPECTED_BOUNDARY_TOOL_NAMES
 
 
 @pytest.mark.parametrize(
@@ -555,8 +611,11 @@ def test_tool_spec_extractor_catches_name_forms(
         ("import runpy", "import runpy"),
         ("import posix", "import posix"),
         ("from os import system", "os.system"),
+        ("from os import *", "os.*"),
         ("from builtins import compile as c", "compile"),
+        ("from builtins import *", "*"),
         ("from sys import modules", "sys.modules"),
+        ("from sys import *", "sys.*"),
         ("import os as _os\n_os.system('id')", "os.system"),
         ("from shutil import os as o\no.system('id')", "os.system"),
         ("from posixpath import os as o\no.system('id')", "os.system"),
@@ -610,14 +669,56 @@ def test_tool_spec_extractor_catches_name_forms(
         ("yaml.load(s, Loader=yaml.Loader)", "Loader"),
         ("yaml.load(s, Loader=yaml.UnsafeLoader)", "UnsafeLoader"),
         ("yaml.load(s, Loader=yaml.FullLoader)", "FullLoader"),
+        ("yaml.load(s, Loader=yaml.CLoader)", "CLoader"),
+        ("yaml.load(s, Loader=yaml.CUnsafeLoader)", "CUnsafeLoader"),
+        ("yaml.load(s, Loader=yaml.CFullLoader)", "CFullLoader"),
         ("yaml.unsafe_load_all(s)", "unsafe_load_all"),
         ("yaml.full_load_all(s)", "full_load_all"),
         ("loader.load_module('m')", "load_module"),
+        ("asyncio.subprocess.subprocess.run(['id'])", "attr subprocess"),
+        ("from asyncio.base_subprocess import subprocess", "import subprocess"),
+        ("from logging.handlers import pickle", "import pickle"),
+        ("o = shutil.os\no.system('id')", "bare os"),
+        ("breakpoint()", "breakpoint"),
     ],
 )
 def test_scanner_flags_execution_primitive(snippet: str, symbol: str) -> None:
     symbols = [f.symbol for f in _scan_source(snippet, "src/agents/tools/x.py")]
     assert symbol in symbols
+
+
+@pytest.mark.parametrize("module", sorted(FORBIDDEN_MODULES))
+def test_scanner_flags_every_forbidden_module(module: str) -> None:
+    symbols = [
+        f.symbol for f in _scan_source(f"import {module}\n", "src/agents/tools/x.py")
+    ]
+    assert f"import {module}" in symbols
+
+
+@pytest.mark.parametrize("attr", sorted(FORBIDDEN_OS_EXACT))
+def test_scanner_flags_every_forbidden_os_attr(attr: str) -> None:
+    symbols = [
+        f.symbol for f in _scan_source(f"os.{attr}()\n", "src/agents/tools/x.py")
+    ]
+    assert f"os.{attr}" in symbols
+
+
+@pytest.mark.parametrize("name", sorted(FORBIDDEN_BUILTINS))
+def test_scanner_flags_every_forbidden_builtin(name: str) -> None:
+    symbols = [f.symbol for f in _scan_source(f"{name}()\n", "src/agents/tools/x.py")]
+    assert name in symbols
+
+
+@pytest.mark.parametrize("name", sorted(FORBIDDEN_NAMES))
+def test_scanner_flags_every_forbidden_name(name: str) -> None:
+    symbols = [f.symbol for f in _scan_source(f"{name}()\n", "src/agents/tools/x.py")]
+    assert name in symbols
+
+
+@pytest.mark.parametrize("attr", sorted(FORBIDDEN_ANY_ATTRS))
+def test_scanner_flags_every_forbidden_any_attr(attr: str) -> None:
+    symbols = [f.symbol for f in _scan_source(f"x.{attr}\n", "src/agents/tools/x.py")]
+    assert attr in symbols
 
 
 def test_scanner_ignores_benign_lookalikes() -> None:
@@ -635,6 +736,7 @@ def ok(tool, task, cursor, text):
     os.environ.get("HOME")
     yaml.safe_load(text)
     yaml.load(text, Loader=yaml.SafeLoader)
+    yaml.load(text, Loader=yaml.CSafeLoader)
 """
     assert _scan_source(sample, "src/agents/tools/x.py") == []
 
@@ -644,16 +746,28 @@ VETTED_IMPORT = "__import__(f'src.mcp.tools.{module_name}', fromlist=[name])"
 
 def test_allowlist_rejects_a_second_vetted_call() -> None:
     source = f"a = {VETTED_IMPORT}\nb = {VETTED_IMPORT}\n"
+    init_allowlist = {
+        k: v
+        for k, v in ALLOWLISTED_SITES.items()
+        if k[0] == "src/mcp/tools/__init__.py"
+    }
     disallowed, stale = _evaluate_findings(
-        _scan_source(source, "src/mcp/tools/__init__.py")
+        _scan_source(source, "src/mcp/tools/__init__.py"),
+        allowlist=init_allowlist,
     )
     assert [f.lineno for f in disallowed] == [2]
     assert stale == []
 
 
 def test_allowlist_rejects_a_changed_vetted_call() -> None:
+    init_allowlist = {
+        k: v
+        for k, v in ALLOWLISTED_SITES.items()
+        if k[0] == "src/mcp/tools/__init__.py"
+    }
     disallowed, stale = _evaluate_findings(
-        _scan_source("a = __import__(name)\n", "src/mcp/tools/__init__.py")
+        _scan_source("a = __import__(name)\n", "src/mcp/tools/__init__.py"),
+        allowlist=init_allowlist,
     )
     assert [f.symbol for f in disallowed] == ["__import__"]
     assert len(stale) == 1
