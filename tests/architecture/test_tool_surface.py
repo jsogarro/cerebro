@@ -97,6 +97,48 @@ FORBIDDEN_MODULES: frozenset[str] = frozenset(
     }
 )
 
+# Unambiguous module names flagged when reached as an attribute on another
+# object (e.g. asyncio.subprocess.subprocess.run); generic words like code, sh,
+# nt, trace, profile, invoke, fabric, docker, and imp stay import-only.
+FORBIDDEN_MODULE_ATTRS: frozenset[str] = frozenset(
+    {
+        "subprocess",
+        "_posixsubprocess",
+        "pickle",
+        "_pickle",
+        "marshal",
+        "shelve",
+        "dill",
+        "cloudpickle",
+        "joblib",
+        "ctypes",
+        "_ctypes",
+        "socket",
+        "_socket",
+        "importlib",
+        "runpy",
+        "codeop",
+        "multiprocessing",
+        "posix",
+        "pty",
+        "pexpect",
+        "webbrowser",
+        "timeit",
+        "cProfile",
+        "pdb",
+        "pkgutil",
+        "zipimport",
+        "pydoc",
+        "venv",
+        "ensurepip",
+        "cffi",
+        "plumbum",
+        "paramiko",
+        "asyncssh",
+        "ptyprocess",
+    }
+)
+
 FORBIDDEN_BUILTINS: frozenset[str] = frozenset(
     {"eval", "exec", "compile", "__import__", "breakpoint"}
 )
@@ -173,13 +215,6 @@ ALLOWLISTED_SITES: dict[tuple[str, str], tuple[int, str]] = {
     ): (
         1,
         "Reads socket.SOCK_STREAM for DNS resolution inside SSRF-checked source.fetch.",
-    ),
-    (
-        "src/mcp/server.py",
-        "exc.code",
-    ): (
-        2,
-        "Reads domain exception error code string, not the stdlib code module.",
     ),
 }
 
@@ -279,11 +314,11 @@ def _import_from_symbols(node: ast.ImportFrom) -> list[str]:
         return [f"import {root}"]
     names = [alias.name for alias in node.names]
     symbols = [n for n in names if n in FORBIDDEN_ANY_ATTRS]
-    symbols += [
-        f"import {stripped}"
-        for n in names
-        if (stripped := n.lstrip("_")) in FORBIDDEN_MODULES
-    ]
+    for n in names:
+        if n in FORBIDDEN_MODULES:
+            symbols.append(f"import {n}")
+        elif (stripped := n.lstrip("_")) in FORBIDDEN_MODULES:
+            symbols.append(f"import {stripped}")
     symbols += _guarded_import_from_symbols(node.module, names)
     return symbols
 
@@ -316,8 +351,9 @@ def _attribute_symbols(
     if attr in FORBIDDEN_ANY_ATTRS:
         return [attr]
     stripped = attr.lstrip("_")
-    is_callee = isinstance(parent, ast.Call) and parent.func is node
-    if stripped in FORBIDDEN_MODULES and not is_callee:
+    if attr in FORBIDDEN_MODULE_ATTRS:
+        return [f"attr {attr}"]
+    if stripped in FORBIDDEN_MODULE_ATTRS:
         return [f"attr {stripped}"]
     is_attribute_base = isinstance(parent, ast.Attribute) and parent.value is node
     if (
@@ -721,13 +757,21 @@ def test_scanner_flags_every_forbidden_any_attr(attr: str) -> None:
     assert attr in symbols
 
 
+@pytest.mark.parametrize("module", sorted(FORBIDDEN_MODULE_ATTRS))
+def test_scanner_flags_every_forbidden_module_attr(module: str) -> None:
+    symbols = [
+        f.symbol for f in _scan_source(f"x.{module}.run()\n", "src/agents/tools/x.py")
+    ]
+    assert f"attr {module}" in symbols
+
+
 def test_scanner_ignores_benign_lookalikes() -> None:
     sample = """
 import re
 import platform
 import yaml
 
-def ok(tool, task, cursor, text):
+def ok(tool, task, cursor, text, exc, result, obj):
     re.compile("abc")
     tool.execute()
     cursor.execute("select 1")
@@ -737,6 +781,9 @@ def ok(tool, task, cursor, text):
     yaml.safe_load(text)
     yaml.load(text, Loader=yaml.SafeLoader)
     yaml.load(text, Loader=yaml.CSafeLoader)
+    exc.code
+    result.sh
+    obj.trace
 """
     assert _scan_source(sample, "src/agents/tools/x.py") == []
 
