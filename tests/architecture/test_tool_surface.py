@@ -100,44 +100,18 @@ FORBIDDEN_MODULES: frozenset[str] = frozenset(
 # Unambiguous module names flagged when reached as an attribute on another
 # object (e.g. asyncio.subprocess.subprocess.run); generic words like code, sh,
 # nt, trace, profile, invoke, fabric, docker, and imp stay import-only.
-FORBIDDEN_MODULE_ATTRS: frozenset[str] = frozenset(
-    {
-        "subprocess",
-        "_posixsubprocess",
-        "pickle",
-        "_pickle",
-        "marshal",
-        "shelve",
-        "dill",
-        "cloudpickle",
-        "joblib",
-        "ctypes",
-        "_ctypes",
-        "socket",
-        "_socket",
-        "importlib",
-        "runpy",
-        "codeop",
-        "multiprocessing",
-        "posix",
-        "pty",
-        "pexpect",
-        "webbrowser",
-        "timeit",
-        "cProfile",
-        "pdb",
-        "pkgutil",
-        "zipimport",
-        "pydoc",
-        "venv",
-        "ensurepip",
-        "cffi",
-        "plumbum",
-        "paramiko",
-        "asyncssh",
-        "ptyprocess",
-    }
-)
+FORBIDDEN_MODULE_ATTRS: frozenset[str] = FORBIDDEN_MODULES - {
+    "code",
+    "sh",
+    "nt",
+    "trace",
+    "profile",
+    "invoke",
+    "fabric",
+    "docker",
+    "imp",
+    "_imp",
+}
 
 FORBIDDEN_BUILTINS: frozenset[str] = frozenset(
     {"eval", "exec", "compile", "__import__", "breakpoint"}
@@ -307,13 +281,14 @@ def _guarded_import_from_symbols(module: str, names: list[str]) -> list[str]:
 
 
 def _import_from_symbols(node: ast.ImportFrom) -> list[str]:
+    names = [alias.name for alias in node.names]
+    symbols = ["import *"] if "*" in names else []
     if node.level != 0 or not node.module:
-        return []
+        return symbols
     root = node.module.split(".")[0]
     if root in FORBIDDEN_MODULES:
-        return [f"import {root}"]
-    names = [alias.name for alias in node.names]
-    symbols = [n for n in names if n in FORBIDDEN_ANY_ATTRS]
+        return [*symbols, f"import {root}"]
+    symbols += [n for n in names if n in FORBIDDEN_ANY_ATTRS]
     for n in names:
         if n in FORBIDDEN_MODULES:
             symbols.append(f"import {n}")
@@ -344,6 +319,10 @@ def _guarded_attr_symbols(module: str | None, attr: str) -> list[str]:
     return []
 
 
+def _is_attr_base(node: ast.AST, parent: ast.AST | None) -> bool:
+    return isinstance(parent, ast.Attribute) and parent.value is node
+
+
 def _attribute_symbols(
     node: ast.Attribute, aliases: dict[str, str], parent: ast.AST | None
 ) -> list[str]:
@@ -355,10 +334,9 @@ def _attribute_symbols(
         return [f"attr {attr}"]
     if stripped in FORBIDDEN_MODULE_ATTRS:
         return [f"attr {stripped}"]
-    is_attribute_base = isinstance(parent, ast.Attribute) and parent.value is node
     if (
         stripped in GUARDED_MODULES
-        and not is_attribute_base
+        and not _is_attr_base(node, parent)
         and isinstance(node.ctx, ast.Load)
     ):
         return [f"bare {stripped}"]
@@ -371,8 +349,7 @@ def _name_symbols(
     if node.id in FORBIDDEN_BUILTINS or node.id in FORBIDDEN_NAMES:
         return [node.id]
     module = aliases.get(node.id)
-    is_attribute_base = isinstance(parent, ast.Attribute) and parent.value is node
-    if module and not is_attribute_base and isinstance(node.ctx, ast.Load):
+    if module and not _is_attr_base(node, parent) and isinstance(node.ctx, ast.Load):
         return [f"bare {module}"]
     return []
 
@@ -448,10 +425,6 @@ def _concrete_agent_tools() -> list[type[AgentTool[Any]]]:
     )
 
 
-class _StubSnapshotStore:
-    pass
-
-
 async def _stub_client() -> Any:
     raise RuntimeError("tool surface test must not invoke tool clients")
 
@@ -460,7 +433,7 @@ def _runtime_boundary_specs() -> tuple[ToolSpec, ...]:
     return build_specs(
         client=_stub_client,
         sanitizer=ContentSanitizer(),
-        snapshot_store=cast(SnapshotStore, _StubSnapshotStore()),
+        snapshot_store=cast(SnapshotStore, object()),
     )
 
 
@@ -480,32 +453,31 @@ def _source_file(obj: Any) -> Path:
     return Path(path_str).resolve()
 
 
-class _StubKernel:
-    pass
-
-
-class _StubAuditLogger:
-    pass
-
-
+@functools.cache
 def _runtime_mcp_server_surface() -> tuple[
-    list[Any], list[Any], list[Any], list[Any], list[Any]
+    tuple[Any, ...],
+    tuple[Any, ...],
+    tuple[Any, ...],
+    tuple[Any, ...],
+    tuple[Any, ...],
 ]:
     server = build_mcp_server(
-        kernel=cast(Any, _StubKernel()),
-        audit_logger=_StubAuditLogger(),
+        kernel=cast(Any, object()),
+        audit_logger=cast(Any, object()),
     )
 
-    async def _collect() -> tuple[list[Any], list[Any], list[Any], list[Any]]:
+    async def _collect() -> tuple[
+        tuple[Any, ...], tuple[Any, ...], tuple[Any, ...], tuple[Any, ...]
+    ]:
         return (
-            list(await server.list_tools()),
-            list(await server.list_resources()),
-            list(await server.list_resource_templates()),
-            list(await server.list_prompts()),
+            tuple(await server.list_tools()),
+            tuple(await server.list_resources()),
+            tuple(await server.list_resource_templates()),
+            tuple(await server.list_prompts()),
         )
 
     tools, resources, templates, prompts = asyncio.run(_collect())
-    routes = list(server._get_additional_http_routes())
+    routes = tuple(server._get_additional_http_routes())
     return tools, resources, templates, prompts, routes
 
 
@@ -593,9 +565,8 @@ def test_mcp_tool_modules_match_snapshot() -> None:
         resolved = getattr(mcp_tools, class_name)
         assert resolved.__name__ == class_name
         assert resolved.__module__ == f"src.mcp.tools.{module_name}"
-    missing = "not_a_tool"
     with pytest.raises(AttributeError):
-        getattr(mcp_tools, missing)
+        _ = mcp_tools.not_a_tool
 
 
 def test_mcp_server_tool_names_match_snapshot() -> None:
@@ -603,10 +574,10 @@ def test_mcp_server_tool_names_match_snapshot() -> None:
     tool_names = [tool.name for tool in tools]
     assert len(tool_names) == len(EXPECTED_MCP_SERVER_TOOLS)
     assert set(tool_names) == EXPECTED_MCP_SERVER_TOOLS
-    assert resources == []
-    assert templates == []
-    assert prompts == []
-    assert routes == []
+    assert resources == ()
+    assert templates == ()
+    assert prompts == ()
+    assert routes == ()
 
 
 def test_boundary_tool_specs_match_snapshot() -> None:
@@ -648,6 +619,9 @@ def test_boundary_tool_specs_match_snapshot() -> None:
         ("import posix", "import posix"),
         ("from os import system", "os.system"),
         ("from os import *", "os.*"),
+        ("from asyncio import *\ncreate_subprocess_shell('id')", "import *"),
+        ("from concurrent.futures import *\nProcessPoolExecutor()", "import *"),
+        ("from .helper import *", "import *"),
         ("from builtins import compile as c", "compile"),
         ("from builtins import *", "*"),
         ("from sys import modules", "sys.modules"),
@@ -789,32 +763,25 @@ def ok(tool, task, cursor, text, exc, result, obj):
 
 
 VETTED_IMPORT = "__import__(f'src.mcp.tools.{module_name}', fromlist=[name])"
+INIT_ALLOWLIST = {
+    k: v for k, v in ALLOWLISTED_SITES.items() if k[0] == "src/mcp/tools/__init__.py"
+}
 
 
 def test_allowlist_rejects_a_second_vetted_call() -> None:
     source = f"a = {VETTED_IMPORT}\nb = {VETTED_IMPORT}\n"
-    init_allowlist = {
-        k: v
-        for k, v in ALLOWLISTED_SITES.items()
-        if k[0] == "src/mcp/tools/__init__.py"
-    }
     disallowed, stale = _evaluate_findings(
         _scan_source(source, "src/mcp/tools/__init__.py"),
-        allowlist=init_allowlist,
+        allowlist=INIT_ALLOWLIST,
     )
     assert [f.lineno for f in disallowed] == [2]
     assert stale == []
 
 
 def test_allowlist_rejects_a_changed_vetted_call() -> None:
-    init_allowlist = {
-        k: v
-        for k, v in ALLOWLISTED_SITES.items()
-        if k[0] == "src/mcp/tools/__init__.py"
-    }
     disallowed, stale = _evaluate_findings(
         _scan_source("a = __import__(name)\n", "src/mcp/tools/__init__.py"),
-        allowlist=init_allowlist,
+        allowlist=INIT_ALLOWLIST,
     )
     assert [f.symbol for f in disallowed] == ["__import__"]
     assert len(stale) == 1
