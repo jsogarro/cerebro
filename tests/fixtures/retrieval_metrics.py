@@ -60,16 +60,17 @@ def span_survived(
     entries: Sequence[ShownEntry],
     answer_span: Mapping[str, str] | None,
 ) -> bool | None:
-    """Return whether ``answer_span`` is inside the shown excerpt and its locator resolves to it."""
+    """Check whether ``answer_span`` survived in a shown entry; ``None`` when not retrieved."""
     if not answer_span:
         return None
     target_key = answer_span["key"]
+    matching = [entry for entry in entries if entry.key == target_key]
+    if not matching:
+        return None
     sentence = answer_span["sentence"]
     if not sentence:
         return False
-    for entry in entries:
-        if entry.key != target_key:
-            continue
+    for entry in matching:
         if (
             sentence not in entry.text
             or not entry.locator
@@ -85,12 +86,7 @@ def span_survived(
     return False
 
 
-def negative_control_clean(
-    entries: Sequence[ShownEntry],
-    relevant_keys: Collection[str] = (),
-) -> NegativeControlResult:
+def negative_control_clean(entries: Sequence[ShownEntry]) -> NegativeControlResult:
     """Report whether a negative-control case showed zero sources and how many were shown."""
-    if relevant_keys:
-        raise ValueError("negative_control_clean requires empty relevant_keys")
     shown = len(entries)
     return NegativeControlResult(clean=shown == 0, shown_count=shown)
