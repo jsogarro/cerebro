@@ -9,16 +9,44 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
-from src.core.acquisition.search_result import select_bounded_sources, source_text
+from src.core.acquisition.search_result import (
+    PromptSourceEntry,
+    select_bounded_sources,
+    source_text,
+)
 from tests.fixtures.retrieval_metrics import (
+    Origin,
     ShownEntry,
     mrr,
     negative_control_clean,
     recall_at_k,
     span_survived,
 )
+
+__all__ = [
+    "DEFAULT_MIN_HUMAN_CASES",
+    "GOLD_FIXTURE_PATH",
+    "PRIVATE_FIXTURE_ENV",
+    "REQUIRED_SLICES",
+    "ArmFn",
+    "ArmSummary",
+    "CaseEvaluation",
+    "Cohort",
+    "FixtureReport",
+    "ShownEntry",
+    "SliceSummary",
+    "assert_ratchet_floor",
+    "evaluate_arms",
+    "evaluate_case",
+    "evaluate_fixture_report",
+    "format_slice_table",
+    "load_fixture",
+    "resolve_private_fixture_path",
+    "select_bounded_arm",
+    "summarize_case_evaluations",
+]
 
 GOLD_FIXTURE_PATH = Path(__file__).resolve().parent / "retrieval_gold_v1.json"
 PRIVATE_FIXTURE_ENV = "CEREBRO_RETRIEVAL_GOLD_PRIVATE_PATH"
@@ -32,7 +60,20 @@ REQUIRED_SLICES = (
 )
 DEFAULT_MIN_HUMAN_CASES = 50
 Cohort = Literal["human", "authored"]
-ArmFn = Callable[[Mapping[str, Any]], list[ShownEntry]]
+ArmFn = Callable[[Mapping[str, Any]], Sequence[ShownEntry]]
+_VALID_ORIGINS: frozenset[str] = frozenset(get_args(Origin))
+_REQUIRED_CASE_FIELDS = (
+    "id",
+    "slice",
+    "label_source",
+    "query",
+    "year_start",
+    "year_end",
+    "evidence_budget_tokens",
+    "max_prompt_sources",
+    "sources",
+    "relevant_keys",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +114,12 @@ class ArmSummary:
     mean_span_total_count: int
 
 
+@dataclass(frozen=True, slots=True)
+class FixtureReport:
+    table: str
+    cohorts: dict[Cohort, dict[str, ArmSummary]]
+
+
 def load_fixture(path: Path = GOLD_FIXTURE_PATH) -> dict[str, Any]:
     return dict(json.loads(path.read_text(encoding="utf-8")))
 
@@ -89,6 +136,25 @@ def _as_float(value: bool | float | None) -> float | None:
 def _mean_defined(values: Sequence[float | None]) -> float | None:
     defined = [v for v in values if v is not None]
     return sum(defined) / len(defined) if defined else None
+
+
+def _prompt_entry_source(
+    eligible_sources: Sequence[Mapping[str, Any]],
+    entry: PromptSourceEntry,
+) -> Mapping[str, Any]:
+    idx = entry.relevance_rank - 1
+    if not (0 <= idx < len(eligible_sources)):
+        raise ValueError(
+            f"prompt entry ref {entry.ref!r} has out-of-range relevance_rank "
+            f"{entry.relevance_rank} (eligible_sources={len(eligible_sources)})"
+        )
+    src = eligible_sources[idx]
+    if src.get("ref") != entry.ref:
+        raise ValueError(
+            f"prompt entry ref mismatch at rank {entry.relevance_rank}: "
+            f"entry.ref={entry.ref!r} != eligible_sources[{idx}]['ref']={src.get('ref')!r}"
+        )
+    return src
 
 
 def select_bounded_arm(
@@ -115,12 +181,18 @@ def select_bounded_arm(
             snapshot_bytes=source_text(src).encode("utf-8"),
         )
         for entry in result.prompt_entries
-        for src in (result.eligible_sources[entry.relevance_rank - 1],)
+        for src in (_prompt_entry_source(result.eligible_sources, entry),)
     ]
 
 
 def evaluate_case(case: Mapping[str, Any], arm: ArmFn) -> CaseEvaluation:
     shown = arm(case)
+    for entry in shown:
+        if entry.origin not in _VALID_ORIGINS:
+            raise ValueError(
+                f"{case['id']}: invalid ShownEntry.origin {entry.origin!r}; "
+                f"expected one of {sorted(_VALID_ORIGINS)}"
+            )
     shown_items = tuple((entry.key, entry.origin) for entry in shown)
     keys = [key for key, _ in shown_items]
     relevant_keys = case["relevant_keys"]
@@ -197,6 +269,8 @@ def evaluate_arms(
     arms: Mapping[str, ArmFn],
 ) -> dict[str, ArmSummary]:
     """Run one or more named arms over ``cases`` and aggregate per-slice metrics."""
+    if not arms:
+        raise ValueError("arms must not be empty")
     return {
         arm_name: summarize_case_evaluations(
             arm_name, tuple(evaluate_case(case, arm_fn) for case in cases)
@@ -227,13 +301,10 @@ def _fmt_neg_shown(
 def _table_banner(
     human_count: int,
     *,
+    cohort: Cohort,
     min_human_cases: int = DEFAULT_MIN_HUMAN_CASES,
-    cohort: Cohort | None = None,
 ) -> str:
-    resolved: Cohort = (
-        ("human" if human_count > 0 else "authored") if cohort is None else cohort
-    )
-    if resolved == "authored":
+    if cohort == "authored":
         return (
             "Retrieval Gold Set — authored regression anchors "
             f"(0 human-labelled recall-defined cases; >={min_human_cases} required before quoting recall)"
@@ -255,10 +326,12 @@ def format_slice_table(
     summaries: Mapping[str, ArmSummary],
     *,
     human_count: int,
+    cohort: Cohort,
     min_human_cases: int = DEFAULT_MIN_HUMAN_CASES,
-    cohort: Cohort | None = None,
 ) -> str:
     """Format a single- or multi-arm per-slice comparison table for ``pytest -s`` output."""
+    if not summaries:
+        raise ValueError("summaries must not be empty")
     arm_names = list(summaries)
     first = summaries[arm_names[0]]
     slice_names = list(first.by_slice)
@@ -323,7 +396,7 @@ def format_slice_table(
 
     sep = "-" * len(_fmt_row(headers))
     lines = [
-        _table_banner(human_count, min_human_cases=min_human_cases, cohort=cohort),
+        _table_banner(human_count, cohort=cohort, min_human_cases=min_human_cases),
         _fmt_row(headers),
         sep,
         *(_fmt_row(r) for r in rows),
@@ -403,27 +476,89 @@ def assert_ratchet_floor(
             )
 
 
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_case_fields(cid: str, case: Mapping[str, Any]) -> None:
+    if case["label_source"] not in {"authored", "human"}:
+        raise ValueError(f"{cid}: invalid label_source {case['label_source']!r}")
+    if not isinstance(case["query"], str) or not case["query"].strip():
+        raise ValueError(f"{cid}: query must be a non-empty string")
+    year_start, year_end = case["year_start"], case["year_end"]
+    if year_start is not None and not _is_int(year_start):
+        raise ValueError(f"{cid}: year_start must be an integer or None")
+    if year_end is not None and not _is_int(year_end):
+        raise ValueError(f"{cid}: year_end must be an integer or None")
+    if year_start is not None and year_end is not None and year_start > year_end:
+        raise ValueError(f"{cid}: year_start ({year_start}) > year_end ({year_end})")
+    for pos_field in ("evidence_budget_tokens", "max_prompt_sources"):
+        val = case[pos_field]
+        if not _is_int(val) or val <= 0:
+            raise ValueError(f"{cid}: {pos_field} must be a positive integer")
+
+
+def _validate_answer_span(
+    cid: str,
+    span: Any,
+    relevant_keys: Sequence[str],
+    sources: Sequence[Mapping[str, Any]],
+) -> None:
+    if not isinstance(span, Mapping) or "key" not in span or "sentence" not in span:
+        raise ValueError(f"{cid}: answer_span must contain 'key' and 'sentence'")
+    span_key = str(span["key"])
+    sentence = str(span["sentence"])
+    if span_key not in relevant_keys:
+        raise ValueError(f"{cid}: answer_span.key {span_key!r} not in relevant_keys")
+    if not sentence:
+        raise ValueError(f"{cid}: answer_span.sentence must be non-empty")
+    matching_texts = [
+        source_text(src) for src in sources if str(src["key"]) == span_key
+    ]
+    if not any(sentence in text for text in matching_texts):
+        raise ValueError(
+            f"{cid}: answer_span.sentence not found in source text for {span_key!r}"
+        )
+
+
+def _validate_case(case: Mapping[str, Any]) -> None:
+    for field in _REQUIRED_CASE_FIELDS:
+        if field not in case:
+            raise ValueError(f"case missing required field {field!r}")
+    cid = str(case["id"])
+    _validate_case_fields(cid, case)
+
+    sources = case["sources"]
+    pool_keys = {str(src["key"]) for src in sources}
+    relevant_keys = case["relevant_keys"]
+    missing_rel = [k for k in relevant_keys if k not in pool_keys]
+    if missing_rel:
+        raise ValueError(f"{cid}: relevant_keys not in pool: {', '.join(missing_rel)}")
+
+    span = case.get("answer_span")
+    if case["slice"] == "negative_control":
+        if relevant_keys:
+            raise ValueError(f"{cid}: negative_control must have empty relevant_keys")
+        if span is not None:
+            raise ValueError(f"{cid}: negative_control must have answer_span=None")
+    elif not relevant_keys:
+        raise ValueError(
+            f"{cid}: slice {case['slice']!r} must have non-empty relevant_keys"
+        )
+
+    if span is not None:
+        _validate_answer_span(cid, span, relevant_keys, sources)
+
+
 def _validate_fixture_cases(cases: Sequence[Mapping[str, Any]]) -> None:
     if not cases:
-        raise AssertionError("retrieval fixture contains no cases")
+        raise ValueError("retrieval fixture contains no cases")
     for case in cases:
-        for field in ("id", "slice", "label_source", "sources", "relevant_keys"):
-            if field not in case:
-                raise AssertionError(f"case missing required field {field!r}")
-        if case["label_source"] not in {"authored", "human"}:
-            raise AssertionError(
-                f"{case['id']}: invalid label_source {case['label_source']!r}"
-            )
-        pool_keys = {str(src["key"]) for src in case["sources"]}
-        missing_rel = [k for k in case["relevant_keys"] if k not in pool_keys]
-        if missing_rel:
-            raise AssertionError(
-                f"{case['id']}: relevant_keys not in pool: {', '.join(missing_rel)}"
-            )
+        _validate_case(case)
     counts = Counter(str(c["id"]) for c in cases)
     duplicates = sorted(cid for cid, n in counts.items() if n > 1)
     if duplicates:
-        raise AssertionError(f"duplicate case ids in fixture: {', '.join(duplicates)}")
+        raise ValueError(f"duplicate case ids in fixture: {', '.join(duplicates)}")
 
 
 def _check_fixture_floors(
@@ -432,25 +567,37 @@ def _check_fixture_floors(
     *,
     require_floor: bool,
 ) -> None:
+    active_names = {name for name, _ in active_cohorts}
+    for cohort_name in ("human", "authored"):
+        floor_key = f"ratchet_floor_{cohort_name}"
+        if floor_key in fixture and cohort_name not in active_names:
+            raise ValueError(
+                f"{floor_key!r} is pinned for {cohort_name} cohort with no cases"
+            )
+
     is_mixed = len(active_cohorts) > 1
-    has_per_cohort = any(
-        f"ratchet_floor_{name}" in fixture for name, _ in active_cohorts
-    )
-    if is_mixed and "ratchet_floor" in fixture and not has_per_cohort:
-        raise AssertionError(
+    if is_mixed and "ratchet_floor" in fixture:
+        raise ValueError(
             "mixed fixture must pin per-cohort floors ('ratchet_floor_human' and "
             "'ratchet_floor_authored') so cohort regressions cannot cancel"
         )
+
+    has_per_cohort = any(
+        f"ratchet_floor_{name}" in fixture for name, _ in active_cohorts
+    )
     for cohort_name, summary in active_cohorts:
         floor_key = f"ratchet_floor_{cohort_name}"
         floor = fixture.get(floor_key)
-        if floor is None and not is_mixed:
+        if floor is None and not is_mixed and not has_per_cohort:
             floor = fixture.get("ratchet_floor")
         if floor is not None:
             assert_ratchet_floor(summary.by_slice, floor)
-        elif require_floor:
-            raise AssertionError(
-                f"missing required floor {floor_key!r} for {cohort_name} cohort"
+        elif require_floor or has_per_cohort:
+            expected_key = (
+                floor_key if (is_mixed or has_per_cohort) else "ratchet_floor"
+            )
+            raise ValueError(
+                f"missing required floor {expected_key!r} for {cohort_name} cohort"
             )
 
 
@@ -460,7 +607,7 @@ def evaluate_fixture_report(
     arms: Mapping[str, ArmFn] | None = None,
     require_floor: bool = False,
     emit_table: bool = False,
-) -> str:
+) -> FixtureReport:
     """Validate, evaluate each case once per arm, format cohort tables, and enforce floors on ``base``."""
     resolved_fixture = load_fixture() if fixture is None else fixture
     cases = resolved_fixture.get("cases") or []
@@ -471,6 +618,8 @@ def evaluate_fixture_report(
     resolved_arms: Mapping[str, ArmFn] = (
         {"base": select_bounded_arm} if arms is None else arms
     )
+    if not resolved_arms:
+        raise ValueError("arms must not be empty")
 
     cohort_groups: list[tuple[Cohort, list[Mapping[str, Any]]]] = [
         ("human", [c for c in cases if c["label_source"] == "human"]),
@@ -478,11 +627,13 @@ def evaluate_fixture_report(
     ]
 
     sections: list[str] = []
+    cohorts: dict[Cohort, dict[str, ArmSummary]] = {}
     base_cohorts: list[tuple[Cohort, ArmSummary]] = []
     for cohort_name, cohort_cases in cohort_groups:
         if not cohort_cases:
             continue
         cohort_summaries = evaluate_arms(cohort_cases, resolved_arms)
+        cohorts[cohort_name] = cohort_summaries
         first_summary = next(iter(cohort_summaries.values()))
         recall_count = (
             sum(1 for r in first_summary.case_results if r.recall_at_10 is not None)
@@ -493,8 +644,8 @@ def evaluate_fixture_report(
             format_slice_table(
                 cohort_summaries,
                 human_count=recall_count,
-                min_human_cases=min_human,
                 cohort=cohort_name,
+                min_human_cases=min_human,
             )
         )
         if "base" in cohort_summaries:
@@ -509,9 +660,9 @@ def evaluate_fixture_report(
         for k in ("ratchet_floor", "ratchet_floor_human", "ratchet_floor_authored")
     )
     if has_any_floor and "base" not in resolved_arms:
-        raise AssertionError("ratchet floor enforcement requires an arm named 'base'")
+        raise ValueError("ratchet floor enforcement requires an arm named 'base'")
     if base_cohorts:
         _check_fixture_floors(
             resolved_fixture, base_cohorts, require_floor=require_floor
         )
-    return table
+    return FixtureReport(table=table, cohorts=cohorts)

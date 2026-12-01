@@ -109,12 +109,12 @@
           ]
         },
         {
-          "id": "s2-target-1",
+          "id": "s2-41586-024",
           "source": "semantic_scholar",
           "title": "Electrolyte Additive Screening",
           "abstract": "Experimental cell longevity benchmark showing 4100 cycles before 80 percent capacity retention.",
           "year": 2024,
-          "url": "https://www.semanticscholar.org/paper/s2-target-1",
+          "url": "https://www.semanticscholar.org/paper/s2-41586-024",
           "doi": "10.1038/S41586-024-07777-X",
           "key": "c01_s05",
           "authors": [
@@ -5987,13 +5987,13 @@
         },
         {
           "key": "c13_s18",
-          "id": "dup1-rel-002",
+          "id": "dup1-099",
           "source": "openalex",
           "title": "Temporal Message Passing for Core Price Dynamics",
           "abstract": "Dynamic graph layers improve multi-horizon inflation predictions across regional CPI baskets.",
           "year": 2024,
-          "url": "https://example.org/papers/dup1-rel/002",
-          "doi": "10.1000/dup1.rel.002",
+          "url": "https://example.org/papers/dup1/099",
+          "doi": "10.1000/dup1.099",
           "authors": [
             "L. Conti",
             "P. Novak"
@@ -6586,13 +6586,13 @@
         },
         {
           "key": "c14_s17",
-          "id": "dup2-rel-002",
+          "id": "dup2-099",
           "source": "openalex",
           "title": "Communication-Efficient Private Client Updates",
           "abstract": "Quantized per-round clipping cuts client upload rounds under formal privacy guarantees.",
           "year": 2024,
-          "url": "https://example.org/papers/dup2-rel/002",
-          "doi": "10.1000/dup2.rel.002",
+          "url": "https://example.org/papers/dup2/099",
+          "doi": "10.1000/dup2.099",
           "authors": [
             "A. Talwar",
             "M. Abadi"
@@ -7264,13 +7264,13 @@
         },
         {
           "key": "c15_s19",
-          "id": "dup3-rel-002",
+          "id": "dup3-099",
           "source": "semantic_scholar",
           "title": "Alignment-Free Tertiary Backbone Modeling",
           "abstract": "Pretrained amino-acid embeddings predict de novo protein folds directly from a single sequence.",
           "year": 2024,
-          "url": "https://example.org/papers/dup3-rel/002",
-          "doi": "10.1000/dup3.rel.002",
+          "url": "https://example.org/papers/dup3/099",
+          "doi": "10.1000/dup3.099",
           "authors": [
             "R. Wu",
             "J. Peng"
@@ -7902,12 +7902,12 @@
         },
         {
           "key": "c16_s17",
-          "id": "dup4-rel-001",
+          "id": "dup4-097",
           "source": "openalex",
           "title": "Mesoscale Ocean Eddy Vertical Carbon Export in the Southern Ocean",
           "abstract": "Short catalog abstract.",
           "year": 2024,
-          "url": "https://example.org/papers/dup4-rel/001",
+          "url": "https://example.org/papers/dup4/097",
           "doi": "10.1029/2024GB008111",
           "authors": [
             "M. Levy",
@@ -8167,12 +8167,12 @@
         },
         {
           "key": "c16_s17",
-          "id": "dup4-rel-002",
+          "id": "dup4-098",
           "source": "semantic_scholar",
           "title": "Mesoscale Ocean Eddy Vertical Carbon Export in the Southern Ocean",
           "abstract": "Autonomous biogeochemical floats sampled anticyclonic rings across the Antarctic Circumpolar Current. Subduction along mesoscale ocean eddy fronts accounts for 34 percent of annual vertical carbon export below 200 meters in the Southern Ocean.",
           "year": 2024,
-          "url": "https://example.org/papers/dup4-rel/002",
+          "url": "https://example.org/papers/dup4/098",
           "doi": "https://doi.org/10.1029/2024gb008111",
           "authors": [
             "M. Levy",
@@ -8195,13 +8195,13 @@
         },
         {
           "key": "c16_s37",
-          "id": "dup4-rel-002",
+          "id": "dup4-099",
           "source": "openalex",
           "title": "Submesoscale Ring Pumping of Organic Particulate Flux",
           "abstract": "Glider transects quantify eddy subduction and vertical carbon export in Antarctic frontal zones.",
           "year": 2024,
-          "url": "https://example.org/papers/dup4-rel/002",
-          "doi": "10.1000/dup4.rel.002",
+          "url": "https://example.org/papers/dup4/099",
+          "doi": "10.1000/dup4.099",
           "authors": [
             "S. Llort",
             "J. Salle"
@@ -8357,7 +8357,7 @@
           ]
         },
         {
-          "id": "pm-inrange",
+          "id": "pm-1003",
           "source": "pubmed",
           "title": "Genome-Wide Prime Editing Off-Target Detection",
           "abstract": "Sensitive genome-wide CRISPR prime editing off-target detection with 0.02 percent false discovery rate.",

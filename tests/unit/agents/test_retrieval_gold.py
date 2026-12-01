@@ -4,25 +4,30 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from src.core.acquisition import search_result as search_result_mod
 from src.core.acquisition.resolution import locate
 from src.core.acquisition.search_result import (
+    BoundedSelectionResult,
     _tokenize,
     select_bounded_sources,
-    source_text,
 )
+from tests.fixtures import retrieval_harness as harness_mod
 from tests.fixtures.retrieval_harness import (
     DEFAULT_MIN_HUMAN_CASES,
     PRIVATE_FIXTURE_ENV,
     REQUIRED_SLICES,
+    ArmSummary,
+    FixtureReport,
+    ShownEntry,
     SliceSummary,
     assert_ratchet_floor,
     evaluate_arms,
@@ -35,7 +40,6 @@ from tests.fixtures.retrieval_harness import (
 )
 from tests.fixtures.retrieval_metrics import (
     Origin,
-    ShownEntry,
     mrr,
     negative_control_clean,
     recall_at_k,
@@ -45,12 +49,23 @@ from tests.fixtures.retrieval_metrics import (
 _FIXTURE_CASES = load_fixture()["cases"]
 _PARAPHRASE_CASES = [c for c in _FIXTURE_CASES if c["slice"] == "paraphrase"]
 _OPAQUE_KEY_RE = re.compile(r"^c\d{2}_s\d{2}$")
+_LABEL_LEAK_RE = re.compile(
+    r"(?:^|[^a-z])(rel|relevant|target|inrange|outrange|pos|positive|gold|answer|distractor|irrelevant)(?:$|[^a-z])",
+    re.IGNORECASE,
+)
 
 _SPAN_SENTENCE = "Stabilization threshold reached 29.8 percent."
 _SPAN_SNAPSHOT = f"Title\n\nIntro text. {_SPAN_SENTENCE} Closing text.".encode()
 _SPAN_START = _SPAN_SNAPSHOT.index(_SPAN_SENTENCE.encode("utf-8"))
 _SPAN_END = _SPAN_START + len(_SPAN_SENTENCE.encode("utf-8"))
 _SPAN_LOCATOR = locate("bytes", _SPAN_START, _SPAN_END)
+
+
+@pytest.fixture(scope="module")
+def gold_baseline() -> tuple[dict[str, Any], ArmSummary]:
+    fixture = load_fixture()
+    summary = evaluate_arms(fixture["cases"], {"base": select_bounded_arm})["base"]
+    return fixture, summary
 
 
 def _span_entry(
@@ -82,13 +97,36 @@ def _recorded_evidence_for_case(case: Mapping[str, Any], prefix: str) -> dict[st
     }
 
 
-def _invoke_private_fixture_entry(env: Mapping[str, str] | None = None) -> str:
+def _invoke_private_fixture_entry(
+    env: Mapping[str, str] | None = None,
+) -> FixtureReport:
     path = resolve_private_fixture_path(env)
     if path is None:
         pytest.skip(f"{PRIVATE_FIXTURE_ENV} not set")
     return evaluate_fixture_report(
         load_fixture(path), require_floor=False, emit_table=True
     )
+
+
+# --- CI ratchet gate ---
+
+
+def test_retrieval_gold_matches_ratchet_floor() -> None:
+    """CI retrieval ratchet gate for ``retrieval_gold_v1.json``.
+
+    Later retrieval packets extend this gate by adding slices to the gold fixture
+    and comparing candidate arms against ``base`` before updating ``ratchet_floor``.
+    """
+    report = evaluate_fixture_report(require_floor=True, emit_table=True)
+    authored = report.cohorts["authored"]["base"]
+    assert set(authored.by_slice) == set(REQUIRED_SLICES)
+    paraphrase = authored.by_slice["paraphrase"]
+    assert paraphrase.span_survival == pytest.approx(1.0)
+    assert paraphrase.span_defined_count == 3
+    assert paraphrase.span_total_count == 4
+    assert authored.mean_span_survival == pytest.approx(1.0)
+    assert authored.mean_span_defined_count == 19
+    assert authored.mean_span_total_count == 20
 
 
 # --- Metric unit tests ---
@@ -223,8 +261,8 @@ def test_span_survival_mean_excludes_not_shown_cases_and_prints_denominator() ->
     fixture = load_fixture()
     case_a, case_b = fixture["cases"][0], fixture["cases"][1]
 
-    def show_only_first(case: Mapping[str, Any]) -> list[ShownEntry]:
-        return select_bounded_arm(case) if case["id"] == case_a["id"] else []
+    def show_only_first(case: Mapping[str, Any]) -> tuple[ShownEntry, ...]:
+        return tuple(select_bounded_arm(case)) if case["id"] == case_a["id"] else ()
 
     summaries = evaluate_arms([case_a, case_b], {"base": show_only_first})
     summary = summaries["base"]
@@ -233,7 +271,7 @@ def test_span_survival_mean_excludes_not_shown_cases_and_prints_denominator() ->
     assert summary.mean_span_survival == pytest.approx(1.0)
     assert summary.mean_span_defined_count == 1
     assert summary.mean_span_total_count == 2
-    table = format_slice_table(summaries, human_count=0)
+    table = format_slice_table(summaries, human_count=0, cohort="authored")
     assert "1.0000 (1/2)" in table
 
 
@@ -250,6 +288,41 @@ def test_negative_control_clean_reports_shown_count() -> None:
     )
 
 
+def test_evaluate_case_rejects_unknown_origin() -> None:
+    case = _FIXTURE_CASES[0]
+
+    def typo_origin_arm(_case: Mapping[str, Any]) -> tuple[ShownEntry, ...]:
+        return (
+            ShownEntry(
+                key=str(case["sources"][0]["key"]),
+                origin=cast(Origin, "liv"),
+                text="excerpt",
+            ),
+        )
+
+    with pytest.raises(ValueError, match=r"invalid ShownEntry\.origin 'liv'"):
+        evaluate_case(case, typo_origin_arm)
+
+
+def test_select_bounded_arm_fails_loudly_when_eligible_sources_order_is_shuffled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = _FIXTURE_CASES[0]
+
+    def shuffled_select(*args: Any, **kwargs: Any) -> BoundedSelectionResult:
+        res = select_bounded_sources(*args, **kwargs)
+        return BoundedSelectionResult(
+            eligible_sources=list(reversed(res.eligible_sources)),
+            prompt_entries=res.prompt_entries,
+            rendered_sources=res.rendered_sources,
+            diagnostics=res.diagnostics,
+        )
+
+    monkeypatch.setattr(harness_mod, "select_bounded_sources", shuffled_select)
+    with pytest.raises(ValueError, match=r"prompt entry ref mismatch"):
+        select_bounded_arm(case)
+
+
 # --- Fixture contract tests (split by concern) ---
 
 
@@ -260,10 +333,16 @@ def test_gold_case_schema_and_opaque_keys(case: Mapping[str, Any]) -> None:
     assert 30 <= len(case["sources"]) <= 60
 
     keys_in_pool = {str(src["key"]) for src in case["sources"]}
-    for key in keys_in_pool:
+    for src in case["sources"]:
+        key = str(src["key"])
         assert _OPAQUE_KEY_RE.fullmatch(key), (
             f"{case['id']}: non-opaque source key {key!r} (must match cXX_sYY)"
         )
+        for field in ("id", "url", "doi"):
+            value = str(src.get(field) or "")
+            assert not _LABEL_LEAK_RE.search(value), (
+                f"{case['id']}: source {key} leaks label in {field}={value!r}"
+            )
     for rel_key in case["relevant_keys"]:
         assert rel_key in keys_in_pool
 
@@ -332,12 +411,7 @@ def test_gold_dataset_contract() -> None:
     )
 
 
-# --- Gold evaluation & discrimination controls ---
-
-
-def test_retrieval_gold_matches_ratchet_floor() -> None:
-    table = evaluate_fixture_report(require_floor=True, emit_table=True)
-    assert "1.0000 (3/4)" in table
+# --- Discrimination controls ---
 
 
 def test_ranker_reversal_control_falls_below_floor(
@@ -459,25 +533,7 @@ def test_year_filter_removal_fails_floor() -> None:
     fixture = load_fixture()
 
     def no_year_filter_arm(case: Mapping[str, Any]) -> list[ShownEntry]:
-        result = select_bounded_sources(
-            case["sources"],
-            query=case["query"],
-            evidence_budget_tokens=case["evidence_budget_tokens"],
-            max_prompt_sources=case["max_prompt_sources"],
-            year_start=None,
-            year_end=None,
-        )
-        return [
-            ShownEntry(
-                key=str(src["key"]),
-                origin="live",
-                text=entry.excerpt,
-                locator=entry.locator,
-                snapshot_bytes=source_text(src).encode("utf-8"),
-            )
-            for entry in result.prompt_entries
-            for src in (result.eligible_sources[entry.relevance_rank - 1],)
-        ]
+        return select_bounded_arm({**case, "year_start": None, "year_end": None})
 
     degraded = evaluate_arms(fixture["cases"], {"no_year": no_year_filter_arm})[
         "no_year"
@@ -511,65 +567,50 @@ def test_floor_ratchet_fails_when_exact_id_boost_is_dropped(
         assert_ratchet_floor(degraded.by_slice, fixture["ratchet_floor"])
 
 
-def test_floor_ratchet_requires_floor_update_on_rise() -> None:
-    fixture = load_fixture()
-    summary = evaluate_arms(fixture["cases"], {"base": select_bounded_arm})["base"]
-    lowered_floor = copy.deepcopy(fixture["ratchet_floor"])
-    lowered_floor["paraphrase"]["recall_at_10"] = 0.25
-    with pytest.raises(
-        AssertionError, match=r"ratchet floor rise on paraphrase\.recall_at_10"
-    ):
-        assert_ratchet_floor(summary.by_slice, lowered_floor)
+def _mutate_rise(
+    by_slice: Mapping[str, SliceSummary],
+    floor: dict[str, dict[str, float]],
+) -> tuple[Mapping[str, SliceSummary], dict[str, dict[str, float]]]:
+    floor["paraphrase"]["recall_at_10"] = 0.25
+    return by_slice, floor
 
 
-def test_floor_ratchet_requires_floor_update_on_neg_shown_improvement() -> None:
-    fixture = load_fixture()
-    summary = evaluate_arms(fixture["cases"], {"base": select_bounded_arm})["base"]
-    higher_ceiling = copy.deepcopy(fixture["ratchet_floor"])
-    higher_ceiling["negative_control"]["avg_shown"] = 12.0
-    with pytest.raises(
-        AssertionError,
-        match=r"ratchet floor improvement on negative_control\.avg_shown",
-    ):
-        assert_ratchet_floor(summary.by_slice, higher_ceiling)
+def _mutate_neg_shown_improvement(
+    by_slice: Mapping[str, SliceSummary],
+    floor: dict[str, dict[str, float]],
+) -> tuple[Mapping[str, SliceSummary], dict[str, dict[str, float]]]:
+    floor["negative_control"]["avg_shown"] = 12.0
+    return by_slice, floor
 
 
-def test_floor_ratchet_fails_when_metric_pin_is_deleted() -> None:
-    fixture = load_fixture()
-    summary = evaluate_arms(fixture["cases"], {"base": select_bounded_arm})["base"]
-    incomplete_floor = copy.deepcopy(fixture["ratchet_floor"])
-    del incomplete_floor["year_filtered"]["mrr"]
-    with pytest.raises(
-        AssertionError, match=r"missing ratchet floor pin for year_filtered\.mrr"
-    ):
-        assert_ratchet_floor(summary.by_slice, incomplete_floor)
+def _mutate_delete_metric_pin(
+    by_slice: Mapping[str, SliceSummary],
+    floor: dict[str, dict[str, float]],
+) -> tuple[Mapping[str, SliceSummary], dict[str, dict[str, float]]]:
+    del floor["year_filtered"]["mrr"]
+    return by_slice, floor
 
 
-def test_floor_ratchet_fails_when_slice_is_deleted_from_floor() -> None:
-    fixture = load_fixture()
-    summary = evaluate_arms(fixture["cases"], {"base": select_bounded_arm})["base"]
-    incomplete_floor = copy.deepcopy(fixture["ratchet_floor"])
-    del incomplete_floor["year_filtered"]
-    with pytest.raises(
-        AssertionError,
-        match=r"missing ratchet floor for evaluated slice 'year_filtered'",
-    ):
-        assert_ratchet_floor(summary.by_slice, incomplete_floor)
+def _mutate_delete_slice(
+    by_slice: Mapping[str, SliceSummary],
+    floor: dict[str, dict[str, float]],
+) -> tuple[Mapping[str, SliceSummary], dict[str, dict[str, float]]]:
+    del floor["year_filtered"]
+    return by_slice, floor
 
 
-def test_floor_ratchet_rejects_unknown_metric_key() -> None:
-    fixture = load_fixture()
-    summary = evaluate_arms(fixture["cases"], {"base": select_bounded_arm})["base"]
-    typo_floor = copy.deepcopy(fixture["ratchet_floor"])
-    typo_floor["year_filtered"]["recal_at_10"] = 1.0
-    with pytest.raises(
-        AssertionError,
-        match=r"unknown ratchet floor metric year_filtered\.recal_at_10",
-    ):
-        assert_ratchet_floor(summary.by_slice, typo_floor)
+def _mutate_unknown_metric_key(
+    by_slice: Mapping[str, SliceSummary],
+    floor: dict[str, dict[str, float]],
+) -> tuple[Mapping[str, SliceSummary], dict[str, dict[str, float]]]:
+    floor["year_filtered"]["recal_at_10"] = 1.0
+    return by_slice, floor
 
 
-def test_floor_ratchet_fails_when_pinned_metric_actual_is_none() -> None:
+def _mutate_actual_is_none(
+    _by_slice: Mapping[str, SliceSummary],
+    _floor: dict[str, dict[str, float]],
+) -> tuple[Mapping[str, SliceSummary], dict[str, dict[str, float]]]:
     summary = SliceSummary(
         slice_name="paraphrase",
         count=1,
@@ -581,12 +622,61 @@ def test_floor_ratchet_fails_when_pinned_metric_actual_is_none() -> None:
         avg_neg_shown=None,
         avg_neg_shown_by_origin=(),
     )
-    floor = {"paraphrase": {"recall_at_10": 0.0, "mrr": 0.0, "span_survival": 1.0}}
-    with pytest.raises(
-        AssertionError,
-        match=r"ratchet floor failed on paraphrase\.span_survival: actual is None",
-    ):
-        assert_ratchet_floor({"paraphrase": summary}, floor)
+    return (
+        {"paraphrase": summary},
+        {"paraphrase": {"recall_at_10": 0.0, "mrr": 0.0, "span_survival": 1.0}},
+    )
+
+
+@pytest.mark.parametrize(
+    ("mutator", "expected_match"),
+    [
+        pytest.param(
+            _mutate_rise,
+            r"ratchet floor rise on paraphrase\.recall_at_10",
+            id="rise_requires_floor_update",
+        ),
+        pytest.param(
+            _mutate_neg_shown_improvement,
+            r"ratchet floor improvement on negative_control\.avg_shown",
+            id="neg_shown_improvement_requires_floor_update",
+        ),
+        pytest.param(
+            _mutate_delete_metric_pin,
+            r"missing ratchet floor pin for year_filtered\.mrr",
+            id="deleted_metric_pin",
+        ),
+        pytest.param(
+            _mutate_delete_slice,
+            r"missing ratchet floor for evaluated slice 'year_filtered'",
+            id="deleted_slice",
+        ),
+        pytest.param(
+            _mutate_unknown_metric_key,
+            r"unknown ratchet floor metric year_filtered\.recal_at_10",
+            id="unknown_metric_key",
+        ),
+        pytest.param(
+            _mutate_actual_is_none,
+            r"ratchet floor failed on paraphrase\.span_survival: actual is None",
+            id="pinned_metric_actual_is_none",
+        ),
+    ],
+)
+def test_floor_ratchet_mutations(
+    gold_baseline: tuple[dict[str, Any], ArmSummary],
+    mutator: Callable[
+        [Mapping[str, SliceSummary], dict[str, dict[str, float]]],
+        tuple[Mapping[str, SliceSummary], dict[str, dict[str, float]]],
+    ],
+    expected_match: str,
+) -> None:
+    fixture, summary = gold_baseline
+    by_slice, mutated_floor = mutator(
+        summary.by_slice, copy.deepcopy(fixture["ratchet_floor"])
+    )
+    with pytest.raises(AssertionError, match=expected_match):
+        assert_ratchet_floor(by_slice, mutated_floor)
 
 
 def test_duplicate_returning_arm_fails_duplicate_slice_floor(
@@ -618,12 +708,11 @@ def test_duplicate_returning_arm_fails_duplicate_slice_floor(
 # --- Negative controls, shown-not-eligible, and multi-arm seams ---
 
 
-def test_negative_controls_report_undefined_recall_and_are_excluded_from_mean() -> None:
-    fixture = load_fixture()
-    cases = fixture["cases"]
-    positive_cases = [c for c in cases if c["slice"] != "negative_control"]
-
-    full_summary = evaluate_arms(cases, {"base": select_bounded_arm})["base"]
+def test_negative_controls_report_undefined_recall_and_are_excluded_from_mean(
+    gold_baseline: tuple[dict[str, Any], ArmSummary],
+) -> None:
+    fixture, full_summary = gold_baseline
+    positive_cases = [c for c in fixture["cases"] if c["slice"] != "negative_control"]
     pos_summary = evaluate_arms(positive_cases, {"base": select_bounded_arm})["base"]
 
     neg_slice = full_summary.by_slice["negative_control"]
@@ -704,7 +793,7 @@ def test_two_arm_self_test_reports_zero_diff_when_refs_are_renamed() -> None:
         assert res_a.mrr == res_b.mrr
         assert res_a.span_survived == res_b.span_survived
 
-    table = format_slice_table(summaries, human_count=0)
+    table = format_slice_table(summaries, human_count=0, cohort="authored")
     assert "base:R@10" in table
     assert "renamed_refs:R@10" in table
 
@@ -735,7 +824,7 @@ def test_two_arm_table_distinguishes_negative_control_origin_with_equal_totals()
         origin == "live" for _, origin in summaries["base"].case_results[0].shown_items
     )
 
-    table = format_slice_table(summaries, human_count=0)
+    table = format_slice_table(summaries, human_count=0, cohort="authored")
     assert "base:neg" in table
     assert "changed:neg" in table
     assert "live:10.0" in table
@@ -745,23 +834,41 @@ def test_two_arm_table_distinguishes_negative_control_origin_with_equal_totals()
 def test_evaluate_fixture_report_accepts_multiple_arms_and_checks_base_floor() -> None:
     fixture = load_fixture()
 
-    def empty_changed_arm(_case: Mapping[str, Any]) -> list[ShownEntry]:
-        return []
+    def empty_changed_arm(_case: Mapping[str, Any]) -> tuple[ShownEntry, ...]:
+        return ()
 
-    table = evaluate_fixture_report(
+    report = evaluate_fixture_report(
         fixture,
         arms={"base": select_bounded_arm, "changed": empty_changed_arm},
         require_floor=True,
     )
-    assert "base:R@10" in table
-    assert "changed:R@10" in table
-    assert "changed:neg" in table
+    assert "base:R@10" in report.table
+    assert "changed:R@10" in report.table
+    assert "changed:neg" in report.table
+    assert report.cohorts["authored"]["changed"].mean_recall_at_10 == pytest.approx(0.0)
 
 
-# --- Cohort reporting, duplicate-ID / missing-field rejection, per-cohort floors ---
+def test_empty_arms_raises_value_error() -> None:
+    fixture = load_fixture()
+    with pytest.raises(ValueError, match=r"arms must not be empty"):
+        evaluate_fixture_report(fixture, arms={})
+    with pytest.raises(ValueError, match=r"arms must not be empty"):
+        evaluate_arms(fixture["cases"][:1], {})
 
 
+# --- Cohort reporting, per-case contract validation, and per-cohort floors ---
+
+
+@pytest.mark.skipif(
+    not os.environ.get(PRIVATE_FIXTURE_ENV, "").strip(),
+    reason=(
+        f"Live entry point for private human fixtures; set {PRIVATE_FIXTURE_ENV} "
+        "to evaluate an external gold file (decision paths are covered by "
+        "test_private_fixture_entry_*)."
+    ),
+)
 def test_private_fixture_from_env_or_skip() -> None:
+    """Live pytest entry point that reads ``os.environ[CEREBRO_RETRIEVAL_GOLD_PRIVATE_PATH]``."""
     _invoke_private_fixture_entry()
 
 
@@ -798,22 +905,91 @@ def test_duplicate_case_ids_and_missing_id_are_rejected() -> None:
     base_case = fixture["cases"][0]
 
     no_id = {k: v for k, v in base_case.items() if k != "id"}
-    with pytest.raises(AssertionError, match=r"case missing required field 'id'"):
+    with pytest.raises(ValueError, match=r"case missing required field 'id'"):
         evaluate_fixture_report({"version": "1.0.0", "cases": [no_id]})
 
     dup_human = [
         {**base_case, "id": "dup-human-id", "label_source": "human"},
         {**base_case, "id": "dup-human-id", "label_source": "human"},
     ]
-    with pytest.raises(AssertionError, match=r"duplicate case ids.*dup-human-id"):
+    with pytest.raises(ValueError, match=r"duplicate case ids.*dup-human-id"):
         evaluate_fixture_report({"version": "1.0.0", "cases": dup_human})
 
     dup_authored = [
         {**base_case, "id": "dup-authored-id", "label_source": "authored"},
         {**base_case, "id": "dup-authored-id", "label_source": "authored"},
     ]
-    with pytest.raises(AssertionError, match=r"duplicate case ids.*dup-authored-id"):
+    with pytest.raises(ValueError, match=r"duplicate case ids.*dup-authored-id"):
         evaluate_fixture_report({"version": "1.0.0", "cases": dup_authored})
+
+
+@pytest.mark.parametrize(
+    ("patch", "expected_match"),
+    [
+        pytest.param(
+            {"query": "   "},
+            r"query must be a non-empty string",
+            id="blank_query",
+        ),
+        pytest.param(
+            {"year_start": 2025, "year_end": 2020},
+            r"year_start.*>.*year_end",
+            id="inverted_year_range",
+        ),
+        pytest.param(
+            {"evidence_budget_tokens": 0},
+            r"evidence_budget_tokens must be a positive integer",
+            id="non_positive_budget",
+        ),
+        pytest.param(
+            {"max_prompt_sources": 0},
+            r"max_prompt_sources must be a positive integer",
+            id="non_positive_max_prompt_sources",
+        ),
+        pytest.param(
+            {"answer_span": {"key": "not_in_pool", "sentence": "anything"}},
+            r"answer_span\.key 'not_in_pool' not in relevant_keys",
+            id="answer_span_key_not_in_relevant_keys",
+        ),
+        pytest.param(
+            {
+                "answer_span": {
+                    "key": _FIXTURE_CASES[0]["relevant_keys"][0],
+                    "sentence": "sentence absent from source",
+                }
+            },
+            r"answer_span\.sentence not found in source text",
+            id="answer_span_sentence_missing_from_source",
+        ),
+        pytest.param(
+            {"slice": "negative_control"},
+            r"negative_control must have empty relevant_keys",
+            id="negative_control_with_relevant_keys",
+        ),
+        pytest.param(
+            {"slice": "negative_control", "relevant_keys": []},
+            r"negative_control must have answer_span=None",
+            id="negative_control_with_answer_span",
+        ),
+        pytest.param(
+            {"relevant_keys": [], "answer_span": None},
+            r"must have non-empty relevant_keys",
+            id="positive_slice_with_empty_relevant_keys",
+        ),
+    ],
+)
+def test_human_fixture_enforces_full_per_case_contract(
+    patch: dict[str, Any],
+    expected_match: str,
+) -> None:
+    human_case = {
+        **_FIXTURE_CASES[0],
+        "id": "human-bad-1",
+        "label_source": "human",
+        **patch,
+    }
+    with pytest.raises(ValueError, match=expected_match):
+        evaluate_fixture_report({"version": "1.0.0", "cases": [human_case]})
 
 
 def test_fifty_case_threshold_counts_only_recall_defined_human_cases(
@@ -835,7 +1011,7 @@ def test_fifty_case_threshold_counts_only_recall_defined_human_cases(
         json.dumps({"version": "1.0.0", "cases": cases_40_pos_10_neg}),
         encoding="utf-8",
     )
-    out_40 = evaluate_fixture_report(load_fixture(path_40))
+    out_40 = evaluate_fixture_report(load_fixture(path_40)).table
     assert "40/50" in out_40
     assert "below 50-case minimum" in out_40
     assert "example: at 40/50" in out_40
@@ -848,7 +1024,7 @@ def test_fifty_case_threshold_counts_only_recall_defined_human_cases(
     path_50.write_text(
         json.dumps({"version": "1.0.0", "cases": cases_50_pos}), encoding="utf-8"
     )
-    out_50 = evaluate_fixture_report(load_fixture(path_50))
+    out_50 = evaluate_fixture_report(load_fixture(path_50)).table
     assert "50 human-labelled recall-defined cases" in out_50
     assert "minimum reached; quote the interval with any figure" in out_50
     assert "meets 50-case minimum" not in out_50
@@ -892,27 +1068,55 @@ def test_default_report_separates_human_and_authored_cohorts(
     assert "authored regression anchors" in authored_sec
 
 
-def test_require_floor_rejects_any_cohort_without_a_floor() -> None:
+def test_orphaned_and_partial_per_cohort_floors_are_rejected() -> None:
     fixture = load_fixture()
     human_case = {**fixture["cases"][0], "id": "h1", "label_source": "human"}
     authored_case = {**fixture["cases"][1], "id": "a1", "label_source": "authored"}
     exact_floor = {"exact_id": {"recall_at_10": 1.0, "mrr": 1.0, "span_survival": 1.0}}
 
+    # Deleting every human case while leaving ratchet_floor_human pinned must fail.
+    orphaned_human_floor = {
+        "version": "1.0.0",
+        "ratchet_floor_human": exact_floor,
+        "ratchet_floor_authored": exact_floor,
+        "cases": [authored_case],
+    }
+    for require_floor in (True, False):
+        with pytest.raises(
+            ValueError, match=r"ratchet_floor_human.*human cohort with no cases"
+        ):
+            evaluate_fixture_report(orphaned_human_floor, require_floor=require_floor)
+
+    # Human-only fixture with an orphaned ratchet_floor_authored must fail.
+    orphaned_authored_floor = {
+        "version": "1.0.0",
+        "ratchet_floor_authored": exact_floor,
+        "cases": [human_case],
+    }
+    with pytest.raises(
+        ValueError, match=r"ratchet_floor_authored.*authored cohort with no cases"
+    ):
+        evaluate_fixture_report(orphaned_authored_floor, require_floor=True)
+
+    # Mixed fixture pinning only one cohort must fail even when require_floor=False.
     mixed_only_human_floor = {
         "version": "1.0.0",
         "ratchet_floor_human": exact_floor,
         "cases": [human_case, authored_case],
     }
-    with pytest.raises(AssertionError, match=r"authored cohort"):
-        evaluate_fixture_report(mixed_only_human_floor, require_floor=True)
+    for require_floor in (True, False):
+        with pytest.raises(
+            ValueError, match=r"ratchet_floor_authored.*authored cohort"
+        ):
+            evaluate_fixture_report(mixed_only_human_floor, require_floor=require_floor)
 
-    human_only_authored_floor = {
+    mixed_only_authored_floor = {
         "version": "1.0.0",
         "ratchet_floor_authored": exact_floor,
-        "cases": [human_case],
+        "cases": [human_case, authored_case],
     }
-    with pytest.raises(AssertionError, match=r"human cohort"):
-        evaluate_fixture_report(human_only_authored_floor, require_floor=True)
+    with pytest.raises(ValueError, match=r"ratchet_floor_human.*human cohort"):
+        evaluate_fixture_report(mixed_only_authored_floor, require_floor=False)
 
 
 def test_mixed_per_cohort_floor_catches_canceling_cohort_changes_both_directions() -> (
@@ -986,9 +1190,7 @@ def test_mixed_per_cohort_floor_catches_canceling_cohort_changes_both_directions
         },
         "cases": human_drop_fixture["cases"],
     }
-    with pytest.raises(
-        AssertionError, match=r"mixed fixture must pin per-cohort floors"
-    ):
+    with pytest.raises(ValueError, match=r"mixed fixture must pin per-cohort floors"):
         evaluate_fixture_report(mixed_flat_floor)
 
 
@@ -1064,7 +1266,9 @@ def test_default_report_requires_ratchet_floor_header(
     fixture = load_fixture()
     no_floor = {k: v for k, v in fixture.items() if k != "ratchet_floor"}
 
-    with pytest.raises(AssertionError, match=r"ratchet_floor"):
+    with pytest.raises(
+        ValueError, match=r"missing required floor 'ratchet_floor' for authored cohort"
+    ):
         evaluate_fixture_report(no_floor, require_floor=True, emit_table=True)
     assert "Retrieval Gold Set" in capsys.readouterr().out
 
@@ -1085,7 +1289,7 @@ def test_empty_private_fixture_and_empty_eval_with_nonempty_floor_fail(
         ),
         encoding="utf-8",
     )
-    with pytest.raises(AssertionError, match=r"contains no cases"):
+    with pytest.raises(ValueError, match=r"contains no cases"):
         evaluate_fixture_report(load_fixture(empty_path))
 
     with pytest.raises(AssertionError, match=r"missing slice 'exact_id' in evaluation"):
