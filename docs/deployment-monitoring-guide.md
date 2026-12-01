@@ -9,14 +9,14 @@ This guide covers the deployment artifacts that exist in this repository: one Do
 | Image definition | `Dockerfile` | Four stages: `base`, `development`, `builder`, `production` |
 | Container entrypoint | `docker/entrypoint.sh` | Runs the roles script and `alembic upgrade head` unless `SKIP_MIGRATIONS=1`, then starts the command |
 | Database init script | `docker/init.sql` | Extensions, schemas and types for a fresh Postgres container |
-| Reverse proxy config | `docker/nginx/nginx.conf` | Routes `/api/` and `/ws` to the API and `/` to the web container; answers `/health` itself |
+| Reverse proxy config | `docker/nginx/nginx.conf` | Routes `/api/`, `/ws`, `/health` and `/ready` to the API and `/` to the web container |
 | Development stack | `docker-compose.yml` | API, Postgres, Redis, nginx, web, optional tools |
 | Production stack | `docker-compose.production.yml` | The same services with limits, secrets, Prometheus and Grafana |
 | Kubernetes manifests | `k8s/` | Namespace, service account, config map, external secrets, deployment, services, ingress, autoscaler, network policy, Kustomize file |
-| CD workflow | `.github/workflows/cd.yml` | Deploys to GKE with Kustomize; the Kustomize file does not build (see [Kubernetes](#kubernetes)) |
+| CD workflow | `.github/workflows/cd.yml` | Deploys to GKE with Kustomize (see [Kubernetes](#kubernetes)) |
 | Local runner | `start.sh` | Starts Uvicorn and the Vite dev server without containers |
 
-`Makefile` wraps these: `make prod-build`, `make prod-up`, `make prod-down` and `make prod-logs` run `docker-compose.production.yml` through `scripts/compose.sh`, which calls `docker compose` with `.env` and `~/.env` as env files when they exist. `make k8s-deploy` runs `kubectl apply -k k8s/`, which fails because the kustomization does not build (see [Kubernetes](#kubernetes)).
+`Makefile` wraps these: `make prod-build`, `make prod-up`, `make prod-down` and `make prod-logs` run `docker-compose.production.yml` through `scripts/compose.sh`, which calls `docker compose` with `.env` and `~/.env` as env files when they exist. `make k8s-deploy` runs `kubectl apply -k k8s/` (see [Kubernetes](#kubernetes)).
 
 ## Container image
 
@@ -54,13 +54,9 @@ The file reads these variables from the environment or an env file: `DB_PASSWORD
 
 `JWT_PRIVATE_KEY_FILE` and `JWT_PUBLIC_KEY_FILE` are the only two variables Compose enforces: it refuses to start without them. They point at the RSA PEM files, which Compose mounts into the `api` container as `/run/secrets/jwt_private.pem` and `/run/secrets/jwt_public.pem`; the service sets `JWT_PRIVATE_KEY_PATH` and `JWT_PUBLIC_KEY_PATH` to those paths.
 
-The file also declares `db_password`, `redis_password` and `gemini_api_key` secrets that read from `./secrets/*.txt`; no service references them.
+The production compose file binds two repository files: `./docker/init.sql` into `postgres` (`/docker-entrypoint-initdb.d/01-init.sql`) and `./docker/nginx/nginx.conf` into `nginx` (`/etc/nginx/nginx.conf:ro`).
 
-The `api` service sets `GUNICORN_WORKERS`, `GUNICORN_WORKER_CLASS`, `GUNICORN_MAX_REQUESTS` and `GUNICORN_MAX_REQUESTS_JITTER`. Nothing in the image or the application reads them: the image runs Uvicorn with `--workers 1`, and the service does not override the command.
-
-Several files the production compose file mounts are not in the repository: `docker/postgresql.conf`, `docker/redis.conf`, `docker/nginx/conf.d/`, `docker/ssl/`, `docker/prometheus/prometheus.yml` and `docker/grafana/provisioning/`. Create them, or remove the corresponding `volumes` entries and `command` flags, before `docker compose -f docker-compose.production.yml up`.
-
-`docker/nginx/nginx.conf` rate-limits `/api/` (10 requests per second per client address, burst 20) and `/ws` (5 per second, burst 10), proxies `/api/` and `/ws` to `api:8000`, answers `/health` with a fixed `200 healthy` that never reaches the API, serves `/docs` from its own static root (404 there, so FastAPI's `/docs` is not reachable through the proxy even with `DEBUG=true`) and sends everything else to `web:8080`. The `/ws` location keeps connections open for up to 86400 seconds.
+`docker/nginx/nginx.conf` rate-limits `/api/` (10 requests per second per client address, burst 20) and `/ws` (5 per second, burst 10), proxies `/api/`, `/ws`, `/health` and `/ready` to `api:8000`, serves `/docs` from its own static root (404 there, so FastAPI's `/docs` is not reachable through the proxy even with `DEBUG=true`) and sends everything else to `web:8080`. The `/ws` location keeps connections open for up to 86400 seconds.
 
 The `api` service mounts the named volume `source_snapshots_prod` at `/var/lib/cerebro/source_snapshots` and sets `SOURCE_SNAPSHOT_DIR=/var/lib/cerebro/source_snapshots`. The production image creates that path owned by the `app` user, so the volume is writable under `read_only: true` and snapshots survive container replacement. Startup and `/ready` verify that `SOURCE_SNAPSHOT_DIR` exists, is writable, and does not point to temporary storage (`/tmp` or `/var/tmp`) when `ENVIRONMENT=production`.
 
@@ -68,7 +64,7 @@ Run a disposable backup and restore drill without modifying live volumes with `.
 
 ## Kubernetes
 
-`k8s/kustomization.yaml` lists these manifests, all in the namespace `research-platform`. The kustomization does not build: `kubectl kustomize k8s/` and `kustomize build k8s/` fail with `merging from generator ... ConfigMap research-platform-config does not exist; cannot merge or replace`, because the `configMapGenerator` uses `behavior: merge` against a namespaced base ConfigMap. `ci.yml` omits the build step for the same reason. `kubectl apply -k k8s/` therefore fails, and so does every `cd.yml` step that runs `kustomize build`. The manifests are:
+`k8s/kustomization.yaml` lists these manifests, all in the namespace `research-platform`. The kustomization builds cleanly with `kubectl kustomize k8s` and `kustomize build k8s` (rendering 21 objects), and `ci.yml` runs `kubectl kustomize k8s` in `validate-k8s`. The manifests are:
 
 | Manifest | Defines |
 |---|---|
@@ -115,6 +111,6 @@ The Ingress lists explicit path prefixes (`/api`, `/ws`, `/health`, `/ready`, `/
 
 The series exported are the `llm_*` metrics defined in `src/core/observability.py`; the table of series and labels is in [security, audit and observability](reference/12-security-audit-observability.md). Interactive API documentation at `/docs` and `/redoc` is served only when `DEBUG=true`, and those routes also require a token.
 
-The production compose file runs Prometheus and Grafana containers. Their configuration files are not in the repository (see [Docker Compose](#docker-compose-production-file)), so you must supply the scrape targets, dashboards and data sources.
+The production compose file runs Prometheus and Grafana containers with named data volumes only (`prometheus_data` and `grafana_data`); it binds no scrape config or provisioning directory from the repository, so configure scrape targets, dashboards and data sources separately.
 
 Logs go to standard output through structlog; `LOG_LEVEL` sets the minimum level ([configuration](reference/02-configuration.md)). Read them with `docker compose logs -f api` (or `make logs-api` for the development stack) and `kubectl -n research-platform logs -f deployment/research-api`.

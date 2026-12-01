@@ -332,7 +332,7 @@ Mounted at `/api/v1/supervisors`. `get_current_token` is a dependency on every H
 | `GET` | `/performance/compare` | none | Compare supervisors. | 500 |
 | `POST` | `/experiment` | `get_tenant_context` | Run a coordination experiment. | 500 |
 
-`supervisor_type` is a `SupervisorType` enum value; an unknown value is rejected by validation with `422`. A `ValueError` from the service answers `400` and any other failure `500`.
+`supervisor_type` is a `SupervisorType` enum value; an unknown value is rejected by validation with `422`. A `ValueError` from the service answers `400` and any other failure `500`. In `POST /{supervisor_type}/execute` (`SupervisorExecuteResponse`), `refinement_rounds` is an estimate derived from the quality score (`1` unless `supervision_strategy` is `iterative`), not a count of rounds run.
 
 ## TalkHier
 

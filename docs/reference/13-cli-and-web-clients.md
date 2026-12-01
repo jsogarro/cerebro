@@ -8,7 +8,6 @@ Two clients talk to the HTTP API: the `research-cli` command-line tool in `src/c
 |---|---|---|---|
 | `research-cli` commands (`agents`, `authority`, `projects`, `runs`, `tokens`, `config`, `health`, `completion`) | Active | `research-cli` | `src/cli/main.py` (`cli`) |
 | Progress streaming over WebSocket | Active | `research-cli projects progress ID --stream` | `src/cli/websocket_client.py` (`CLIWebSocketClient`) |
-| `research-platform` script | Not wired | `research-platform` | `src/research_platform/__init__.py` (`main`) |
 | Web workbench: sign-in and sign-out | Active | `/login`, header sign-out | `cerebro/web/src/pages/Login.tsx`, `cerebro/web/src/api/session.ts` |
 | Web workbench: research projects, agents list, memory | Active | `/app/research`, `/app/agents`, `/app/memory` | `cerebro/web/src/api/research.ts`, `cerebro/web/src/api/agents.ts`, `cerebro/web/src/api/memory.ts` |
 | Web workbench: workflows, runs, run detail, costs | Active | `/app/workflows`, `/app/runs`, `/app/runs/:id`, `/app/costs` | `cerebro/web/src/api/workflows.ts`, `cerebro/web/src/api/runs.ts`, `cerebro/web/src/api/costs.ts` |
@@ -133,10 +132,6 @@ Notes on individual commands:
 
 A failed request prints `<operation> failed: <detail>` (for example `Failed to fetch project: ...`) and exits with status `1`. `<detail>` is the `detail` field of the JSON error body when the body has one, and the raw response text otherwise. The API's error envelope is `{"error": {"code", "message", "details"}}` with no `detail` key, so the CLI prints that JSON text. A `404` from `projects get`, `progress` or `cancel` prints `Project not found: <id>`, and from `projects results` prints `Results not found for project: <id>`. No command treats `401`, `403` or `422` differently from other statuses. `health` prints `Failed to connect to API: ...` when the connection fails.
 
-## research-platform script
-
-> **Not wired.** `pyproject.toml` declares `research-platform = "research_platform:main"`. `main()` in `src/research_platform/__init__.py` only logs `Research platform initialized`; it starts no server and runs no work. Use `research-cli` for command-line access and `uvicorn src.api.main:app` for the API.
-
 ## Web workbench
 
 ### Stack and commands
@@ -186,7 +181,7 @@ The compose `web` service builds `cerebro/web/Dockerfile` (a Node 20 build stage
 
 ## Source map
 
-- `pyproject.toml`: `[project.scripts]` entries `research-cli` and `research-platform`
+- `pyproject.toml`: `[project.scripts]` entry `research-cli`
 - `src/cli/main.py`: root group, `config`, `health`, `completion`
 - `src/cli/commands/agents.py`, `src/cli/commands/authority.py`, `src/cli/commands/projects.py`, `src/cli/commands/runs.py`, `src/cli/commands/tokens.py`: command groups
 - `src/cli/client.py`: `ResearchAPIClient`, `APIError`, retry policy, token subject decoding
@@ -195,7 +190,6 @@ The compose `web` service builds `cerebro/web/Dockerfile` (a Node 20 build stage
 - `src/cli/websocket_client.py`: `CLIWebSocketClient` used by `progress --stream`
 - `src/cli/utils.py`: file loading, `key=value` parsing, interactive prompts
 - `.env.cli.example`: example CLI environment file
-- `src/research_platform/__init__.py`: the `research-platform` entry point stub
 - `cerebro/web/src/router/index.tsx`: route table
 - `cerebro/web/src/api/`: API clients (`client.ts`, `auth.ts`, `websocket.ts`, `research.ts`, `agents.ts`, `runs.ts`, `costs.ts`, `workflows.ts`, `workbench.ts` (run and workflow contract types), `session.ts` (login and logout))
 - `cerebro/web/src/pages/`: page components

@@ -241,11 +241,11 @@ A field is listed here when a production module outside `src/core/config.py` rea
 
 ### Constraint pinning
 
-> **Off by default.** With `ENABLE_CONSTRAINT_PINNING=true`, supervisors extract constraints before compaction and only log what they find.
+> **Off by default.** With `ENABLE_CONSTRAINT_PINNING=true`, supervisors extract constraints from the original query before compaction and inject them into outgoing worker messages (`BaseSupervisor.send_message_to_worker`).
 
 | Setting | Default | Read by | Effect |
 |---|---|---|---|
-| `ENABLE_CONSTRAINT_PINNING` | `false` | `src/agents/supervisors/base_supervisor.py` (`execute`) | extracts constraints from the original query before compaction and logs the extraction; extraction only |
+| `ENABLE_CONSTRAINT_PINNING` | `false` | `src/agents/supervisors/base_supervisor.py` (`execute`, `send_message_to_worker`) | extracts constraints from the original query before compaction, logs the extraction and injects active constraints into outgoing worker messages |
 | `CONSTRAINT_TYPES` | `["routing", "qa", "format", "security"]` | `src/agents/supervisors/base_supervisor.py` (`execute`) | constraint types to extract; accepts a JSON array or a comma-separated string; each element must be one of `routing`, `qa`, `format`, `security` |
 
 ### Tracing and telemetry

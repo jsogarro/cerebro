@@ -14,7 +14,7 @@ This guide lists the limits the code applies to request rate, concurrency, datab
 
 `RateLimitMiddleware` counts requests in Redis with an in-memory fallback; the keys, response headers and exempt paths are in [HTTP API](reference/03-http-api.md#rate-limiting). The in-memory fallback is per process, so with several Uvicorn workers or replicas a Redis outage multiplies the effective limit by the process count.
 
-The image runs Uvicorn with `--workers 1`: one process per container, made non-dumpable at import (`src/core/process_hardening.py`) so same-uid children cannot read its environment secrets, and scaled by replicas. The process has its own database pool, its own in-memory execution registry and its own routing cache. Docker Compose does not override the command in the production file, and the `GUNICORN_*` variables it sets are not read ([configuration](reference/02-configuration.md)).
+The image runs Uvicorn with `--workers 1`: one process per container, made non-dumpable at import (`src/core/process_hardening.py`) so same-uid children cannot read its environment secrets, and scaled by replicas. The process has its own database pool, its own in-memory execution registry and its own routing cache. Docker Compose does not override the command in the production file ([configuration](reference/02-configuration.md)).
 
 ## Execution concurrency
 
@@ -26,7 +26,7 @@ The image runs Uvicorn with `--workers 1`: one process per container, made non-d
 | `MixtureOfAgentsRequest.max_parallel` | Request body field of `POST /api/v1/agents/mixture` | 3 (allowed 1 to 5) | Agents run in parallel for one mixture request | `src/models/agent_api_models.py`, `src/api/services/agent_execution_service.py` |
 | `MAX_PARALLEL_WORKERS` | Setting / environment variable | 5 | Upper bound on parallel workers the router allocates to a query | `src/core/config.py`, `src/ai_brain/router/factory.py` (`settings_to_router_config`) |
 | `AGENTS_MAX_WORKERS_PER_SUPERVISOR` | Setting / environment variable | 10 | Upper bound on agents per query in the router (`max_agents`) | `src/core/config.py`, `src/ai_brain/router/factory.py` |
-| `COST_MAX_PER_REQUEST` | Setting / environment variable | 0.10 (USD) | Copied to the router's `cost_threshold`, which nothing reads, so it limits nothing (see [MASR routing](reference/06-masr-routing.md)) | `src/core/config.py`, `src/ai_brain/router/factory.py` |
+| `COST_MAX_PER_REQUEST` | Setting / environment variable | 0.10 (USD) | Per-request cost ceiling that `CostOptimizer._filter_candidates` filters candidate models against (see [MASR routing](reference/06-masr-routing.md)) | `src/core/config.py`, `src/ai_brain/router/factory.py`, `src/ai_brain/router/cost_optimizer.py` |
 
 Both service counters are per process and live in memory. Each container admits up to 50 concurrent executions, and each Kubernetes replica adds its own. For how runs are admitted and stored, see [durable runs and events](reference/08-durable-runs-and-events.md); for routing allocation, see [MASR routing](reference/06-masr-routing.md).
 
@@ -44,7 +44,7 @@ The engine also sets `pool_pre_ping=True` and `pool_recycle=3600` and uses `Asyn
 
 ## Model calls
 
-The application builds `GeminiService(api_key=settings.GEMINI_API_KEY)` (in `src/api/main.py`, `src/agents/llm_worker_base.py` and two services), so `GeminiConfig` takes its dataclass defaults:
+The application builds `GeminiService(api_key=settings.GEMINI_API_KEY)` (in `src/api/main.py`, `src/agents/llm_worker_base.py` and two services). Unless a caller passes an explicit `config` object (`GeminiService(config=...)`), `GeminiService` calls `GeminiConfig.from_env`, so these defaults apply when the corresponding environment variables are unset:
 
 | Setting (`GeminiConfig` field) | Default | Meaning |
 |---|---|---|
@@ -53,7 +53,7 @@ The application builds `GeminiService(api_key=settings.GEMINI_API_KEY)` (in `src
 | `max_retries`, `retry_delay` | 3, 1.0 | Fields of the config; the call path retries with a `tenacity` decorator of 3 attempts and exponential waits between 5 and 30 seconds (`GeminiService._generate_content`) |
 | `cache_enabled`, `cache_ttl` | `true`, 3600 seconds | Response caching, active only when a Redis `cache_client` is passed to `GeminiService`; the call sites above pass none, so it is inactive |
 
-The environment variables `GEMINI_RATE_LIMIT`, `GEMINI_RATE_PERIOD`, `GEMINI_MAX_CONCURRENT`, `GEMINI_CACHE_ENABLED` and `GEMINI_CACHE_TTL` are read only by `GeminiConfig.from_env()`, which `GeminiService` calls only when it is created with neither an API key nor a config object. The call sites in this repository always pass an API key. To change the limits, construct the service with a `GeminiConfig`. For provider selection, see [LLM providers](reference/10-llm-providers.md).
+With either an `api_key` argument or no arguments, `GeminiConfig.from_env()` reads `GEMINI_MODEL`, `GEMINI_TEMPERATURE`, `GEMINI_TOP_P`, `GEMINI_TOP_K`, `GEMINI_MAX_TOKENS`, `GEMINI_RATE_LIMIT`, `GEMINI_RATE_PERIOD` and `GEMINI_MAX_CONCURRENT` (and replaces only `GEMINI_API_KEY` when `api_key` is supplied). `GEMINI_CACHE_ENABLED` and `GEMINI_CACHE_TTL` also have readers in `from_env()`, though production call sites pass no `cache_client`. Pass an explicit `GeminiConfig` to bypass environment variables. For provider selection, see [LLM providers](reference/10-llm-providers.md).
 
 ## Routing cache
 
@@ -67,6 +67,6 @@ The environment variables `GEMINI_RATE_LIMIT`, `GEMINI_RATE_PERIOD`, `GEMINI_MAX
 
 ## Measuring
 
-The `llm_*` Prometheus series on `/metrics` (`llm_call_duration_seconds`, `llm_tokens_total`, `llm_cost_usd_total`, `llm_request_cost_drift_ratio`, `llm_cost_drift_events_total`) show model latency, token use and cost for calls made through the provider package; `GeminiService` calls, the default client, are not recorded. `/metrics` requires a bearer token; see [security, audit and observability](reference/12-security-audit-observability.md) and [deployment and monitoring](deployment-monitoring-guide.md).
+The `llm_*` Prometheus series on `/metrics` (`llm_call_duration_seconds`, `llm_tokens_total`, `llm_cost_usd_total`, `llm_request_cost_drift_ratio`, `llm_cost_drift_events_total`) show model latency, token use and cost. Calls through the provider package record all fields; direct `GeminiService` calls are also counted by default (`record_metrics=True`) with tokens and latency and `cost_usd=0.0` (while `GeminiProvider` passes `record_metrics=False` so each call is recorded once). `/metrics` requires a bearer token; see [security, audit and observability](reference/12-security-audit-observability.md) and [deployment and monitoring](deployment-monitoring-guide.md).
 
 `make load-test` starts Locust with `tests/load/locustfile.py` against `http://localhost:8000`; see the [testing guide](testing-guide.md#load-tests).

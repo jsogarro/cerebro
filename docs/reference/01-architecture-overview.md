@@ -28,7 +28,7 @@ Cerebro is a FastAPI application that accepts research queries, routes each one 
 | Web workbench | Active (partly backed; see [CLI and web clients](13-cli-and-web-clients.md)) | `web` compose service | `cerebro/web`, `docker-compose.yml` |
 | Persistence | Active | `init_db` during `lifespan` | `src/models/db/session.py` (`init_db`, `get_session_factory`) |
 
-Subsystems are detailed on their own pages ([documentation index](../README.md)). Any feature without a production caller (such as the execution-policy fixture mode of `DirectExecutionService`) is noted on its owning reference page (see [research execution](05-research-execution.md#fixture-mode)).
+Subsystems are detailed on their own pages ([documentation index](../README.md)). Test seams (such as the execution-policy fixture mode of `DirectExecutionService`, which has no HTTP entry point) and features without a production caller are noted on their owning reference pages (see [research execution](05-research-execution.md#fixture-mode)).
 
 ## Processes
 
