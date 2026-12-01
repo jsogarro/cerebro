@@ -625,15 +625,7 @@ def test_gold_fixture_contract_and_security_properties() -> None:
 
 def test_retrieval_gold_matches_ratchet_floor() -> None:
     fixture = _load_fixture()
-    cases = fixture["cases"]
-    human_count = sum(1 for c in cases if c["label_source"] == "human")
-
-    summaries = evaluate_arms(cases, {"base": select_bounded_arm})
-    sys.stdout.write(
-        "\n" + format_slice_table(summaries, human_count=human_count) + "\n"
-    )
-
-    assert_ratchet_floor(summaries["base"].by_slice, fixture["ratchet_floor"])
+    sys.stdout.write("\n" + _evaluate_fixture_report(fixture) + "\n")
 
 
 def test_ranker_reversal_control_falls_below_floor(
@@ -810,31 +802,59 @@ def _dedupe_cases_by_id(
     return unique
 
 
-def _run_private_fixture(path: Path) -> str:
-    fixture = _load_fixture(path)
-    cases = fixture["cases"]
+def _resolve_floor_target(
+    human_cases: Sequence[Mapping[str, Any]],
+    authored_cases: Sequence[Mapping[str, Any]],
+    human_summary: ArmSummary | None,
+    authored_summary: ArmSummary | None,
+    arm: ArmFn,
+) -> Mapping[str, SliceSummary]:
+    if human_summary is not None and authored_summary is not None:
+        return evaluate_arms([*human_cases, *authored_cases], {"base": arm})[
+            "base"
+        ].by_slice
+    summary = human_summary if human_summary is not None else authored_summary
+    return {} if summary is None else summary.by_slice
+
+
+def _evaluate_fixture_report(
+    fixture: Mapping[str, Any],
+    *,
+    arm: ArmFn = select_bounded_arm,
+) -> str:
+    cases = fixture.get("cases") or []
+    if not cases:
+        raise AssertionError("retrieval fixture contains no cases")
+
     human_cases = _dedupe_cases_by_id(
         [c for c in cases if c["label_source"] == "human"]
     )
     authored_cases = [c for c in cases if c["label_source"] != "human"]
 
     sections: list[str] = []
-    floor_target: Mapping[str, SliceSummary] | None = None
+    human_summary: ArmSummary | None = None
+    authored_summary: ArmSummary | None = None
     if human_cases:
-        human_summaries = evaluate_arms(human_cases, {"base": select_bounded_arm})
+        human_summaries = evaluate_arms(human_cases, {"base": arm})
+        human_summary = human_summaries["base"]
         sections.append(
             format_slice_table(human_summaries, human_count=len(human_cases))
         )
-        floor_target = human_summaries["base"].by_slice
     if authored_cases:
-        authored_summaries = evaluate_arms(authored_cases, {"base": select_bounded_arm})
+        authored_summaries = evaluate_arms(authored_cases, {"base": arm})
+        authored_summary = authored_summaries["base"]
         sections.append(format_slice_table(authored_summaries, human_count=0))
-        if floor_target is None:
-            floor_target = authored_summaries["base"].by_slice
 
-    if "ratchet_floor" in fixture and floor_target is not None:
+    if "ratchet_floor" in fixture:
+        floor_target = _resolve_floor_target(
+            human_cases, authored_cases, human_summary, authored_summary, arm
+        )
         assert_ratchet_floor(floor_target, fixture["ratchet_floor"])
     return "\n\n".join(sections)
+
+
+def _run_private_fixture(path: Path) -> str:
+    return _evaluate_fixture_report(_load_fixture(path))
 
 
 def test_private_fixture_from_env_or_skip() -> None:
@@ -1005,7 +1025,12 @@ def test_private_fixture_entry_point_runs_when_env_set(
     )
     monkeypatch.setenv(PRIVATE_FIXTURE_ENV, str(private_file))
 
-    test_private_fixture_from_env_or_skip()
+    try:
+        test_private_fixture_from_env_or_skip()
+    except pytest.skip.Exception as exc:
+        pytest.fail(
+            f"test_private_fixture_from_env_or_skip unexpectedly skipped: {exc}"
+        )
     captured = capsys.readouterr().out
     assert "1/50" in captured
     assert "0.670 to 0.888" in captured
@@ -1017,3 +1042,125 @@ def test_private_fixture_entry_point_skips_when_env_unset(
     monkeypatch.delenv(PRIVATE_FIXTURE_ENV, raising=False)
     with pytest.raises(pytest.skip.Exception, match=PRIVATE_FIXTURE_ENV):
         test_private_fixture_from_env_or_skip()
+
+
+def test_default_entry_point_separates_human_cohort_and_dedupes_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fixture = _load_fixture()
+    neg_template = next(c for c in fixture["cases"] if c["slice"] == "negative_control")
+    human_neg = {
+        **neg_template,
+        "id": "human-neg-dup",
+        "label_source": "human",
+    }
+    augmented = {
+        **fixture,
+        "cases": [*fixture["cases"], *([human_neg] * 50)],
+    }
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_load_fixture",
+        lambda _path=GOLD_FIXTURE_PATH: augmented,
+    )
+
+    test_retrieval_gold_matches_ratchet_floor()
+    out = capsys.readouterr().out.strip()
+    assert "\n\n" in out, "expected separate human and authored sections"
+    human_sec, authored_sec = out.split("\n\n", 1)
+    assert "1/50" in human_sec
+    assert "below 50-case minimum" in human_sec
+    assert "— 50 distinct human-labelled cases" not in human_sec
+    assert "meets 50-case minimum" not in human_sec
+    mean_line = next(
+        line
+        for line in human_sec.splitlines()
+        if line.startswith("MEAN (non-negative)")
+    )
+    assert mean_line.split() == [
+        "MEAN",
+        "(non-negative)",
+        "0",
+        "n/a",
+        "n/a",
+        "n/a",
+        "n/a",
+    ]
+    assert "authored regression anchors" in authored_sec
+
+
+def test_mixed_private_fixture_fails_when_only_authored_cohort_regresses(
+    tmp_path: Path,
+) -> None:
+    fixture = _load_fixture()
+    human_exact = {
+        **next(c for c in fixture["cases"] if c["slice"] == "exact_id"),
+        "id": "human-exact-1",
+        "label_source": "human",
+    }
+    authored_paraphrase_ok = next(
+        c for c in fixture["cases"] if c["id"] == "paraphrase_conformal_covariate_shift"
+    )
+    authored_paraphrase_miss = next(
+        c for c in fixture["cases"] if c["id"] == "paraphrase_synonym_gap_lexical_hard"
+    )
+    mixed_floor = {
+        "exact_id": {"recall_at_10": 1.0, "mrr": 1.0, "span_survival": 1.0},
+        "paraphrase": {"recall_at_10": 1.0, "mrr": 1.0, "span_survival": 1.0},
+    }
+
+    passing_path = tmp_path / "mixed_pass.json"
+    passing_path.write_text(
+        json.dumps(
+            {
+                "version": "1.0.0",
+                "ratchet_floor": mixed_floor,
+                "cases": [human_exact, authored_paraphrase_ok],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_ok = _run_private_fixture(passing_path)
+    assert "1/50" in out_ok
+    assert "authored regression anchors" in out_ok
+
+    regressed_path = tmp_path / "mixed_authored_regressed.json"
+    regressed_path.write_text(
+        json.dumps(
+            {
+                "version": "1.0.0",
+                "ratchet_floor": mixed_floor,
+                "cases": [human_exact, authored_paraphrase_miss],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match=r"paraphrase\.recall_at_10"):
+        _run_private_fixture(regressed_path)
+
+
+def test_empty_private_fixture_and_empty_eval_with_nonempty_floor_fail(
+    tmp_path: Path,
+) -> None:
+    empty_path = tmp_path / "empty_private.json"
+    empty_path.write_text(
+        json.dumps(
+            {
+                "version": "1.0.0",
+                "ratchet_floor": {
+                    "exact_id": {"recall_at_10": 1.0, "mrr": 1.0, "span_survival": 1.0}
+                },
+                "cases": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match=r"contains no cases"):
+        _run_private_fixture(empty_path)
+
+    with pytest.raises(AssertionError, match=r"missing slice 'exact_id' in evaluation"):
+        assert_ratchet_floor(
+            {},
+            {"exact_id": {"recall_at_10": 1.0, "mrr": 1.0, "span_survival": 1.0}},
+        )
