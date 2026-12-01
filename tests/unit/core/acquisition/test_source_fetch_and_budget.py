@@ -493,9 +493,40 @@ class TestLiteratureWorkerFullTextFetch:
         )
         assert result.status == "success"
         sel = captured_selection[0]
+        # Item 11 (13a): every prompt entry's ref matches exactly one eligible source
+        for entry in sel.prompt_entries:
+            matches = [s for s in sel.eligible_sources if s["ref"] == entry.ref]
+            assert len(matches) == 1
         assert sel.prompt_entries[0].ref != sel.eligible_sources[0]["ref"]
         # The first prompt entry is the high-ranked 2401.99999 paper!
         assert fetched_urls == ["https://arxiv.org/pdf/2401.99999"]
+
+        # Item 11 (13a): missing ref and duplicated ref read failed with zero fetcher calls
+        fetched_urls.clear()
+        from dataclasses import replace
+
+        from src.core.acquisition.search_result import BoundedSelectionResult
+
+        dup_source = sel.eligible_sources[0]
+        bad_selection = BoundedSelectionResult(
+            eligible_sources=[dup_source, dict(dup_source)],
+            prompt_entries=[
+                replace(sel.prompt_entries[0], ref="ref-does-not-exist"),
+                replace(sel.prompt_entries[1], ref=dup_source["ref"]),
+            ],
+            rendered_sources=sel.rendered_sources,
+            diagnostics=sel.diagnostics,
+        )
+        bad_full_text = await agent._fetch_full_text_sources(
+            bad_selection,
+            AgentTask(
+                id="lit-join-bad",
+                agent_type="literature_review",
+                input_data={"query": "quantum entanglement spectroscopy"},
+            ),
+        )
+        assert fetched_urls == []
+        assert [e["status"] for e in bad_full_text] == ["failed", "failed"]
 
     @pytest.mark.asyncio
     async def test_committed_ids_survive_failed_analysis(self, tmp_path: Path) -> None:
@@ -743,8 +774,49 @@ class TestLiteratureWorkerFullTextFetch:
         # Test 20b: denied fetches still charge source_fetch, not tool_invocations
         assert ledger.tool_class_counts["source_fetch"] == 3
         assert ledger.tool_invocations == 3  # search + kg + format_citations
-        assert result.output["key_findings"] == ["Finding 1"]
-        assert result.output["total_sources"] == 3
+
+        # Item 11 (15): output minus full_text equals the abstract-only output at cap 0
+        orig_cap = settings.SOURCE_FETCH_MAX_PER_RUN
+        settings.SOURCE_FETCH_MAX_PER_RUN = 0
+        try:
+            integration_cap0 = MCPIntegration(
+                mcp_client=_fake_search_client(sources),
+                enable_fallback=False,
+                identity=ToolCallIdentity("run-lit-1", "task-lit-1", "att-1", None),
+                grants=_issued_research_grants(include_fetch=True),
+                budget=BudgetLedger(entry.budget_ceiling),
+                snapshot_store=FilesystemSnapshotStore(root=tmp_path / "snaps-cap0"),
+                source_fetcher=stub_fetcher,
+            )
+            result_cap0 = await _make_lit_agent(integration_cap0).execute(
+                AgentTask(
+                    id="task-lit-1",
+                    agent_type="literature_review",
+                    input_data={"query": "quantum optimization"},
+                    context={
+                        "run_id": "run-lit-1",
+                        "task_id": "task-lit-1",
+                        "attempt_id": "att-1",
+                    },
+                )
+            )
+        finally:
+            settings.SOURCE_FETCH_MAX_PER_RUN = orig_cap
+
+        def _normalize_output(out: dict[str, Any]) -> dict[str, Any]:
+            cleaned: dict[str, Any] = {}
+            for k, v in out.items():
+                if k == "full_text":
+                    continue
+                if isinstance(v, dict) and "tool_invocation_id" in v:
+                    cleaned[k] = {
+                        sk: sv for sk, sv in v.items() if sk != "tool_invocation_id"
+                    }
+                else:
+                    cleaned[k] = v
+            return cleaned
+
+        assert _normalize_output(result.output) == _normalize_output(result_cap0.output)
 
     @pytest.mark.asyncio
     async def test_redirects_and_non_pdf_and_empty_pdf_with_real_fetcher(
@@ -753,8 +825,10 @@ class TestLiteratureWorkerFullTextFetch:
         """Test 16 & 17: real HardenedHttpFetcher over MockTransport with fake DNS."""
         valid_pdf = _make_pdf(["Redirected paper content"])
         blank_pdf = _make_pdf([""])
+        requested_hosts: list[str] = []
 
         def handler(req: httpx.Request) -> httpx.Response:
+            requested_hosts.append(req.url.host)
             if req.url.host == "arxiv.org" and req.url.path == "/pdf/2401.00001":
                 return httpx.Response(
                     302, headers={"Location": "https://doi.org/10.1234/blocked"}
@@ -846,6 +920,9 @@ class TestLiteratureWorkerFullTextFetch:
         assert result.status == "success"
         by_status = [e["status"] for e in result.output["full_text"]]
         assert by_status == ["failed", "acquired", "fetched_no_text", "failed"]
+        # Item 7: doi.org was never contacted — the redirect was blocked before request
+        assert "doi.org" not in requested_hosts
+        assert "export.arxiv.org" in requested_hosts
         # Only the valid redirected PDF recorded an evidence row
         assert len(recorder.calls) == 1
 
@@ -853,7 +930,9 @@ class TestLiteratureWorkerFullTextFetch:
     async def test_fetched_text_stays_out_of_prompt_and_not_durable_status(
         self, tmp_path: Path
     ) -> None:
-        """Test 18 & 21: fetched marker is in the store, never in the prompt; no recorder -> fetched_not_recorded."""
+        """Item 1 (Test 18 & 21): real analysis method runs; marker is in snapshot store, absent from prompt and worker output."""
+        import json
+
         marker = "UNIQUE-FULLTEXT-MARKER-424242"
         pdf_bytes = _make_pdf([f"Full text body containing {marker} only."])
 
@@ -876,7 +955,28 @@ class TestLiteratureWorkerFullTextFetch:
             source_fetcher=stub_fetcher,
             # No source_recorder -> non-durable direct call (Test 21)
         )
-        agent = _make_lit_agent(integration, captured_prompts=captured_prompts)
+        # Keep the production _analyze_literature_with_gemini; stub only _generate_with_routing
+        agent = LiteratureReviewAgent(config={"mcp_integration": integration})
+
+        async def _fake_generate(
+            prompt: str, task: AgentTask, **_kwargs: Any
+        ) -> tuple[str, float]:
+            captured_prompts.append(prompt)
+            return (
+                json.dumps(
+                    {
+                        "literature_analysis": {
+                            "key_findings": ["Finding 1"],
+                            "research_gaps": ["Gap 1"],
+                            "methodologies_used": ["Method 1"],
+                            "quality_assessment": "Solid",
+                        }
+                    }
+                ),
+                0.9,
+            )
+
+        agent._generate_with_routing = _fake_generate  # type: ignore[method-assign]
         result = await agent.execute(
             AgentTask(
                 id="lit-no-prompt-leak",
@@ -887,7 +987,7 @@ class TestLiteratureWorkerFullTextFetch:
         assert result.status == "success"
         assert result.output["full_text"][0]["status"] == "fetched_not_recorded"
         assert "evidence_id" not in result.output["full_text"][0]
-        # Prove the marker IS in the snapshot store and ABSENT from the prompt
+        # Prove the marker IS in the snapshot store and ABSENT from every prompt and worker output
         stored_files = list((tmp_path / "snaps").rglob("*"))
         assert any(
             p.is_file() and marker.encode("utf-8") in p.read_bytes()
@@ -895,12 +995,15 @@ class TestLiteratureWorkerFullTextFetch:
         )
         assert captured_prompts
         assert all(marker not in prompt for prompt in captured_prompts)
+        serialized_output = json.dumps(result.output, sort_keys=True, default=str)
+        assert marker not in serialized_output
 
     @pytest.mark.asyncio
     async def test_failure_isolation_budget_exceeded_and_cancellation(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Test 19: raising fetcher marks entry failed; exceeded ledger and cancellation propagate."""
+        """Item 8 (Test 19): raising fetcher isolated; budget stops before analysis/tools; outer cancel cancels fetch; deadline drops slow fetch."""
+        import src.agents.literature_review_agent as lit_module
 
         async def raising_fetcher(
             _req: SourceFetchInput, _ctx: ToolCallContext
@@ -926,7 +1029,7 @@ class TestLiteratureWorkerFullTextFetch:
         assert result.status == "success"
         assert result.output["full_text"][0]["status"] == "failed"
 
-        # Exceeded ledger propagates BudgetExceededError out of worker
+        # Exceeded ledger propagates BudgetExceededError BEFORE analysis or later tools run
         budget = ExecutionBudget(
             max_cost_usd=Decimal("1.00"),
             max_total_tokens=10_000,
@@ -936,9 +1039,9 @@ class TestLiteratureWorkerFullTextFetch:
             task_timeout_seconds=120,
         )
         ledger = BudgetLedger(budget)
-        # Allow search (1 tool invocation), then mark ledger exceeded before fetch runs
+        exc_client = _fake_search_client(sources)
         integration_exc = MCPIntegration(
-            mcp_client=_fake_search_client(sources),
+            mcp_client=exc_client,
             enable_fallback=False,
             budget=ledger,
             snapshot_store=store,
@@ -948,13 +1051,25 @@ class TestLiteratureWorkerFullTextFetch:
 
         async def _search_then_exceed(*args: Any, **kwargs: Any) -> dict[str, Any]:
             res = await orig_search(*args, **kwargs)
-            # Exhaust ledger after search succeeds
             with contextlib.suppress(BudgetExceededError):
                 ledger.charge_tool_invocation()
             return res
 
         integration_exc.search_academic_sources = _search_then_exceed  # type: ignore[method-assign]
-        agent_exc = _make_lit_agent(integration_exc)
+        agent_exc = LiteratureReviewAgent(config={"mcp_integration": integration_exc})
+        analysis_called = False
+
+        async def _track_analysis(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            nonlocal analysis_called
+            analysis_called = True
+            return {
+                "key_findings": ["F"],
+                "research_gaps": ["G"],
+                "methodologies_used": ["M"],
+                "quality_assessment": "Q",
+            }
+
+        agent_exc._analyze_literature_with_gemini = _track_analysis  # type: ignore[method-assign]
         with pytest.raises(BudgetExceededError):
             await agent_exc.execute(
                 AgentTask(
@@ -963,28 +1078,89 @@ class TestLiteratureWorkerFullTextFetch:
                     input_data={"query": "quantum optimization"},
                 )
             )
+        assert not analysis_called
+        exc_client.build_knowledge_graph.assert_not_called()
+        exc_client.format_citations.assert_not_called()
 
-        # Cancellation propagates
-        async def cancelling_fetcher(
+        # Outer cancellation cancels in-flight fetch tasks and propagates CancelledError
+        started = asyncio.Event()
+        never_set = asyncio.Event()
+        fetch_cancelled = asyncio.Event()
+
+        async def blocking_fetcher(
             _req: SourceFetchInput, _ctx: ToolCallContext
         ) -> FetchedSource:
-            raise asyncio.CancelledError
+            started.set()
+            try:
+                await never_set.wait()
+            except asyncio.CancelledError:
+                fetch_cancelled.set()
+                raise
+            raise AssertionError("unreachable")
 
         integration_cancel = MCPIntegration(
             mcp_client=_fake_search_client(sources),
             enable_fallback=False,
             snapshot_store=store,
-            source_fetcher=cancelling_fetcher,
+            source_fetcher=blocking_fetcher,
         )
         agent_cancel = _make_lit_agent(integration_cancel)
-        with pytest.raises(asyncio.CancelledError):
-            await agent_cancel.execute(
+        exec_task = asyncio.create_task(
+            agent_cancel.execute(
                 AgentTask(
-                    id="lit-cancel",
+                    id="lit-cancel-outer",
                     agent_type="literature_review",
                     input_data={"query": "quantum optimization"},
                 )
             )
+        )
+        await started.wait()
+        exec_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await exec_task
+        assert fetch_cancelled.is_set()
+
+        # Shared fetch deadline: blocked fetch reads failed, fast fetch reads acquired, task succeeds
+        monkeypatch.setattr(lit_module, "_FULL_TEXT_FETCH_TIMEOUT_SECONDS", 0.5)
+        fast_pdf = _make_pdf(["Fast paper text"])
+        slow_gate = asyncio.Event()
+
+        async def mixed_speed_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            if req.source_uri.endswith("/2401.00081"):
+                await slow_gate.wait()
+            return FetchedSource(
+                content=fast_pdf,
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        two_sources = [
+            _make_source(1, url="https://arxiv.org/abs/2401.00081", provider_id="slow"),
+            _make_source(2, url="https://arxiv.org/abs/2401.00082", provider_id="fast"),
+        ]
+        integration_deadline = MCPIntegration(
+            mcp_client=_fake_search_client(two_sources),
+            enable_fallback=False,
+            snapshot_store=store,
+            source_fetcher=mixed_speed_fetcher,
+            source_recorder=_StubSourceRecorder(),
+        )
+        res_deadline = await _make_lit_agent(integration_deadline).execute(
+            AgentTask(
+                id="lit-deadline",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+            )
+        )
+        assert res_deadline.status == "success"
+        assert [e["status"] for e in res_deadline.output["full_text"]] == [
+            "failed",
+            "acquired",
+        ]
+        assert "evidence_id" not in res_deadline.output["full_text"][0]
+        assert res_deadline.output["full_text"][1]["evidence_id"] == "evidence-ft-1"
 
     @pytest.mark.asyncio
     async def test_separate_budgets_and_per_run_fetch_cap_across_tasks(

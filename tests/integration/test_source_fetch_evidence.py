@@ -562,3 +562,88 @@ async def test_record_fetched_source_refuses_non_academic_paper_source_type(
                 select(AgentEvidence).where(AgentEvidence.run_id == run_id)
             )
         ).scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_html_response_with_real_recorder_writes_zero_artifact_and_evidence_rows(
+    test_engine: AsyncEngine, tmp_path: Path
+) -> None:
+    """Item 7 (part): real HardenedHttpFetcher + SearchEvidenceRecorder on HTML -> no_text and 0 DB rows."""
+    import httpx
+
+    from src.core.acquisition.fetch_tool import HardenedHttpFetcher
+    from src.core.tools.outbound import SOURCE_FETCH_OUTBOUND_HOSTS
+
+    session_factory = async_sessionmaker(
+        test_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    run_id = "run-fetch-html-1"
+    task_id = "task-fetch-html-1"
+    attempt_id = "attempt-fetch-html-1"
+    grants = _grants(run_id, task_id)
+    async with session_factory() as session:
+        await seed_run_task_attempt(
+            session,
+            organization_id=ORG_ID,
+            run_id=run_id,
+            task_id=task_id,
+            attempt_id=attempt_id,
+        )
+        cap_repo = CapabilityRepository(session)
+        for grant in grants:
+            await cap_repo.create_grant(grant, organization_id=ORG_ID)
+        await session.commit()
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"<html><body>Not a PDF</body></html>",
+            headers={"content-type": "text/html"},
+        )
+
+    async def static_dns(_host: str, _port: int) -> list[str]:
+        return ["93.184.216.34"]
+
+    store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+    audit_store = SessionToolAuditStore(session_factory)
+    recorder = SearchEvidenceRecorder(session_factory=session_factory, store=store)
+    fetcher = HardenedHttpFetcher(
+        declared_hosts=SOURCE_FETCH_OUTBOUND_HOSTS,
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        dns_resolver=static_dns,
+    )
+    integration = MCPIntegration(
+        enable_fallback=False,
+        identity=ToolCallIdentity(
+            run_id=run_id,
+            task_id=task_id,
+            attempt_id=attempt_id,
+            organization_id=str(ORG_ID),
+        ),
+        boundary=build_tool_boundary(audit_store=audit_store),
+        grants=grants,
+        evidence_recorder=recorder,
+        source_recorder=recorder,
+        snapshot_store=store,
+        source_fetcher=fetcher,
+    )
+    res = await integration.fetch_source(
+        "https://arxiv.org/pdf/2401.00099",
+        source_type=SourceType.ACADEMIC_PAPER,
+        input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+    )
+    assert res["success"] is True
+    assert res["recording"] == "no_text"
+    assert res["evidence_id"] is None
+
+    async with session_factory() as session:
+        assert (
+            await session.execute(
+                select(AgentArtifact).where(AgentArtifact.run_id == run_id)
+            )
+        ).scalars().all() == []
+        assert (
+            await session.execute(
+                select(AgentEvidence).where(AgentEvidence.run_id == run_id)
+            )
+        ).scalars().all() == []

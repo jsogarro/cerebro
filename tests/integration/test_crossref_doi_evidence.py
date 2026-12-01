@@ -118,7 +118,7 @@ async def test_crossref_evidence_persisted_replayed_and_concurrent_safe(
     doi = "10.1234/durable-record"
     message = {
         "DOI": "10.1234/DURABLE-RECORD",
-        "title": ["Title Only Without Abstract"],
+        "title": ["Gödel's Theorem — Résumé Without Abstract"],
         "author": [{"family": "Turing", "given": "Alan"}],
         "issued": {"date-parts": [[1950]]},
     }
@@ -194,7 +194,13 @@ async def test_crossref_evidence_persisted_replayed_and_concurrent_safe(
             )
         ).scalar_one()
         stored_bytes = store.get(art.storage_uri)
-        assert json.loads(stored_bytes.decode("utf-8")) == first["record"]
+        expected_canonical_bytes = json.dumps(
+            first["record"],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        assert stored_bytes == expected_canonical_bytes
 
     # Test 5a: Replay within the same attempt -> one transport call, one invocation, one evidence row
     second = await integration.resolve_doi(doi)
