@@ -1,0 +1,985 @@
+"""Tests for literature full-text fetching, eligibility, redirects, and tool-class budgets."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import inspect
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from fpdf import FPDF
+
+import src.core.budget as budget_module
+from src.agents.integrations.mcp_integration import MCPIntegration
+from src.agents.integrations.mcp_tool_specs import (
+    TOOL_SOURCE_FETCH,
+)
+from src.agents.literature_review_agent import (
+    LiteratureAnalysisError,
+    LiteratureReviewAgent,
+)
+from src.agents.models import AgentTask
+from src.agents.tools.mediation import (
+    ToolCallIdentity,
+)
+from src.api.services.workflow_catalog import default_workflow_entries
+from src.core.acquisition.fetch_tool import (
+    FetchedSource,
+    HardenedHttpFetcher,
+    SourceFetchInput,
+)
+from src.core.acquisition.snapshots import FilesystemSnapshotStore
+from src.core.budget import (
+    TOOL_BUDGET_CLASSES,
+    TOOL_CLASS_LIMIT_SETTINGS,
+    BudgetExceededError,
+    BudgetLedger,
+)
+from src.core.capabilities.issuer import PlanCapabilityIssuer
+from src.core.config import settings
+from src.core.contracts import ExecutionBudget, WorkerAssignment
+from src.core.contracts.capabilities import CapabilityGrant
+from src.core.tools.outbound import ARXIV_PDF_HOST, SOURCE_FETCH_OUTBOUND_HOSTS
+from src.core.tools.spec import ToolCallContext
+
+PUBLIC_IP = "93.184.216.34"
+
+
+def _make_pdf(pages: list[str]) -> bytes:
+    doc = FPDF()
+    doc.set_creation_date(datetime(2026, 1, 1, tzinfo=UTC))
+    for text in pages:
+        doc.add_page()
+        doc.set_font("Helvetica", size=12)
+        if text:
+            doc.cell(text=text)
+    return bytes(doc.output())
+
+
+def _static_dns(mapping: dict[str, list[str]]):  # type: ignore[no-untyped-def]
+    async def _resolve(host: str, _port: int) -> list[str]:
+        return list(mapping.get(host.lower(), [PUBLIC_IP]))
+
+    return _resolve
+
+
+def _make_source(
+    idx: int,
+    *,
+    url: str,
+    title: str | None = None,
+    abstract: str | None = None,
+    doi: str | None = None,
+    source: str = "arxiv",
+    provider_id: str | None = None,
+) -> dict[str, Any]:
+    rec: dict[str, Any] = {
+        "id": provider_id or f"2401.{idx:05d}",
+        "title": title or f"Quantum Optimization Study {idx}",
+        "abstract": abstract
+        or f"This paper studies quantum optimization method {idx} with strong empirical gains.",
+        "authors": [f"Author {idx}"],
+        "year": 2024,
+        "url": url,
+        "source": source,
+    }
+    if doi is not None:
+        rec["doi"] = doi
+    return rec
+
+
+def _fake_search_client(sources: list[dict[str, Any]]) -> AsyncMock:
+    client = AsyncMock()
+    client.health_check.return_value = {"client": "healthy"}
+    client.search_academic.return_value = {"success": True, "results": sources}
+    client.format_citations.return_value = {
+        "success": True,
+        "citations": [f"Citation for {s['title']}" for s in sources],
+    }
+    client.build_knowledge_graph.return_value = {
+        "success": True,
+        "graph": {"nodes": 1, "edges": 0},
+        "entities": [],
+        "relationships": [],
+    }
+    return client
+
+
+def _issued_research_grants(
+    *,
+    include_fetch: bool = True,
+    hosts: tuple[str, ...] | None = None,
+    run_id: str = "run-lit-1",
+    task_id: str = "task-lit-1",
+) -> tuple[CapabilityGrant, ...]:
+    now = datetime.now(UTC)
+    (entry,) = default_workflow_entries()
+    tools = (
+        entry.tool_allowlist
+        if include_fetch
+        else tuple(t for t in entry.tool_allowlist if t != TOOL_SOURCE_FETCH)
+    )
+    allowed_hosts = entry.allowed_outbound_hosts if hosts is None else hosts
+    worker = WorkerAssignment(
+        worker_id="lit-worker",
+        worker_type="literature_review",
+        objective="Review literature",
+        output_schema={"type": "object"},
+        permission_scopes=("research:read",),
+        tool_allowlist=tools,
+        allowed_outbound_hosts=allowed_hosts,
+    )
+    authority = type(
+        "_Authority",
+        (),
+        {
+            "workers": (worker,),
+            "budget": entry.budget_ceiling,
+            "deadline": now + timedelta(minutes=10),
+        },
+    )()
+    return PlanCapabilityIssuer.issue(
+        authority, run_id=run_id, task_id=task_id, issued_at=now
+    )
+
+
+def _make_lit_agent(
+    integration: MCPIntegration,
+    *,
+    captured_prompts: list[str] | None = None,
+    fail_analysis: bool = False,
+) -> LiteratureReviewAgent:
+    agent = LiteratureReviewAgent(config={"mcp_integration": integration})
+
+    async def _fake_analysis(
+        input_data: dict[str, Any],
+        academic_sources: dict[str, Any],
+        task: AgentTask,
+        *,
+        selection: Any = None,
+    ) -> dict[str, Any]:
+        if captured_prompts is not None and selection is not None:
+            captured_prompts.append(selection.rendered_sources)
+        if fail_analysis:
+            raise LiteratureAnalysisError("model_unavailable")
+        return {
+            "key_findings": ["Finding 1"],
+            "research_gaps": ["Gap 1"],
+            "methodologies_used": ["Method 1"],
+            "quality_assessment": "Solid",
+        }
+
+    agent._analyze_literature_with_gemini = _fake_analysis  # type: ignore[method-assign]
+    return agent
+
+
+class _StubSourceRecorder:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def record_api_response(
+        self, invocation: Any, organization_id: Any, *, source_uri: str
+    ) -> str:
+        return "evidence-api-stub"
+
+    async def record_fetched(
+        self,
+        invocation: Any,
+        organization_id: Any,
+        *,
+        bibliography: Any = None,
+        search_evidence_id: Any = None,
+    ) -> dict[str, Any]:
+        output = invocation.output or {}
+        if not output.get("extracted_text_sha256"):
+            return {"status": "no_text", "evidence_id": None}
+        eid = f"evidence-ft-{len(self.calls) + 1}"
+        self.calls.append(
+            {
+                "invocation": invocation,
+                "bibliography": bibliography,
+                "search_evidence_id": search_evidence_id,
+                "evidence_id": eid,
+            }
+        )
+        return {"status": "recorded", "evidence_id": eid}
+
+
+class TestToolClassBudgets:
+    def test_config_setting_default_and_catalog_entries(self) -> None:
+        assert settings.SOURCE_FETCH_MAX_PER_RUN == 3
+        assert TOOL_BUDGET_CLASSES["source.fetch"] == "source_fetch"
+        assert TOOL_CLASS_LIMIT_SETTINGS["source_fetch"] == "SOURCE_FETCH_MAX_PER_RUN"
+
+        (entry,) = default_workflow_entries()
+        assert TOOL_SOURCE_FETCH in entry.tool_allowlist
+        assert ARXIV_PDF_HOST in entry.allowed_outbound_hosts
+        assert "doi.org" not in entry.allowed_outbound_hosts
+
+    def test_classes_are_independent_unknown_raises_and_exceeded_stops(self) -> None:
+        """Test 20c: independent classes, unknown raises KeyError, exceeded raises BudgetExceededError."""
+        budget = ExecutionBudget(
+            max_cost_usd=Decimal("1.00"),
+            max_total_tokens=10_000,
+            max_tool_invocations=5,
+            max_parallel_tasks=1,
+            max_attempts_per_task=1,
+            task_timeout_seconds=120,
+        )
+        ledger = BudgetLedger(budget, tool_class_limits={"source_fetch": 1, "other": 2})
+        assert ledger.tool_class_counts == {"source_fetch": 0, "other": 0}
+        assert ledger.try_charge_tool_class("source_fetch") is True
+        assert ledger.try_charge_tool_class("source_fetch") is False
+        assert ledger.exceeded is None
+        assert ledger.try_charge_tool_class("other") is True
+        assert ledger.try_charge_tool_class("other") is True
+        assert ledger.try_charge_tool_class("other") is False
+        assert ledger.tool_invocations == 0
+        assert ledger.tool_class_counts == {"source_fetch": 1, "other": 2}
+
+        with pytest.raises(KeyError):
+            ledger.try_charge_tool_class("unknown")
+
+        # Mark ledger exceeded via tool invocations
+        for _ in range(5):
+            ledger.charge_tool_invocation()
+        with pytest.raises(BudgetExceededError):
+            ledger.charge_tool_invocation()
+        with pytest.raises(BudgetExceededError):
+            ledger.try_charge_tool_class("other")
+
+    def test_usage_payload_includes_tool_classes(self) -> None:
+        """Test 20e: usage_payload exposes tool_classes from zero and updates with counts."""
+        budget = ExecutionBudget(
+            max_cost_usd=Decimal("1.00"),
+            max_total_tokens=10_000,
+            max_tool_invocations=10,
+            max_parallel_tasks=1,
+            max_attempts_per_task=1,
+            task_timeout_seconds=120,
+        )
+        ledger = BudgetLedger(budget)
+        assert ledger.usage_payload()["tool_classes"] == {"source_fetch": 0}
+        assert ledger.try_charge_tool_class("source_fetch") is True
+        assert ledger.usage_payload()["tool_classes"] == {"source_fetch": 1}
+
+    @pytest.mark.asyncio
+    async def test_tool_name_decides_budget_class_and_invoke_has_no_budget_param(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test 20d: _invoke takes no budget param; TOOL_BUDGET_CLASSES routes tool charges."""
+        sig = inspect.signature(MCPIntegration._invoke)
+        assert "budget" not in sig.parameters
+        assert "budget_class" not in sig.parameters
+        assert "tool_class" not in sig.parameters
+
+        pdf_bytes = _make_pdf(["Tool budget class test"])
+
+        async def stub_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            return FetchedSource(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        budget = ExecutionBudget(
+            max_cost_usd=Decimal("1.00"),
+            max_total_tokens=10_000,
+            max_tool_invocations=10,
+            max_parallel_tasks=1,
+            max_attempts_per_task=1,
+            task_timeout_seconds=120,
+        )
+        ledger = BudgetLedger(
+            budget, tool_class_limits={"source_fetch": 2, "custom_class": 1}
+        )
+        store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client([]),
+            enable_fallback=False,
+            budget=ledger,
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+        )
+
+        # source.fetch charges source_fetch, not tool_invocations
+        await integration.fetch_source("https://arxiv.org/pdf/2401.00001")
+        assert ledger.tool_class_counts["source_fetch"] == 1
+        assert ledger.tool_invocations == 0
+
+        # mcp.academic_search charges tool_invocations
+        await integration.search_academic_sources("q")
+        assert ledger.tool_invocations == 1
+        assert ledger.tool_class_counts["source_fetch"] == 1
+
+        # Patch TOOL_BUDGET_CLASSES to route datetime_info into custom_class
+        monkeypatch.setattr(
+            budget_module,
+            "TOOL_BUDGET_CLASSES",
+            {**budget_module.TOOL_BUDGET_CLASSES, "datetime_info": "custom_class"},
+        )
+        r1 = await integration.get_datetime_info("current")
+        assert r1["success"] is True
+        assert ledger.tool_class_counts["custom_class"] == 1
+        assert ledger.tool_invocations == 1
+
+        # Second call exceeds custom_class limit (1) and is refused before boundary
+        r2 = await integration.get_datetime_info("current")
+        assert r2["success"] is False
+        assert r2["tool_outcome"] == "skipped_cap"
+        assert ledger.tool_class_counts["custom_class"] == 1
+
+
+class TestLiteratureWorkerFullTextFetch:
+    @pytest.mark.asyncio
+    async def test_cap_order_dedup_and_zero_cap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test 13: cap=3 fetches first 3 distinct arXiv IDs; /abs and /pdf dedup; cap=0 skips all."""
+        pdf_bytes = _make_pdf(["Paper full text content"])
+        fetched_urls: list[str] = []
+
+        async def stub_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            fetched_urls.append(req.source_uri)
+            return FetchedSource(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        sources = [
+            _make_source(1, url="https://arxiv.org/abs/2401.00001", provider_id="a1"),
+            _make_source(
+                2, url="https://arxiv.org/pdf/2401.00001.pdf", provider_id="a2"
+            ),
+            _make_source(
+                3, url="https://export.arxiv.org/abs/2401.00002", provider_id="a3"
+            ),
+            _make_source(4, url="https://arxiv.org/abs/2401.00003", provider_id="a4"),
+            _make_source(5, url="https://arxiv.org/abs/2401.00004", provider_id="a5"),
+            _make_source(6, url="https://arxiv.org/abs/2401.00005", provider_id="a6"),
+        ]
+        recorder = _StubSourceRecorder()
+        store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+            source_recorder=recorder,
+        )
+        agent = _make_lit_agent(integration)
+        task = AgentTask(
+            id="lit-cap",
+            agent_type="literature_review",
+            input_data={"query": "quantum optimization"},
+        )
+        result = await agent.execute(task)
+        assert result.status == "success"
+        full_text = result.output["full_text"]
+        assert len(full_text) == 6
+        assert len(fetched_urls) == 3
+        # Entries 0 and 1 share arXiv id 2401.00001 -> same evidence_id from 1 fetch!
+        assert full_text[0]["status"] == "acquired"
+        assert full_text[1]["status"] == "acquired"
+        assert full_text[0]["evidence_id"] == full_text[1]["evidence_id"]
+        assert full_text[2]["status"] == "acquired"
+        assert full_text[3]["status"] == "acquired"
+        assert full_text[4]["status"] == "skipped_cap"
+        assert "evidence_id" not in full_text[4]
+        assert full_text[5]["status"] == "skipped_cap"
+
+        # Setting at 0 -> zero fetcher calls, all skipped_cap
+        fetched_urls.clear()
+        monkeypatch.setattr(settings, "SOURCE_FETCH_MAX_PER_RUN", 0)
+        integration2 = MCPIntegration(
+            mcp_client=_fake_search_client(sources[:3]),
+            enable_fallback=False,
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+            source_recorder=recorder,
+        )
+        agent2 = _make_lit_agent(integration2)
+        result2 = await agent2.execute(
+            AgentTask(
+                id="lit-cap-zero",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+            )
+        )
+        assert result2.status == "success"
+        assert fetched_urls == []
+        assert all(e["status"] == "skipped_cap" for e in result2.output["full_text"])
+
+    @pytest.mark.asyncio
+    async def test_prompt_entries_join_sources_by_ref_after_reordering(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test 13a: each prompt entry fetches the URL of the source matching its ref, not by index."""
+        monkeypatch.setattr(settings, "SOURCE_FETCH_MAX_PER_RUN", 1)
+        pdf_bytes = _make_pdf(["Joined paper text"])
+        fetched_urls: list[str] = []
+
+        async def stub_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            fetched_urls.append(req.source_uri)
+            return FetchedSource(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        # Source 0 has low query relevance; Source 1 matches the exact query terms so the real selector ranks it first!
+        sources = [
+            _make_source(
+                1,
+                url="https://arxiv.org/abs/2401.11111",
+                title="Unrelated Cooking Recipes",
+                abstract="Boiling pasta and baking sourdough bread.",
+                provider_id="low-rank",
+            ),
+            _make_source(
+                2,
+                url="https://arxiv.org/abs/2401.99999",
+                title="Quantum Entanglement Spectroscopy",
+                abstract="Quantum entanglement spectroscopy measures phase coherence directly.",
+                provider_id="high-rank",
+            ),
+        ]
+        store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+            source_recorder=_StubSourceRecorder(),
+        )
+        agent = _make_lit_agent(integration)
+
+        # Also prove the selector itself builds prompt_entries whose refs match eligible_sources
+        orig_select = agent._select_bounded_sources
+        captured_selection: list[Any] = []
+
+        def _capture_select(*args: Any, **kwargs: Any) -> Any:
+            sel = orig_select(*args, **kwargs)
+            # Reorder eligible_sources differently from prompt_entries to prove join-by-ref
+            from dataclasses import replace
+
+            reordered = replace(
+                sel, eligible_sources=list(reversed(sel.eligible_sources))
+            )
+            captured_selection.append(reordered)
+            return reordered
+
+        agent._select_bounded_sources = _capture_select  # type: ignore[method-assign]
+
+        result = await agent.execute(
+            AgentTask(
+                id="lit-join",
+                agent_type="literature_review",
+                input_data={"query": "quantum entanglement spectroscopy"},
+            )
+        )
+        assert result.status == "success"
+        sel = captured_selection[0]
+        assert sel.prompt_entries[0].ref != sel.eligible_sources[0]["ref"]
+        # The first prompt entry is the high-ranked 2401.99999 paper!
+        assert fetched_urls == ["https://arxiv.org/pdf/2401.99999"]
+
+    @pytest.mark.asyncio
+    async def test_committed_ids_survive_failed_analysis(self, tmp_path: Path) -> None:
+        """Test 13b: when analysis fails after fetching, failed result keeps acquired full_text entries."""
+        pdf_bytes = _make_pdf(["Committed full text"])
+
+        async def stub_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            return FetchedSource(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        sources = [_make_source(1, url="https://arxiv.org/abs/2401.00011")]
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            snapshot_store=FilesystemSnapshotStore(root=tmp_path / "snaps"),
+            source_fetcher=stub_fetcher,
+            source_recorder=_StubSourceRecorder(),
+        )
+        agent = _make_lit_agent(integration, fail_analysis=True)
+        result = await agent.execute(
+            AgentTask(
+                id="lit-fail-analysis",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+            )
+        )
+        assert result.status == "failed"
+        assert result.output["error_code"] == "ANALYSIS_FAILED"
+        assert len(result.output["full_text"]) == 1
+        assert result.output["full_text"][0]["status"] == "acquired"
+        assert result.output["full_text"][0]["evidence_id"] == "evidence-ft-1"
+
+    @pytest.mark.asyncio
+    async def test_eligibility_skips_non_arxiv_and_malformed_urls(
+        self, tmp_path: Path
+    ) -> None:
+        """Test 14: PubMed, DOI, publisher, and malformed arXiv URLs are skipped with zero fetcher calls."""
+        calls: list[str] = []
+
+        async def stub_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            calls.append(req.source_uri)
+            return FetchedSource(
+                content=b"%PDF-1.4",
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        sources = [
+            _make_source(
+                1, url="https://pubmed.ncbi.nlm.nih.gov/38123456/", source="pubmed"
+            ),
+            _make_source(
+                2, url="https://doi.org/10.1038/s41586-024-00001-x", source="crossref"
+            ),
+            _make_source(
+                3,
+                url="https://www.nature.com/articles/s41586-024-00001-x",
+                source="web",
+            ),
+            _make_source(
+                4, url="https://arxiv.org/abs/not-an-arxiv-id", source="arxiv"
+            ),
+            _make_source(
+                5,
+                url="https://arxiv.org/abs/2401.00001/../../etc/passwd",
+                source="arxiv",
+            ),
+        ]
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            snapshot_store=FilesystemSnapshotStore(root=tmp_path / "snaps"),
+            source_fetcher=stub_fetcher,
+            source_recorder=_StubSourceRecorder(),
+        )
+        agent = _make_lit_agent(integration)
+        result = await agent.execute(
+            AgentTask(
+                id="lit-elig",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+            )
+        )
+        assert result.status == "success"
+        assert calls == []
+        assert [e["status"] for e in result.output["full_text"]] == [
+            "skipped_not_open_access"
+        ] * 5
+
+    @pytest.mark.asyncio
+    async def test_authority_without_source_fetch_denies_and_preserves_output(
+        self, tmp_path: Path
+    ) -> None:
+        """Test 15 & 20b: authority without source.fetch marks entries denied, zero fetcher calls, counts source_fetch."""
+        calls: list[str] = []
+
+        async def stub_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            calls.append(req.source_uri)
+            return FetchedSource(
+                content=_make_pdf(["never"]),
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        sources = [
+            _make_source(1, url="https://arxiv.org/abs/2401.00001"),
+            _make_source(2, url="https://arxiv.org/abs/2401.00002"),
+            _make_source(3, url="https://arxiv.org/abs/2401.00003"),
+        ]
+        grants = _issued_research_grants(include_fetch=False)
+        (entry,) = default_workflow_entries()
+        ledger = BudgetLedger(entry.budget_ceiling)
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            identity=ToolCallIdentity("run-lit-1", "task-lit-1", "att-1", None),
+            grants=grants,
+            budget=ledger,
+            snapshot_store=FilesystemSnapshotStore(root=tmp_path / "snaps"),
+            source_fetcher=stub_fetcher,
+        )
+        agent = _make_lit_agent(integration)
+        result = await agent.execute(
+            AgentTask(
+                id="task-lit-1",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+                context={
+                    "run_id": "run-lit-1",
+                    "task_id": "task-lit-1",
+                    "attempt_id": "att-1",
+                },
+            )
+        )
+        assert result.status == "success"
+        assert calls == []
+        assert [e["status"] for e in result.output["full_text"]] == ["denied"] * 3
+        # Test 20b: denied fetches still charge source_fetch, not tool_invocations
+        assert ledger.tool_class_counts["source_fetch"] == 3
+        assert ledger.tool_invocations == 3  # search + kg + format_citations
+        assert result.output["key_findings"] == ["Finding 1"]
+        assert result.output["total_sources"] == 3
+
+    @pytest.mark.asyncio
+    async def test_redirects_and_non_pdf_and_empty_pdf_with_real_fetcher(
+        self, tmp_path: Path
+    ) -> None:
+        """Test 16 & 17: real HardenedHttpFetcher over MockTransport with fake DNS."""
+        valid_pdf = _make_pdf(["Redirected paper content"])
+        blank_pdf = _make_pdf([""])
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.host == "arxiv.org" and req.url.path == "/pdf/2401.00001":
+                return httpx.Response(
+                    302, headers={"Location": "https://doi.org/10.1234/blocked"}
+                )
+            if req.url.host == "arxiv.org" and req.url.path == "/pdf/2401.00002":
+                return httpx.Response(
+                    302,
+                    headers={"Location": "https://export.arxiv.org/pdf/2401.00002.pdf"},
+                )
+            if (
+                req.url.host == "export.arxiv.org"
+                and req.url.path == "/pdf/2401.00002.pdf"
+            ):
+                return httpx.Response(
+                    200, content=valid_pdf, headers={"content-type": "application/pdf"}
+                )
+            if req.url.host == "arxiv.org" and req.url.path == "/pdf/2401.00003":
+                return httpx.Response(
+                    200,
+                    content=b"<html><body>Not a PDF</body></html>",
+                    headers={"content-type": "text/html"},
+                )
+            if req.url.host == "arxiv.org" and req.url.path == "/pdf/2401.00004":
+                return httpx.Response(
+                    200, content=blank_pdf, headers={"content-type": "application/pdf"}
+                )
+            return httpx.Response(404)
+
+        fetcher = HardenedHttpFetcher(
+            declared_hosts=SOURCE_FETCH_OUTBOUND_HOSTS,
+            client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            dns_resolver=_static_dns(
+                {
+                    "arxiv.org": [PUBLIC_IP],
+                    "export.arxiv.org": [PUBLIC_IP],
+                    "doi.org": [PUBLIC_IP],
+                }
+            ),
+        )
+        store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+        recorder = _StubSourceRecorder()
+        grants = _issued_research_grants(include_fetch=True)
+        sources = [
+            _make_source(1, url="https://arxiv.org/abs/2401.00001"),
+            _make_source(2, url="https://arxiv.org/abs/2401.00002"),
+            _make_source(3, url="https://arxiv.org/abs/2401.00003"),
+            _make_source(4, url="https://arxiv.org/abs/2401.00004"),
+        ]
+        # Raise cap to 4 in this test to exercise all 4 cases in one run
+        budget = ExecutionBudget(
+            max_cost_usd=Decimal("1.00"),
+            max_total_tokens=10_000,
+            max_tool_invocations=10,
+            max_parallel_tasks=1,
+            max_attempts_per_task=1,
+            task_timeout_seconds=120,
+        )
+        ledger = BudgetLedger(budget, tool_class_limits={"source_fetch": 4})
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            identity=ToolCallIdentity("run-lit-1", "task-lit-1", "att-1", None),
+            grants=grants,
+            budget=ledger,
+            snapshot_store=store,
+            source_fetcher=fetcher,
+            source_recorder=recorder,
+        )
+        agent = _make_lit_agent(integration)
+        # Override setting for this test so worker attempts all 4
+        orig_cap = settings.SOURCE_FETCH_MAX_PER_RUN
+        settings.SOURCE_FETCH_MAX_PER_RUN = 4
+        try:
+            result = await agent.execute(
+                AgentTask(
+                    id="task-lit-1",
+                    agent_type="literature_review",
+                    input_data={"query": "quantum optimization"},
+                    context={
+                        "run_id": "run-lit-1",
+                        "task_id": "task-lit-1",
+                        "attempt_id": "att-1",
+                    },
+                )
+            )
+        finally:
+            settings.SOURCE_FETCH_MAX_PER_RUN = orig_cap
+
+        assert result.status == "success"
+        by_status = [e["status"] for e in result.output["full_text"]]
+        assert by_status == ["failed", "acquired", "fetched_no_text", "failed"]
+        # Only the valid redirected PDF recorded an evidence row
+        assert len(recorder.calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_fetched_text_stays_out_of_prompt_and_not_durable_status(
+        self, tmp_path: Path
+    ) -> None:
+        """Test 18 & 21: fetched marker is in the store, never in the prompt; no recorder -> fetched_not_recorded."""
+        marker = "UNIQUE-FULLTEXT-MARKER-424242"
+        pdf_bytes = _make_pdf([f"Full text body containing {marker} only."])
+
+        async def stub_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            return FetchedSource(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+        sources = [_make_source(1, url="https://arxiv.org/abs/2401.00055")]
+        captured_prompts: list[str] = []
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+            # No source_recorder -> non-durable direct call (Test 21)
+        )
+        agent = _make_lit_agent(integration, captured_prompts=captured_prompts)
+        result = await agent.execute(
+            AgentTask(
+                id="lit-no-prompt-leak",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+            )
+        )
+        assert result.status == "success"
+        assert result.output["full_text"][0]["status"] == "fetched_not_recorded"
+        assert "evidence_id" not in result.output["full_text"][0]
+        # Prove the marker IS in the snapshot store and ABSENT from the prompt
+        stored_files = list((tmp_path / "snaps").rglob("*"))
+        assert any(
+            p.is_file() and marker.encode("utf-8") in p.read_bytes()
+            for p in stored_files
+        )
+        assert captured_prompts
+        assert all(marker not in prompt for prompt in captured_prompts)
+
+    @pytest.mark.asyncio
+    async def test_failure_isolation_budget_exceeded_and_cancellation(
+        self, tmp_path: Path
+    ) -> None:
+        """Test 19: raising fetcher marks entry failed; exceeded ledger and cancellation propagate."""
+
+        async def raising_fetcher(
+            _req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            raise RuntimeError("upstream socket reset")
+
+        sources = [_make_source(1, url="https://arxiv.org/abs/2401.00077")]
+        store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            snapshot_store=store,
+            source_fetcher=raising_fetcher,
+        )
+        agent = _make_lit_agent(integration)
+        result = await agent.execute(
+            AgentTask(
+                id="lit-fail-iso",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+            )
+        )
+        assert result.status == "success"
+        assert result.output["full_text"][0]["status"] == "failed"
+
+        # Exceeded ledger propagates BudgetExceededError out of worker
+        budget = ExecutionBudget(
+            max_cost_usd=Decimal("1.00"),
+            max_total_tokens=10_000,
+            max_tool_invocations=1,
+            max_parallel_tasks=1,
+            max_attempts_per_task=1,
+            task_timeout_seconds=120,
+        )
+        ledger = BudgetLedger(budget)
+        # Allow search (1 tool invocation), then mark ledger exceeded before fetch runs
+        integration_exc = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            budget=ledger,
+            snapshot_store=store,
+            source_fetcher=raising_fetcher,
+        )
+        orig_search = integration_exc.search_academic_sources
+
+        async def _search_then_exceed(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            res = await orig_search(*args, **kwargs)
+            # Exhaust ledger after search succeeds
+            with contextlib.suppress(BudgetExceededError):
+                ledger.charge_tool_invocation()
+            return res
+
+        integration_exc.search_academic_sources = _search_then_exceed  # type: ignore[method-assign]
+        agent_exc = _make_lit_agent(integration_exc)
+        with pytest.raises(BudgetExceededError):
+            await agent_exc.execute(
+                AgentTask(
+                    id="lit-budget-exc",
+                    agent_type="literature_review",
+                    input_data={"query": "quantum optimization"},
+                )
+            )
+
+        # Cancellation propagates
+        async def cancelling_fetcher(
+            _req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            raise asyncio.CancelledError
+
+        integration_cancel = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            snapshot_store=store,
+            source_fetcher=cancelling_fetcher,
+        )
+        agent_cancel = _make_lit_agent(integration_cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await agent_cancel.execute(
+                AgentTask(
+                    id="lit-cancel",
+                    agent_type="literature_review",
+                    input_data={"query": "quantum optimization"},
+                )
+            )
+
+    @pytest.mark.asyncio
+    async def test_separate_budgets_and_per_run_fetch_cap_across_tasks(
+        self, tmp_path: Path
+    ) -> None:
+        """Test 20 & 20a: full task uses 3 tool_invocations + 3 source_fetch; cap is per run across tasks."""
+        pdf_bytes = _make_pdf(["Budgeted paper"])
+        fetched_urls: list[str] = []
+
+        async def stub_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            fetched_urls.append(req.source_uri)
+            return FetchedSource(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+        (entry,) = default_workflow_entries()
+        ledger = BudgetLedger(entry.budget_ceiling)
+        sources_3 = [
+            _make_source(1, url="https://arxiv.org/abs/2401.00001"),
+            _make_source(2, url="https://arxiv.org/abs/2401.00002"),
+            _make_source(3, url="https://arxiv.org/abs/2401.00003"),
+        ]
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources_3),
+            enable_fallback=False,
+            budget=ledger,
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+            source_recorder=_StubSourceRecorder(),
+        )
+        agent = _make_lit_agent(integration)
+        res = await agent.execute(
+            AgentTask(
+                id="lit-sep-budget",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+            )
+        )
+        assert res.status == "success"
+        assert ledger.tool_invocations == 3
+        assert ledger.tool_class_counts == {"source_fetch": 3}
+
+        # Test 20a: Two tasks of one run sharing one ledger (cap=3): 2 + 2 -> 4th is skipped_cap
+        fetched_urls.clear()
+        shared_ledger = BudgetLedger(entry.budget_ceiling)
+        task1_sources = [
+            _make_source(1, url="https://arxiv.org/abs/2402.00001"),
+            _make_source(2, url="https://arxiv.org/abs/2402.00002"),
+        ]
+        task2_sources = [
+            _make_source(3, url="https://arxiv.org/abs/2402.00003"),
+            _make_source(4, url="https://arxiv.org/abs/2402.00004"),
+        ]
+        int1 = MCPIntegration(
+            mcp_client=_fake_search_client(task1_sources),
+            enable_fallback=False,
+            budget=shared_ledger,
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+            source_recorder=_StubSourceRecorder(),
+        )
+        int2 = MCPIntegration(
+            mcp_client=_fake_search_client(task2_sources),
+            enable_fallback=False,
+            budget=shared_ledger,
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+            source_recorder=_StubSourceRecorder(),
+        )
+        r1 = await _make_lit_agent(int1).execute(
+            AgentTask(
+                id="run-task-1",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+            )
+        )
+        r2 = await _make_lit_agent(int2).execute(
+            AgentTask(
+                id="run-task-2",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+            )
+        )
+        assert r1.status == "success"
+        assert r2.status == "success"
+        assert len(fetched_urls) == 3
+        statuses2 = [e["status"] for e in r2.output["full_text"]]
+        assert statuses2.count("acquired") == 1
+        assert statuses2.count("skipped_cap") == 1
+        assert shared_ledger.exceeded is None
+        assert shared_ledger.tool_class_counts == {"source_fetch": 3}

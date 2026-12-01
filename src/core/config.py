@@ -75,6 +75,7 @@ class Settings(BaseSettings):
     # Verbatim source snapshots; must be a persistent volume in deployment,
     # since evidence rows cite files here by digest.
     SOURCE_SNAPSHOT_DIR: str = "data/source_snapshots"
+    SOURCE_FETCH_MAX_PER_RUN: int = Field(default=3, ge=0)
 
     # Monitoring
     ENABLE_METRICS: bool = True

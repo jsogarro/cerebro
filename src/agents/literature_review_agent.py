@@ -5,8 +5,12 @@ This agent specializes in conducting comprehensive literature reviews,
 searching academic sources, and identifying research gaps.
 """
 
+import asyncio
 import hashlib
+import re
+from collections import defaultdict
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 from structlog import get_logger
 
@@ -16,18 +20,23 @@ from src.agents.tools.mediation import ToolCallIdentity
 from src.core.acquisition.search_result import (
     DEFAULT_MAX_PROMPT_SOURCES,
     BoundedSelectionResult,
+    RetrievedSource,
     SelectionReason,
     select_bounded_sources,
     source_ref,
 )
+from src.core.acquisition.sources import SourceType
 from src.core.budget import (
     BUDGET_LEDGER_CONTEXT_KEY,
     MIN_WORKER_CALL_TOKENS,
     BudgetExceededError,
     estimate_prompt_tokens,
 )
+from src.core.config import settings
 from src.core.constants import LONG_TERM_CACHE_TTL
+from src.core.contracts.trust import TrustClassification
 from src.core.observability import record_literature_selection
+from src.core.tools import ToolOutcomeStatus
 from src.models.research_project import ResearchDepth
 from src.services.parsers.json_parser import parse_json_response
 from src.services.prompts.agent_prompts import generate_literature_agent_prompt
@@ -36,6 +45,61 @@ logger = get_logger()
 
 DEFAULT_CONTEXT_WINDOW_TOKENS: Final[int] = 100_000
 DEFAULT_OUTPUT_TOKEN_RESERVE: Final[int] = MIN_WORKER_CALL_TOKENS
+_FULL_TEXT_FETCH_TIMEOUT_SECONDS: Final[float] = 30.0
+_ARXIV_ELIGIBLE_HOSTS: Final[frozenset[str]] = frozenset(
+    {"arxiv.org", "export.arxiv.org"}
+)
+_ARXIV_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^(?:\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[a-z-]+)?/\d{7}(?:v\d+)?)$",
+    re.IGNORECASE,
+)
+
+
+def _extract_arxiv_id(url: Any) -> str | None:
+    """Return the arXiv identifier when ``url`` is an arXiv ``/abs/`` or ``/pdf/`` link."""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    parsed = urlsplit(url.strip())
+    if parsed.scheme not in ("http", "https"):
+        return None
+    if parsed.username or parsed.password or parsed.port is not None:
+        return None
+    if (parsed.hostname or "").lower() not in _ARXIV_ELIGIBLE_HOSTS:
+        return None
+    path = parsed.path
+    if path.startswith("/abs/"):
+        candidate = path[len("/abs/") :]
+    elif path.startswith("/pdf/"):
+        candidate = path[len("/pdf/") :]
+        if candidate.lower().endswith(".pdf"):
+            candidate = candidate[:-4]
+    else:
+        return None
+    if ".." in candidate.split("/"):
+        return None
+    if not _ARXIV_ID_PATTERN.match(candidate):
+        return None
+    return candidate
+
+
+def _classify_fetch_result(result: dict[str, Any]) -> tuple[str, str | None]:
+    """Map an ``MCPIntegration.fetch_source`` payload to ``(status, evidence_id)``."""
+    tool_outcome = result.get("tool_outcome")
+    if tool_outcome == "skipped_cap" or result.get("status") == "skipped_cap":
+        return "skipped_cap", None
+    if tool_outcome == ToolOutcomeStatus.DENIED.value:
+        return "denied", None
+    if not result.get("success"):
+        return "failed", None
+    recording = result.get("recording")
+    evidence_id = result.get("evidence_id")
+    if recording == "recorded" and isinstance(evidence_id, str) and evidence_id:
+        return "acquired", evidence_id
+    if recording == "no_text" or not result.get("extracted_text_sha256"):
+        return "fetched_no_text", None
+    if recording == "not_recorded":
+        return "fetched_not_recorded", None
+    return "failed", None
 
 
 def _source_ref(source: dict[str, Any]) -> str | None:
@@ -138,6 +202,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 )
             # Everything below sees only what the analysis was allowed to use.
             grounded = {**academic_sources, "sources": selected}
+            full_text = await self._fetch_full_text_sources(selection, task)
             try:
                 literature_analysis_dict = await self._analyze_literature_with_gemini(
                     task.input_data, academic_sources, task, selection=selection
@@ -149,6 +214,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                     "ANALYSIS_FAILED",
                     str(error),
                     selection_diagnostics=diagnostics,
+                    full_text=full_text,
                 )
             from src.agents.schemas import LiteratureAnalysisSchema
 
@@ -206,6 +272,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 if "recorded" in (academic_sources.get("source_evidence") or {})
                 else "not_recorded",
                 "source_evidence": academic_sources.get("source_evidence", {}),
+                "full_text": full_text,
                 "selection_diagnostics": diagnostics,
                 # Reported by the tool boundary, not inferred here. The
                 # expression this replaces read `success` alone, and every
@@ -245,7 +312,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
 
             return result
 
-        except BudgetExceededError:
+        except (BudgetExceededError, asyncio.CancelledError):
             raise
         except Exception as e:
             self.log_error(f"Literature review failed: {e!s}")
@@ -726,6 +793,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         reason: str,
         *,
         selection_diagnostics: dict[str, Any] | None = None,
+        full_text: list[dict[str, Any]] | None = None,
     ) -> AgentResult:
         """A failed result that carries what was retrieved and why it stopped."""
         self.log_warning(
@@ -755,6 +823,8 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         }
         if selection_diagnostics is not None:
             output["selection_diagnostics"] = selection_diagnostics
+        if full_text is not None:
+            output["full_text"] = full_text
         return AgentResult(
             task_id=task.id,
             status="failed",
@@ -763,6 +833,117 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             execution_time=0.0,
             metadata=self.build_execution_metadata(task_type=task.agent_type),
         )
+
+    async def _fetch_full_text_sources(
+        self, selection: BoundedSelectionResult, task: AgentTask
+    ) -> list[dict[str, Any]]:
+        """Fetch arXiv PDF full text for selected prompt entries without feeding it to the model."""
+        sources_by_ref: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for source in selection.eligible_sources:
+            ref = source.get("ref")
+            if isinstance(ref, str) and ref:
+                sources_by_ref[ref].append(source)
+
+        max_fetches = settings.SOURCE_FETCH_MAX_PER_RUN
+        slot_results: dict[int, tuple[str, str | None]] = {}
+        planned: dict[str, dict[str, Any]] = {}
+
+        for idx, entry in enumerate(selection.prompt_entries):
+            matches = sources_by_ref.get(entry.ref, [])
+            if len(matches) != 1:
+                slot_results[idx] = ("failed", None)
+                continue
+            source = matches[0]
+            arxiv_id = _extract_arxiv_id(source.get("url"))
+            if arxiv_id is None:
+                slot_results[idx] = ("skipped_not_open_access", None)
+                continue
+            canonical_id = arxiv_id.lower()
+            if canonical_id in planned:
+                planned[canonical_id]["indices"].append(idx)
+            elif len(planned) < max_fetches:
+                planned[canonical_id] = {
+                    "arxiv_id": arxiv_id,
+                    "bibliography": RetrievedSource.from_record(source).bibliography(),
+                    "search_evidence_id": entry.evidence_id,
+                    "indices": [idx],
+                }
+            else:
+                slot_results[idx] = ("skipped_cap", None)
+
+        if planned:
+            if not self.mcp_integration:
+                for plan in planned.values():
+                    for idx in plan["indices"]:
+                        slot_results[idx] = ("failed", None)
+            else:
+                call_identity = ToolCallIdentity.from_agent_task(task)
+
+                async def _run_fetch(plan: dict[str, Any]) -> dict[str, Any]:
+                    assert self.mcp_integration is not None
+                    result = await self.mcp_integration.fetch_source(
+                        f"https://arxiv.org/pdf/{plan['arxiv_id']}",
+                        source_type=SourceType.ACADEMIC_PAPER,
+                        identity=call_identity,
+                        input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                        bibliography=plan["bibliography"],
+                        search_evidence_id=plan["search_evidence_id"],
+                    )
+                    return dict(result)
+
+                tasks: dict[str, asyncio.Task[dict[str, Any]]] = {
+                    canonical_id: asyncio.create_task(_run_fetch(plan))
+                    for canonical_id, plan in planned.items()
+                }
+                task_to_id = {t: cid for cid, t in tasks.items()}
+                try:
+                    done, pending = await asyncio.wait(
+                        tasks.values(), timeout=_FULL_TEXT_FETCH_TIMEOUT_SECONDS
+                    )
+                except asyncio.CancelledError:
+                    for t in tasks.values():
+                        t.cancel()
+                    await asyncio.gather(*tasks.values(), return_exceptions=True)
+                    raise
+
+                if pending:
+                    for t in pending:
+                        t.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    for t in pending:
+                        cid = task_to_id[t]
+                        for idx in planned[cid]["indices"]:
+                            slot_results[idx] = ("failed", None)
+
+                for t in done:
+                    if t.cancelled():
+                        raise asyncio.CancelledError
+                    exc = t.exception()
+                    if isinstance(exc, (BudgetExceededError, asyncio.CancelledError)):
+                        raise exc
+
+                for t in done:
+                    cid = task_to_id[t]
+                    exc = t.exception()
+                    if exc is not None:
+                        outcome_pair: tuple[str, str | None] = ("failed", None)
+                    else:
+                        outcome_pair = _classify_fetch_result(t.result())
+                    for idx in planned[cid]["indices"]:
+                        slot_results[idx] = outcome_pair
+
+        full_text: list[dict[str, Any]] = []
+        for idx, entry in enumerate(selection.prompt_entries):
+            status, evidence_id = slot_results[idx]
+            record: dict[str, Any] = {
+                "ref": entry.ref,
+                "search_evidence_id": entry.evidence_id,
+                "status": status,
+            }
+            if status == "acquired" and evidence_id is not None:
+                record["evidence_id"] = evidence_id
+            full_text.append(record)
+        return full_text
 
     async def _build_literature_knowledge_graph(
         self,

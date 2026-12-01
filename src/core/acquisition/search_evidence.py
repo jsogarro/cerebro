@@ -25,6 +25,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import Any
 
+from pydantic import JsonValue
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog import get_logger
@@ -36,6 +37,7 @@ from src.models.db.session import tenant_session
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.evidence_repository import EvidenceRepository
 
+from .fetch_tool import SourceFetchOutput
 from .search_result import (
     MAX_SOURCE_URI_LENGTH,
     RetrievedSource,
@@ -44,7 +46,11 @@ from .search_result import (
     source_text,
     source_uri,
 )
-from .service import SourceAcquisitionService, retrieved_source_evidence_id
+from .service import (
+    SourceAcquisitionService,
+    fetched_source_evidence_id,
+    retrieved_source_evidence_id,
+)
 from .snapshots import SnapshotStore
 from .sources import SourceType
 
@@ -264,3 +270,77 @@ class SearchEvidenceRecorder:
                 return replay_id
             raise
         return replay_id if evidence is None else evidence.evidence_id
+
+    async def record_fetched(
+        self,
+        invocation: ToolInvocation,
+        organization_id: str | None,
+        *,
+        bibliography: Mapping[str, JsonValue] | None = None,
+        search_evidence_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist raw snapshot, extracted text, and evidence for a fetched source.
+
+        All three rows commit in one tenant-scoped transaction. On a concurrent
+        ``IntegrityError``, reads back the winning evidence row by its derived id
+        in a fresh session and returns it.
+        """
+        raw_output = _thaw_json_value(invocation.output or {})
+        try:
+            handle = SourceFetchOutput.model_validate(raw_output)
+        except Exception as error:
+            logger.warning(
+                "fetched_evidence_invalid_handle",
+                error=type(error).__name__,
+            )
+            return {
+                "status": "failed",
+                "evidence_id": None,
+                "reason": type(error).__name__,
+            }
+        raw_input = invocation.input or {}
+        derived_uri = str(raw_input.get("source_uri") or handle.final_uri)
+        replay_id = fetched_source_evidence_id(
+            invocation, derived_uri, handle.content_sha256
+        )
+
+        try:
+            async with tenant_session(
+                self._session_factory, organization_id
+            ) as session:
+                evidence = await self._service(session).record_fetched_source(
+                    invocation=invocation,
+                    organization_id=organization_id,
+                    bibliography=bibliography,
+                    search_evidence_id=search_evidence_id,
+                )
+                if evidence is None:
+                    return {"status": "no_text", "evidence_id": None}
+                await session.commit()
+                return {"status": "recorded", "evidence_id": evidence.evidence_id}
+        except IntegrityError:
+            async with tenant_session(
+                self._session_factory, organization_id
+            ) as session:
+                row = await EvidenceRepository(session).get_evidence(
+                    replay_id, organization_id=organization_id
+                )
+            if row is not None:
+                return {"status": "recorded", "evidence_id": row.evidence_id}
+            return {
+                "status": "failed",
+                "evidence_id": None,
+                "reason": "IntegrityError",
+            }
+        except Exception as error:
+            logger.warning(
+                "fetched_evidence_not_recorded",
+                source_uri=derived_uri,
+                error=type(error).__name__,
+                exc_info=True,
+            )
+            return {
+                "status": "failed",
+                "evidence_id": None,
+                "reason": type(error).__name__,
+            }

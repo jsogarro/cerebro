@@ -44,6 +44,7 @@ from typing import Final, final
 
 from pydantic import JsonValue, ValidationError
 
+from src.core.contracts.base import _thaw_json_value
 from src.core.contracts.capabilities import ApprovalRef, CapabilityGrant
 from src.core.contracts.locators import InvalidLocatorError
 from src.core.contracts.pinning import PinnedVersions
@@ -53,6 +54,7 @@ from src.core.contracts.provenance import (
     ArtifactStatus,
     Evidence,
     ProducerKind,
+    PromptBinding,
     ToolInvocation,
 )
 from src.core.contracts.redaction import redact, snapshot_digest
@@ -91,6 +93,7 @@ __all__ = [
     "PromptlessAcquisitionError",
     "SourceAcquisitionService",
     "UndeclaredSourceTypeError",
+    "fetched_source_evidence_id",
     "retrieved_source_evidence_id",
 ]
 
@@ -410,26 +413,16 @@ class SourceAcquisitionService:
             )
 
         try:
-            data = self._store.get(handle.storage_uri)
+            data = self._read_verified_snapshot(
+                handle.storage_uri,
+                handle.content_sha256,
+                description="a digest",
+            )
         except (SnapshotNotFoundError, SnapshotIntegrityError) as error:
             return _unavailable(
                 outcome,
                 reason=AbsentEvidenceReason.SOURCE_INACCESSIBLE,
                 detail=str(error),
-            )
-
-        # The store already checks its own content against its address. This
-        # checks the *tool's* claim against the store, which is a different
-        # question: a handler that stored one thing and reported another is
-        # caught here rather than believed.
-        if snapshot_digest(data) != handle.content_sha256:
-            return _unavailable(
-                outcome,
-                reason=AbsentEvidenceReason.SOURCE_INACCESSIBLE,
-                detail=(
-                    "the acquisition tool reported a digest the snapshot store "
-                    "does not hold"
-                ),
             )
 
         # Resolved for every span before anything is written, so an
@@ -452,56 +445,26 @@ class SourceAcquisitionService:
             and handle.extracted_text_sha256 is not None
         ):
             try:
-                extracted_bytes = self._store.get(handle.extracted_text_storage_uri)
+                extracted_bytes = self._read_verified_snapshot(
+                    handle.extracted_text_storage_uri,
+                    handle.extracted_text_sha256,
+                    description="an extracted text digest",
+                )
             except (SnapshotNotFoundError, SnapshotIntegrityError) as error:
                 return _unavailable(
                     outcome,
                     reason=AbsentEvidenceReason.SOURCE_INACCESSIBLE,
                     detail=str(error),
                 )
-            if snapshot_digest(extracted_bytes) != handle.extracted_text_sha256:
-                return _unavailable(
-                    outcome,
-                    reason=AbsentEvidenceReason.SOURCE_INACCESSIBLE,
-                    detail=(
-                        "the acquisition tool reported an extracted text digest the "
-                        "snapshot store does not hold"
-                    ),
-                )
             try:
-                if handle.extracted_text_locator is not None:
-                    resolve(handle.extracted_text_locator, extracted_bytes)
-                extracted_text = extracted_bytes.decode("utf-8")
-                raw_pages = handle.extracted_pages or [
-                    {"page": 1, "start": 0, "end": len(extracted_text)}
-                ]
-                pages_list: list[PageSpan] = []
-                text_len = len(extracted_text)
-                for entry in raw_pages:
-                    page = int(entry["page"])
-                    start = int(entry["start"])
-                    end = int(entry["end"])
-                    if page < 1 or not (0 <= start <= end <= text_len):
-                        raise ValueError(
-                            f"extracted page span {entry!r} is outside 0..{text_len}"
-                        )
-                    pages_list.append(PageSpan(page=page, start=start, end=end))
-                extracted_text_artifact = build_extracted_text_artifact(
-                    ExtractedText(
-                        text=extracted_text,
-                        pages=tuple(pages_list),
-                        text_sha256=handle.extracted_text_sha256,
-                        source_sha256=handle.content_sha256,
-                    ),
-                    store=self._store,
+                extracted_text_artifact = self._build_extracted_artifact_from_handle(
+                    handle=handle,
+                    extracted_bytes=extracted_bytes,
                     artifact_id=self._id_factory(),
                     run_id=run_id,
                     task_id=task_id,
                     attempt_id=attempt_id,
                     created_at=now,
-                    content_kind=handle.content_kind or "full_text",
-                    source_uri=handle.final_uri,
-                    locator=handle.extracted_text_locator,
                 )
             except (
                 UnicodeDecodeError,
@@ -704,6 +667,198 @@ class SourceAcquisitionService:
         await self._evidence.record_evidence(evidence, organization_id=organization_id)
         return evidence
 
+    async def record_fetched_source(
+        self,
+        *,
+        invocation: ToolInvocation,
+        organization_id: str | None,
+        bibliography: Mapping[str, JsonValue] | None = None,
+        search_evidence_id: str | None = None,
+    ) -> Evidence | None:
+        """Persist raw snapshot, extracted-text artifact, and one evidence row for a fetch.
+
+        Returns ``None`` when the fetched response carried no extracted text
+        (for example an HTML page rather than a PDF), writing no rows.
+        On replay of the same invocation, returns the existing ``Evidence`` row.
+        """
+        normalize_organization_id(organization_id)
+        raw_output = _thaw_json_value(invocation.output or {})
+        handle = SourceFetchOutput.model_validate(raw_output)
+
+        # Verify raw bytes exist under the digest the tool claimed.
+        self._read_verified_snapshot(
+            handle.storage_uri,
+            handle.content_sha256,
+            description="a digest",
+        )
+        if (
+            handle.extracted_text_storage_uri is None
+            or handle.extracted_text_sha256 is None
+        ):
+            return None
+
+        extracted_bytes = self._read_verified_snapshot(
+            handle.extracted_text_storage_uri,
+            handle.extracted_text_sha256,
+            description="an extracted text digest",
+        )
+
+        raw_input = invocation.input or {}
+        source_uri = str(raw_input.get("source_uri") or handle.final_uri)
+        raw_source_type = raw_input.get("source_type")
+        source_type = (
+            SourceType(raw_source_type)
+            if isinstance(raw_source_type, str)
+            and raw_source_type in {st.value for st in SourceType}
+            else SourceType.ACADEMIC_PAPER
+        )
+
+        key = _retrieved_source_key(invocation, source_uri, handle.content_sha256)
+        evidence_id = f"evidence-{key}"
+        existing = await self._evidence.get_evidence(
+            evidence_id, organization_id=organization_id
+        )
+        if existing is not None:
+            return _evidence_from_row(existing)
+
+        now = self._clock()
+        raw_trust = trust_for_source(source_type)
+        raw_artifact = Artifact(
+            artifact_id=f"snapshot-{key}",
+            run_id=invocation.run_id,
+            task_id=invocation.task_id,
+            attempt_id=invocation.attempt_id,
+            kind=SNAPSHOT_ARTIFACT_KIND,
+            media_type=handle.media_type,
+            storage_uri=handle.storage_uri,
+            content_sha256=handle.content_sha256,
+            status=ArtifactStatus.FINAL,
+            trust=raw_trust,
+            producer=invocation.tool_name,
+            producer_kind=ProducerKind.SYSTEM,
+            created_at=now,
+            metadata=self._metadata(
+                source_type=source_type,
+                source_uri=source_uri,
+                handle=handle,
+                invocation=invocation,
+            ),
+        )
+
+        extra_meta: dict[str, JsonValue] = {}
+        if bibliography:
+            extra_meta["bibliography"] = dict(bibliography)
+        if search_evidence_id is not None:
+            extra_meta["search_evidence_id"] = search_evidence_id
+        redacted_extra = (
+            _redacted_metadata(extra_meta, self._secret_provider)
+            if extra_meta
+            else None
+        )
+
+        extracted_locator = locate("bytes", 0, len(extracted_bytes))
+        extracted_artifact = self._build_extracted_artifact_from_handle(
+            handle=handle,
+            extracted_bytes=extracted_bytes,
+            artifact_id=f"fulltext-{key}",
+            run_id=invocation.run_id,
+            task_id=invocation.task_id,
+            attempt_id=invocation.attempt_id,
+            created_at=now,
+            locator_override=extracted_locator,
+            extra_metadata=redacted_extra,
+        )
+
+        await self._artifacts.create_artifact(
+            raw_artifact, organization_id=organization_id
+        )
+        await self._artifacts.create_artifact(
+            extracted_artifact, organization_id=organization_id
+        )
+
+        evidence = Evidence(
+            evidence_id=evidence_id,
+            run_id=invocation.run_id,
+            task_id=invocation.task_id,
+            source_type=source_type.value,
+            source_uri=source_uri,
+            snapshot_artifact_id=extracted_artifact.artifact_id,
+            content_sha256=extracted_artifact.content_sha256,
+            locator=extracted_locator,
+            trust=extracted_artifact.trust,
+            producer_kind=ProducerKind.SYSTEM,
+            producer_tool_invocation_id=invocation.tool_invocation_id,
+            acquired_at=now,
+        )
+        await self._evidence.record_evidence(evidence, organization_id=organization_id)
+        return evidence
+
+    def _read_verified_snapshot(
+        self,
+        storage_uri: str,
+        expected_sha256: str,
+        *,
+        description: str,
+    ) -> bytes:
+        data = self._store.get(storage_uri)
+        if snapshot_digest(data) != expected_sha256:
+            raise SnapshotIntegrityError(
+                f"the acquisition tool reported {description} the snapshot store "
+                "does not hold"
+            )
+        return data
+
+    def _build_extracted_artifact_from_handle(
+        self,
+        *,
+        handle: SourceFetchOutput,
+        extracted_bytes: bytes,
+        artifact_id: str,
+        run_id: str,
+        task_id: str,
+        attempt_id: str,
+        created_at: datetime,
+        locator_override: str | None = None,
+        extra_metadata: Mapping[str, JsonValue] | None = None,
+    ) -> Artifact:
+        assert handle.extracted_text_sha256 is not None
+        locator = locator_override or handle.extracted_text_locator
+        if locator is not None:
+            resolve(locator, extracted_bytes)
+        extracted_text = extracted_bytes.decode("utf-8")
+        raw_pages = handle.extracted_pages or [
+            {"page": 1, "start": 0, "end": len(extracted_text)}
+        ]
+        pages_list: list[PageSpan] = []
+        text_len = len(extracted_text)
+        for entry in raw_pages:
+            page = int(entry["page"])
+            start = int(entry["start"])
+            end = int(entry["end"])
+            if page < 1 or not (0 <= start <= end <= text_len):
+                raise ValueError(
+                    f"extracted page span {entry!r} is outside 0..{text_len}"
+                )
+            pages_list.append(PageSpan(page=page, start=start, end=end))
+        return build_extracted_text_artifact(
+            ExtractedText(
+                text=extracted_text,
+                pages=tuple(pages_list),
+                text_sha256=handle.extracted_text_sha256,
+                source_sha256=handle.content_sha256,
+            ),
+            store=self._store,
+            artifact_id=artifact_id,
+            run_id=run_id,
+            task_id=task_id,
+            attempt_id=attempt_id,
+            created_at=created_at,
+            content_kind=handle.content_kind or "full_text",
+            source_uri=handle.final_uri,
+            locator=locator,
+            extra_metadata=extra_metadata,
+        )
+
     async def read_excerpt(
         self, evidence: Evidence, *, organization_id: str | None = None
     ) -> str:
@@ -882,6 +1037,43 @@ def retrieved_source_evidence_id(
     """The evidence id :meth:`record_retrieved_source` assigns to this source."""
 
     return f"evidence-{_retrieved_source_key(invocation, source_uri, snapshot_digest(content))}"
+
+
+def fetched_source_evidence_id(
+    invocation: ToolInvocation, source_uri: str, raw_digest: str
+) -> str:
+    """The evidence id :meth:`record_fetched_source` assigns to this fetch."""
+
+    return f"evidence-{_retrieved_source_key(invocation, source_uri, raw_digest)}"
+
+
+def _evidence_from_row(row: object) -> Evidence:
+    if isinstance(row, Evidence):
+        return row
+    prompt_binding = None
+    if getattr(row, "prompt_id", None) is not None:
+        prompt_binding = PromptBinding(
+            prompt_id=row.prompt_id,  # type: ignore[attr-defined]
+            prompt_version=row.prompt_version,  # type: ignore[attr-defined]
+            template_sha256=row.template_sha256,  # type: ignore[attr-defined]
+            rendered_sha256=row.rendered_sha256,  # type: ignore[attr-defined]
+        )
+    return Evidence(
+        evidence_id=row.evidence_id,  # type: ignore[attr-defined]
+        run_id=row.run_id,  # type: ignore[attr-defined]
+        task_id=row.task_id,  # type: ignore[attr-defined]
+        source_type=row.source_type,  # type: ignore[attr-defined]
+        source_uri=row.source_uri,  # type: ignore[attr-defined]
+        snapshot_artifact_id=row.snapshot_artifact_id,  # type: ignore[attr-defined]
+        content_sha256=row.content_sha256,  # type: ignore[attr-defined]
+        locator=row.locator,  # type: ignore[attr-defined]
+        trust=TrustClassification(row.trust),  # type: ignore[attr-defined]
+        producer_kind=ProducerKind(row.producer_kind),  # type: ignore[attr-defined]
+        prompt_binding=prompt_binding,
+        producer_tool_invocation_id=row.producer_tool_invocation_id,  # type: ignore[attr-defined]
+        parent_evidence_ids=tuple(row.parent_evidence_ids or ()),  # type: ignore[attr-defined]
+        acquired_at=row.acquired_at,  # type: ignore[attr-defined]
+    )
 
 
 def _redacted_metadata(

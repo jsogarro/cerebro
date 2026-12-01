@@ -40,12 +40,14 @@ data by reading the flag it already reads.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
+from pydantic import JsonValue
 from structlog import get_logger
 
+import src.core.budget as budget_module
 from src.agents.integrations.mcp_tool_specs import (
     DEFAULT_MCP_TIMEOUT_SECONDS,
     TOOL_ACADEMIC_SEARCH,
@@ -98,6 +100,15 @@ class SourceRecorder(Protocol):
         *,
         source_uri: str,
     ) -> str: ...
+
+    async def record_fetched(
+        self,
+        invocation: ToolInvocation,
+        organization_id: str | None,
+        *,
+        bibliography: Mapping[str, JsonValue] | None = None,
+        search_evidence_id: str | None = None,
+    ) -> dict[str, Any]: ...
 
 
 DEFAULT_MCP_INPUT_TRUST = TrustClassification.USER_SUPPLIED
@@ -277,6 +288,16 @@ class MCPIntegration:
             identity=identity,
             input_trust=input_trust,
         )
+        if outcome is None:
+            return self._capped(
+                call_identity,
+                empty={
+                    "sources": [],
+                    "total_found": 0,
+                    "databases_searched": databases,
+                    "search_strategy": "Unavailable",
+                },
+            )
         if outcome.succeeded:
             payload = self._succeeded(outcome, call_identity)
             payload["source_evidence"] = await self._record_source_evidence(
@@ -324,6 +345,15 @@ class MCPIntegration:
             identity=identity,
             input_trust=input_trust,
         )
+        if outcome is None:
+            return self._capped(
+                call_identity,
+                empty={
+                    "formatted_citations": [],
+                    "style": style,
+                    "total_sources": len(sources),
+                },
+            )
         if outcome.succeeded:
             return self._succeeded(outcome, call_identity)
         if outcome.status is ToolOutcomeStatus.IN_PROGRESS:
@@ -361,6 +391,13 @@ class MCPIntegration:
             identity=identity,
             input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
         )
+        if outcome is None:
+            return {
+                "resolved": False,
+                "reason": "skipped_cap",
+                "record": None,
+                "evidence_id": None,
+            }
         if outcome.succeeded:
             data = plain(outcome.unwrap())
             resolved = bool(data.get("resolved", False))
@@ -425,6 +462,15 @@ class MCPIntegration:
             identity=identity,
             input_trust=input_trust,
         )
+        if outcome is None:
+            return self._capped(
+                call_identity,
+                empty={
+                    "analysis": {},
+                    "operation": operation,
+                    "data_points": len(data) if data else 0,
+                },
+            )
         if outcome.succeeded:
             return self._succeeded(outcome, call_identity)
         if outcome.status is ToolOutcomeStatus.IN_PROGRESS:
@@ -463,6 +509,11 @@ class MCPIntegration:
             identity=identity,
             input_trust=input_trust,
         )
+        if outcome is None:
+            return self._capped(
+                call_identity,
+                empty={"graph": {}, "entities": [], "relationships": []},
+            )
         if outcome.succeeded:
             return self._succeeded(outcome, call_identity)
         if outcome.status is ToolOutcomeStatus.IN_PROGRESS:
@@ -487,6 +538,8 @@ class MCPIntegration:
         *,
         identity: ToolCallIdentity | None = None,
         input_trust: TrustClassification = DEFAULT_MCP_INPUT_TRUST,
+        bibliography: Mapping[str, JsonValue] | None = None,
+        search_evidence_id: str | None = None,
     ) -> dict[str, Any]:
         """Fetch an allowlisted external source through the SSRF-hardened boundary."""
 
@@ -499,8 +552,43 @@ class MCPIntegration:
             identity=identity,
             input_trust=input_trust,
         )
+        if outcome is None:
+            return self._capped(
+                call_identity,
+                empty={
+                    "status": "skipped_cap",
+                    "recording": "not_recorded",
+                    "evidence_id": None,
+                },
+            )
         if outcome.succeeded:
-            return self._succeeded(outcome, call_identity)
+            payload = self._succeeded(outcome, call_identity)
+            if self._source_recorder is None:
+                payload["recording"] = (
+                    "no_text"
+                    if not payload.get("extracted_text_sha256")
+                    else "not_recorded"
+                )
+                payload["evidence_id"] = None
+            else:
+                try:
+                    rec = await self._source_recorder.record_fetched(
+                        outcome.invocation,
+                        call_identity.organization_id,
+                        bibliography=bibliography,
+                        search_evidence_id=search_evidence_id,
+                    )
+                    payload["recording"] = rec.get("status", "failed")
+                    payload["evidence_id"] = rec.get("evidence_id")
+                except Exception as error:
+                    logger.warning(
+                        "fetched_source_recording_failed",
+                        source_uri=source_uri,
+                        error=type(error).__name__,
+                    )
+                    payload["recording"] = "failed"
+                    payload["evidence_id"] = None
+            return payload
         if outcome.status is ToolOutcomeStatus.IN_PROGRESS:
             return self._in_progress(outcome, call_identity, empty={})
         return self._degraded(
@@ -533,6 +621,8 @@ class MCPIntegration:
             identity=identity,
             input_trust=input_trust,
         )
+        if outcome is None:
+            return self._capped(call_identity, empty={"operation": operation})
         if outcome.succeeded:
             return self._succeeded(outcome, call_identity)
         if outcome.status is ToolOutcomeStatus.IN_PROGRESS:
@@ -563,6 +653,8 @@ class MCPIntegration:
             identity=identity,
             input_trust=input_trust,
         )
+        if outcome is None:
+            return self._capped(call_identity, empty={})
         if outcome.succeeded:
             return self._succeeded(outcome, call_identity)
         if outcome.status is ToolOutcomeStatus.IN_PROGRESS:
@@ -630,7 +722,7 @@ class MCPIntegration:
         *,
         identity: ToolCallIdentity | None,
         input_trust: TrustClassification,
-    ) -> tuple[ToolOutcome, ToolCallIdentity]:
+    ) -> tuple[ToolOutcome | None, ToolCallIdentity]:
         """Run one mediated call and return its outcome with the identity used.
 
         The identity is returned rather than stashed on ``self``. An earlier
@@ -645,13 +737,17 @@ class MCPIntegration:
         see that test's docstring.
         """
 
-        if self._budget is not None:
-            self._budget.charge_tool_invocation()
         call_identity = (
             identity
             or self._identity
             or ToolCallIdentity.unbound(label=tool_name.replace(".", "-"))
         )
+        if self._budget is not None:
+            tool_class = budget_module.TOOL_BUDGET_CLASSES.get(tool_name)
+            if tool_class is None:
+                self._budget.charge_tool_invocation()
+            elif not self._budget.try_charge_tool_class(tool_class):
+                return None, call_identity
         now = datetime.now(UTC)
         spec = self._boundary.specification(tool_name)
         grants = self._grants
@@ -713,6 +809,26 @@ class MCPIntegration:
                 "recorded": [],
                 "failed": [{"source_uri": "", "reason": type(error).__name__}],
             }
+
+    def _capped(
+        self,
+        identity: ToolCallIdentity,
+        *,
+        empty: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Project a call refused by a per-class budget cap before the boundary."""
+        payload = dict(empty)
+        payload.update(
+            {
+                "success": False,
+                "degraded": False,
+                "fallback": False,
+                "data_source": "budget_cap",
+                "tool_outcome": "skipped_cap",
+                "identity_bound": identity.bound,
+            }
+        )
+        return payload
 
     def _succeeded(
         self, outcome: ToolOutcome, identity: ToolCallIdentity

@@ -1096,7 +1096,13 @@ async def test_cancellation_persists_run_as_cancelling_not_cancelled(
     await service.close()
 
 
-_USAGE_KEYS = {"tokens_used", "cost_usd", "tool_invocations", "unknown_usage_calls"}
+_USAGE_KEYS = {
+    "tokens_used",
+    "cost_usd",
+    "tool_invocations",
+    "unknown_usage_calls",
+    "tool_classes",
+}
 
 
 async def _settle_one_unpriced_call(task: Any) -> None:
