@@ -51,7 +51,7 @@ _ARXIV_ELIGIBLE_HOSTS: Final[frozenset[str]] = frozenset(
 )
 _ARXIV_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^(?:\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[a-z-]+)?/\d{7}(?:v\d+)?)$",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 
 
@@ -59,10 +59,14 @@ def _extract_arxiv_id(url: Any) -> str | None:
     """Return the arXiv identifier when ``url`` is an arXiv ``/abs/`` or ``/pdf/`` link."""
     if not isinstance(url, str) or not url.strip():
         return None
-    parsed = urlsplit(url.strip())
+    try:
+        parsed = urlsplit(url.strip())
+        port = parsed.port
+    except ValueError:
+        return None
     if parsed.scheme not in ("http", "https"):
         return None
-    if parsed.username or parsed.password or parsed.port is not None:
+    if parsed.username or parsed.password or port is not None:
         return None
     if (parsed.hostname or "").lower() not in _ARXIV_ELIGIBLE_HOSTS:
         return None
@@ -133,6 +137,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         Returns:
             AgentResult containing sources, findings, and gaps
         """
+        full_text: list[dict[str, Any]] | None = None
         try:
             query = task.input_data.get("query", "").strip()
             if not query:
@@ -316,7 +321,10 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             raise
         except Exception as e:
             self.log_error(f"Literature review failed: {e!s}")
-            return self.handle_error(task, e)
+            failed = self.handle_error(task, e)
+            if full_text is not None:
+                failed.output["full_text"] = full_text
+            return failed
 
     async def validate_result(self, result: AgentResult) -> bool:
         """

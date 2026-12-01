@@ -682,6 +682,15 @@ class SourceAcquisitionService:
         On replay of the same invocation, returns the existing ``Evidence`` row.
         """
         normalize_organization_id(organization_id)
+        raw_input = invocation.input or {}
+        raw_source_type = raw_input.get("source_type")
+        if raw_source_type != SourceType.ACADEMIC_PAPER.value:
+            raise UndeclaredSourceTypeError(
+                f"fetched source recording requires {SourceType.ACADEMIC_PAPER.value!r}, "
+                f"got {raw_source_type!r}"
+            )
+        source_type = SourceType.ACADEMIC_PAPER
+
         raw_output = _thaw_json_value(invocation.output or {})
         handle = SourceFetchOutput.model_validate(raw_output)
 
@@ -703,15 +712,7 @@ class SourceAcquisitionService:
             description="an extracted text digest",
         )
 
-        raw_input = invocation.input or {}
         source_uri = str(raw_input.get("source_uri") or handle.final_uri)
-        raw_source_type = raw_input.get("source_type")
-        source_type = (
-            SourceType(raw_source_type)
-            if isinstance(raw_source_type, str)
-            and raw_source_type in {st.value for st in SourceType}
-            else SourceType.ACADEMIC_PAPER
-        )
 
         key = _retrieved_source_key(invocation, source_uri, handle.content_sha256)
         evidence_id = f"evidence-{key}"

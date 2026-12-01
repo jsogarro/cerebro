@@ -808,3 +808,44 @@ class TestCitationAgentCrossrefVerification:
         status = await integration.get_tool_status()
         assert TOOL_RESOLVE_DOI in status["registered_tools"]
         assert "source.fetch" in status["registered_tools"]
+
+    @pytest.mark.asyncio
+    async def test_doi_evidence_uri_uses_redacted_stored_input(self) -> None:
+        """Item 9: DOI evidence URI is built from the boundary's redacted stored input, never the raw secret."""
+        secret = "SECRET-DOI-TOKEN-99"
+        doi = f"10.1234/{secret}"
+
+        def handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"message": {"DOI": "10.1234/redacted", "title": ["Redacted"]}},
+            )
+
+        captured_uris: list[str] = []
+
+        class _CapturingRecorder:
+            async def record_api_response(
+                self, invocation: Any, organization_id: Any, *, source_uri: str
+            ) -> str:
+                captured_uris.append(source_uri)
+                return "evidence-redacted-1"
+
+        from src.core.tools.secrets import MappingSecretProvider
+
+        boundary = build_tool_boundary(
+            audit_store=InMemoryToolAuditStore(),
+            secret_provider=MappingSecretProvider({"tok": secret}),
+        )
+        integration = MCPIntegration(
+            mcp_client=ResearchToolSet(citation=_crossref_citation_tool(handler)),
+            enable_fallback=False,
+            identity=ToolCallIdentity("run-1", "task-1", "attempt-1", None),
+            boundary=boundary,
+            source_recorder=_CapturingRecorder(),
+        )
+        res = await integration.resolve_doi(doi)
+        assert res["resolved"] is True
+        assert res["evidence_id"] == "evidence-redacted-1"
+        assert len(captured_uris) == 1
+        assert secret not in captured_uris[0]
+        assert captured_uris[0].startswith("https://doi.org/")

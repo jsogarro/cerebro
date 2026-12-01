@@ -593,6 +593,104 @@ class TestLiteratureWorkerFullTextFetch:
         ] * 5
 
     @pytest.mark.asyncio
+    async def test_malformed_url_port_brackets_and_non_ascii_digits_do_not_fail_task(
+        self, tmp_path: Path
+    ) -> None:
+        """Item 2: malformed port, bad IPv6 bracket, and non-ASCII digits skip cleanly while valid arXiv fetches."""
+        pdf_bytes = _make_pdf(["Valid arXiv paper text"])
+        fetched_urls: list[str] = []
+
+        async def stub_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            fetched_urls.append(req.source_uri)
+            return FetchedSource(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        sources = [
+            _make_source(
+                1, url="https://arxiv.org:99999/abs/2401.00055", provider_id="bad-port"
+            ),
+            _make_source(2, url="https://[arxiv.org/abs/x", provider_id="bad-bracket"),
+            _make_source(
+                3,
+                url="https://arxiv.org/abs/\u0662\u0664\u0660\u0661.00055",
+                provider_id="arabic-digits",
+            ),
+            _make_source(
+                4, url="https://arxiv.org/abs/2401.00055", provider_id="valid-arxiv"
+            ),
+        ]
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            snapshot_store=FilesystemSnapshotStore(root=tmp_path / "snaps"),
+            source_fetcher=stub_fetcher,
+            source_recorder=_StubSourceRecorder(),
+        )
+        agent = _make_lit_agent(integration)
+        result = await agent.execute(
+            AgentTask(
+                id="lit-bad-urls",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+            )
+        )
+        assert result.status == "success"
+        assert fetched_urls == ["https://arxiv.org/pdf/2401.00055"]
+        assert [e["status"] for e in result.output["full_text"]] == [
+            "skipped_not_open_access",
+            "skipped_not_open_access",
+            "skipped_not_open_access",
+            "acquired",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_non_analysis_failure_after_fetch_preserves_full_text_ids(
+        self, tmp_path: Path
+    ) -> None:
+        """Item 3: schema validation failure after fetching still returns committed full_text entries."""
+        pdf_bytes = _make_pdf(["Committed text before schema error"])
+
+        async def stub_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            return FetchedSource(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        sources = [_make_source(1, url="https://arxiv.org/abs/2401.00012")]
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            snapshot_store=FilesystemSnapshotStore(root=tmp_path / "snaps"),
+            source_fetcher=stub_fetcher,
+            source_recorder=_StubSourceRecorder(),
+        )
+        agent = LiteratureReviewAgent(config={"mcp_integration": integration})
+
+        async def _bad_shape_analysis(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {"key_findings": 5}
+
+        agent._analyze_literature_with_gemini = _bad_shape_analysis  # type: ignore[method-assign]
+        result = await agent.execute(
+            AgentTask(
+                id="lit-schema-err",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+            )
+        )
+        assert result.status == "failed"
+        assert len(result.output["full_text"]) == 1
+        assert result.output["full_text"][0]["status"] == "acquired"
+        assert result.output["full_text"][0]["evidence_id"] == "evidence-ft-1"
+
+    @pytest.mark.asyncio
     async def test_authority_without_source_fetch_denies_and_preserves_output(
         self, tmp_path: Path
     ) -> None:

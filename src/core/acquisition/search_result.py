@@ -117,13 +117,18 @@ def source_uri(source: Mapping[str, Any]) -> str | None:
 
     url = str(source.get("url") or "").strip()
     if url:
-        parts = urlsplit(url)
-        valid = (
-            parts.scheme in ("http", "https")
-            and bool(parts.netloc)
-            and "@" not in parts.netloc  # userinfo can carry credentials
-        )
-        return url if valid and len(url) <= MAX_SOURCE_URI_LENGTH else None
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            parts = None
+        if parts is not None:
+            valid = (
+                parts.scheme in ("http", "https")
+                and bool(parts.netloc)
+                and "@" not in parts.netloc  # userinfo can carry credentials
+            )
+            return url if valid and len(url) <= MAX_SOURCE_URI_LENGTH else None
+        return None
     doi = str(source.get("doi") or "").strip()
     if _DOI.match(doi) and len(doi) <= MAX_SOURCE_URI_LENGTH - 16:
         return f"https://doi.org/{doi}"
@@ -252,7 +257,10 @@ def canonical_url(value: str | None) -> str | None:
     raw = str(value).strip()
     if not raw or len(raw) > MAX_SOURCE_URI_LENGTH:
         return None
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return None
     if parts.scheme not in ("http", "https") or not parts.netloc or "@" in parts.netloc:
         return None
     host = parts.netloc.lower()

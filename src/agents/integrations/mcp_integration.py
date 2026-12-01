@@ -405,16 +405,17 @@ class MCPIntegration:
             record = data.get("record") if resolved else None
             evidence_id: str | None = None
             if resolved and self._source_recorder is not None:
+                stored_doi = str((outcome.invocation.input or {}).get("doi") or "")
                 try:
                     evidence_id = await self._source_recorder.record_api_response(
                         outcome.invocation,
                         call_identity.organization_id,
-                        source_uri=f"https://doi.org/{doi}",
+                        source_uri=f"https://doi.org/{stored_doi}",
                     )
                 except Exception as error:
                     logger.warning(
                         "doi_evidence_recording_failed",
-                        doi=doi,
+                        tool_invocation_id=outcome.invocation.tool_invocation_id,
                         error=type(error).__name__,
                     )
                     evidence_id = None
@@ -583,7 +584,7 @@ class MCPIntegration:
                 except Exception as error:
                     logger.warning(
                         "fetched_source_recording_failed",
-                        source_uri=source_uri,
+                        tool_invocation_id=outcome.invocation.tool_invocation_id,
                         error=type(error).__name__,
                     )
                     payload["recording"] = "failed"

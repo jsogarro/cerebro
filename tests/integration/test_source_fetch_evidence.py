@@ -450,3 +450,115 @@ async def test_fetched_pdf_snapshot_evidence_replay_concurrency_and_atomicity(
                 select(AgentArtifact).where(AgentArtifact.attempt_id == attempt3_id)
             )
         ).scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_record_fetched_source_refuses_non_academic_paper_source_type(
+    test_engine: AsyncEngine, tmp_path: Path
+) -> None:
+    """Item 4: record_fetched_source refuses uploaded_document source_type and writes no rows."""
+    from src.core.acquisition.service import (
+        SourceAcquisitionService,
+        UndeclaredSourceTypeError,
+    )
+    from src.core.tools.secrets import NullSecretProvider
+    from src.repositories.artifact_repository import ArtifactRepository
+    from src.repositories.evidence_repository import EvidenceRepository
+
+    session_factory = async_sessionmaker(
+        test_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    run_id = "run-fetch-trust-1"
+    task_id = "task-fetch-trust-1"
+    attempt_id = "attempt-fetch-trust-1"
+    grants = _grants(run_id, task_id)
+    async with session_factory() as session:
+        await seed_run_task_attempt(
+            session,
+            organization_id=ORG_ID,
+            run_id=run_id,
+            task_id=task_id,
+            attempt_id=attempt_id,
+        )
+        cap_repo = CapabilityRepository(session)
+        for grant in grants:
+            await cap_repo.create_grant(grant, organization_id=ORG_ID)
+        await session.commit()
+
+    store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+    audit_store = SessionToolAuditStore(session_factory)
+    pdf_bytes = _pdf_with_multibyte("Network download pretending to be upload")
+
+    async def stub_fetcher(
+        req: SourceFetchInput, _ctx: ToolCallContext
+    ) -> FetchedSource:
+        return FetchedSource(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            final_uri=req.source_uri,
+        )
+
+    integration = MCPIntegration(
+        enable_fallback=False,
+        identity=ToolCallIdentity(
+            run_id=run_id,
+            task_id=task_id,
+            attempt_id=attempt_id,
+            organization_id=str(ORG_ID),
+        ),
+        boundary=build_tool_boundary(audit_store=audit_store),
+        grants=grants,
+        snapshot_store=store,
+        source_fetcher=stub_fetcher,
+    )
+    fetch_res = await integration.fetch_source(
+        "https://arxiv.org/pdf/2401.99999",
+        source_type=SourceType.UPLOADED_DOCUMENT,
+        input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+    )
+    assert fetch_res["success"] is True
+
+    async with session_factory() as session:
+        inv_key = (
+            await session.execute(
+                select(AgentToolInvocation.idempotency_key).where(
+                    AgentToolInvocation.attempt_id == attempt_id
+                )
+            )
+        ).scalar_one()
+    forged_inv = await audit_store.find_invocation(
+        run_id=run_id,
+        attempt_id=attempt_id,
+        organization_id=str(ORG_ID),
+        idempotency_key=inv_key,
+    )
+    assert forged_inv is not None
+
+    now = datetime.now(UTC)
+    async with session_factory() as session:
+        service = SourceAcquisitionService(
+            boundary=None,
+            store=store,
+            artifacts=ArtifactRepository(session),
+            evidence=EvidenceRepository(session),
+            secret_provider=NullSecretProvider(),
+            clock=lambda: now,
+        )
+        with pytest.raises(UndeclaredSourceTypeError):
+            await service.record_fetched_source(
+                invocation=forged_inv,
+                organization_id=str(ORG_ID),
+            )
+        await session.rollback()
+
+    async with session_factory() as session:
+        assert (
+            await session.execute(
+                select(AgentArtifact).where(AgentArtifact.run_id == run_id)
+            )
+        ).scalars().all() == []
+        assert (
+            await session.execute(
+                select(AgentEvidence).where(AgentEvidence.run_id == run_id)
+            )
+        ).scalars().all() == []
