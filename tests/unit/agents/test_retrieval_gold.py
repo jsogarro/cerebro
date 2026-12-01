@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,10 +46,12 @@ class CaseEvaluation:
     case_id: str
     slice_name: str
     ranked_keys: tuple[str, ...]
+    shown_items: tuple[tuple[str, str], ...]
     recall_at_10: float | None
     mrr: float | None
     span_survived: bool | None
     neg_shown_count: int | None
+    neg_shown_by_origin: tuple[tuple[str, int], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +62,7 @@ class SliceSummary:
     mrr: float | None
     span_survival: float | None
     avg_neg_shown: float | None
+    avg_neg_shown_by_origin: tuple[tuple[str, float], ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,25 +118,44 @@ def select_bounded_arm(
 
 def _evaluate_case(case: Mapping[str, Any], arm: ArmFn) -> CaseEvaluation:
     shown = arm(case)
-    ranked_keys = tuple(entry.key for entry in shown)
+    shown_items = tuple((entry.key, entry.origin) for entry in shown)
+    ranked_keys = tuple(key for key, _ in shown_items)
     relevant_keys = case["relevant_keys"]
     r10 = recall_at_k(ranked_keys, relevant_keys, k=10)
     mrr_val = mrr(ranked_keys, relevant_keys)
     span_val = span_survived(shown, case.get("answer_span"))
-    neg_shown = (
-        negative_control_clean(shown, relevant_keys).shown_count
-        if not relevant_keys
-        else None
-    )
+    if not relevant_keys:
+        neg_shown: int | None = negative_control_clean(shown, relevant_keys).shown_count
+        origin_counts = Counter(origin for _, origin in shown_items)
+        neg_by_origin = tuple(sorted(origin_counts.items()))
+    else:
+        neg_shown = None
+        neg_by_origin = ()
     return CaseEvaluation(
         case_id=str(case["id"]),
         slice_name=str(case["slice"]),
         ranked_keys=ranked_keys,
+        shown_items=shown_items,
         recall_at_10=r10,
         mrr=mrr_val,
         span_survived=span_val,
         neg_shown_count=neg_shown,
+        neg_shown_by_origin=neg_by_origin,
     )
+
+
+def _mean_origin_counts(
+    items: Sequence[CaseEvaluation],
+) -> tuple[tuple[str, float], ...]:
+    neg_items = [c for c in items if c.neg_shown_count is not None]
+    if not neg_items:
+        return ()
+    totals: Counter[str] = Counter()
+    for item in neg_items:
+        for origin, count in item.neg_shown_by_origin:
+            totals[origin] += count
+    n = len(neg_items)
+    return tuple((orig, totals[orig] / n) for orig in sorted(totals))
 
 
 def evaluate_arms(
@@ -166,6 +189,7 @@ def evaluate_arms(
                         for c in items
                     ]
                 ),
+                avg_neg_shown_by_origin=_mean_origin_counts(items),
             )
 
         summaries[arm_name] = ArmSummary(
@@ -188,6 +212,118 @@ def _fmt_metric(value: float | None) -> str:
     return "n/a" if value is None else f"{value:.4f}"
 
 
+def _fmt_neg_shown(
+    avg_total: float | None,
+    by_origin: Sequence[tuple[str, float]],
+) -> str:
+    if avg_total is None:
+        return "n/a"
+    if not by_origin:
+        return f"{avg_total:.2f}"
+    breakdown = ",".join(f"{orig}:{val:.1f}" for orig, val in by_origin)
+    return f"{avg_total:.2f} ({breakdown})"
+
+
+def _table_banner(human_count: int) -> str:
+    if human_count == 0:
+        return (
+            "Retrieval Gold Set — authored regression anchors "
+            "(0 human-labelled cases; >=50 human-labelled required before quoting recall)"
+        )
+    if human_count < MIN_HUMAN_CASES_FOR_CLAIMS:
+        return (
+            f"Retrieval Gold Set — {human_count}/{MIN_HUMAN_CASES_FOR_CLAIMS} "
+            "distinct human-labelled cases (below 50-case minimum; quote Wilson 95% CI "
+            "alongside recall — at 40/50 it is 0.670 to 0.888, too wide for small differences)"
+        )
+    return (
+        f"Retrieval Gold Set — {human_count} distinct human-labelled cases "
+        "(meets 50-case minimum; quote Wilson 95% CI alongside recall — "
+        "at 40/50 it is 0.670 to 0.888, too wide for small differences)"
+    )
+
+
+def _format_single_arm_lines(summary: ArmSummary) -> list[str]:
+    slice_names = list(summary.by_slice)
+    neg_cells = {
+        name: _fmt_neg_shown(
+            summary.by_slice[name].avg_neg_shown,
+            summary.by_slice[name].avg_neg_shown_by_origin,
+        )
+        for name in slice_names
+    }
+    neg_w = max(10, *(len(cell) for cell in neg_cells.values()))
+    header = (
+        f"{'slice':28s} {'n':>3s} {'recall@10':>10s} {'MRR':>8s} "
+        f"{'span':>8s} {'neg_shown':>{neg_w}s}"
+    )
+    lines = [header, "-" * len(header)]
+    for slice_name in slice_names:
+        s = summary.by_slice[slice_name]
+        lines.append(
+            f"{slice_name:28s} {s.count:3d} {_fmt_metric(s.recall_at_10):>10s} "
+            f"{_fmt_metric(s.mrr):>8s} {_fmt_metric(s.span_survival):>8s} "
+            f"{neg_cells[slice_name]:>{neg_w}s}"
+        )
+    non_neg_count = sum(1 for c in summary.case_results if c.recall_at_10 is not None)
+    lines.append("-" * len(header))
+    lines.append(
+        f"{'MEAN (non-negative)':28s} {non_neg_count:3d} "
+        f"{_fmt_metric(summary.mean_recall_at_10):>10s} "
+        f"{_fmt_metric(summary.mean_mrr):>8s} "
+        f"{_fmt_metric(summary.mean_span_survival):>8s} {'n/a':>{neg_w}s}"
+    )
+    return lines
+
+
+def _format_multi_arm_lines(summaries: Mapping[str, ArmSummary]) -> list[str]:
+    arm_names = list(summaries)
+    first = summaries[arm_names[0]]
+    slice_names = list(first.by_slice)
+    col_w = max(10, *(len(a) + 6 for a in arm_names))
+    neg_cells: dict[tuple[str, str], str] = {
+        (a, name): _fmt_neg_shown(
+            summaries[a].by_slice[name].avg_neg_shown,
+            summaries[a].by_slice[name].avg_neg_shown_by_origin,
+        )
+        for a in arm_names
+        for name in slice_names
+    }
+    neg_w = max(
+        col_w,
+        *(len(f"{a}:neg") for a in arm_names),
+        *(len(cell) for cell in neg_cells.values()),
+    )
+    metric_cols = " ".join(
+        f"{a + ':R@10':>{col_w}s} {a + ':MRR':>{col_w}s} "
+        f"{a + ':span':>{col_w}s} {a + ':neg':>{neg_w}s}"
+        for a in arm_names
+    )
+    header = f"{'slice':28s} {'n':>3s} {metric_cols}"
+    lines = [header, "-" * len(header)]
+    for slice_name in slice_names:
+        count = first.by_slice[slice_name].count
+        vals = " ".join(
+            f"{_fmt_metric(summaries[a].by_slice[slice_name].recall_at_10):>{col_w}s} "
+            f"{_fmt_metric(summaries[a].by_slice[slice_name].mrr):>{col_w}s} "
+            f"{_fmt_metric(summaries[a].by_slice[slice_name].span_survival):>{col_w}s} "
+            f"{neg_cells[(a, slice_name)]:>{neg_w}s}"
+            for a in arm_names
+        )
+        lines.append(f"{slice_name:28s} {count:3d} {vals}")
+    non_neg_count = sum(1 for c in first.case_results if c.recall_at_10 is not None)
+    mean_vals = " ".join(
+        f"{_fmt_metric(summaries[a].mean_recall_at_10):>{col_w}s} "
+        f"{_fmt_metric(summaries[a].mean_mrr):>{col_w}s} "
+        f"{_fmt_metric(summaries[a].mean_span_survival):>{col_w}s} "
+        f"{'n/a':>{neg_w}s}"
+        for a in arm_names
+    )
+    lines.append("-" * len(header))
+    lines.append(f"{'MEAN (non-negative)':28s} {non_neg_count:3d} {mean_vals}")
+    return lines
+
+
 def format_slice_table(
     summaries: Mapping[str, ArmSummary],
     *,
@@ -195,74 +331,12 @@ def format_slice_table(
 ) -> str:
     """Format a per-slice comparison table for ``pytest -s`` output."""
     arm_names = list(summaries)
-    if human_count == 0:
-        banner = (
-            "Retrieval Gold Set — authored regression anchors "
-            "(0 human-labelled cases; >=50 human-labelled required before quoting recall)"
-        )
-    elif human_count < MIN_HUMAN_CASES_FOR_CLAIMS:
-        banner = (
-            f"Retrieval Gold Set — {human_count}/{MIN_HUMAN_CASES_FOR_CLAIMS} "
-            "human-labelled cases (below 50-case minimum; at 40/50 Wilson 95% CI "
-            "is 0.670 to 0.888, too wide for small differences)"
-        )
-    else:
-        banner = f"Retrieval Gold Set — {human_count} human-labelled cases"
-
-    first = summaries[arm_names[0]]
-    slice_names = list(first.by_slice)
-    single = len(arm_names) == 1
-
-    if single:
-        header = (
-            f"{'slice':28s} {'n':>3s} {'recall@10':>10s} {'MRR':>8s} "
-            f"{'span':>8s} {'neg_shown':>10s}"
-        )
-    else:
-        col_w = max(10, *(len(a) + 6 for a in arm_names))
-        metric_cols = " ".join(
-            f"{a + ':R@10':>{col_w}s} {a + ':MRR':>{col_w}s} {a + ':span':>{col_w}s}"
-            for a in arm_names
-        )
-        header = f"{'slice':28s} {'n':>3s} {metric_cols}"
-
-    lines = [banner, header, "-" * len(header)]
-    for slice_name in slice_names:
-        count = first.by_slice[slice_name].count
-        if single:
-            s = first.by_slice[slice_name]
-            lines.append(
-                f"{slice_name:28s} {count:3d} {_fmt_metric(s.recall_at_10):>10s} "
-                f"{_fmt_metric(s.mrr):>8s} {_fmt_metric(s.span_survival):>8s} "
-                f"{_fmt_metric(s.avg_neg_shown):>10s}"
-            )
-        else:
-            vals = " ".join(
-                f"{_fmt_metric(summaries[a].by_slice[slice_name].recall_at_10):>{col_w}s} "
-                f"{_fmt_metric(summaries[a].by_slice[slice_name].mrr):>{col_w}s} "
-                f"{_fmt_metric(summaries[a].by_slice[slice_name].span_survival):>{col_w}s}"
-                for a in arm_names
-            )
-            lines.append(f"{slice_name:28s} {count:3d} {vals}")
-
-    non_neg_count = sum(1 for c in first.case_results if c.recall_at_10 is not None)
-    lines.append("-" * len(header))
-    if single:
-        lines.append(
-            f"{'MEAN (non-negative)':28s} {non_neg_count:3d} "
-            f"{_fmt_metric(first.mean_recall_at_10):>10s} "
-            f"{_fmt_metric(first.mean_mrr):>8s} "
-            f"{_fmt_metric(first.mean_span_survival):>8s} {'n/a':>10s}"
-        )
-    else:
-        mean_vals = " ".join(
-            f"{_fmt_metric(summaries[a].mean_recall_at_10):>{col_w}s} "
-            f"{_fmt_metric(summaries[a].mean_mrr):>{col_w}s} "
-            f"{_fmt_metric(summaries[a].mean_span_survival):>{col_w}s}"
-            for a in arm_names
-        )
-        lines.append(f"{'MEAN (non-negative)':28s} {non_neg_count:3d} {mean_vals}")
-    return "\n".join(lines)
+    body = (
+        _format_single_arm_lines(summaries[arm_names[0]])
+        if len(arm_names) == 1
+        else _format_multi_arm_lines(summaries)
+    )
+    return "\n".join([_table_banner(human_count), *body])
 
 
 def _check_metric_pin(
@@ -289,41 +363,75 @@ def _check_metric_pin(
         )
 
 
+def _check_neg_shown_pin(
+    slice_name: str,
+    actual: float | None,
+    pinned: float,
+) -> None:
+    if actual is None:
+        raise AssertionError(
+            f"ratchet floor failed on {slice_name}.avg_shown: actual is None, floor is {pinned:.4f}"
+        )
+    actual_r = round(actual, 4)
+    pinned_r = round(pinned, 4)
+    if actual_r > pinned_r:
+        raise AssertionError(
+            f"ratchet floor regression on {slice_name}.avg_shown: "
+            f"{actual_r:.4f} > ceiling {pinned_r:.4f}"
+        )
+    if actual_r < pinned_r:
+        raise AssertionError(
+            f"ratchet floor improvement on {slice_name}.avg_shown: "
+            f"{actual_r:.4f} < {pinned_r:.4f}; update ratchet_floor in retrieval_gold_v1.json in the same PR"
+        )
+
+
+def _required_pins_for_slice(summary: SliceSummary) -> tuple[str, ...]:
+    required: list[str] = []
+    if summary.recall_at_10 is not None:
+        required.append("recall_at_10")
+    if summary.mrr is not None:
+        required.append("mrr")
+    if summary.span_survival is not None:
+        required.append("span_survival")
+    if summary.avg_neg_shown is not None:
+        required.append("avg_shown")
+    return tuple(required)
+
+
 def assert_ratchet_floor(
     by_slice: Mapping[str, SliceSummary],
     floor: Mapping[str, Mapping[str, float]],
 ) -> None:
-    """Enforce exact per-slice ratchet floor: drops fail, rises require updating the floor."""
+    """Enforce exact per-slice ratchet floor: missing pins, drops, and unpinned rises fail."""
     metric_fields = {
         "recall_at_10": "recall_at_10",
         "mrr": "mrr",
         "span_survival": "span_survival",
         "avg_shown": "avg_neg_shown",
     }
+    for slice_name in by_slice:
+        if slice_name not in floor:
+            raise AssertionError(
+                f"missing ratchet floor for evaluated slice {slice_name!r}"
+            )
     for slice_name, pinned_metrics in floor.items():
-        assert slice_name in by_slice, f"missing slice {slice_name!r} in evaluation"
+        if slice_name not in by_slice:
+            raise AssertionError(f"missing slice {slice_name!r} in evaluation")
         summary = by_slice[slice_name]
+        for required_key in _required_pins_for_slice(summary):
+            if required_key not in pinned_metrics:
+                raise AssertionError(
+                    f"missing ratchet floor pin for {slice_name}.{required_key}"
+                )
         for metric_key, pinned in pinned_metrics.items():
-            attr = metric_fields[metric_key]
-            actual = getattr(summary, attr)
+            if metric_key not in metric_fields:
+                raise AssertionError(
+                    f"unknown ratchet floor metric {slice_name}.{metric_key}"
+                )
+            actual = getattr(summary, metric_fields[metric_key])
             if metric_key == "avg_shown":
-                # For negative controls, showing MORE sources is a regression; showing fewer is a rise to pin.
-                if actual is None:
-                    raise AssertionError(
-                        f"ratchet floor failed on {slice_name}.avg_shown: actual is None, floor is {pinned:.4f}"
-                    )
-                actual_r = round(actual, 4)
-                pinned_r = round(pinned, 4)
-                if actual_r > pinned_r:
-                    raise AssertionError(
-                        f"ratchet floor regression on {slice_name}.avg_shown: "
-                        f"{actual_r:.4f} > ceiling {pinned_r:.4f}"
-                    )
-                if actual_r < pinned_r:
-                    raise AssertionError(
-                        f"ratchet floor improvement on {slice_name}.avg_shown: "
-                        f"{actual_r:.4f} < {pinned_r:.4f}; update ratchet_floor in retrieval_gold_v1.json in the same PR"
-                    )
+                _check_neg_shown_pin(slice_name, actual, pinned)
             else:
                 _check_metric_pin(slice_name, metric_key, actual, pinned)
 
@@ -405,6 +513,27 @@ def test_span_survived_excerpt_and_locator_boundaries() -> None:
         snapshot_bytes=snapshot,
     )
     assert span_survived([out_of_range], {"key": "k1", "sentence": sentence}) is False
+
+    wrong_key_only = ShownEntry(
+        key="other-key",
+        origin="live",
+        text=f"Intro text. {sentence}",
+        locator=locate("bytes", start, end),
+        snapshot_bytes=snapshot,
+    )
+    assert span_survived([wrong_key_only], {"key": "k1", "sentence": sentence}) is False
+
+    cut_excerpt_good_locator = ShownEntry(
+        key="k1",
+        origin="live",
+        text="Intro text. Stabilization threshold reached",
+        locator=locate("bytes", start, end),
+        snapshot_bytes=snapshot,
+    )
+    assert (
+        span_survived([cut_excerpt_good_locator], {"key": "k1", "sentence": sentence})
+        is False
+    )
 
     # Second chunk for the same key carries the answer span (multi-chunk arm seam).
     assert (
@@ -668,15 +797,44 @@ def test_two_arm_self_test_reports_zero_diff_when_refs_are_renamed() -> None:
 # --- Security handling: Private human-labelled fixture via env var ---
 
 
+def _dedupe_cases_by_id(
+    cases: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    seen: set[str] = set()
+    unique: list[Mapping[str, Any]] = []
+    for case in cases:
+        case_id = str(case["id"])
+        if case_id not in seen:
+            seen.add(case_id)
+            unique.append(case)
+    return unique
+
+
 def _run_private_fixture(path: Path) -> str:
     fixture = _load_fixture(path)
     cases = fixture["cases"]
-    human_count = sum(1 for c in cases if c["label_source"] == "human")
-    summaries = evaluate_arms(cases, {"base": select_bounded_arm})
-    table = format_slice_table(summaries, human_count=human_count)
-    if "ratchet_floor" in fixture:
-        assert_ratchet_floor(summaries["base"].by_slice, fixture["ratchet_floor"])
-    return table
+    human_cases = _dedupe_cases_by_id(
+        [c for c in cases if c["label_source"] == "human"]
+    )
+    authored_cases = [c for c in cases if c["label_source"] != "human"]
+
+    sections: list[str] = []
+    floor_target: Mapping[str, SliceSummary] | None = None
+    if human_cases:
+        human_summaries = evaluate_arms(human_cases, {"base": select_bounded_arm})
+        sections.append(
+            format_slice_table(human_summaries, human_count=len(human_cases))
+        )
+        floor_target = human_summaries["base"].by_slice
+    if authored_cases:
+        authored_summaries = evaluate_arms(authored_cases, {"base": select_bounded_arm})
+        sections.append(format_slice_table(authored_summaries, human_count=0))
+        if floor_target is None:
+            floor_target = authored_summaries["base"].by_slice
+
+    if "ratchet_floor" in fixture and floor_target is not None:
+        assert_ratchet_floor(floor_target, fixture["ratchet_floor"])
+    return "\n\n".join(sections)
 
 
 def test_private_fixture_from_env_or_skip() -> None:
@@ -687,18 +845,175 @@ def test_private_fixture_from_env_or_skip() -> None:
     sys.stdout.write("\n" + _run_private_fixture(Path(raw_path)) + "\n")
 
 
-def test_private_fixture_loader_warns_below_fifty_human_cases(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+# --- Duplicate-arm, floor-completeness, origin-table, and private-fixture controls ---
+
+
+def test_duplicate_returning_arm_fails_duplicate_slice_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = _load_fixture()
+
+    def passthrough_dedup(
+        candidates: list[dict[str, Any]], **_kwargs: Any
+    ) -> list[dict[str, Any]]:
+        return [
+            {**cand, "provenance": [], "_duplicate_count": 0} for cand in candidates
+        ]
+
+    monkeypatch.setattr(search_result_mod, "_deduplicate_candidates", passthrough_dedup)
+    no_dedup = evaluate_arms(fixture["cases"], {"no_dedup": select_bounded_arm})[
+        "no_dedup"
+    ]
+    with pytest.raises(
+        AssertionError, match=r"duplicate_across_providers\.recall_at_10"
+    ):
+        assert_ratchet_floor(no_dedup.by_slice, fixture["ratchet_floor"])
+
+
+def test_floor_ratchet_fails_when_metric_pin_is_deleted() -> None:
+    fixture = _load_fixture()
+    summary = evaluate_arms(fixture["cases"], {"base": select_bounded_arm})["base"]
+    incomplete_floor = {k: dict(v) for k, v in fixture["ratchet_floor"].items()}
+    del incomplete_floor["year_filtered"]["mrr"]
+    with pytest.raises(
+        AssertionError, match=r"missing ratchet floor pin for year_filtered\.mrr"
+    ):
+        assert_ratchet_floor(summary.by_slice, incomplete_floor)
+
+
+def test_floor_ratchet_fails_when_slice_is_deleted_from_floor() -> None:
+    fixture = _load_fixture()
+    summary = evaluate_arms(fixture["cases"], {"base": select_bounded_arm})["base"]
+    incomplete_floor = {k: dict(v) for k, v in fixture["ratchet_floor"].items()}
+    del incomplete_floor["year_filtered"]
+    with pytest.raises(
+        AssertionError,
+        match=r"missing ratchet floor for evaluated slice 'year_filtered'",
+    ):
+        assert_ratchet_floor(summary.by_slice, incomplete_floor)
+
+
+def test_two_arm_table_distinguishes_negative_control_origin_with_equal_totals() -> (
+    None
+):
+    fixture = _load_fixture()
+    neg_cases = [c for c in fixture["cases"] if c["slice"] == "negative_control"]
+
+    def changed_arm(case: Mapping[str, Any]) -> list[ShownEntry]:
+        live_entries = select_bounded_arm(case)
+        return [
+            *live_entries[:-1],
+            ShownEntry(
+                key="seeded_library_distractor",
+                origin="library",
+                text="Seeded library distractor text.",
+            ),
+        ]
+
+    summaries = evaluate_arms(
+        neg_cases, {"base": select_bounded_arm, "changed": changed_arm}
+    )
+    changed_case = summaries["changed"].case_results[0]
+    assert ("seeded_library_distractor", "library") in changed_case.shown_items
+    assert all(
+        origin == "live" for _, origin in summaries["base"].case_results[0].shown_items
+    )
+
+    table = format_slice_table(summaries, human_count=0)
+    assert "base:neg" in table
+    assert "changed:neg" in table
+    assert "live:10.0" in table
+    assert "library:1.0" in table
+
+
+def test_private_fixture_separates_human_and_authored_and_dedupes_ids(
+    tmp_path: Path,
+) -> None:
+    fixture = _load_fixture()
+    base_case = fixture["cases"][0]
+
+    def _make_human_case(idx: int, *, case_id: str | None = None) -> dict[str, Any]:
+        c = dict(base_case)
+        c["id"] = case_id or f"human-case-{idx:03d}"
+        c["label_source"] = "human"
+        return c
+
+    # 49 distinct human IDs + 1 duplicate ID = 50 rows, must still count as 49/50 (< 50).
+    cases_49_plus_dup = [_make_human_case(i) for i in range(49)] + [
+        _make_human_case(0, case_id="human-case-000")
+    ]
+    path_49 = tmp_path / "human_49_dup.json"
+    path_49.write_text(
+        json.dumps({"version": "1.0.0", "cases": cases_49_plus_dup}), encoding="utf-8"
+    )
+    out_49 = _run_private_fixture(path_49)
+    assert "49/50" in out_49
+    assert "below 50-case minimum" in out_49
+    assert "0.670 to 0.888" in out_49
+
+    # 50 distinct human IDs meets minimum AND still carries the Wilson uncertainty caveat.
+    cases_50 = [_make_human_case(i) for i in range(50)]
+    path_50 = tmp_path / "human_50.json"
+    path_50.write_text(
+        json.dumps({"version": "1.0.0", "cases": cases_50}), encoding="utf-8"
+    )
+    out_50 = _run_private_fixture(path_50)
+    assert "50 distinct human-labelled cases" in out_50
+    assert "below 50-case minimum" not in out_50
+    assert "0.670 to 0.888" in out_50
+
+    # Mixed fixture: changing an authored case's score must NOT move the human mean.
+    authored_miss = next(
+        c for c in fixture["cases"] if c["id"] == "paraphrase_synonym_gap_lexical_hard"
+    )
+    authored_hit = fixture["cases"][0]
+
+    mixed_miss = tmp_path / "mixed_miss.json"
+    mixed_miss.write_text(
+        json.dumps({"version": "1.0.0", "cases": [_make_human_case(0), authored_miss]}),
+        encoding="utf-8",
+    )
+    mixed_hit = tmp_path / "mixed_hit.json"
+    mixed_hit.write_text(
+        json.dumps({"version": "1.0.0", "cases": [_make_human_case(0), authored_hit]}),
+        encoding="utf-8",
+    )
+    out_mixed_miss = _run_private_fixture(mixed_miss)
+    out_mixed_hit = _run_private_fixture(mixed_hit)
+
+    # Human table section is identical regardless of authored case outcome,
+    # while authored regression anchors appear as a separate section.
+    human_sec_miss, authored_sec_miss = out_mixed_miss.split("\n\n", 1)
+    human_sec_hit, authored_sec_hit = out_mixed_hit.split("\n\n", 1)
+    assert human_sec_miss == human_sec_hit
+    assert "1/50" in human_sec_miss
+    assert "authored regression anchors" in authored_sec_miss
+    assert authored_sec_miss != authored_sec_hit
+
+
+def test_private_fixture_entry_point_runs_when_env_set(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     fixture = _load_fixture()
     sample = dict(fixture["cases"][0])
     sample["label_source"] = "human"
-    private_file = tmp_path / "private_gold.json"
+    private_file = tmp_path / "private_entry.json"
     private_file.write_text(
         json.dumps({"version": "1.0.0", "cases": [sample]}), encoding="utf-8"
     )
     monkeypatch.setenv(PRIVATE_FIXTURE_ENV, str(private_file))
 
-    table = _run_private_fixture(Path(os.environ[PRIVATE_FIXTURE_ENV]))
-    assert "1/50 human-labelled cases" in table
-    assert "0.670 to 0.888" in table
+    test_private_fixture_from_env_or_skip()
+    captured = capsys.readouterr().out
+    assert "1/50" in captured
+    assert "0.670 to 0.888" in captured
+
+
+def test_private_fixture_entry_point_skips_when_env_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(PRIVATE_FIXTURE_ENV, raising=False)
+    with pytest.raises(pytest.skip.Exception, match=PRIVATE_FIXTURE_ENV):
+        test_private_fixture_from_env_or_skip()

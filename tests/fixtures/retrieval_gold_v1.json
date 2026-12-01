@@ -5728,7 +5728,8 @@
       "evidence_budget_tokens": 4000,
       "max_prompt_sources": 10,
       "relevant_keys": [
-        "dup1_gnn_inflation"
+        "dup1_gnn_inflation",
+        "dup1_rel2"
       ],
       "answer_span": {
         "key": "dup1_gnn_inflation",
@@ -6251,6 +6252,90 @@
           "authors": [
             "B. Indexer"
           ]
+        },
+        {
+          "key": "dup1_mid_01",
+          "id": "dup1_mid_01-id",
+          "source": "arxiv",
+          "title": "Neural Networks for Inflation Expectation Surveys",
+          "abstract": "Feedforward neural networks aggregate household inflation expectations.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup1_mid_01",
+          "doi": "10.1000/dup1_mid_01",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup1_mid_02",
+          "id": "dup1_mid_02-id",
+          "source": "semantic_scholar",
+          "title": "Recurrent Forecasting of Regional Inflation",
+          "abstract": "LSTM architectures track monthly inflation forecasting errors.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup1_mid_02",
+          "doi": "10.1000/dup1_mid_02",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup1_mid_03",
+          "id": "dup1_mid_03-id",
+          "source": "pubmed",
+          "title": "Graph Models of Producer Price Inflation",
+          "abstract": "Supply-network graph centrality correlates with wholesale inflation.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup1_mid_03",
+          "doi": "10.1000/dup1_mid_03",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup1_mid_04",
+          "id": "dup1_mid_04-id",
+          "source": "openalex",
+          "title": "Ensemble Forecasting of Core Inflation Rates",
+          "abstract": "Ridge and tree blends benchmark inflation forecasting horizons.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup1_mid_04",
+          "doi": "10.1000/dup1_mid_04",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup1_mid_05",
+          "id": "dup1_mid_05-id",
+          "source": "arxiv",
+          "title": "Neural Time-Series Forecasting of Retail Prices",
+          "abstract": "Temporal convolution models test forecasting accuracy on CPI panels.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup1_mid_05",
+          "doi": "10.1000/dup1_mid_05",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup1_rel2",
+          "id": "dup1-rel-002",
+          "source": "openalex",
+          "title": "Temporal Message Passing for Core Price Dynamics",
+          "abstract": "Dynamic graph layers improve multi-horizon inflation predictions across regional CPI baskets.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup1-rel/002",
+          "doi": "10.1000/dup1.rel.002",
+          "authors": [
+            "L. Conti",
+            "P. Novak"
+          ]
         }
       ],
       "expected": {
@@ -6268,7 +6353,8 @@
       "evidence_budget_tokens": 4000,
       "max_prompt_sources": 10,
       "relevant_keys": [
-        "dup2_fed_dp"
+        "dup2_fed_dp",
+        "dup2_rel2"
       ],
       "answer_span": {
         "key": "dup2_fed_dp",
@@ -6615,7 +6701,7 @@
           "key": "dup2_fed_dp",
           "id": "2403.55001v1",
           "source": "arxiv",
-          "title": "Adaptive Gradient Clipping for Private Federated Optimization",
+          "title": "Federated Learning Differential Privacy Gradient Clipping",
           "abstract": "Preliminary preprint summary.",
           "year": 2024,
           "url": "https://arxiv.org/abs/2403.55001v1",
@@ -6671,7 +6757,7 @@
           "key": "dup2_fed_dp",
           "id": "s2-fed-dp-1",
           "source": "semantic_scholar",
-          "title": "Adaptive Gradient Clipping for Private Federated Optimization",
+          "title": "Federated Learning Differential Privacy Gradient Clipping",
           "abstract": "Cross-device federated learning under formal privacy budgets suffers from slow convergence. Adaptive per-layer gradient clipping cut federated communication rounds by 41 percent under epsilon equals 2.0 differential privacy.",
           "year": 2024,
           "url": "https://www.semanticscholar.org/paper/s2-fed-dp-1",
@@ -6685,7 +6771,7 @@
           "key": "dup2_fed_dp",
           "id": "2403.55001v2",
           "source": "arxiv",
-          "title": "Adaptive Gradient Clipping for Private Federated Optimization",
+          "title": "Federated Learning Differential Privacy Gradient Clipping",
           "abstract": "Updated mirror without full experimental tables.",
           "year": 2024,
           "url": "https://arxiv.org/abs/2403.55001v2",
@@ -6747,6 +6833,160 @@
           "authors": [
             "B. Indexer"
           ]
+        },
+        {
+          "key": "dup2_mid_01",
+          "id": "dup2_mid_01-id",
+          "source": "arxiv",
+          "title": "Federated Learning Communication Rounds Audit",
+          "abstract": "Cross-silo federated learning communication rounds under bandwidth limits.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup2_mid_01",
+          "doi": "10.1000/dup2_mid_01",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup2_mid_02",
+          "id": "dup2_mid_02-id",
+          "source": "semantic_scholar",
+          "title": "Differential Privacy Gradient Clipping in Vision",
+          "abstract": "Centralized differential privacy gradient clipping schedules on CIFAR.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup2_mid_02",
+          "doi": "10.1000/dup2_mid_02",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup2_mid_03",
+          "id": "dup2_mid_03-id",
+          "source": "pubmed",
+          "title": "Federated Learning Differential Privacy Benchmarks",
+          "abstract": "Survey of federated learning differential privacy noise calibration.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup2_mid_03",
+          "doi": "10.1000/dup2_mid_03",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup2_mid_04",
+          "id": "dup2_mid_04-id",
+          "source": "openalex",
+          "title": "Gradient Clipping Bounds for Distributed Learning",
+          "abstract": "Norm gradient clipping stabilizes asynchronous distributed learning.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup2_mid_04",
+          "doi": "10.1000/dup2_mid_04",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup2_mid_05",
+          "id": "dup2_mid_05-id",
+          "source": "arxiv",
+          "title": "Federated Communication Rounds Under Client Dropout",
+          "abstract": "Straggler mitigation alters federated learning communication rounds.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup2_mid_05",
+          "doi": "10.1000/dup2_mid_05",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup2_mid_06",
+          "id": "dup2_mid_06-id",
+          "source": "semantic_scholar",
+          "title": "Differential Privacy Accounting for Iterative Learning",
+          "abstract": "Moments accountant tracks differential privacy across training rounds.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup2_mid_06",
+          "doi": "10.1000/dup2_mid_06",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup2_mid_07",
+          "id": "dup2_mid_07-id",
+          "source": "pubmed",
+          "title": "Federated Gradient Compression Without Privacy",
+          "abstract": "Sketching compresses federated learning gradient vectors across rounds.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup2_mid_07",
+          "doi": "10.1000/dup2_mid_07",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup2_mid_08",
+          "id": "dup2_mid_08-id",
+          "source": "openalex",
+          "title": "Adaptive Clipping Thresholds in Centralized Learning",
+          "abstract": "Quantile gradient clipping adjusts noise scales during learning.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup2_mid_08",
+          "doi": "10.1000/dup2_mid_08",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup2_rel2",
+          "id": "dup2-rel-002",
+          "source": "openalex",
+          "title": "Communication-Efficient Private Client Updates",
+          "abstract": "Quantized per-round clipping cuts client upload rounds under formal privacy guarantees.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup2-rel/002",
+          "doi": "10.1000/dup2.rel.002",
+          "authors": [
+            "A. Talwar",
+            "M. Abadi"
+          ]
+        },
+        {
+          "key": "dup2_mid_09",
+          "id": "dup2_mid_09-id",
+          "source": "arxiv",
+          "title": "Federated Learning Gradient Clipping Convergence",
+          "abstract": "Convergence bounds for federated learning gradient clipping rounds.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup2_mid_09",
+          "doi": "10.1000/dup2_mid_09",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup2_mid_10",
+          "id": "dup2_mid_10-id",
+          "source": "openalex",
+          "title": "Differential Privacy Communication Rounds Analysis",
+          "abstract": "Trade-offs between differential privacy and communication rounds.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup2_mid_10",
+          "doi": "10.1000/dup2_mid_10",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
         }
       ],
       "expected": {
@@ -6764,7 +7004,8 @@
       "evidence_budget_tokens": 4000,
       "max_prompt_sources": 10,
       "relevant_keys": [
-        "dup3_msa_free"
+        "dup3_msa_free",
+        "dup3_rel2"
       ],
       "answer_span": {
         "key": "dup3_msa_free",
@@ -7243,6 +7484,174 @@
           "authors": [
             "B. Indexer"
           ]
+        },
+        {
+          "key": "dup3_mid_01",
+          "id": "dup3_mid_01-id",
+          "source": "arxiv",
+          "title": "Multiple Sequence Alignment Depth in Structure Prediction",
+          "abstract": "Shallow multiple sequence alignment limits classic protein structure prediction.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup3_mid_01",
+          "doi": "10.1000/dup3_mid_01",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup3_mid_02",
+          "id": "dup3_mid_02-id",
+          "source": "semantic_scholar",
+          "title": "Protein Structure Prediction Confidence Metrics",
+          "abstract": "pLDDT calibration audits for protein structure prediction servers.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup3_mid_02",
+          "doi": "10.1000/dup3_mid_02",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup3_mid_03",
+          "id": "dup3_mid_03-id",
+          "source": "pubmed",
+          "title": "Single Sequence Secondary Structure Prediction",
+          "abstract": "1D convolutional models perform single sequence secondary structure prediction.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup3_mid_03",
+          "doi": "10.1000/dup3_mid_03",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup3_mid_04",
+          "id": "dup3_mid_04-id",
+          "source": "openalex",
+          "title": "Multiple Sequence Alignment Pairing for Complexes",
+          "abstract": "Cross-species multiple sequence alignment construction for protein structure prediction.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup3_mid_04",
+          "doi": "10.1000/dup3_mid_04",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup3_mid_05",
+          "id": "dup3_mid_05-id",
+          "source": "arxiv",
+          "title": "Sequence Alignment Heuristics for Homolog Search",
+          "abstract": "Fast sequence alignment indexing accelerates multiple sequence alignment lookup.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup3_mid_05",
+          "doi": "10.1000/dup3_mid_05",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup3_mid_06",
+          "id": "dup3_mid_06-id",
+          "source": "semantic_scholar",
+          "title": "Protein Structure Prediction for Membrane Channels",
+          "abstract": "Template-based protein structure prediction across GPCR families.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup3_mid_06",
+          "doi": "10.1000/dup3_mid_06",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup3_mid_07",
+          "id": "dup3_mid_07-id",
+          "source": "pubmed",
+          "title": "Benchmarking Multiple Sequence Alignment Pipelines",
+          "abstract": "Runtime profiling of multiple sequence alignment tools in protein prediction.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup3_mid_07",
+          "doi": "10.1000/dup3_mid_07",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup3_mid_08",
+          "id": "dup3_mid_08-id",
+          "source": "openalex",
+          "title": "Single Sequence Contact Map Regression",
+          "abstract": "Attention maps approximate single sequence protein contact prediction.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup3_mid_08",
+          "doi": "10.1000/dup3_mid_08",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup3_rel2",
+          "id": "dup3-rel-002",
+          "source": "semantic_scholar",
+          "title": "Alignment-Free Tertiary Backbone Modeling",
+          "abstract": "Pretrained amino-acid embeddings predict de novo protein folds directly from a single sequence.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup3-rel/002",
+          "doi": "10.1000/dup3.rel.002",
+          "authors": [
+            "R. Wu",
+            "J. Peng"
+          ]
+        },
+        {
+          "key": "dup3_mid_09",
+          "id": "dup3_mid_09-id",
+          "source": "pubmed",
+          "title": "Protein Structure Prediction Without Evolutionary Templates",
+          "abstract": "Protein structure prediction from sequence embeddings and local structure.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup3_mid_09",
+          "doi": "10.1000/dup3_mid_09",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup3_mid_10",
+          "id": "dup3_mid_10-id",
+          "source": "semantic_scholar",
+          "title": "Single Sequence Protein Structure Benchmarks",
+          "abstract": "Benchmarking single sequence protein structure prediction models.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup3_mid_10",
+          "doi": "10.1000/dup3_mid_10",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup3_mid_11",
+          "id": "dup3_mid_11-id",
+          "source": "pubmed",
+          "title": "Multiple Sequence Alignment Caching for Protein Structure",
+          "abstract": "Caching multiple sequence alignment hits for protein structure prediction.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup3_mid_11",
+          "doi": "10.1000/dup3_mid_11",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
         }
       ],
       "expected": {
@@ -7260,7 +7669,8 @@
       "evidence_budget_tokens": 4000,
       "max_prompt_sources": 10,
       "relevant_keys": [
-        "dup4_eddy"
+        "dup4_eddy",
+        "dup4_rel2"
       ],
       "answer_span": {
         "key": "dup4_eddy",
@@ -7739,6 +8149,132 @@
           "doi": "10.1000/dup4-inj.002",
           "authors": [
             "B. Indexer"
+          ]
+        },
+        {
+          "key": "dup4_mid_01",
+          "id": "dup4_mid_01-id",
+          "source": "arxiv",
+          "title": "Southern Ocean Carbon Export Climatology",
+          "abstract": "Seasonal biological pump estimates of Southern Ocean vertical carbon export.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup4_mid_01",
+          "doi": "10.1000/dup4_mid_01",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup4_mid_02",
+          "id": "dup4_mid_02-id",
+          "source": "semantic_scholar",
+          "title": "Mesoscale Ocean Eddy Kinetic Energy Trends",
+          "abstract": "Satellite altimetry tracks mesoscale ocean eddy intensification in the Southern Ocean.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup4_mid_02",
+          "doi": "10.1000/dup4_mid_02",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup4_mid_03",
+          "id": "dup4_mid_03-id",
+          "source": "pubmed",
+          "title": "Vertical Carbon Export Sediment Trap Biases",
+          "abstract": "Hydrodynamic tilt affects vertical carbon export measurements in the ocean.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup4_mid_03",
+          "doi": "10.1000/dup4_mid_03",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup4_mid_04",
+          "id": "dup4_mid_04-id",
+          "source": "openalex",
+          "title": "Southern Ocean Mesoscale Eddy Heat Transport",
+          "abstract": "Poleward heat flux driven by mesoscale ocean eddy stirring in the Southern Ocean.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup4_mid_04",
+          "doi": "10.1000/dup4_mid_04",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup4_mid_05",
+          "id": "dup4_mid_05-id",
+          "source": "arxiv",
+          "title": "Mesoscale Ocean Eddy Mixing Parameterizations",
+          "abstract": "Gent-McWilliams coefficients tune mesoscale ocean eddy diffusivity in models.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup4_mid_05",
+          "doi": "10.1000/dup4_mid_05",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup4_mid_06",
+          "id": "dup4_mid_06-id",
+          "source": "semantic_scholar",
+          "title": "Vertical Carbon Export in Subtropical Gyres",
+          "abstract": "Particulate sinking rates govern vertical carbon export across ocean basins.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup4_mid_06",
+          "doi": "10.1000/dup4_mid_06",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup4_mid_07",
+          "id": "dup4_mid_07-id",
+          "source": "pubmed",
+          "title": "Southern Ocean Iron Limitation and Carbon Export",
+          "abstract": "Winter mixing resupplies dissolved iron controlling Southern Ocean carbon export.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup4_mid_07",
+          "doi": "10.1000/dup4_mid_07",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup4_mid_08",
+          "id": "dup4_mid_08-id",
+          "source": "openalex",
+          "title": "Mesoscale Eddy Chlorophyll Rings in the Southern Ocean",
+          "abstract": "Anticyclonic mesoscale ocean eddy cores trap phytoplankton blooms.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup4_mid_08",
+          "doi": "10.1000/dup4_mid_08",
+          "authors": [
+            "A. Author",
+            "B. Coauthor"
+          ]
+        },
+        {
+          "key": "dup4_rel2",
+          "id": "dup4-rel-002",
+          "source": "openalex",
+          "title": "Submesoscale Ring Pumping of Organic Particulate Flux",
+          "abstract": "Glider transects quantify eddy subduction and vertical carbon export in Antarctic frontal zones.",
+          "year": 2024,
+          "url": "https://example.org/papers/dup4-rel/002",
+          "doi": "10.1000/dup4.rel.002",
+          "authors": [
+            "S. Llort",
+            "J. Salle"
           ]
         }
       ],
