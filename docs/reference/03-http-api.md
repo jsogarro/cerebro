@@ -44,7 +44,7 @@ The FastAPI application in `src/api/main.py` serves the HTTP and WebSocket API u
 - While a request holds its key, a concurrent request with the same key receives `409` with code `IDEMPOTENCY_KEY_IN_PROGRESS`. The in-flight reservation lasts at most 300 seconds (`RESERVATION_TTL_SECONDS`).
 - Storage is Redis through `ResilientIdempotencyStore`; when Redis is unreachable the store falls back to an in-process dictionary.
 
-**Tenant isolation.** A resource that belongs to another organization is reported exactly like one that does not exist: research projects, executions, runs and reports return `404`. An execution authority that belongs to another organization is reported as `EXECUTION_AUTHORITY_UNAVAILABLE` with status `422`. See [authentication and tenancy](04-authentication-and-tenancy.md).
+**Tenant isolation.** A resource that belongs to another organization is reported exactly like one that does not exist: research projects, executions, runs and reports return `404`. An execution authority that belongs to another organization is reported as `EXECUTION_AUTHORITY_UNAVAILABLE` with status `404` on query and launch routes (`launch_errors.py`) and `422` on `/api/v1/agents` routes (`agent_api.py`). See [authentication and tenancy](04-authentication-and-tenancy.md).
 
 **OpenAPI documents.** `/openapi.json` is always mounted (FastAPI default). `/docs` and `/redoc` are served only when `DEBUG=true` (`FastAPI(docs_url=..., redoc_url=...)` in `src/api/main.py`). None of the three is in the public-route allowlist, so all require a bearer token.
 
@@ -448,7 +448,7 @@ Message contracts, cursors and delivery guarantees are in [durable runs and even
 | `IDEMPOTENCY_KEY_IN_PROGRESS` | 409 | `IdempotencyMiddleware` on `/api/v1/query` |
 | `VALIDATION_ERROR` | 422 | request validation on every route |
 | `EXECUTION_AUTHORITY_REQUIRED` | 422 | `/api/v1/agents` execution routes; the authority error raised by `/api/v1/query` routes |
-| `EXECUTION_AUTHORITY_UNAVAILABLE` | 422 | same routes; also returned for an authority that belongs to another organization |
+| `EXECUTION_AUTHORITY_UNAVAILABLE` | 404 (query/launch routes), 422 (`/api/v1/agents`) | `/api/v1/query` and project launch routes (`404` via `launch_errors.py`) and `/api/v1/agents` execution routes (`422` via `agent_api.py`); also returned for an authority that belongs to another organization |
 | `AUTHORITY_REFERENCE_INCOMPLETE` | 422 | `/api/v1/agents` convenience routes given only one of `authority_id` and `authority_version` |
 | `INVALID_REQUEST` | 400 | `POST /api/v1/masr/route` on a `ValueError` |
 | `ROUTING_ERROR` | 500 | `POST /api/v1/masr/route` |

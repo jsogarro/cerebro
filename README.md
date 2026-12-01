@@ -21,12 +21,12 @@ Each reference page marks features as Active, Off by default or Not wired; the
 | --- | --- |
 | Multi-agent execution | Plan-based. MASR (the Multi-Agent System Router) proposes a routing, a stored execution authority binds it and workers run per the compiled plan ([research execution](docs/reference/05-research-execution.md)) |
 | Verification | The verification gate runs in supervisor execution (the supervisor API and the TalkHier and coordination services; TalkHier is the structured, multi-round message protocol supervisors use to talk to their workers), and on the query path for a compiled plan whose `evaluator_requirements` declares `verification_loop`; the shipped production catalogue has no such entry ([research execution](docs/reference/05-research-execution.md), [agents and supervisors](docs/reference/07-agents-and-supervisors.md)) |
-| Multi-domain queries | Plan execution runs multi-domain `HIERARCHICAL`/`PARALLEL` and `DEBATE` topologies when a compiled plan declares them; the shipped production catalogue contains only the single-domain `research.single-worker` entry ([research execution](docs/reference/05-research-execution.md)) |
+| Multi-domain queries | Plan execution runs multi-domain `HIERARCHICAL` and `PARALLEL` topologies (while `DEBATE` is single-domain only) when a compiled plan declares them; the shipped production catalogue contains only the single-domain `research.single-worker` entry ([research execution](docs/reference/05-research-execution.md)) |
 | Provider routing | `GeminiService` is the default client for calls outside a compiled plan. Plan-backed routes dispatch through `ModelRouter` to the provider named by the plan (`deepseek`, `llama`, `openrouter` or `gemini`). The multi-provider OpenRouter route is off by default ([LLM providers](docs/reference/10-llm-providers.md)) |
 | API and CLI | Mounted under `/api/v1`; every route except an explicit public allowlist requires a bearer token ([HTTP API](docs/reference/03-http-api.md)) |
-| Evidence model | Claim-support records are written for each final report, initially recorded as unsupported with reason `not_attempted`; when `CLAIM_SUPPORT_FIXTURE_MANIFEST` (with its SHA-256) and `EVALUATION_DISPATCH_ENABLED` are set, `ClaimSupportEvaluationService` appends a second containment pass. Search evidence and source snapshots are recorded when the MCP tool path, on by default, returns results ([tool boundary and evidence](docs/reference/09-tool-boundary-and-evidence.md)) |
+| Evidence model | Claim-support records are written per material claim of a final report (questions and short fragments are excluded, so a report can have none), initially recorded as unsupported with reason `not_attempted`; configuring `CLAIM_SUPPORT_FIXTURE_MANIFEST` and its SHA-256 (with `EVALUATION_DISPATCH_ENABLED` at its default `true`) causes `ClaimSupportEvaluationService` to append a second containment pass. Search evidence and source snapshots are recorded when the MCP tool path, on by default, returns records that carry both text and a source URI ([tool boundary and evidence](docs/reference/09-tool-boundary-and-evidence.md)) |
 | Durable runs | Each execution is a database run with an append-only event log, replayable over SSE and WebSocket ([durable runs and events](docs/reference/08-durable-runs-and-events.md)) |
-| Fixture-backed execution | `DirectExecutionService.start_research_execution` exposes a fixture-mode test seam with no HTTP entry point (`WorkflowLaunchService` rejects `fixture_mode` and `fixture_result`). The self-contained offline workbench demo is `scripts/run_fixture_workbench.sh` ([research execution](docs/reference/05-research-execution.md#fixture-mode)) |
+| Fixture-backed execution | `DirectExecutionService.start_research_execution` exposes a fixture-mode test seam with no HTTP entry point (`WorkflowLaunchService` rejects `fixture_mode` and `fixture_result` in launch-request inputs, while its internal Python API can forward `fixture_result`). The self-contained fixture workbench script is `scripts/run_fixture_workbench.sh` (it unsets provider keys, though registration still checks the password-breach service by default because `CHECK_PASSWORD_BREACHES` defaults to `true`; [research execution](docs/reference/05-research-execution.md#fixture-mode)) |
 | Visual workbench | The workflow, run, run-detail, research projects, agents, memory and cost pages call mounted routes; the agents page has no logs panel. The dashboard, QA and benchmark pages show a not-available notice and the settings page has a switch with no handler; none of those four calls the API ([CLI and web clients](docs/reference/13-cli-and-web-clients.md)) |
 
 ## Why Cerebro
@@ -190,9 +190,9 @@ unknown or cross-tenant reference returns `404` `EXECUTION_AUTHORITY_UNAVAILABLE
 ([research execution](docs/reference/05-research-execution.md#execution-authority)).
 The
 [development setup guide](docs/development-setup-guide.md#get-an-access-token)
-covers obtaining a token. With an authority in place, the endpoint starts
-execution asynchronously and returns execution metadata; several response
-fields are fixed or `null` on this path and are listed in the same page.
+covers obtaining a token. On either path, the endpoint starts execution
+asynchronously and returns execution metadata; several response fields are fixed
+or `null` on this path and are listed in the same page.
 
 ## Architecture
 

@@ -109,7 +109,7 @@ Every call to `JWTService.generate_token_pair` is in `register` (a new account h
 
 ## Roles and permissions
 
-Three live role, permission and superuser checks enforce access: `require_superuser()` in `src/middleware/auth_middleware.py` guards the `/admin` router in `src/api/routes/admin_security.py` (returning `403` unless the user record has `is_superuser`); `TokenPayload.has_role("admin")` in `src/api/auth/tokens_router.py` allows an organization admin to revoke another member's personal access token; and `TokenPayload.has_permission(METRICS_PERMISSION)` (`"metrics:read"`) in `src/middleware/auth_middleware.py` guards `/metrics` (returning `403` when absent).
+Four live role, permission and superuser checks enforce access: `require_superuser()` in `src/middleware/auth_middleware.py` guards the `/admin` router in `src/api/routes/admin_security.py` (returning `403` unless the user record has `is_superuser`); `delete_user_gdpr` in `src/api/routes/users.py` returns `403` unless the caller is the target user or has `is_superuser`; `TokenPayload.has_role("admin")` in `src/api/auth/tokens_router.py` allows an organization admin to revoke another member's personal access token (the `admin` role is granted to superusers at login and via `user_claims` in `src/auth/pat_service.py`); and `TokenPayload.has_permission(METRICS_PERMISSION)` (`"metrics:read"`) in `src/middleware/auth_middleware.py` guards `/metrics` (returning `403` when absent).
 
 Tokens carry `roles` and `permissions` lists (see [Auth endpoints](#auth-endpoints) for what login and register put in them). Most routes require authentication only. The checks that read the user record are:
 
