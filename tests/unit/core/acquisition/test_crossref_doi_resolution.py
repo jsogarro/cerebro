@@ -914,6 +914,4 @@ class TestCitationAgentCrossrefVerification:
         res = await integration.resolve_doi(doi)
         assert res["resolved"] is True
         assert res["evidence_id"] == "evidence-redacted-1"
-        assert len(captured_uris) == 1
-        assert secret not in captured_uris[0]
-        assert captured_uris[0].startswith("https://doi.org/")
+        assert captured_uris == ["https://doi.org/10.1234/[REDACTED]"]

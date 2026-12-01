@@ -549,9 +549,7 @@ async def test_record_fetched_source_refuses_non_academic_paper_source_type(
                 invocation=forged_inv,
                 organization_id=str(ORG_ID),
             )
-        await session.rollback()
-
-    async with session_factory() as session:
+        await session.flush()
         assert (
             await session.execute(
                 select(AgentArtifact).where(AgentArtifact.run_id == run_id)
@@ -562,6 +560,7 @@ async def test_record_fetched_source_refuses_non_academic_paper_source_type(
                 select(AgentEvidence).where(AgentEvidence.run_id == run_id)
             )
         ).scalars().all() == []
+        await session.rollback()
 
 
 @pytest.mark.asyncio

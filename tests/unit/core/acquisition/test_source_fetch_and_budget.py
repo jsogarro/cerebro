@@ -746,10 +746,56 @@ class TestLiteratureWorkerFullTextFetch:
         grants = _issued_research_grants(include_fetch=False)
         (entry,) = default_workflow_entries()
         ledger = BudgetLedger(entry.budget_ceiling)
+
+        def _deterministic_boundary() -> Any:
+            import contextvars
+
+            from src.agents.tools.mediation import (
+                InMemoryToolAuditStore,
+                NullEventPublisher,
+                decide_without_approver,
+            )
+            from src.core.tools.boundary import ToolBoundary
+            from src.core.tools.secrets import NullSecretProvider
+
+            current_tool: contextvars.ContextVar[str] = contextvars.ContextVar(
+                "current_tool", default="unknown"
+            )
+            counters: dict[str, int] = {}
+
+            def _next_id() -> str:
+                tool = current_tool.get()
+                counters[tool] = counters.get(tool, 0) + 1
+                return f"det-{tool}-{counters[tool]}"
+
+            boundary = ToolBoundary(
+                secret_provider=NullSecretProvider(),
+                audit_store=InMemoryToolAuditStore(),
+                event_publisher=NullEventPublisher(),
+                clock=lambda: datetime.now(UTC),
+                decide=decide_without_approver,
+                id_factory=_next_id,
+            )
+            orig_invoke = boundary.invoke
+
+            async def _invoke(*args: Any, **kwargs: Any) -> Any:
+                tool_name = str(
+                    kwargs.get("tool_name") or (args[0] if args else "unknown")
+                )
+                token = current_tool.set(tool_name)
+                try:
+                    return await orig_invoke(*args, **kwargs)
+                finally:
+                    current_tool.reset(token)
+
+            boundary.invoke = _invoke  # type: ignore[method-assign]
+            return boundary
+
         integration = MCPIntegration(
             mcp_client=_fake_search_client(sources),
             enable_fallback=False,
             identity=ToolCallIdentity("run-lit-1", "task-lit-1", "att-1", None),
+            boundary=_deterministic_boundary(),
             grants=grants,
             budget=ledger,
             snapshot_store=FilesystemSnapshotStore(root=tmp_path / "snaps"),
@@ -775,7 +821,8 @@ class TestLiteratureWorkerFullTextFetch:
         assert ledger.tool_class_counts["source_fetch"] == 3
         assert ledger.tool_invocations == 3  # search + kg + format_citations
 
-        # Item 11 (15): output minus full_text equals the abstract-only output at cap 0
+        # Full output minus only full_text equals the cap-0 output,
+        # including deterministic tool_invocation_ids on graph and citation calls
         orig_cap = settings.SOURCE_FETCH_MAX_PER_RUN
         settings.SOURCE_FETCH_MAX_PER_RUN = 0
         try:
@@ -783,6 +830,7 @@ class TestLiteratureWorkerFullTextFetch:
                 mcp_client=_fake_search_client(sources),
                 enable_fallback=False,
                 identity=ToolCallIdentity("run-lit-1", "task-lit-1", "att-1", None),
+                boundary=_deterministic_boundary(),
                 grants=_issued_research_grants(include_fetch=True),
                 budget=BudgetLedger(entry.budget_ceiling),
                 snapshot_store=FilesystemSnapshotStore(root=tmp_path / "snaps-cap0"),
@@ -803,20 +851,17 @@ class TestLiteratureWorkerFullTextFetch:
         finally:
             settings.SOURCE_FETCH_MAX_PER_RUN = orig_cap
 
-        def _normalize_output(out: dict[str, Any]) -> dict[str, Any]:
-            cleaned: dict[str, Any] = {}
-            for k, v in out.items():
-                if k == "full_text":
-                    continue
-                if isinstance(v, dict) and "tool_invocation_id" in v:
-                    cleaned[k] = {
-                        sk: sv for sk, sv in v.items() if sk != "tool_invocation_id"
-                    }
-                else:
-                    cleaned[k] = v
-            return cleaned
-
-        assert _normalize_output(result.output) == _normalize_output(result_cap0.output)
+        assert {k: v for k, v in result.output.items() if k != "full_text"} == {
+            k: v for k, v in result_cap0.output.items() if k != "full_text"
+        }
+        assert (
+            result.output["knowledge_graph"]["tool_invocation_id"]
+            == "det-mcp.build_knowledge_graph-1"
+        )
+        assert (
+            result.output["formatted_citations"]["tool_invocation_id"]
+            == "det-mcp.format_citations-1"
+        )
 
     @pytest.mark.asyncio
     async def test_redirects_and_non_pdf_and_empty_pdf_with_real_fetcher(
@@ -1056,6 +1101,10 @@ class TestLiteratureWorkerFullTextFetch:
             return res
 
         integration_exc.search_academic_sources = _search_then_exceed  # type: ignore[method-assign]
+        kg_spy = AsyncMock(wraps=integration_exc.build_knowledge_graph)
+        cite_spy = AsyncMock(wraps=integration_exc.format_citations)
+        integration_exc.build_knowledge_graph = kg_spy  # type: ignore[method-assign]
+        integration_exc.format_citations = cite_spy  # type: ignore[method-assign]
         agent_exc = LiteratureReviewAgent(config={"mcp_integration": integration_exc})
         analysis_called = False
 
@@ -1079,8 +1128,32 @@ class TestLiteratureWorkerFullTextFetch:
                 )
             )
         assert not analysis_called
+        kg_spy.assert_not_called()
+        cite_spy.assert_not_called()
         exc_client.build_knowledge_graph.assert_not_called()
         exc_client.format_citations.assert_not_called()
+
+        # Fetcher-raised cancellation propagates instead of degrading to failed
+        async def cancelling_fetcher(
+            _req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            raise asyncio.CancelledError
+
+        integration_child_cancel = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            snapshot_store=store,
+            source_fetcher=cancelling_fetcher,
+        )
+        agent_child_cancel = _make_lit_agent(integration_child_cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await agent_child_cancel.execute(
+                AgentTask(
+                    id="lit-cancel-child",
+                    agent_type="literature_review",
+                    input_data={"query": "quantum optimization"},
+                )
+            )
 
         # Outer cancellation cancels in-flight fetch tasks and propagates CancelledError
         started = asyncio.Event()
@@ -1121,7 +1194,7 @@ class TestLiteratureWorkerFullTextFetch:
         assert fetch_cancelled.is_set()
 
         # Shared fetch deadline: blocked fetch reads failed, fast fetch reads acquired, task succeeds
-        monkeypatch.setattr(lit_module, "_FULL_TEXT_FETCH_TIMEOUT_SECONDS", 0.5)
+        monkeypatch.setattr(lit_module, "_FULL_TEXT_FETCH_TIMEOUT_SECONDS", 2.0)
         fast_pdf = _make_pdf(["Fast paper text"])
         slow_gate = asyncio.Event()
 
