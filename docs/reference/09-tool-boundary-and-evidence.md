@@ -54,7 +54,7 @@ Every tool call made by an agent goes through one mediator, `ToolBoundary`, whic
 
 **Prompt identity.** A prompt reaches `invoke` only as a `RenderedPrompt`, which verifies on construction that its digests match its template source and text. `PromptIdentityVerifier` then compares the template digest with the run's pinned digest, or with a `PromptRegistry` entry when no pin exists, and refuses when neither can answer. A boundary with no verifier configured refuses any call that supplies a prompt. At run admission, `_persist_config_snapshot` collects tracked worker prompt pins via `collect_worker_prompt_pins` and stores them in `PinnedVersions.components` and `configuration["prompt_pins"]`. However, the boundaries the application builds (`build_tool_boundary`) still construct no `PromptIdentityVerifier`, and neither `ToolRegistry.execute` nor `MCPIntegration` supplies a prompt (`SourceAcquisitionService.acquire`, which no code calls, forwards one).
 
-> **Not wired.** `PromptIdentityVerifier`, `PromptRegistry` and `PromptRenderer` have no construction site outside `src/core/tools/`, so no production tool call records a prompt binding.
+> **Not wired.** Nothing in `src/` constructs `PromptIdentityVerifier`, `PromptRegistry` or `PromptRenderer`, so no production tool call records a prompt binding.
 
 ## Capability grants
 
