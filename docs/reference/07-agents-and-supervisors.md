@@ -202,7 +202,7 @@ The router in `src/api/routes/talkhier_api.py` is mounted at `/api/v1/talkhier` 
 
 > **Off by default.** With `ENABLE_CONSTRAINT_PINNING=true`, `BaseSupervisor.execute` extracts routing, QA, format and security constraints from the original query into a request-local `ConstraintRegistry` and logs the count and extraction time. `CONSTRAINT_TYPES` (a JSON array or comma-separated list of `routing`, `qa`, `format` and `security`; default all four) selects the types, and an unknown value stops startup.
 
-When `total_extracted > 0`, `BaseSupervisor.execute` binds that request-local `ConstraintRegistry` in `_ACTIVE_CONSTRAINT_REGISTRY` (`ContextVar`) for the duration of `_execute_supervision_workflow` (resetting it in `finally`) and records `pinned_constraints_count` in `state.supervision_metadata`. `BaseSupervisor.send_message_to_worker` reads `_ACTIVE_CONSTRAINT_REGISTRY` and calls `active_registry.inject(talkhier_content.content)` so extracted constraints are injected into outgoing worker messages.
+When `total_extracted > 0`, `BaseSupervisor.execute` binds that request-local `ConstraintRegistry` in `_ACTIVE_CONSTRAINT_REGISTRY` (`ContextVar`) for the duration of `_execute_supervision_workflow` (resetting it in `finally`) and records `pinned_constraints_count` in `state.supervision_metadata`. `BaseSupervisor.send_talkhier_message` reads `_ACTIVE_CONSTRAINT_REGISTRY` and calls `active_registry.inject(talkhier_content.content)` so extracted constraints are injected into outgoing worker messages.
 
 ## Adding a domain
 

@@ -151,7 +151,7 @@ Symptom: `ResourceExhausted: 429 Quota exceeded`.
 
 1. Confirm the key is set without printing it: `docker compose exec api sh -c 'test -n "$GEMINI_API_KEY" && echo set'`.
 2. Two limiters apply: the HTTP rate limiter (`MAX_REQUESTS_PER_MINUTE`, default 100, on requests to the API) and the Gemini token bucket (10 calls per 60 seconds and 2 concurrent per service instance by default). See [performance tuning](performance-tuning.md). Reduce request volume or wait for the provider quota to reset.
-3. Watch model volume and cost with the `llm_*` series (the token is required). Direct `GeminiService` calls are counted by default with tokens and latency and a cost of `0.0`, while provider-package calls record estimated cost (`GeminiProvider` passes `record_metrics=False` so calls are not double counted; see [LLM providers](reference/10-llm-providers.md)):
+3. Watch model volume and cost with the `llm_*` series (the token is required). Direct `GeminiService` calls are counted by default with tokens and latency and a cost of `0.0`, while successful provider-package calls record estimated cost (`GeminiProvider` passes `record_metrics=False`, so successful calls are recorded once and failed `GeminiProvider` calls are not recorded; see [LLM providers](reference/10-llm-providers.md)):
    ```bash
    curl -s -H "Authorization: Bearer <metrics-token>" http://localhost:8000/metrics | grep -E "llm_call_duration_seconds|llm_tokens_total|llm_cost_usd_total"
    ```

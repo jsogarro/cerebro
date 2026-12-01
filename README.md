@@ -179,13 +179,16 @@ curl -X POST "http://localhost:8000/api/v1/query/research" \
   }'
 ```
 
-The token needs an organization claim, and `authority_reference` must name an
-execution authority stored for that organization. Register one directly against
-the database with `research-cli authority register --file <path> --organization-id <uuid>`;
-until one is registered, requests without an authority return
-`EXECUTION_AUTHORITY_REQUIRED` and unknown references return
-`EXECUTION_AUTHORITY_UNAVAILABLE` ([research
-execution](docs/reference/05-research-execution.md#execution-authority)). The
+The token needs an organization claim. When `authority_reference` is omitted,
+`POST /api/v1/query/research` launches from the workflow catalogue and requires
+an `Idempotency-Key` header (omitting the header returns `400`
+`IDEMPOTENCY_KEY_REQUIRED`). When `authority_reference` is supplied as shown
+above, it must name an execution authority stored for that organization:
+register one directly against the database with
+`research-cli authority register --file <path> --organization-id <uuid>`; an
+unknown or cross-tenant reference returns `404` `EXECUTION_AUTHORITY_UNAVAILABLE`
+([research execution](docs/reference/05-research-execution.md#execution-authority)).
+The
 [development setup guide](docs/development-setup-guide.md#get-an-access-token)
 covers obtaining a token. With an authority in place, the endpoint starts
 execution asynchronously and returns execution metadata; several response

@@ -64,7 +64,7 @@ Run a disposable backup and restore drill without modifying live volumes with `.
 
 ## Kubernetes
 
-`k8s/kustomization.yaml` lists these manifests, all in the namespace `research-platform`. The kustomization builds cleanly with `kubectl kustomize k8s` and `kustomize build k8s` (rendering 21 objects), and `ci.yml` runs `kubectl kustomize k8s` in `validate-k8s`. The manifests are:
+`k8s/kustomization.yaml` lists these manifests; namespaced resources target `research-platform`, and the build also creates the cluster-scoped `Namespace` object. The kustomization builds cleanly with `kubectl kustomize k8s` and `kustomize build k8s` (rendering 21 objects), and `ci.yml` runs `kubectl kustomize k8s` in `validate-k8s`. The manifests are:
 
 | Manifest | Defines |
 |---|---|
