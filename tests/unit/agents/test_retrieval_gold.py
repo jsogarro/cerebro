@@ -158,54 +158,62 @@ def _mean_origin_counts(
     return tuple((orig, totals[orig] / n) for orig in sorted(totals))
 
 
+def _summarize_case_evaluations(
+    arm_name: str,
+    results: Sequence[CaseEvaluation],
+) -> ArmSummary:
+    grouped: dict[str, list[CaseEvaluation]] = {}
+    for item in results:
+        grouped.setdefault(item.slice_name, []).append(item)
+
+    by_slice: dict[str, SliceSummary] = {}
+    for slice_name, items in grouped.items():
+        by_slice[slice_name] = SliceSummary(
+            slice_name=slice_name,
+            count=len(items),
+            recall_at_10=_mean_defined([c.recall_at_10 for c in items]),
+            mrr=_mean_defined([c.mrr for c in items]),
+            span_survival=_mean_defined(
+                [
+                    None if c.span_survived is None else float(c.span_survived)
+                    for c in items
+                ]
+            ),
+            avg_neg_shown=_mean_defined(
+                [
+                    None if c.neg_shown_count is None else float(c.neg_shown_count)
+                    for c in items
+                ]
+            ),
+            avg_neg_shown_by_origin=_mean_origin_counts(items),
+        )
+
+    return ArmSummary(
+        name=arm_name,
+        by_slice=by_slice,
+        case_results=tuple(results),
+        mean_recall_at_10=_mean_defined([c.recall_at_10 for c in results]),
+        mean_mrr=_mean_defined([c.mrr for c in results]),
+        mean_span_survival=_mean_defined(
+            [
+                None if c.span_survived is None else float(c.span_survived)
+                for c in results
+            ]
+        ),
+    )
+
+
 def evaluate_arms(
     cases: Sequence[Mapping[str, Any]],
     arms: Mapping[str, ArmFn],
 ) -> dict[str, ArmSummary]:
     """Run one or more named arms over ``cases`` and aggregate per-slice metrics."""
-    summaries: dict[str, ArmSummary] = {}
-    for arm_name, arm_fn in arms.items():
-        results = tuple(_evaluate_case(case, arm_fn) for case in cases)
-        grouped: dict[str, list[CaseEvaluation]] = {}
-        for item in results:
-            grouped.setdefault(item.slice_name, []).append(item)
-
-        by_slice: dict[str, SliceSummary] = {}
-        for slice_name, items in grouped.items():
-            by_slice[slice_name] = SliceSummary(
-                slice_name=slice_name,
-                count=len(items),
-                recall_at_10=_mean_defined([c.recall_at_10 for c in items]),
-                mrr=_mean_defined([c.mrr for c in items]),
-                span_survival=_mean_defined(
-                    [
-                        None if c.span_survived is None else float(c.span_survived)
-                        for c in items
-                    ]
-                ),
-                avg_neg_shown=_mean_defined(
-                    [
-                        None if c.neg_shown_count is None else float(c.neg_shown_count)
-                        for c in items
-                    ]
-                ),
-                avg_neg_shown_by_origin=_mean_origin_counts(items),
-            )
-
-        summaries[arm_name] = ArmSummary(
-            name=arm_name,
-            by_slice=by_slice,
-            case_results=results,
-            mean_recall_at_10=_mean_defined([c.recall_at_10 for c in results]),
-            mean_mrr=_mean_defined([c.mrr for c in results]),
-            mean_span_survival=_mean_defined(
-                [
-                    None if c.span_survived is None else float(c.span_survived)
-                    for c in results
-                ]
-            ),
+    return {
+        arm_name: _summarize_case_evaluations(
+            arm_name, tuple(_evaluate_case(case, arm_fn) for case in cases)
         )
-    return summaries
+        for arm_name, arm_fn in arms.items()
+    }
 
 
 def _fmt_metric(value: float | None) -> str:
@@ -624,8 +632,7 @@ def test_gold_fixture_contract_and_security_properties() -> None:
 
 
 def test_retrieval_gold_matches_ratchet_floor() -> None:
-    fixture = _load_fixture()
-    sys.stdout.write("\n" + _evaluate_fixture_report(fixture) + "\n")
+    _evaluate_fixture_report(_load_fixture(), require_floor=True, emit_table=True)
 
 
 def test_ranker_reversal_control_falls_below_floor(
@@ -802,25 +809,12 @@ def _dedupe_cases_by_id(
     return unique
 
 
-def _resolve_floor_target(
-    human_cases: Sequence[Mapping[str, Any]],
-    authored_cases: Sequence[Mapping[str, Any]],
-    human_summary: ArmSummary | None,
-    authored_summary: ArmSummary | None,
-    arm: ArmFn,
-) -> Mapping[str, SliceSummary]:
-    if human_summary is not None and authored_summary is not None:
-        return evaluate_arms([*human_cases, *authored_cases], {"base": arm})[
-            "base"
-        ].by_slice
-    summary = human_summary if human_summary is not None else authored_summary
-    return {} if summary is None else summary.by_slice
-
-
 def _evaluate_fixture_report(
     fixture: Mapping[str, Any],
     *,
     arm: ArmFn = select_bounded_arm,
+    require_floor: bool = False,
+    emit_table: bool = False,
 ) -> str:
     cases = fixture.get("cases") or []
     if not cases:
@@ -831,30 +825,39 @@ def _evaluate_fixture_report(
     )
     authored_cases = [c for c in cases if c["label_source"] != "human"]
 
+    human_results = tuple(_evaluate_case(c, arm) for c in human_cases)
+    authored_results = tuple(_evaluate_case(c, arm) for c in authored_cases)
+
     sections: list[str] = []
-    human_summary: ArmSummary | None = None
-    authored_summary: ArmSummary | None = None
-    if human_cases:
-        human_summaries = evaluate_arms(human_cases, {"base": arm})
-        human_summary = human_summaries["base"]
+    if human_results:
+        human_summary = _summarize_case_evaluations("base", human_results)
         sections.append(
-            format_slice_table(human_summaries, human_count=len(human_cases))
+            format_slice_table({"base": human_summary}, human_count=len(human_cases))
         )
-    if authored_cases:
-        authored_summaries = evaluate_arms(authored_cases, {"base": arm})
-        authored_summary = authored_summaries["base"]
-        sections.append(format_slice_table(authored_summaries, human_count=0))
+    if authored_results:
+        authored_summary = _summarize_case_evaluations("base", authored_results)
+        sections.append(format_slice_table({"base": authored_summary}, human_count=0))
 
+    table = "\n\n".join(sections)
+    if emit_table:
+        sys.stdout.write("\n" + table + "\n")
+
+    if require_floor and "ratchet_floor" not in fixture:
+        raise AssertionError(
+            "default retrieval gold fixture is missing required 'ratchet_floor' header"
+        )
     if "ratchet_floor" in fixture:
-        floor_target = _resolve_floor_target(
-            human_cases, authored_cases, human_summary, authored_summary, arm
+        all_summary = _summarize_case_evaluations(
+            "base", (*human_results, *authored_results)
         )
-        assert_ratchet_floor(floor_target, fixture["ratchet_floor"])
-    return "\n\n".join(sections)
+        assert_ratchet_floor(all_summary.by_slice, fixture["ratchet_floor"])
+    return table
 
 
-def _run_private_fixture(path: Path) -> str:
-    return _evaluate_fixture_report(_load_fixture(path))
+def _run_private_fixture(path: Path, *, emit_table: bool = False) -> str:
+    return _evaluate_fixture_report(
+        _load_fixture(path), require_floor=False, emit_table=emit_table
+    )
 
 
 def test_private_fixture_from_env_or_skip() -> None:
@@ -862,7 +865,7 @@ def test_private_fixture_from_env_or_skip() -> None:
     if not raw_path:
         pytest.skip(f"{PRIVATE_FIXTURE_ENV} not set")
 
-    sys.stdout.write("\n" + _run_private_fixture(Path(raw_path)) + "\n")
+    _run_private_fixture(Path(raw_path), emit_table=True)
 
 
 # --- Duplicate-arm, floor-completeness, origin-table, and private-fixture controls ---
@@ -1164,3 +1167,81 @@ def test_empty_private_fixture_and_empty_eval_with_nonempty_floor_fail(
             {},
             {"exact_id": {"recall_at_10": 1.0, "mrr": 1.0, "span_survival": 1.0}},
         )
+
+
+def test_fixture_report_evaluates_each_case_once_for_display_and_floor() -> None:
+    fixture = _load_fixture()
+    human_exact = {
+        **next(c for c in fixture["cases"] if c["slice"] == "exact_id"),
+        "id": "human-exact-1",
+        "label_source": "human",
+    }
+    authored_paraphrase = next(
+        c for c in fixture["cases"] if c["id"] == "paraphrase_conformal_covariate_shift"
+    )
+    mixed = {
+        "version": "1.0.0",
+        "ratchet_floor": {
+            "exact_id": {"recall_at_10": 1.0, "mrr": 1.0, "span_survival": 1.0},
+            "paraphrase": {"recall_at_10": 1.0, "mrr": 1.0, "span_survival": 1.0},
+        },
+        "cases": [human_exact, authored_paraphrase],
+    }
+
+    counts: Counter[str] = Counter()
+
+    def counting_arm(case: Mapping[str, Any]) -> list[ShownEntry]:
+        counts[str(case["id"])] += 1
+        return select_bounded_arm(case)
+
+    _evaluate_fixture_report(mixed, arm=counting_arm)
+    assert dict(counts) == {
+        "human-exact-1": 1,
+        "paraphrase_conformal_covariate_shift": 1,
+    }
+
+    seen_once: set[str] = set()
+
+    def first_call_empty_arm(case: Mapping[str, Any]) -> list[ShownEntry]:
+        cid = str(case["id"])
+        if cid not in seen_once:
+            seen_once.add(cid)
+            return []
+        return select_bounded_arm(case)
+
+    with pytest.raises(AssertionError, match=r"ratchet floor regression"):
+        _evaluate_fixture_report(mixed, arm=first_call_empty_arm)
+
+
+def test_default_entry_point_prints_table_before_failing_pin(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fixture = _load_fixture()
+    stricter_floor = {k: dict(v) for k, v in fixture["ratchet_floor"].items()}
+    stricter_floor["paraphrase"]["recall_at_10"] = 1.0
+    broken = {**fixture, "ratchet_floor": stricter_floor}
+    monkeypatch.setattr(
+        sys.modules[__name__], "_load_fixture", lambda _path=GOLD_FIXTURE_PATH: broken
+    )
+
+    with pytest.raises(AssertionError, match=r"paraphrase\.recall_at_10"):
+        test_retrieval_gold_matches_ratchet_floor()
+
+    out = capsys.readouterr().out
+    assert "Retrieval Gold Set" in out
+    assert "paraphrase" in out
+    assert "0.7500" in out
+
+
+def test_default_entry_point_requires_ratchet_floor_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = _load_fixture()
+    no_floor = {k: v for k, v in fixture.items() if k != "ratchet_floor"}
+    monkeypatch.setattr(
+        sys.modules[__name__], "_load_fixture", lambda _path=GOLD_FIXTURE_PATH: no_floor
+    )
+
+    with pytest.raises(AssertionError, match=r"ratchet_floor"):
+        test_retrieval_gold_matches_ratchet_floor()
