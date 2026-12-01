@@ -3,12 +3,10 @@ Unit tests for context compaction telemetry (PR1).
 
 Coverage:
 - Shared telemetry module (count_tokens, telemetry_enabled, TIKTOKEN_AVAILABLE)
-- Flag-off: all four _measure_* methods return 0 and emit no telemetry log
+- Flag-off: all three _measure_* methods return 0 and emit no telemetry log
 - tiktoken-unavailable path: count_tokens returns 0, no exception
 - WorkingMemoryManager._measure_context_tokens and add_message_to_context
   (truncation + correct messages_before count regression test for fix 6a)
-- BaseSupervisor._measure_worker_results_tokens with real TalkHierMessage
-  content (regression test for fix 7)
 - MultiTierMemorySystem._measure_recall_result_tokens with measurement_scope
 - DirectExecutionService._measure_domain_output_tokens on an instance
 - structlog log-emission assertions for at least one hotspot
@@ -104,7 +102,7 @@ class TestTelemetryModule:
 
 
 # ---------------------------------------------------------------------------
-# Flag-off: all four hotspots return 0 and emit no logs
+# Flag-off: all three hotspots return 0 and emit no logs
 # ---------------------------------------------------------------------------
 
 
@@ -116,12 +114,6 @@ class TestFlagOff:
         from src.ai_brain.memory.working_memory import WorkingMemoryManager
 
         return WorkingMemoryManager({"max_messages_in_context": 5})
-
-    @pytest.fixture
-    def supervisor(self):
-        from src.agents.supervisors.content_supervisor import ContentSupervisor
-
-        return ContentSupervisor()
 
     @pytest.fixture
     def memory_system(self):
@@ -139,15 +131,6 @@ class TestFlagOff:
         with capture_logs() as logs:
             result = working_memory._measure_context_tokens(
                 {"key": "value"}, context_label="test"
-            )
-        assert result == 0
-        telemetry_logs = [e for e in logs if "token" in e.get("event", "").lower()]
-        assert telemetry_logs == []
-
-    def test_supervisor_no_telemetry(self, supervisor):
-        with capture_logs() as logs:
-            result = supervisor._measure_worker_results_tokens(
-                {"w1": {"output": "x"}}, round_number=1
             )
         assert result == 0
         telemetry_logs = [e for e in logs if "token" in e.get("event", "").lower()]
@@ -275,65 +258,6 @@ class TestWorkingMemoryAddMessage:
         # No truncation should have occurred — no token measurement logs
         token_logs = [e for e in logs if "token" in e.get("event", "").lower()]
         assert token_logs == []
-
-
-# ---------------------------------------------------------------------------
-# BaseSupervisor: TalkHierMessage content measurement (fix 7)
-# ---------------------------------------------------------------------------
-
-
-class TestBaseSupervisorTalkhierMeasurement:
-    """Regression test: token count reflects actual TalkHierMessage content."""
-
-    @pytest.fixture
-    def supervisor(self):
-        from src.agents.supervisors.content_supervisor import ContentSupervisor
-
-        return ContentSupervisor()
-
-    def test_talkhier_message_content_measured(self, supervisor):
-        """A TalkHierMessage with ~1000-char content must yield token_count > 100
-        (regression for fix 7: previously measured short repr, not content)."""
-        from src.agents.communication.talkhier_message import (
-            MessageType,
-            TalkHierContent,
-            TalkHierMessage,
-        )
-
-        long_content = (
-            "The quick brown fox jumps over the lazy dog. " * 25
-        )  # ~1100 chars
-        msg = TalkHierMessage(
-            from_agent="worker1",
-            to_agent="supervisor",
-            message_type=MessageType.FINDINGS,
-            content=TalkHierContent(content=long_content),
-        )
-
-        # Patch the module-local binding in base_supervisor, not src.core.telemetry.
-        with patch(
-            "src.agents.supervisors.base_supervisor.telemetry_enabled",
-            return_value=True,
-        ):
-            result = supervisor._measure_worker_results_tokens(
-                {"worker1": msg}, round_number=1
-            )
-
-        assert result > 100, (
-            f"Expected token_count > 100 for ~1000-char content, got {result}"
-        )
-
-    def test_plain_dict_still_works(self, supervisor):
-        """Non-TalkHierMessage values fall back to json.dumps(default=str)."""
-        worker_results = {"w1": {"output": "result text " * 20}}
-        with patch(
-            "src.agents.supervisors.base_supervisor.telemetry_enabled",
-            return_value=True,
-        ):
-            result = supervisor._measure_worker_results_tokens(
-                worker_results, round_number=0
-            )
-        assert result > 0
 
 
 # ---------------------------------------------------------------------------
@@ -500,124 +424,3 @@ class TestCountTokensCapped:
 
         assert truncated is False
         assert token_count == count_tokens(text)
-
-    def test_large_worker_results_measurement_is_fast_and_bounded(self):
-        """_measure_worker_results_tokens on a >100KB blob must return
-        a bounded count without raising (FIX 1 probe for base_supervisor)."""
-        import time
-
-        from src.agents.supervisors.content_supervisor import ContentSupervisor
-        from src.core.telemetry import _MAX_MEASURE_CHARS
-
-        supervisor = ContentSupervisor()
-
-        # Build a worker_results dict whose serialized form exceeds _MAX_MEASURE_CHARS
-        big_value = "x" * (_MAX_MEASURE_CHARS + 50_000)
-        worker_results = {"worker1": {"output": big_value}}
-
-        start = time.monotonic()
-        with patch(
-            "src.agents.supervisors.base_supervisor.telemetry_enabled",
-            return_value=True,
-        ):
-            token_count = supervisor._measure_worker_results_tokens(
-                worker_results, round_number=1
-            )
-        elapsed = time.monotonic() - start
-
-        assert isinstance(token_count, int)
-        assert token_count > 0, "Token count must be > 0 for non-empty payload"
-        # After capping at _MAX_MEASURE_CHARS chars the token count must be
-        # less than the char cap (tokens are always <= chars for ASCII).
-        assert token_count < _MAX_MEASURE_CHARS, (
-            f"Token count {token_count} must be < char cap {_MAX_MEASURE_CHARS}"
-        )
-        assert elapsed < 1.0, (
-            f"_measure_worker_results_tokens took {elapsed:.3f}s on large blob"
-        )
-
-
-# ---------------------------------------------------------------------------
-# FIX 2: Refinement round measures fresh responses, not stale worker_results
-# ---------------------------------------------------------------------------
-
-
-class TestRefinementRoundMeasuresFreshResponses:
-    """coordinate_refinement_round must measure the fresh broadcast responses,
-    not the stale state.worker_results (FIX 2)."""
-
-    def test_measure_called_with_fresh_responses(self):
-        """_measure_worker_results_tokens is called with data derived from the
-        broadcast responses dict, not from state.worker_results."""
-        import asyncio
-
-        from src.agents.supervisors.base_supervisor import SupervisionState
-        from src.agents.supervisors.content_supervisor import ContentSupervisor
-
-        supervisor = ContentSupervisor()
-        state = SupervisionState(
-            task_id="t1",
-            original_query="q",
-            refinement_round=0,
-            # Stale worker_results that should NOT be what gets measured
-            worker_results={"stale_worker": {"output": "old stale data"}},
-        )
-
-        captured_args: list[dict] = []
-
-        original_measure = supervisor._measure_worker_results_tokens
-
-        def capture_measure(worker_results_arg, round_number=0):
-            captured_args.append(
-                {"worker_results": worker_results_arg, "round": round_number}
-            )
-            return original_measure(worker_results_arg, round_number)
-
-        # broadcast_to_workers returns a list of TalkHierMessage objects.
-        # We stub it to return one fake response.
-        from src.agents.communication.talkhier_message import (
-            MessageType,
-            TalkHierContent,
-            TalkHierMessage,
-        )
-
-        fresh_response = TalkHierMessage(
-            from_agent="worker1",
-            to_agent="supervisor",
-            message_type=MessageType.FINDINGS,
-            content=TalkHierContent(content="fresh new response content"),
-        )
-
-        async def fake_broadcast(*args, **kwargs):
-            return [fresh_response]
-
-        async def fake_consensus(responses):
-            class FakeScore:
-                overall_score = 0.9
-                evidence_quality = 0.85
-
-            return FakeScore()
-
-        with (
-            patch.object(supervisor, "broadcast_to_workers", fake_broadcast),
-            patch.object(
-                supervisor.communication_protocol.consensus_builder,
-                "evaluate_consensus",
-                fake_consensus,
-            ),
-            patch.object(supervisor, "_measure_worker_results_tokens", capture_measure),
-        ):
-            asyncio.run(supervisor.coordinate_refinement_round(state, round_number=1))
-
-        assert len(captured_args) == 1, (
-            "Expected exactly one call to _measure_worker_results_tokens"
-        )
-        measured = captured_args[0]["worker_results"]
-
-        # The measured dict must NOT be the stale state.worker_results keys
-        assert "stale_worker" not in measured, (
-            "Stale worker_results key found in measurement — fix 2 not applied correctly"
-        )
-        # The measured dict must be keyed by integer indices (the responses_as_dict pattern)
-        assert len(measured) == 1, "Expected one entry (one fresh response)"
-        assert "0" in measured, "Expected string index key '0' from responses_as_dict"

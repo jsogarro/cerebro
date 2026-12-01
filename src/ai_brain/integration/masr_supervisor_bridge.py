@@ -97,7 +97,6 @@ class SupervisorConfiguration:
 
     # Resource constraints
     max_workers: int = 10
-    max_parallel_workers: int = 5
 
     # Context from MASR routing
     routing_strategy: str = "balanced"
@@ -223,7 +222,6 @@ class RoutingDecisionTranslator:
             timeout_seconds=routing_decision.agent_allocation.timeout_seconds,
             execution_mode=execution_mode,
             max_workers=routing_decision.agent_allocation.worker_count,
-            max_parallel_workers=routing_decision.agent_allocation.max_parallel,
             routing_strategy=routing_strategy.value
             if hasattr(routing_strategy, "value")
             else str(routing_strategy),
