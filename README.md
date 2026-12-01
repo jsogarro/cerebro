@@ -190,9 +190,10 @@ unknown or cross-tenant reference returns `404` `EXECUTION_AUTHORITY_UNAVAILABLE
 ([research execution](docs/reference/05-research-execution.md#execution-authority)).
 The
 [development setup guide](docs/development-setup-guide.md#get-an-access-token)
-covers obtaining a token. On either path, the endpoint starts execution
-asynchronously and returns execution metadata; several response fields are fixed
-or `null` on this path and are listed in the same page.
+covers obtaining a token. On a new admission, the endpoint starts execution
+asynchronously and returns execution metadata (a matching retry returns the
+existing execution handle without scheduling new work); several response fields
+are fixed or `null` on this path and are listed in the same page.
 
 ## Architecture
 
