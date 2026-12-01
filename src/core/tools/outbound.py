@@ -52,6 +52,7 @@ OUTBOUND_TOOL_HOSTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
     {
         "mcp.academic_search": ACADEMIC_SEARCH_OUTBOUND_HOSTS,
         "mcp.format_citations": CITATION_OUTBOUND_HOSTS,
+        "citation.resolve_doi": CITATION_OUTBOUND_HOSTS,
         "source.fetch": SOURCE_FETCH_OUTBOUND_HOSTS,
     }
 )

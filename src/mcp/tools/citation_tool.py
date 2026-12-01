@@ -11,6 +11,7 @@ from urllib.parse import quote
 import httpx
 from structlog import get_logger
 
+from src.core.acquisition.doi import is_valid_doi
 from src.core.tools.outbound import (
     CITATION_OUTBOUND_HOSTS,
     CROSSREF_HOST,
@@ -18,6 +19,111 @@ from src.core.tools.outbound import (
 )
 
 logger = get_logger()
+
+MAX_CROSSREF_RESPONSE_BYTES: Final[int] = 2 * 1024 * 1024
+MAX_CROSSREF_REFERENCE_DOIS: Final[int] = 500
+
+
+def _extract_year(message: dict[str, Any]) -> int | None:
+    for key in ("published-print", "published-online", "issued"):
+        block = message.get(key)
+        if not isinstance(block, dict):
+            continue
+        date_parts = block.get("date-parts")
+        if (
+            isinstance(date_parts, list)
+            and date_parts
+            and isinstance(date_parts[0], list)
+            and date_parts[0]
+            and isinstance(date_parts[0][0], int)
+        ):
+            return date_parts[0][0]
+    return None
+
+
+def _build_crossref_record(
+    requested_doi: str, message: dict[str, Any]
+) -> dict[str, Any]:
+    raw_doi = message.get("DOI")
+    crossref_doi = raw_doi if isinstance(raw_doi, str) and raw_doi else None
+
+    raw_title = message.get("title")
+    title = (
+        raw_title[0]
+        if isinstance(raw_title, list) and raw_title and isinstance(raw_title[0], str)
+        else ""
+    )
+
+    author_families: list[str] = []
+    authors: list[str] = []
+    raw_authors = message.get("author")
+    if isinstance(raw_authors, list):
+        for entry in raw_authors:
+            if not isinstance(entry, dict):
+                continue
+            family = entry.get("family")
+            given = entry.get("given")
+            org_name = entry.get("name")
+            if isinstance(family, str) and family:
+                author_families.append(family)
+                if isinstance(given, str) and given:
+                    authors.append(f"{family}, {given}")
+                else:
+                    authors.append(family)
+            elif isinstance(org_name, str) and org_name:
+                author_families.append(org_name)
+                authors.append(org_name)
+
+    raw_journal = message.get("container-title")
+    journal = (
+        raw_journal[0]
+        if isinstance(raw_journal, list)
+        and raw_journal
+        and isinstance(raw_journal[0], str)
+        else None
+    )
+
+    reference_dois: list[str] = []
+    references_truncated = False
+    raw_refs = message.get("reference")
+    if isinstance(raw_refs, list):
+        for ref in raw_refs:
+            if not isinstance(ref, dict):
+                continue
+            ref_doi = ref.get("DOI")
+            if isinstance(ref_doi, str) and is_valid_doi(ref_doi):
+                if len(reference_dois) < MAX_CROSSREF_REFERENCE_DOIS:
+                    reference_dois.append(ref_doi)
+                else:
+                    references_truncated = True
+                    break
+
+    is_preprint_of: list[str] = []
+    relation = message.get("relation")
+    if isinstance(relation, dict):
+        preprint_entries = relation.get("is-preprint-of")
+        if isinstance(preprint_entries, list):
+            for rel in preprint_entries:
+                if (
+                    isinstance(rel, dict)
+                    and rel.get("id-type") == "doi"
+                    and isinstance(rel.get("id"), str)
+                    and rel["id"]
+                ):
+                    is_preprint_of.append(rel["id"])
+
+    return {
+        "crossref_doi": crossref_doi,
+        "requested_doi": requested_doi,
+        "title": title,
+        "author_families": author_families,
+        "authors": authors,
+        "year": _extract_year(message),
+        "journal": journal,
+        "reference_dois": reference_dois,
+        "references_truncated": references_truncated,
+        "is_preprint_of": is_preprint_of,
+    }
 
 
 class CitationTool:
@@ -239,6 +345,43 @@ class CitationTool:
         except (httpx.HTTPError, ValueError) as e:
             logger.error(f"DOI resolution failed: {e!s}")
             return {"success": False, "error": str(e)}
+
+    async def resolve_doi_record(
+        self,
+        doi: str,
+        *,
+        allowed_hosts: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a DOI against Crossref and return the structured record.
+
+        404 returns ``{"resolved": False, "reason": "not_found", "record": None}``.
+        Any other non-200 status, transport error, or response larger than 2 MiB
+        raises so the tool boundary records the call as failed.
+        """
+        url = f"{self.crossref_base}/{quote(doi, safe='/')}"
+        response = await checked_get(
+            self.client,
+            url,
+            declared_hosts=(CROSSREF_HOST,),
+            allowed_hosts=allowed_hosts,
+        )
+        if response.status_code == 404:
+            return {"resolved": False, "reason": "not_found", "record": None}
+        if response.status_code != 200:
+            raise RuntimeError(f"Crossref returned HTTP {response.status_code}")
+        raw_body = response.content
+        if len(raw_body) > MAX_CROSSREF_RESPONSE_BYTES:
+            raise ValueError(
+                f"Crossref response exceeded {MAX_CROSSREF_RESPONSE_BYTES} byte limit"
+            )
+        data = response.json()
+        if not isinstance(data, dict) or not isinstance(data.get("message"), dict):
+            raise ValueError("Crossref response missing message object")
+        return {
+            "resolved": True,
+            "reason": None,
+            "record": _build_crossref_record(doi, data["message"]),
+        }
 
     def __del__(self) -> None:
         """Cleanup HTTP client."""

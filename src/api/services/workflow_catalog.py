@@ -284,6 +284,7 @@ def default_workflow_entries() -> tuple[WorkflowCatalogEntry, ...]:
                 "mcp.academic_search",
                 "mcp.build_knowledge_graph",
                 "mcp.format_citations",
+                "citation.resolve_doi",
             ),
             allowed_outbound_hosts=(
                 *ACADEMIC_SEARCH_OUTBOUND_HOSTS,

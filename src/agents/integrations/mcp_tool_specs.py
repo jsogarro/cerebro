@@ -59,6 +59,7 @@ from pydantic import (
     model_validator,
 )
 
+from src.core.acquisition.doi import is_valid_doi
 from src.core.acquisition.fetch_tool import (
     SOURCE_FETCH_TOOL,
     SourceFetcher,
@@ -79,6 +80,7 @@ from src.security.content_sanitizer import ContentSanitizer
 
 TOOL_ACADEMIC_SEARCH: Final[str] = "mcp.academic_search"
 TOOL_FORMAT_CITATIONS: Final[str] = "mcp.format_citations"
+TOOL_RESOLVE_DOI: Final[str] = "citation.resolve_doi"
 TOOL_ANALYZE_STATISTICS: Final[str] = "mcp.analyze_statistics"
 TOOL_BUILD_KNOWLEDGE_GRAPH: Final[str] = "mcp.build_knowledge_graph"
 TOOL_SOURCE_FETCH: Final[str] = SOURCE_FETCH_TOOL
@@ -109,6 +111,7 @@ MCP_TOOL_SENSITIVITIES: Final[Mapping[str, SensitivityClass]] = MappingProxyType
     {
         TOOL_ACADEMIC_SEARCH: MCP_OUTBOUND_SENSITIVITY,
         TOOL_FORMAT_CITATIONS: MCP_OUTBOUND_SENSITIVITY,
+        TOOL_RESOLVE_DOI: MCP_OUTBOUND_SENSITIVITY,
         TOOL_ANALYZE_STATISTICS: MCP_LOCAL_SENSITIVITY,
         TOOL_BUILD_KNOWLEDGE_GRAPH: MCP_LOCAL_SENSITIVITY,
         TOOL_SOURCE_FETCH: MCP_OUTBOUND_SENSITIVITY,
@@ -121,6 +124,7 @@ MCP_TOOL_OUTBOUND_HOSTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType
     {
         TOOL_ACADEMIC_SEARCH: ACADEMIC_SEARCH_OUTBOUND_HOSTS,
         TOOL_FORMAT_CITATIONS: CITATION_OUTBOUND_HOSTS,
+        TOOL_RESOLVE_DOI: CITATION_OUTBOUND_HOSTS,
         TOOL_ANALYZE_STATISTICS: (),
         TOOL_BUILD_KNOWLEDGE_GRAPH: (),
         TOOL_SOURCE_FETCH: SOURCE_FETCH_OUTBOUND_HOSTS,
@@ -247,6 +251,23 @@ class FormatCitationsOutput(_PermissiveOutput):
     formatted_citations: list[JsonValue] = Field(default_factory=list)
     style: str = "APA"
     total_sources: int = 0
+
+
+class ResolveDoiInput(_ClosedInput):
+    doi: str
+
+    @field_validator("doi")
+    @classmethod
+    def _validate_doi(cls, value: str) -> str:
+        if not is_valid_doi(value):
+            raise ValueError("invalid DOI format")
+        return value
+
+
+class ResolveDoiOutput(_PermissiveOutput):
+    resolved: bool
+    reason: str | None = None
+    record: dict[str, JsonValue] | None = None
 
 
 class AnalyzeStatisticsInput(_ClosedInput):
@@ -454,6 +475,31 @@ def build_specs(
             "total_sources": len(params.sources),
         }
 
+    async def resolve_doi(
+        params: BaseModel, context: ToolCallContext
+    ) -> dict[str, JsonValue]:
+        assert isinstance(params, ResolveDoiInput)
+        connected = await client()
+        if isinstance(connected, ResearchToolSet):
+            raw = await connected.citation.resolve_doi_record(
+                params.doi,
+                allowed_hosts=context.allowed_hosts,
+            )
+        else:
+            raw = await connected.resolve_doi(
+                doi=params.doi,
+                allowed_hosts=context.allowed_hosts,
+            )
+        if not isinstance(raw, dict):
+            raise MCPToolError(
+                f"DOI resolution returned {type(raw).__name__}, not a result"
+            )
+        return {
+            "resolved": bool(raw.get("resolved", False)),
+            "reason": sanitize(sanitizer, raw.get("reason")),
+            "record": sanitize(sanitizer, raw.get("record")),
+        }
+
     async def analyze_statistics(
         params: BaseModel, _context: ToolCallContext
     ) -> dict[str, JsonValue]:
@@ -601,6 +647,16 @@ def build_specs(
             outbound_hosts=MCP_TOOL_OUTBOUND_HOSTS[TOOL_FORMAT_CITATIONS],
         ),
         ToolSpec(
+            name=TOOL_RESOLVE_DOI,
+            version=TOOL_VERSION,
+            sensitivity=MCP_TOOL_SENSITIVITIES[TOOL_RESOLVE_DOI],
+            input_model=ResolveDoiInput,
+            output_model=ResolveDoiOutput,
+            timeout_seconds=timeout_seconds,
+            handler=resolve_doi,
+            outbound_hosts=MCP_TOOL_OUTBOUND_HOSTS[TOOL_RESOLVE_DOI],
+        ),
+        ToolSpec(
             name=TOOL_ANALYZE_STATISTICS,
             version=TOOL_VERSION,
             sensitivity=MCP_TOOL_SENSITIVITIES[TOOL_ANALYZE_STATISTICS],
@@ -662,6 +718,7 @@ __all__ = [
     "TOOL_BUILD_KNOWLEDGE_GRAPH",
     "TOOL_DATETIME_INFO",
     "TOOL_FORMAT_CITATIONS",
+    "TOOL_RESOLVE_DOI",
     "TOOL_SOURCE_FETCH",
     "TOOL_UNIT_CONVERSION",
     "TOOL_VERSION",
@@ -678,6 +735,8 @@ __all__ = [
     "FormatCitationsOutput",
     "MCPToolError",
     "ResearchToolSet",
+    "ResolveDoiInput",
+    "ResolveDoiOutput",
     "UnitConversionInput",
     "UnitConversionOutput",
     "build_specs",

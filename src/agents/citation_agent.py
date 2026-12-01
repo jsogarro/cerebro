@@ -4,18 +4,43 @@ Citation & Verification Agent implementation.
 This agent specializes in formatting citations and verifying sources.
 """
 
+import asyncio
+import dataclasses
 import hashlib
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Final
 
 import orjson
 from structlog import get_logger
 
 from src.agents.llm_worker_base import LLMWorkerAgentBase
 from src.agents.models import AgentResult, AgentTask
+from src.core.acquisition.doi import is_valid_doi, titles_match
+from src.core.acquisition.search_result import canonical_doi
+from src.core.budget import BudgetExceededError
 from src.core.constants import LONG_TERM_CACHE_TTL
 
 logger = get_logger()
+
+MAX_DOI_LOOKUPS_PER_TASK: Final[int] = 5
+
+_DOI_STATUS_ISSUES: Final[dict[str, str]] = {
+    "doi_missing": "DOI is missing",
+    "doi_malformed": "DOI format is invalid",
+    "doi_not_found": "DOI not found in Crossref",
+    "doi_mismatch": "Crossref returned a different DOI",
+    "title_mismatch": "Crossref title does not match source title",
+    "doi_lookup_denied": "DOI lookup was denied",
+    "doi_lookup_failed": "DOI lookup failed",
+    "doi_lookup_capped": "DOI lookup skipped: per-task cap reached",
+    "doi_lookup_unavailable": "DOI could not be resolved",
+}
+
+
+@dataclasses.dataclass
+class _DoiLookupState:
+    cache: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
+    lookups_used: int = 0
 
 
 class CitationAgent(LLMWorkerAgentBase):
@@ -115,6 +140,8 @@ class CitationAgent(LLMWorkerAgentBase):
 
             return result
 
+        except (BudgetExceededError, asyncio.CancelledError):
+            raise
         except Exception as e:
             self.log_error(f"Citation formatting failed: {e!s}")
             return self.handle_error(task, e)
@@ -345,6 +372,8 @@ Return formatted citations as structured JSON."""
                 "citation_style": result.style,
             }
 
+        except (BudgetExceededError, asyncio.CancelledError):
+            raise
         except Exception as e:
             self.log_error(f"Citation formatting failed: {e}")
             return self._generate_mock_citations(sources, style)
@@ -365,10 +394,13 @@ Return formatted citations as structured JSON."""
         doi_results = {}
         quality_scores = {}
         verified_count = 0
+        lookup_state = _DoiLookupState()
 
         for i, source in enumerate(sources):
             source_id = f"source_{i}"
-            verification_result = await self._verify_single_source(source, source_id)
+            verification_result = await self._verify_single_source(
+                source, source_id, lookup_state=lookup_state
+            )
 
             verification_details.append(verification_result)
 
@@ -376,7 +408,11 @@ Return formatted citations as structured JSON."""
                 verified_count += 1
 
             if verification_result.get("doi_resolved"):
-                doi_results[source_id] = verification_result.get("doi_info", {})
+                doi_results[source_id] = {
+                    "doi_status": verification_result["doi_status"],
+                    "doi_resolved": True,
+                    "evidence_id": verification_result.get("evidence_id"),
+                }
 
             quality_scores[source_id] = verification_result.get("quality_score", 0.5)
 
@@ -389,7 +425,11 @@ Return formatted citations as structured JSON."""
         }
 
     async def _verify_single_source(
-        self, source: dict[str, Any], source_id: str
+        self,
+        source: dict[str, Any],
+        source_id: str,
+        *,
+        lookup_state: _DoiLookupState | None = None,
     ) -> dict[str, Any]:
         """
         Verify a single source using various criteria.
@@ -397,6 +437,7 @@ Return formatted citations as structured JSON."""
         Args:
             source: Source dictionary
             source_id: Unique identifier for the source
+            lookup_state: Optional per-task DOI lookup cache and counter
 
         Returns:
             Verification result for the source
@@ -407,6 +448,8 @@ Return formatted citations as structured JSON."""
             "quality_score": 0.5,
             "issues": [],
             "doi_resolved": False,
+            "doi_status": "doi_missing",
+            "evidence_id": None,
             "doi_info": {},
         }
         quality_score: float = 0.5
@@ -420,14 +463,18 @@ Return formatted citations as structured JSON."""
             issues.append(f"Missing fields: {', '.join(missing_fields)}")
             quality_score -= 0.2
 
-        if source.get("doi"):
-            doi_info = await self._resolve_doi(source["doi"])
-            if doi_info.get("resolved"):
-                verification_result["doi_resolved"] = True
-                verification_result["doi_info"] = doi_info
-                quality_score += 0.2
-            else:
-                issues.append("DOI could not be resolved")
+        doi_status, evidence_id = await self._verify_source_doi(
+            source, lookup_state=lookup_state
+        )
+        verification_result["doi_status"] = doi_status
+        verification_result["evidence_id"] = evidence_id
+        if doi_status == "resolved":
+            verification_result["doi_resolved"] = True
+            quality_score += 0.2
+        else:
+            issue = _DOI_STATUS_ISSUES.get(doi_status)
+            if issue:
+                issues.append(issue)
 
         year = source.get("year")
         if year:
@@ -451,9 +498,6 @@ Return formatted citations as structured JSON."""
         # Overall verification status
         verification_result["quality_score"] = quality_score
         verification_result["issues"] = issues
-        # Metadata completeness is not verification. A source is verified
-        # only once its DOI resolves against a registry (none is wired up,
-        # so today nothing is).
         verification_result["verified"] = verification_result["doi_resolved"]
         verification_result["status"] = (
             "verified" if verification_result["verified"] else "unverified"
@@ -461,33 +505,93 @@ Return formatted citations as structured JSON."""
 
         return verification_result
 
+    async def _verify_source_doi(
+        self,
+        source: dict[str, Any],
+        *,
+        lookup_state: _DoiLookupState | None = None,
+    ) -> tuple[str, str | None]:
+        raw_doi = source.get("doi")
+        if raw_doi is None or raw_doi == "":
+            return "doi_missing", None
+        if not isinstance(raw_doi, str) or not is_valid_doi(raw_doi):
+            return "doi_malformed", None
+        if not self.mcp_integration:
+            return "doi_lookup_unavailable", None
+
+        canon = canonical_doi(raw_doi)
+        if canon is None:
+            return "doi_malformed", None
+
+        if lookup_state is not None and canon in lookup_state.cache:
+            lookup = lookup_state.cache[canon]
+        elif (
+            lookup_state is not None
+            and lookup_state.lookups_used >= MAX_DOI_LOOKUPS_PER_TASK
+        ):
+            return "doi_lookup_capped", None
+        else:
+            if lookup_state is not None:
+                lookup_state.lookups_used += 1
+            lookup = await self._resolve_doi(raw_doi)
+            if lookup_state is not None:
+                lookup_state.cache[canon] = lookup
+
+        evidence_id = lookup.get("evidence_id")
+        if not lookup.get("resolved"):
+            reason = lookup.get("reason")
+            if reason == "not_found":
+                return "doi_not_found", None
+            if reason == "denied":
+                return "doi_lookup_denied", None
+            if reason == "skipped_cap":
+                return "doi_lookup_capped", None
+            if reason == "doi_resolution_unavailable":
+                return "doi_lookup_unavailable", None
+            if reason == "invalid_doi_format":
+                return "doi_malformed", None
+            return "doi_lookup_failed", None
+
+        record = lookup.get("record")
+        if not isinstance(record, dict):
+            return "doi_lookup_failed", evidence_id
+
+        crossref_doi_raw = record.get("crossref_doi")
+        crossref_canon = (
+            canonical_doi(crossref_doi_raw)
+            if isinstance(crossref_doi_raw, str)
+            else None
+        )
+        if crossref_canon is None or crossref_canon != canon:
+            return "doi_mismatch", evidence_id
+
+        source_title = (
+            source.get("title") if isinstance(source.get("title"), str) else ""
+        )
+        crossref_title = (
+            record.get("title") if isinstance(record.get("title"), str) else ""
+        )
+        if not titles_match(source_title, crossref_title):
+            return "title_mismatch", evidence_id
+
+        return "resolved", evidence_id
+
     async def _resolve_doi(self, doi: str) -> dict[str, Any]:
-        """
-        Check DOI format. Does not resolve against a registry.
-
-        No DOI resolution service is wired up yet — that is Wave 4's tool
-        boundary to build. This performs a format check only and reports
-        honestly that resolution was not attempted, rather than fabricating
-        a resolved/verified result.
-
-        Args:
-            doi: DOI string
-
-        Returns:
-            DOI format-check result. ``resolved`` is always ``False``.
-        """
-        if not doi or not doi.startswith("10."):
+        """Resolve a DOI through ``mcp_integration`` when configured, else format-check only."""
+        if not doi or not is_valid_doi(doi):
             return {
                 "resolved": False,
                 "checked": "format_only",
                 "reason": "invalid_doi_format",
             }
-
-        return {
-            "resolved": False,
-            "checked": "format_only",
-            "reason": "doi_resolution_unavailable",
-        }
+        if not self.mcp_integration:
+            return {
+                "resolved": False,
+                "checked": "format_only",
+                "reason": "doi_resolution_unavailable",
+            }
+        result = await self.mcp_integration.resolve_doi(doi)
+        return dict(result)
 
     async def _generate_bibliography_with_mcp(
         self, sources: list[dict[str, Any]], style: str
@@ -522,7 +626,10 @@ Return formatted citations as structured JSON."""
 
         if result.get("success"):
             citations = result.get("formatted_citations", [])
-            bibliography = [c.get("citation", str(c)) for c in citations]
+            bibliography = [
+                c if isinstance(c, str) else c.get("citation", str(c))
+                for c in citations
+            ]
 
             return {
                 "success": True,

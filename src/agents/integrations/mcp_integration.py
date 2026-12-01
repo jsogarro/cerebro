@@ -42,7 +42,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol
 
 from structlog import get_logger
 
@@ -53,6 +53,7 @@ from src.agents.integrations.mcp_tool_specs import (
     TOOL_BUILD_KNOWLEDGE_GRAPH,
     TOOL_DATETIME_INFO,
     TOOL_FORMAT_CITATIONS,
+    TOOL_RESOLVE_DOI,
     TOOL_SOURCE_FETCH,
     TOOL_UNIT_CONVERSION,
     ResearchToolSet,
@@ -85,6 +86,19 @@ logger = get_logger()
 
 EvidenceRecorder = Callable[[ToolInvocation, str | None], Awaitable[dict[str, Any]]]
 """Persists the sources a durable search invocation returned as evidence."""
+
+
+class SourceRecorder(Protocol):
+    """Persists durable API-response and fetched-source evidence."""
+
+    async def record_api_response(
+        self,
+        invocation: ToolInvocation,
+        organization_id: str | None,
+        *,
+        source_uri: str,
+    ) -> str: ...
+
 
 DEFAULT_MCP_INPUT_TRUST = TrustClassification.USER_SUPPLIED
 """The trust label a caller that does not state one is taken to be supplying.
@@ -135,6 +149,7 @@ class MCPIntegration:
         audit_store: ToolAuditStore | None = None,
         grants: Sequence[CapabilityGrant] | None = None,
         evidence_recorder: EvidenceRecorder | None = None,
+        source_recorder: SourceRecorder | None = None,
         budget: BudgetLedger | None = None,
         snapshot_store: SnapshotStore | None = None,
         source_fetcher: SourceFetcher | None = None,
@@ -163,6 +178,7 @@ class MCPIntegration:
         """
         self._budget = budget
         self._evidence_recorder = evidence_recorder
+        self._source_recorder = source_recorder
         self.config = config or {}
         self.enable_fallback = enable_fallback
         self._client = mcp_client
@@ -330,6 +346,67 @@ class MCPIntegration:
                 "total_sources": len(sources),
             },
         )
+
+    async def resolve_doi(
+        self,
+        doi: str,
+        *,
+        identity: ToolCallIdentity | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a DOI against Crossref through the tool boundary."""
+
+        outcome, call_identity = await self._invoke(
+            TOOL_RESOLVE_DOI,
+            {"doi": doi},
+            identity=identity,
+            input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+        )
+        if outcome.succeeded:
+            data = plain(outcome.unwrap())
+            resolved = bool(data.get("resolved", False))
+            reason = data.get("reason")
+            record = data.get("record") if resolved else None
+            evidence_id: str | None = None
+            if resolved and self._source_recorder is not None:
+                try:
+                    evidence_id = await self._source_recorder.record_api_response(
+                        outcome.invocation,
+                        call_identity.organization_id,
+                        source_uri=f"https://doi.org/{doi}",
+                    )
+                except Exception as error:
+                    logger.warning(
+                        "doi_evidence_recording_failed",
+                        doi=doi,
+                        error=type(error).__name__,
+                    )
+                    evidence_id = None
+            return {
+                "resolved": resolved,
+                "reason": reason,
+                "record": record,
+                "evidence_id": evidence_id,
+            }
+        if outcome.status is ToolOutcomeStatus.DENIED:
+            return {
+                "resolved": False,
+                "reason": "denied",
+                "record": None,
+                "evidence_id": None,
+            }
+        if outcome.status is ToolOutcomeStatus.INVALID_INPUT:
+            return {
+                "resolved": False,
+                "reason": "invalid_doi_format",
+                "record": None,
+                "evidence_id": None,
+            }
+        return {
+            "resolved": False,
+            "reason": outcome.error_code or outcome.status.value,
+            "record": None,
+            "evidence_id": None,
+        }
 
     async def analyze_statistics(
         self,
@@ -533,6 +610,7 @@ class MCPIntegration:
             "registered_tools": [
                 TOOL_ACADEMIC_SEARCH,
                 TOOL_FORMAT_CITATIONS,
+                TOOL_RESOLVE_DOI,
                 TOOL_ANALYZE_STATISTICS,
                 TOOL_BUILD_KNOWLEDGE_GRAPH,
                 TOOL_SOURCE_FETCH,

@@ -19,6 +19,7 @@ replaying the invocation records the rest (ids are deterministic).
 ponytail: one commit per source; batch per invocation if search volume grows.
 """
 
+import json
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from functools import partial
@@ -28,6 +29,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog import get_logger
 
+from src.core.contracts.base import _thaw_json_value
 from src.core.contracts.provenance import ToolInvocation
 from src.core.tools.secrets import NullSecretProvider, SecretProvider
 from src.models.db.session import tenant_session
@@ -223,3 +225,42 @@ class SearchEvidenceRecorder:
                 organization_id=organization_id,
             )
         return row is not None
+
+    async def record_api_response(
+        self,
+        invocation: ToolInvocation,
+        organization_id: str | None,
+        *,
+        source_uri: str,
+    ) -> str:
+        """Persist a durable tool invocation's API ``record`` as canonical JSON evidence."""
+        output = invocation.output or {}
+        raw_record = output.get("record")
+        if not isinstance(raw_record, Mapping):
+            raise ValueError("invocation output contains no record mapping")
+        plain_record = _thaw_json_value(raw_record)
+        content = json.dumps(
+            plain_record,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        replay_id = retrieved_source_evidence_id(invocation, source_uri, content)
+        try:
+            async with tenant_session(
+                self._session_factory, organization_id
+            ) as session:
+                evidence = await self._service(session).record_retrieved_source(
+                    invocation=invocation,
+                    organization_id=organization_id,
+                    source_uri=source_uri,
+                    source_type=SourceType.API_RESPONSE,
+                    content=content,
+                    media_type="application/json",
+                )
+                await session.commit()
+        except IntegrityError:
+            if await self._exists(invocation, organization_id, source_uri, content):
+                return replay_id
+            raise
+        return replay_id if evidence is None else evidence.evidence_id
