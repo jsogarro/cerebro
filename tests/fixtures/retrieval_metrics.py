@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from src.core.acquisition.resolution import UnresolvableLocatorError, resolve
 from src.core.contracts.locators import InvalidLocatorError
+
+Origin = Literal["live", "library", "graph"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,18 +17,10 @@ class ShownEntry:
     """One ranked item shown to the model by an evaluation arm."""
 
     key: str
-    origin: str
+    origin: Origin
     text: str
     locator: str | None = None
     snapshot_bytes: bytes | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class NegativeControlResult:
-    """Outcome for a negative-control case where no source is relevant."""
-
-    clean: bool
-    shown_count: int
 
 
 def recall_at_k(
@@ -86,7 +81,6 @@ def span_survived(
     return False
 
 
-def negative_control_clean(entries: Sequence[ShownEntry]) -> NegativeControlResult:
-    """Report whether a negative-control case showed zero sources and how many were shown."""
-    shown = len(entries)
-    return NegativeControlResult(clean=shown == 0, shown_count=shown)
+def negative_control_clean(entries: Sequence[ShownEntry]) -> int:
+    """Report how many sources were still shown on a negative-control case."""
+    return len(entries)
