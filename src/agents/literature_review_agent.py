@@ -69,10 +69,31 @@ def _release_background_fetch_task(task: asyncio.Task[Any]) -> None:
 _ARXIV_ELIGIBLE_HOSTS: Final[frozenset[str]] = frozenset(
     {"arxiv.org", "export.arxiv.org"}
 )
-_ARXIV_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"^(?:\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[a-z-]+)?/\d{7}(?:v\d+)?)$",
+_ARXIV_NEW_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?P<year>\d{2})(?P<month>\d{2})\.(?P<seq>\d{4,5})(?:v(?P<version>\d+))?",
     re.IGNORECASE | re.ASCII,
 )
+_ARXIV_OLD_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"[a-z]+(?:-[a-z]+)*(?:\.[a-z]+(?:-[a-z]+)*)?/"
+    r"(?P<year>\d{2})(?P<month>\d{2})(?P<seq>\d{3})(?:v(?P<version>\d+))?",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _is_valid_arxiv_id(candidate: str) -> bool:
+    """Validate arXiv identifier syntax and calendar, sequence, and version components."""
+    match = _ARXIV_NEW_ID_PATTERN.fullmatch(
+        candidate
+    ) or _ARXIV_OLD_ID_PATTERN.fullmatch(candidate)
+    if match is None:
+        return False
+    month = int(match.group("month"))
+    if not 1 <= month <= 12:
+        return False
+    if int(match.group("seq")) < 1:
+        return False
+    version = match.group("version")
+    return version is None or not version.startswith("0")
 
 
 def _extract_arxiv_path_id(path: str) -> str | None:
@@ -84,7 +105,7 @@ def _extract_arxiv_path_id(path: str) -> str | None:
             candidate = candidate[:-4]
     else:
         return None
-    if ".." in candidate.split("/") or not _ARXIV_ID_PATTERN.match(candidate):
+    if ".." in candidate.split("/") or not _is_valid_arxiv_id(candidate):
         return None
     return candidate
 

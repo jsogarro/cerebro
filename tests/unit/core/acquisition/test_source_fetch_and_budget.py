@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -165,6 +166,7 @@ def _make_lit_agent(
     *,
     captured_prompts: list[str] | None = None,
     fail_analysis: bool = False,
+    analysis_delay: float = 0.0,
 ) -> LiteratureReviewAgent:
     agent = LiteratureReviewAgent(config={"mcp_integration": integration})
 
@@ -177,6 +179,8 @@ def _make_lit_agent(
     ) -> dict[str, Any]:
         if captured_prompts is not None and selection is not None:
             captured_prompts.append(selection.rendered_sources)
+        if analysis_delay > 0:
+            await asyncio.sleep(analysis_delay)
         if fail_analysis:
             raise LiteratureAnalysisError("model_unavailable")
         return {
@@ -188,6 +192,22 @@ def _make_lit_agent(
 
     agent._analyze_literature_with_gemini = _fake_analysis  # type: ignore[method-assign]
     return agent
+
+
+def _measure_fetch_phase(agent: LiteratureReviewAgent) -> list[float]:
+    """Wrap ``_fetch_full_text_sources`` to record fetch-phase elapsed durations only."""
+    durations: list[float] = []
+    original = agent._fetch_full_text_sources
+
+    async def _timed_fetch(selection: Any, task: AgentTask) -> list[dict[str, Any]]:
+        t0 = time.monotonic()
+        try:
+            return await original(selection, task)
+        finally:
+            durations.append(time.monotonic() - t0)
+
+    agent._fetch_full_text_sources = _timed_fetch  # type: ignore[method-assign]
+    return durations
 
 
 class _StubSourceRecorder:
@@ -801,6 +821,123 @@ class TestLiteratureWorkerFullTextFetch:
         assert fetched_urls == ["https://arxiv.org/pdf/2401.00055"]
         assert [e["status"] for e in result.output["full_text"]] == [
             "skipped_not_open_access",
+            "skipped_not_open_access",
+            "skipped_not_open_access",
+            "acquired",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_malformed_arxiv_components_do_not_consume_capped_fetch_slot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Astra review: invalid arXiv month/sequence/version components skip before planning under cap=1."""
+        monkeypatch.setattr(settings, "SOURCE_FETCH_MAX_PER_RUN", 1)
+        pdf_bytes = _make_pdf(["Valid arXiv component paper"])
+        fetched_urls: list[str] = []
+
+        async def stub_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            fetched_urls.append(req.source_uri)
+            return FetchedSource(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        invalid_then_valid = [
+            _make_source(
+                1, url="https://arxiv.org/abs/2499.00001", provider_id="bad-month-99"
+            ),
+            _make_source(
+                2, url="https://arxiv.org/abs/2400.00001", provider_id="bad-month-00"
+            ),
+            _make_source(
+                3, url="https://arxiv.org/abs/2413.00001", provider_id="bad-month-13"
+            ),
+            _make_source(
+                4, url="https://arxiv.org/abs/2401.00001v0", provider_id="bad-ver-0"
+            ),
+            _make_source(
+                5, url="https://arxiv.org/abs/2401.00001v01", provider_id="bad-ver-01"
+            ),
+            _make_source(
+                6, url="https://arxiv.org/abs/2401.00000", provider_id="bad-seq-0"
+            ),
+            _make_source(
+                7,
+                url="https://arxiv.org/abs/hep-th/9999001",
+                provider_id="old-bad-month",
+            ),
+            _make_source(
+                8,
+                url="https://arxiv.org/abs/hep-th/9901001v0",
+                provider_id="old-bad-ver",
+            ),
+            _make_source(
+                9,
+                url="https://arxiv.org/abs/hep-th/9901000",
+                provider_id="old-bad-seq",
+            ),
+            _make_source(
+                10,
+                url="https://arxiv.org/abs/2401.00042v1",
+                provider_id="valid-new-style",
+            ),
+        ]
+        store = FilesystemSnapshotStore(root=tmp_path / "snaps-arxiv-components")
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(invalid_then_valid),
+            enable_fallback=False,
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+            source_recorder=_StubSourceRecorder(),
+        )
+        result = await _make_lit_agent(integration).execute(
+            AgentTask(
+                id="lit-arxiv-components-new",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+            )
+        )
+        assert result.status == "success"
+        assert fetched_urls == ["https://arxiv.org/pdf/2401.00042v1"]
+        assert [e["status"] for e in result.output["full_text"]] == [
+            "skipped_not_open_access",
+        ] * 9 + ["acquired"]
+
+        # Valid old-style arXiv IDs still pass while malformed archive names are skipped before cap=1.
+        fetched_urls.clear()
+        old_style_sources = [
+            _make_source(
+                1, url="https://arxiv.org/abs/---/9901001", provider_id="bad-archive-1"
+            ),
+            _make_source(
+                2, url="https://arxiv.org/abs/-cs/9901001", provider_id="bad-archive-2"
+            ),
+            _make_source(
+                3,
+                url="https://arxiv.org/abs/hep-th/9901001v2",
+                provider_id="valid-old-style",
+            ),
+        ]
+        integration_old = MCPIntegration(
+            mcp_client=_fake_search_client(old_style_sources),
+            enable_fallback=False,
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+            source_recorder=_StubSourceRecorder(),
+        )
+        result_old = await _make_lit_agent(integration_old).execute(
+            AgentTask(
+                id="lit-arxiv-components-old",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+            )
+        )
+        assert result_old.status == "success"
+        assert fetched_urls == ["https://arxiv.org/pdf/hep-th/9901001v2"]
+        assert [e["status"] for e in result_old.output["full_text"]] == [
             "skipped_not_open_access",
             "skipped_not_open_access",
             "acquired",
@@ -2002,8 +2139,6 @@ class TestLiteratureWorkerFullTextFetch:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Astra #2: slow cleanup on a timed-out fetch is bounded and still finishes its durable CANCELLED audit write."""
-        import time
-
         import src.agents.literature_review_agent as lit_module
         from src.agents.tools.mediation import InMemoryToolAuditStore
         from src.core.contracts.provenance import ToolInvocationStatus
@@ -2064,23 +2199,24 @@ class TestLiteratureWorkerFullTextFetch:
             source_fetcher=hanging_fetcher,
         )
 
+        agent = _make_lit_agent(integration, analysis_delay=0.70)
+        fetch_durations = _measure_fetch_phase(agent)
         try:
-            t0 = time.monotonic()
             result = await asyncio.wait_for(
-                _make_lit_agent(integration).execute(
+                agent.execute(
                     AgentTask(
                         id="lit-slow-cleanup",
                         agent_type="literature_review",
                         input_data={"query": "quantum optimization"},
                     )
                 ),
-                timeout=1.0,
+                timeout=2.0,
             )
-            elapsed = time.monotonic() - t0
+            assert len(fetch_durations) == 1
             assert result.status == "success"
             assert result.output["full_text"][0]["status"] == "failed"
             assert cleanup_started.is_set()
-            assert elapsed < 0.8
+            assert fetch_durations[0] < 0.6
             assert cancel_count == 0
         finally:
             release_cleanup.set()
@@ -2198,7 +2334,6 @@ class TestLiteratureWorkerFullTextFetch:
     ) -> None:
         """Astra re-review: blocking snapshot put (raw or extracted text) does not stall the event loop past the fetch deadline."""
         import threading
-        import time
 
         import src.agents.literature_review_agent as lit_module
         import src.core.acquisition.fetch_tool as fetch_tool_module
@@ -2235,7 +2370,7 @@ class TestLiteratureWorkerFullTextFetch:
                 put_calls += 1
                 if put_calls == slow_put_call:
                     write_started.set()
-                    release_write.wait(timeout=0.45)
+                    release_write.wait(timeout=0.55)
                 return inner_store.put(data)
 
             def get(self, storage_uri: str) -> bytes:
@@ -2259,20 +2394,21 @@ class TestLiteratureWorkerFullTextFetch:
             snapshot_store=_SlowWriteStore(),  # type: ignore[arg-type]
             source_fetcher=fast_fetcher,
         )
+        agent = _make_lit_agent(integration, analysis_delay=0.35)
+        fetch_durations = _measure_fetch_phase(agent)
         try:
-            t0 = time.monotonic()
-            result = await _make_lit_agent(integration).execute(
+            result = await agent.execute(
                 AgentTask(
                     id=f"lit-slow-put-{slow_put_call}",
                     agent_type="literature_review",
                     input_data={"query": "quantum optimization"},
                 )
             )
-            elapsed = time.monotonic() - t0
+            assert len(fetch_durations) == 1
             assert write_started.is_set()
             assert result.status == "success"
             assert result.output["full_text"][0]["status"] == "failed"
-            assert elapsed < 0.30
+            assert fetch_durations[0] < 0.30
         finally:
             release_write.set()
             pending_bg = list(
@@ -2297,7 +2433,6 @@ class TestLiteratureWorkerFullTextFetch:
     ) -> None:
         """Astra re-review: blocking recorder snapshot read/write stays responsive to fetch deadline and preserves durable audit without orphan rows."""
         import threading
-        import time
         import uuid
 
         from sqlalchemy import select
@@ -2354,14 +2489,14 @@ class TestLiteratureWorkerFullTextFetch:
                 # Delay only the fourth put so search and fetch_tool complete before recorder write stalls.
                 if block_stage == "write" and self._puts == 4:
                     io_started.set()
-                    release_io.wait(timeout=0.50)
+                    release_io.wait(timeout=0.70)
                 return inner_store.put(data)
 
             def get(self, storage_uri: str) -> bytes:
                 self._gets += 1
                 if block_stage == "read" and self._gets == 1:
                     io_started.set()
-                    release_io.wait(timeout=0.50)
+                    release_io.wait(timeout=0.70)
                 return inner_store.get(storage_uri)
 
         async def fast_fetcher(
@@ -2424,20 +2559,21 @@ class TestLiteratureWorkerFullTextFetch:
                 snapshot_store=slow_store,  # type: ignore[arg-type]
                 source_fetcher=fast_fetcher,
             )
+            agent = _make_lit_agent(integration, analysis_delay=0.40)
+            fetch_durations = _measure_fetch_phase(agent)
             try:
-                t0 = time.monotonic()
-                result = await _make_lit_agent(integration).execute(
+                result = await agent.execute(
                     AgentTask(
                         id=task_id,
                         agent_type="literature_review",
                         input_data={"query": "quantum optimization"},
                     )
                 )
-                elapsed = time.monotonic() - t0
+                assert len(fetch_durations) == 1
                 assert io_started.is_set()
                 assert result.status == "success"
                 assert result.output["full_text"][0]["status"] == "failed"
-                assert elapsed < 0.35
+                assert fetch_durations[0] < 0.35
             finally:
                 release_io.set()
                 pending_bg = list(

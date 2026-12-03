@@ -66,8 +66,17 @@ _UNRESOLVED_DOI_STATUSES: Final[dict[str, str]] = {
 }
 
 _DOI_URI_PREFIX: Final[re.Pattern[str]] = re.compile(
-    r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE
+    r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE | re.ASCII
 )
+_ASCII_UPPER_TO_LOWER: Final[dict[int, int]] = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
+
+
+def _ascii_lower(value: str) -> str:
+    """Fold ASCII letters only (DOI case-insensitivity is ASCII-only per ISO 26324)."""
+    return value.translate(_ASCII_UPPER_TO_LOWER)
 
 
 def _doi_lookup_key(value: object) -> str | None:
@@ -77,7 +86,7 @@ def _doi_lookup_key(value: object) -> str | None:
     cleaned = _DOI_URI_PREFIX.sub("", value.strip()).strip()
     if not is_valid_doi(cleaned):
         return None
-    return cleaned.lower()
+    return _ascii_lower(cleaned)
 
 
 def _evaluate_crossref_lookup(
@@ -667,7 +676,7 @@ Return formatted citations as structured JSON."""
         if not self.mcp_integration:
             return "doi_lookup_unavailable", None
 
-        canon = raw_doi.lower()
+        canon = _ascii_lower(raw_doi)
 
         lookup = await self._lookup_doi_cached(
             raw_doi, canon, lookup_state, identity=identity

@@ -2235,3 +2235,120 @@ class TestCitationAgentCrossrefVerification:
         assert details[3]["verified"] is False
         assert details[4]["doi_status"] == "resolved"
         assert details[4]["verified"] is True
+
+    @pytest.mark.asyncio
+    async def test_doi_cache_and_comparison_use_ascii_only_case_normalization(
+        self,
+    ) -> None:
+        """Astra review: ASCII-only DOI case normalization keeps non-ASCII Ä/ä distinct in cache and comparison."""
+        requested_raw_paths: list[str] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            raw_path = req.url.raw_path.decode("ascii")
+            requested_raw_paths.append(raw_path)
+            if raw_path == "/works/10.1234/%C3%84":
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "DOI": "10.1234/\u00c4",
+                            "title": ["Umlaut Upper Paper"],
+                        }
+                    },
+                )
+            if raw_path == "/works/10.1234/%C3%A4":
+                return httpx.Response(404)
+            if raw_path == "/works/10.1234/%C3%A4-mismatch":
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "DOI": "10.1234/\u00c4-mismatch",
+                            "title": ["Lower Requested Upper Returned"],
+                        }
+                    },
+                )
+            if raw_path == "/works/10.1234/%C3%84-mismatch":
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "DOI": "10.1234/\u00e4-mismatch",
+                            "title": ["Upper Requested Lower Returned"],
+                        }
+                    },
+                )
+            if raw_path == "/works/10.1234/Paper-%C3%84":
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "DOI": "10.1234/PAPER-\u00c4",
+                            "title": ["ASCII Folded Non-ASCII Preserved"],
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        agent = CitationAgent(config={"mcp_integration": _integration(handler)})
+        sources = [
+            {
+                "title": "Umlaut Upper Paper",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/\u00c4",
+            },
+            {
+                "title": "Umlaut Upper Paper",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/\u00e4",
+            },
+            {
+                "title": "Lower Requested Upper Returned",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/\u00e4-mismatch",
+            },
+            {
+                "title": "Upper Requested Lower Returned",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/\u00c4-mismatch",
+            },
+            {
+                "title": "ASCII Folded Non-ASCII Preserved",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/Paper-\u00c4",
+            },
+            {
+                "title": "ASCII Folded Non-ASCII Preserved",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/paper-\u00c4",
+            },
+        ]
+
+        res = await agent._verify_sources_with_mcp(sources)
+        details = res["verification_details"]
+
+        assert requested_raw_paths == [
+            "/works/10.1234/%C3%84",
+            "/works/10.1234/%C3%A4",
+            "/works/10.1234/%C3%A4-mismatch",
+            "/works/10.1234/%C3%84-mismatch",
+            "/works/10.1234/Paper-%C3%84",
+        ]
+        assert details[0]["doi_status"] == "resolved"
+        assert details[0]["verified"] is True
+        assert details[1]["doi_status"] == "doi_not_found"
+        assert details[1]["verified"] is False
+        assert details[2]["doi_status"] == "doi_mismatch"
+        assert details[2]["verified"] is False
+        assert details[3]["doi_status"] == "doi_mismatch"
+        assert details[3]["verified"] is False
+        assert details[4]["doi_status"] == "resolved"
+        assert details[4]["verified"] is True
+        assert details[5]["doi_status"] == "resolved"
+        assert details[5]["verified"] is True
