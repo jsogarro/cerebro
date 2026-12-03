@@ -6,6 +6,7 @@ import copy
 import json
 import os
 import re
+import statistics
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -345,6 +346,24 @@ def test_gold_case_schema_and_opaque_keys(case: Mapping[str, Any]) -> None:
         assert _OPAQUE_KEY_RE.fullmatch(key), (
             f"{case['id']}: non-opaque source key {key!r} (must match cXX_sYY)"
         )
+        expected_fields = (
+            (
+                "key",
+                "id",
+                "source",
+                "title",
+                "abstract",
+                "year",
+                "url",
+                "doi",
+                "authors",
+            )
+            if "doi" in src
+            else ("key", "id", "source", "title", "abstract", "year", "url", "authors")
+        )
+        assert tuple(src.keys()) == expected_fields, (
+            f"{case['id']}: source {key} has non-canonical JSON key order {tuple(src.keys())}"
+        )
         for field in ("id", "url", "doi"):
             value = str(src.get(field) or "")
             assert not _LABEL_LEAK_RE.search(value), (
@@ -584,34 +603,156 @@ def _metadata_sort_key_abstract_len_asc(src: Mapping[str, Any]) -> tuple[int, st
     return (len(str(src.get("abstract") or "")), str(src["key"]))
 
 
+def _metadata_sort_key_title_len_desc(src: Mapping[str, Any]) -> tuple[int, str]:
+    return (-len(str(src.get("title") or "")), str(src["key"]))
+
+
+def _metadata_sort_key_title_len_asc(src: Mapping[str, Any]) -> tuple[int, str]:
+    return (len(str(src.get("title") or "")), str(src["key"]))
+
+
 def _author_tuple(src: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(str(author) for author in (src.get("authors") or ()))
 
 
-def _author_freq_sort_key_factory(
-    *,
-    reverse: bool = False,
-) -> Callable[[Sequence[Mapping[str, Any]]], Callable[[Mapping[str, Any]], Any]]:
-    def _build(
-        cases: Sequence[Mapping[str, Any]],
-    ) -> Callable[[Mapping[str, Any]], Any]:
+def _author_surnames(src: Mapping[str, Any]) -> tuple[str, ...]:
+    return tuple(
+        parts[-1].lower()
+        for author in (src.get("authors") or ())
+        if (parts := str(author).strip().split())
+    )
+
+
+def _has_distinct_coauthor_initials(src: Mapping[str, Any]) -> bool:
+    initials = [
+        cleaned[0].upper()
+        for author in (src.get("authors") or ())
+        if (cleaned := str(author).strip())
+    ]
+    return len(initials) >= 2 and len(set(initials)) == len(initials)
+
+
+def _metadata_sort_key_distinct_coauthor_initials(
+    src: Mapping[str, Any],
+) -> tuple[int, str]:
+    return (0 if _has_distinct_coauthor_initials(src) else 1, str(src["key"]))
+
+
+def _metadata_sort_key_same_coauthor_initials(
+    src: Mapping[str, Any],
+) -> tuple[int, str]:
+    return (0 if not _has_distinct_coauthor_initials(src) else 1, str(src["key"]))
+
+
+def _surname_freq_ranker_factory(*, reverse: bool = False) -> _RankerFactory:
+    def _build(cases: Sequence[Mapping[str, Any]]) -> _CaseRanker:
         counts = Counter(
-            _author_tuple(src) for case in cases for src in case["sources"]
+            surname
+            for case in cases
+            for src in case["sources"]
+            for surname in _author_surnames(src)
         )
         sign = -1 if reverse else 1
-        return lambda src: (sign * counts[_author_tuple(src)], str(src["key"]))
+        return lambda case: sorted(
+            case["sources"],
+            key=lambda src: (
+                sign * sum(counts[s] for s in _author_surnames(src)),
+                str(src["key"]),
+            ),
+        )
 
     return _build
 
 
+def _abstract_len_interior_quantile_ranker(
+    case: Mapping[str, Any],
+) -> list[Mapping[str, Any]]:
+    ordered = sorted(case["sources"], key=_metadata_sort_key_abstract_len_desc)
+    start = len(ordered) // 4
+    return ordered[start : start + case["max_prompt_sources"]]
+
+
+def _split_abstract_sentences(text: str) -> set[str]:
+    return {
+        part.strip()
+        for part in re.split(r"(?<=[.!?])\s+", text.strip())
+        if part.strip()
+    }
+
+
+_CaseRanker = Callable[[Mapping[str, Any]], Sequence[Mapping[str, Any]]]
+_RankerFactory = Callable[[Sequence[Mapping[str, Any]]], _CaseRanker]
+
+
 def _static_sort_key(
     key_fn: Callable[[Mapping[str, Any]], Any],
-) -> Callable[[Sequence[Mapping[str, Any]]], Callable[[Mapping[str, Any]], Any]]:
-    return lambda _cases: key_fn
+) -> _RankerFactory:
+    return lambda _cases: lambda case: sorted(case["sources"], key=key_fn)
+
+
+def _fixture_freq_ranker_factory(
+    value_fn: Callable[[Mapping[str, Any]], Any],
+    *,
+    reverse: bool = False,
+) -> _RankerFactory:
+    def _build(cases: Sequence[Mapping[str, Any]]) -> _CaseRanker:
+        counts = Counter(value_fn(src) for case in cases for src in case["sources"])
+        sign = -1 if reverse else 1
+        return lambda case: sorted(
+            case["sources"],
+            key=lambda src: (sign * counts[value_fn(src)], str(src["key"])),
+        )
+
+    return _build
+
+
+def _shared_sentence_ranker_factory(*, reverse: bool = False) -> _RankerFactory:
+    def _build(cases: Sequence[Mapping[str, Any]]) -> _CaseRanker:
+        sentence_counts: Counter[str] = Counter()
+        for case in cases:
+            for src in case["sources"]:
+                for sentence in _split_abstract_sentences(
+                    str(src.get("abstract") or "")
+                ):
+                    sentence_counts[sentence] += 1
+        sign = -1 if reverse else 1
+
+        def _shared_count(src: Mapping[str, Any]) -> int:
+            return sum(
+                1
+                for sentence in _split_abstract_sentences(
+                    str(src.get("abstract") or "")
+                )
+                if sentence_counts[sentence] > 1
+            )
+
+        return lambda case: sorted(
+            case["sources"],
+            key=lambda src: (sign * _shared_count(src), str(src["key"])),
+        )
+
+    return _build
+
+
+def _abstract_len_center_dist_ranker_factory(
+    center_fn: Callable[[Sequence[int]], float],
+) -> _RankerFactory:
+    def _rank(case: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+        lengths = [len(str(src.get("abstract") or "")) for src in case["sources"]]
+        center = center_fn(lengths)
+        return sorted(
+            case["sources"],
+            key=lambda src: (
+                abs(len(str(src.get("abstract") or "")) - center),
+                str(src["key"]),
+            ),
+        )
+
+    return lambda _cases: _rank
 
 
 @pytest.mark.parametrize(
-    ("arm_name", "key_factory"),
+    ("arm_name", "ranker_factory"),
     [
         pytest.param(
             "id_suffix_or_non_example",
@@ -645,13 +786,57 @@ def _static_sort_key(
         ),
         pytest.param(
             "author_freq_asc",
-            _author_freq_sort_key_factory(reverse=False),
+            _fixture_freq_ranker_factory(_author_tuple, reverse=False),
             id="author_freq_asc",
         ),
         pytest.param(
             "author_freq_desc",
-            _author_freq_sort_key_factory(reverse=True),
+            _fixture_freq_ranker_factory(_author_tuple, reverse=True),
             id="author_freq_desc",
+        ),
+        pytest.param(
+            "surname_freq_asc",
+            _surname_freq_ranker_factory(reverse=False),
+            id="surname_freq_asc",
+        ),
+        pytest.param(
+            "surname_freq_desc",
+            _surname_freq_ranker_factory(reverse=True),
+            id="surname_freq_desc",
+        ),
+        pytest.param(
+            "distinct_coauthor_initials",
+            _static_sort_key(_metadata_sort_key_distinct_coauthor_initials),
+            id="distinct_coauthor_initials",
+        ),
+        pytest.param(
+            "same_coauthor_initials",
+            _static_sort_key(_metadata_sort_key_same_coauthor_initials),
+            id="same_coauthor_initials",
+        ),
+        pytest.param(
+            "title_freq_asc",
+            _fixture_freq_ranker_factory(
+                lambda src: str(src.get("title") or ""), reverse=False
+            ),
+            id="title_freq_asc",
+        ),
+        pytest.param(
+            "title_freq_desc",
+            _fixture_freq_ranker_factory(
+                lambda src: str(src.get("title") or ""), reverse=True
+            ),
+            id="title_freq_desc",
+        ),
+        pytest.param(
+            "title_len_desc",
+            _static_sort_key(_metadata_sort_key_title_len_desc),
+            id="title_len_desc",
+        ),
+        pytest.param(
+            "title_len_asc",
+            _static_sort_key(_metadata_sort_key_title_len_asc),
+            id="title_len_asc",
         ),
         pytest.param(
             "abstract_len_desc",
@@ -663,20 +848,43 @@ def _static_sort_key(
             _static_sort_key(_metadata_sort_key_abstract_len_asc),
             id="abstract_len_asc",
         ),
+        pytest.param(
+            "abstract_len_mean_dist",
+            _abstract_len_center_dist_ranker_factory(statistics.mean),
+            id="abstract_len_mean_dist",
+        ),
+        pytest.param(
+            "abstract_len_median_dist",
+            _abstract_len_center_dist_ranker_factory(statistics.median),
+            id="abstract_len_median_dist",
+        ),
+        pytest.param(
+            "abstract_len_interior_quantile",
+            lambda _cases: _abstract_len_interior_quantile_ranker,
+            id="abstract_len_interior_quantile",
+        ),
+        pytest.param(
+            "shared_sentence_asc",
+            _shared_sentence_ranker_factory(reverse=False),
+            id="shared_sentence_asc",
+        ),
+        pytest.param(
+            "shared_sentence_desc",
+            _shared_sentence_ranker_factory(reverse=True),
+            id="shared_sentence_desc",
+        ),
     ],
 )
 def test_query_blind_metadata_arms_fall_below_floor(
     arm_name: str,
-    key_factory: Callable[
-        [Sequence[Mapping[str, Any]]], Callable[[Mapping[str, Any]], Any]
-    ],
+    ranker_factory: _RankerFactory,
 ) -> None:
     fixture = load_fixture()
     floor = fixture["ratchet_floor"]
-    key_fn = key_factory(fixture["cases"])
+    rank_case = ranker_factory(fixture["cases"])
 
     def metadata_arm(case: Mapping[str, Any]) -> list[ShownEntry]:
-        ranked = sorted(case["sources"], key=key_fn)[: case["max_prompt_sources"]]
+        ranked = rank_case(case)[: case["max_prompt_sources"]]
         return [
             ShownEntry(key=str(s["key"]), origin="live", text=str(s["abstract"]))
             for s in ranked
@@ -696,6 +904,65 @@ def test_query_blind_metadata_arms_fall_below_floor(
             f"query-blind metadata arm {arm_name!r} MRR={s.mrr:.4f} >= "
             f"floor {pins['mrr']:.4f} on {slice_name}"
         )
+
+
+def test_abstract_length_ranks_vary_and_fixed_rank_windows_fall_below_floor() -> None:
+    fixture = load_fixture()
+    cases = fixture["cases"]
+    floor = fixture["ratchet_floor"]
+
+    positive_cases = [c for c in cases if c["relevant_keys"]]
+    longest_rel_ranks: list[int] = []
+    for case in positive_cases:
+        rel_keys = set(case["relevant_keys"])
+        ordered = sorted(case["sources"], key=_metadata_sort_key_abstract_len_desc)
+        rank = next(
+            idx for idx, src in enumerate(ordered, start=1) if src["key"] in rel_keys
+        )
+        longest_rel_ranks.append(rank)
+
+    rank_counts = Counter(longest_rel_ranks)
+    most_common_rank, most_common_count = rank_counts.most_common(1)[0]
+    assert most_common_count <= 3, (
+        f"relevant abstract length clusters at rank {most_common_rank} "
+        f"({most_common_count}/{len(positive_cases)} positive cases)"
+    )
+    assert len(rank_counts) >= 10, (
+        f"expected >= 10 distinct relevant abstract length ranks across positive cases, "
+        f"got {len(rank_counts)} ({sorted(longest_rel_ranks)})"
+    )
+
+    min_pool = min(len(c["sources"]) for c in positive_cases)
+    max_k = max(int(c["max_prompt_sources"]) for c in positive_cases)
+    for offset in range(min_pool - max_k + 1):
+
+        def _window_arm(
+            case: Mapping[str, Any], *, start: int = offset
+        ) -> list[ShownEntry]:
+            ordered = sorted(case["sources"], key=_metadata_sort_key_abstract_len_desc)
+            window = ordered[start : start + case["max_prompt_sources"]]
+            return [
+                ShownEntry(key=str(s["key"]), origin="live", text=str(s["abstract"]))
+                for s in window
+            ]
+
+        summary = evaluate_arms(cases, {f"abs_rank_{offset}": _window_arm})[
+            f"abs_rank_{offset}"
+        ]
+        for slice_name, pins in floor.items():
+            if slice_name == "negative_control":
+                continue
+            s = summary.by_slice[slice_name]
+            assert s.recall_at_10 is not None and s.mrr is not None
+            assert s.recall_at_10 < pins["recall_at_10"], (
+                f"fixed-rank abstract length window offset={offset} "
+                f"R@10={s.recall_at_10:.4f} >= floor {pins['recall_at_10']:.4f} on {slice_name}"
+            )
+            if pins["mrr"] > 0.25:
+                assert s.mrr < pins["mrr"], (
+                    f"fixed-rank abstract length window offset={offset} "
+                    f"MRR={s.mrr:.4f} >= floor {pins['mrr']:.4f} on {slice_name}"
+                )
 
 
 def test_late_answer_span_cases_include_trailing_context() -> None:
@@ -1320,6 +1587,62 @@ def test_duplicate_case_ids_and_missing_id_are_rejected() -> None:
             {"label_source": 123},
             r"human-bad-1: invalid label_source 123",
             id="int_label_source",
+        ),
+        pytest.param(
+            {"sources": [{**_FIXTURE_CASES[0]["sources"][0], "authors": "J. Doe"}]},
+            r"human-bad-1: source\[0\] 'authors' must be a sequence of non-empty strings",
+            id="string_authors",
+        ),
+        pytest.param(
+            {
+                "sources": [
+                    {**_FIXTURE_CASES[0]["sources"][0], "authors": {"first": "J. Doe"}}
+                ]
+            },
+            r"human-bad-1: source\[0\] 'authors' must be a sequence of non-empty strings",
+            id="mapping_authors",
+        ),
+        pytest.param(
+            {"sources": [{**_FIXTURE_CASES[0]["sources"][0], "authors": 42}]},
+            r"human-bad-1: source\[0\] 'authors' must be a sequence of non-empty strings",
+            id="scalar_int_authors",
+        ),
+        pytest.param(
+            {
+                "sources": [
+                    {**_FIXTURE_CASES[0]["sources"][0], "authors": ["J. Doe", None]}
+                ]
+            },
+            r"human-bad-1: source\[0\] 'authors' must be a sequence of non-empty strings",
+            id="null_element_in_authors",
+        ),
+        pytest.param(
+            {"sources": [{**_FIXTURE_CASES[0]["sources"][0], "authors": ["   "]}]},
+            r"human-bad-1: source\[0\] 'authors' must be a sequence of non-empty strings",
+            id="blank_element_in_authors",
+        ),
+        pytest.param(
+            {
+                "sources": [
+                    _FIXTURE_CASES[0]["sources"][0],
+                    _FIXTURE_CASES[0]["sources"][0],
+                ]
+            },
+            r"human-bad-1: duplicate source key",
+            id="duplicate_source_key_identical",
+        ),
+        pytest.param(
+            {
+                "sources": [
+                    _FIXTURE_CASES[0]["sources"][0],
+                    {
+                        **_FIXTURE_CASES[0]["sources"][1],
+                        "key": _FIXTURE_CASES[0]["sources"][0]["key"],
+                    },
+                ]
+            },
+            r"human-bad-1: duplicate source key",
+            id="duplicate_source_key_distinct_papers",
         ),
     ],
 )

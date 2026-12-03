@@ -14,6 +14,7 @@ from typing import Any, Literal, TypeGuard, get_args
 
 from src.core.acquisition.search_result import (
     PromptSourceEntry,
+    _deduplicate_candidates,
     select_bounded_sources,
     source_text,
 )
@@ -595,14 +596,48 @@ def _validate_answer_span(
         )
 
 
+def _validate_source_authors(cid: str, idx: int, src: Mapping[str, Any]) -> None:
+    if "authors" not in src or src["authors"] is None:
+        return
+    authors = src["authors"]
+    if not _is_sequence(authors) or any(
+        not isinstance(author, str) or not author.strip() for author in authors
+    ):
+        raise ValueError(
+            f"{cid}: source[{idx}] 'authors' must be a sequence of non-empty strings"
+        )
+
+
 def _collect_pool_keys(cid: str, sources: Sequence[Mapping[str, Any]]) -> set[str]:
-    pool_keys: set[str] = set()
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
     for idx, src in enumerate(sources):
-        key = src.get("key") if isinstance(src, Mapping) else None
+        if not isinstance(src, Mapping):
+            raise ValueError(f"{cid}: source[{idx}] missing non-empty 'key'")
+        key = src.get("key")
         if not isinstance(key, str) or not key.strip():
             raise ValueError(f"{cid}: source[{idx}] missing non-empty 'key'")
-        pool_keys.add(key)
-    return pool_keys
+        _validate_source_authors(cid, idx, src)
+        grouped.setdefault(key, []).append(src)
+
+    for key, entries in grouped.items():
+        if len(entries) <= 1:
+            continue
+        provider_ids = [
+            (str(entry.get("id") or ""), str(entry.get("source") or ""))
+            for entry in entries
+        ]
+        if len(set(provider_ids)) != len(provider_ids):
+            raise ValueError(f"{cid}: duplicate source key {key!r}")
+        deduped = _deduplicate_candidates(
+            [{**entry, "ref": f"dup-{i}"} for i, entry in enumerate(entries)],
+            reason_counts=Counter(),
+            omitted_sources=[],
+        )
+        if len(deduped) != 1:
+            raise ValueError(
+                f"{cid}: duplicate source key {key!r} across distinct sources"
+            )
+    return set(grouped)
 
 
 def _validate_relevant_keys(
