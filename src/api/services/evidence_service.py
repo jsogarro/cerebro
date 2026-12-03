@@ -8,11 +8,11 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlsplit
 
 from pydantic import BaseModel
 from sqlalchemy.engine.url import make_url
@@ -293,15 +293,99 @@ async def list_run_evidence_with_factory(
         )
 
 
+def _add_password_variants(
+    candidates: dict[str, None], decoded: str, *, include_plus: bool = False
+) -> None:
+    if not decoded:
+        return
+    candidates[decoded] = None
+    candidates[quote(decoded, safe="")] = None
+    candidates[quote(decoded, safe=" +")] = None
+    if include_plus:
+        candidates[quote_plus(decoded, safe="")] = None
+
+
 def _raw_sqlalchemy_password(raw_url: str, decoded_password: str) -> str | None:
     if "://" not in raw_url:
         return None
     after_scheme = raw_url.split("://", 1)[1]
-    userinfo, sep, _ = after_scheme.partition("@")
-    if not sep or ":" not in userinfo:
+    colon = after_scheme.find(":")
+    slash = after_scheme.find("/")
+    if colon == -1 or (slash != -1 and colon > slash):
         return None
-    candidate = userinfo.split(":", 1)[1]
+    candidate, sep, _ = after_scheme[colon + 1 :].partition("@")
+    if not sep:
+        return None
     return candidate if unquote(candidate) == decoded_password else None
+
+
+def _raw_sqlalchemy_query(
+    raw_url: str, *, has_userinfo: bool, has_password: bool
+) -> str:
+    if "://" not in raw_url:
+        return ""
+    remainder = raw_url.split("://", 1)[1]
+    if has_password:
+        colon = remainder.find(":")
+        if colon != -1:
+            remainder = remainder[colon + 1 :].partition("@")[2]
+    elif has_userinfo:
+        delims = [i for i in (remainder.find("/"), remainder.find("?")) if i != -1]
+        authority = remainder[: min(delims)] if delims else remainder
+        at_index = authority.rfind("@")
+        if at_index != -1:
+            remainder = remainder[at_index + 1 :]
+    _, sep, query = remainder.partition("?")
+    return query if sep else ""
+
+
+def _add_query_password_values(
+    candidates: dict[str, None], query: Mapping[str, str | tuple[str, ...]]
+) -> None:
+    for key, value in query.items():
+        if key.lower() != "password":
+            continue
+        items = (value,) if isinstance(value, str) else value
+        for item in items:
+            _add_password_variants(candidates, item, include_plus=True)
+
+
+def _add_raw_query_password_candidates(
+    candidates: dict[str, None], raw_query: str
+) -> None:
+    if not raw_query:
+        return
+    for pair in raw_query.split("&"):
+        key, sep, raw_value = pair.partition("=")
+        if not sep or not raw_value or unquote_plus(key).lower() != "password":
+            continue
+        candidates[raw_value] = None
+        decoded = unquote(raw_value)
+        decoded_plus = unquote_plus(raw_value)
+        _add_password_variants(candidates, decoded, include_plus=True)
+        if decoded_plus != decoded:
+            _add_password_variants(candidates, decoded_plus, include_plus=True)
+
+
+def _collect_sqlalchemy_url_passwords(
+    candidates: dict[str, None], stripped: str
+) -> None:
+    try:
+        sa_url = make_url(stripped)
+    except (ArgumentError, ValueError):
+        return
+    if sa_url.password:
+        _add_password_variants(candidates, sa_url.password)
+        raw_pw = _raw_sqlalchemy_password(stripped, sa_url.password)
+        if raw_pw:
+            candidates[raw_pw] = None
+    _add_query_password_values(candidates, sa_url.query)
+    raw_query = _raw_sqlalchemy_query(
+        stripped,
+        has_userinfo=sa_url.username is not None or sa_url.password is not None,
+        has_password=sa_url.password is not None,
+    )
+    _add_raw_query_password_candidates(candidates, raw_query)
 
 
 def _url_password_candidates(raw: str) -> tuple[str, ...]:
@@ -310,27 +394,17 @@ def _url_password_candidates(raw: str) -> tuple[str, ...]:
         return ()
     candidates: dict[str, None] = {}
 
-    try:
-        sa_password = make_url(stripped).password
-    except (ArgumentError, ValueError):
-        sa_password = None
-    if sa_password:
-        for variant in (
-            sa_password,
-            _raw_sqlalchemy_password(stripped, sa_password),
-            quote(sa_password, safe=""),
-            quote(sa_password, safe=" +"),
-        ):
-            if variant:
-                candidates[variant] = None
+    _collect_sqlalchemy_url_passwords(candidates, stripped)
 
     try:
-        split_password = urlsplit(stripped).password
+        split_url = urlsplit(stripped)
     except ValueError:
-        split_password = None
-    if split_password:
-        candidates[split_password] = None
-        candidates[unquote(split_password)] = None
+        split_url = None
+    if split_url is not None:
+        if split_url.password:
+            candidates[split_url.password] = None
+            _add_password_variants(candidates, unquote(split_url.password))
+        _add_raw_query_password_candidates(candidates, split_url.query)
 
     return tuple(candidates)
 

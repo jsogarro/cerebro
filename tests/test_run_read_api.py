@@ -2399,3 +2399,386 @@ async def test_uploaded_document_evidence_excerpt_redacts_db_url_passwords_with_
     assert file_resp.json()["availability"] == "available"
     assert file_resp.json()["excerpt"] == f"prefix {REDACTION_MARKER}"
     assert "example#p" not in file_resp.text
+
+
+async def test_uploaded_document_evidence_excerpt_redacts_query_password_and_at_username_raw_spelling(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.core.acquisition.snapshots import FilesystemSnapshotStore
+    from src.core.config import settings
+    from src.core.contracts.redaction import REDACTION_MARKER, snapshot_digest
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    query_encoded_raw = "example%23password"
+    query_decoded = "example#password"
+    query_noncanonical_raw = "maint%61%23password"
+    query_noncanonical_decoded = "mainta#password"
+    query_noncanonical_encoded = "mainta%23password"
+    query_plus_raw = "eval+query%23pw"
+    query_plus_space_decoded = "eval query#pw"
+    query_plus_space_encoded = "eval%20query%23pw"
+    at_user_raw_pw = "unenc%61t#pw"
+    at_user_decoded_pw = "unencat#pw"
+    at_user_encoded_pw = "unencat%23pw"
+
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(
+        settings,
+        "DATABASE_URL",
+        f"postgresql+asyncpg://cerebro@db.internal:5432/cerebro?ssl=require&password={query_encoded_raw}",
+    )
+    monkeypatch.setattr(
+        settings,
+        "MAINTENANCE_DATABASE_URL",
+        f"postgresql+asyncpg://maint@db.internal:5432/cerebro?password={query_noncanonical_raw}&timeout=5",
+    )
+    monkeypatch.setenv(
+        "EVAL_RUN_DATABASE_URL",
+        f"postgresql+asyncpg://eval@db.internal:5432/cerebro?password={query_plus_raw}",
+    )
+    monkeypatch.setattr(
+        settings,
+        "REDIS_URL",
+        f"postgresql+asyncpg://alice@corp:{at_user_raw_pw}@db.internal:5432/cerebro",
+    )
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    full_text = (
+        f"Secrets {query_encoded_raw} {query_decoded} "
+        f"{query_noncanonical_raw} {query_noncanonical_decoded} {query_noncanonical_encoded} "
+        f"{query_plus_raw} {query_plus_space_decoded} {query_plus_space_encoded} "
+        f"{at_user_raw_pw} {at_user_decoded_pw} {at_user_encoded_pw} end."
+    )
+    clipped_cases = (
+        (
+            "run-upload-qpw-clip-raw",
+            f"prefix {query_encoded_raw} suffix",
+            f"char:0-{len('prefix example%23p')}",
+            f"prefix {REDACTION_MARKER}",
+            "example%23p",
+        ),
+        (
+            "run-upload-qpw-clip-decoded",
+            f"prefix {query_decoded} suffix",
+            f"char:{len('prefix example#')}-{len(f'prefix {query_decoded} suffix')}",
+            f"{REDACTION_MARKER} suffix",
+            "password",
+        ),
+        (
+            "run-upload-qpw-clip-noncanonical",
+            f"prefix {query_noncanonical_raw} suffix",
+            f"char:0-{len('prefix maint%61%23p')}",
+            f"prefix {REDACTION_MARKER}",
+            "maint%61%23p",
+        ),
+        (
+            "run-upload-at-user-clip-raw",
+            f"prefix {at_user_raw_pw} suffix",
+            f"char:0-{len('prefix unenc%61t')}",
+            f"prefix {REDACTION_MARKER}",
+            "unenc%61t",
+        ),
+    )
+
+    async with factory() as db:
+        _, full_attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-qpw-full",
+            text=full_text,
+            key=key,
+        )
+        clipped_attached = []
+        for run_id, text, locator, expected, forbidden in clipped_cases:
+            _, attached = await _seed_uploaded_evidence(
+                db,
+                org=ORG_A,
+                run_id=run_id,
+                text=text,
+                key=key,
+                locator=locator,
+            )
+            clipped_attached.append((run_id, attached.evidence_id, expected, forbidden))
+
+        raw_file = f"prefix {query_decoded} suffix".encode()
+        store = FilesystemSnapshotStore(root=tmp_path)
+        file_uri = store.put(raw_file)
+        file_digest = snapshot_digest(raw_file)
+        await _seed_run(db, ORG_A, "run-file-qpw-clip", status="succeeded")
+        org_a = uuid.UUID(ORG_A)
+        db.add(
+            AgentArtifact(
+                artifact_id="snap-file-qpw-clip",
+                run_id="run-file-qpw-clip",
+                task_id="run-file-qpw-clip-task",
+                organization_id=org_a,
+                kind="source_snapshot",
+                media_type="text/plain",
+                storage_uri=file_uri,
+                content_sha256=file_digest,
+                status="final",
+                trust="external_untrusted",
+                producer="web-fetch",
+                producer_kind="system",
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+        db.add(
+            AgentEvidence(
+                evidence_id="ev-file-qpw-clip",
+                run_id="run-file-qpw-clip",
+                task_id="run-file-qpw-clip-task",
+                organization_id=org_a,
+                source_type="search_result",
+                source_uri="https://example.test/qpw",
+                snapshot_artifact_id="snap-file-qpw-clip",
+                content_sha256=file_digest,
+                locator=f"bytes:0-{len('prefix example#p')}",
+                locator_scheme="bytes",
+                locator_start=0,
+                locator_end=len("prefix example#p"),
+                trust="external_untrusted",
+                producer_kind="system",
+                parent_evidence_ids=[],
+                acquired_at=T0,
+            )
+        )
+        await db.commit()
+
+    full_resp = await client.get(
+        f"/api/v1/runs/run-upload-qpw-full/evidence/{full_attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert full_resp.status_code == 200, full_resp.text
+    full_body = full_resp.json()
+    assert full_body["availability"] == "available"
+    assert full_body["excerpt"] == (
+        f"Secrets {REDACTION_MARKER} {REDACTION_MARKER} "
+        f"{REDACTION_MARKER} {REDACTION_MARKER} {REDACTION_MARKER} "
+        f"{REDACTION_MARKER} {REDACTION_MARKER} {REDACTION_MARKER} "
+        f"{REDACTION_MARKER} {REDACTION_MARKER} {REDACTION_MARKER} end."
+    )
+    for secret in (
+        query_encoded_raw,
+        query_decoded,
+        query_noncanonical_raw,
+        query_noncanonical_decoded,
+        query_noncanonical_encoded,
+        query_plus_raw,
+        query_plus_space_decoded,
+        query_plus_space_encoded,
+        at_user_raw_pw,
+        at_user_decoded_pw,
+        at_user_encoded_pw,
+    ):
+        assert secret not in full_resp.text
+
+    for run_id, evidence_id, expected, forbidden in clipped_attached:
+        resp = await client.get(
+            f"/api/v1/runs/{run_id}/evidence/{evidence_id}/excerpt",
+            headers=_as(ORG_A),
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["availability"] == "available"
+        assert body["excerpt"] == expected, run_id
+        assert forbidden not in resp.text
+
+    file_resp = await client.get(
+        "/api/v1/runs/run-file-qpw-clip/evidence/ev-file-qpw-clip/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert file_resp.status_code == 200, file_resp.text
+    assert file_resp.json()["availability"] == "available"
+    assert file_resp.json()["excerpt"] == f"prefix {REDACTION_MARKER}"
+    assert "example#p" not in file_resp.text
+
+
+async def test_evidence_excerpt_redacts_locator_boundary_bearer_before_cap(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.api.services.evidence_service import MAX_EXCERPT_CHARS
+    from src.core.acquisition.snapshots import FilesystemSnapshotStore
+    from src.core.config import settings
+    from src.core.contracts.redaction import REDACTION_MARKER, snapshot_digest
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    # Full snapshot starts with "fooBearer ..." so full-snapshot redaction misses \bbearer;
+    # slicing at offset 3 creates a word boundary, and the tail extends past MAX_EXCERPT_CHARS.
+    bearer_token = "example-bearer-value-0001"
+    tail_pad = "z" * (MAX_EXCERPT_CHARS + 32)
+    upload_text = f"fooBearer {bearer_token} {tail_pad}"
+    file_raw = f"fooBearer {bearer_token} tail".encode()
+
+    async with factory() as db:
+        _, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-bearer-boundary",
+            text=upload_text,
+            key=key,
+            locator=f"char:3-{len(upload_text)}",
+        )
+        store = FilesystemSnapshotStore(root=tmp_path)
+        file_uri = store.put(file_raw)
+        file_digest = snapshot_digest(file_raw)
+        await _seed_run(db, ORG_A, "run-file-bearer-boundary", status="succeeded")
+        org_a = uuid.UUID(ORG_A)
+        db.add(
+            AgentArtifact(
+                artifact_id="snap-file-bearer-boundary",
+                run_id="run-file-bearer-boundary",
+                task_id="run-file-bearer-boundary-task",
+                organization_id=org_a,
+                kind="source_snapshot",
+                media_type="text/plain",
+                storage_uri=file_uri,
+                content_sha256=file_digest,
+                status="final",
+                trust="external_untrusted",
+                producer="web-fetch",
+                producer_kind="system",
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+        db.add(
+            AgentEvidence(
+                evidence_id="ev-file-bearer-boundary",
+                run_id="run-file-bearer-boundary",
+                task_id="run-file-bearer-boundary-task",
+                organization_id=org_a,
+                source_type="search_result",
+                source_uri="https://example.test/bearer-boundary",
+                snapshot_artifact_id="snap-file-bearer-boundary",
+                content_sha256=file_digest,
+                locator=f"bytes:3-{len(file_raw)}",
+                locator_scheme="bytes",
+                locator_start=3,
+                locator_end=len(file_raw),
+                trust="external_untrusted",
+                producer_kind="system",
+                parent_evidence_ids=[],
+                acquired_at=T0,
+            )
+        )
+        await db.commit()
+
+    upload_resp = await client.get(
+        f"/api/v1/runs/run-upload-bearer-boundary/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert upload_resp.status_code == 200, upload_resp.text
+    upload_body = upload_resp.json()
+    assert upload_body["availability"] == "available"
+    assert len(upload_body["excerpt"]) == MAX_EXCERPT_CHARS
+    assert upload_body["excerpt"].startswith(f"{REDACTION_MARKER} z")
+    assert bearer_token not in upload_resp.text
+
+    file_resp = await client.get(
+        "/api/v1/runs/run-file-bearer-boundary/evidence/ev-file-bearer-boundary/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert file_resp.status_code == 200, file_resp.text
+    file_body = file_resp.json()
+    assert file_body["availability"] == "available"
+    assert file_body["excerpt"] == f"{REDACTION_MARKER} tail"
+    assert bearer_token not in file_resp.text
+
+    # Tight cap (< len("Bearer ") + 16) proves re-redaction runs BEFORE capping;
+    # redacting after capping would see only 9 token chars and leak the prefix.
+    import src.api.services.evidence_service as evidence_service_mod
+
+    monkeypatch.setattr(evidence_service_mod, "MAX_EXCERPT_CHARS", 16)
+    capped_upload = await client.get(
+        f"/api/v1/runs/run-upload-bearer-boundary/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert capped_upload.status_code == 200, capped_upload.text
+    assert capped_upload.json()["excerpt"] == f"{REDACTION_MARKER} zzzzz"
+    assert "Bearer" not in capped_upload.text
+    assert "example-b" not in capped_upload.text
+
+    capped_file = await client.get(
+        "/api/v1/runs/run-file-bearer-boundary/evidence/ev-file-bearer-boundary/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert capped_file.status_code == 200, capped_file.text
+    assert capped_file.json()["excerpt"] == f"{REDACTION_MARKER} tail"
+    assert "Bearer" not in capped_file.text
+    assert "example-b" not in capped_file.text
+
+
+async def test_uploaded_document_evidence_excerpt_redacts_repeated_and_literal_hash_query_passwords(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.core.config import settings
+    from src.core.contracts.redaction import REDACTION_MARKER
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    first_pw = "first-query-pw-11"
+    second_pw = "second#querypw22"
+    second_pw_encoded = "second%23querypw22"
+    short_pw = "short"
+
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(
+        settings,
+        "DATABASE_URL",
+        f"postgresql+asyncpg://cerebro@db.internal:5432/cerebro?password={first_pw}&password={second_pw}",
+    )
+    monkeypatch.setattr(
+        settings,
+        "MAINTENANCE_DATABASE_URL",
+        f"postgresql+asyncpg://cerebro@db.internal:5432/cerebro?password={short_pw}",
+    )
+    no_slash_raw = "noslash%61#pw"
+    no_slash_decoded = "noslasha#pw"
+    monkeypatch.setenv(
+        "EVAL_RUN_DATABASE_URL",
+        f"postgresql+asyncpg://cerebro@db.internal:5432?password={no_slash_raw}",
+    )
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    text = f"Note with short word plus {first_pw} {second_pw} {second_pw_encoded} {no_slash_raw} {no_slash_decoded} end."
+    async with factory() as db:
+        _, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-qpw-repeated",
+            text=text,
+            key=key,
+        )
+
+    resp = await client.get(
+        f"/api/v1/runs/run-upload-qpw-repeated/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["availability"] == "available"
+    assert (
+        body["excerpt"]
+        == f"Note with short word plus {REDACTION_MARKER} {REDACTION_MARKER} {REDACTION_MARKER} {REDACTION_MARKER} {REDACTION_MARKER} end."
+    )
+    for secret in (
+        first_pw,
+        second_pw,
+        second_pw_encoded,
+        no_slash_raw,
+        no_slash_decoded,
+    ):
+        assert secret not in resp.text

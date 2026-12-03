@@ -180,3 +180,59 @@ class TestResolveRedactedExcerpt:
             resolve_redacted_excerpt("bytes:0-11", raw, known_secret_values=secrets)
             == f"\ufffd\ufffd{REDACTION_MARKER}"
         )
+
+    def test_masks_boundary_created_bearer_and_url_without_shifting_coordinates(
+        self,
+    ) -> None:
+        token = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+        raw = f"foo{token} tail".encode()
+        # No full-snapshot span matches "fooBearer ...", yet slicing at offset 3
+        # exposes a word boundary before Bearer.
+        assert (
+            resolve_redacted_excerpt(f"char:3-{len(raw)}", raw)
+            == f"{REDACTION_MARKER} tail"
+        )
+        assert (
+            resolve_redacted_excerpt(f"bytes:3-{len(raw)}", raw)
+            == f"{REDACTION_MARKER} tail"
+        )
+        # Coordinates are still anchored to verbatim bytes (offset 0..3 is "foo").
+        assert resolve_redacted_excerpt("bytes:0-3", raw) == "foo"
+
+        # Path where full snapshot DOES have another secret elsewhere (char_spans non-empty,
+        # byte_spans empty) AND where another secret intersects (byte_spans non-empty).
+        other_secret = "other-known-secret"
+        with_other = f"{other_secret}\nfoo{token} {other_secret}".encode()
+        start_bearer = len(f"{other_secret}\nfoo".encode())
+        end_before_second = start_bearer + len(token.encode())
+        assert (
+            resolve_redacted_excerpt(
+                f"bytes:{start_bearer}-{end_before_second}",
+                with_other,
+                known_secret_values=frozenset({other_secret}),
+            )
+            == REDACTION_MARKER
+        )
+        assert (
+            resolve_redacted_excerpt(
+                f"bytes:{start_bearer}-{len(with_other)}",
+                with_other,
+                known_secret_values=frozenset({other_secret}),
+            )
+            == f"{REDACTION_MARKER} {REDACTION_MARKER}"
+        )
+
+        # Splitting a multibyte UTF-8 letter right before Bearer produces U+FFFD (\W),
+        # creating a word boundary that did not exist in the full snapshot.
+        multibyte_raw = f"café{token}".encode()
+        assert (
+            resolve_redacted_excerpt(f"bytes:4-{len(multibyte_raw)}", multibyte_raw)
+            == f"\ufffd{REDACTION_MARKER}"
+        )
+
+        # Credential URL preceded by '_' gains a scheme boundary once sliced.
+        url_raw = b"foo_https://alice:s3cr3t@example.test/data"
+        assert (
+            resolve_redacted_excerpt(f"bytes:4-{len(url_raw)}", url_raw)
+            == f"{REDACTION_MARKER}example.test/data"
+        )

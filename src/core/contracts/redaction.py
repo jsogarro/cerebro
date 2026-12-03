@@ -336,12 +336,15 @@ def redact_text_span(
 
     Detecting sensitive ranges against the full ``text`` before slicing prevents
     a locator boundary that lands inside a secret from leaking a prefix, suffix,
-    or interior fragment while leaving all locator offsets untouched.
+    or interior fragment while leaving all locator offsets untouched. Redacting
+    the sliced excerpt a second time catches boundary-sensitive patterns (such
+    as ``Bearer`` or URL schemes) that only become recognizable once sliced.
     """
     spans = sensitive_spans(text, known_secret_values=known_secret_values)
-    if not spans:
-        return text[start:end]
-    return _apply_redaction_spans(text, start, end, spans)
+    excerpt = (
+        _apply_redaction_spans(text, start, end, spans) if spans else text[start:end]
+    )
+    return _redact_text(excerpt, known_secret_values)
 
 
 def _redact_text(value: str, known_secret_values: frozenset[str]) -> str:

@@ -36,6 +36,7 @@ what the source said.
 """
 
 from collections.abc import Sequence
+from typing import cast
 
 from src.core.contracts.locators import (
     LOCATOR_CANONICAL_SCHEMES,
@@ -45,6 +46,7 @@ from src.core.contracts.locators import (
 )
 from src.core.contracts.redaction import (
     REDACTION_MARKER,
+    redact,
     redact_text_span,
     sensitive_spans,
 )
@@ -234,15 +236,17 @@ def resolve_redacted_excerpt(
 
     full_text = snapshot_bytes.decode("utf-8", errors="surrogateescape")
     char_spans = sensitive_spans(full_text, known_secret_values=known_secret_values)
-    if not char_spans:
-        return snapshot_bytes[b_start:b_end].decode("utf-8", errors="replace")
-
-    byte_spans = _intersect_char_spans_as_byte_spans(
-        full_text, char_spans, b_start, b_end
+    byte_spans = (
+        _intersect_char_spans_as_byte_spans(full_text, char_spans, b_start, b_end)
+        if char_spans
+        else []
     )
-    if not byte_spans:
-        return snapshot_bytes[b_start:b_end].decode("utf-8", errors="replace")
-    return _mask_byte_slice(snapshot_bytes, b_start, b_end, byte_spans)
+    excerpt = (
+        _mask_byte_slice(snapshot_bytes, b_start, b_end, byte_spans)
+        if byte_spans
+        else snapshot_bytes[b_start:b_end].decode("utf-8", errors="replace")
+    )
+    return cast(str, redact(excerpt, known_secret_values=known_secret_values))
 
 
 def _decode_utf8_for_char_span(span: CanonicalSpan, snapshot_bytes: bytes) -> str:

@@ -14,6 +14,7 @@ from src.core.contracts.redaction import (
     boundary_digest,
     is_credential_key,
     redact,
+    redact_text_span,
     snapshot_digest,
 )
 
@@ -353,3 +354,29 @@ def test_redact_password_only_url_credentials() -> None:
     )
     for safe in untouched:
         assert redact(safe) == safe
+
+
+def test_redact_text_span_masks_bearer_and_url_when_slice_creates_boundary() -> None:
+    token = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+    prefixed_bearer = f"foo{token} tail"
+    assert (
+        redact_text_span(prefixed_bearer, 3, len(prefixed_bearer))
+        == f"{REDACTION_MARKER} tail"
+    )
+
+    prefixed_url = "foo_https://alice:s3cr3t@example.test/data"
+    assert (
+        redact_text_span(prefixed_url, 4, len(prefixed_url))
+        == f"{REDACTION_MARKER}example.test/data"
+    )
+
+    # Full-snapshot masking still protects sliced known secrets without shifting offsets.
+    secret = "example-password"
+    combined = f"foo{token} {secret} end"
+    slice_end = len(f"foo{token} example")
+    assert (
+        redact_text_span(
+            combined, 3, slice_end, known_secret_values=frozenset({secret})
+        )
+        == f"{REDACTION_MARKER} {REDACTION_MARKER}"
+    )
