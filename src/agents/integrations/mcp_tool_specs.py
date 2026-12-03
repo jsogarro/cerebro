@@ -45,7 +45,11 @@ offending field visible.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import os
 import re
+import secrets
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -60,7 +64,11 @@ from pydantic import (
     model_validator,
 )
 
-from src.core.acquisition.doi import is_valid_doi
+from src.core.acquisition.doi import (
+    TITLE_MATCH_THRESHOLD,
+    _title_tokens,
+    is_valid_doi,
+)
 from src.core.acquisition.fetch_tool import (
     SOURCE_FETCH_TOOL,
     SourceFetcher,
@@ -386,6 +394,64 @@ def doi_lookup_key(value: object) -> str | None:
     return ascii_lower_doi(cleaned)
 
 
+_HEX_SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
+_FALLBACK_VERIFICATION_HMAC_KEY: Final[bytes] = secrets.token_bytes(32)
+
+
+def _verification_hmac_key() -> bytes:
+    """Return a deployment-stable HMAC key for opaque Crossref verification digests."""
+    for candidate in (settings.SECRET_KEY, os.environ.get("SECRET_KEY", "")):
+        cleaned = candidate.strip()
+        if len(cleaned) >= 32:
+            return cleaned.encode("utf-8")
+    return _FALLBACK_VERIFICATION_HMAC_KEY
+
+
+def is_valid_verification_digest(value: object) -> bool:
+    """Return True when ``value`` is an unredacted 64-char lowercase hex digest."""
+    return isinstance(value, str) and _HEX_SHA256_RE.match(value) is not None
+
+
+def doi_verification_digest(canonical_doi_key: str) -> str:
+    """Return a keyed opaque digest for an ASCII-folded validated DOI key."""
+    return hmac.new(
+        _verification_hmac_key(),
+        f"crossref-doi-v1:{canonical_doi_key}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def title_token_fingerprints(title: object) -> list[str]:
+    """Return sorted keyed opaque digests for normalized title tokens."""
+    if not isinstance(title, str):
+        return []
+    tokens = _title_tokens(title)
+    if not tokens:
+        return []
+    key = _verification_hmac_key()
+    return sorted(
+        hmac.new(key, f"title-token-v1:{token}".encode(), hashlib.sha256).hexdigest()
+        for token in tokens
+    )
+
+
+def title_fingerprints_match(
+    source_title: str | None, stored_fingerprints: object
+) -> bool:
+    """Return True when source title tokens match stored fingerprints with Jaccard >= 0.8."""
+    if not isinstance(stored_fingerprints, list | tuple) or not stored_fingerprints:
+        return False
+    target: set[str] = set()
+    for item in stored_fingerprints:
+        if not isinstance(item, str) or not is_valid_verification_digest(item):
+            return False
+        target.add(item)
+    source_fps = set(title_token_fingerprints(source_title))
+    if not source_fps or not target:
+        return False
+    return len(source_fps & target) / len(source_fps | target) >= TITLE_MATCH_THRESHOLD
+
+
 def sanitize(sanitizer: ContentSanitizer, value: Any) -> Any:
     """Neutralize instruction-like patterns in every string reachable in ``value``.
 
@@ -529,6 +595,14 @@ def build_specs(
                 requested_key is not None
                 and crossref_key is not None
                 and crossref_key == requested_key
+            )
+            sanitized_record["crossref_doi_digest"] = (
+                doi_verification_digest(crossref_key)
+                if crossref_key is not None
+                else None
+            )
+            sanitized_record["title_fingerprints"] = title_token_fingerprints(
+                raw_record.get("title")
             )
         return {
             "resolved": bool(raw.get("resolved", False)),

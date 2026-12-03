@@ -541,3 +541,107 @@ class TestAKeyIdentifiesOneRequestsContent:
 
         with pytest.raises(IdempotencyConflictError):
             await boundary.invoke(**invoke_kwargs(idempotency_key=SHARED_KEY))
+
+    async def test_distinct_redacted_inputs_do_not_replay_each_other_and_same_input_replays(
+        self, boundary_dependencies: dict[str, Any]
+    ) -> None:
+        """Distinct raw inputs that redact identically must get distinct opaque keys while identical repeats replay."""
+        runs: list[str] = []
+
+        async def counting(args: EchoInput, context: ToolCallContext) -> dict[str, str]:
+            runs.append(args.query)
+            return {"echoed": "ok"}
+
+        boundary = ToolBoundary(**boundary_dependencies)
+        boundary.register(
+            ToolSpec(
+                name="echo",
+                version="1.0.0",
+                sensitivity=SensitivityClass.READ_ONLY,
+                input_model=EchoInput,
+                output_model=EchoOutput,
+                timeout_seconds=5.0,
+                handler=counting,
+            )
+        )
+
+        first = await boundary.invoke(
+            **invoke_kwargs(arguments={"query": "doi:sk-abcdefgh1"})
+        )
+        second = await boundary.invoke(
+            **invoke_kwargs(arguments={"query": "doi:sk-abcdefgh2"})
+        )
+        literal_redacted = await boundary.invoke(
+            **invoke_kwargs(arguments={"query": "doi:[REDACTED]"})
+        )
+        replay_first = await boundary.invoke(
+            **invoke_kwargs(arguments={"query": "doi:sk-abcdefgh1"})
+        )
+        other_scope = await boundary.invoke(
+            **invoke_kwargs(
+                arguments={"query": "doi:sk-abcdefgh1"},
+                worker_scope="worker-b",
+            )
+        )
+        other_attempt = await boundary.invoke(
+            **invoke_kwargs(
+                arguments={"query": "doi:sk-abcdefgh1"},
+                attempt_id="attempt-2",
+            )
+        )
+        other_org = await boundary.invoke(
+            **invoke_kwargs(
+                arguments={"query": "doi:sk-abcdefgh1"},
+                organization_id="org-2",
+            )
+        )
+
+        assert runs == [
+            "doi:sk-abcdefgh1",
+            "doi:sk-abcdefgh2",
+            "doi:[REDACTED]",
+            "doi:sk-abcdefgh1",
+            "doi:sk-abcdefgh1",
+            "doi:sk-abcdefgh1",
+        ]
+        assert first.invocation.idempotency_key != second.invocation.idempotency_key
+        assert (
+            first.invocation.idempotency_key
+            != literal_redacted.invocation.idempotency_key
+        )
+        assert (
+            replay_first.invocation.tool_invocation_id
+            == first.invocation.tool_invocation_id
+        )
+        assert (
+            other_scope.invocation.tool_invocation_id
+            != first.invocation.tool_invocation_id
+        )
+        assert (
+            other_attempt.invocation.tool_invocation_id
+            != first.invocation.tool_invocation_id
+        )
+        assert (
+            other_org.invocation.tool_invocation_id
+            != first.invocation.tool_invocation_id
+        )
+        assert (
+            first.invocation.idempotency_key != other_scope.invocation.idempotency_key
+        )
+        assert (
+            first.invocation.idempotency_key != other_attempt.invocation.idempotency_key
+        )
+        assert first.invocation.idempotency_key != other_org.invocation.idempotency_key
+
+        # Neither raw secret leaks into stored idempotency keys or recorded inputs.
+        for outcome in (
+            first,
+            second,
+            replay_first,
+            other_scope,
+            other_attempt,
+            other_org,
+        ):
+            assert "sk-abcdefgh1" not in outcome.invocation.idempotency_key
+            assert "sk-abcdefgh2" not in outcome.invocation.idempotency_key
+            assert outcome.invocation.input == {"query": "doi:[REDACTED]"}

@@ -57,6 +57,11 @@ inferred.
 """
 
 import asyncio
+import hashlib
+import hmac
+import json
+import os
+import secrets
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -214,6 +219,7 @@ class _AcceptedInput:
     validated_input: BaseModel
     redacted_input: Mapping[str, JsonValue]
     input_sha256: str
+    raw_input_digest: str | None = None
 
 
 @final
@@ -232,6 +238,7 @@ class _RejectedInput:
     redacted_input: Mapping[str, JsonValue]
     input_sha256: str
     reason: str
+    raw_input_digest: str | None = None
 
 
 _PreparedInput = _AcceptedInput | _RejectedInput
@@ -408,9 +415,11 @@ class ToolBoundary:
             run_id=run_id,
             task_id=task_id,
             attempt_id=attempt_id,
+            organization_id=organization_id,
             worker_scope=worker_scope,
             capability_scope=capability_scope,
             input_sha256=prepared.input_sha256,
+            raw_input_digest=prepared.raw_input_digest,
         )
 
         tool_invocation_id = self._id_factory()
@@ -1107,9 +1116,11 @@ class ToolBoundary:
             )
 
         try:
-            redacted = _redact_object(_json_ready(validated), secret_values)
+            raw_payload = _json_ready(validated)
+            redacted = _redact_object(raw_payload, secret_values)
             _ensure_representable(redacted)
             digest = boundary_digest(redacted)
+            raw_input_digest = _raw_input_digest_if_redacted(raw_payload, redacted)
         except (ValidationError, RecursionError) as representation_error:
             return self._reject(
                 arguments=arguments,
@@ -1118,7 +1129,10 @@ class ToolBoundary:
             )
 
         return _AcceptedInput(
-            validated_input=validated, redacted_input=redacted, input_sha256=digest
+            validated_input=validated,
+            redacted_input=redacted,
+            input_sha256=digest,
+            raw_input_digest=raw_input_digest,
         )
 
     def _reject(
@@ -1145,17 +1159,21 @@ class ToolBoundary:
         """
 
         try:
-            redacted = _redact_object(dict(arguments), secret_values)
+            raw_payload = _json_ready(dict(arguments))
+            redacted = _redact_object(raw_payload, secret_values)
             _ensure_representable(redacted)
             digest = boundary_digest(redacted)
+            raw_input_digest = _raw_input_digest_if_redacted(raw_payload, redacted)
         except (ValidationError, RecursionError):
             redacted = _unprocessable_input()
             digest = boundary_digest(redacted)
+            raw_input_digest = None
 
         return _RejectedInput(
             redacted_input=redacted,
             input_sha256=digest,
             reason=_redact_text(str(error), secret_values) or "",
+            raw_input_digest=raw_input_digest,
         )
 
     # ------------------------------------------------------------------
@@ -1379,9 +1397,11 @@ class ToolBoundary:
         run_id: str,
         task_id: str,
         attempt_id: str,
+        organization_id: str | None = None,
         worker_scope: str | None,
         capability_scope: str,
         input_sha256: str,
+        raw_input_digest: str | None = None,
     ) -> str:
         """Derive a key from everything that determines what a call does.
 
@@ -1395,9 +1415,29 @@ class ToolBoundary:
         identical call would replay the first worker's result. It is omitted
         from the digest when absent so keys recorded before it existed still
         match.
+
+        When redaction alters the input, an opaque scope-bound HMAC tag of the
+        raw input prevents distinct inputs that redact identically from
+        replaying each other without leaking secret material.
         """
 
-        scope = {} if worker_scope is None else {"worker_scope": worker_scope}
+        scope: dict[str, JsonValue] = {}
+        if worker_scope is not None:
+            scope["worker_scope"] = worker_scope
+        if raw_input_digest is not None:
+            scope["raw_input_tag"] = _scoped_raw_input_tag(
+                {
+                    "attempt_id": attempt_id,
+                    "capability_scope": capability_scope,
+                    "organization_id": organization_id,
+                    "raw_input_digest": raw_input_digest,
+                    "run_id": run_id,
+                    "task_id": task_id,
+                    "tool_name": spec.name,
+                    "tool_version": spec.version,
+                    "worker_scope": worker_scope,
+                }
+            )
         return boundary_digest(
             {
                 **scope,
@@ -1625,6 +1665,57 @@ def _redact_text(value: str | None, secret_values: frozenset[str]) -> str | None
     if value is None:
         return None
     return cast(str, redact(value, known_secret_values=secret_values))
+
+
+_FALLBACK_IDEMPOTENCY_HMAC_KEY: Final[bytes] = secrets.token_bytes(32)
+
+
+def _idempotency_hmac_key() -> bytes:
+    """Return a deployment-stable HMAC key for opaque raw-input idempotency tags."""
+    configured = os.environ.get("SECRET_KEY", "").strip()
+    if len(configured) >= 32:
+        return configured.encode("utf-8")
+    return _FALLBACK_IDEMPOTENCY_HMAC_KEY
+
+
+def _raw_input_digest_if_redacted(
+    raw_payload: Mapping[str, Any],
+    redacted: Mapping[str, JsonValue],
+) -> str | None:
+    """Return a keyed opaque digest of ``raw_payload`` only when redaction changed it."""
+    if redacted == raw_payload:
+        return None
+    try:
+        canonical = json.dumps(
+            raw_payload,
+            allow_nan=False,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return hmac.new(
+        _idempotency_hmac_key(),
+        f"tool-boundary-raw-input-v1:{canonical}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _scoped_raw_input_tag(scope_payload: Mapping[str, JsonValue]) -> str:
+    """Bind a raw-input digest to the invocation scope so tags are unlinkable across scopes."""
+    canonical = json.dumps(
+        scope_payload,
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return hmac.new(
+        _idempotency_hmac_key(),
+        f"tool-boundary-idempotency-scope-v1:{canonical}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def _uuid4_hex() -> str:

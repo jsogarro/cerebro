@@ -2127,6 +2127,176 @@ class TestLiteratureWorkerFullTextFetch:
         assert search_calls == 2
 
     @pytest.mark.asyncio
+    async def test_literature_cache_key_and_offline_cache_isolate_revision_feedback_and_delegation_brief(
+        self,
+    ) -> None:
+        """Carbon LOW: literature cache key includes revision_feedback and delegation_brief on cacheable path."""
+        from src.agents.delegation_contract import (
+            DELEGATION_BRIEF_CONTEXT_KEY,
+            DelegationContract,
+        )
+        from src.agents.llm_worker_base import REVISION_FEEDBACK_CONTEXT_KEY
+
+        cache_store: dict[str, str] = {}
+
+        class _InMemoryCache:
+            async def get(self, key: str) -> str | None:
+                return cache_store.get(key)
+
+            async def setex(self, key: str, _ttl: int, value: str) -> None:
+                cache_store[key] = value
+
+        brief_a = DelegationContract(
+            objective="Focus on empirical evaluations.",
+            output_format="JSON",
+            tool_guidance="No external tools.",
+            task_boundaries="Summarize retrieved sources only.",
+        )
+        brief_b = DelegationContract(
+            objective="Focus on theoretical guarantees.",
+            output_format="JSON",
+            tool_guidance="No external tools.",
+            task_boundaries="Summarize retrieved sources only.",
+        )
+
+        def _make_task(extra_ctx: dict[str, Any]) -> AgentTask:
+            return AgentTask(
+                id="lit-rev-1",
+                agent_type="literature_review",
+                input_data={"query": "distributed consensus"},
+                context={"task_id": "ctx-lit-1", **extra_ctx},
+            )
+
+        task_round1 = _make_task({})
+        task_rev1 = _make_task(
+            {REVISION_FEEDBACK_CONTEXT_KEY: "\nAddress missing latency comparison."}
+        )
+        task_rev2 = _make_task(
+            {REVISION_FEEDBACK_CONTEXT_KEY: "\nClarify fault-tolerance bounds."}
+        )
+        task_brief_a = _make_task({DELEGATION_BRIEF_CONTEXT_KEY: brief_a})
+        task_brief_b = _make_task({DELEGATION_BRIEF_CONTEXT_KEY: brief_b})
+        task_both = _make_task(
+            {
+                REVISION_FEEDBACK_CONTEXT_KEY: "\nAddress missing latency comparison.",
+                DELEGATION_BRIEF_CONTEXT_KEY: brief_a,
+            }
+        )
+
+        agent = LiteratureReviewAgent(cache_client=_InMemoryCache())
+        keys = [
+            agent._generate_cache_key(t)
+            for t in (
+                task_round1,
+                task_rev1,
+                task_rev2,
+                task_brief_a,
+                task_brief_b,
+                task_both,
+            )
+        ]
+        assert len(set(keys)) == len(keys)
+
+        analysis_calls: list[str | None] = []
+
+        async def _stub_search(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "success": True,
+                "data_source": "mcp_tools",
+                "sources": [_make_source(1, url="https://example.org/non-arxiv")],
+                "total_found": 1,
+                "databases_searched": ["arxiv"],
+                "search_strategy": "Stub",
+            }
+
+        async def _stub_analysis(
+            _input_data: dict[str, Any],
+            _sources: dict[str, Any],
+            task: AgentTask,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            fb = task.context.get(REVISION_FEEDBACK_CONTEXT_KEY)
+            analysis_calls.append(fb if isinstance(fb, str) else None)
+            return {
+                "key_findings": [f"Finding for {fb or 'round1'}"],
+                "research_gaps": ["Gap"],
+                "methodologies_used": ["Method"],
+                "quality_assessment": "Solid",
+            }
+
+        agent._search_academic_sources = _stub_search  # type: ignore[method-assign]
+        agent._analyze_literature_with_gemini = _stub_analysis  # type: ignore[method-assign]
+
+        r1 = await agent.execute(task_round1)
+        r2 = await agent.execute(task_rev1)
+        r3 = await agent.execute(task_rev2)
+        r4 = await agent.execute(task_brief_a)
+        r5 = await agent.execute(task_brief_b)
+
+        assert r1.output["key_findings"] == ["Finding for round1"]
+        assert r2.output["key_findings"] == [
+            "Finding for \nAddress missing latency comparison."
+        ]
+        assert r3.output["key_findings"] == [
+            "Finding for \nClarify fault-tolerance bounds."
+        ]
+        assert r4.status == "success"
+        assert r5.status == "success"
+        assert len(analysis_calls) == 5
+        assert len(cache_store) == 5
+
+        # Identical repeat hits cache without re-running analysis.
+        r2_repeat = await agent.execute(task_rev1)
+        assert r2_repeat.output["key_findings"] == r2.output["key_findings"]
+        assert len(analysis_calls) == 5
+
+    @pytest.mark.asyncio
+    async def test_mcp_search_distinct_redacted_queries_do_not_replay_within_attempt(
+        self,
+    ) -> None:
+        """Distinct MCP tool inputs redacting identically never replay each other within one attempt."""
+        from src.agents.integrations.mcp_tool_specs import ResearchToolSet
+        from src.agents.tools.mediation import InMemoryToolAuditStore
+
+        seen_queries: list[str] = []
+
+        class _SearchStub:
+            async def execute(self, **kwargs: Any) -> dict[str, Any]:
+                query = str(kwargs["query"])
+                seen_queries.append(query)
+                return {
+                    "success": True,
+                    "results": [
+                        {
+                            "title": f"Result {len(seen_queries)}",
+                            "abstract": "Abstract text.",
+                            "authors": ["Ada"],
+                            "year": 2024,
+                            "url": f"https://example.org/p-{len(seen_queries)}",
+                        }
+                    ],
+                }
+
+        audit_store = InMemoryToolAuditStore()
+        integration = MCPIntegration(
+            mcp_client=ResearchToolSet(academic_search=_SearchStub()),
+            enable_fallback=False,
+            identity=ToolCallIdentity("run-q-1", "task-q-1", "att-q-1", None),
+            audit_store=audit_store,
+        )
+
+        first = await integration.search_academic_sources("query sk-abcdefgh1")
+        second = await integration.search_academic_sources("query sk-abcdefgh2")
+        replay_first = await integration.search_academic_sources("query sk-abcdefgh1")
+
+        assert seen_queries == ["query sk-abcdefgh1", "query sk-abcdefgh2"]
+        assert first["sources"][0]["title"] == "Result 1"
+        assert second["sources"][0]["title"] == "Result 2"
+        assert replay_first["sources"][0]["title"] == "Result 1"
+        assert first["tool_invocation_id"] != second["tool_invocation_id"]
+        assert replay_first["tool_invocation_id"] == first["tool_invocation_id"]
+
+    @pytest.mark.asyncio
     async def test_literature_bound_integration_preserves_scope_and_rejects_conflicts(
         self, tmp_path: Path
     ) -> None:
