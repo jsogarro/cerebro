@@ -187,6 +187,46 @@ class SessionToolAuditStore:
             row = result.scalars().first()
             return None if row is None else self._to_contract(row)
 
+    async def find_non_denied_invocation(
+        self,
+        *,
+        run_id: str,
+        attempt_id: str,
+        organization_id: str | None,
+        idempotency_key: str,
+    ) -> ToolInvocation | None:
+        """Atomically find a pending or replayable terminal row without mutating leases."""
+
+        normalized_organization_id = _normalize_durable_context(
+            run_id=run_id,
+            task_id=None,
+            attempt_id=attempt_id,
+            organization_id=organization_id,
+        )
+        async with tenant_session(
+            self.session_factory, normalized_organization_id
+        ) as session:
+            query = select(AgentToolInvocation).where(
+                AgentToolInvocation.run_id == run_id,
+                AgentToolInvocation.attempt_id == attempt_id,
+                AgentToolInvocation.idempotency_key == idempotency_key,
+                AgentToolInvocation.status.in_(
+                    (*_PENDING_STATUSES, *_REPLAYABLE_TERMINAL_STATUSES)
+                ),
+            )
+            query = scope_to_organization(
+                query,
+                AgentToolInvocation.organization_id,
+                normalized_organization_id,
+            )
+            query = query.order_by(
+                AgentToolInvocation.requested_at.desc(),
+                AgentToolInvocation.created_at.desc(),
+            ).limit(1)
+            result = await session.execute(query)
+            row = result.scalars().first()
+            return None if row is None else self._to_contract(row)
+
     async def reconcile_pending_invocation(
         self,
         *,

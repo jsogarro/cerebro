@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -995,18 +995,35 @@ async def test_replay_scope_tag_enforces_worker_scope_digest_agreement_and_legac
     assert runs == ["doi:sk-abcdefgh1", "plain-pg", "doi:[REDACTED]"]
 
 
+def _alembic_subprocess_env(
+    sync_db_url: str, *, base_env: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Pin both DATABASE_URL and MIGRATION_DATABASE_URL to the disposable fixture database."""
+    import os
+
+    env = dict(os.environ if base_env is None else base_env)
+    env["DATABASE_URL"] = sync_db_url
+    env["MIGRATION_DATABASE_URL"] = sync_db_url
+    return env
+
+
 @pytest.mark.asyncio
 async def test_replay_scope_tag_alembic_upgrade_and_downgrade_postgres(
     postgres_container: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Real PostgreSQL Alembic upgrade/downgrade for b2c3d4e5f6a7 adds and drops nullable replay_scope_tag cleanly."""
-    import os
+    """Real PostgreSQL Alembic upgrade/downgrade for b2c3d4e5f6a7 adds and drops nullable replay_scope_tag cleanly even when a conflicting MIGRATION_DATABASE_URL is inherited."""
     import subprocess
     import sys
     from pathlib import Path
 
     from sqlalchemy import text
     from sqlalchemy.ext.asyncio import create_async_engine
+
+    monkeypatch.setenv(
+        "MIGRATION_DATABASE_URL",
+        "postgresql://wrong:wrong@127.0.0.1:1/should_not_be_targeted",
+    )
 
     repo_root = Path(__file__).resolve().parents[2]
     alembic_bin = Path(sys.executable).parent / "alembic"
@@ -1024,7 +1041,9 @@ async def test_replay_scope_tag_alembic_upgrade_and_downgrade_postgres(
         async with admin_engine.connect() as conn:
             await conn.execute(text(f'CREATE DATABASE "{db_name}"'))
 
-        env = {**os.environ, "DATABASE_URL": sync_db_url}
+        env = _alembic_subprocess_env(sync_db_url)
+        assert env["DATABASE_URL"] == sync_db_url
+        assert env["MIGRATION_DATABASE_URL"] == sync_db_url
         up_parent = subprocess.run(
             [str(alembic_bin), "upgrade", "a1f4c8e2d9b7"],
             cwd=repo_root,
@@ -1059,6 +1078,10 @@ async def test_replay_scope_tag_alembic_upgrade_and_downgrade_postgres(
                     )
                 ).one()
                 assert col_row == ("YES", 128)
+                version_after_up = (
+                    await conn.execute(text("SELECT version_num FROM alembic_version"))
+                ).scalar_one()
+                assert version_after_up == "b2c3d4e5f6a7"
         finally:
             await engine.dispose()
 
@@ -1085,6 +1108,10 @@ async def test_replay_scope_tag_alembic_upgrade_and_downgrade_postgres(
                     )
                 ).all()
                 assert remaining == []
+                version_after_down = (
+                    await conn.execute(text("SELECT version_num FROM alembic_version"))
+                ).scalar_one()
+                assert version_after_down == "a1f4c8e2d9b7"
         finally:
             await engine2.dispose()
     finally:
@@ -1093,3 +1120,240 @@ async def test_replay_scope_tag_alembic_upgrade_and_downgrade_postgres(
                 text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
             )
         await admin_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_replay_safety_atomic_legacy_empty_key_null_tag_and_pinned_hmac_postgres(
+    store: SessionToolAuditStore,
+    session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real PostgreSQL coverage of atomic legacy lookup without lease mutation, empty-string key normalization, historical plain NULL-tag worker isolation, and pinned replay HMAC across SECRET_KEY rotation."""
+    from src.core.contracts.capabilities import CapabilityRequest, decide_capability
+    from src.core.contracts.redaction import boundary_digest
+    from src.core.tools.audit import AtomicInvocationLookupStore
+    from src.core.tools.errors import IdempotencyConflictError, ToolBoundaryError
+    from src.repositories.tool_invocation_repository import ToolInvocationRepository
+
+    assert isinstance(store, AtomicInvocationLookupStore)
+
+    runs: list[str] = []
+
+    async def counting_search(
+        args: SearchInput, context: ToolCallContext
+    ) -> dict[str, Any]:
+        runs.append(args.query)
+        return {"hits": 1}
+
+    secret_v1 = "a" * 31 + " "
+    secret_v2 = "b" * 32
+    monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", raising=False)
+    monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
+    monkeypatch.setenv("SECRET_KEY", secret_v1)
+
+    boundary = _boundary(store, handler=counting_search)
+
+    def _allow_for(payload: dict[str, Any]) -> Any:
+        return decide_capability(
+            request=CapabilityRequest(
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                attempt_id=ATTEMPT_ID,
+                tool_name=TOOL,
+                tool_version=VERSION,
+                capability_scope=SCOPE,
+                sensitivity=SensitivityClass.READ_ONLY,
+                input_trust=TrustClassification.USER_SUPPLIED,
+                input_sha256=boundary_digest(payload),
+                requested_at=NOW,
+            ),
+            grants=_grants(),
+            now=NOW,
+        )
+
+    # 1. Seed expired legacy redacted pending row + historical plain NULL-tag explicit & derived rows.
+    redacted_payload: dict[str, Any] = {"query": "doi:[REDACTED]"}
+    legacy_expired_key = boundary_digest(
+        {
+            "worker_scope": "w-pg-empty",
+            "tool_name": TOOL,
+            "tool_version": VERSION,
+            "run_id": RUN_ID,
+            "task_id": TASK_ID,
+            "attempt_id": ATTEMPT_ID,
+            "capability_scope": SCOPE,
+            "input_sha256": boundary_digest(redacted_payload),
+        }
+    )
+    plain_payload: dict[str, Any] = {"query": "pg-hist-plain"}
+    plain_derived_a = boundary_digest(
+        {
+            "worker_scope": "pg-worker-a",
+            "tool_name": TOOL,
+            "tool_version": VERSION,
+            "run_id": RUN_ID,
+            "task_id": TASK_ID,
+            "attempt_id": ATTEMPT_ID,
+            "capability_scope": SCOPE,
+            "input_sha256": boundary_digest(plain_payload),
+        }
+    )
+    async with session_factory() as session:
+        repo = ToolInvocationRepository(session)
+        await repo.create_tool_invocation(
+            ToolInvocation(
+                tool_invocation_id="pg-legacy-expired-req",
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                attempt_id=ATTEMPT_ID,
+                tool_name=TOOL,
+                tool_version=VERSION,
+                status=ToolInvocationStatus.REQUESTED,
+                capability_scope=SCOPE,
+                idempotency_key=legacy_expired_key,
+                input=redacted_payload,
+                input_trust=TrustClassification.USER_SUPPLIED,
+                requested_at=NOW - timedelta(minutes=10),
+                lease_owner_id="pg-legacy-owner",
+                lease_expires_at=NOW - timedelta(minutes=5),
+            ),
+            organization_id=ORG_ID,
+            capability_decision=_allow_for(redacted_payload),
+        )
+        await repo.create_tool_invocation(
+            ToolInvocation(
+                tool_invocation_id="pg-hist-plain-explicit",
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                attempt_id=ATTEMPT_ID,
+                tool_name=TOOL,
+                tool_version=VERSION,
+                status=ToolInvocationStatus.SUCCEEDED,
+                capability_scope=SCOPE,
+                idempotency_key="pg-hist-explicit-key",
+                input=plain_payload,
+                input_trust=TrustClassification.USER_SUPPLIED,
+                output={"hits": 7},
+                output_trust=TrustClassification.USER_SUPPLIED,
+                requested_at=NOW,
+                completed_at=NOW,
+                replay_scope_tag=None,
+            ),
+            organization_id=ORG_ID,
+            capability_decision=_allow_for(plain_payload),
+        )
+        await repo.create_tool_invocation(
+            ToolInvocation(
+                tool_invocation_id="pg-hist-plain-derived",
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                attempt_id=ATTEMPT_ID,
+                tool_name=TOOL,
+                tool_version=VERSION,
+                status=ToolInvocationStatus.SUCCEEDED,
+                capability_scope=SCOPE,
+                idempotency_key=plain_derived_a,
+                input=plain_payload,
+                input_trust=TrustClassification.USER_SUPPLIED,
+                output={"hits": 9},
+                output_trust=TrustClassification.USER_SUPPLIED,
+                requested_at=NOW,
+                completed_at=NOW,
+                replay_scope_tag=None,
+            ),
+            organization_id=ORG_ID,
+            capability_decision=_allow_for(plain_payload),
+        )
+        await session.commit()
+
+    # Empty key must detect legacy expired pending redacted row without mutating its lease.
+    with pytest.raises(IdempotencyConflictError):
+        await boundary.invoke(
+            **_call_kwargs(
+                grants=_grants(),
+                idempotency_key="",
+                worker_scope="w-pg-empty",
+                arguments={"query": "doi:sk-doiA11111"},
+            )
+        )
+    async with session_factory() as session:
+        legacy_row = (
+            await session.execute(
+                select(AgentToolInvocation).where(
+                    AgentToolInvocation.tool_invocation_id == "pg-legacy-expired-req"
+                )
+            )
+        ).scalar_one()
+    assert legacy_row.status == ToolInvocationStatus.REQUESTED.value
+    assert legacy_row.lease_owner_id == "pg-legacy-owner"
+
+    # Historical plain NULL-tag explicit replay fails closed across workers while proven derived key replays.
+    with pytest.raises(IdempotencyConflictError):
+        await boundary.invoke(
+            **_call_kwargs(
+                grants=_grants(),
+                idempotency_key="pg-hist-explicit-key",
+                worker_scope="pg-worker-b",
+                arguments=plain_payload,
+            )
+        )
+    with pytest.raises(IdempotencyConflictError):
+        await boundary.invoke(
+            **_call_kwargs(
+                grants=_grants(),
+                idempotency_key=plain_derived_a,
+                worker_scope="pg-worker-b",
+                arguments=plain_payload,
+            )
+        )
+    replayed_plain = await boundary.invoke(
+        **_call_kwargs(
+            grants=_grants(),
+            worker_scope="pg-worker-a",
+            arguments=plain_payload,
+        )
+    )
+    assert replayed_plain.succeeded
+    assert replayed_plain.invocation.tool_invocation_id == "pg-hist-plain-derived"
+
+    # Pinned replay HMAC secret survives SECRET_KEY rotation without conflating distinct redacted DOIs.
+    doi_a = {"query": "doi:sk-doiA11111"}
+    doi_b = {"query": "doi:sk-doiB22222"}
+
+    first_a = await boundary.invoke(
+        **_call_kwargs(grants=_grants(), worker_scope="w-pg-rot", arguments=doi_a)
+    )
+    assert first_a.succeeded
+
+    monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", secret_v1)
+    monkeypatch.setenv("SECRET_KEY", secret_v2)
+
+    first_b = await boundary.invoke(
+        **_call_kwargs(grants=_grants(), worker_scope="w-pg-rot", arguments=doi_b)
+    )
+    assert first_b.succeeded
+    assert (
+        first_b.invocation.tool_invocation_id != first_a.invocation.tool_invocation_id
+    )
+
+    replay_a = await boundary.invoke(
+        **_call_kwargs(grants=_grants(), worker_scope="w-pg-rot", arguments=doi_a)
+    )
+    assert replay_a.succeeded
+    assert (
+        replay_a.invocation.tool_invocation_id == first_a.invocation.tool_invocation_id
+    )
+    assert runs == ["doi:sk-doiA11111", "doi:sk-doiB22222"]
+
+    # Durable mode without any valid replay secret fails closed.
+    import src.core.config as config_mod
+
+    monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", raising=False)
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    monkeypatch.setattr(config_mod.settings, "SECRET_KEY", "short")
+    monkeypatch.setattr(config_mod.settings, "TOOL_BOUNDARY_REPLAY_HMAC_KEY", None)
+    with pytest.raises(ToolBoundaryError):
+        await boundary.invoke(
+            **_call_kwargs(grants=_grants(), worker_scope="w-pg-nodur", arguments=doi_a)
+        )
+    assert runs == ["doi:sk-doiA11111", "doi:sk-doiB22222"]

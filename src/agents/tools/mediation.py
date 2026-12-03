@@ -507,6 +507,27 @@ class InMemoryToolAuditStore:
                 return recorded
         return None
 
+    async def find_non_denied_invocation(
+        self,
+        *,
+        run_id: str,
+        attempt_id: str,
+        organization_id: str | None,
+        idempotency_key: str,
+    ) -> ToolInvocation | None:
+        """Atomically return a pending or replayable terminal invocation."""
+        for recorded in reversed(self.invocations):
+            if (
+                recorded.run_id == run_id
+                and recorded.attempt_id == attempt_id
+                and recorded.idempotency_key == idempotency_key
+                and recorded.status in _REPLAYABLE_TERMINAL_STATUSES | _PENDING_STATUSES
+                and self._organization_by_invocation.get(recorded.tool_invocation_id)
+                == _organization_key(organization_id)
+            ):
+                return recorded
+        return None
+
     async def persist(
         self,
         *,

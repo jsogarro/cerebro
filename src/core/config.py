@@ -32,6 +32,12 @@ class Settings(BaseSettings):
 
     # API Configuration
     SECRET_KEY: str = "MUST_SET_IN_ENV"  # Must be set via environment variable
+    # Dedicated HMAC key for durable tool-boundary replay tags/keys.
+    # Unset defaults to exact SECRET_KEY bytes; pin before rotating SECRET_KEY.
+    TOOL_BOUNDARY_REPLAY_HMAC_KEY: str | None = None
+    # Optional prior replay HMAC keys (JSON array of >=32-char strings) kept
+    # during key rotation so retryable in-flight/completed rows still verify.
+    TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS: list[str] = Field(default_factory=list)
 
     # CORS
     CORS_ORIGINS: list[str] = ["http://localhost:3000", "http://localhost:8000"]
@@ -373,6 +379,58 @@ class Settings(BaseSettings):
             )
 
         return v
+
+    @field_validator("TOOL_BOUNDARY_REPLAY_HMAC_KEY")
+    @classmethod
+    def validate_tool_boundary_replay_hmac_key(cls, v: str | None) -> str | None:
+        """Preserve exact replay HMAC key bytes and require at least 32 characters when set."""
+        if v is None or v == "":
+            return None
+        if len(v) < 32:
+            raise ValueError(
+                "TOOL_BOUNDARY_REPLAY_HMAC_KEY must be at least 32 characters. "
+                f"Current length: {len(v)}"
+            )
+        return v
+
+    @field_validator("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", mode="before")
+    @classmethod
+    def validate_tool_boundary_replay_hmac_previous_keys(cls, v: Any) -> list[str]:
+        """Parse and validate prior replay HMAC keys without stripping key bytes."""
+        import json
+
+        if v is None or v == "":
+            return []
+        if isinstance(v, str):
+            try:
+                parsed = json.loads(v)
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS must be a JSON array of strings"
+                ) from error
+            if not isinstance(parsed, list):
+                raise TypeError(
+                    "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS must be a JSON array of strings"
+                )
+            v = parsed
+        if not isinstance(v, list):
+            raise TypeError(
+                "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS must be a list of strings"
+            )
+        validated: list[str] = []
+        for entry in v:
+            if not isinstance(entry, str):
+                raise TypeError(
+                    "Each entry in TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS "
+                    "must be a string"
+                )
+            if len(entry) < 32:
+                raise ValueError(
+                    "Each entry in TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS "
+                    "must be at least 32 characters"
+                )
+            validated.append(entry)
+        return validated
 
     @field_validator("DATABASE_URL")
     @classmethod

@@ -2770,7 +2770,50 @@ class TestAKeyIdentifiesOneRequestsContent:
 
         config = Config(str(repo_root / "alembic.ini"))
         script = ScriptDirectory.from_config(config)
-        assert script.get_heads() == ["b2c3d4e5f6a7"]
+        _assert_revision_in_head_ancestry(
+            script, revision="b2c3d4e5f6a7", expected_parent="a1f4c8e2d9b7"
+        )
+
+        # Ancestry check must still pass when a valid successor migration extends b2c3d4e5f6a7.
+        successor_dir = tmp_path / "alembic_successor"
+        versions_dir = successor_dir / "versions"
+        versions_dir.mkdir(parents=True)
+        (versions_dir / "a1f4c8e2d9b7_parent.py").write_text(
+            'revision = "a1f4c8e2d9b7"\ndown_revision = None\n'
+            "def upgrade(): pass\ndef downgrade(): pass\n",
+            encoding="utf-8",
+        )
+        (versions_dir / "b2c3d4e5f6a7_replay.py").write_text(
+            'revision = "b2c3d4e5f6a7"\ndown_revision = "a1f4c8e2d9b7"\n'
+            "def upgrade(): pass\ndef downgrade(): pass\n",
+            encoding="utf-8",
+        )
+        (versions_dir / "f9e8d7c6b5a4_successor.py").write_text(
+            'revision = "f9e8d7c6b5a4"\ndown_revision = "b2c3d4e5f6a7"\n'
+            "def upgrade(): pass\ndef downgrade(): pass\n",
+            encoding="utf-8",
+        )
+        succ_cfg = Config()
+        succ_cfg.set_main_option("script_location", str(successor_dir))
+        succ_script = ScriptDirectory.from_config(succ_cfg)
+        assert succ_script.get_heads() == ["f9e8d7c6b5a4"]
+        _assert_revision_in_head_ancestry(
+            succ_script, revision="b2c3d4e5f6a7", expected_parent="a1f4c8e2d9b7"
+        )
+
+        # Detached / non-ancestor revision must be rejected.
+        (versions_dir / "deadbeef0001_detached.py").write_text(
+            'revision = "deadbeef0001"\ndown_revision = "a1f4c8e2d9b7"\n'
+            "def upgrade(): pass\ndef downgrade(): pass\n",
+            encoding="utf-8",
+        )
+        branched_script = ScriptDirectory.from_config(succ_cfg)
+        with pytest.raises(AssertionError, match="not in ancestry"):
+            _assert_revision_in_head_ancestry(
+                branched_script,
+                revision="b2c3d4e5f6a7",
+                expected_parent="a1f4c8e2d9b7",
+            )
 
         engine = create_engine(f"sqlite:///{tmp_path / 'replay_mig.db'}")
         try:
@@ -2814,3 +2857,1060 @@ class TestAKeyIdentifiesOneRequestsContent:
             assert "replay_scope_tag" not in cols_after
         finally:
             engine.dispose()
+
+    async def test_legacy_derived_key_lookup_is_atomic_across_pending_to_terminal_transition_without_lease_mutation(
+        self, tmp_path: Any
+    ) -> None:
+        """Legacy redacted derived-key lookup must read pending and replayable terminal statuses atomically without mutating leases or racing a finishing invocation."""
+        import uuid
+        from datetime import timedelta
+
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.core.contracts.capabilities import CapabilityRequest, decide_capability
+        from src.core.contracts.provenance import ToolInvocation, ToolInvocationStatus
+        from src.core.contracts.redaction import boundary_digest
+        from src.core.contracts.trust import TrustClassification
+        from src.core.tools.audit import (
+            AtomicInvocationLookupStore,
+            NullEventPublisher,
+        )
+        from src.core.tools.secrets import NullSecretProvider
+        from src.models.db.base import Base
+        from src.models.db.run_event import AgentRunEvent
+        from src.models.db.tool_invocation import AgentToolInvocation
+        from src.repositories.capability_repository import CapabilityRepository
+        from src.repositories.tenant_scope import MissingOrganizationContextError
+        from src.repositories.tool_invocation_repository import ToolInvocationRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
+
+        from .conftest import NOW, SCOPE, TASK_ID
+
+        org_id = uuid.UUID("00000000-0000-0000-0000-000000000995")
+        other_org_id = uuid.UUID("00000000-0000-0000-0000-000000000996")
+        grant = make_grant()
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'atomic_legacy_lookup.db'}"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                )
+                await CapabilityRepository(session).create_grant(
+                    grant, organization_id=org_id
+                )
+                await session.commit()
+
+            store = SessionToolAuditStore(session_factory, clock=lambda: NOW)
+            assert isinstance(store, AtomicInvocationLookupStore)
+
+            redacted_payload: dict[str, Any] = {"query": "doi:[REDACTED]"}
+
+            def _origin_main_key(worker_scope: str | None) -> str:
+                scope_map: dict[str, Any] = {}
+                if worker_scope is not None:
+                    scope_map["worker_scope"] = worker_scope
+                return boundary_digest(
+                    {
+                        **scope_map,
+                        "tool_name": "echo",
+                        "tool_version": "1.0.0",
+                        "run_id": RUN_ID,
+                        "task_id": TASK_ID,
+                        "attempt_id": ATTEMPT_ID,
+                        "capability_scope": SCOPE,
+                        "input_sha256": boundary_digest(redacted_payload),
+                    }
+                )
+
+            def _allow_for(payload: dict[str, Any]) -> Any:
+                return decide_capability(
+                    request=CapabilityRequest(
+                        run_id=RUN_ID,
+                        task_id=TASK_ID,
+                        attempt_id=ATTEMPT_ID,
+                        tool_name="echo",
+                        tool_version="1.0.0",
+                        capability_scope=SCOPE,
+                        sensitivity=SensitivityClass.READ_ONLY,
+                        input_trust=TrustClassification.USER_SUPPLIED,
+                        input_sha256=boundary_digest(payload),
+                        requested_at=NOW,
+                    ),
+                    grants=[grant],
+                    now=NOW,
+                )
+
+            # Seed an expired pending legacy row (must be detected without lease mutation)
+            # and a DENIED row at another key (must be ignored).
+            expired_legacy_key = _origin_main_key("w-expired-legacy")
+            denied_legacy_key = _origin_main_key("w-denied-legacy")
+            async with session_factory() as session:
+                repo = ToolInvocationRepository(session)
+                await repo.create_tool_invocation(
+                    ToolInvocation(
+                        tool_invocation_id="legacy-expired-req",
+                        run_id=RUN_ID,
+                        task_id=TASK_ID,
+                        attempt_id=ATTEMPT_ID,
+                        tool_name="echo",
+                        tool_version="1.0.0",
+                        status=ToolInvocationStatus.REQUESTED,
+                        capability_scope=SCOPE,
+                        idempotency_key=expired_legacy_key,
+                        input=redacted_payload,
+                        input_trust=TrustClassification.USER_SUPPLIED,
+                        requested_at=NOW - timedelta(minutes=10),
+                        lease_owner_id="legacy-owner-1",
+                        lease_expires_at=NOW - timedelta(minutes=5),
+                    ),
+                    organization_id=org_id,
+                    capability_decision=_allow_for(redacted_payload),
+                )
+                await repo.create_tool_invocation(
+                    ToolInvocation(
+                        tool_invocation_id="legacy-denied-only",
+                        run_id=RUN_ID,
+                        task_id=TASK_ID,
+                        attempt_id=ATTEMPT_ID,
+                        tool_name="echo",
+                        tool_version="1.0.0",
+                        status=ToolInvocationStatus.DENIED,
+                        capability_scope=SCOPE,
+                        idempotency_key=denied_legacy_key,
+                        input=redacted_payload,
+                        input_trust=TrustClassification.USER_SUPPLIED,
+                        error_code="capability_denied",
+                        requested_at=NOW,
+                        completed_at=NOW,
+                    ),
+                    organization_id=org_id,
+                    capability_decision=_allow_for(redacted_payload),
+                )
+                await session.commit()
+
+            # 1. Atomic lookup enforces tenant scope, excludes DENIED, and does NOT mutate expired leases.
+            found = await store.find_non_denied_invocation(
+                run_id=RUN_ID,
+                attempt_id=ATTEMPT_ID,
+                organization_id=str(org_id),
+                idempotency_key=expired_legacy_key,
+            )
+            assert found is not None
+            assert found.tool_invocation_id == "legacy-expired-req"
+            assert found.status is ToolInvocationStatus.REQUESTED
+
+            assert (
+                await store.find_non_denied_invocation(
+                    run_id=RUN_ID,
+                    attempt_id=ATTEMPT_ID,
+                    organization_id=str(other_org_id),
+                    idempotency_key=expired_legacy_key,
+                )
+                is None
+            )
+            assert (
+                await store.find_non_denied_invocation(
+                    run_id=RUN_ID,
+                    attempt_id=ATTEMPT_ID,
+                    organization_id=str(org_id),
+                    idempotency_key=denied_legacy_key,
+                )
+                is None
+            )
+            with pytest.raises(MissingOrganizationContextError):
+                await store.find_non_denied_invocation(
+                    run_id=RUN_ID,
+                    attempt_id=ATTEMPT_ID,
+                    organization_id=None,
+                    idempotency_key=expired_legacy_key,
+                )
+
+            async with session_factory() as session:
+                row = (
+                    await session.execute(
+                        select(AgentToolInvocation).where(
+                            AgentToolInvocation.tool_invocation_id
+                            == "legacy-expired-req"
+                        )
+                    )
+                ).scalar_one()
+                events = (
+                    (
+                        await session.execute(
+                            select(AgentRunEvent).where(
+                                AgentRunEvent.aggregate_id == "legacy-expired-req"
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            assert row.status == ToolInvocationStatus.REQUESTED.value
+            assert row.lease_owner_id == "legacy-owner-1"
+            assert events == []
+
+            # 2. Simulate the pending->terminal race: a store wrapper that finishes the legacy row
+            # between separate find_invocation and find_pending_invocation calls.
+            # With atomic find_non_denied_invocation, ToolBoundary never splits the read.
+            race_key = _origin_main_key("w-race")
+            async with session_factory() as session:
+                await ToolInvocationRepository(session).create_tool_invocation(
+                    ToolInvocation(
+                        tool_invocation_id="legacy-race-inv",
+                        run_id=RUN_ID,
+                        task_id=TASK_ID,
+                        attempt_id=ATTEMPT_ID,
+                        tool_name="echo",
+                        tool_version="1.0.0",
+                        status=ToolInvocationStatus.REQUESTED,
+                        capability_scope=SCOPE,
+                        idempotency_key=race_key,
+                        input=redacted_payload,
+                        input_trust=TrustClassification.USER_SUPPLIED,
+                        requested_at=NOW,
+                        lease_owner_id="legacy-race-owner",
+                        lease_expires_at=NOW + timedelta(seconds=60),
+                    ),
+                    organization_id=org_id,
+                    capability_decision=_allow_for(redacted_payload),
+                )
+                await session.commit()
+
+            runs: list[str] = []
+
+            async def counting(
+                args: EchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                runs.append(args.query)
+                return {"echoed": args.query}
+
+            observing_store = _AtomicObservingStore(store)
+            boundary = ToolBoundary(
+                secret_provider=NullSecretProvider(),
+                audit_store=observing_store,
+                event_publisher=NullEventPublisher(),
+                clock=lambda: NOW,
+            )
+            boundary.register(
+                ToolSpec(
+                    name="echo",
+                    version="1.0.0",
+                    sensitivity=SensitivityClass.READ_ONLY,
+                    input_model=EchoInput,
+                    output_model=EchoOutput,
+                    timeout_seconds=5.0,
+                    handler=counting,
+                )
+            )
+            with pytest.raises(IdempotencyConflictError):
+                await boundary.invoke(
+                    **invoke_kwargs(
+                        run_id=RUN_ID,
+                        task_id=TASK_ID,
+                        attempt_id=ATTEMPT_ID,
+                        organization_id=str(org_id),
+                        grants=[grant],
+                        worker_scope="w-race",
+                        arguments={"query": "doi:sk-abcdefgh1"},
+                    )
+                )
+            assert observing_store.atomic_calls == [race_key]
+            assert observing_store.legacy_split_calls == []
+            assert runs == []
+
+            # 3. Even on a non-atomic PendingToolAuditStore-only adapter where a legacy REQUESTED row
+            # transitions to SUCCEEDED immediately after the first lookup, checking pending before
+            # terminal prevents the finishing row from slipping through both queries.
+            non_atomic_boundary = ToolBoundary(
+                secret_provider=NullSecretProvider(),
+                audit_store=_RacingNonAtomicStore(
+                    key=race_key,
+                    redacted_payload=redacted_payload,
+                    now=NOW,
+                    scope=SCOPE,
+                    task_id=TASK_ID,
+                ),
+                event_publisher=NullEventPublisher(),
+                clock=lambda: NOW,
+            )
+            non_atomic_boundary.register(
+                ToolSpec(
+                    name="echo",
+                    version="1.0.0",
+                    sensitivity=SensitivityClass.READ_ONLY,
+                    input_model=EchoInput,
+                    output_model=EchoOutput,
+                    timeout_seconds=5.0,
+                    handler=counting,
+                )
+            )
+            with pytest.raises(IdempotencyConflictError):
+                await non_atomic_boundary.invoke(
+                    **invoke_kwargs(
+                        run_id=RUN_ID,
+                        task_id=TASK_ID,
+                        attempt_id=ATTEMPT_ID,
+                        organization_id=str(org_id),
+                        grants=[grant],
+                        worker_scope="w-race",
+                        arguments={"query": "doi:sk-abcdefgh1"},
+                    )
+                )
+            assert runs == []
+        finally:
+            await engine.dispose()
+
+    async def test_historical_plain_null_tag_explicit_replay_fails_closed_across_workers_while_derived_key_replays(
+        self, tmp_path: Any
+    ) -> None:
+        """Historical plain-input rows with NULL replay_scope_tag must fail closed for explicit keys under worker_scope while proven derived keys replay cleanly."""
+        import uuid
+
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.core.contracts.capabilities import CapabilityRequest, decide_capability
+        from src.core.contracts.provenance import ToolInvocation, ToolInvocationStatus
+        from src.core.contracts.redaction import boundary_digest
+        from src.core.contracts.trust import TrustClassification
+        from src.core.tools.audit import NullEventPublisher
+        from src.core.tools.secrets import NullSecretProvider
+        from src.models.db.base import Base
+        from src.repositories.capability_repository import CapabilityRepository
+        from src.repositories.tool_invocation_repository import ToolInvocationRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
+
+        from .conftest import NOW, SCOPE, TASK_ID
+
+        org_id = uuid.UUID("00000000-0000-0000-0000-000000000997")
+        grant = make_grant()
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'hist_plain_worker.db'}"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                )
+                await CapabilityRepository(session).create_grant(
+                    grant, organization_id=org_id
+                )
+                await session.commit()
+
+            plain_explicit_payload: dict[str, Any] = {"query": "plain-hist-explicit"}
+            plain_derived_payload: dict[str, Any] = {"query": "plain-hist-derived"}
+            derived_key_worker_a = boundary_digest(
+                {
+                    "worker_scope": "plan-1:worker-a",
+                    "tool_name": "echo",
+                    "tool_version": "1.0.0",
+                    "run_id": RUN_ID,
+                    "task_id": TASK_ID,
+                    "attempt_id": ATTEMPT_ID,
+                    "capability_scope": SCOPE,
+                    "input_sha256": boundary_digest(plain_derived_payload),
+                }
+            )
+
+            def _allow(payload: dict[str, Any]) -> Any:
+                return decide_capability(
+                    request=CapabilityRequest(
+                        run_id=RUN_ID,
+                        task_id=TASK_ID,
+                        attempt_id=ATTEMPT_ID,
+                        tool_name="echo",
+                        tool_version="1.0.0",
+                        capability_scope=SCOPE,
+                        sensitivity=SensitivityClass.READ_ONLY,
+                        input_trust=TrustClassification.USER_SUPPLIED,
+                        input_sha256=boundary_digest(payload),
+                        requested_at=NOW,
+                    ),
+                    grants=[grant],
+                    now=NOW,
+                )
+
+            async with session_factory() as session:
+                repo = ToolInvocationRepository(session)
+                await repo.create_tool_invocation(
+                    ToolInvocation(
+                        tool_invocation_id="hist-plain-explicit-inv",
+                        run_id=RUN_ID,
+                        task_id=TASK_ID,
+                        attempt_id=ATTEMPT_ID,
+                        tool_name="echo",
+                        tool_version="1.0.0",
+                        status=ToolInvocationStatus.SUCCEEDED,
+                        capability_scope=SCOPE,
+                        idempotency_key="hist-explicit-plain-key",
+                        input=plain_explicit_payload,
+                        input_trust=TrustClassification.USER_SUPPLIED,
+                        output={"echoed": "from-worker-a"},
+                        output_trust=TrustClassification.USER_SUPPLIED,
+                        requested_at=NOW,
+                        completed_at=NOW,
+                        replay_scope_tag=None,
+                    ),
+                    organization_id=org_id,
+                    capability_decision=_allow(plain_explicit_payload),
+                )
+                await repo.create_tool_invocation(
+                    ToolInvocation(
+                        tool_invocation_id="hist-plain-derived-inv",
+                        run_id=RUN_ID,
+                        task_id=TASK_ID,
+                        attempt_id=ATTEMPT_ID,
+                        tool_name="echo",
+                        tool_version="1.0.0",
+                        status=ToolInvocationStatus.SUCCEEDED,
+                        capability_scope=SCOPE,
+                        idempotency_key=derived_key_worker_a,
+                        input=plain_derived_payload,
+                        input_trust=TrustClassification.USER_SUPPLIED,
+                        output={"echoed": "derived-worker-a"},
+                        output_trust=TrustClassification.USER_SUPPLIED,
+                        requested_at=NOW,
+                        completed_at=NOW,
+                        replay_scope_tag=None,
+                    ),
+                    organization_id=org_id,
+                    capability_decision=_allow(plain_derived_payload),
+                )
+                await session.commit()
+
+            runs: list[str] = []
+
+            async def counting(
+                args: EchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                runs.append(args.query)
+                return {"echoed": args.query}
+
+            boundary = ToolBoundary(
+                secret_provider=NullSecretProvider(),
+                audit_store=SessionToolAuditStore(session_factory, clock=lambda: NOW),
+                event_publisher=NullEventPublisher(),
+                clock=lambda: NOW,
+            )
+            boundary.register(
+                ToolSpec(
+                    name="echo",
+                    version="1.0.0",
+                    sensitivity=SensitivityClass.READ_ONLY,
+                    input_model=EchoInput,
+                    output_model=EchoOutput,
+                    timeout_seconds=5.0,
+                    handler=counting,
+                )
+            )
+            common = {
+                "run_id": RUN_ID,
+                "task_id": TASK_ID,
+                "attempt_id": ATTEMPT_ID,
+                "organization_id": str(org_id),
+                "grants": [grant],
+            }
+
+            # 1. Explicit caller-supplied key on a NULL-tag historical plain row fails closed for workers.
+            for ws in ("plan-1:worker-a", "plan-1:worker-b"):
+                with pytest.raises(IdempotencyConflictError):
+                    await boundary.invoke(
+                        **invoke_kwargs(
+                            **common,
+                            idempotency_key="hist-explicit-plain-key",
+                            worker_scope=ws,
+                            arguments=plain_explicit_payload,
+                        )
+                    )
+
+            # 2. Worker B supplying Worker A's historical derived key explicitly also fails closed.
+            with pytest.raises(IdempotencyConflictError):
+                await boundary.invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key=derived_key_worker_a,
+                        worker_scope="plan-1:worker-b",
+                        arguments=plain_derived_payload,
+                    )
+                )
+
+            # 3. Worker A with proven derived key (derived mode or matching explicit derived key) replays cleanly.
+            replayed_derived = await boundary.invoke(
+                **invoke_kwargs(
+                    **common,
+                    worker_scope="plan-1:worker-a",
+                    arguments=plain_derived_payload,
+                )
+            )
+            assert replayed_derived.succeeded
+            assert (
+                replayed_derived.invocation.tool_invocation_id
+                == "hist-plain-derived-inv"
+            )
+
+            replayed_explicit_matching = await boundary.invoke(
+                **invoke_kwargs(
+                    **common,
+                    idempotency_key=derived_key_worker_a,
+                    worker_scope="plan-1:worker-a",
+                    arguments=plain_derived_payload,
+                )
+            )
+            assert replayed_explicit_matching.succeeded
+            assert (
+                replayed_explicit_matching.invocation.tool_invocation_id
+                == "hist-plain-derived-inv"
+            )
+            assert runs == []
+        finally:
+            await engine.dispose()
+
+    async def test_empty_idempotency_key_uses_derived_mode_and_checks_legacy_redacted_rows(
+        self, tmp_path: Any
+    ) -> None:
+        """Empty string idempotency_key='' must normalize to derived mode and enforce legacy redacted lookup identically to None."""
+        import uuid
+
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.core.contracts.capabilities import CapabilityRequest, decide_capability
+        from src.core.contracts.provenance import ToolInvocation, ToolInvocationStatus
+        from src.core.contracts.redaction import boundary_digest
+        from src.core.contracts.trust import TrustClassification
+        from src.core.tools.audit import NullEventPublisher
+        from src.core.tools.secrets import NullSecretProvider
+        from src.models.db.base import Base
+        from src.repositories.capability_repository import CapabilityRepository
+        from src.repositories.tool_invocation_repository import ToolInvocationRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
+
+        from .conftest import NOW, SCOPE, TASK_ID
+
+        org_id = uuid.UUID("00000000-0000-0000-0000-000000000998")
+        grant = make_grant()
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'empty_key_derived.db'}"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                )
+                await CapabilityRepository(session).create_grant(
+                    grant, organization_id=org_id
+                )
+                await session.commit()
+
+            redacted_payload: dict[str, Any] = {"query": "doi:[REDACTED]"}
+            legacy_key = boundary_digest(
+                {
+                    "worker_scope": "w-empty-legacy",
+                    "tool_name": "echo",
+                    "tool_version": "1.0.0",
+                    "run_id": RUN_ID,
+                    "task_id": TASK_ID,
+                    "attempt_id": ATTEMPT_ID,
+                    "capability_scope": SCOPE,
+                    "input_sha256": boundary_digest(redacted_payload),
+                }
+            )
+            legacy_dec = decide_capability(
+                request=CapabilityRequest(
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                    tool_name="echo",
+                    tool_version="1.0.0",
+                    capability_scope=SCOPE,
+                    sensitivity=SensitivityClass.READ_ONLY,
+                    input_trust=TrustClassification.USER_SUPPLIED,
+                    input_sha256=boundary_digest(redacted_payload),
+                    requested_at=NOW,
+                ),
+                grants=[grant],
+                now=NOW,
+            )
+            async with session_factory() as session:
+                await ToolInvocationRepository(session).create_tool_invocation(
+                    ToolInvocation(
+                        tool_invocation_id="legacy-empty-key-inv",
+                        run_id=RUN_ID,
+                        task_id=TASK_ID,
+                        attempt_id=ATTEMPT_ID,
+                        tool_name="echo",
+                        tool_version="1.0.0",
+                        status=ToolInvocationStatus.SUCCEEDED,
+                        capability_scope=SCOPE,
+                        idempotency_key=legacy_key,
+                        input=redacted_payload,
+                        input_trust=TrustClassification.USER_SUPPLIED,
+                        output={"echoed": "legacy"},
+                        output_trust=TrustClassification.USER_SUPPLIED,
+                        requested_at=NOW,
+                        completed_at=NOW,
+                        replay_scope_tag=None,
+                    ),
+                    organization_id=org_id,
+                    capability_decision=legacy_dec,
+                )
+                await session.commit()
+
+            runs: list[str] = []
+
+            async def counting(
+                args: EchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                runs.append(args.query)
+                return {"echoed": args.query}
+
+            boundary = ToolBoundary(
+                secret_provider=NullSecretProvider(),
+                audit_store=SessionToolAuditStore(session_factory, clock=lambda: NOW),
+                event_publisher=NullEventPublisher(),
+                clock=lambda: NOW,
+            )
+            boundary.register(
+                ToolSpec(
+                    name="echo",
+                    version="1.0.0",
+                    sensitivity=SensitivityClass.READ_ONLY,
+                    input_model=EchoInput,
+                    output_model=EchoOutput,
+                    timeout_seconds=5.0,
+                    handler=counting,
+                )
+            )
+            common = {
+                "run_id": RUN_ID,
+                "task_id": TASK_ID,
+                "attempt_id": ATTEMPT_ID,
+                "organization_id": str(org_id),
+                "grants": [grant],
+            }
+
+            # 1. Empty string key against tagless legacy redacted row fails closed with zero dispatches.
+            with pytest.raises(IdempotencyConflictError):
+                await boundary.invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key="",
+                        worker_scope="w-empty-legacy",
+                        arguments={"query": "doi:sk-abcdefgh1"},
+                    )
+                )
+            assert runs == []
+
+            # 2. Empty string key and None select the exact same derived key and replay cleanly.
+            first = await boundary.invoke(
+                **invoke_kwargs(
+                    **common,
+                    idempotency_key="",
+                    worker_scope="w-empty-fresh",
+                    arguments={"query": "doi:sk-abcdefgh1"},
+                )
+            )
+            second = await boundary.invoke(
+                **invoke_kwargs(
+                    **common,
+                    idempotency_key=None,
+                    worker_scope="w-empty-fresh",
+                    arguments={"query": "doi:sk-abcdefgh1"},
+                )
+            )
+            third = await boundary.invoke(
+                **invoke_kwargs(
+                    **common,
+                    idempotency_key="",
+                    worker_scope="w-empty-fresh",
+                    arguments={"query": "doi:sk-abcdefgh1"},
+                )
+            )
+            assert first.succeeded and second.succeeded and third.succeeded
+            assert (
+                second.invocation.tool_invocation_id
+                == first.invocation.tool_invocation_id
+            )
+            assert (
+                third.invocation.tool_invocation_id
+                == first.invocation.tool_invocation_id
+            )
+            assert second.invocation.idempotency_key == first.invocation.idempotency_key
+            assert runs == ["doi:sk-abcdefgh1"]
+        finally:
+            await engine.dispose()
+
+    async def test_pinned_replay_hmac_secret_survives_secret_key_rotation_and_fails_closed_when_uncheckable(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Pinning TOOL_BOUNDARY_REPLAY_HMAC_KEY preserves durable replay across SECRET_KEY rotation without conflating distinct redacted DOIs, supports prior key verification, and fails closed when durable keys are missing or uncheckable."""
+        import json
+        import uuid
+
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.core.config import Settings
+        from src.core.tools.audit import NullEventPublisher
+        from src.core.tools.errors import ToolBoundaryError
+        from src.core.tools.secrets import NullSecretProvider
+        from src.models.db.base import Base
+        from src.repositories.capability_repository import CapabilityRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
+
+        from .conftest import NOW, TASK_ID
+
+        org_id = uuid.UUID("00000000-0000-0000-0000-000000000999")
+        grant = make_grant()
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'replay_hmac_rotation.db'}"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                )
+                await CapabilityRepository(session).create_grant(
+                    grant, organization_id=org_id
+                )
+                await session.commit()
+
+            runs: list[str] = []
+
+            async def counting(
+                args: EchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                runs.append(args.query)
+                return {"echoed": args.query}
+
+            def _make_boundary() -> ToolBoundary:
+                b = ToolBoundary(
+                    secret_provider=NullSecretProvider(),
+                    audit_store=SessionToolAuditStore(
+                        session_factory, clock=lambda: NOW
+                    ),
+                    event_publisher=NullEventPublisher(),
+                    clock=lambda: NOW,
+                )
+                b.register(
+                    ToolSpec(
+                        name="echo",
+                        version="1.0.0",
+                        sensitivity=SensitivityClass.READ_ONLY,
+                        input_model=EchoInput,
+                        output_model=EchoOutput,
+                        timeout_seconds=5.0,
+                        handler=counting,
+                    )
+                )
+                return b
+
+            common = {
+                "run_id": RUN_ID,
+                "task_id": TASK_ID,
+                "attempt_id": ATTEMPT_ID,
+                "organization_id": str(org_id),
+                "grants": [grant],
+            }
+
+            secret_v1 = "a" * 31 + " "
+            secret_v2 = "b" * 32
+            replay_v2 = "c" * 32
+
+            # Settings validation accepts 32-char trailing-space replay key verbatim and rejects short keys.
+            cfg = Settings(
+                _env_file=None,
+                SECRET_KEY=secret_v2,
+                TOOL_BOUNDARY_REPLAY_HMAC_KEY=secret_v1,
+                TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS=[secret_v1],
+            )
+            assert secret_v1 == cfg.TOOL_BOUNDARY_REPLAY_HMAC_KEY
+            assert [secret_v1] == cfg.TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS
+            with pytest.raises(ValueError, match="32"):
+                Settings(
+                    _env_file=None,
+                    SECRET_KEY=secret_v2,
+                    TOOL_BOUNDARY_REPLAY_HMAC_KEY="too-short",
+                )
+
+            # 1. Start on unrotated deployment (only SECRET_KEY=secret_v1, no pinned replay key yet).
+            monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", raising=False)
+            monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
+            monkeypatch.setenv("SECRET_KEY", secret_v1)
+
+            doi_a = {"query": "doi:sk-doiA11111"}
+            doi_b = {"query": "doi:sk-doiB22222"}
+
+            first_a = await _make_boundary().invoke(
+                **invoke_kwargs(**common, worker_scope="w-rot", arguments=doi_a)
+            )
+            assert first_a.succeeded
+            assert first_a.invocation.replay_scope_tag is not None
+            assert first_a.invocation.replay_scope_tag.startswith("v1:")
+
+            # 2. Pin TOOL_BOUNDARY_REPLAY_HMAC_KEY to exact historical SECRET_KEY bytes, then rotate SECRET_KEY.
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", secret_v1)
+            monkeypatch.setenv("SECRET_KEY", secret_v2)
+
+            first_b = await _make_boundary().invoke(
+                **invoke_kwargs(**common, worker_scope="w-rot", arguments=doi_b)
+            )
+            assert first_b.succeeded
+            assert (
+                first_b.invocation.tool_invocation_id
+                != first_a.invocation.tool_invocation_id
+            )
+
+            replay_a = await _make_boundary().invoke(
+                **invoke_kwargs(**common, worker_scope="w-rot", arguments=doi_a)
+            )
+            assert replay_a.succeeded
+            assert (
+                replay_a.invocation.tool_invocation_id
+                == first_a.invocation.tool_invocation_id
+            )
+            assert runs == ["doi:sk-doiA11111", "doi:sk-doiB22222"]
+
+            # 3. Rotate TOOL_BOUNDARY_REPLAY_HMAC_KEY itself while retaining secret_v1 in previous keys.
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", replay_v2)
+            monkeypatch.setenv(
+                "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", json.dumps([secret_v1])
+            )
+
+            replay_a_prior = await _make_boundary().invoke(
+                **invoke_kwargs(**common, worker_scope="w-rot", arguments=doi_a)
+            )
+            assert replay_a_prior.succeeded
+            assert (
+                replay_a_prior.invocation.tool_invocation_id
+                == first_a.invocation.tool_invocation_id
+            )
+            assert runs == ["doi:sk-doiA11111", "doi:sk-doiB22222"]
+
+            # 4. Drop prior key -> explicit-key replay against prior-key row fails closed.
+            monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
+            with pytest.raises(IdempotencyConflictError):
+                await _make_boundary().invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key=first_a.invocation.idempotency_key,
+                        worker_scope="w-rot",
+                        arguments=doi_a,
+                    )
+                )
+
+            # 5. Malformed previous-keys config fails closed (never silently skips prior generations).
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", "not-json")
+            with pytest.raises(ToolBoundaryError):
+                await _make_boundary().invoke(
+                    **invoke_kwargs(**common, worker_scope="w-rot", arguments=doi_a)
+                )
+            monkeypatch.setenv(
+                "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", json.dumps(["short"])
+            )
+            with pytest.raises(ToolBoundaryError):
+                await _make_boundary().invoke(
+                    **invoke_kwargs(**common, worker_scope="w-rot", arguments=doi_a)
+                )
+
+            # 6. Short TOOL_BOUNDARY_REPLAY_HMAC_KEY fails closed (never silently falls back).
+            monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", "short-key")
+            with pytest.raises(ToolBoundaryError):
+                await _make_boundary().invoke(
+                    **invoke_kwargs(**common, worker_scope="w-rot", arguments=doi_a)
+                )
+
+            # 7. Durable store with NO configured durable replay key (neither replay key nor valid SECRET_KEY)
+            # fails closed instead of silently generating a process-local random key.
+            import src.core.config as config_mod
+
+            monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", raising=False)
+            monkeypatch.delenv("SECRET_KEY", raising=False)
+            monkeypatch.setattr(config_mod.settings, "SECRET_KEY", "short")
+            monkeypatch.setattr(
+                config_mod.settings, "TOOL_BOUNDARY_REPLAY_HMAC_KEY", None
+            )
+            with pytest.raises(ToolBoundaryError):
+                await _make_boundary().invoke(
+                    **invoke_kwargs(
+                        **common, worker_scope="w-nodurable", arguments=doi_a
+                    )
+                )
+            assert runs == ["doi:sk-doiA11111", "doi:sk-doiB22222"]
+        finally:
+            await engine.dispose()
+
+
+def _assert_revision_in_head_ancestry(
+    script: Any, *, revision: str, expected_parent: str
+) -> None:
+    """Assert that `revision` (with `expected_parent`) is an ancestor of every Alembic head."""
+    rev = script.get_revision(revision)
+    assert rev is not None, f"revision {revision!r} missing from Alembic script"
+    assert rev.down_revision == expected_parent
+    heads = script.get_heads()
+    assert heads, "Alembic script has no heads"
+    for head in heads:
+        lineage = {item.revision for item in script.walk_revisions(head=head)}
+        assert revision in lineage, (
+            f"revision {revision!r} is not in ancestry of head {head!r}"
+        )
+
+
+class _AtomicObservingStore:
+    """Wrapper recording whether the boundary uses atomic or split legacy lookup."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+        self.legacy_split_calls: list[str] = []
+        self.atomic_calls: list[str] = []
+
+    async def find_invocation(self, **kwargs: Any) -> Any:
+        self.legacy_split_calls.append("find_invocation")
+        return await self.inner.find_invocation(**kwargs)
+
+    async def find_pending_invocation(self, **kwargs: Any) -> Any:
+        self.legacy_split_calls.append("find_pending_invocation")
+        return await self.inner.find_pending_invocation(**kwargs)
+
+    async def find_non_denied_invocation(self, **kwargs: Any) -> Any:
+        self.atomic_calls.append(kwargs["idempotency_key"])
+        return await self.inner.find_non_denied_invocation(**kwargs)
+
+    async def reconcile_pending_invocation(self, **kwargs: Any) -> Any:
+        return await self.inner.reconcile_pending_invocation(**kwargs)
+
+    async def renew_invocation_lease(self, **kwargs: Any) -> bool:
+        return await self.inner.renew_invocation_lease(**kwargs)
+
+    async def persist(self, **kwargs: Any) -> None:
+        await self.inner.persist(**kwargs)
+
+
+class _RacingNonAtomicStore:
+    """Non-atomic store whose pending row finishes right after a terminal lookup miss."""
+
+    def __init__(
+        self,
+        *,
+        key: str,
+        redacted_payload: dict[str, Any],
+        now: Any,
+        scope: str,
+        task_id: str,
+    ) -> None:
+        from src.core.contracts.provenance import ToolInvocationStatus
+
+        self._key = key
+        self._payload = redacted_payload
+        self._now = now
+        self._scope = scope
+        self._task_id = task_id
+        self._status = ToolInvocationStatus.REQUESTED
+
+    def _row(self) -> Any:
+        from src.core.contracts.provenance import ToolInvocation, ToolInvocationStatus
+        from src.core.contracts.trust import TrustClassification
+
+        done = self._status is ToolInvocationStatus.SUCCEEDED
+        return ToolInvocation(
+            tool_invocation_id="non-atomic-race-inv",
+            run_id=RUN_ID,
+            task_id=self._task_id,
+            attempt_id=ATTEMPT_ID,
+            tool_name="echo",
+            tool_version="1.0.0",
+            status=self._status,
+            capability_scope=self._scope,
+            idempotency_key=self._key,
+            input=self._payload,
+            input_trust=TrustClassification.USER_SUPPLIED,
+            output={"echoed": "done"} if done else None,
+            output_trust=TrustClassification.USER_SUPPLIED if done else None,
+            requested_at=self._now,
+            completed_at=self._now if done else None,
+        )
+
+    async def find_invocation(self, *, idempotency_key: str, **kwargs: Any) -> Any:
+        from src.core.contracts.provenance import ToolInvocationStatus
+
+        if idempotency_key != self._key:
+            return None
+        if self._status is ToolInvocationStatus.SUCCEEDED:
+            return self._row()
+        self._status = ToolInvocationStatus.SUCCEEDED
+        return None
+
+    async def find_pending_invocation(
+        self, *, idempotency_key: str, **kwargs: Any
+    ) -> Any:
+        from src.core.contracts.provenance import ToolInvocationStatus
+
+        if idempotency_key != self._key:
+            return None
+        if self._status in {
+            ToolInvocationStatus.REQUESTED,
+            ToolInvocationStatus.RUNNING,
+        }:
+            return self._row()
+        return None
+
+    async def persist(self, **kwargs: Any) -> None:
+        return None
