@@ -327,9 +327,9 @@ async def get_models(routing_service: MASRServiceDependency) -> ModelsListRespon
 @router.post(
     "/feedback",
     response_model=dict[str, Any],
-    summary="Submit labelled routing feedback",
+    summary="Submit manual routing feedback",
     description=(
-        "Store manual routing feedback as labelled evaluation data only. "
+        "Validate and acknowledge manual routing feedback without storing it. "
         "Submissions never update live routing weights or bandit state."
     ),
 )
@@ -338,7 +338,7 @@ async def submit_feedback(
     routing_service: MASRServiceDependency,
     token: Annotated[TokenPayload, Depends(get_current_token)],
 ) -> dict[str, Any]:
-    """Store manual routing feedback as labelled data only (no live learning)."""
+    """Validate and acknowledge manual routing feedback (no storage, no live learning)."""
     try:
         return await routing_service.submit_feedback(
             feedback, organization_id=token.organization_id
@@ -397,17 +397,3 @@ async def get_status(routing_service: MASRServiceDependency) -> RouterStatus:
             error_code="STATUS_ERROR",
             suggestions=["Check service health"],
         ) from e
-
-
-# WebSocket endpoint for real-time routing updates (future enhancement)
-# @router.websocket("/ws")
-# async def websocket_endpoint(websocket: WebSocket):
-#     """
-#     WebSocket for real-time routing updates.
-#
-#     Future enhancement for:
-#     - Live routing decisions
-#     - Performance metrics streaming
-#     - Learning updates
-#     """
-#     pass

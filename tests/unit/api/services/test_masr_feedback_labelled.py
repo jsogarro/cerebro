@@ -10,13 +10,11 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
+import src.api.services.masr_routing_service as masr_routing_service_module
 from src.ai_brain.router.adaptive_state_store import InMemoryAdaptiveStateStore
 from src.ai_brain.router.masr import MASRouter
 from src.api.routes.masr_api import get_masr_routing_service, submit_feedback
-from src.api.services.masr_routing_service import (
-    LabelledRoutingFeedback,
-    MASRRoutingService,
-)
+from src.api.services.masr_routing_service import MASRRoutingService
 from src.auth.models import TokenPayload
 from src.middleware.auth_middleware import get_jwt_service
 from src.models.masr_api_models import RoutingFeedback, RoutingRequest
@@ -84,23 +82,19 @@ async def test_submit_feedback_stores_labelled_record_without_live_learning() ->
         organization_id=AUTH_ORG_ID,
     )
 
-    records = service.get_labelled_feedback()
-    assert len(records) == 1
-    entry = records[0]
-    assert isinstance(entry, LabelledRoutingFeedback)
-    assert entry.routing_id == decision_resp.routing_id
-    assert entry.organization_id == AUTH_ORG_ID
-    assert entry.actual_cost == pytest.approx(0.12)
-    assert entry.actual_latency_ms == 850
-    assert entry.quality_score == pytest.approx(0.91)
-    assert entry.user_satisfaction == pytest.approx(0.88)
-    assert entry.label_source == "manual"
-    assert entry.eligible_for_live_learning is False
-
-    # No live learning: router outcome recording, bandit state, metrics, and routing are untouched.
+    # Feedback is validated and acknowledged without buffering or updating live learning.
+    assert response["status"] == "accepted"
+    assert response["routing_id"] == decision_resp.routing_id
+    assert response["feedback_processed"] is True
+    assert response["recorded"] is False
     assert response["learning_updated"] is False
     assert response["eligible"] is False
+    assert response["duplicate"] is False
     assert response["source"] == "manual"
+    assert not hasattr(service, "labelled_feedback")
+    assert not hasattr(service, "get_labelled_feedback")
+    assert not hasattr(service, "_update_performance_from_feedback")
+    assert not hasattr(masr_routing_service_module, "LabelledRoutingFeedback")
     record_spy.assert_not_awaited()
     assert (await store.load()).snapshot is None
     assert service.performance_metrics == metrics_before
@@ -110,7 +104,6 @@ async def test_submit_feedback_stores_labelled_record_without_live_learning() ->
     assert _decision_fingerprint(route_before) == _decision_fingerprint(route_after)
 
     await service.close()
-    assert service.get_labelled_feedback() == []
 
 
 def test_masr_feedback_route_stores_tenant_scoped_labelled_data_only() -> None:
@@ -143,13 +136,12 @@ def test_masr_feedback_route_stores_tenant_scoped_labelled_data_only() -> None:
         )
         assert fb_resp.status_code == 200
         body = fb_resp.json()
+        assert body["status"] == "accepted"
+        assert body["routing_id"] == routing_id
+        assert body["recorded"] is False
         assert body["learning_updated"] is False
         assert body["eligible"] is False
-        records = service.get_labelled_feedback()
-        assert len(records) == 1
-        assert records[0].routing_id == routing_id
-        assert records[0].organization_id == AUTH_ORG_ID
-        assert records[0].eligible_for_live_learning is False
+        assert not hasattr(service, "labelled_feedback")
         # OpenAPI / handler docstring must not claim live learning.
         assert "no live learning" in (submit_feedback.__doc__ or "").lower()
     finally:
@@ -203,7 +195,6 @@ def test_masr_feedback_rejects_cross_tenant_routing_id_without_existence_leak() 
             == unknown_resp.json()["error"]["code"]
             == "INVALID_FEEDBACK"
         )
-        assert service.get_labelled_feedback() == []
     finally:
         app.dependency_overrides.pop(get_masr_routing_service, None)
         app.dependency_overrides.pop(get_jwt_service, None)

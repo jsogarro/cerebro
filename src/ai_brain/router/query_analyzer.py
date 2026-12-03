@@ -15,14 +15,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from structlog import get_logger
 
 from src.core.pii_redactor import redact_pii
-
-if TYPE_CHECKING:
-    from .query_decomposer import QueryDecomposition
 
 logger = get_logger()
 
@@ -74,7 +71,6 @@ class ComplexityAnalysis:
     recommended_agents: dict[str, int] = field(default_factory=dict)
     estimated_tokens: int = 1000  # Estimated token usage
     priority_level: str = "normal"  # Priority: low, normal, high, critical
-    decomposition: QueryDecomposition | None = None  # Multi-domain decomposition
 
 
 class QueryComplexityAnalyzer:
@@ -87,8 +83,6 @@ class QueryComplexityAnalyzer:
 
     def __init__(self, config: dict[str, Any] | None = None):
         """Initialize analyzer with configuration."""
-        from .query_decomposer import QueryDecomposer
-
         self.config = config or {}
 
         # Complexity weights for different factors
@@ -111,9 +105,6 @@ class QueryComplexityAnalyzer:
         self.thresholds = self.config.get(
             "complexity_thresholds", {"simple": 0.12, "moderate": 0.22}
         )
-
-        # Query decomposer for multi-domain queries
-        self.decomposer = QueryDecomposer(config=self.config.get("decomposer", {}))
 
         # Domain keywords for classification
         self.domain_patterns = {
@@ -213,11 +204,6 @@ class QueryComplexityAnalyzer:
 
         uncertainty = self._calculate_uncertainty(factors, domains)
 
-        # Decompose multi-domain queries
-        decomposition = None
-        if len(domains) > 1 and QueryDomain.GENERAL not in domains:
-            decomposition = self.decomposer.decompose_query(query)
-
         analysis = ComplexityAnalysis(
             score=score,
             level=level,
@@ -229,7 +215,6 @@ class QueryComplexityAnalyzer:
             recommended_agents=recommended_agents,
             estimated_tokens=estimated_tokens,
             priority_level=priority_level,
-            decomposition=decomposition,
         )
 
         logger.info(

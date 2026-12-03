@@ -257,8 +257,6 @@ cerebro/
 Run targeted tests while iterating:
 
 ```bash
-pytest tests/test_query_analyzer_decomposition.py -q
-pytest tests/test_query_decomposer.py -q
 pytest tests/test_direct_execution_service.py -q
 ```
 

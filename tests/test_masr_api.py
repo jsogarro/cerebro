@@ -89,9 +89,6 @@ def test_route_preserves_request_and_response_fields(
             "query": "Compare two approaches",
             "context": {"domain": "research"},
             "strategy": "balanced",
-            "max_cost": 1.0,
-            "min_quality": 0.7,
-            "timeout_ms": 5000,
         },
     )
 
@@ -132,9 +129,6 @@ def test_route_preserves_structured_400_error(
                     "query": "test",
                     "context": None,
                     "strategy": None,
-                    "max_cost": None,
-                    "min_quality": None,
-                    "timeout_ms": None,
                 }
             },
         }
