@@ -11,15 +11,24 @@ import base64
 import binascii
 import hashlib
 import json
+import os
 import uuid
 from datetime import UTC, datetime
-from typing import Any, Generic, TypeVar
+from typing import Any, Final, Generic, TypeVar
+from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.claims.run_provenance import (
+    build_run_provenance,
+    load_run_provenance_records,
+)
+from src.core.config import settings
 from src.core.contracts import ArtifactStatus, RunEventCursor
+from src.core.contracts.redaction import MIN_REDACTABLE_SECRET_LENGTH
 from src.core.evaluation.registry import cached_default_registry, evaluation_states
+from src.middleware.tenant_context import set_postgres_tenant_context
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.claim_support_repository import ClaimSupportRepository
 from src.repositories.evaluation_result_repository import EvaluationResultRepository
@@ -34,6 +43,61 @@ DEFAULT_PAGE = 50
 MAX_STATE_ROWS = 5000
 MAX_INLINE_ARTIFACT_CONTENT_BYTES = 512 * 1024
 RESEARCH_REPORT_ARTIFACT_KIND = "research_report"
+
+_PROVENANCE_SECRET_NAMES: Final[tuple[str, ...]] = (
+    "SECRET_KEY",
+    "JWT_SECRET_KEY",
+    "DOCUMENT_ENCRYPTION_KEY",
+    "MEMORY_ENCRYPTION_KEY",
+    "DB_PASSWORD",
+    "REDIS_PASSWORD",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GOOGLE_API_KEY",
+    "GEMINI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENROUTER_API_KEY",
+    "TAVILY_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "OPENALEX_API_KEY",
+    "LANGFUSE_SECRET_KEY",
+)
+_PROVENANCE_SECRET_URL_NAMES: Final[tuple[str, ...]] = (
+    "DATABASE_URL",
+    "MAINTENANCE_DATABASE_URL",
+    "EVAL_RUN_DATABASE_URL",
+    "REDIS_URL",
+)
+
+
+def _add_secret_candidate(values: set[str], raw: str) -> None:
+    cleaned = raw.strip()
+    if len(cleaned) >= MIN_REDACTABLE_SECRET_LENGTH:
+        values.add(cleaned)
+
+
+def _configured_secret_values() -> frozenset[str]:
+    values: set[str] = set()
+    for name in _PROVENANCE_SECRET_NAMES:
+        for raw in (getattr(settings, name, None), os.getenv(name)):
+            if not isinstance(raw, str):
+                continue
+            parts = raw.split(",") if name.endswith("_ENCRYPTION_KEY") else (raw,)
+            for part in parts:
+                _add_secret_candidate(values, part)
+    for url_name in _PROVENANCE_SECRET_URL_NAMES:
+        for raw_url in (getattr(settings, url_name, None), os.getenv(url_name)):
+            if not isinstance(raw_url, str) or "://" not in raw_url:
+                continue
+            try:
+                password = urlsplit(raw_url).password
+            except ValueError:
+                continue
+            if password:
+                _add_secret_candidate(values, password)
+                _add_secret_candidate(values, unquote(password))
+    return frozenset(values)
+
 
 # The writers record fixed reasons and, on one failure path, ``str(exception)``,
 # which can carry SQL, parameters and provider URLs. Only these fixed strings
@@ -307,6 +371,7 @@ def _verified_report_content(artifact: Any) -> Any | None:
 
 class RunReadService:
     def __init__(self, session: AsyncSession, organization_id: str) -> None:
+        self._session = session
         self._org = uuid.UUID(organization_id)
         self._runs = RunLifecycleRepository(session)
         self._snapshots = RunConfigSnapshotRepository(session)
@@ -614,3 +679,27 @@ class RunReadService:
             if report is not None:
                 return report
         return None
+
+    async def provenance(self, run_id: str) -> dict[str, Any]:
+        """Project a tenant-scoped run into a W3C PROV-JSON document."""
+        bind = self._session.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            # Reset the empty transaction opened by get_tenant_context so the
+            # read-only count + load runs under one REPEATABLE READ snapshot.
+            if self._session.in_transaction():
+                await self._session.rollback()
+            await self._session.connection(
+                execution_options={"isolation_level": "REPEATABLE READ"}
+            )
+            await set_postgres_tenant_context(self._session, str(self._org))
+        records = await load_run_provenance_records(
+            self._session,
+            run_id=run_id,
+            organization_id=self._org,
+        )
+        if records is None:
+            raise RunNotFoundError(run_id)
+        return build_run_provenance(
+            records,
+            known_secret_values=_configured_secret_values(),
+        )

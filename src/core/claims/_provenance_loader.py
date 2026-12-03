@@ -1,0 +1,660 @@
+"""Bounded, tenant-scoped SQL loader for run provenance records."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Final
+
+from sqlalchemy import and_, func, not_, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer, load_only
+
+from src.core.acquisition.service import SNAPSHOT_ARTIFACT_KIND
+from src.core.claims.materiality import DELIVERABLE_ARTIFACT_KINDS
+from src.models.db.artifact import AgentArtifact
+from src.models.db.claim_support import AgentClaimSupport
+from src.models.db.evidence import AgentEvidence
+from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
+from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
+from src.models.db.tool_invocation import AgentToolInvocation
+from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+from src.repositories.tenant_scope import normalize_organization_id
+
+_ASCII_WHITESPACE: Final[str] = " \t\n\r"
+
+
+class ProvenanceTooLargeError(ValueError):
+    """Raised when a run's provenance graph exceeds node or edge limits."""
+
+    def __init__(
+        self,
+        *,
+        limit: int,
+        total_nodes: int,
+        counts: Mapping[str, int],
+        message: str | None = None,
+    ) -> None:
+        self.limit = limit
+        self.total_nodes = total_nodes
+        self.counts = dict(counts)
+        super().__init__(
+            message
+            or f"Run provenance exceeds maximum of {limit} nodes ({total_nodes})"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class RunProvenanceRecords:
+    """Loaded, run-scoped durable rows shared across provenance and trace views."""
+
+    run: AgentRun
+    config_snapshot: AgentRunConfigSnapshot | None = None
+    tasks: tuple[AgentRunTask, ...] = ()
+    attempts: tuple[AgentTaskAttempt, ...] = ()
+    tool_invocations: tuple[AgentToolInvocation, ...] = ()
+    artifacts: tuple[AgentArtifact, ...] = ()
+    evidence: tuple[AgentEvidence, ...] = ()
+    claim_supports: tuple[AgentClaimSupport, ...] = ()
+
+
+async def _scalar_count(session: AsyncSession, stmt: Any) -> int:
+    return int((await session.execute(stmt)).scalar_one() or 0)
+
+
+def _trimmed_worker_expr(session: AsyncSession) -> Any:
+    bind = session.get_bind()
+    is_pg = bind is not None and bind.dialect.name == "postgresql"
+    trim_fn = func.btrim if is_pg else func.trim
+    return trim_fn(AgentRunTask.assigned_worker_type, _ASCII_WHITESPACE)
+
+
+def _artifact_filters(
+    *, run_id: str, organization_id: uuid.UUID
+) -> tuple[Any, Any, Any]:
+    scoped_report_candidates = select(AgentArtifact.artifact_id).where(
+        AgentArtifact.run_id == run_id,
+        AgentArtifact.organization_id == organization_id,
+        AgentArtifact.kind != SNAPSHOT_ARTIFACT_KIND,
+    )
+    claim_artifact_subq = select(AgentClaimSupport.artifact_id).where(
+        AgentClaimSupport.run_id == run_id,
+        AgentClaimSupport.organization_id == organization_id,
+        AgentClaimSupport.artifact_id.in_(scoped_report_candidates),
+    )
+    ev_snapshot_subq = select(AgentEvidence.snapshot_artifact_id).where(
+        AgentEvidence.run_id == run_id,
+        AgentEvidence.organization_id == organization_id,
+    )
+    report_cond = or_(
+        AgentArtifact.kind.in_(DELIVERABLE_ARTIFACT_KINDS),
+        and_(
+            AgentArtifact.kind != SNAPSHOT_ARTIFACT_KIND,
+            AgentArtifact.artifact_id.in_(claim_artifact_subq),
+        ),
+    )
+    snapshot_cond = and_(
+        not_(report_cond),
+        or_(
+            AgentArtifact.kind == SNAPSHOT_ARTIFACT_KIND,
+            AgentArtifact.artifact_id.in_(ev_snapshot_subq),
+        ),
+    )
+    return scoped_report_candidates, report_cond, snapshot_cond
+
+
+def _latest_claims_ranked_subq(
+    *,
+    run_id: str,
+    organization_id: uuid.UUID,
+    scoped_report_candidates: Any,
+) -> Any:
+    return (
+        select(
+            AgentClaimSupport.id.label("pk"),
+            func.coalesce(
+                func.json_array_length(AgentClaimSupport.evidence_ids), 0
+            ).label("evidence_array_len"),
+            func.row_number()
+            .over(
+                partition_by=(
+                    AgentClaimSupport.artifact_id,
+                    AgentClaimSupport.claim_id,
+                ),
+                order_by=(
+                    AgentClaimSupport.recorded_at.desc(),
+                    AgentClaimSupport.evaluated_at.desc(),
+                    AgentClaimSupport.id.desc(),
+                ),
+            )
+            .label("rn"),
+        )
+        .where(
+            AgentClaimSupport.run_id == run_id,
+            AgentClaimSupport.organization_id == organization_id,
+            AgentClaimSupport.artifact_id.in_(scoped_report_candidates),
+        )
+        .subquery()
+    )
+
+
+async def _count_run_provenance_nodes(
+    session: AsyncSession,
+    *,
+    run_id: str,
+    organization_id: uuid.UUID,
+) -> dict[str, int]:
+    attempts = await _scalar_count(
+        session,
+        select(func.count(AgentTaskAttempt.id)).where(
+            AgentTaskAttempt.run_id == run_id,
+            AgentTaskAttempt.organization_id == organization_id,
+        ),
+    )
+    tool_invocations = await _scalar_count(
+        session,
+        select(func.count(AgentToolInvocation.id)).where(
+            AgentToolInvocation.run_id == run_id,
+            AgentToolInvocation.organization_id == organization_id,
+        ),
+    )
+    evidence = await _scalar_count(
+        session,
+        select(func.count(AgentEvidence.id)).where(
+            AgentEvidence.run_id == run_id,
+            AgentEvidence.organization_id == organization_id,
+        ),
+    )
+    scoped_report_candidates, report_cond, snapshot_cond = _artifact_filters(
+        run_id=run_id, organization_id=organization_id
+    )
+    distinct_claims = (
+        select(AgentClaimSupport.artifact_id, AgentClaimSupport.claim_id)
+        .where(
+            AgentClaimSupport.run_id == run_id,
+            AgentClaimSupport.organization_id == organization_id,
+            AgentClaimSupport.artifact_id.in_(scoped_report_candidates),
+        )
+        .distinct()
+        .subquery()
+    )
+    claims = await _scalar_count(
+        session, select(func.count()).select_from(distinct_claims)
+    )
+    reports = await _scalar_count(
+        session,
+        select(func.count(AgentArtifact.id)).where(
+            AgentArtifact.run_id == run_id,
+            AgentArtifact.organization_id == organization_id,
+            report_cond,
+        ),
+    )
+    snapshots = await _scalar_count(
+        session,
+        select(func.count(AgentArtifact.id)).where(
+            AgentArtifact.run_id == run_id,
+            AgentArtifact.organization_id == organization_id,
+            snapshot_cond,
+        ),
+    )
+    trimmed_worker = _trimmed_worker_expr(session)
+    agents = await _scalar_count(
+        session,
+        select(func.count(func.distinct(trimmed_worker))).where(
+            AgentRunTask.run_id == run_id,
+            AgentRunTask.organization_id == organization_id,
+            AgentRunTask.assigned_worker_type.is_not(None),
+            trimmed_worker != "",
+        ),
+    )
+    counts = {
+        "runs": 1,
+        "attempts": attempts,
+        "tool_invocations": tool_invocations,
+        "snapshots": snapshots,
+        "reports": reports,
+        "evidence": evidence,
+        "claims": claims,
+        "agents": agents,
+    }
+    counts["total"] = sum(counts.values())
+    return counts
+
+
+async def _count_run_provenance_edges_sql(
+    session: AsyncSession,
+    *,
+    run_id: str,
+    organization_id: uuid.UUID,
+    counts: Mapping[str, int],
+) -> int:
+    scoped_report_candidates, _, _ = _artifact_filters(
+        run_id=run_id, organization_id=organization_id
+    )
+    ranked = _latest_claims_ranked_subq(
+        run_id=run_id,
+        organization_id=organization_id,
+        scoped_report_candidates=scoped_report_candidates,
+    )
+    claim_evidence_edges = await _scalar_count(
+        session,
+        select(func.coalesce(func.sum(ranked.c.evidence_array_len), 0)).where(
+            ranked.c.rn == 1
+        ),
+    )
+    parent_evidence_edges = await _scalar_count(
+        session,
+        select(
+            func.coalesce(
+                func.sum(func.json_array_length(AgentEvidence.parent_evidence_ids)),
+                0,
+            )
+        ).where(
+            AgentEvidence.run_id == run_id,
+            AgentEvidence.organization_id == organization_id,
+            AgentEvidence.parent_evidence_ids.is_not(None),
+        ),
+    )
+    ev_producer_edges = await _scalar_count(
+        session,
+        select(func.count(AgentEvidence.id)).where(
+            AgentEvidence.run_id == run_id,
+            AgentEvidence.organization_id == organization_id,
+            AgentEvidence.producer_tool_invocation_id.is_not(None),
+        ),
+    )
+    trimmed_worker = _trimmed_worker_expr(session)
+    attempt_agent_edges = await _scalar_count(
+        session,
+        select(func.count(AgentTaskAttempt.id))
+        .join(
+            AgentRunTask,
+            and_(
+                AgentRunTask.task_id == AgentTaskAttempt.task_id,
+                AgentRunTask.run_id == run_id,
+                AgentRunTask.organization_id == organization_id,
+            ),
+        )
+        .where(
+            AgentTaskAttempt.run_id == run_id,
+            AgentTaskAttempt.organization_id == organization_id,
+            AgentRunTask.assigned_worker_type.is_not(None),
+            trimmed_worker != "",
+        ),
+    )
+    return (
+        claim_evidence_edges
+        + parent_evidence_edges
+        + ev_producer_edges
+        + counts["evidence"]
+        + counts["reports"]
+        + counts["claims"]
+        + attempt_agent_edges
+    )
+
+
+async def _load_latest_claims_sql(
+    session: AsyncSession,
+    *,
+    run_id: str,
+    organization_id: uuid.UUID,
+    scoped_report_candidates: Any,
+) -> list[AgentClaimSupport]:
+    ranked = _latest_claims_ranked_subq(
+        run_id=run_id,
+        organization_id=organization_id,
+        scoped_report_candidates=scoped_report_candidates,
+    )
+    stmt = (
+        select(AgentClaimSupport)
+        .join(ranked, AgentClaimSupport.id == ranked.c.pk)
+        .where(ranked.c.rn == 1)
+        .options(
+            load_only(
+                AgentClaimSupport.id,
+                AgentClaimSupport.claim_support_id,
+                AgentClaimSupport.run_id,
+                AgentClaimSupport.artifact_id,
+                AgentClaimSupport.claim_id,
+                AgentClaimSupport.organization_id,
+                AgentClaimSupport.status,
+                AgentClaimSupport.evidence_ids,
+                AgentClaimSupport.absent_evidence_reason,
+                AgentClaimSupport.evaluator_id,
+                AgentClaimSupport.evaluator_version,
+                AgentClaimSupport.producer_kind,
+                AgentClaimSupport.evaluated_at,
+                AgentClaimSupport.recorded_at,
+            )
+        )
+        .order_by(AgentClaimSupport.artifact_id, AgentClaimSupport.claim_id)
+    )
+    return list((await session.execute(stmt)).scalars().all())
+
+
+async def _load_participating_artifacts(
+    session: AsyncSession,
+    *,
+    run_id: str,
+    organization_id: uuid.UUID,
+    report_cond: Any,
+    snapshot_cond: Any,
+) -> list[AgentArtifact]:
+    base_cols = (
+        AgentArtifact.id,
+        AgentArtifact.artifact_id,
+        AgentArtifact.run_id,
+        AgentArtifact.organization_id,
+        AgentArtifact.kind,
+        AgentArtifact.media_type,
+        AgentArtifact.storage_uri,
+        AgentArtifact.content_sha256,
+        AgentArtifact.status,
+        AgentArtifact.trust,
+        AgentArtifact.producer,
+    )
+    reports = list(
+        (
+            await session.execute(
+                select(AgentArtifact)
+                .where(
+                    AgentArtifact.run_id == run_id,
+                    AgentArtifact.organization_id == organization_id,
+                    report_cond,
+                )
+                .options(load_only(*base_cols), defer(AgentArtifact.metadata_))
+                .order_by(AgentArtifact.artifact_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    snapshots = list(
+        (
+            await session.execute(
+                select(AgentArtifact)
+                .where(
+                    AgentArtifact.run_id == run_id,
+                    AgentArtifact.organization_id == organization_id,
+                    snapshot_cond,
+                )
+                .options(load_only(*base_cols, AgentArtifact.metadata_))
+                .order_by(AgentArtifact.artifact_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [*snapshots, *reports]
+
+
+async def _load_participating_tasks(
+    session: AsyncSession,
+    *,
+    run_id: str,
+    organization_id: uuid.UUID,
+) -> list[AgentRunTask]:
+    """Load only tasks referenced by attempts or one representative per worker type."""
+    attempt_task_ids = select(AgentTaskAttempt.task_id).where(
+        AgentTaskAttempt.run_id == run_id,
+        AgentTaskAttempt.organization_id == organization_id,
+    )
+    trimmed_worker = _trimmed_worker_expr(session)
+    worker_ranked = (
+        select(
+            AgentRunTask.id.label("pk"),
+            func.row_number()
+            .over(partition_by=trimmed_worker, order_by=AgentRunTask.id)
+            .label("rn"),
+        )
+        .where(
+            AgentRunTask.run_id == run_id,
+            AgentRunTask.organization_id == organization_id,
+            AgentRunTask.assigned_worker_type.is_not(None),
+            trimmed_worker != "",
+        )
+        .subquery()
+    )
+    rep_task_pks = select(worker_ranked.c.pk).where(worker_ranked.c.rn == 1)
+    stmt = (
+        select(AgentRunTask)
+        .where(
+            AgentRunTask.run_id == run_id,
+            AgentRunTask.organization_id == organization_id,
+            or_(
+                AgentRunTask.task_id.in_(attempt_task_ids),
+                AgentRunTask.id.in_(rep_task_pks),
+            ),
+        )
+        .options(
+            load_only(
+                AgentRunTask.id,
+                AgentRunTask.task_id,
+                AgentRunTask.run_id,
+                AgentRunTask.organization_id,
+                AgentRunTask.assigned_worker_type,
+            )
+        )
+        .order_by(AgentRunTask.created_at, AgentRunTask.id)
+    )
+    return list((await session.execute(stmt)).scalars().all())
+
+
+async def _load_evidence_and_execution_rows(
+    session: AsyncSession,
+    *,
+    run_id: str,
+    organization_id: uuid.UUID,
+) -> tuple[
+    list[AgentEvidence],
+    list[AgentToolInvocation],
+    list[AgentTaskAttempt],
+    list[AgentRunTask],
+    AgentRunConfigSnapshot | None,
+]:
+    evidence = list(
+        (
+            await session.execute(
+                select(AgentEvidence)
+                .where(
+                    AgentEvidence.run_id == run_id,
+                    AgentEvidence.organization_id == organization_id,
+                )
+                .options(
+                    load_only(
+                        AgentEvidence.id,
+                        AgentEvidence.evidence_id,
+                        AgentEvidence.run_id,
+                        AgentEvidence.organization_id,
+                        AgentEvidence.source_type,
+                        AgentEvidence.source_uri,
+                        AgentEvidence.snapshot_artifact_id,
+                        AgentEvidence.content_sha256,
+                        AgentEvidence.locator,
+                        AgentEvidence.trust,
+                        AgentEvidence.producer_kind,
+                        AgentEvidence.producer_tool_invocation_id,
+                        AgentEvidence.parent_evidence_ids,
+                        AgentEvidence.acquired_at,
+                    )
+                )
+                .order_by(AgentEvidence.acquired_at, AgentEvidence.evidence_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    tool_invocations = list(
+        (
+            await session.execute(
+                select(AgentToolInvocation)
+                .where(
+                    AgentToolInvocation.run_id == run_id,
+                    AgentToolInvocation.organization_id == organization_id,
+                )
+                .options(
+                    load_only(
+                        AgentToolInvocation.id,
+                        AgentToolInvocation.tool_invocation_id,
+                        AgentToolInvocation.run_id,
+                        AgentToolInvocation.task_id,
+                        AgentToolInvocation.attempt_id,
+                        AgentToolInvocation.organization_id,
+                        AgentToolInvocation.tool_name,
+                        AgentToolInvocation.tool_version,
+                        AgentToolInvocation.status,
+                        AgentToolInvocation.input_sha256,
+                        AgentToolInvocation.input_trust,
+                        AgentToolInvocation.output_sha256,
+                        AgentToolInvocation.output_trust,
+                        AgentToolInvocation.producer_kind,
+                        AgentToolInvocation.requested_at,
+                        AgentToolInvocation.completed_at,
+                    )
+                )
+                .order_by(
+                    AgentToolInvocation.requested_at,
+                    AgentToolInvocation.tool_invocation_id,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    attempts = list(
+        (
+            await session.execute(
+                select(AgentTaskAttempt)
+                .where(
+                    AgentTaskAttempt.run_id == run_id,
+                    AgentTaskAttempt.organization_id == organization_id,
+                )
+                .options(
+                    load_only(
+                        AgentTaskAttempt.id,
+                        AgentTaskAttempt.attempt_id,
+                        AgentTaskAttempt.task_id,
+                        AgentTaskAttempt.run_id,
+                        AgentTaskAttempt.organization_id,
+                        AgentTaskAttempt.ordinal,
+                        AgentTaskAttempt.status,
+                        AgentTaskAttempt.started_at,
+                        AgentTaskAttempt.completed_at,
+                    )
+                )
+                .order_by(
+                    AgentTaskAttempt.task_id,
+                    AgentTaskAttempt.ordinal,
+                    AgentTaskAttempt.attempt_id,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    tasks = await _load_participating_tasks(
+        session, run_id=run_id, organization_id=organization_id
+    )
+    config_snapshot = (
+        await session.execute(
+            select(AgentRunConfigSnapshot)
+            .where(
+                AgentRunConfigSnapshot.run_id == run_id,
+                AgentRunConfigSnapshot.organization_id == organization_id,
+            )
+            .options(
+                load_only(
+                    AgentRunConfigSnapshot.id,
+                    AgentRunConfigSnapshot.run_id,
+                    AgentRunConfigSnapshot.organization_id,
+                    AgentRunConfigSnapshot.workflow_definition_id,
+                    AgentRunConfigSnapshot.workflow_definition_version,
+                )
+            )
+        )
+    ).scalar_one_or_none()
+    return evidence, tool_invocations, attempts, tasks, config_snapshot
+
+
+async def load_run_provenance_records_with_limit(
+    session: AsyncSession,
+    *,
+    run_id: str,
+    organization_id: uuid.UUID | str,
+    limit: int,
+    edge_limit: int,
+) -> RunProvenanceRecords | None:
+    """Load one tenant-scoped run's rows, enforcing node and edge caps before hydrating."""
+    org_id = normalize_organization_id(organization_id)
+    bind = session.get_bind()
+    if (
+        bind is not None
+        and bind.dialect.name == "postgresql"
+        and not session.in_transaction()
+    ):
+        await session.connection(
+            execution_options={"isolation_level": "REPEATABLE READ"}
+        )
+
+    run = await RunLifecycleRepository(session).get_run(run_id, organization_id=org_id)
+    if run is None:
+        return None
+
+    counts = await _count_run_provenance_nodes(
+        session, run_id=run_id, organization_id=org_id
+    )
+    if counts["total"] > limit:
+        raise ProvenanceTooLargeError(
+            limit=limit, total_nodes=counts["total"], counts=counts
+        )
+    estimated_edges = await _count_run_provenance_edges_sql(
+        session, run_id=run_id, organization_id=org_id, counts=counts
+    )
+    if estimated_edges > edge_limit:
+        raise ProvenanceTooLargeError(
+            limit=edge_limit,
+            total_nodes=counts["total"],
+            counts={**counts, "edges": estimated_edges},
+            message=(
+                f"Run provenance exceeds maximum of {edge_limit} edges "
+                f"({estimated_edges})"
+            ),
+        )
+
+    scoped_report_candidates, report_cond, snapshot_cond = _artifact_filters(
+        run_id=run_id, organization_id=org_id
+    )
+    # Child-before-parent order preserves FK consistency even on READ COMMITTED.
+    claim_supports = await _load_latest_claims_sql(
+        session,
+        run_id=run_id,
+        organization_id=org_id,
+        scoped_report_candidates=scoped_report_candidates,
+    )
+    (
+        evidence,
+        tool_invocations,
+        attempts,
+        tasks,
+        config_snapshot,
+    ) = await _load_evidence_and_execution_rows(
+        session, run_id=run_id, organization_id=org_id
+    )
+    artifacts = await _load_participating_artifacts(
+        session,
+        run_id=run_id,
+        organization_id=org_id,
+        report_cond=report_cond,
+        snapshot_cond=snapshot_cond,
+    )
+    return RunProvenanceRecords(
+        run=run,
+        config_snapshot=config_snapshot,
+        tasks=tuple(tasks),
+        attempts=tuple(attempts),
+        tool_invocations=tuple(tool_invocations),
+        artifacts=tuple(artifacts),
+        evidence=tuple(evidence),
+        claim_supports=tuple(claim_supports),
+    )

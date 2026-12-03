@@ -1,0 +1,1495 @@
+"""Unit tests for W3C PROV-JSON run provenance construction."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from src.core.claims import run_provenance
+from src.core.claims.run_provenance import (
+    MAX_PROVENANCE_NODES,
+    PROV_JSON_TOP_LEVEL_KEYS,
+    ProvenanceTooLargeError,
+    RunProvenanceRecords,
+    build_run_provenance,
+)
+from src.models.db.artifact import AgentArtifact
+from src.models.db.claim_support import AgentClaimSupport
+from src.models.db.evidence import AgentEvidence
+from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
+from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
+from src.models.db.tool_invocation import AgentToolInvocation
+
+ORG_A = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+T0 = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+DIGEST_A = "11" * 32
+DIGEST_B = "22" * 32
+DIGEST_C = "33" * 32
+DIGEST_R1 = "44" * 32
+DIGEST_R2 = "55" * 32
+
+
+def _make_run(run_id: str = "run-1") -> AgentRun:
+    return AgentRun(
+        run_id=run_id,
+        tenant_id=str(ORG_A),
+        organization_id=ORG_A,
+        workflow_definition_id="research.literature",
+        workflow_definition_version="2.1.0",
+        routing_policy_id="policy.default",
+        routing_policy_version="1.0.0",
+        idempotency_key=f"idem-{run_id}",
+        requested_by="user-1",
+        status="succeeded",
+        started_at=T0,
+        completed_at=T0 + timedelta(minutes=3),
+        created_at=T0,
+        updated_at=T0 + timedelta(minutes=3),
+    )
+
+
+def _make_snapshot(run_id: str = "run-1") -> AgentRunConfigSnapshot:
+    return AgentRunConfigSnapshot(
+        config_snapshot_id=f"cfg-{run_id}",
+        run_id=run_id,
+        tenant_id=str(ORG_A),
+        organization_id=ORG_A,
+        authority_id="auth-1",
+        authority_version="1.0.0",
+        workflow_definition_id="research.literature",
+        workflow_definition_version="2.1.0-pinned",
+        routing_policy_id="policy.default",
+        routing_policy_version="1.0.0",
+        pinned_versions={"prompts": {}},
+        configuration={"secret_hint": "CONFIG_SENTINEL_NEVER_EMIT"},
+        content_sha256=DIGEST_A,
+    )
+
+
+def _make_fixture_records() -> RunProvenanceRecords:
+    run = _make_run("run-1")
+    config_snapshot = _make_snapshot("run-1")
+    task = AgentRunTask(
+        task_id="task-1",
+        run_id="run-1",
+        organization_id=ORG_A,
+        task_key="lit",
+        task_type="research",
+        objective="PROMPT_OBJECTIVE_SENTINEL",
+        idempotency_key="task-idem-1",
+        assigned_worker_type="literature_review",
+        input={"query": "TASK_INPUT_SENTINEL"},
+        status="succeeded",
+        started_at=T0,
+        completed_at=T0 + timedelta(minutes=2),
+        created_at=T0,
+        updated_at=T0 + timedelta(minutes=2),
+    )
+    attempt = AgentTaskAttempt(
+        attempt_id="att-1",
+        task_id="task-1",
+        run_id="run-1",
+        organization_id=ORG_A,
+        ordinal=1,
+        idempotency_key="att-idem-1",
+        status="succeeded",
+        started_at=T0,
+        completed_at=T0 + timedelta(minutes=2),
+        journaled_result={"raw": "JOURNAL_SENTINEL"},
+        created_at=T0,
+        updated_at=T0 + timedelta(minutes=2),
+    )
+    inv_1 = AgentToolInvocation(
+        tool_invocation_id="inv-1",
+        run_id="run-1",
+        task_id="task-1",
+        attempt_id="att-1",
+        organization_id=ORG_A,
+        tool_name="mcp.academic_search",
+        tool_version="1.0.0",
+        status="succeeded",
+        capability_scope="plan-issued:mcp.academic_search",
+        idempotency_key="inv-idem-1",
+        input={"query": "TOOL_INPUT_SENTINEL", "mentions": "ev-3"},
+        input_trust="user_supplied",
+        input_sha256=DIGEST_A,
+        output={"body": "TOOL_OUTPUT_SENTINEL"},
+        output_trust="external_untrusted",
+        output_sha256=DIGEST_B,
+        capability_decision_effect="allow",
+        capability_grant_id="grant-1",
+        request_fingerprint=DIGEST_C,
+        producer_kind="system",
+        requested_at=T0 + timedelta(seconds=5),
+        completed_at=T0 + timedelta(seconds=10),
+    )
+    inv_2 = AgentToolInvocation(
+        tool_invocation_id="inv-2",
+        run_id="run-1",
+        task_id="task-1",
+        attempt_id="att-1",
+        organization_id=ORG_A,
+        tool_name="mcp.format_citations",
+        tool_version="1.0.0",
+        status="succeeded",
+        capability_scope="plan-issued:mcp.format_citations",
+        idempotency_key="inv-idem-2",
+        input={"evidence_id": "ev-1", "secret": "TOOL_INPUT_2_SENTINEL"},
+        input_trust="user_supplied",
+        input_sha256=DIGEST_B,
+        output={"formatted": "TOOL_OUTPUT_2_SENTINEL"},
+        output_trust="external_untrusted",
+        output_sha256=DIGEST_C,
+        capability_decision_effect="allow",
+        capability_grant_id="grant-2",
+        request_fingerprint=DIGEST_A,
+        producer_kind="system",
+        requested_at=T0 + timedelta(seconds=20),
+        completed_at=T0 + timedelta(seconds=25),
+    )
+    snap_1 = AgentArtifact(
+        artifact_id="snap-1",
+        run_id="run-1",
+        task_id="task-1",
+        attempt_id="att-1",
+        organization_id=ORG_A,
+        kind="source_snapshot",
+        media_type="text/plain; charset=utf-8",
+        storage_uri="file:///var/lib/cerebro/snapshots/STORAGE_URI_SENTINEL_1",
+        content_sha256=DIGEST_A,
+        status="final",
+        trust="external_untrusted",
+        producer="mcp.academic_search",
+        producer_kind="system",
+        metadata_={"bibliography": {"doi": "10.1000/xyz123", "title": "Paper One"}},
+        created_at=T0 + timedelta(seconds=11),
+        updated_at=T0 + timedelta(seconds=11),
+    )
+    snap_2 = AgentArtifact(
+        artifact_id="snap-2",
+        run_id="run-1",
+        task_id="task-1",
+        attempt_id="att-1",
+        organization_id=ORG_A,
+        kind="source_snapshot",
+        media_type="text/plain; charset=utf-8",
+        storage_uri="file:///var/lib/cerebro/snapshots/STORAGE_URI_SENTINEL_2",
+        content_sha256=DIGEST_B,
+        status="final",
+        trust="external_untrusted",
+        producer="mcp.academic_search",
+        producer_kind="system",
+        metadata_={},
+        created_at=T0 + timedelta(seconds=12),
+        updated_at=T0 + timedelta(seconds=12),
+    )
+    snap_upload = AgentArtifact(
+        artifact_id="snap-upload",
+        run_id="run-1",
+        task_id="task-1",
+        organization_id=ORG_A,
+        kind="source_snapshot",
+        media_type="text/plain; charset=utf-8",
+        storage_uri="uploaded-document://UPLOAD_STORAGE_SENTINEL_UUID",
+        content_sha256=DIGEST_C,
+        status="final",
+        trust="user_supplied",
+        producer="document_upload",
+        producer_kind="system",
+        metadata_={"source_type": "uploaded_document"},
+        created_at=T0 + timedelta(seconds=13),
+        updated_at=T0 + timedelta(seconds=13),
+    )
+    report = AgentArtifact(
+        artifact_id="report-1",
+        run_id="run-1",
+        task_id="task-1",
+        attempt_id="att-1",
+        organization_id=ORG_A,
+        kind="research_report",
+        media_type="application/json",
+        storage_uri="memory://artifacts/REPORT_STORAGE_SENTINEL",
+        content_sha256=DIGEST_R1,
+        status="final",
+        trust="derived_untrusted",
+        producer="direct_execution_service",
+        producer_kind="system",
+        metadata_={"content": "REPORT_TEXT_SENTINEL"},
+        created_at=T0 + timedelta(minutes=2),
+        updated_at=T0 + timedelta(minutes=2),
+    )
+    ev_1 = AgentEvidence(
+        evidence_id="ev-1",
+        run_id="run-1",
+        task_id="task-1",
+        organization_id=ORG_A,
+        source_type="search_result",
+        source_uri="https://alice:USERINFO_SENTINEL@papers.example.org/p1?ref=1",
+        snapshot_artifact_id="snap-1",
+        content_sha256=DIGEST_A,
+        locator="bytes:0-120",
+        locator_scheme="bytes",
+        locator_start=0,
+        locator_end=120,
+        trust="external_untrusted",
+        producer_kind="system",
+        producer_tool_invocation_id="inv-1",
+        parent_evidence_ids=[],
+        acquired_at=T0 + timedelta(seconds=11),
+    )
+    ev_2 = AgentEvidence(
+        evidence_id="ev-2",
+        run_id="run-1",
+        task_id="task-1",
+        organization_id=ORG_A,
+        source_type="search_result",
+        source_uri="https://papers.example.org/p2",
+        snapshot_artifact_id="snap-2",
+        content_sha256=DIGEST_B,
+        locator="bytes:0-80",
+        locator_scheme="bytes",
+        locator_start=0,
+        locator_end=80,
+        trust="external_untrusted",
+        producer_kind="system",
+        producer_tool_invocation_id="inv-1",
+        parent_evidence_ids=["ev-1"],
+        acquired_at=T0 + timedelta(seconds=12),
+    )
+    ev_3 = AgentEvidence(
+        evidence_id="ev-3",
+        run_id="run-1",
+        task_id="task-1",
+        organization_id=ORG_A,
+        source_type="uploaded_document",
+        source_uri="uploaded-document://UPLOAD_STORAGE_SENTINEL_UUID",
+        snapshot_artifact_id="snap-upload",
+        content_sha256=DIGEST_C,
+        locator="char:0-64",
+        locator_scheme="char",
+        locator_start=0,
+        locator_end=64,
+        trust="user_supplied",
+        producer_kind="system",
+        producer_tool_invocation_id=None,
+        parent_evidence_ids=[],
+        acquired_at=T0 + timedelta(seconds=13),
+    )
+    claim_1 = AgentClaimSupport(
+        claim_support_id="cs-1",
+        run_id="run-1",
+        artifact_id="report-1",
+        claim_id="char:0-40",
+        organization_id=ORG_A,
+        claim_text="CLAIM_TEXT_SENTINEL_ONE",
+        status="supported",
+        evidence_ids=["ev-1", "ev-2"],
+        evidence_count=2,
+        absent_evidence_reason=None,
+        evaluator_id="fixture.claim_support",
+        evaluator_version="1.0.0",
+        producer_kind="system",
+        explanation="EXPLANATION_EXCERPT_SENTINEL",
+        evaluated_at=T0 + timedelta(minutes=2, seconds=5),
+        recorded_at=T0 + timedelta(minutes=2, seconds=5),
+    )
+    claim_2 = AgentClaimSupport(
+        claim_support_id="cs-2",
+        run_id="run-1",
+        artifact_id="report-1",
+        claim_id="char:45-90",
+        organization_id=ORG_A,
+        claim_text="CLAIM_TEXT_SENTINEL_TWO",
+        status="unsupported",
+        evidence_ids=[],
+        evidence_count=0,
+        absent_evidence_reason="not_attempted",
+        evaluator_id="claim-support-resolver",
+        evaluator_version="1.0.0",
+        producer_kind="system",
+        explanation="EXPLANATION_TWO_SENTINEL",
+        evaluated_at=T0 + timedelta(minutes=2, seconds=6),
+        recorded_at=T0 + timedelta(minutes=2, seconds=6),
+    )
+    return RunProvenanceRecords(
+        run=run,
+        config_snapshot=config_snapshot,
+        tasks=(task,),
+        attempts=(attempt,),
+        tool_invocations=(inv_1, inv_2),
+        artifacts=(snap_1, snap_2, snap_upload, report),
+        evidence=(ev_1, ev_2, ev_3),
+        claim_supports=(claim_1, claim_2),
+    )
+
+
+def _assert_no_dangling_references(doc: dict[str, Any]) -> None:
+    activities = set(doc.get("activity", {}))
+    entities = set(doc.get("entity", {}))
+    agents = set(doc.get("agent", {}))
+    all_nodes = activities | entities | agents
+
+    for rel in doc.get("wasGeneratedBy", {}).values():
+        assert rel["prov:entity"] in entities
+        assert rel["prov:activity"] in activities
+    for rel in doc.get("wasDerivedFrom", {}).values():
+        assert rel["prov:generatedEntity"] in entities
+        assert rel["prov:usedEntity"] in entities
+    for rel in doc.get("hadMember", {}).values():
+        assert rel["prov:collection"] in entities
+        assert rel["prov:entity"] in entities
+    for rel in doc.get("wasInfluencedBy", {}).values():
+        assert rel["prov:influencee"] in entities
+        assert rel["prov:influencer"] in entities
+    for rel in doc.get("wasAssociatedWith", {}).values():
+        assert rel["prov:activity"] in activities
+        assert rel["prov:agent"] in agents
+        assert rel["prov:activity"] in all_nodes
+
+
+def test_build_run_provenance_node_and_relation_counts_and_shape() -> None:
+    records = _make_fixture_records()
+    doc = build_run_provenance(records)
+
+    assert set(doc) <= PROV_JSON_TOP_LEVEL_KEYS
+    assert "prefix" in doc and "cerebro" in doc["prefix"]
+    assert "used" not in doc
+    assert "wasInformedBy" not in doc
+
+    # Activities: 1 run + 1 attempt + 2 invocations = 4
+    assert len(doc["activity"]) == 4
+    # Entities: 3 snapshots + 1 report + 3 evidence + 2 claims = 9
+    assert len(doc["entity"]) == 9
+    # Agents: 1 worker type (literature_review)
+    assert len(doc["agent"]) == 1
+
+    # Relations:
+    # wasGeneratedBy: ev-1 -> inv-1, ev-2 -> inv-1, report-1 -> run-1 (ev-3 has no producer)
+    assert len(doc["wasGeneratedBy"]) == 3
+    # wasDerivedFrom: ev-1->snap-1, ev-2->snap-2, ev-3->snap-upload, ev-2->ev-1 = 4
+    assert len(doc["wasDerivedFrom"]) == 4
+    # hadMember: report-1 -> claim-1, report-1 -> claim-2 = 2
+    assert len(doc["hadMember"]) == 2
+    # wasInfluencedBy: claim-1 -> ev-1, claim-1 -> ev-2 (claim-2 is not_attempted) = 2
+    assert len(doc["wasInfluencedBy"]) == 2
+    # wasAssociatedWith: att-1 -> literature_review = 1
+    assert len(doc["wasAssociatedWith"]) == 1
+
+    _assert_no_dangling_references(doc)
+    # Deterministic across two calls.
+    assert build_run_provenance(records) == doc
+
+
+def test_build_run_provenance_edges_are_real_and_no_inferred_used() -> None:
+    doc = build_run_provenance(_make_fixture_records())
+    entities = doc["entity"]
+    activities = doc["activity"]
+
+    ev_ids = {
+        attrs["cerebro:evidence_id"]: node_id
+        for node_id, attrs in entities.items()
+        if attrs.get("cerebro:evidence_id")
+    }
+    inv_ids = {
+        attrs["cerebro:tool_invocation_id"]: node_id
+        for node_id, attrs in activities.items()
+        if attrs.get("cerebro:tool_invocation_id")
+    }
+    claim_ids = {
+        attrs["cerebro:claim_id"]: node_id
+        for node_id, attrs in entities.items()
+        if attrs.get("cerebro:claim_id")
+    }
+
+    wgb_pairs = {
+        (rel["prov:entity"], rel["prov:activity"])
+        for rel in doc["wasGeneratedBy"].values()
+    }
+    assert (ev_ids["ev-1"], inv_ids["inv-1"]) in wgb_pairs
+    assert (ev_ids["ev-2"], inv_ids["inv-1"]) in wgb_pairs
+    # ev-3 has no producer_tool_invocation_id.
+    assert all(entity != ev_ids["ev-3"] for entity, _ in wgb_pairs)
+    # inv-2 input JSON mentions ev-1, and inv-1 input mentions ev-3: neither gets a `used` edge.
+    assert "used" not in doc
+    assert "wasInformedBy" not in doc
+    assert all(activity != inv_ids["inv-2"] for _, activity in wgb_pairs)
+
+    wib_pairs = {
+        (rel["prov:influencee"], rel["prov:influencer"])
+        for rel in doc["wasInfluencedBy"].values()
+    }
+    assert wib_pairs == {
+        (claim_ids["char:0-40"], ev_ids["ev-1"]),
+        (claim_ids["char:0-40"], ev_ids["ev-2"]),
+    }
+
+    # not_attempted claim carries status + absent_evidence_reason on the claim node itself.
+    not_attempted_attrs = entities[claim_ids["char:45-90"]]
+    assert not_attempted_attrs["cerebro:support_status"] == "unsupported"
+    assert not_attempted_attrs["cerebro:absent_evidence_reason"] == "not_attempted"
+    assert all(inf != claim_ids["char:45-90"] for inf, _ in wib_pairs)
+
+
+def test_build_run_provenance_two_reports_same_claim_id_stay_distinct() -> None:
+    base = _make_fixture_records()
+    report_2 = AgentArtifact(
+        artifact_id="report-2",
+        run_id="run-1",
+        task_id="task-1",
+        attempt_id="att-1",
+        organization_id=ORG_A,
+        kind="research_report",
+        media_type="application/json",
+        storage_uri="memory://artifacts/report-2",
+        content_sha256=DIGEST_R2,
+        status="final",
+        trust="derived_untrusted",
+        producer="direct_execution_service",
+        producer_kind="system",
+        metadata_={"content": "REPORT_2_TEXT_SENTINEL"},
+        created_at=T0 + timedelta(minutes=3),
+        updated_at=T0 + timedelta(minutes=3),
+    )
+    claim_r2 = AgentClaimSupport(
+        claim_support_id="cs-r2-1",
+        run_id="run-1",
+        artifact_id="report-2",
+        claim_id="char:0-40",
+        organization_id=ORG_A,
+        claim_text="Second report claim text",
+        status="disputed",
+        evidence_ids=["ev-1"],
+        evidence_count=1,
+        absent_evidence_reason=None,
+        evaluator_id="fixture.claim_support",
+        evaluator_version="1.0.0",
+        producer_kind="system",
+        explanation="Disputed in report 2",
+        evaluated_at=T0 + timedelta(minutes=3, seconds=1),
+        recorded_at=T0 + timedelta(minutes=3, seconds=1),
+    )
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=(*base.artifacts, report_2),
+        evidence=base.evidence,
+        claim_supports=(*base.claim_supports, claim_r2),
+    )
+    doc = build_run_provenance(records)
+
+    same_span_claims = [
+        (node_id, attrs)
+        for node_id, attrs in doc["entity"].items()
+        if attrs.get("cerebro:claim_id") == "char:0-40"
+    ]
+    assert len(same_span_claims) == 2
+    by_artifact = {
+        attrs["cerebro:artifact_id"]: node_id for node_id, attrs in same_span_claims
+    }
+    assert set(by_artifact) == {"report-1", "report-2"}
+
+    reports_by_id = {
+        attrs["cerebro:artifact_id"]: node_id
+        for node_id, attrs in doc["entity"].items()
+        if attrs.get("cerebro:artifact_id") in {"report-1", "report-2"}
+        and "cerebro:claim_id" not in attrs
+    }
+    memberships = {
+        (rel["prov:collection"], rel["prov:entity"])
+        for rel in doc["hadMember"].values()
+    }
+    assert (reports_by_id["report-1"], by_artifact["report-1"]) in memberships
+    assert (reports_by_id["report-2"], by_artifact["report-2"]) in memberships
+    assert (reports_by_id["report-1"], by_artifact["report-2"]) not in memberships
+    assert (reports_by_id["report-2"], by_artifact["report-1"]) not in memberships
+    _assert_no_dangling_references(doc)
+
+
+def test_build_run_provenance_all_four_statuses_verbatim_and_no_third_party_terms() -> (
+    None
+):
+    base = _make_fixture_records()
+    claims = (
+        AgentClaimSupport(
+            claim_support_id="cs-s",
+            run_id="run-1",
+            artifact_id="report-1",
+            claim_id="char:0-10",
+            organization_id=ORG_A,
+            claim_text="Supported claim.",
+            status="supported",
+            evidence_ids=["ev-1"],
+            evidence_count=1,
+            absent_evidence_reason=None,
+            evaluator_id="eval",
+            evaluator_version="1.0",
+            producer_kind="system",
+            explanation="ok",
+            evaluated_at=T0,
+            recorded_at=T0,
+        ),
+        AgentClaimSupport(
+            claim_support_id="cs-p",
+            run_id="run-1",
+            artifact_id="report-1",
+            claim_id="char:11-20",
+            organization_id=ORG_A,
+            claim_text="Partially supported claim.",
+            status="partially_supported",
+            evidence_ids=["ev-1"],
+            evidence_count=1,
+            absent_evidence_reason=None,
+            evaluator_id="eval",
+            evaluator_version="1.0",
+            producer_kind="system",
+            explanation="ok",
+            evaluated_at=T0,
+            recorded_at=T0,
+        ),
+        AgentClaimSupport(
+            claim_support_id="cs-d",
+            run_id="run-1",
+            artifact_id="report-1",
+            claim_id="char:21-30",
+            organization_id=ORG_A,
+            claim_text="Disputed claim.",
+            status="disputed",
+            evidence_ids=["ev-1", "ev-2"],
+            evidence_count=2,
+            absent_evidence_reason=None,
+            evaluator_id="eval",
+            evaluator_version="1.0",
+            producer_kind="system",
+            explanation="ok",
+            evaluated_at=T0,
+            recorded_at=T0,
+        ),
+        AgentClaimSupport(
+            claim_support_id="cs-u",
+            run_id="run-1",
+            artifact_id="report-1",
+            claim_id="char:31-40",
+            organization_id=ORG_A,
+            claim_text="Unsupported refuted claim.",
+            status="unsupported",
+            evidence_ids=["ev-2"],
+            evidence_count=1,
+            absent_evidence_reason=None,
+            evaluator_id="eval",
+            evaluator_version="1.0",
+            producer_kind="system",
+            explanation="refuted",
+            evaluated_at=T0,
+            recorded_at=T0,
+        ),
+    )
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=base.evidence,
+        claim_supports=claims,
+    )
+    doc = build_run_provenance(records)
+    serialized = json.dumps(doc)
+    statuses = {
+        attrs["cerebro:support_status"]
+        for attrs in doc["entity"].values()
+        if "cerebro:support_status" in attrs
+    }
+    assert statuses == {"supported", "partially_supported", "disputed", "unsupported"}
+    assert "cito:" not in serialized.lower()
+    assert "contradict" not in serialized.lower()
+    assert "disagreeswith" not in serialized.lower()
+
+
+def test_build_run_provenance_omits_sensitive_fields_and_strips_userinfo() -> None:
+    secret_val = "SUPER_SECRET_CONFIGURED_VALUE_987654"
+    base = _make_fixture_records()
+    ev_with_secret_query = AgentEvidence(
+        evidence_id="ev-1",
+        run_id="run-1",
+        task_id="task-1",
+        organization_id=ORG_A,
+        source_type="search_result",
+        source_uri=(
+            f"https://alice:USERINFO_SENTINEL@papers.example.org/p1?key={secret_val}"
+        ),
+        snapshot_artifact_id="snap-1",
+        content_sha256=DIGEST_A,
+        locator="bytes:0-120",
+        locator_scheme="bytes",
+        locator_start=0,
+        locator_end=120,
+        trust="external_untrusted",
+        producer_kind="system",
+        producer_tool_invocation_id="inv-1",
+        parent_evidence_ids=[],
+        acquired_at=T0 + timedelta(seconds=11),
+    )
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=(ev_with_secret_query, base.evidence[1], base.evidence[2]),
+        claim_supports=base.claim_supports,
+    )
+    doc = build_run_provenance(records, known_secret_values=frozenset({secret_val}))
+    serialized = json.dumps(doc)
+
+    for sentinel in (
+        "PROMPT_OBJECTIVE_SENTINEL",
+        "TASK_INPUT_SENTINEL",
+        "JOURNAL_SENTINEL",
+        "TOOL_INPUT_SENTINEL",
+        "TOOL_OUTPUT_SENTINEL",
+        "TOOL_INPUT_2_SENTINEL",
+        "TOOL_OUTPUT_2_SENTINEL",
+        "STORAGE_URI_SENTINEL_1",
+        "STORAGE_URI_SENTINEL_2",
+        "UPLOAD_STORAGE_SENTINEL_UUID",
+        "uploaded-document://",
+        "REPORT_STORAGE_SENTINEL",
+        "REPORT_TEXT_SENTINEL",
+        "USERINFO_SENTINEL",
+        "alice:",
+        "CLAIM_TEXT_SENTINEL_ONE",
+        "CLAIM_TEXT_SENTINEL_TWO",
+        "EXPLANATION_EXCERPT_SENTINEL",
+        "EXPLANATION_TWO_SENTINEL",
+        "CONFIG_SENTINEL_NEVER_EMIT",
+        secret_val,
+    ):
+        assert sentinel not in serialized, f"Leaked sentinel: {sentinel}"
+
+    # External evidence keeps its cleaned host/path and DOI; upload evidence has no source_uri.
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert ev_by_id["ev-1"]["cerebro:doi"] == "10.1000/xyz123"
+    assert ev_by_id["ev-1"]["cerebro:source_uri"].startswith(
+        "https://papers.example.org/p1?"
+    )
+    assert "cerebro:source_uri" not in ev_by_id["ev-3"]
+
+    # Run activity states omitted fields inside cerebro:omitted.
+    run_attrs = next(
+        attrs
+        for attrs in doc["activity"].values()
+        if attrs.get("cerebro:run_id") == "run-1"
+    )
+    assert "excerpt_text" in run_attrs["cerebro:omitted"]
+    assert "claim_text" in run_attrs["cerebro:omitted"]
+    assert "upload_source_uri" in run_attrs["cerebro:omitted"]
+
+
+def test_build_run_provenance_enforces_node_bound_with_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records = _make_fixture_records()
+    # Fixture has 4 activities + 9 entities + 1 agent = 14 nodes.
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_NODES", 14)
+    doc = build_run_provenance(records)
+    assert len(doc["activity"]) + len(doc["entity"]) + len(doc["agent"]) == 14
+
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_NODES", 13)
+    with pytest.raises(ProvenanceTooLargeError) as exc_info:
+        build_run_provenance(records)
+    err = exc_info.value
+    assert err.limit == 13
+    assert err.total_nodes == 14
+    assert err.counts["total"] == 14
+    assert err.counts["runs"] == 1
+    assert err.counts["tool_invocations"] == 2
+    assert err.counts["evidence"] == 3
+    assert err.counts["claims"] == 2
+    assert MAX_PROVENANCE_NODES == 5_000
+
+
+def test_build_run_provenance_rejects_cross_run_rows() -> None:
+    base = _make_fixture_records()
+    foreign_ev = AgentEvidence(
+        evidence_id="ev-other-run",
+        run_id="run-other",
+        task_id="task-other",
+        organization_id=ORG_A,
+        source_type="search_result",
+        source_uri="https://papers.example.org/other",
+        snapshot_artifact_id="snap-1",
+        content_sha256=DIGEST_A,
+        locator="bytes:0-10",
+        locator_scheme="bytes",
+        locator_start=0,
+        locator_end=10,
+        trust="external_untrusted",
+        producer_kind="system",
+        parent_evidence_ids=[],
+        acquired_at=T0,
+    )
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=(*base.evidence, foreign_ev),
+        claim_supports=base.claim_supports,
+    )
+    with pytest.raises(ValueError, match="run-other"):
+        build_run_provenance(records)
+
+
+def test_build_run_provenance_deduplicates_append_only_claim_reevaluations() -> None:
+    base = _make_fixture_records()
+    earlier = AgentClaimSupport(
+        claim_support_id="cs-1-old",
+        run_id="run-1",
+        artifact_id="report-1",
+        claim_id="char:0-40",
+        organization_id=ORG_A,
+        claim_text="Initial pass text",
+        status="unsupported",
+        evidence_ids=[],
+        evidence_count=0,
+        absent_evidence_reason="not_attempted",
+        evaluator_id="claim-support-resolver",
+        evaluator_version="1.0.0",
+        producer_kind="system",
+        explanation="Initial pass.",
+        evaluated_at=T0 + timedelta(minutes=2),
+        recorded_at=T0 + timedelta(minutes=2),
+    )
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=base.evidence,
+        claim_supports=(base.claim_supports[0], earlier, base.claim_supports[1]),
+    )
+    doc = build_run_provenance(records)
+    claims = [
+        attrs
+        for attrs in doc["entity"].values()
+        if attrs.get("cerebro:claim_id") == "char:0-40"
+    ]
+    assert len(claims) == 1
+    assert claims[0]["cerebro:support_status"] == "supported"
+    assert "cerebro:absent_evidence_reason" not in claims[0]
+
+
+def test_build_run_provenance_omits_unused_top_level_keys_for_minimal_run() -> None:
+    doc = build_run_provenance(RunProvenanceRecords(run=_make_run("run-empty")))
+    assert set(doc) == {"prefix", "activity"}
+    assert len(doc["activity"]) == 1
+
+
+def test_build_run_provenance_uri_sanitization_and_qname_validity() -> None:
+    import re
+
+    qname_re = re.compile(r"^cerebro:[a-z]+\.[A-Za-z0-9._-]+$")
+    rel_re = re.compile(r"^_:[a-z]+[0-9]+$")
+
+    base = _make_fixture_records()
+    snap_ipv6 = AgentArtifact(
+        artifact_id="snap:special/id",
+        run_id="run-1",
+        task_id="task-1",
+        organization_id=ORG_A,
+        kind="source_snapshot",
+        media_type="text/plain",
+        storage_uri="file:///tmp/snap-ipv6",
+        content_sha256=DIGEST_A,
+        status="final",
+        trust="external_untrusted",
+        producer="fetcher",
+        producer_kind="system",
+        metadata_={"doi": "10.5555/top-level-doi"},
+        created_at=T0,
+        updated_at=T0,
+    )
+    ev_cases = (
+        AgentEvidence(
+            evidence_id="ev-useronly",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri="https://onlyuser@example.org:8443/path",
+            snapshot_artifact_id="snap:special/id",
+            content_sha256=DIGEST_A,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        ),
+        AgentEvidence(
+            evidence_id="ev-ipv6",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri="https://u:p@[2001:db8::1]:8443/user@org/doc",
+            snapshot_artifact_id="snap:special/id",
+            content_sha256=DIGEST_A,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        ),
+        AgentEvidence(
+            evidence_id="ev-file-scheme",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri="file:///etc/passwd",
+            snapshot_artifact_id="snap:special/id",
+            content_sha256=DIGEST_A,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        ),
+        AgentEvidence(
+            evidence_id="ev-empty-host",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri="https://u:p@",
+            snapshot_artifact_id="snap:special/id",
+            content_sha256=DIGEST_A,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        ),
+    )
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=(*base.artifacts, snap_ipv6),
+        evidence=(*base.evidence, *ev_cases),
+        claim_supports=base.claim_supports,
+    )
+    doc = build_run_provenance(records)
+
+    for section in ("activity", "entity", "agent"):
+        for node_id in doc.get(section, {}):
+            assert qname_re.match(node_id), f"Invalid qname: {node_id}"
+    for section in (
+        "wasGeneratedBy",
+        "wasDerivedFrom",
+        "hadMember",
+        "wasInfluencedBy",
+        "wasAssociatedWith",
+    ):
+        for rel_id in doc.get(section, {}):
+            assert rel_re.match(rel_id), f"Invalid relation id: {rel_id}"
+
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert ev_by_id["ev-useronly"]["cerebro:source_uri"] == (
+        "https://example.org:8443/path"
+    )
+    assert ev_by_id["ev-useronly"]["cerebro:doi"] == "10.5555/top-level-doi"
+    assert ev_by_id["ev-ipv6"]["cerebro:source_uri"] == (
+        "https://[2001:db8::1]:8443/user@org/doc"
+    )
+    assert "cerebro:source_uri" not in ev_by_id["ev-file-scheme"]
+    assert "cerebro:source_uri" not in ev_by_id["ev-empty-host"]
+    _assert_no_dangling_references(doc)
+
+    # W3C PROV-JSON typed QNames use xsd:QName (not legacy prov:QUALIFIED_NAME).
+    for section in ("activity", "entity", "agent"):
+        for attrs in doc.get(section, {}).values():
+            ptype = attrs["prov:type"]
+            typed_values = ptype if isinstance(ptype, list) else [ptype]
+            for item in typed_values:
+                assert item["type"] == "xsd:QName"
+
+
+def test_build_run_provenance_hardened_uri_doi_secret_and_edge_cases() -> None:
+    from urllib.parse import quote
+
+    fernet_1 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    fernet_2 = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB+A/="
+    secret_media = "MEDIA_TYPE_SECRET_987654321"
+    base = _make_fixture_records()
+
+    snap_secret_mt = AgentArtifact(
+        artifact_id="snap-mt",
+        run_id="run-1",
+        task_id="task-1",
+        organization_id=ORG_A,
+        kind="source_snapshot",
+        media_type=f"text/plain; boundary={secret_media}",
+        storage_uri="file:///tmp/snap-mt",
+        content_sha256=DIGEST_A,
+        status="final",
+        trust="external_untrusted",
+        producer="fetcher",
+        producer_kind="system",
+        metadata_={"doi": "https://tokuser@h/10.1/x ABSTRACT leaked prose"},
+        created_at=T0,
+        updated_at=T0,
+    )
+    attack_uris = [
+        ("ev-data", "data:text/plain,SYNTHETIC_BODY_LEAK"),
+        ("ev-s3", "s3://private-bucket/secret-key"),
+        ("ev-blob", "blob:file:///etc/shadow"),
+        ("ev-bare", "/var/lib/cerebro/secret/file"),
+        ("ev-noslash", "http:user:PASS_NOSLASH@host/p"),
+        ("ev-oneslash", "https:/reader:PASS_1SLASH@example.org/doc"),
+        ("ev-threeslash", "https:///user:PASS_3SLASH@host/p"),
+        ("ev-backslash", r"https:\\user:PASS_BSLASH@host\p"),
+        ("ev-encoded-at", "https://u:PASS_ENCAT%40host/x"),
+        ("ev-bare-at", "user:PASS_BARE@host/p"),
+        ("ev-upload-https", "https://upload.example.org/should-be-omitted"),
+        ("ev-nested", "https://host.example.org/?next=https://NESTED_TOK@inner.org/x"),
+        (
+            "ev-fernet-enc",
+            f"https://host.example.org/p?k={quote(fernet_2, safe='')}&k2={quote(fernet_2, safe='').lower()}",
+        ),
+        ("ev-doi-uri", "doi:10.1000/Valid.DOI"),
+        ("ev-report-derived", "https://host.example.org/from-report"),
+    ]
+    extra_evidence = []
+    for ev_id, uri in attack_uris:
+        is_upload = ev_id == "ev-upload-https"
+        snap_id = "report-1" if ev_id == "ev-report-derived" else "snap-mt"
+        extra_evidence.append(
+            AgentEvidence(
+                evidence_id=ev_id,
+                run_id="run-1",
+                task_id="task-1",
+                organization_id=ORG_A,
+                source_type="uploaded_document" if is_upload else "web_page",
+                source_uri=uri,
+                snapshot_artifact_id=snap_id,
+                content_sha256=DIGEST_R1 if snap_id == "report-1" else DIGEST_A,
+                locator="bytes:0-10",
+                locator_scheme="bytes",
+                locator_start=0,
+                locator_end=10,
+                trust="user_supplied" if is_upload else "external_untrusted",
+                producer_kind="system",
+                parent_evidence_ids=[],
+                acquired_at=T0,
+            )
+        )
+
+    # Foreign/orphan claim artifact_id must never be emitted or counted.
+    orphan_claim = AgentClaimSupport(
+        claim_support_id="cs-foreign-art",
+        run_id="run-1",
+        artifact_id="foreign-tenant-report-id-9999",
+        claim_id="char:0-10",
+        organization_id=ORG_A,
+        claim_text="Orphan claim",
+        status="unsupported",
+        evidence_ids=[],
+        evidence_count=0,
+        absent_evidence_reason="not_attempted",
+        evaluator_id="eval",
+        evaluator_version="1.0",
+        producer_kind="system",
+        explanation="orphan",
+        evaluated_at=T0,
+        recorded_at=T0,
+    )
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=(*base.artifacts, snap_secret_mt),
+        evidence=(*base.evidence, *extra_evidence),
+        claim_supports=(*base.claim_supports, orphan_claim),
+    )
+    doc = build_run_provenance(
+        records, known_secret_values=frozenset({fernet_1, fernet_2, secret_media})
+    )
+    serialized = json.dumps(doc)
+
+    for forbidden in (
+        secret_media,
+        fernet_1,
+        fernet_2,
+        quote(fernet_2, safe=""),
+        quote(fernet_2, safe="").lower(),
+        "SYNTHETIC_BODY_LEAK",
+        "private-bucket",
+        "/etc/shadow",
+        "/var/lib/cerebro/secret/file",
+        "PASS_NOSLASH",
+        "PASS_1SLASH",
+        "PASS_3SLASH",
+        "PASS_BSLASH",
+        "PASS_ENCAT",
+        "PASS_BARE",
+        "should-be-omitted",
+        "NESTED_TOK",
+        "ABSTRACT leaked prose",
+        "tokuser",
+        "foreign-tenant-report-id-9999",
+    ):
+        assert forbidden not in serialized, f"Leaked: {forbidden}"
+
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert ev_by_id["ev-nested"]["cerebro:source_uri"] == (
+        "https://host.example.org/?next=https://inner.org/x"
+    )
+    assert ev_by_id["ev-doi-uri"]["cerebro:source_uri"] == "doi:10.1000/valid.doi"
+    assert "cerebro:doi" not in ev_by_id["ev-doi-uri"]
+    assert "cerebro:source_uri" not in ev_by_id["ev-upload-https"]
+
+    # Evidence referencing a report artifact retains its wasDerivedFrom edge.
+    report_node = next(
+        nid
+        for nid, attrs in doc["entity"].items()
+        if attrs.get("cerebro:artifact_id") == "report-1"
+        and "cerebro:claim_id" not in attrs
+    )
+    ev_rep_node = next(
+        nid
+        for nid, attrs in doc["entity"].items()
+        if attrs.get("cerebro:evidence_id") == "ev-report-derived"
+    )
+    wdf_pairs = {
+        (rel["prov:generatedEntity"], rel["prov:usedEntity"])
+        for rel in doc["wasDerivedFrom"].values()
+    }
+    assert (ev_rep_node, report_node) in wdf_pairs
+    _assert_no_dangling_references(doc)
+
+
+def test_build_run_provenance_dedupes_inputs_tiebreaks_by_id_and_caps_edges() -> None:
+    base = _make_fixture_records()
+    # Passing duplicate evidence rows must not inflate node count or duplicate edges.
+    dup_records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=(*base.tasks, base.tasks[0]),
+        attempts=(*base.attempts, base.attempts[0]),
+        tool_invocations=(*base.tool_invocations, base.tool_invocations[0]),
+        artifacts=(*base.artifacts, base.artifacts[0]),
+        evidence=(*base.evidence, base.evidence[0]),
+        claim_supports=base.claim_supports,
+    )
+    doc = build_run_provenance(dup_records, max_nodes=14)
+    assert len(doc["activity"]) + len(doc["entity"]) + len(doc["agent"]) == 14
+    assert len(doc["wasDerivedFrom"]) == 4
+
+    # Edge cap raises ProvenanceTooLargeError with edge count.
+    with pytest.raises(ProvenanceTooLargeError) as exc_info:
+        build_run_provenance(base, max_edges=5)
+    assert exc_info.value.limit == 5
+    assert exc_info.value.counts["edges"] == 12
+
+    # Same timestamps: tie breaks by database UUID id (matching ClaimSupportRepository).
+    id_low = uuid.UUID("00000000-0000-0000-0000-000000000001")
+    id_high = uuid.UUID("ffffffff-ffff-ffff-ffff-ffffffffffff")
+    c_low_id = AgentClaimSupport(
+        id=id_low,
+        claim_support_id="cs-zzz",
+        run_id="run-1",
+        artifact_id="report-1",
+        claim_id="char:0-40",
+        organization_id=ORG_A,
+        claim_text="a",
+        status="unsupported",
+        evidence_ids=[],
+        evidence_count=0,
+        absent_evidence_reason="not_attempted",
+        evaluator_id="e",
+        evaluator_version="1",
+        producer_kind="system",
+        explanation="e",
+        evaluated_at=T0,
+        recorded_at=T0,
+    )
+    c_high_id = AgentClaimSupport(
+        id=id_high,
+        claim_support_id="cs-aaa",
+        run_id="run-1",
+        artifact_id="report-1",
+        claim_id="char:0-40",
+        organization_id=ORG_A,
+        claim_text="a",
+        status="supported",
+        evidence_ids=["ev-1"],
+        evidence_count=1,
+        absent_evidence_reason=None,
+        evaluator_id="e",
+        evaluator_version="1",
+        producer_kind="system",
+        explanation="e",
+        evaluated_at=T0,
+        recorded_at=T0,
+    )
+    tie_records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=base.evidence,
+        claim_supports=(c_high_id, c_low_id),
+    )
+    tie_doc = build_run_provenance(tie_records)
+    claim_attrs = next(
+        attrs
+        for attrs in tie_doc["entity"].values()
+        if attrs.get("cerebro:claim_id") == "char:0-40"
+    )
+    assert claim_attrs["cerebro:support_status"] == "supported"
+
+
+def test_build_run_provenance_round2_hardening_repros(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import quote
+
+    base = _make_fixture_records()
+    fernet_mixed = "BBBB+CCCC/DDDD=="
+    short_secret = "OVERLAP_SECRET"
+    long_secret = "OVERLAP_SECRET_SUFFIX_999"
+    worker_secret = "WORKER_SECRET_TOKEN_777"
+
+    quad_encoded = fernet_mixed
+    for _ in range(4):
+        quad_encoded = quote(quad_encoded, safe="")
+
+    snap_bad_doi = AgentArtifact(
+        artifact_id="snap-bad-doi",
+        run_id="run-1",
+        task_id="task-1",
+        organization_id=ORG_A,
+        kind="source_snapshot",
+        media_type=f"text/plain; a={long_secret}; b={quote(fernet_mixed, safe='')}",
+        storage_uri="file:///tmp/snap-bad-doi",
+        content_sha256=DIGEST_A,
+        status="final",
+        trust="external_untrusted",
+        producer="fetcher",
+        producer_kind="system",
+        metadata_={"doi": "10.1000/https://tok@h/x"},
+        created_at=T0,
+        updated_at=T0,
+    )
+    secret_worker_task = AgentRunTask(
+        task_id="task-secret-worker",
+        run_id="run-1",
+        organization_id=ORG_A,
+        task_key="sw",
+        task_type="research",
+        objective="obj",
+        idempotency_key="sw-idem",
+        assigned_worker_type=f"worker-{worker_secret}",
+        status="succeeded",
+        created_at=T0,
+        updated_at=T0,
+    )
+    tricky_uris = [
+        ("ev-plus-enc", "https://host.example.org/p?k=BBBB+CCCC%2FDDDD%3D%3D"),
+        ("ev-quad-enc", f"https://host.example.org/p?k={quad_encoded}"),
+        (
+            "ev-amp-pass",
+            "https://host.example.org/?next=https%3A%2F%2Fuser%3Ap%26AMP_PASS%40host",
+        ),
+        (
+            "ev-double-nested",
+            "https://host.example.org/?next=https%253A%252F%252Fuser%253ADBL_PASS%2540host",
+        ),
+        ("ev-schemerel", "https://host.example.org/?next=//user:REL_PASS@host/p"),
+        (
+            "ev-oneslash-path",
+            "https://host.example.org/web/2020/https:/user:ONE_PASS@host",
+        ),
+        ("ev-doi-nested", "doi:10.1000/https://DOI_TOK@h/x"),
+    ]
+    extra_ev = [
+        AgentEvidence(
+            evidence_id=ev_id,
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri=uri,
+            snapshot_artifact_id="snap-bad-doi",
+            content_sha256=DIGEST_A,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        )
+        for ev_id, uri in tricky_uris
+    ]
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=(*base.tasks, secret_worker_task),
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=(*base.artifacts, snap_bad_doi),
+        evidence=(*base.evidence, *extra_ev),
+        claim_supports=base.claim_supports,
+    )
+    doc = build_run_provenance(
+        records,
+        known_secret_values=frozenset(
+            {fernet_mixed, short_secret, long_secret, worker_secret}
+        ),
+    )
+    serialized = json.dumps(doc)
+    for forbidden in (
+        fernet_mixed,
+        "BBBB+CCCC",
+        "SUFFIX_999",
+        short_secret,
+        long_secret,
+        worker_secret,
+        "AMP_PASS",
+        "DBL_PASS",
+        "REL_PASS",
+        "ONE_PASS",
+        "DOI_TOK",
+        "tok@h",
+    ):
+        assert forbidden not in serialized, f"Leaked: {forbidden}"
+
+    # Edge cap must fail BEFORE _build_relations allocates any relation dicts.
+    def _fail_if_built(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("_build_relations ran despite exceeding edge cap")
+
+    monkeypatch.setattr(run_provenance, "_build_relations", _fail_if_built)
+    with pytest.raises(ProvenanceTooLargeError):
+        build_run_provenance(base, max_edges=5)
+
+
+def test_build_run_provenance_round3_query_creds_nested_links_and_parent_scoping() -> (
+    None
+):
+    base = _make_fixture_records()
+    kind_secret = "KIND_SECRET_VALUE_888"
+    stype_secret = "STYPE_SECRET_VALUE_777"
+
+    snap_secret_kind = AgentArtifact(
+        artifact_id="snap-kind-secret",
+        run_id="run-1",
+        task_id="task-1",
+        organization_id=ORG_A,
+        kind=f"kind-{kind_secret}",
+        media_type="text/plain",
+        storage_uri="file:///tmp/snap-ks",
+        content_sha256=DIGEST_A,
+        status="final",
+        trust="external_untrusted",
+        producer="fetcher",
+        producer_kind="system",
+        metadata_={},
+        created_at=T0,
+        updated_at=T0,
+    )
+    orphan_inv = AgentToolInvocation(
+        tool_invocation_id="inv-orphan-parent",
+        run_id="run-1",
+        task_id="FOREIGN_TASK_ID_999",
+        attempt_id="FOREIGN_ATTEMPT_ID_999",
+        organization_id=ORG_A,
+        tool_name="mcp.academic_search",
+        tool_version="1.0.0",
+        status="succeeded",
+        capability_scope="plan-issued:mcp.academic_search",
+        idempotency_key="inv-orphan-idem",
+        input={},
+        input_trust="user_supplied",
+        input_sha256=DIGEST_A,
+        output={},
+        output_trust="external_untrusted",
+        output_sha256=DIGEST_B,
+        capability_decision_effect="allow",
+        capability_grant_id="grant-orphan",
+        request_fingerprint=DIGEST_C,
+        producer_kind="system",
+        requested_at=T0,
+        completed_at=T0,
+    )
+    uri_cases = [
+        (
+            "ev-bearer-q",
+            "https://papers.example.org/p?ref=1&access_token=OPAQUE_BEARER_123&X-Amz-Signature=SIG_XYZ#access_token=FRAG_TOK_999",
+        ),
+        (
+            "ev-nested-signed",
+            "https://papers.example.org/r?ref=2&next=https%3A%2F%2Fs3.example.org%2Fobj%3FX-Amz-Signature%3DNESTED_SIG_456",
+        ),
+        ("ev-triple-slash", "https://h.org/?n=https:///u:PW1@i.org/x"),
+        (
+            "ev-triple-slash-enc",
+            "https://h.org/?n=https%3A%2F%2F%2Fu%3APW2%40i.org%2Fx",
+        ),
+        ("ev-bslash-nested", "https://h.org/?n=https:%5C%5Cu:PW3@i.org"),
+        ("ev-noslash-nested", "https://h.org/?n=https:u:PW4@i.org"),
+    ]
+    extra_ev = [
+        AgentEvidence(
+            evidence_id=ev_id,
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type=f"type-{stype_secret}",
+            source_uri=uri,
+            snapshot_artifact_id="snap-kind-secret",
+            content_sha256=DIGEST_A,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        )
+        for ev_id, uri in uri_cases
+    ]
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=(*base.tool_invocations, orphan_inv),
+        artifacts=(*base.artifacts, snap_secret_kind),
+        evidence=(*base.evidence, *extra_ev),
+        claim_supports=base.claim_supports,
+    )
+    doc = build_run_provenance(
+        records, known_secret_values=frozenset({kind_secret, stype_secret})
+    )
+    serialized = json.dumps(doc)
+    for forbidden in (
+        "OPAQUE_BEARER_123",
+        "SIG_XYZ",
+        "NESTED_SIG_456",
+        "FRAG_TOK_999",
+        "PW1",
+        "PW2",
+        "PW3",
+        "PW4",
+        kind_secret,
+        stype_secret,
+        "FOREIGN_TASK_ID_999",
+        "FOREIGN_ATTEMPT_ID_999",
+    ):
+        assert forbidden not in serialized, f"Leaked: {forbidden}"
+
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert "ref=1" in ev_by_id["ev-bearer-q"]["cerebro:source_uri"]
+    for dropped in (
+        "ev-triple-slash",
+        "ev-triple-slash-enc",
+        "ev-bslash-nested",
+        "ev-noslash-nested",
+    ):
+        assert "cerebro:source_uri" not in ev_by_id[dropped]
+
+
+@pytest.mark.asyncio
+async def test_run_read_service_provenance_postgres_repeatable_read_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from src.api.services import run_read_service
+    from src.api.services.run_read_service import RunReadService
+
+    events: list[str] = []
+
+    class _FakePgSession:
+        def get_bind(self) -> Any:
+            return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+        def in_transaction(self) -> bool:
+            return True
+
+        async def rollback(self) -> None:
+            events.append("rollback")
+
+        async def connection(self, *, execution_options: dict[str, Any]) -> None:
+            events.append(f"connection:{execution_options['isolation_level']}")
+
+        async def execute(self, stmt: Any, params: Any = None) -> None:
+            events.append(f"execute:{params}")
+
+    async def _fake_load(
+        session: Any, *, run_id: str, organization_id: Any
+    ) -> RunProvenanceRecords:
+        events.append("load")
+        return _make_fixture_records()
+
+    monkeypatch.setattr(run_read_service, "load_run_provenance_records", _fake_load)
+    svc = RunReadService(_FakePgSession(), str(ORG_A))  # type: ignore[arg-type]
+    doc = await svc.provenance("run-1")
+    assert "prefix" in doc
+    assert events == [
+        "rollback",
+        "connection:REPEATABLE READ",
+        f"execute:{{'organization_id': '{ORG_A}'}}",
+        "load",
+    ]

@@ -6,10 +6,19 @@ Mounted next to ``run_stream`` (``/runs/{id}/events``, the live SSE feed);
 
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Annotated, TypeVar
+from typing import Annotated, Any, TypeVar
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
@@ -39,6 +48,7 @@ from src.api.services.workflow_launch_service import (
     WorkflowLaunchService,
     get_application_workflow_launch_service,
 )
+from src.core.claims.run_provenance import ProvenanceTooLargeError
 from src.core.contracts.states import RunStatus
 from src.middleware.tenant_context import TenantContext, get_tenant_context
 from src.models.db.session import SessionDep
@@ -51,6 +61,7 @@ router = APIRouter(prefix="/runs")
 _T = TypeVar("_T")
 Limit = Annotated[int | None, Query(ge=1, le=MAX_PAGE)]
 _IDEMPOTENCY_KEY_HEADER = Header(default=None, alias="Idempotency-Key")
+_HTTP_413_CONTENT_TOO_LARGE = getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413)
 
 
 class CreateRunRequest(BaseModel):
@@ -269,3 +280,33 @@ async def run_event_history(
     return await _read(
         lambda: service.event_history(run_id, limit=limit, cursor=cursor)
     )
+
+
+@router.get("/{run_id}/provenance")
+async def run_provenance(
+    run_id: str,
+    response: Response,
+    service: Annotated[RunReadService, Depends(_service)],
+) -> dict[str, Any]:
+    no_store = {"Cache-Control": "no-store"}
+    response.headers.update(no_store)
+    try:
+        return await service.provenance(run_id)
+    except RunNotFoundError as error:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, "Run not found", headers=no_store
+        ) from error
+    except ProvenanceTooLargeError as error:
+        raise HTTPException(
+            _HTTP_413_CONTENT_TOO_LARGE,
+            detail={
+                "code": "PROVENANCE_TOO_LARGE",
+                "message": str(error),
+                "details": {
+                    "limit": error.limit,
+                    "total_nodes": error.total_nodes,
+                    "counts": error.counts,
+                },
+            },
+            headers=no_store,
+        ) from error

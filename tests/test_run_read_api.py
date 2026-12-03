@@ -28,6 +28,7 @@ from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
 from src.models.db.run_event import AgentRunEvent
 from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
 from src.models.db.session import get_session
+from src.models.db.tool_invocation import AgentToolInvocation
 from src.models.db.uploaded_document import UploadedDocument
 
 ORG_A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
@@ -35,7 +36,14 @@ ORG_B = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
 T0 = datetime(2026, 11, 1, tzinfo=UTC)
 DIGEST = "ab" * 32
 
-CHILD_ROUTES = ("tasks", "evidence", "artifacts", "evaluations", "event-history")
+CHILD_ROUTES = (
+    "tasks",
+    "evidence",
+    "artifacts",
+    "evaluations",
+    "event-history",
+    "provenance",
+)
 
 
 class _JWT:
@@ -201,6 +209,7 @@ async def seeded() -> AsyncIterator[tuple[httpx.AsyncClient, async_sessionmaker[
             AgentRunTask,
             AgentTaskAttempt,
             AgentRunConfigSnapshot,
+            AgentToolInvocation,
             AgentArtifact,
             AgentEvidence,
             AgentClaimSupport,
@@ -2833,3 +2842,614 @@ def test_configured_secrets_collects_setting_env_and_url_password_sources(
     }
     assert "example-env-redis-pw" in redis_pw_values
     assert "        " not in secrets.values()
+
+
+async def _seed_provenance_run(
+    session: AsyncSession,
+    org: str,
+    run_id: str,
+    *,
+    external_uri: str = "https://user:USERINFO_SENTINEL@papers.example.org/p1",
+    upload_uri: str = "uploaded-document://11111111-1111-1111-1111-111111111111",
+    extra_report: bool = False,
+) -> None:
+    org_id = uuid.UUID(org)
+    d1 = "11" * 32
+    d2 = "22" * 32
+    d3 = "33" * 32
+    dr1 = "44" * 32
+    dr2 = "55" * 32
+
+    session.add(
+        AgentRun(
+            run_id=run_id,
+            tenant_id=org,
+            organization_id=org_id,
+            workflow_definition_id="research.literature",
+            workflow_definition_version="2.0.0",
+            routing_policy_id="policy.default",
+            routing_policy_version="1.0.0",
+            idempotency_key=f"idem-{run_id}",
+            requested_by="u",
+            status="succeeded",
+            started_at=T0,
+            completed_at=T0 + timedelta(minutes=5),
+            created_at=T0,
+            updated_at=T0 + timedelta(minutes=5),
+        )
+    )
+    session.add(
+        AgentRunConfigSnapshot(
+            config_snapshot_id=f"{run_id}-cfg",
+            run_id=run_id,
+            tenant_id=org,
+            organization_id=org_id,
+            authority_id="auth-1",
+            authority_version="1.0.0",
+            workflow_definition_id="research.literature",
+            workflow_definition_version="2.0.0-pin",
+            routing_policy_id="policy.default",
+            routing_policy_version="1.0.0",
+            pinned_versions={"prompts": {}},
+            configuration={"prompt": "PROMPT_TEXT_SENTINEL"},
+            content_sha256=d1,
+        )
+    )
+    session.add(
+        AgentRunTask(
+            task_id=f"{run_id}-task",
+            run_id=run_id,
+            organization_id=org_id,
+            task_key="lit",
+            task_type="research",
+            objective="OBJECTIVE_PROMPT_SENTINEL",
+            idempotency_key=f"{run_id}-tk",
+            assigned_worker_type="literature_review",
+            input={"query": "TASK_INPUT_SENTINEL"},
+            status="succeeded",
+            started_at=T0,
+            completed_at=T0 + timedelta(minutes=4),
+            created_at=T0,
+            updated_at=T0 + timedelta(minutes=4),
+        )
+    )
+    session.add(
+        AgentTaskAttempt(
+            attempt_id=f"{run_id}-att",
+            task_id=f"{run_id}-task",
+            run_id=run_id,
+            organization_id=org_id,
+            ordinal=1,
+            idempotency_key=f"{run_id}-ak",
+            status="succeeded",
+            started_at=T0,
+            completed_at=T0 + timedelta(minutes=4),
+            journaled_result={"excerpt": "EXCERPT_SENTINEL_IN_JOURNAL"},
+            created_at=T0,
+            updated_at=T0 + timedelta(minutes=4),
+        )
+    )
+    session.add_all(
+        [
+            AgentToolInvocation(
+                tool_invocation_id=f"{run_id}-inv-1",
+                run_id=run_id,
+                task_id=f"{run_id}-task",
+                attempt_id=f"{run_id}-att",
+                organization_id=org_id,
+                tool_name="mcp.academic_search",
+                tool_version="1.0.0",
+                status="succeeded",
+                capability_scope="plan-issued:mcp.academic_search",
+                idempotency_key=f"{run_id}-ik-1",
+                input={"q": "TOOL_INPUT_SENTINEL", "ref": f"{run_id}-ev-3"},
+                input_trust="user_supplied",
+                input_sha256=d1,
+                output={"raw": "TOOL_OUTPUT_SENTINEL"},
+                output_trust="external_untrusted",
+                output_sha256=d2,
+                capability_decision_effect="allow",
+                capability_grant_id=f"{run_id}-grant-1",
+                request_fingerprint=d3,
+                producer_kind="system",
+                requested_at=T0 + timedelta(seconds=10),
+                completed_at=T0 + timedelta(seconds=15),
+            ),
+            AgentToolInvocation(
+                tool_invocation_id=f"{run_id}-inv-2",
+                run_id=run_id,
+                task_id=f"{run_id}-task",
+                attempt_id=f"{run_id}-att",
+                organization_id=org_id,
+                tool_name="mcp.format_citations",
+                tool_version="1.0.0",
+                status="succeeded",
+                capability_scope="plan-issued:mcp.format_citations",
+                idempotency_key=f"{run_id}-ik-2",
+                input={"evidence_id": f"{run_id}-ev-1"},
+                input_trust="user_supplied",
+                input_sha256=d2,
+                output={"citations": ["TOOL_OUTPUT_2_SENTINEL"]},
+                output_trust="external_untrusted",
+                output_sha256=d3,
+                capability_decision_effect="allow",
+                capability_grant_id=f"{run_id}-grant-2",
+                request_fingerprint=d1,
+                producer_kind="system",
+                requested_at=T0 + timedelta(seconds=20),
+                completed_at=T0 + timedelta(seconds=25),
+            ),
+        ]
+    )
+    artifacts = [
+        AgentArtifact(
+            artifact_id=f"{run_id}-snap-1",
+            run_id=run_id,
+            task_id=f"{run_id}-task",
+            attempt_id=f"{run_id}-att",
+            organization_id=org_id,
+            kind="source_snapshot",
+            media_type="text/plain; charset=utf-8",
+            storage_uri=f"file:///tmp/STORAGE_SENTINEL_{run_id}_1",
+            content_sha256=d1,
+            status="final",
+            trust="external_untrusted",
+            producer="mcp.academic_search",
+            producer_kind="system",
+            metadata_={"bibliography": {"doi": "10.1000/prov-test"}},
+            created_at=T0 + timedelta(seconds=16),
+            updated_at=T0 + timedelta(seconds=16),
+        ),
+        AgentArtifact(
+            artifact_id=f"{run_id}-snap-2",
+            run_id=run_id,
+            task_id=f"{run_id}-task",
+            attempt_id=f"{run_id}-att",
+            organization_id=org_id,
+            kind="source_snapshot",
+            media_type="text/plain; charset=utf-8",
+            storage_uri=f"file:///tmp/STORAGE_SENTINEL_{run_id}_2",
+            content_sha256=d2,
+            status="final",
+            trust="external_untrusted",
+            producer="mcp.academic_search",
+            producer_kind="system",
+            metadata_={},
+            created_at=T0 + timedelta(seconds=17),
+            updated_at=T0 + timedelta(seconds=17),
+        ),
+        AgentArtifact(
+            artifact_id=f"{run_id}-snap-upload",
+            run_id=run_id,
+            task_id=f"{run_id}-task",
+            organization_id=org_id,
+            kind="source_snapshot",
+            media_type="text/plain; charset=utf-8",
+            storage_uri=upload_uri,
+            content_sha256=d3,
+            status="final",
+            trust="user_supplied",
+            producer="document_upload",
+            producer_kind="system",
+            metadata_={"source_type": "uploaded_document"},
+            created_at=T0 + timedelta(seconds=18),
+            updated_at=T0 + timedelta(seconds=18),
+        ),
+        AgentArtifact(
+            artifact_id=f"{run_id}-report-1",
+            run_id=run_id,
+            task_id=f"{run_id}-task",
+            attempt_id=f"{run_id}-att",
+            organization_id=org_id,
+            kind="research_report",
+            media_type="application/json",
+            storage_uri=f"memory://artifacts/{run_id}-report-1",
+            content_sha256=dr1,
+            status="final",
+            trust="derived_untrusted",
+            producer="direct_execution_service",
+            producer_kind="system",
+            metadata_={"content": "REPORT_EXCERPT_SENTINEL"},
+            created_at=T0 + timedelta(minutes=3),
+            updated_at=T0 + timedelta(minutes=3),
+        ),
+    ]
+    if extra_report:
+        artifacts.append(
+            AgentArtifact(
+                artifact_id=f"{run_id}-report-2",
+                run_id=run_id,
+                task_id=f"{run_id}-task",
+                attempt_id=f"{run_id}-att",
+                organization_id=org_id,
+                kind="research_report",
+                media_type="application/json",
+                storage_uri=f"memory://artifacts/{run_id}-report-2",
+                content_sha256=dr2,
+                status="final",
+                trust="derived_untrusted",
+                producer="direct_execution_service",
+                producer_kind="system",
+                metadata_={"content": "SECOND_REPORT_SENTINEL"},
+                created_at=T0 + timedelta(minutes=4),
+                updated_at=T0 + timedelta(minutes=4),
+            )
+        )
+    session.add_all(artifacts)
+    session.add_all(
+        [
+            AgentEvidence(
+                evidence_id=f"{run_id}-ev-1",
+                run_id=run_id,
+                task_id=f"{run_id}-task",
+                organization_id=org_id,
+                source_type="search_result",
+                source_uri=external_uri,
+                snapshot_artifact_id=f"{run_id}-snap-1",
+                content_sha256=d1,
+                locator="bytes:0-100",
+                locator_scheme="bytes",
+                locator_start=0,
+                locator_end=100,
+                trust="external_untrusted",
+                producer_kind="system",
+                producer_tool_invocation_id=f"{run_id}-inv-1",
+                parent_evidence_ids=[],
+                acquired_at=T0 + timedelta(seconds=16),
+            ),
+            AgentEvidence(
+                evidence_id=f"{run_id}-ev-2",
+                run_id=run_id,
+                task_id=f"{run_id}-task",
+                organization_id=org_id,
+                source_type="search_result",
+                source_uri="https://papers.example.org/p2",
+                snapshot_artifact_id=f"{run_id}-snap-2",
+                content_sha256=d2,
+                locator="bytes:0-80",
+                locator_scheme="bytes",
+                locator_start=0,
+                locator_end=80,
+                trust="external_untrusted",
+                producer_kind="system",
+                producer_tool_invocation_id=f"{run_id}-inv-1",
+                parent_evidence_ids=[f"{run_id}-ev-1"],
+                acquired_at=T0 + timedelta(seconds=17),
+            ),
+            AgentEvidence(
+                evidence_id=f"{run_id}-ev-3",
+                run_id=run_id,
+                task_id=f"{run_id}-task",
+                organization_id=org_id,
+                source_type="uploaded_document",
+                source_uri=upload_uri,
+                snapshot_artifact_id=f"{run_id}-snap-upload",
+                content_sha256=d3,
+                locator="char:0-50",
+                locator_scheme="char",
+                locator_start=0,
+                locator_end=50,
+                trust="user_supplied",
+                producer_kind="system",
+                producer_tool_invocation_id=None,
+                parent_evidence_ids=[],
+                acquired_at=T0 + timedelta(seconds=18),
+            ),
+        ]
+    )
+    claims = [
+        AgentClaimSupport(
+            claim_support_id=f"{run_id}-cs-1",
+            run_id=run_id,
+            artifact_id=f"{run_id}-report-1",
+            claim_id="char:0-40",
+            organization_id=org_id,
+            claim_text="CLAIM_TEXT_SENTINEL_1",
+            status="supported",
+            evidence_ids=[f"{run_id}-ev-1", f"{run_id}-ev-2"],
+            evidence_count=2,
+            absent_evidence_reason=None,
+            evaluator_id="fixture.claim_support",
+            evaluator_version="1.0.0",
+            producer_kind="system",
+            explanation="EXCERPT_SENTINEL_IN_EXPLANATION",
+            evaluated_at=T0 + timedelta(minutes=3, seconds=1),
+            recorded_at=T0 + timedelta(minutes=3, seconds=1),
+        ),
+        AgentClaimSupport(
+            claim_support_id=f"{run_id}-cs-2",
+            run_id=run_id,
+            artifact_id=f"{run_id}-report-1",
+            claim_id="char:45-90",
+            organization_id=org_id,
+            claim_text="CLAIM_TEXT_SENTINEL_2",
+            status="unsupported",
+            evidence_ids=[],
+            evidence_count=0,
+            absent_evidence_reason="not_attempted",
+            evaluator_id="claim-support-resolver",
+            evaluator_version="1.0.0",
+            producer_kind="system",
+            explanation="EXPLANATION_NOT_ATTEMPTED",
+            evaluated_at=T0 + timedelta(minutes=3, seconds=2),
+            recorded_at=T0 + timedelta(minutes=3, seconds=2),
+        ),
+    ]
+    if extra_report:
+        claims.append(
+            AgentClaimSupport(
+                claim_support_id=f"{run_id}-cs-r2",
+                run_id=run_id,
+                artifact_id=f"{run_id}-report-2",
+                claim_id="char:0-40",
+                organization_id=org_id,
+                claim_text="SECOND_REPORT_CLAIM_TEXT",
+                status="disputed",
+                evidence_ids=[f"{run_id}-ev-1"],
+                evidence_count=1,
+                absent_evidence_reason=None,
+                evaluator_id="fixture.claim_support",
+                evaluator_version="1.0.0",
+                producer_kind="system",
+                explanation="Disputed.",
+                evaluated_at=T0 + timedelta(minutes=4, seconds=1),
+                recorded_at=T0 + timedelta(minutes=4, seconds=1),
+            )
+        )
+    session.add_all(claims)
+    await session.commit()
+
+
+async def test_run_provenance_route_returns_complete_prov_json_and_isolates_runs(
+    seeded,
+) -> None:
+    client, factory = seeded
+    async with factory() as db:
+        await _seed_provenance_run(db, ORG_A, "prov-run-1")
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-run-2",
+            upload_uri="uploaded-document://22222222-2222-2222-2222-222222222222",
+        )
+
+    resp = await client.get("/api/v1/runs/prov-run-1/provenance", headers=_as(ORG_A))
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["content-type"].startswith("application/json")
+    assert resp.headers.get("cache-control") == "no-store"
+    doc = resp.json()
+
+    assert len(doc["activity"]) == 4
+    assert len(doc["entity"]) == 9
+    assert len(doc["agent"]) == 1
+    assert len(doc["wasGeneratedBy"]) == 3
+    assert len(doc["wasDerivedFrom"]) == 4
+    assert len(doc["hadMember"]) == 2
+    assert len(doc["wasInfluencedBy"]) == 2
+    assert len(doc["wasAssociatedWith"]) == 1
+    assert "prov-run-2" not in resp.text
+
+    # Deterministic across two calls.
+    resp_2 = await client.get("/api/v1/runs/prov-run-1/provenance", headers=_as(ORG_A))
+    assert resp_2.status_code == 200
+    assert resp_2.json() == doc
+
+
+async def test_run_provenance_leaks_nothing_and_redacts_configured_secret(
+    seeded, monkeypatch
+) -> None:
+    from src.core.config import settings
+
+    secret_val = "CEREBRO_PROVENANCE_SECRET_VALUE_42"
+    env_secret_val = "CEREBRO_ENV_ONLY_SECRET_VALUE_99"
+    monkeypatch.setattr(settings, "OPENALEX_API_KEY", secret_val)
+    monkeypatch.setenv("OPENAI_API_KEY", env_secret_val)
+
+    client, factory = seeded
+    upload_sentinel = "uploaded-document://99999999-9999-9999-9999-999999999999"
+    async with factory() as db:
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-priv",
+            external_uri=(
+                f"https://bob:USERINFO_SENTINEL@papers.example.org/p1"
+                f"?k={secret_val}&e={env_secret_val}"
+            ),
+            upload_uri=upload_sentinel,
+            extra_report=True,
+        )
+
+    resp = await client.get("/api/v1/runs/prov-priv/provenance", headers=_as(ORG_A))
+    assert resp.status_code == 200, resp.text
+    body = resp.text
+
+    for sentinel in (
+        "USERINFO_SENTINEL",
+        "bob:",
+        "99999999-9999-9999-9999-999999999999",
+        "uploaded-document://",
+        "STORAGE_SENTINEL_prov-priv_1",
+        "TOOL_INPUT_SENTINEL",
+        "TOOL_OUTPUT_SENTINEL",
+        "CLAIM_TEXT_SENTINEL_1",
+        "CLAIM_TEXT_SENTINEL_2",
+        "EXCERPT_SENTINEL_IN_JOURNAL",
+        "EXCERPT_SENTINEL_IN_EXPLANATION",
+        "REPORT_EXCERPT_SENTINEL",
+        "PROMPT_TEXT_SENTINEL",
+        "OBJECTIVE_PROMPT_SENTINEL",
+        secret_val,
+        env_secret_val,
+    ):
+        assert sentinel not in body, f"Leaked sentinel: {sentinel}"
+
+    doc = resp.json()
+    same_span = [
+        attrs
+        for attrs in doc["entity"].values()
+        if attrs.get("cerebro:claim_id") == "char:0-40"
+    ]
+    assert len(same_span) == 2
+
+
+async def test_run_provenance_enforces_ownership_and_413_node_bound(
+    seeded, monkeypatch
+) -> None:
+    from src.core.claims import run_provenance
+
+    client, factory = seeded
+    async with factory() as db:
+        await _seed_provenance_run(db, ORG_A, "prov-bound")
+
+    foreign = await client.get("/api/v1/runs/prov-bound/provenance", headers=_as(ORG_B))
+    assert foreign.status_code == 404
+    assert foreign.headers.get("cache-control") == "no-store"
+
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_NODES", 10)
+    too_large = await client.get(
+        "/api/v1/runs/prov-bound/provenance", headers=_as(ORG_A)
+    )
+    assert too_large.status_code == 413, too_large.text
+    assert too_large.headers.get("cache-control") == "no-store"
+    details = too_large.json()["error"]["details"]
+    assert details["limit"] == 10
+    assert details["total_nodes"] == 14
+    assert details["counts"]["total"] == 14
+    assert details["counts"]["evidence"] == 3
+    assert details["counts"]["claims"] == 2
+
+
+async def test_run_provenance_sql_precount_short_circuits_and_handles_whitespace_and_foreign_claims(
+    seeded, monkeypatch
+) -> None:
+    from urllib.parse import quote
+
+    from src.core.claims import _provenance_loader, run_provenance
+    from src.core.config import settings
+
+    fernet_a = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    fernet_b = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB+A/="
+    db_pass = "SUPER_SECRET_DB_PASS_12345"
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", f"{fernet_a},{fernet_b}")
+    monkeypatch.setenv("DB_PASSWORD", db_pass)
+
+    client, factory = seeded
+    async with factory() as db:
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-sql",
+            external_uri=(
+                f"https://papers.example.org/p1?k={quote(fernet_b, safe='')}&d={db_pass}"
+            ),
+        )
+        await _seed_provenance_run(
+            db,
+            ORG_B,
+            "prov-foreign",
+            upload_uri="uploaded-document://33333333-3333-3333-3333-333333333333",
+        )
+        # Evidence citing a report artifact must load cleanly (no deferred MissingGreenlet).
+        db.add(
+            AgentEvidence(
+                evidence_id="prov-sql-ev-from-report",
+                run_id="prov-sql",
+                task_id="prov-sql-task",
+                organization_id=uuid.UUID(ORG_A),
+                source_type="web_page",
+                source_uri="https://papers.example.org/from-report",
+                snapshot_artifact_id="prov-sql-report-1",
+                content_sha256="44" * 32,
+                locator="bytes:0-10",
+                locator_scheme="bytes",
+                locator_start=0,
+                locator_end=10,
+                trust="external_untrusted",
+                producer_kind="system",
+                parent_evidence_ids=[],
+                acquired_at=T0 + timedelta(seconds=19),
+            )
+        )
+        # Tab-only worker type must NOT inflate SQL count past exact boundary (15 nodes).
+        db.add(
+            AgentRunTask(
+                task_id="prov-sql-tab-task",
+                run_id="prov-sql",
+                organization_id=uuid.UUID(ORG_A),
+                task_key="tab-task",
+                task_type="research",
+                objective="tab task",
+                idempotency_key="prov-sql-tab",
+                assigned_worker_type="\t  ",
+                status="succeeded",
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+        # Claim referencing foreign tenant's report must be excluded from count & output.
+        db.add(
+            AgentClaimSupport(
+                claim_support_id="prov-sql-foreign-claim",
+                run_id="prov-sql",
+                artifact_id="prov-foreign-report-1",
+                claim_id="char:0-10",
+                organization_id=uuid.UUID(ORG_A),
+                claim_text="foreign ref",
+                status="unsupported",
+                evidence_ids=[],
+                evidence_count=0,
+                absent_evidence_reason="not_attempted",
+                evaluator_id="eval",
+                evaluator_version="1.0",
+                producer_kind="system",
+                explanation="foreign ref",
+                evaluated_at=T0,
+                recorded_at=T0,
+            )
+        )
+        await db.commit()
+
+    # Exact 15-node boundary succeeds despite tab-only worker type, deferred report metadata, & foreign claim row.
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_NODES", 15)
+    ok = await client.get("/api/v1/runs/prov-sql/provenance", headers=_as(ORG_A))
+    assert ok.status_code == 200, ok.text
+    assert "prov-foreign-report-1" not in ok.text
+    assert fernet_b not in ok.text
+    assert quote(fernet_b, safe="") not in ok.text
+    assert db_pass not in ok.text
+
+    # Over bound: SQL pre-count short-circuits BEFORE loading claims/artifacts.
+    called = False
+
+    async def _fail_if_loaded(*args: Any, **kwargs: Any) -> list[Any]:
+        nonlocal called
+        called = True
+        raise AssertionError("SQL pre-count failed to short-circuit hydration")
+
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_NODES", 14)
+    monkeypatch.setattr(_provenance_loader, "_load_latest_claims_sql", _fail_if_loaded)
+    rejected = await client.get("/api/v1/runs/prov-sql/provenance", headers=_as(ORG_A))
+    assert rejected.status_code == 413, rejected.text
+    assert not called
+
+    # Edge cap also short-circuits in SQL BEFORE hydrating evidence/claims.
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_NODES", 5_000)
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_EDGES", 5)
+    edge_rejected = await client.get(
+        "/api/v1/runs/prov-sql/provenance", headers=_as(ORG_A)
+    )
+    assert edge_rejected.status_code == 413, edge_rejected.text
+    assert edge_rejected.json()["error"]["details"]["counts"]["edges"] > 5
+    assert not called
+
+    # Exact edge boundary on a run whose attempt has no assigned worker succeeds.
+    async with factory() as db:
+        await _seed_run(db, ORG_A, "prov-exact-edge")
+    monkeypatch.undo()
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_EDGES", 1)
+    exact_edge = await client.get(
+        "/api/v1/runs/prov-exact-edge/provenance", headers=_as(ORG_A)
+    )
+    assert exact_edge.status_code == 200, exact_edge.text
+    assert len(exact_edge.json()["wasDerivedFrom"]) == 1
