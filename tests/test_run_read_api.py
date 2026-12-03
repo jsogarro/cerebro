@@ -7422,3 +7422,274 @@ async def test_run_provenance_static_pool_cancel_during_inflight_aiosqlite_sqlit
         monkeypatch.setattr(aiosqlite.Cursor, "execute", orig_cursor_execute)
         event.remove(engine.sync_engine, "connect", _on_connect)
         await engine.dispose()
+
+
+async def test_run_provenance_api_redacts_sso_saml_oauth_cas_params_and_bare_jwts(
+    seeded,
+) -> None:
+    import base64
+    from urllib.parse import quote
+
+    def _b64u(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    client, factory = seeded
+    jar_payload_b64 = _b64u(b'{"iss":"app1","sub":"API_JAR_SECRET_1"}')
+    jar_jwt = ".".join(
+        (_b64u(b'{"alg":"RS256","typ":"JWT"}'), jar_payload_b64, "API_JAR_SIG_1")
+    )
+    path_jwt = ".".join(
+        (
+            _b64u(b'{"alg":"RS256"}'),
+            _b64u(b'{"sub":"API_PATH_JWT_2"}'),
+            "API_PATH_JWT_SIG_2",
+        )
+    )
+    nested_sso = quote(
+        "https://sso.example.org/acs?SAMLResponse=API_SAML_NESTED_3"
+        "&client_assertion=API_CA_NESTED_3&ticket=API_CAS_NESTED_3",
+        safe="",
+    )
+    benign_uri = (
+        "https://idp.example.org/authorize"
+        "?client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+        "&login_hint=researcher&request=summary&ticket_id=T-42&article=7"
+    )
+
+    async with factory() as db:
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-sso-jwt",
+            external_uri=(
+                "https://sso.example.org/acs"
+                "?SAMLResponse=API_SAML_DIRECT_1&client_assertion=API_CA_DIRECT_1"
+                "&assertion=API_ASSERT_DIRECT_1&id_token_hint=API_IDH_DIRECT_1"
+                "&access_token_hint=API_ACCH_DIRECT_1&SAMLart=API_ART_DIRECT_1"
+                "&ticket=API_CAS_DIRECT_1&RelayState=home"
+            ),
+        )
+        org_id = uuid.UUID(ORG_A)
+        db.add_all(
+            [
+                AgentEvidence(
+                    evidence_id="prov-sso-jwt-ev-jar",
+                    run_id="prov-sso-jwt",
+                    task_id="prov-sso-jwt-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri=(
+                        f"https://idp.example.org/authorize?client_id=app1"
+                        f"&request={jar_jwt}&scope=openid"
+                    ),
+                    snapshot_artifact_id="prov-sso-jwt-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:0-10",
+                    locator_scheme="bytes",
+                    locator_start=0,
+                    locator_end=10,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=20),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-sso-jwt-ev-nested-mat",
+                    run_id="prov-sso-jwt",
+                    task_id="prov-sso-jwt-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri=(
+                        f"https://proxy.example.org/api;ticket=API_MAT_TKT_4;v=2/r"
+                        f"?ref=1&next={nested_sso}#/cb?SAMLart=API_FRAG_ART_4&page=1"
+                    ),
+                    snapshot_artifact_id="prov-sso-jwt-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:11-20",
+                    locator_scheme="bytes",
+                    locator_start=11,
+                    locator_end=20,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=21),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-sso-jwt-ev-path-jwt",
+                    run_id="prov-sso-jwt",
+                    task_id="prov-sso-jwt-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri=f"https://idp.example.org/auth/{path_jwt}/cb",
+                    snapshot_artifact_id="prov-sso-jwt-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:21-30",
+                    locator_scheme="bytes",
+                    locator_start=21,
+                    locator_end=30,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=22),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-sso-jwt-ev-benign",
+                    run_id="prov-sso-jwt",
+                    task_id="prov-sso-jwt-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri=benign_uri,
+                    snapshot_artifact_id="prov-sso-jwt-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:31-40",
+                    locator_scheme="bytes",
+                    locator_start=31,
+                    locator_end=40,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=23),
+                ),
+            ]
+        )
+        await db.commit()
+
+    resp = await client.get("/api/v1/runs/prov-sso-jwt/provenance", headers=_as(ORG_A))
+    assert resp.status_code == 200, resp.text
+    body = resp.text
+    for forbidden in (
+        "API_SAML_DIRECT_1",
+        "API_CA_DIRECT_1",
+        "API_ASSERT_DIRECT_1",
+        "API_IDH_DIRECT_1",
+        "API_ACCH_DIRECT_1",
+        "API_ART_DIRECT_1",
+        "API_CAS_DIRECT_1",
+        "API_JAR_SIG_1",
+        jar_payload_b64,
+        "API_PATH_JWT_SIG_2",
+        "API_SAML_NESTED_3",
+        "API_CA_NESTED_3",
+        "API_CAS_NESTED_3",
+        "API_MAT_TKT_4",
+        "API_FRAG_ART_4",
+    ):
+        assert forbidden not in body, f"Leaked: {forbidden}"
+
+    doc = resp.json()
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert ev_by_id["prov-sso-jwt-ev-jar"]["cerebro:source_uri"] == (
+        "https://idp.example.org/authorize?client_id=app1&request=[REDACTED]&scope=openid"
+    )
+    assert "v=2/r" in ev_by_id["prov-sso-jwt-ev-nested-mat"]["cerebro:source_uri"]
+    assert "page=1" in ev_by_id["prov-sso-jwt-ev-nested-mat"]["cerebro:source_uri"]
+    assert "cerebro:source_uri" not in ev_by_id["prov-sso-jwt-ev-path-jwt"]
+    assert ev_by_id["prov-sso-jwt-ev-benign"]["cerebro:source_uri"] == benign_uri
+
+
+async def test_run_provenance_api_colliding_redacted_worker_name_matches_sql_precount_and_relations(
+    seeded, monkeypatch
+) -> None:
+    import hashlib
+
+    from src.core.claims import run_provenance
+    from src.core.config import settings
+
+    secret_val = "API_WORKER_COLLISION_SECRET_987"
+    monkeypatch.setattr(settings, "OPENALEX_API_KEY", secret_val)
+
+    secret_worker = f"worker-{secret_val}"
+    full_digest = hashlib.sha256(secret_worker.encode("utf-8")).hexdigest()
+    literal_old16 = f"redacted-{full_digest[:16]}"
+    literal_dot64 = f"redacted.{full_digest}"
+
+    client, factory = seeded
+    async with factory() as db:
+        await _seed_provenance_run(db, ORG_A, "prov-agent-ns")
+        org_id = uuid.UUID(ORG_A)
+        extra_specs = [
+            ("prov-agent-ns-t-sec", "prov-agent-ns-att-sec", secret_worker),
+            ("prov-agent-ns-t-old16", "prov-agent-ns-att-old16", literal_old16),
+            ("prov-agent-ns-t-dot64", "prov-agent-ns-att-dot64", literal_dot64),
+        ]
+        for idx, (task_id, attempt_id, worker_name) in enumerate(extra_specs, start=1):
+            db.add(
+                AgentRunTask(
+                    task_id=task_id,
+                    run_id="prov-agent-ns",
+                    organization_id=org_id,
+                    task_key=f"k-{idx}",
+                    task_type="research",
+                    objective="obj",
+                    idempotency_key=f"idem-{task_id}",
+                    assigned_worker_type=worker_name,
+                    status="succeeded",
+                    created_at=T0 + timedelta(seconds=idx),
+                    updated_at=T0 + timedelta(seconds=idx),
+                )
+            )
+            db.add(
+                AgentTaskAttempt(
+                    attempt_id=attempt_id,
+                    task_id=task_id,
+                    run_id="prov-agent-ns",
+                    organization_id=org_id,
+                    ordinal=1,
+                    idempotency_key=f"idem-{attempt_id}",
+                    status="succeeded",
+                    started_at=T0 + timedelta(seconds=idx),
+                    completed_at=T0 + timedelta(seconds=idx + 5),
+                    created_at=T0 + timedelta(seconds=idx),
+                    updated_at=T0 + timedelta(seconds=idx + 5),
+                )
+            )
+        await db.commit()
+
+    # Seeded run has 14 base nodes + 3 extra attempts + 3 extra distinct agents = 20 exact nodes.
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_NODES", 20)
+    resp = await client.get("/api/v1/runs/prov-agent-ns/provenance", headers=_as(ORG_A))
+    assert resp.status_code == 200, resp.text
+    assert secret_val not in resp.text
+
+    doc = resp.json()
+    agents = doc["agent"]
+    assert len(agents) == 4
+    total_emitted = len(doc["activity"]) + len(doc["entity"]) + len(agents)
+    assert total_emitted == 20
+
+    redacted_node = f"cerebro:agent.redacted.{full_digest}"
+    old16_node = f"cerebro:agent.raw.redacted-{full_digest[:16]}"
+    dot64_node = f"cerebro:agent.raw.redacted_2e{full_digest}"
+    base_node = "cerebro:agent.raw.literature_5freview"
+    assert set(agents) == {redacted_node, old16_node, dot64_node, base_node}
+    assert agents[redacted_node]["cerebro:worker_type"] == "worker-[REDACTED]"
+    assert agents[old16_node]["cerebro:worker_type"] == literal_old16
+    assert agents[dot64_node]["cerebro:worker_type"] == literal_dot64
+
+    assoc = {
+        rel["prov:activity"]: rel["prov:agent"]
+        for rel in doc["wasAssociatedWith"].values()
+    }
+    assert assoc == {
+        "cerebro:attempt.prov-agent-ns-att": base_node,
+        "cerebro:attempt.prov-agent-ns-att-sec": redacted_node,
+        "cerebro:attempt.prov-agent-ns-att-old16": old16_node,
+        "cerebro:attempt.prov-agent-ns-att-dot64": dot64_node,
+    }
+    for rel in doc["wasAssociatedWith"].values():
+        assert rel["prov:activity"] in doc["activity"]
+        assert rel["prov:agent"] in agents
+
+    # SQL pre-count (4 agents, 20 total nodes) agrees with emitted node count at limit=19.
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_NODES", 19)
+    rejected = await client.get(
+        "/api/v1/runs/prov-agent-ns/provenance", headers=_as(ORG_A)
+    )
+    assert rejected.status_code == 413
+    details = rejected.json()["error"]["details"]
+    assert details["counts"]["agents"] == 4
+    assert details["counts"]["total"] == 20

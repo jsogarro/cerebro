@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import re
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
@@ -80,7 +82,7 @@ _NESTED_USERINFO_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)(?:https?:[\\/]*|[\\/]{2,})[^\\/?#\s]*@"
 )
 _QUERY_CREDENTIAL_EXACT: Final[frozenset[str]] = frozenset(
-    {"sig", "jwt", "session", "key", "tempurlsig", "code"}
+    {"sig", "jwt", "session", "key", "tempurlsig", "code", "ticket"}
 )
 _QUERY_CREDENTIAL_SUFFIXES: Final[tuple[str, ...]] = (
     "signature",
@@ -91,6 +93,10 @@ _QUERY_CREDENTIAL_SUFFIXES: Final[tuple[str, ...]] = (
     "accesstoken",
     "refreshtoken",
     "idtoken",
+    "tokenhint",
+    "assertion",
+    "samlresponse",
+    "samlart",
     "apikey",
     "accesskey",
     "secretkey",
@@ -117,6 +123,9 @@ _QUERY_DELIM_RE: Final[re.Pattern[str]] = re.compile(r"([&;])")
 _KEY_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"[\s,]+")
 _EMBEDDED_DOI_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)(?:https?://(?:[a-z0-9-]+\.)*doi\.org\.?(?::\d+)?/|doi:)"
+)
+_DOTTED_RUN_RE: Final[re.Pattern[str]] = re.compile(
+    r"[A-Za-z0-9_-]+={0,2}(?:\.[A-Za-z0-9_-]*={0,2}){2,}"
 )
 
 
@@ -240,7 +249,50 @@ def _decode_variants(text: str) -> tuple[list[str], bool]:
     return results, converged
 
 
+def _is_jwt_header_segment(segment: str) -> bool:
+    if segment.startswith("eyJ"):
+        return True
+    stripped = segment.rstrip("=")
+    if len(stripped) < 8:
+        return False
+    padded = stripped + "=" * (-len(stripped) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+        parsed = json.loads(decoded)
+    except (ValueError, UnicodeDecodeError):
+        return False
+    return isinstance(parsed, dict) and bool(parsed)
+
+
+def _has_bare_jwt(text: str) -> bool:
+    if "." not in text:
+        return False
+    for match in _DOTTED_RUN_RE.finditer(text):
+        parts = match.group(0).split(".")
+        for idx in range(len(parts) - 2):
+            header, payload, signature = parts[idx], parts[idx + 1], parts[idx + 2]
+            if len(header.rstrip("=")) < 7 or not _is_jwt_header_segment(header):
+                continue
+            payload_len = len(payload.rstrip("="))
+            sig_len = len(signature.rstrip("="))
+            if payload_len >= 3 and sig_len >= 3:
+                return True
+            if payload_len >= 3 and not signature and _is_jwt_header_segment(payload):
+                return True
+            if (
+                not payload
+                and idx + 4 < len(parts)
+                and all(
+                    len(parts[idx + offset].rstrip("=")) >= 3 for offset in (2, 3, 4)
+                )
+            ):
+                return True
+    return False
+
+
 def _has_credential_value_pattern(text: str) -> bool:
+    if _has_bare_jwt(text):
+        return True
     redacted = redact(text, known_secret_values=frozenset())
     return isinstance(redacted, str) and redacted != text
 
@@ -791,15 +843,11 @@ def _build_agents(
     agent_nodes: dict[str, str] = {}
     for worker_type in worker_types:
         safe_worker = matcher.redact_text(worker_type)
-        id_token = (
-            worker_type
-            if safe_worker == worker_type
-            else (
-                "redacted-"
-                f"{hashlib.sha256(worker_type.encode('utf-8')).hexdigest()[:16]}"
-            )
-        )
-        node = _node_id("agent", id_token)
+        if safe_worker == worker_type:
+            node = _node_id("agent", "raw", worker_type)
+        else:
+            digest = hashlib.sha256(worker_type.encode("utf-8")).hexdigest()
+            node = _node_id("agent", "redacted", digest)
         agent_nodes[worker_type] = node
         agents[node] = {
             "prov:type": _qname("prov:SoftwareAgent"),

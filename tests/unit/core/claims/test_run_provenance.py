@@ -2772,3 +2772,518 @@ def test_configured_secret_values_collects_redis_ssl_password_and_avoids_db_quer
         assert false_positive not in secrets, (
             f"False-positive prefix/fragment collected as secret: {false_positive}"
         )
+
+
+def test_build_run_provenance_redacts_saml_oauth_oidc_cas_params_and_bare_jwts() -> (
+    None
+):
+    import base64
+    from urllib.parse import quote
+
+    def _b64u(raw: bytes, *, pad: bool = False) -> str:
+        encoded = base64.urlsafe_b64encode(raw).decode("ascii")
+        return encoded if pad else encoded.rstrip("=")
+
+    def _jwt(
+        header: bytes, payload: bytes, sig: str, *, sep: str = ".", pad: bool = False
+    ) -> str:
+        return sep.join((_b64u(header, pad=pad), _b64u(payload, pad=pad), sig))
+
+    base = _make_fixture_records()
+    jar_payload_b64 = _b64u(b'{"iss":"app1","sub":"JAR_SECRET_10"}')
+    jar_jwt = _jwt(
+        b'{"alg":"RS256","typ":"JWT"}',
+        b'{"iss":"app1","sub":"JAR_SECRET_10"}',
+        "JAR_SIG_SECRET_10",
+    )
+    ws_jwt = _jwt(b'{ "alg": "RS256" }', b'{"sub":"WS_JWT_11"}', "WS_JWT_SIG_11")
+    lead_ws_jwt = _jwt(b' {"alg":"HS256"}', b'{"sub":"LEADWS_12"}', "LEADWS_SIG_12")
+    dot_prefixed_jwt = _jwt(
+        b'{"alg":"HS256"}', b'{"sub":"DOT_JWT_13"}', "DOT_JWT_SIG_13"
+    )
+    padded_jwt = _jwt(
+        b'{"alg":"HS256"}',
+        b'{"sub":"PAD_JWT_14"}',
+        "PAD_JWT_SIG_14==",
+        pad=True,
+    )
+    encdot_jwt = _jwt(
+        b'{"alg":"HS256"}',
+        b'{"sub":"ENCDOT_15"}',
+        "ENC_DOT_SIG_15",
+        sep="%2E",
+    )
+    path_jwt = _jwt(b'{"alg":"RS256"}', b'{"sub":"PATH_JWT_16"}', "PATH_JWT_SIG_16")
+    frag_bare_jwt = _jwt(
+        b'{"alg":"RS256"}', b'{"sub":"FRAG_JWT_17"}', "FRAG_JWT_SIG_17"
+    )
+    noeq_jwt = _jwt(b'{"alg":"RS256"}', b'{"sub":"NOEQ_JWT_18"}', "NOEQ_JWT_SIG_18")
+    doi_jwt = _jwt(b'{"alg":"RS256"}', b'{"sub":"DOI_JWT_19"}', "DOI_JWT_SIG_19")
+    semi_jwt = _jwt(b'{"alg":"RS256"}', b'{"sub":"SEMI_JWT_20"}', "SEMI_JWT_SIG_20")
+    frag_q_jwt = _jwt(b'{"alg":"RS256"}', b'{"sub":"FRAGQUERY_21"}', "FRAGQ_JWT_SIG_21")
+    matrix_jwt = _jwt(
+        b'{"alg":"RS256"}', b'{"sub":"MATRIX_JWT_22"}', "MATRIX_JWT_SIG_22"
+    )
+    nested_jar_jwt = _jwt(
+        b'{"alg":"RS256"}', b'{"sub":"NESTED_JAR_23"}', "NESTED_JAR_SIG_23"
+    )
+    unsecured_payload_b64 = _b64u(b'{"sub":"UNSECURED_JWT_24"}')
+    unsecured_jwt = _jwt(b'{"alg":"none"}', b'{"sub":"UNSECURED_JWT_24"}', "")
+    dir_jwe = ".".join(
+        (
+            _b64u(b'{"alg":"dir","enc":"A256GCM"}'),
+            "",
+            "IV_SECRET_25",
+            "CIPHER_SECRET_25",
+            "TAG_SECRET_25",
+        )
+    )
+
+    nested_saml = quote(
+        "https://sso.example.org/acs?SAMLResponse=SAML_NESTED_1&client_assertion=CA_NESTED_1",
+        safe="",
+    )
+    nested_oidc = quote(
+        "https://idp.example.org/logout?id_token_hint=IDHINT_NESTED_2"
+        "&access_token_hint=ACCHINT_NESTED_2&assertion=ASSERT_NESTED_2",
+        safe="",
+    )
+    nested_cas_art = quote(
+        "https://cas.example.org/cb?ticket=ST_NESTED_3&SAMLart=SAMLART_NESTED_3",
+        safe="",
+    )
+    nested_jar = quote(
+        f"https://idp.example.org/authorize?request={nested_jar_jwt}&client_id=app1",
+        safe="",
+    )
+    dbl_nested_saml = quote(
+        quote("https://sso.example.org/acs?SAMLResponse=SAML_DBL_4", safe=""),
+        safe="",
+    )
+    dbl_nested_jar = quote(nested_jar, safe="")
+    triple_nested_ticket = "https://cas.example.org/cb?ticket=ST_TRIPLE_5"
+    for _ in range(3):
+        triple_nested_ticket = quote(triple_nested_ticket, safe="")
+    quad_nonconv_saml = "https://sso.example.org/acs?SAMLResponse=SAML_QUAD_6"
+    for _ in range(4):
+        quad_nonconv_saml = quote(quad_nonconv_saml, safe="")
+
+    benign_uri = (
+        "https://idp.example.org/authorize"
+        "?client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+        "&response_type=authorization_flow&login_hint=researcher&search_hint=papers"
+        "&request=summary&article=42&start=1&ticket_id=SUP-99&ticket_number=100"
+        "&version=1.2.3&file=report.2026.final"
+    )
+
+    cases = [
+        (
+            "ev-client-assertion",
+            "https://idp.example.org/token?client_assertion=OAUTH_CA_DIRECT_1&ref=1",
+        ),
+        (
+            "ev-client-assertion-upper",
+            "https://idp.example.org/token?CLIENT-ASSERTION=OAUTH_CA_UPPER_2&ref=2",
+        ),
+        (
+            "ev-saml-response",
+            "https://sso.example.org/acs?SAMLResponse=SAML_RESP_DIRECT_3&RelayState=home",
+        ),
+        (
+            "ev-saml-response-snake",
+            "https://sso.example.org/acs?saml_response=SAML_RESP_SNAKE_4&ref=4",
+        ),
+        (
+            "ev-assertion",
+            "https://idp.example.org/token?assertion=BARE_ASSERT_DIRECT_5&ref=5",
+        ),
+        (
+            "ev-id-token-hint",
+            "https://idp.example.org/logout?id_token_hint=OIDC_IDHINT_6&state=bye",
+        ),
+        (
+            "ev-access-token-hint",
+            "https://idp.example.org/introspect?access_token_hint=OIDC_ACCHINT_7&ref=7",
+        ),
+        (
+            "ev-samlart",
+            "https://sso.example.org/acs?SAMLart=SAML_ART_DIRECT_8&RelayState=r8",
+        ),
+        (
+            "ev-cas-ticket",
+            "https://cas.example.org/serviceValidate?ticket=ST-CAS-DIRECT-9&service=https://app.example.org/app",
+        ),
+        (
+            "ev-jar-jwt",
+            f"https://idp.example.org/authorize?client_id=app1&request={jar_jwt}&scope=openid",
+        ),
+        (
+            "ev-ws-jwt",
+            f"https://idp.example.org/authorize?payload={ws_jwt}&ref=11",
+        ),
+        (
+            "ev-lead-ws-jwt",
+            f"https://idp.example.org/authorize?payload={lead_ws_jwt}&ref=12",
+        ),
+        (
+            "ev-dot-prefixed-jwt",
+            f"https://idp.example.org/authorize?payload=prefix123.{dot_prefixed_jwt}&ref=13",
+        ),
+        (
+            "ev-padded-jwt",
+            f"https://idp.example.org/authorize?request={padded_jwt}&ref=14",
+        ),
+        (
+            "ev-encdot-jwt",
+            f"https://idp.example.org/authorize?request={encdot_jwt}&ref=15",
+        ),
+        ("ev-path-jwt", f"https://idp.example.org/auth/{path_jwt}/cb"),
+        (
+            "ev-unsecured-jwt",
+            f"https://idp.example.org/authorize?request={unsecured_jwt}&ref=24",
+        ),
+        (
+            "ev-dir-jwe",
+            f"https://idp.example.org/authorize?request={dir_jwe}&ref=25",
+        ),
+        ("ev-frag-bare-jwt", f"https://idp.example.org/#{frag_bare_jwt}"),
+        ("ev-noeq-jwt", f"https://idp.example.org/p?{noeq_jwt}"),
+        ("ev-doi-jwt", f"doi:10.1000/{doi_jwt}"),
+        ("ev-nested-saml", f"https://proxy.example.org/r?ref=30&next={nested_saml}"),
+        ("ev-nested-oidc", f"https://proxy.example.org/r?ref=31&next={nested_oidc}"),
+        ("ev-nested-cas", f"https://proxy.example.org/r?ref=32&next={nested_cas_art}"),
+        ("ev-nested-jar", f"https://proxy.example.org/r?ref=33&next={nested_jar}"),
+        (
+            "ev-dbl-nested-saml",
+            f"https://proxy.example.org/r?ref=34&next={dbl_nested_saml}",
+        ),
+        (
+            "ev-dbl-nested-jar",
+            f"https://proxy.example.org/r?ref=35&next={dbl_nested_jar}",
+        ),
+        (
+            "ev-triple-ticket",
+            f"https://proxy.example.org/r?ref=36&next={triple_nested_ticket}",
+        ),
+        (
+            "ev-quad-nonconv-saml",
+            f"https://proxy.example.org/r?next={quad_nonconv_saml}",
+        ),
+        (
+            "ev-enc-keys",
+            "https://sso.example.org/cb?client%5Fassertion=ENCKEY_CA_40"
+            "&SAML%52esponse=ENCKEY_SAML_40&id%5Ftoken%5Fhint=ENCKEY_IDH_40"
+            "&SAML%61rt=ENCKEY_ART_40&tick%65t=ENCKEY_TKT_40&ref=40",
+        ),
+        (
+            "ev-semi-sso",
+            f"https://sso.example.org/cb?ref=41;client_assertion=SEMI_CA_41;"
+            f"SAMLResponse=SEMI_SAML_41;ticket=SEMI_TKT_41;request={semi_jwt}",
+        ),
+        (
+            "ev-frag-query-sso",
+            f"https://sso.example.org/#/cb?SAMLart=FRAGQ_ART_42"
+            f"&id_token_hint=FRAGQ_IDH_42&request={frag_q_jwt}&page=1",
+        ),
+        (
+            "ev-frag-bare-sso",
+            "https://sso.example.org/#assertion=FRAGB_ASSERT_43"
+            "&access_token_hint=FRAGB_ACCH_43&tab=2",
+        ),
+        (
+            "ev-matrix-sso",
+            f"https://sso.example.org/sso;ticket=MAT_TKT_44;SAMLResponse=MAT_SAML_44;"
+            f"request={matrix_jwt};v=3/acs",
+        ),
+        (
+            "ev-enc-matrix-sso",
+            "https://sso.example.org/sso%3Bclient_assertion%3DENCMAT_CA_45/acs",
+        ),
+        (
+            "ev-frag-matrix-sso",
+            "https://sso.example.org/#/sso;ticket=FRAGMAT_TKT_46;v=4?page=2",
+        ),
+        ("ev-benign-sso", benign_uri),
+    ]
+    extra_ev = [
+        AgentEvidence(
+            evidence_id=ev_id,
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri=uri,
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        )
+        for ev_id, uri in cases
+    ]
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=(*base.evidence, *extra_ev),
+        claim_supports=base.claim_supports,
+    )
+    doc = build_run_provenance(records)
+    serialized = json.dumps(doc)
+
+    for forbidden in (
+        "OAUTH_CA_DIRECT_1",
+        "OAUTH_CA_UPPER_2",
+        "SAML_RESP_DIRECT_3",
+        "SAML_RESP_SNAKE_4",
+        "BARE_ASSERT_DIRECT_5",
+        "OIDC_IDHINT_6",
+        "OIDC_ACCHINT_7",
+        "SAML_ART_DIRECT_8",
+        "ST-CAS-DIRECT-9",
+        "JAR_SIG_SECRET_10",
+        jar_payload_b64,
+        "WS_JWT_SIG_11",
+        "LEADWS_SIG_12",
+        "DOT_JWT_SIG_13",
+        "PAD_JWT_SIG_14",
+        "ENC_DOT_SIG_15",
+        "PATH_JWT_SIG_16",
+        "FRAG_JWT_SIG_17",
+        "NOEQ_JWT_SIG_18",
+        "DOI_JWT_SIG_19",
+        "SEMI_JWT_SIG_20",
+        "FRAGQ_JWT_SIG_21",
+        "MATRIX_JWT_SIG_22",
+        "NESTED_JAR_SIG_23",
+        unsecured_payload_b64,
+        "IV_SECRET_25",
+        "CIPHER_SECRET_25",
+        "TAG_SECRET_25",
+        "SAML_NESTED_1",
+        "CA_NESTED_1",
+        "IDHINT_NESTED_2",
+        "ACCHINT_NESTED_2",
+        "ASSERT_NESTED_2",
+        "ST_NESTED_3",
+        "SAMLART_NESTED_3",
+        "SAML_DBL_4",
+        "ST_TRIPLE_5",
+        "SAML_QUAD_6",
+        "ENCKEY_CA_40",
+        "ENCKEY_SAML_40",
+        "ENCKEY_IDH_40",
+        "ENCKEY_ART_40",
+        "ENCKEY_TKT_40",
+        "SEMI_CA_41",
+        "SEMI_SAML_41",
+        "SEMI_TKT_41",
+        "FRAGQ_ART_42",
+        "FRAGQ_IDH_42",
+        "FRAGB_ASSERT_43",
+        "FRAGB_ACCH_43",
+        "MAT_TKT_44",
+        "MAT_SAML_44",
+        "ENCMAT_CA_45",
+        "FRAGMAT_TKT_46",
+    ):
+        assert forbidden not in serialized, f"Leaked: {forbidden}"
+
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert ev_by_id["ev-client-assertion"]["cerebro:source_uri"] == (
+        "https://idp.example.org/token?client_assertion=[REDACTED]&ref=1"
+    )
+    assert ev_by_id["ev-saml-response"]["cerebro:source_uri"] == (
+        "https://sso.example.org/acs?SAMLResponse=[REDACTED]&RelayState=home"
+    )
+    assert ev_by_id["ev-assertion"]["cerebro:source_uri"] == (
+        "https://idp.example.org/token?assertion=[REDACTED]&ref=5"
+    )
+    assert ev_by_id["ev-id-token-hint"]["cerebro:source_uri"] == (
+        "https://idp.example.org/logout?id_token_hint=[REDACTED]&state=bye"
+    )
+    assert ev_by_id["ev-access-token-hint"]["cerebro:source_uri"] == (
+        "https://idp.example.org/introspect?access_token_hint=[REDACTED]&ref=7"
+    )
+    assert ev_by_id["ev-samlart"]["cerebro:source_uri"] == (
+        "https://sso.example.org/acs?SAMLart=[REDACTED]&RelayState=r8"
+    )
+    assert ev_by_id["ev-cas-ticket"]["cerebro:source_uri"] == (
+        "https://cas.example.org/serviceValidate?ticket=[REDACTED]&service=https://app.example.org/app"
+    )
+    assert ev_by_id["ev-jar-jwt"]["cerebro:source_uri"] == (
+        "https://idp.example.org/authorize?client_id=app1&request=[REDACTED]&scope=openid"
+    )
+    assert "ref=11" in ev_by_id["ev-ws-jwt"]["cerebro:source_uri"]
+    assert "ref=12" in ev_by_id["ev-lead-ws-jwt"]["cerebro:source_uri"]
+    assert "ref=13" in ev_by_id["ev-dot-prefixed-jwt"]["cerebro:source_uri"]
+    assert "ref=14" in ev_by_id["ev-padded-jwt"]["cerebro:source_uri"]
+    assert "ref=15" in ev_by_id["ev-encdot-jwt"]["cerebro:source_uri"]
+    assert ev_by_id["ev-unsecured-jwt"]["cerebro:source_uri"] == (
+        "https://idp.example.org/authorize?request=[REDACTED]&ref=24"
+    )
+    assert ev_by_id["ev-dir-jwe"]["cerebro:source_uri"] == (
+        "https://idp.example.org/authorize?request=[REDACTED]&ref=25"
+    )
+    assert "ref=30" in ev_by_id["ev-nested-saml"]["cerebro:source_uri"]
+    assert "ref=33" in ev_by_id["ev-nested-jar"]["cerebro:source_uri"]
+    assert "ref=40" in ev_by_id["ev-enc-keys"]["cerebro:source_uri"]
+    assert "ref=41" in ev_by_id["ev-semi-sso"]["cerebro:source_uri"]
+    assert "page=1" in ev_by_id["ev-frag-query-sso"]["cerebro:source_uri"]
+    assert "tab=2" in ev_by_id["ev-frag-bare-sso"]["cerebro:source_uri"]
+    assert "v=3/acs" in ev_by_id["ev-matrix-sso"]["cerebro:source_uri"]
+    assert "v=4?page=2" in ev_by_id["ev-frag-matrix-sso"]["cerebro:source_uri"]
+
+    for dropped in (
+        "ev-path-jwt",
+        "ev-frag-bare-jwt",
+        "ev-noeq-jwt",
+        "ev-doi-jwt",
+        "ev-quad-nonconv-saml",
+        "ev-enc-matrix-sso",
+    ):
+        assert "cerebro:source_uri" not in ev_by_id[dropped], (
+            f"Expected fail-closed omission for {dropped}"
+        )
+
+    assert ev_by_id["ev-benign-sso"]["cerebro:source_uri"] == benign_uri
+
+
+def test_build_run_provenance_namespaces_raw_and_redacted_agent_ids_with_full_digest() -> (
+    None
+):
+    import hashlib
+    import re
+
+    qname_re = re.compile(r"^cerebro:[a-z]+\.[A-Za-z0-9._-]+$")
+    base = _make_fixture_records()
+    secret_a = "AGENT_SECRET_ALPHA_987654"
+    secret_b = "AGENT_SECRET_BRAVO_123456"
+    worker_secret_a = f"worker-{secret_a}"
+    worker_secret_b = f"worker-{secret_b}"
+    digest_a = hashlib.sha256(worker_secret_a.encode("utf-8")).hexdigest()
+    digest_b = hashlib.sha256(worker_secret_b.encode("utf-8")).hexdigest()
+    assert len(digest_a) == 64
+
+    extra_worker_names = [
+        ("t-secret-a", "att-secret-a", worker_secret_a),
+        ("t-secret-b", "att-secret-b", worker_secret_b),
+        ("t-lit-old16", "att-lit-old16", f"redacted-{digest_a[:16]}"),
+        ("t-lit-full64", "att-lit-full64", f"redacted-{digest_a}"),
+        ("t-lit-dot64", "att-lit-dot64", f"redacted.{digest_a}"),
+        ("t-lit-raw", "att-lit-raw", "raw.literature_review"),
+    ]
+    extra_tasks = tuple(
+        AgentRunTask(
+            task_id=task_id,
+            run_id="run-1",
+            organization_id=ORG_A,
+            task_key=task_id,
+            task_type="research",
+            objective="obj",
+            idempotency_key=f"idem-{task_id}",
+            assigned_worker_type=worker_name,
+            status="succeeded",
+            created_at=T0,
+            updated_at=T0,
+        )
+        for task_id, _, worker_name in extra_worker_names
+    )
+    extra_attempts = tuple(
+        AgentTaskAttempt(
+            attempt_id=attempt_id,
+            task_id=task_id,
+            run_id="run-1",
+            organization_id=ORG_A,
+            ordinal=1,
+            idempotency_key=f"idem-{attempt_id}",
+            status="succeeded",
+            started_at=T0,
+            completed_at=T0 + timedelta(seconds=10),
+            created_at=T0,
+            updated_at=T0,
+        )
+        for task_id, attempt_id, _ in extra_worker_names
+    )
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=(*base.tasks, *extra_tasks),
+        attempts=(*base.attempts, *extra_attempts),
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=base.evidence,
+        claim_supports=base.claim_supports,
+    )
+    # Base 14 nodes + 6 extra attempts + 6 extra distinct agents = 26 exact nodes.
+    doc = build_run_provenance(
+        records,
+        known_secret_values=frozenset({secret_a, secret_b}),
+        max_nodes=26,
+    )
+    serialized = json.dumps(doc)
+    assert secret_a not in serialized
+    assert secret_b not in serialized
+
+    agents = doc["agent"]
+    assert len(agents) == 7
+    for node_id in agents:
+        assert qname_re.match(node_id), f"Invalid agent qname: {node_id}"
+
+    redacted_a_id = f"cerebro:agent.redacted.{digest_a}"
+    redacted_b_id = f"cerebro:agent.redacted.{digest_b}"
+    old16_raw_id = f"cerebro:agent.raw.redacted-{digest_a[:16]}"
+    full64_raw_id = f"cerebro:agent.raw.redacted-{digest_a}"
+    dot64_raw_id = f"cerebro:agent.raw.redacted_2e{digest_a}"
+    raw_prefix_id = "cerebro:agent.raw.raw_2eliterature_5freview"
+    base_raw_id = "cerebro:agent.raw.literature_5freview"
+
+    assert set(agents) == {
+        redacted_a_id,
+        redacted_b_id,
+        old16_raw_id,
+        full64_raw_id,
+        dot64_raw_id,
+        raw_prefix_id,
+        base_raw_id,
+    }
+    assert agents[redacted_a_id]["cerebro:worker_type"] == "worker-[REDACTED]"
+    assert agents[redacted_b_id]["cerebro:worker_type"] == "worker-[REDACTED]"
+    assert agents[old16_raw_id]["cerebro:worker_type"] == f"redacted-{digest_a[:16]}"
+    assert agents[dot64_raw_id]["cerebro:worker_type"] == f"redacted.{digest_a}"
+
+    # Each attempt must associate with its own distinct agent node.
+    attempt_to_agent = {
+        rel["prov:activity"]: rel["prov:agent"]
+        for rel in doc["wasAssociatedWith"].values()
+    }
+    assert len(attempt_to_agent) == 7
+    assert attempt_to_agent["cerebro:attempt.att-1"] == base_raw_id
+    assert attempt_to_agent["cerebro:attempt.att-secret-a"] == redacted_a_id
+    assert attempt_to_agent["cerebro:attempt.att-secret-b"] == redacted_b_id
+    assert attempt_to_agent["cerebro:attempt.att-lit-old16"] == old16_raw_id
+    assert attempt_to_agent["cerebro:attempt.att-lit-full64"] == full64_raw_id
+    assert attempt_to_agent["cerebro:attempt.att-lit-dot64"] == dot64_raw_id
+    assert attempt_to_agent["cerebro:attempt.att-lit-raw"] == raw_prefix_id
+    _assert_no_dangling_references(doc)
+
+    with pytest.raises(ProvenanceTooLargeError) as exc_info:
+        build_run_provenance(
+            records,
+            known_secret_values=frozenset({secret_a, secret_b}),
+            max_nodes=25,
+        )
+    assert exc_info.value.counts["agents"] == 7
+    assert exc_info.value.total_nodes == 26
