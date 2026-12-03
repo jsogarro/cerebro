@@ -9,9 +9,11 @@ import {
   adaptRun,
   adaptRunCollection,
   adaptTask,
+  evidenceRefetchInterval,
   runRefetchInterval,
   runsRefetchInterval,
   subresourceRefetchInterval,
+  UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS,
 } from '../../src/api/runs';
 import {
   availableEvidenceFixture,
@@ -180,6 +182,37 @@ test.describe('workbench transport contracts', () => {
         0,
       ),
     ).toBe(false);
+
+    const liveUploadEvidence = adaptEvidenceCollection({
+      items: [
+        {
+          ...availableEvidenceFixture,
+          source_type: 'uploaded_document',
+          excerpt: 'Live upload excerpt',
+        },
+      ],
+    });
+    const purgedUploadEvidence = adaptEvidenceCollection({
+      items: [
+        {
+          ...unavailableEvidenceFixture,
+          source_type: 'uploaded_document',
+          source_status: 'source_purged',
+          excerpt: null,
+        },
+      ],
+    });
+    const webEvidence = adaptEvidenceCollection({
+      items: [availableEvidenceFixture],
+    });
+
+    expect(evidenceRefetchInterval('running', liveUploadEvidence, 0)).toBe(2_000);
+    expect(evidenceRefetchInterval('completed', liveUploadEvidence, 0)).toBe(
+      UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS,
+    );
+    expect(evidenceRefetchInterval('completed', purgedUploadEvidence, 0)).toBe(false);
+    expect(evidenceRefetchInterval('completed', webEvidence, 0)).toBe(false);
+    expect(evidenceRefetchInterval('completed', liveUploadEvidence, 3)).toBe(false);
   });
 
   test('adapts evaluation explanation from explanation, rationale, or default text', () => {

@@ -323,3 +323,33 @@ def test_redact_pem_pattern_stays_linear_on_unclosed_private_key_headers() -> No
 
     large_closed = f"before {begin_plain}\n{'A' * 18_000}\n{end_pem} after"
     assert redact(large_closed) == f"before {REDACTION_MARKER} after"
+
+
+def test_redact_password_only_url_credentials() -> None:
+    cases = (
+        (
+            "redis://:example-password@redis:6379/0",
+            f"{REDACTION_MARKER}redis:6379/0",
+        ),
+        (
+            "rediss://:example-password@redis:6379/0",
+            f"{REDACTION_MARKER}redis:6379/0",
+        ),
+        (
+            "cache=redis://:p4ss:with:colons@redis.internal:6379/0 ok",
+            f"cache={REDACTION_MARKER}redis.internal:6379/0 ok",
+        ),
+    )
+    for raw, expected in cases:
+        redacted = redact(raw)
+        assert redacted == expected, f"failed on {raw!r}"
+        assert redact(redacted) == redacted
+
+    untouched = (
+        "redis://redis:6379/0",
+        "redis://:@redis:6379/0",
+        "https://example.test:8080/path",
+        "https://alice@example.test:8080/path",
+    )
+    for safe in untouched:
+        assert redact(safe) == safe

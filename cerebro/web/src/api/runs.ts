@@ -169,6 +169,7 @@ export const runKeys = {
 };
 
 const ACTIVE_POLL_INTERVAL_MS = 2_000;
+export const UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS = 30_000;
 const MAX_POLL_FAILURES = 3;
 
 function requiredStrings(
@@ -1158,6 +1159,26 @@ export function subresourceRefetchInterval(
   return lifecycleIsActive(runStatus) ? ACTIVE_POLL_INTERVAL_MS : false;
 }
 
+export function evidenceRefetchInterval(
+  runStatus: LifecycleState | undefined,
+  contract: CollectionContract<Evidence> | undefined,
+  failureCount: number,
+): number | false {
+  if (failureCount >= MAX_POLL_FAILURES) return false;
+  const activeInterval = subresourceRefetchInterval(runStatus, failureCount);
+  if (activeInterval !== false) return activeInterval;
+  if (
+    contract?.items.some(
+      (item) =>
+        item.sourceType === 'uploaded_document' &&
+        (item.availability === 'available' || item.excerpt !== null),
+    )
+  ) {
+    return UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS;
+  }
+  return false;
+}
+
 export function runsRefetchInterval(
   contract: CollectionContract<Run> | undefined,
   failureCount: number,
@@ -1261,21 +1282,12 @@ function useRunSubresource<T, C extends CollectionContract<T> = CollectionContra
   queryKey: readonly unknown[],
   queryFn: (id: string, signal?: AbortSignal) => Promise<C>,
   options: RunSubresourceOptions,
-  cachePolicy: {
-    staleTime?: number;
-    gcTime?: number;
-    refetchOnMount?: boolean | 'always';
-  } = {},
 ) {
   return useQuery({
     queryKey,
     queryFn: ({ signal }) => queryFn(runId, signal),
     enabled: runId.length > 0,
-    staleTime: cachePolicy.staleTime ?? 2_000,
-    ...(cachePolicy.gcTime === undefined ? {} : { gcTime: cachePolicy.gcTime }),
-    ...(cachePolicy.refetchOnMount === undefined
-      ? {}
-      : { refetchOnMount: cachePolicy.refetchOnMount }),
+    staleTime: 2_000,
     retry: 2,
     refetchInterval: (query) =>
       query.state.fetchFailureCount >= MAX_POLL_FAILURES
@@ -1291,12 +1303,27 @@ export const useRunTasks = (runId: string, options: RunSubresourceOptions = {}) 
   useRunSubresource(runId, runKeys.tasks(runId), fetchRunTasks, options);
 export const useRunEvents = (runId: string, options: RunSubresourceOptions = {}) =>
   useRunSubresource(runId, runKeys.events(runId), fetchRunEvents, options);
-export const useRunEvidence = (runId: string, options: RunSubresourceOptions = {}) =>
-  useRunSubresource(runId, runKeys.evidence(runId), fetchRunEvidence, options, {
+export function useRunEvidence(runId: string, options: RunSubresourceOptions = {}) {
+  return useQuery({
+    queryKey: runKeys.evidence(runId),
+    queryFn: ({ signal }) => fetchRunEvidence(runId, signal),
+    enabled: runId.length > 0,
     staleTime: 0,
     gcTime: 0,
     refetchOnMount: 'always',
+    retry: 2,
+    refetchInterval: (query) => {
+      if (query.state.fetchFailureCount >= MAX_POLL_FAILURES) return false;
+      if (options.keepPolling) return ACTIVE_POLL_INTERVAL_MS;
+      return evidenceRefetchInterval(
+        options.runStatus,
+        query.state.data,
+        query.state.fetchFailureCount,
+      );
+    },
+    refetchIntervalInBackground: false,
   });
+}
 export const useRunArtifacts = (runId: string, options: RunSubresourceOptions = {}) =>
   useRunSubresource(runId, runKeys.artifacts(runId), fetchRunArtifacts, options);
 export function useRunEvaluations(runId: string, options: RunSubresourceOptions = {}) {

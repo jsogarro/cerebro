@@ -12,6 +12,46 @@ function createDeferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
+function buildUploadRunStaticResponses(runId: string, objective: string): Record<string, unknown> {
+  const runPayload = {
+    run_id: runId,
+    status: 'completed',
+    dry_run: true,
+    objective,
+    workflow_id: 'literature-review',
+    workflow_version: '1.0.0',
+    routing_policy_version: '1.0.0',
+    created_at: '2026-12-01T10:00:00Z',
+    updated_at: '2026-12-01T10:01:00Z',
+    started_at: '2026-12-01T10:00:01Z',
+    completed_at: '2026-12-01T10:01:00Z',
+  };
+  return {
+    '/runs': { items: [runPayload] },
+    [`/runs/${runId}`]: runPayload,
+    [`/runs/${runId}/tasks`]: { run_id: runId, items: [], has_more: false, next_cursor: null },
+    [`/runs/${runId}/event-history`]: { run_id: runId, items: [], has_more: false, next_cursor: null },
+    [`/runs/${runId}/artifacts`]: { run_id: runId, items: [], has_more: false, next_cursor: null },
+    [`/runs/${runId}/evaluations`]: {
+      run_id: runId,
+      items: [],
+      evaluator_states: [],
+      claim_supports: [],
+    },
+  };
+}
+
+function fulfillJson(
+  route: { fulfill: (opts: Record<string, unknown>) => Promise<void> },
+  body: unknown,
+): Promise<void> {
+  return route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify(body),
+  });
+}
+
 test.describe('inspectable run detail', () => {
   test('makes the structured artifact the primary reading surface and keeps fixture context persistent', async ({ page }) => {
     await installRunDetailContractApi(page, 'completed');
@@ -341,33 +381,10 @@ test.describe('inspectable run detail', () => {
     let excerptFetchesAfterPurge = 0;
     const purgedEvidenceGate = createDeferred();
     const purgedEvidenceRequested = createDeferred();
-
-    const runPayload = {
-      run_id: runId,
-      status: 'completed',
-      dry_run: true,
-      objective: 'Verify upload excerpt cache invalidation after deletion.',
-      workflow_id: 'literature-review',
-      workflow_version: '1.0.0',
-      routing_policy_version: '1.0.0',
-      created_at: '2026-12-01T10:00:00Z',
-      updated_at: '2026-12-01T10:01:00Z',
-      started_at: '2026-12-01T10:00:01Z',
-      completed_at: '2026-12-01T10:01:00Z',
-    };
-    const staticResponses: Record<string, unknown> = {
-      '/runs': { items: [runPayload] },
-      [`/runs/${runId}`]: runPayload,
-      [`/runs/${runId}/tasks`]: { run_id: runId, items: [], has_more: false, next_cursor: null },
-      [`/runs/${runId}/event-history`]: { run_id: runId, items: [], has_more: false, next_cursor: null },
-      [`/runs/${runId}/artifacts`]: { run_id: runId, items: [], has_more: false, next_cursor: null },
-      [`/runs/${runId}/evaluations`]: {
-        run_id: runId,
-        items: [],
-        evaluator_states: [],
-        claim_supports: [],
-      },
-    };
+    const staticResponses = buildUploadRunStaticResponses(
+      runId,
+      'Verify upload excerpt cache invalidation after deletion.',
+    );
 
     const buildEvidenceBody = () => ({
       run_id: runId,
@@ -397,15 +414,8 @@ test.describe('inspectable run detail', () => {
 
     await page.route('**/api/v1/runs**', async (route) => {
       const path = new URL(route.request().url()).pathname.replace('/api/v1', '');
-      const fulfill = (body: unknown) =>
-        route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify(body),
-        });
-
       if (path in staticResponses) {
-        await fulfill(staticResponses[path]);
+        await fulfillJson(route, staticResponses[path]);
         return;
       }
       if (path === `/runs/${runId}/evidence`) {
@@ -413,12 +423,12 @@ test.describe('inspectable run detail', () => {
           purgedEvidenceRequested.resolve();
           await purgedEvidenceGate.promise;
         }
-        await fulfill(buildEvidenceBody());
+        await fulfillJson(route, buildEvidenceBody());
         return;
       }
       if (path === `/runs/${runId}/evidence/${evidenceId}/excerpt`) {
         if (purged) excerptFetchesAfterPurge += 1;
-        await fulfill(buildExcerptBody());
+        await fulfillJson(route, buildExcerptBody());
         return;
       }
       await route.fulfill({ status: 404, body: '{}' });
@@ -439,6 +449,150 @@ test.describe('inspectable run detail', () => {
     await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
     await expect(page.getByText(secretExcerpt)).toHaveCount(0);
     expect(excerptFetchesAfterPurge).toBe(0);
+  });
+
+  test('fetches a fresh uploaded-document excerpt on second visit when metadata stays available', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-revalidate-visit';
+    const evidenceId = 'ev-upload-2';
+    const contentSha256 = 'b'.repeat(64);
+    const secretExcerpt = 'Short-lived uploaded clinical excerpt for revisit check.';
+    let excerptAvailable = true;
+    let excerptFetches = 0;
+    const staticResponses = {
+      ...buildUploadRunStaticResponses(
+        runId,
+        'Verify upload excerpts are not served from the SPA cache on revisit.',
+      ),
+      [`/runs/${runId}/evidence`]: {
+        run_id: runId,
+        items: [
+          {
+            evidence_id: evidenceId,
+            source_type: 'uploaded_document',
+            source_uri: 'urn:cerebro:upload:manuscript-2',
+            locator: 'char:0-54',
+            content_sha256: contentSha256,
+            trust: 'user_supplied',
+            acquired_at: '2026-12-01T10:00:10Z',
+            source_status: 'available',
+          },
+        ],
+        next_cursor: null,
+        has_more: false,
+      },
+    };
+
+    await page.route('**/api/v1/runs**', async (route) => {
+      const path = new URL(route.request().url()).pathname.replace('/api/v1', '');
+      if (path in staticResponses) {
+        await fulfillJson(route, staticResponses[path]);
+        return;
+      }
+      if (path === `/runs/${runId}/evidence/${evidenceId}/excerpt`) {
+        excerptFetches += 1;
+        await fulfillJson(route, {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'char:0-54',
+          content_sha256: contentSha256,
+          availability: excerptAvailable ? 'available' : 'unavailable',
+          excerpt: excerptAvailable ? secretExcerpt : null,
+        });
+        return;
+      }
+      await route.fulfill({ status: 404, body: '{}' });
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(excerptFetches).toBe(1);
+
+    excerptAvailable = false;
+    await page.getByRole('button', { name: 'Back to run ledger' }).click();
+    await expect(page.getByRole('link', { name: /Open run/ }).first()).toBeVisible();
+    await page.getByRole('link', { name: /Open run/ }).first().click();
+
+    await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+    await expect(page.getByText(secretExcerpt)).toHaveCount(0);
+    expect(excerptFetches).toBe(2);
+  });
+
+  test('revalidates mounted completed-run upload excerpt and clears expired text without navigating away', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-mounted-expiry';
+    const evidenceId = 'ev-upload-3';
+    const contentSha256 = 'c'.repeat(64);
+    const secretExcerpt = 'Mounted completed-run uploaded excerpt that expires in place.';
+    let expired = false;
+    let evidenceFetches = 0;
+    let excerptFetches = 0;
+    const staticResponses = buildUploadRunStaticResponses(
+      runId,
+      'Verify mounted completed-run upload excerpts clear after expiry.',
+    );
+
+    await page.route('**/api/v1/runs**', async (route) => {
+      const path = new URL(route.request().url()).pathname.replace('/api/v1', '');
+      if (path in staticResponses) {
+        await fulfillJson(route, staticResponses[path]);
+        return;
+      }
+      if (path === `/runs/${runId}/evidence`) {
+        evidenceFetches += 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: evidenceId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:manuscript-3',
+              locator: 'char:0-61',
+              content_sha256: contentSha256,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+        return;
+      }
+      if (path === `/runs/${runId}/evidence/${evidenceId}/excerpt`) {
+        excerptFetches += 1;
+        await fulfillJson(route, {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'char:0-61',
+          content_sha256: contentSha256,
+          availability: expired ? 'unavailable' : 'available',
+          excerpt: expired ? null : secretExcerpt,
+        });
+        return;
+      }
+      await route.fulfill({ status: 404, body: '{}' });
+    });
+
+    await page.clock.install();
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(evidenceFetches).toBe(1);
+    expect(excerptFetches).toBe(1);
+
+    expired = true;
+    await page.clock.runFor(30_000);
+
+    await expect(page.getByText(secretExcerpt)).toHaveCount(0);
+    await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+    expect(evidenceFetches).toBeGreaterThanOrEqual(2);
+    expect(excerptFetches).toBeGreaterThanOrEqual(2);
+
+    const fetchesAfterExpiry = evidenceFetches;
+    await page.clock.runFor(60_000);
+    expect(evidenceFetches).toBe(fetchesAfterExpiry);
   });
 
 });

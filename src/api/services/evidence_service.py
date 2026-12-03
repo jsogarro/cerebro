@@ -16,7 +16,7 @@ from typing import Any, Final, Literal
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.acquisition.resolution import resolve as resolve_locator
+from src.core.acquisition.resolution import resolve_redacted_excerpt
 from src.core.acquisition.service import SourceAcquisitionService
 from src.core.acquisition.snapshots import (
     UPLOADED_DOCUMENT_URI_PREFIX,
@@ -28,7 +28,6 @@ from src.core.config import settings
 from src.core.contracts import ArtifactStatus
 from src.core.contracts.redaction import (
     MIN_REDACTABLE_SECRET_LENGTH,
-    redact,
     snapshot_digest,
 )
 from src.core.memory_encryption import DocumentEncryptionUnavailable
@@ -314,9 +313,9 @@ def _read_redacted_excerpt(
     raw = store.get(storage_uri, max_bytes=MAX_SNAPSHOT_BYTES)
     if snapshot_digest(raw) != expected_sha256:
         return None
-    resolved = resolve_locator(locator, raw).decode("utf-8", errors="replace")
-    redacted = redact(resolved, known_secret_values=known_secret_values)
-    text = redacted if isinstance(redacted, str) else resolved
+    text = resolve_redacted_excerpt(
+        locator, raw, known_secret_values=known_secret_values
+    )
     return text[:MAX_EXCERPT_CHARS]
 
 

@@ -1906,3 +1906,187 @@ async def test_uploaded_document_evidence_excerpt_blocks_cross_org_upload_uri(
     assert resp.json()["availability"] == "unavailable"
     assert resp.json()["excerpt"] is None
     assert "Private org B" not in resp.text
+
+
+async def test_uploaded_document_evidence_excerpt_redacts_password_only_redis_uri(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.core.config import settings
+    from src.core.contracts.redaction import REDACTION_MARKER
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    text = "Broker config: redis://:example-password@redis:6379/0 in production."
+    async with factory() as db:
+        _, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-redis-uri",
+            text=text,
+            key=key,
+        )
+
+    resp = await client.get(
+        f"/api/v1/runs/run-upload-redis-uri/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["availability"] == "available"
+    assert (
+        body["excerpt"]
+        == f"Broker config: {REDACTION_MARKER}redis:6379/0 in production."
+    )
+    assert "example-password" not in resp.text
+
+
+async def test_uploaded_document_evidence_excerpt_masks_locator_slicing_inside_configured_secret(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.core.config import settings
+    from src.core.contracts.redaction import REDACTION_MARKER
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    secret = "example-password"
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "OPENALEX_API_KEY", secret)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    cases = (
+        ("run-upload-slice-exact", secret, "char:0-9", REDACTION_MARKER, "example-p"),
+        (
+            "run-upload-slice-end",
+            f"prefix {secret} suffix",
+            "char:0-14",
+            f"prefix {REDACTION_MARKER}",
+            "example",
+        ),
+        (
+            "run-upload-slice-start",
+            f"prefix {secret} suffix",
+            "char:15-30",
+            f"{REDACTION_MARKER} suffix",
+            "password",
+        ),
+        (
+            "run-upload-slice-mid",
+            f"prefix {secret} suffix",
+            "char:10-18",
+            REDACTION_MARKER,
+            "ple-pass",
+        ),
+        (
+            "run-upload-slice-outside",
+            f"prefix {secret} suffix",
+            "char:0-6",
+            "prefix",
+            secret,
+        ),
+    )
+
+    for run_id, text, locator, expected, forbidden in cases:
+        async with factory() as db:
+            _, attached = await _seed_uploaded_evidence(
+                db,
+                org=ORG_A,
+                run_id=run_id,
+                text=text,
+                key=key,
+                locator=locator,
+            )
+
+        resp = await client.get(
+            f"/api/v1/runs/{run_id}/evidence/{attached.evidence_id}/excerpt",
+            headers=_as(ORG_A),
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["availability"] == "available"
+        assert body["excerpt"] == expected, f"locator={locator!r}"
+        assert forbidden not in body["excerpt"]
+
+
+async def test_file_snapshot_evidence_excerpt_masks_locator_slicing_inside_configured_secret(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from src.core.acquisition.snapshots import FilesystemSnapshotStore
+    from src.core.config import settings
+    from src.core.contracts.redaction import REDACTION_MARKER, snapshot_digest
+
+    client, factory = seeded
+    secret = "example-password"
+    monkeypatch.setattr(settings, "OPENALEX_API_KEY", secret)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    raw = f"prefix {secret} suffix".encode()
+    store = FilesystemSnapshotStore(root=tmp_path)
+    storage_uri = store.put(raw)
+    digest = snapshot_digest(raw)
+
+    async with factory() as db:
+        await _seed_run(db, ORG_A, "run-file-slice-secret", status="succeeded")
+        org_a = uuid.UUID(ORG_A)
+        db.add(
+            AgentArtifact(
+                artifact_id="snap-file-slice-secret",
+                run_id="run-file-slice-secret",
+                task_id="run-file-slice-secret-task",
+                organization_id=org_a,
+                kind="source_snapshot",
+                media_type="text/plain",
+                storage_uri=storage_uri,
+                content_sha256=digest,
+                status="final",
+                trust="external_untrusted",
+                producer="web-fetch",
+                producer_kind="system",
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+        for ev_id, locator, start, end in (
+            ("ev-file-end", "bytes:0-14", 0, 14),
+            ("ev-file-start", "bytes:15-30", 15, 30),
+        ):
+            db.add(
+                AgentEvidence(
+                    evidence_id=ev_id,
+                    run_id="run-file-slice-secret",
+                    task_id="run-file-slice-secret-task",
+                    organization_id=org_a,
+                    source_type="search_result",
+                    source_uri="https://example.test/page",
+                    snapshot_artifact_id="snap-file-slice-secret",
+                    content_sha256=digest,
+                    locator=locator,
+                    locator_scheme="bytes",
+                    locator_start=start,
+                    locator_end=end,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0,
+                )
+            )
+        await db.commit()
+
+    end_resp = await client.get(
+        "/api/v1/runs/run-file-slice-secret/evidence/ev-file-end/excerpt",
+        headers=_as(ORG_A),
+    )
+    start_resp = await client.get(
+        "/api/v1/runs/run-file-slice-secret/evidence/ev-file-start/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert end_resp.status_code == 200, end_resp.text
+    assert start_resp.status_code == 200, start_resp.text
+    assert end_resp.json()["excerpt"] == f"prefix {REDACTION_MARKER}"
+    assert start_resp.json()["excerpt"] == f"{REDACTION_MARKER} suffix"

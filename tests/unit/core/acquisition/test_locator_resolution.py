@@ -18,8 +18,10 @@ from src.core.acquisition.resolution import (
     UnresolvableLocatorError,
     locate,
     resolve,
+    resolve_redacted_excerpt,
 )
 from src.core.contracts.locators import InvalidLocatorError
+from src.core.contracts.redaction import REDACTION_MARKER
 
 SNAPSHOT = b"alpha\nbeta\ngamma\n"
 
@@ -141,3 +143,40 @@ class TestLocate:
     ) -> None:
         with pytest.raises(InvalidLocatorError):
             locate("bytes", 0, 4, annotations=("selector:h1",))
+
+
+class TestResolveRedactedExcerpt:
+    def test_masks_partial_secret_with_multibyte_utf8_prefix(self) -> None:
+        secret = "example-password"
+        raw = f"café {secret} tail".encode()
+        secrets = frozenset({secret})
+        # "café " is 6 UTF-8 bytes; secret starts at byte 6 and char 5.
+        assert (
+            resolve_redacted_excerpt("bytes:0-15", raw, known_secret_values=secrets)
+            == f"café {REDACTION_MARKER}"
+        )
+        assert (
+            resolve_redacted_excerpt("bytes:14-27", raw, known_secret_values=secrets)
+            == f"{REDACTION_MARKER} tail"
+        )
+        assert (
+            resolve_redacted_excerpt("char:0-12", raw, known_secret_values=secrets)
+            == f"café {REDACTION_MARKER}"
+        )
+        assert (
+            resolve_redacted_excerpt("bytes:0-6", raw, known_secret_values=secrets)
+            == "café "
+        )
+
+    def test_masks_partial_secret_inside_binary_snapshot(self) -> None:
+        secret = "example-password"
+        raw = b"\xff\xfe" + secret.encode("utf-8") + b"\xff"
+        secrets = frozenset({secret})
+        assert (
+            resolve_redacted_excerpt("bytes:2-11", raw, known_secret_values=secrets)
+            == REDACTION_MARKER
+        )
+        assert (
+            resolve_redacted_excerpt("bytes:0-11", raw, known_secret_values=secrets)
+            == f"\ufffd\ufffd{REDACTION_MARKER}"
+        )
