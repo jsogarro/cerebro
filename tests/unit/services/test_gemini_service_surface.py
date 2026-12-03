@@ -49,6 +49,16 @@ DELETED_CACHE_ENV_VARS = frozenset(
     }
 )
 
+CACHE_ENV_CASES = (
+    ("false", "3600"),
+    ("invalid", "not-an-int"),
+)
+
+KEY_SOURCE_CASES = (
+    pytest.param(None, "env-test-key", True, id="env-key"),
+    pytest.param("explicit-test-key", "explicit-test-key", False, id="explicit-key"),
+)
+
 
 class _TrackingEnv(MutableMapping[str, str]):
     def __init__(self, initial: Mapping[str, str]) -> None:
@@ -70,6 +80,17 @@ class _TrackingEnv(MutableMapping[str, str]):
 
     def __len__(self) -> int:
         return len(self._data)
+
+
+def _tracked_cache_env(cache_enabled: str, cache_ttl: str) -> _TrackingEnv:
+    return _TrackingEnv(
+        {
+            "CEREBRO_DISABLE_DOTENV": "true",
+            "GEMINI_API_KEY": "env-test-key",
+            "GEMINI_CACHE_ENABLED": cache_enabled,
+            "GEMINI_CACHE_TTL": cache_ttl,
+        }
+    )
 
 
 DELETED_MODULES = (
@@ -111,31 +132,61 @@ def test_gemini_config_omits_deleted_retry_and_cache_fields() -> None:
     assert field_names.isdisjoint(DELETED_CONFIG_FIELDS)
 
 
+@pytest.mark.parametrize(("cache_enabled", "cache_ttl"), CACHE_ENV_CASES)
 @pytest.mark.parametrize(
-    ("cache_enabled", "cache_ttl"),
-    [
-        ("false", "3600"),
-        ("invalid", "not-an-int"),
-    ],
+    ("explicit_api_key", "expected_api_key", "reads_env_api_key"),
+    KEY_SOURCE_CASES,
 )
 def test_gemini_config_from_env_does_not_read_deleted_cache_vars(
+    explicit_api_key: str | None,
+    expected_api_key: str,
+    reads_env_api_key: bool,
     cache_enabled: str,
     cache_ttl: str,
 ) -> None:
-    tracked_env = _TrackingEnv(
-        {
-            "CEREBRO_DISABLE_DOTENV": "true",
-            "GEMINI_API_KEY": "test-key",
-            "GEMINI_CACHE_ENABLED": cache_enabled,
-            "GEMINI_CACHE_TTL": cache_ttl,
-        }
-    )
+    tracked_env = _tracked_cache_env(cache_enabled, cache_ttl)
 
     with patch.object(os, "environ", tracked_env):
-        cfg = GeminiConfig.from_env()
+        cfg = (
+            GeminiConfig.from_env()
+            if explicit_api_key is None
+            else GeminiConfig.from_env(api_key=explicit_api_key)
+        )
 
-    assert cfg.api_key == "test-key"
-    assert "GEMINI_API_KEY" in tracked_env.accessed_keys
+    assert cfg.api_key == expected_api_key
+    assert ("GEMINI_API_KEY" in tracked_env.accessed_keys) is reads_env_api_key
+    assert "GEMINI_MODEL" in tracked_env.accessed_keys
+    assert tracked_env.accessed_keys.isdisjoint(DELETED_CACHE_ENV_VARS)
+
+
+@pytest.mark.parametrize(("cache_enabled", "cache_ttl"), CACHE_ENV_CASES)
+@pytest.mark.parametrize(
+    ("explicit_api_key", "expected_api_key", "reads_env_api_key"),
+    KEY_SOURCE_CASES,
+)
+def test_gemini_service_init_does_not_read_deleted_cache_vars(
+    explicit_api_key: str | None,
+    expected_api_key: str,
+    reads_env_api_key: bool,
+    cache_enabled: str,
+    cache_ttl: str,
+) -> None:
+    tracked_env = _tracked_cache_env(cache_enabled, cache_ttl)
+
+    with (
+        patch.object(os, "environ", tracked_env),
+        patch("src.services.gemini_service.ChatGoogleGenerativeAI"),
+    ):
+        service = (
+            GeminiService()
+            if explicit_api_key is None
+            else GeminiService(api_key=explicit_api_key)
+        )
+
+    assert service.api_key == expected_api_key
+    assert service.config.api_key == expected_api_key
+    assert ("GEMINI_API_KEY" in tracked_env.accessed_keys) is reads_env_api_key
+    assert "GEMINI_MODEL" in tracked_env.accessed_keys
     assert tracked_env.accessed_keys.isdisjoint(DELETED_CACHE_ENV_VARS)
 
 
