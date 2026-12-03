@@ -316,6 +316,7 @@ class TestCrossrefToolSpecAndBoundary:
             "10.1/../../x",
             "10.1234/has space",
             "10.1234/" + "a" * 300,
+            "10.\u0661\u0662\u0663\u0664/non-ascii-digits",
         ],
     )
     async def test_input_validation_rejects_malformed_dois_before_request(

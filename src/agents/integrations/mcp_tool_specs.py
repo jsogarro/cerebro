@@ -478,7 +478,8 @@ def build_specs(
     async def resolve_doi(
         params: BaseModel, context: ToolCallContext
     ) -> dict[str, JsonValue]:
-        assert isinstance(params, ResolveDoiInput)
+        if not isinstance(params, ResolveDoiInput):
+            raise TypeError(f"Expected ResolveDoiInput, got {type(params).__name__}")
         connected = await client()
         if isinstance(connected, ResearchToolSet):
             raw = await connected.citation.resolve_doi_record(

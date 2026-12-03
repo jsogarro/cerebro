@@ -45,6 +45,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from pydantic import JsonValue
+from sqlalchemy.exc import SQLAlchemyError
 from structlog import get_logger
 
 import src.core.budget as budget_module
@@ -72,7 +73,7 @@ from src.agents.tools.mediation import (
 from src.core.acquisition.fetch_tool import SourceFetcher
 from src.core.acquisition.snapshots import SnapshotStore
 from src.core.acquisition.sources import SourceType
-from src.core.budget import BudgetLedger
+from src.core.budget import BudgetExceededError, BudgetLedger
 from src.core.contracts.capabilities import CapabilityGrant
 from src.core.contracts.provenance import ToolInvocation
 from src.core.contracts.trust import TrustClassification
@@ -85,6 +86,15 @@ from src.core.tools import (
 from src.security.content_sanitizer import ContentSanitizer
 
 logger = get_logger()
+
+_SOURCE_RECORDER_ERRORS = (
+    SQLAlchemyError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    LookupError,
+)
 
 EvidenceRecorder = Callable[[ToolInvocation, str | None], Awaitable[dict[str, Any]]]
 """Persists the sources a durable search invocation returned as evidence."""
@@ -412,7 +422,9 @@ class MCPIntegration:
                         call_identity.organization_id,
                         source_uri=f"https://doi.org/{stored_doi}",
                     )
-                except Exception as error:
+                except BudgetExceededError:
+                    raise
+                except _SOURCE_RECORDER_ERRORS as error:
                     logger.warning(
                         "doi_evidence_recording_failed",
                         tool_invocation_id=outcome.invocation.tool_invocation_id,
@@ -581,7 +593,9 @@ class MCPIntegration:
                     )
                     payload["recording"] = rec.get("status", "failed")
                     payload["evidence_id"] = rec.get("evidence_id")
-                except Exception as error:
+                except BudgetExceededError:
+                    raise
+                except _SOURCE_RECORDER_ERRORS as error:
                     logger.warning(
                         "fetched_source_recording_failed",
                         tool_invocation_id=outcome.invocation.tool_invocation_id,

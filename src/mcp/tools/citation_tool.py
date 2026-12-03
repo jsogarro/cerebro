@@ -41,76 +41,78 @@ def _extract_year(message: dict[str, Any]) -> int | None:
     return None
 
 
+def _extract_authors(message: dict[str, Any]) -> tuple[list[str], list[str]]:
+    author_families: list[str] = []
+    authors: list[str] = []
+    raw_authors = message.get("author")
+    if not isinstance(raw_authors, list):
+        return author_families, authors
+    for entry in raw_authors:
+        if not isinstance(entry, dict):
+            continue
+        family = entry.get("family")
+        given = entry.get("given")
+        org_name = entry.get("name")
+        if isinstance(family, str) and family:
+            author_families.append(family)
+            authors.append(
+                f"{family}, {given}" if isinstance(given, str) and given else family
+            )
+        elif isinstance(org_name, str) and org_name:
+            author_families.append(org_name)
+            authors.append(org_name)
+    return author_families, authors
+
+
+def _extract_reference_dois(message: dict[str, Any]) -> tuple[list[str], bool]:
+    reference_dois: list[str] = []
+    raw_refs = message.get("reference")
+    if not isinstance(raw_refs, list):
+        return reference_dois, False
+    for ref in raw_refs:
+        if not isinstance(ref, dict):
+            continue
+        ref_doi = ref.get("DOI")
+        if isinstance(ref_doi, str) and is_valid_doi(ref_doi):
+            if len(reference_dois) < MAX_CROSSREF_REFERENCE_DOIS:
+                reference_dois.append(ref_doi)
+            else:
+                return reference_dois, True
+    return reference_dois, False
+
+
+def _extract_preprint_relations(message: dict[str, Any]) -> list[str]:
+    relation = message.get("relation")
+    if not isinstance(relation, dict):
+        return []
+    preprint_entries = relation.get("is-preprint-of")
+    if not isinstance(preprint_entries, list):
+        return []
+    return [
+        rel["id"]
+        for rel in preprint_entries
+        if isinstance(rel, dict)
+        and rel.get("id-type") == "doi"
+        and isinstance(rel.get("id"), str)
+        and rel["id"]
+    ]
+
+
+def _first_string(value: Any, *, default: str | None) -> str | None:
+    if isinstance(value, list) and value and isinstance(value[0], str):
+        return value[0]
+    return default
+
+
 def _build_crossref_record(
     requested_doi: str, message: dict[str, Any]
 ) -> dict[str, Any]:
     raw_doi = message.get("DOI")
     crossref_doi = raw_doi if isinstance(raw_doi, str) and raw_doi else None
-
-    raw_title = message.get("title")
-    title = (
-        raw_title[0]
-        if isinstance(raw_title, list) and raw_title and isinstance(raw_title[0], str)
-        else ""
-    )
-
-    author_families: list[str] = []
-    authors: list[str] = []
-    raw_authors = message.get("author")
-    if isinstance(raw_authors, list):
-        for entry in raw_authors:
-            if not isinstance(entry, dict):
-                continue
-            family = entry.get("family")
-            given = entry.get("given")
-            org_name = entry.get("name")
-            if isinstance(family, str) and family:
-                author_families.append(family)
-                if isinstance(given, str) and given:
-                    authors.append(f"{family}, {given}")
-                else:
-                    authors.append(family)
-            elif isinstance(org_name, str) and org_name:
-                author_families.append(org_name)
-                authors.append(org_name)
-
-    raw_journal = message.get("container-title")
-    journal = (
-        raw_journal[0]
-        if isinstance(raw_journal, list)
-        and raw_journal
-        and isinstance(raw_journal[0], str)
-        else None
-    )
-
-    reference_dois: list[str] = []
-    references_truncated = False
-    raw_refs = message.get("reference")
-    if isinstance(raw_refs, list):
-        for ref in raw_refs:
-            if not isinstance(ref, dict):
-                continue
-            ref_doi = ref.get("DOI")
-            if isinstance(ref_doi, str) and is_valid_doi(ref_doi):
-                if len(reference_dois) < MAX_CROSSREF_REFERENCE_DOIS:
-                    reference_dois.append(ref_doi)
-                else:
-                    references_truncated = True
-                    break
-
-    is_preprint_of: list[str] = []
-    relation = message.get("relation")
-    if isinstance(relation, dict):
-        preprint_entries = relation.get("is-preprint-of")
-        if isinstance(preprint_entries, list):
-            for rel in preprint_entries:
-                if (
-                    isinstance(rel, dict)
-                    and rel.get("id-type") == "doi"
-                    and isinstance(rel.get("id"), str)
-                    and rel["id"]
-                ):
-                    is_preprint_of.append(rel["id"])
+    title = _first_string(message.get("title"), default="") or ""
+    author_families, authors = _extract_authors(message)
+    journal = _first_string(message.get("container-title"), default=None)
+    reference_dois, references_truncated = _extract_reference_dois(message)
 
     return {
         "crossref_doi": crossref_doi,
@@ -122,7 +124,7 @@ def _build_crossref_record(
         "journal": journal,
         "reference_dois": reference_dois,
         "references_truncated": references_truncated,
-        "is_preprint_of": is_preprint_of,
+        "is_preprint_of": _extract_preprint_relations(message),
     }
 
 
@@ -376,7 +378,7 @@ class CitationTool:
             )
         data = response.json()
         if not isinstance(data, dict) or not isinstance(data.get("message"), dict):
-            raise ValueError("Crossref response missing message object")
+            raise TypeError("Crossref response missing message object")
         return {
             "resolved": True,
             "reason": None,

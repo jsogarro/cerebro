@@ -457,14 +457,20 @@ class SourceAcquisitionService:
                     detail=str(error),
                 )
             try:
-                extracted_text_artifact = self._build_extracted_artifact_from_handle(
-                    handle=handle,
-                    extracted_bytes=extracted_bytes,
+                extracted = _parse_extracted_text(
+                    handle, extracted_bytes, handle.extracted_text_locator
+                )
+                extracted_text_artifact = build_extracted_text_artifact(
+                    extracted,
+                    store=self._store,
                     artifact_id=self._id_factory(),
                     run_id=run_id,
                     task_id=task_id,
                     attempt_id=attempt_id,
                     created_at=now,
+                    content_kind=handle.content_kind or "full_text",
+                    source_uri=handle.final_uri,
+                    locator=handle.extracted_text_locator,
                 )
             except (
                 UnicodeDecodeError,
@@ -758,15 +764,18 @@ class SourceAcquisitionService:
         )
 
         extracted_locator = locate("bytes", 0, len(extracted_bytes))
-        extracted_artifact = self._build_extracted_artifact_from_handle(
-            handle=handle,
-            extracted_bytes=extracted_bytes,
+        extracted = _parse_extracted_text(handle, extracted_bytes, extracted_locator)
+        extracted_text_artifact = build_extracted_text_artifact(
+            extracted,
+            store=self._store,
             artifact_id=f"fulltext-{key}",
             run_id=invocation.run_id,
             task_id=invocation.task_id,
             attempt_id=invocation.attempt_id,
             created_at=now,
-            locator_override=extracted_locator,
+            content_kind=handle.content_kind or "full_text",
+            source_uri=handle.final_uri,
+            locator=extracted_locator,
             extra_metadata=redacted_extra,
         )
 
@@ -774,7 +783,7 @@ class SourceAcquisitionService:
             raw_artifact, organization_id=organization_id
         )
         await self._artifacts.create_artifact(
-            extracted_artifact, organization_id=organization_id
+            extracted_text_artifact, organization_id=organization_id
         )
 
         evidence = Evidence(
@@ -783,10 +792,10 @@ class SourceAcquisitionService:
             task_id=invocation.task_id,
             source_type=source_type.value,
             source_uri=source_uri,
-            snapshot_artifact_id=extracted_artifact.artifact_id,
-            content_sha256=extracted_artifact.content_sha256,
+            snapshot_artifact_id=extracted_text_artifact.artifact_id,
+            content_sha256=extracted_text_artifact.content_sha256,
             locator=extracted_locator,
-            trust=extracted_artifact.trust,
+            trust=extracted_text_artifact.trust,
             producer_kind=ProducerKind.SYSTEM,
             producer_tool_invocation_id=invocation.tool_invocation_id,
             acquired_at=now,
@@ -808,57 +817,6 @@ class SourceAcquisitionService:
                 "does not hold"
             )
         return data
-
-    def _build_extracted_artifact_from_handle(
-        self,
-        *,
-        handle: SourceFetchOutput,
-        extracted_bytes: bytes,
-        artifact_id: str,
-        run_id: str,
-        task_id: str,
-        attempt_id: str,
-        created_at: datetime,
-        locator_override: str | None = None,
-        extra_metadata: Mapping[str, JsonValue] | None = None,
-    ) -> Artifact:
-        assert handle.extracted_text_sha256 is not None
-        locator = locator_override or handle.extracted_text_locator
-        if locator is not None:
-            resolve(locator, extracted_bytes)
-        extracted_text = extracted_bytes.decode("utf-8")
-        raw_pages = handle.extracted_pages or [
-            {"page": 1, "start": 0, "end": len(extracted_text)}
-        ]
-        pages_list: list[PageSpan] = []
-        text_len = len(extracted_text)
-        for entry in raw_pages:
-            page = int(entry["page"])
-            start = int(entry["start"])
-            end = int(entry["end"])
-            if page < 1 or not (0 <= start <= end <= text_len):
-                raise ValueError(
-                    f"extracted page span {entry!r} is outside 0..{text_len}"
-                )
-            pages_list.append(PageSpan(page=page, start=start, end=end))
-        return build_extracted_text_artifact(
-            ExtractedText(
-                text=extracted_text,
-                pages=tuple(pages_list),
-                text_sha256=handle.extracted_text_sha256,
-                source_sha256=handle.content_sha256,
-            ),
-            store=self._store,
-            artifact_id=artifact_id,
-            run_id=run_id,
-            task_id=task_id,
-            attempt_id=attempt_id,
-            created_at=created_at,
-            content_kind=handle.content_kind or "full_text",
-            source_uri=handle.final_uri,
-            locator=locator,
-            extra_metadata=extra_metadata,
-        )
 
     async def read_excerpt(
         self, evidence: Evidence, *, organization_id: str | None = None
@@ -1074,6 +1032,36 @@ def _evidence_from_row(row: object) -> Evidence:
         producer_tool_invocation_id=row.producer_tool_invocation_id,  # type: ignore[attr-defined]
         parent_evidence_ids=tuple(row.parent_evidence_ids or ()),  # type: ignore[attr-defined]
         acquired_at=row.acquired_at,  # type: ignore[attr-defined]
+    )
+
+
+def _parse_extracted_text(
+    handle: SourceFetchOutput,
+    extracted_bytes: bytes,
+    locator: str | None,
+) -> ExtractedText:
+    if handle.extracted_text_sha256 is None:
+        raise ValueError("handle is missing extracted_text_sha256")
+    if locator is not None:
+        resolve(locator, extracted_bytes)
+    extracted_text = extracted_bytes.decode("utf-8")
+    raw_pages = handle.extracted_pages or [
+        {"page": 1, "start": 0, "end": len(extracted_text)}
+    ]
+    pages_list: list[PageSpan] = []
+    text_len = len(extracted_text)
+    for entry in raw_pages:
+        page = int(entry["page"])
+        start = int(entry["start"])
+        end = int(entry["end"])
+        if page < 1 or not (0 <= start <= end <= text_len):
+            raise ValueError(f"extracted page span {entry!r} is outside 0..{text_len}")
+        pages_list.append(PageSpan(page=page, start=start, end=end))
+    return ExtractedText(
+        text=extracted_text,
+        pages=tuple(pages_list),
+        text_sha256=handle.extracted_text_sha256,
+        source_sha256=handle.content_sha256,
     )
 
 

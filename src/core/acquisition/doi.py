@@ -15,7 +15,7 @@ __all__ = [
 
 MAX_DOI_LENGTH: Final[int] = 256
 TITLE_MATCH_THRESHOLD: Final[float] = 0.8
-_DOI_STRUCTURE: Final[re.Pattern[str]] = re.compile(r"^10\.\d+/(.+)$")
+_DOI_STRUCTURE: Final[re.Pattern[str]] = re.compile(r"^10\.\d+/(.+)$", re.ASCII)
 
 
 def is_valid_doi(value: object) -> bool:

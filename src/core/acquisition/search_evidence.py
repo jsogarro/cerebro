@@ -25,8 +25,8 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import Any
 
-from pydantic import JsonValue
-from sqlalchemy.exc import IntegrityError
+from pydantic import JsonValue, ValidationError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog import get_logger
 
@@ -243,7 +243,7 @@ class SearchEvidenceRecorder:
         output = invocation.output or {}
         raw_record = output.get("record")
         if not isinstance(raw_record, Mapping):
-            raise ValueError("invocation output contains no record mapping")
+            raise TypeError("invocation output contains no record mapping")
         plain_record = _thaw_json_value(raw_record)
         content = json.dumps(
             plain_record,
@@ -288,7 +288,7 @@ class SearchEvidenceRecorder:
         raw_output = _thaw_json_value(invocation.output or {})
         try:
             handle = SourceFetchOutput.model_validate(raw_output)
-        except Exception as error:
+        except (ValidationError, TypeError, ValueError) as error:
             logger.warning(
                 "fetched_evidence_invalid_handle",
                 error=type(error).__name__,
@@ -332,10 +332,17 @@ class SearchEvidenceRecorder:
                 "evidence_id": None,
                 "reason": "IntegrityError",
             }
-        except Exception as error:
+        except (
+            SQLAlchemyError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            TypeError,
+            LookupError,
+        ) as error:
             logger.warning(
                 "fetched_evidence_not_recorded",
-                source_uri=derived_uri,
+                tool_invocation_id=invocation.tool_invocation_id,
                 error=type(error).__name__,
                 exc_info=True,
             )

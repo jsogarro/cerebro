@@ -55,6 +55,20 @@ _ARXIV_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
 )
 
 
+def _extract_arxiv_path_id(path: str) -> str | None:
+    if path.startswith("/abs/"):
+        candidate = path[len("/abs/") :]
+    elif path.startswith("/pdf/"):
+        candidate = path[len("/pdf/") :]
+        if candidate.lower().endswith(".pdf"):
+            candidate = candidate[:-4]
+    else:
+        return None
+    if ".." in candidate.split("/") or not _ARXIV_ID_PATTERN.match(candidate):
+        return None
+    return candidate
+
+
 def _extract_arxiv_id(url: Any) -> str | None:
     """Return the arXiv identifier when ``url`` is an arXiv ``/abs/`` or ``/pdf/`` link."""
     if not isinstance(url, str) or not url.strip():
@@ -64,26 +78,15 @@ def _extract_arxiv_id(url: Any) -> str | None:
         port = parsed.port
     except ValueError:
         return None
-    if parsed.scheme not in ("http", "https"):
+    if (
+        parsed.scheme not in ("http", "https")
+        or parsed.username
+        or parsed.password
+        or port is not None
+        or (parsed.hostname or "").lower() not in _ARXIV_ELIGIBLE_HOSTS
+    ):
         return None
-    if parsed.username or parsed.password or port is not None:
-        return None
-    if (parsed.hostname or "").lower() not in _ARXIV_ELIGIBLE_HOSTS:
-        return None
-    path = parsed.path
-    if path.startswith("/abs/"):
-        candidate = path[len("/abs/") :]
-    elif path.startswith("/pdf/"):
-        candidate = path[len("/pdf/") :]
-        if candidate.lower().endswith(".pdf"):
-            candidate = candidate[:-4]
-    else:
-        return None
-    if ".." in candidate.split("/"):
-        return None
-    if not _ARXIV_ID_PATTERN.match(candidate):
-        return None
-    return candidate
+    return _extract_arxiv_path_id(parsed.path)
 
 
 def _classify_fetch_result(result: dict[str, Any]) -> tuple[str, str | None]:
@@ -101,9 +104,11 @@ def _classify_fetch_result(result: dict[str, Any]) -> tuple[str, str | None]:
         return "acquired", evidence_id
     if recording == "no_text" or not result.get("extracted_text_sha256"):
         return "fetched_no_text", None
-    if recording == "not_recorded":
-        return "fetched_not_recorded", None
-    return "failed", None
+    return (
+        ("fetched_not_recorded", None)
+        if recording == "not_recorded"
+        else ("failed", None)
+    )
 
 
 def _source_ref(source: dict[str, Any]) -> str | None:
@@ -842,20 +847,18 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             metadata=self.build_execution_metadata(task_type=task.agent_type),
         )
 
-    async def _fetch_full_text_sources(
-        self, selection: BoundedSelectionResult, task: AgentTask
-    ) -> list[dict[str, Any]]:
-        """Fetch arXiv PDF full text for selected prompt entries without feeding it to the model."""
+    @staticmethod
+    def _plan_arxiv_fetches(
+        selection: BoundedSelectionResult, max_fetches: int
+    ) -> tuple[dict[int, tuple[str, str | None]], dict[str, dict[str, Any]]]:
         sources_by_ref: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for source in selection.eligible_sources:
             ref = source.get("ref")
             if isinstance(ref, str) and ref:
                 sources_by_ref[ref].append(source)
 
-        max_fetches = settings.SOURCE_FETCH_MAX_PER_RUN
         slot_results: dict[int, tuple[str, str | None]] = {}
         planned: dict[str, dict[str, Any]] = {}
-
         for idx, entry in enumerate(selection.prompt_entries):
             matches = sources_by_ref.get(entry.ref, [])
             if len(matches) != 1:
@@ -878,67 +881,98 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 }
             else:
                 slot_results[idx] = ("skipped_cap", None)
+        return slot_results, planned
 
+    async def _run_planned_fetches(
+        self,
+        planned: dict[str, dict[str, Any]],
+        task: AgentTask,
+        slot_results: dict[int, tuple[str, str | None]],
+    ) -> None:
+        integration = self.mcp_integration
+        if integration is None:
+            for plan in planned.values():
+                for idx in plan["indices"]:
+                    slot_results[idx] = ("failed", None)
+            return
+
+        call_identity = ToolCallIdentity.from_agent_task(task)
+
+        async def _run_fetch(plan: dict[str, Any]) -> dict[str, Any]:
+            result = await integration.fetch_source(
+                f"https://arxiv.org/pdf/{plan['arxiv_id']}",
+                source_type=SourceType.ACADEMIC_PAPER,
+                identity=call_identity,
+                input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                bibliography=plan["bibliography"],
+                search_evidence_id=plan["search_evidence_id"],
+            )
+            return dict(result)
+
+        tasks = {
+            cid: asyncio.create_task(_run_fetch(plan)) for cid, plan in planned.items()
+        }
+        task_to_id = {t: cid for cid, t in tasks.items()}
+        try:
+            done, pending = await asyncio.wait(
+                tasks.values(), timeout=_FULL_TEXT_FETCH_TIMEOUT_SECONDS
+            )
+        except asyncio.CancelledError:
+            for t in tasks.values():
+                t.cancel()
+            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            raise
+
+        await self._cancel_pending_fetches(pending, task_to_id, planned, slot_results)
+        self._collect_completed_fetches(done, task_to_id, planned, slot_results)
+
+    @staticmethod
+    async def _cancel_pending_fetches(
+        pending: set[asyncio.Task[dict[str, Any]]],
+        task_to_id: dict[asyncio.Task[dict[str, Any]], str],
+        planned: dict[str, dict[str, Any]],
+        slot_results: dict[int, tuple[str, str | None]],
+    ) -> None:
+        if not pending:
+            return
+        for t in pending:
+            t.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        for t in pending:
+            for idx in planned[task_to_id[t]]["indices"]:
+                slot_results[idx] = ("failed", None)
+
+    @staticmethod
+    def _collect_completed_fetches(
+        done: set[asyncio.Task[dict[str, Any]]],
+        task_to_id: dict[asyncio.Task[dict[str, Any]], str],
+        planned: dict[str, dict[str, Any]],
+        slot_results: dict[int, tuple[str, str | None]],
+    ) -> None:
+        for t in done:
+            if t.cancelled():
+                raise asyncio.CancelledError
+            exc = t.exception()
+            if isinstance(exc, (BudgetExceededError, asyncio.CancelledError)):
+                raise exc
+        for t in done:
+            outcome_pair = (
+                ("failed", None)
+                if t.exception() is not None
+                else _classify_fetch_result(t.result())
+            )
+            for idx in planned[task_to_id[t]]["indices"]:
+                slot_results[idx] = outcome_pair
+
+    async def _fetch_full_text_sources(
+        self, selection: BoundedSelectionResult, task: AgentTask
+    ) -> list[dict[str, Any]]:
+        """Fetch arXiv PDF full text for selected prompt entries without feeding it to the model."""
+        slot_results, planned = self._plan_arxiv_fetches(
+            selection, settings.SOURCE_FETCH_MAX_PER_RUN
+        )
         if planned:
-            if not self.mcp_integration:
-                for plan in planned.values():
-                    for idx in plan["indices"]:
-                        slot_results[idx] = ("failed", None)
-            else:
-                call_identity = ToolCallIdentity.from_agent_task(task)
-
-                async def _run_fetch(plan: dict[str, Any]) -> dict[str, Any]:
-                    assert self.mcp_integration is not None
-                    result = await self.mcp_integration.fetch_source(
-                        f"https://arxiv.org/pdf/{plan['arxiv_id']}",
-                        source_type=SourceType.ACADEMIC_PAPER,
-                        identity=call_identity,
-                        input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
-                        bibliography=plan["bibliography"],
-                        search_evidence_id=plan["search_evidence_id"],
-                    )
-                    return dict(result)
-
-                tasks: dict[str, asyncio.Task[dict[str, Any]]] = {
-                    canonical_id: asyncio.create_task(_run_fetch(plan))
-                    for canonical_id, plan in planned.items()
-                }
-                task_to_id = {t: cid for cid, t in tasks.items()}
-                try:
-                    done, pending = await asyncio.wait(
-                        tasks.values(), timeout=_FULL_TEXT_FETCH_TIMEOUT_SECONDS
-                    )
-                except asyncio.CancelledError:
-                    for t in tasks.values():
-                        t.cancel()
-                    await asyncio.gather(*tasks.values(), return_exceptions=True)
-                    raise
-
-                if pending:
-                    for t in pending:
-                        t.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
-                    for t in pending:
-                        cid = task_to_id[t]
-                        for idx in planned[cid]["indices"]:
-                            slot_results[idx] = ("failed", None)
-
-                for t in done:
-                    if t.cancelled():
-                        raise asyncio.CancelledError
-                    exc = t.exception()
-                    if isinstance(exc, (BudgetExceededError, asyncio.CancelledError)):
-                        raise exc
-
-                for t in done:
-                    cid = task_to_id[t]
-                    exc = t.exception()
-                    if exc is not None:
-                        outcome_pair: tuple[str, str | None] = ("failed", None)
-                    else:
-                        outcome_pair = _classify_fetch_result(t.result())
-                    for idx in planned[cid]["indices"]:
-                        slot_results[idx] = outcome_pair
+            await self._run_planned_fetches(planned, task, slot_results)
 
         full_text: list[dict[str, Any]] = []
         for idx, entry in enumerate(selection.prompt_entries):
