@@ -125,7 +125,7 @@ backup-all:
 	make db-backup
 	./scripts/compose.sh exec redis redis-cli --rdb /tmp/redis_backup.rdb
 	./scripts/compose.sh cp redis:/tmp/redis_backup.rdb backups/$$(date +%Y%m%d)/redis_backup.rdb
-	@echo "Full system backup created in backups/$$(date +%Y%m%d)/"
+	@echo "Database backup created in backups/ and Redis backup created in backups/$$(date +%Y%m%d)/redis_backup.rdb (database and Redis only; use scripts/backup_restore.py for snapshots and report exports)"
 ```
 
 The target:
