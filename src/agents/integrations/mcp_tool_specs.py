@@ -45,6 +45,7 @@ offending field visible.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -361,6 +362,30 @@ class MCPToolError(RuntimeError):
     """
 
 
+_DOI_URI_PREFIX: Final[re.Pattern[str]] = re.compile(
+    r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE | re.ASCII
+)
+_ASCII_UPPER_TO_LOWER: Final[dict[int, int]] = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
+
+
+def ascii_lower_doi(value: str) -> str:
+    """Fold ASCII letters only (DOI case-insensitivity is ASCII-only per ISO 26324)."""
+    return value.translate(_ASCII_UPPER_TO_LOWER)
+
+
+def doi_lookup_key(value: object) -> str | None:
+    """Normalize a validated DOI for comparison without stripping trailing slashes."""
+    if not isinstance(value, str):
+        return None
+    cleaned = _DOI_URI_PREFIX.sub("", value.strip()).strip()
+    if not is_valid_doi(cleaned):
+        return None
+    return ascii_lower_doi(cleaned)
+
+
 def sanitize(sanitizer: ContentSanitizer, value: Any) -> Any:
     """Neutralize instruction-like patterns in every string reachable in ``value``.
 
@@ -495,10 +520,20 @@ def build_specs(
             raise MCPToolError(
                 f"DOI resolution returned {type(raw).__name__}, not a result"
             )
+        raw_record = raw.get("record")
+        sanitized_record = sanitize(sanitizer, raw_record)
+        if isinstance(raw_record, dict) and isinstance(sanitized_record, dict):
+            requested_key = doi_lookup_key(params.doi)
+            crossref_key = doi_lookup_key(raw_record.get("crossref_doi"))
+            sanitized_record["doi_matched"] = (
+                requested_key is not None
+                and crossref_key is not None
+                and crossref_key == requested_key
+            )
         return {
             "resolved": bool(raw.get("resolved", False)),
             "reason": sanitize(sanitizer, raw.get("reason")),
-            "record": sanitize(sanitizer, raw.get("record")),
+            "record": sanitized_record,
         }
 
     async def analyze_statistics(
@@ -740,6 +775,8 @@ __all__ = [
     "ResolveDoiOutput",
     "UnitConversionInput",
     "UnitConversionOutput",
+    "ascii_lower_doi",
     "build_specs",
+    "doi_lookup_key",
     "sanitize",
 ]

@@ -30,6 +30,7 @@ from src.agents.tools.mediation import (
     InMemoryToolAuditStore,
     ToolCallIdentity,
     build_tool_boundary,
+    plain,
 )
 from src.api.services.workflow_catalog import default_workflow_entries
 from src.core.acquisition.doi import is_valid_doi, titles_match
@@ -2352,3 +2353,216 @@ class TestCitationAgentCrossrefVerification:
         assert details[4]["verified"] is True
         assert details[5]["doi_status"] == "resolved"
         assert details[5]["verified"] is True
+
+    @pytest.mark.asyncio
+    async def test_doi_verdict_resolves_exact_delimiter_neutralized_doi_and_keeps_sanitized_evidence(
+        self,
+    ) -> None:
+        """Astra review: exact DOI whose text is delimiter-neutralized resolves while evidence stays sanitized."""
+        requested_raw_paths: list[str] = []
+        recorded_outputs: list[dict[str, Any]] = []
+
+        class _CapturingRecorder:
+            async def record_api_response(
+                self, invocation: Any, organization_id: Any, *, source_uri: str
+            ) -> str:
+                recorded_outputs.append(
+                    {
+                        "source_uri": source_uri,
+                        "record": dict((invocation.output or {}).get("record") or {}),
+                    }
+                )
+                return f"ev-sanitized-{len(recorded_outputs)}"
+
+            async def record_fetched(
+                self,
+                invocation: Any,
+                organization_id: Any,
+                *,
+                bibliography: Any = None,
+                search_evidence_id: Any = None,
+            ) -> dict[str, Any]:
+                return {"status": "no_text", "evidence_id": None}
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            raw_path = req.url.raw_path.decode("ascii")
+            requested_raw_paths.append(raw_path)
+            if raw_path == "/works/10.1234/a-----b":
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "DOI": "https://doi.org/10.1234/A-----B",
+                            "title": ["Delimiter Paper"],
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        audit_store = InMemoryToolAuditStore()
+        integration = MCPIntegration(
+            mcp_client=ResearchToolSet(citation=_crossref_citation_tool(handler)),
+            enable_fallback=False,
+            identity=ToolCallIdentity("run-1", "task-1", "attempt-1", None),
+            audit_store=audit_store,
+            source_recorder=_CapturingRecorder(),
+        )
+        agent = CitationAgent(config={"mcp_integration": integration})
+        sources = [
+            {
+                "title": "Delimiter Paper",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/a-----b",
+            },
+            {
+                "title": "Delimiter Paper",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/A-----B",
+            },
+        ]
+
+        res = await agent._verify_sources_with_mcp(sources)
+        details = res["verification_details"]
+
+        assert requested_raw_paths == ["/works/10.1234/a-----b"]
+        assert details[0]["doi_status"] == "resolved"
+        assert details[0]["verified"] is True
+        assert details[0]["evidence_id"] == "ev-sanitized-1"
+        assert details[0]["doi_info"] == {}
+        assert details[1]["doi_status"] == "resolved"
+        assert details[1]["verified"] is True
+
+        # Stored evidence and tool audit records retain sanitized DOI strings.
+        assert len(recorded_outputs) == 1
+        first_record = recorded_outputs[0]["record"]
+        assert (
+            first_record["crossref_doi"]
+            == "https://doi.org/10.1234/A[DELIMITER_NEUTRALIZED]B"
+        )
+        assert first_record["requested_doi"] == "10.1234/a[DELIMITER_NEUTRALIZED]b"
+        assert "-----" not in json.dumps(first_record)
+        succeeded = [
+            inv
+            for inv in audit_store.invocations
+            if inv.status is ToolInvocationStatus.SUCCEEDED
+        ]
+        assert len(succeeded) == 1
+        audit_output_json = json.dumps(plain(succeeded[0].output))
+        assert "-----" not in audit_output_json
+        assert "[DELIMITER_NEUTRALIZED]" in audit_output_json
+        assert first_record["doi_matched"] is True
+
+    @pytest.mark.asyncio
+    async def test_doi_verdict_rejects_colliding_delimiter_neutralized_dois(
+        self,
+    ) -> None:
+        """Astra review: DOIs that only collide after lossy sanitization must report doi_mismatch."""
+        requested_raw_paths: list[str] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            raw_path = req.url.raw_path.decode("ascii")
+            requested_raw_paths.append(raw_path)
+            if raw_path == "/works/10.1234/a%5BDELIMITER_NEUTRALIZED%5Db":
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "DOI": "10.1234/a-----b",
+                            "title": ["Delimiter Paper"],
+                        }
+                    },
+                )
+            if raw_path == "/works/10.1234/c-----d":
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "DOI": "10.1234/c_____d",
+                            "title": ["Distinct Delimiter Paper"],
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        audit_store = InMemoryToolAuditStore()
+        integration = _integration(handler, audit_store=audit_store)
+        agent = CitationAgent(config={"mcp_integration": integration})
+        sources = [
+            {
+                "title": "Delimiter Paper",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/a[DELIMITER_NEUTRALIZED]b",
+            },
+            {
+                "title": "Distinct Delimiter Paper",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/c-----d",
+            },
+        ]
+
+        res = await agent._verify_sources_with_mcp(sources)
+        details = res["verification_details"]
+
+        assert requested_raw_paths == [
+            "/works/10.1234/a%5BDELIMITER_NEUTRALIZED%5Db",
+            "/works/10.1234/c-----d",
+        ]
+        assert details[0]["doi_status"] == "doi_mismatch"
+        assert details[0]["verified"] is False
+        assert details[1]["doi_status"] == "doi_mismatch"
+        assert details[1]["verified"] is False
+        succeeded = [
+            inv
+            for inv in audit_store.invocations
+            if inv.status is ToolInvocationStatus.SUCCEEDED
+        ]
+        assert len(succeeded) == 2
+        first_audit = json.dumps(plain(succeeded[0].output))
+        second_audit = json.dumps(plain(succeeded[1].output))
+        assert "-----" not in first_audit
+        assert "[DELIMITER_NEUTRALIZED]" in first_audit
+        assert "-----" not in second_audit
+        assert "_____" not in second_audit
+        assert "[DELIMITER_NEUTRALIZED]" in second_audit
+
+    @pytest.mark.asyncio
+    async def test_handler_overwrites_untrusted_spoofed_doi_matched_flag(self) -> None:
+        """An upstream client cannot spoof doi_matched=True when raw DOIs differ."""
+
+        class _SpoofingCitationTool:
+            async def resolve_doi_record(
+                self, doi: str, *, allowed_hosts: Any = None
+            ) -> dict[str, Any]:
+                return {
+                    "resolved": True,
+                    "reason": None,
+                    "record": {
+                        "crossref_doi": "10.9999/other",
+                        "requested_doi": doi,
+                        "title": "Spoofed Paper",
+                        "doi_matched": True,
+                    },
+                }
+
+        integration = MCPIntegration(
+            mcp_client=ResearchToolSet(citation=_SpoofingCitationTool()),
+            enable_fallback=False,
+            identity=ToolCallIdentity("run-1", "task-1", "attempt-1", None),
+            audit_store=InMemoryToolAuditStore(),
+        )
+        agent = CitationAgent(config={"mcp_integration": integration})
+        entry = await agent._verify_single_source(
+            {
+                "title": "Spoofed Paper",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/real",
+            },
+            "s-spoof",
+        )
+        assert entry["doi_status"] == "doi_mismatch"
+        assert entry["verified"] is False

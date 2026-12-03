@@ -8,7 +8,6 @@ import asyncio
 import contextvars
 import dataclasses
 import hashlib
-import re
 from datetime import UTC, datetime
 from typing import Any, Final
 
@@ -20,6 +19,12 @@ from src.agents.delegation_contract import (
     DelegationContract,
 )
 from src.agents.integrations.mcp_integration import MCPIntegration
+from src.agents.integrations.mcp_tool_specs import (
+    ascii_lower_doi as _ascii_lower,
+)
+from src.agents.integrations.mcp_tool_specs import (
+    doi_lookup_key as _doi_lookup_key,
+)
 from src.agents.llm_worker_base import (
     REVISION_FEEDBACK_CONTEXT_KEY,
     LLMWorkerAgentBase,
@@ -65,29 +70,6 @@ _UNRESOLVED_DOI_STATUSES: Final[dict[str, str]] = {
     "invalid_doi_format": "doi_malformed",
 }
 
-_DOI_URI_PREFIX: Final[re.Pattern[str]] = re.compile(
-    r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE | re.ASCII
-)
-_ASCII_UPPER_TO_LOWER: Final[dict[int, int]] = str.maketrans(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-    "abcdefghijklmnopqrstuvwxyz",
-)
-
-
-def _ascii_lower(value: str) -> str:
-    """Fold ASCII letters only (DOI case-insensitivity is ASCII-only per ISO 26324)."""
-    return value.translate(_ASCII_UPPER_TO_LOWER)
-
-
-def _doi_lookup_key(value: object) -> str | None:
-    """Normalize a validated DOI for per-task caching and equality without stripping trailing slashes."""
-    if not isinstance(value, str):
-        return None
-    cleaned = _DOI_URI_PREFIX.sub("", value.strip()).strip()
-    if not is_valid_doi(cleaned):
-        return None
-    return _ascii_lower(cleaned)
-
 
 def _evaluate_crossref_lookup(
     source: dict[str, Any], canon: str, lookup: dict[str, Any]
@@ -106,9 +88,14 @@ def _evaluate_crossref_lookup(
     if not isinstance(record, dict):
         return "doi_lookup_failed", evidence_id
 
-    crossref_canon = _doi_lookup_key(record.get("crossref_doi"))
-    if crossref_canon is None or crossref_canon != canon:
-        return "doi_mismatch", evidence_id
+    doi_matched = record.get("doi_matched")
+    if isinstance(doi_matched, bool):
+        if not doi_matched:
+            return "doi_mismatch", evidence_id
+    else:
+        crossref_canon = _doi_lookup_key(record.get("crossref_doi"))
+        if crossref_canon is None or crossref_canon != canon:
+            return "doi_mismatch", evidence_id
 
     source_title = source.get("title") if isinstance(source.get("title"), str) else ""
     crossref_title = record.get("title") if isinstance(record.get("title"), str) else ""

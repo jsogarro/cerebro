@@ -1008,6 +1008,76 @@ class TestLiteratureWorkerFullTextFetch:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("invalid_id", "valid_id"),
+        [
+            ("0703.0001", "0704.0001"),
+            ("0612.0001", "0704.0001"),
+            ("hep-th/0704001", "0704.0001"),
+            ("0703.0001", "hep-th/0703001"),
+            ("hep-th/0704001", "hep-th/0703001"),
+            ("hep-th/9107001", "hep-th/9108001"),
+            ("hep-th/0801001", "hep-th/0001001"),
+        ],
+    )
+    async def test_arxiv_april_2007_format_transition_does_not_consume_capped_fetch_slot(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        invalid_id: str,
+        valid_id: str,
+    ) -> None:
+        """Archive-prefixed IDs ran Aug 1991-Mar 2007; numeric IDs started Apr 2007."""
+        monkeypatch.setattr(settings, "SOURCE_FETCH_MAX_PER_RUN", 1)
+        pdf_bytes = _make_pdf([f"Valid arXiv paper {valid_id}"])
+        fetched_urls: list[str] = []
+
+        async def stub_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            fetched_urls.append(req.source_uri)
+            return FetchedSource(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        sources = [
+            _make_source(
+                1,
+                url=f"https://arxiv.org/abs/{invalid_id}",
+                provider_id=f"invalid-{invalid_id}",
+            ),
+            _make_source(
+                2,
+                url=f"https://arxiv.org/abs/{valid_id}",
+                provider_id=f"valid-{valid_id}",
+            ),
+        ]
+        safe_slug = f"{invalid_id}-{valid_id}".replace("/", "_")
+        store = FilesystemSnapshotStore(root=tmp_path / f"snaps-{safe_slug}")
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+            source_recorder=_StubSourceRecorder(),
+        )
+        result = await _make_lit_agent(integration).execute(
+            AgentTask(
+                id=f"lit-arxiv-transition-{safe_slug}",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+            )
+        )
+        assert result.status == "success"
+        assert fetched_urls == [f"https://arxiv.org/pdf/{valid_id}"]
+        assert [e["status"] for e in result.output["full_text"]] == [
+            "skipped_not_open_access",
+            "acquired",
+        ]
+
+    @pytest.mark.asyncio
     async def test_non_analysis_failure_after_fetch_preserves_full_text_ids(
         self, tmp_path: Path
     ) -> None:

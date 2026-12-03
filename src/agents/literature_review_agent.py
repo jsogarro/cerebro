@@ -85,19 +85,25 @@ _ARXIV_OLD_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
 
 
 def _is_valid_arxiv_id(candidate: str) -> bool:
-    """Validate arXiv identifier syntax and calendar, sequence, and version components."""
+    """Validate arXiv identifier syntax and calendar, format-era, sequence, and version components."""
     new_match = _ARXIV_NEW_ID_PATTERN.fullmatch(candidate)
     match = new_match or _ARXIV_OLD_ID_PATTERN.fullmatch(candidate)
     if match is None:
         return False
+    year = int(match.group("year"))
     month = int(match.group("month"))
     if not 1 <= month <= 12:
         return False
     seq = match.group("seq")
-    if new_match is not None and len(seq) != (
-        5 if int(new_match.group("year")) >= 15 else 4
-    ):
-        return False
+    if new_match is not None:
+        if (year, month) < (7, 4):
+            return False
+        if len(seq) != (5 if year >= 15 else 4):
+            return False
+    else:
+        full_year = 1900 + year if year >= 91 else 2000 + year
+        if not (1991, 8) <= (full_year, month) <= (2007, 3):
+            return False
     if int(seq) < 1:
         return False
     version = match.group("version")
