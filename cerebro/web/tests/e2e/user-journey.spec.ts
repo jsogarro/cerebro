@@ -3,18 +3,18 @@ import { test, expect } from '@playwright/test';
 import { mockApi } from './helpers/mock-api';
 
 test.describe('Cerebro Web Application E2E User Journeys', () => {
-    test('should load the dashboard successfully', async ({ page }) => {
+    test('should load the workflows workbench successfully', async ({ page }) => {
         await mockApi(page);
         // '/' is the marketing landing page; the app shell lives under /app.
-        await page.goto('/app/dashboard');
+        await page.goto('/app/workflows');
 
         await expect(page).toHaveTitle(/Cerebro/i);
-        await expect(page.getByRole('heading', { name: 'Dashboard' }).first()).toBeVisible();
+        await expect(page.getByRole('heading', { name: 'Workflows' }).first()).toBeVisible();
     });
 
     test('should navigate to research and agents pages', async ({ page }) => {
         await mockApi(page);
-        await page.goto('/app/dashboard');
+        await page.goto('/app/workflows');
         const nav = page.getByRole('navigation', { name: 'Legacy and developer navigation' });
 
         await nav.getByRole('link', { name: 'Research' }).click();

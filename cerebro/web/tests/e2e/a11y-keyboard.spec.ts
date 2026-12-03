@@ -29,15 +29,11 @@ test.describe('accessibility and keyboard navigation', () => {
     const routeHeadings = [
         ['/app/workflows', 'Workflows'],
         ['/app/runs', 'Runs'],
-        ['/app/dashboard', 'Dashboard'],
         ['/app/research', 'Research'],
         ['/app/research/RES-101', 'Research project'],
         ['/app/agents', 'Agents'],
         ['/app/memory', 'Memory'],
-        ['/app/qa', 'Quality assurance'],
         ['/app/costs', 'Costs'],
-        ['/app/benchmarks', 'Benchmarks'],
-        ['/app/settings', 'Settings'],
     ] as const;
 
     for (const [route, heading] of routeHeadings) {

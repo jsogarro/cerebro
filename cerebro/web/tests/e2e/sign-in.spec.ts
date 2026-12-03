@@ -185,21 +185,6 @@ test.describe('pages show no invented data', () => {
         '42 MB',
     ];
 
-    for (const route of ['/app/dashboard', '/app/qa', '/app/benchmarks']) {
-        test(`${route} states that no data is available`, async ({ page }) => {
-            await mockApi(page);
-            let legacyMemoryRequested = false;
-            page.on('request', (r) => {
-                if (r.url().includes('/memory/nodes')) legacyMemoryRequested = true;
-            });
-            await page.goto(route);
-            await expect(page.getByText('Data unavailable')).toBeVisible();
-            const body = await page.locator('main').innerText();
-            for (const figure of fixedFigures) expect(body).not.toContain(figure);
-            expect(legacyMemoryRequested).toBe(false);
-        });
-    }
-
     test('/app/costs renders ledger totals from /api/v1/costs with no invented figures', async ({ page }) => {
         await mockApi(page);
         await page.goto('/app/costs');
@@ -207,14 +192,6 @@ test.describe('pages show no invented data', () => {
         await expect(page.getByText('No model calls recorded today')).toBeVisible();
         const body = await page.locator('main').innerText();
         for (const figure of fixedFigures) expect(body).not.toContain(figure);
-    });
-
-    test('settings has no provider key field', async ({ page }) => {
-        await mockApi(page);
-        await page.goto('/app/settings');
-        await expect(page.getByRole('heading', { name: 'System Settings' })).toBeVisible();
-        await expect(page.getByLabel(/api key/i)).toHaveCount(0);
-        await expect(page.getByText(/api key/i)).toHaveCount(0);
     });
 
     test('navigation exposes memory and hides logs', async ({ page }) => {

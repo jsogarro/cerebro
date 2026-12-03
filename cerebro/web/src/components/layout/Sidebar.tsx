@@ -1,17 +1,13 @@
 import type { Ref } from "react";
 import { NavLink } from "react-router-dom";
 import {
-    BarChart2,
     Brain,
     Database,
     DollarSign,
     FileClock,
     FlaskConical,
-    LayoutDashboard,
     Network,
     ScrollText,
-    Settings,
-    ShieldCheck,
 } from "lucide-react";
 import { ThemeToggle } from "./ThemeToggle";
 
@@ -22,12 +18,9 @@ const primaryNavigation = [
 ];
 
 const legacyNavigation = [
-    { name: "Dashboard", href: "/app/dashboard", icon: LayoutDashboard },
     { name: "Research", href: "/app/research", icon: FlaskConical },
     { name: "Agents", href: "/app/agents", icon: Network },
-    { name: "QA", href: "/app/qa", icon: ShieldCheck },
     { name: "Costs", href: "/app/costs", icon: DollarSign },
-    { name: "Benchmarks", href: "/app/benchmarks", icon: BarChart2 },
 ];
 
 type SidebarProps = {
@@ -107,16 +100,8 @@ export function Sidebar({ collapsed = false, onNavigate, primaryLinkRef }: Sideb
                 </nav>
             </div>
 
-            <div className="flex flex-col gap-3 border-t bg-background/45 p-3">
-                <NavLink
-                    to="/app/settings"
-                    className={navLinkClass}
-                    onClick={onNavigate}
-                >
-                    <Settings aria-hidden="true" className="mr-3 h-4 w-4 flex-shrink-0" />
-                    Settings
-                </NavLink>
-                <div className="flex items-center justify-between border-t border-border/70 px-3 pt-3">
+            <div className="border-t bg-background/45 p-3">
+                <div className="flex items-center justify-between px-3 py-1">
                     <span className="text-xs font-semibold uppercase tracking-[0.12em] text-muted-foreground">Theme</span>
                     <ThemeToggle />
                 </div>

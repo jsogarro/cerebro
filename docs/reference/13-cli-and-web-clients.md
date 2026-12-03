@@ -11,7 +11,6 @@ Two clients talk to the HTTP API: the `research-cli` command-line tool in `src/c
 | Web workbench: sign-in and sign-out | Active | `/login`, header sign-out | `cerebro/web/src/pages/Login.tsx`, `cerebro/web/src/api/session.ts` |
 | Web workbench: research projects, agents list, memory | Active | `/app/research`, `/app/agents`, `/app/memory` | `cerebro/web/src/api/research.ts`, `cerebro/web/src/api/agents.ts`, `cerebro/web/src/api/memory.ts` |
 | Web workbench: workflows, runs, run detail, costs | Active | `/app/workflows`, `/app/runs`, `/app/runs/:id`, `/app/costs` | `cerebro/web/src/api/workflows.ts`, `cerebro/web/src/api/runs.ts`, `cerebro/web/src/api/costs.ts` |
-| Web workbench: dashboard, QA, benchmarks, settings | Not wired | `/app/dashboard`, `/app/qa`, `/app/benchmarks`, `/app/settings` | `cerebro/web/src/pages/` |
 | Playwright end-to-end suite | Active | `npm run test:e2e` | `cerebro/web/tests/e2e/` |
 
 ## research-cli
@@ -156,24 +155,20 @@ The compose `web` service builds `cerebro/web/Dockerfile` (a Node 20 build stage
 
 ### Pages
 
-> **Partly wired.** The API mounts the workflow catalogue routes (`GET /api/v1/workflows`, `GET /api/v1/workflows/{id}`), run launch and cancellation (`POST /api/v1/runs`, `POST /api/v1/runs/{id}/cancel`), the read-only run routes (`GET /api/v1/runs`, `/runs/{id}` and its `/tasks`, `/evidence`, `/artifacts`, `/evaluations`, `/event-history`), and the organization spend overview (`GET /api/v1/costs`). The run detail page reads history from `/event-history`; `GET /api/v1/runs/{run_id}/events` streams server-sent events and the client does not call it. The dashboard, QA and benchmarks pages never call the API and show a "not available" notice instead of figures. The agents page has no log panel. The settings page has a switch with no handler.
+> **Partly wired.** The API mounts the workflow catalogue routes (`GET /api/v1/workflows`, `GET /api/v1/workflows/{id}`), run launch and cancellation (`POST /api/v1/runs`, `POST /api/v1/runs/{id}/cancel`), the read-only run routes (`GET /api/v1/runs`, `/runs/{id}` and its `/tasks`, `/evidence`, `/artifacts`, `/evaluations`, `/event-history`), and the organization spend overview (`GET /api/v1/costs`). The run detail page reads history from `/event-history`; `GET /api/v1/runs/{run_id}/events` streams server-sent events and the client does not call it. The agents page has no log panel.
 
 | Route | Page | Backend calls | Backed |
 |---|---|---|---|
 | `/` | `Landing` | none | static |
-| `/app` | redirect to `/app/workflows` | none | static |
+| `/app`, `/app/*` | redirect to `/app/workflows` | none | static |
 | `/app/workflows` | `Workflows` | `GET /api/v1/workflows`; `POST /api/v1/runs` from the run form | Yes. `GET /api/v1/workflows` and `POST /api/v1/runs` (with `Idempotency-Key`) are mounted. |
 | `/app/runs` | `Runs` | `GET /api/v1/runs`; `POST /api/v1/runs/{id}/cancel` | Yes. Both list and cancel routes are mounted. |
 | `/app/runs/:id` | `RunDetail` | `GET /api/v1/runs/{id}`, `/tasks`, `/event-history`, `/evidence`, `/evidence/{evidence_id}/excerpt`, `/artifacts`, `/evaluations`, `POST /api/v1/runs/{id}/cancel` | Reads and cancellation are mounted. The client pages `event-history` and `evidence` with `next_cursor` (up to 50 pages of 200 rows), resolves digest-verified evidence excerpts via `/evidence/{evidence_id}/excerpt`, renders `research_report` artifacts with latest bound `ClaimSupportView` verdicts, polls post-terminal evaluations while any registered evaluator reports `not_attempted`, and reads the remaining sub-resources (`tasks`, `artifacts`, `evaluations`) as one page of up to 200 rows. |
 | `/login` | `Login` | `POST /api/v1/auth/login` | Yes |
-| `/app/dashboard` | `Dashboard` | none | not available notice |
 | `/app/research`, `/app/research/:id` | `Research` | `GET` and `POST /api/v1/research/projects`; `GET /api/v1/research/projects/{id}`; WebSocket `/ws` | Yes |
 | `/app/agents` | `Agents` | `GET /api/v1/agents` | Yes |
 | `/app/memory` | `Memory` | `GET /api/v1/memory`, `GET /api/v1/memory/{id}`, `DELETE /api/v1/memory/{id}` | Yes (linked from primary sidebar) |
-| `/app/qa` | `QA` | none | not available notice |
 | `/app/costs` | `Costs` | `GET /api/v1/costs` | Yes. Displays tenant-scoped daily journal spend (settled, unsettled/unknown, cap utilization, alert state, and per-run breakdown). |
-| `/app/benchmarks` | `Benchmarks` | none | not available notice |
-| `/app/settings` | `Settings` | none | static |
 
 ### End-to-end tests
 

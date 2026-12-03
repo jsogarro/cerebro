@@ -6,12 +6,11 @@ import { mockApi } from './helpers/mock-api';
 const appRoutes = [
     '/app/workflows',
     '/app/runs',
-    '/app/dashboard',
     '/app/research',
     '/app/research/RES-101',
     '/app/agents',
     '/app/memory',
-    '/app/settings',
+    '/app/costs',
 ];
 
 test.describe('axe accessibility checks', () => {
