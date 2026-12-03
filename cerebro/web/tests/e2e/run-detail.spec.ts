@@ -4532,7 +4532,6 @@ test.describe('inspectable run detail', () => {
     const stalledPollCleanup = createDeferred();
     let evidenceCalls = 0;
     let abortedEvidenceCalls = 0;
-    let excerptCalls = 0;
 
     page.on('requestfailed', (request) => {
       if (new URL(request.url()).pathname.endsWith(`/runs/${runId}/evidence`)) {
@@ -4575,8 +4574,7 @@ test.describe('inspectable run detail', () => {
           await route.fulfill({ status: 404, body: '{}' });
           return;
         }
-        excerptCalls += 1;
-        const excerpt = [initialExcerpt, refreshedExcerpt][excerptCalls - 1] ?? null;
+        const excerpt = evidenceCalls >= 3 ? refreshedExcerpt : initialExcerpt;
         await fulfillJson(route, {
           evidence_id: uploadId,
           run_id: runId,
@@ -5060,15 +5058,366 @@ test.describe('inspectable run detail', () => {
       await expect(page.getByText(retryRecovered)).toBeVisible();
 
       // Advance another 19.5s to t=70s (40s metadata duration, under 45s timeout) and release metadata page:
-      // retryId MUST deduplicate (no duplicate 3rd /excerpt call on arrival) and remain visible!
+      // both liveId (refreshed at t=30s and t=60s) and retryId MUST deduplicate on arrival and remain visible!
       await page.clock.runFor(19_500);
+      const poll2Response = page.waitForResponse((response) =>
+        response.url().includes(`/runs/${runId}/evidence`),
+      );
       poll2MetaGate.resolve();
-      await expect.poll(() => counts.get(liveId)).toBe(2);
+      await poll2Response;
+      await page.clock.runFor(100);
+      expect(counts.get(liveId)).toBe(3);
       expect(counts.get(retryId)).toBe(2);
+      await expect(page.getByText(liveExcerpt)).toBeVisible();
       await expect(page.getByText(retryRecovered)).toBeVisible();
     } finally {
       poll2MetaGate.resolve();
       for (const resolve of wave1SearchGates.values()) resolve();
+    }
+  });
+
+  test('clears plaintext in final collection when a seeded retry recovers live then a newer in-flight refresh confirms purge after metadata arrives', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-seed-recover-then-purge';
+    const uploadId = 'ev-upload-seed-recover-purge';
+    const uploadSha = '7'.repeat(64);
+    const recoveredExcerpt = 'Seeded retry recovered live text that a newer in-flight refresh purges.';
+    const poll2MetaRequested = createDeferred();
+    const poll2MetaGate = createDeferred();
+    const refresh2Requested = createDeferred();
+    const refresh2Gate = createDeferred();
+    let evidenceCalls = 0;
+    let excerptCalls = 0;
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify final collection clears plaintext when a newer in-flight seeded refresh confirms purge after metadata arrives.',
+      onEvidence: async (route) => {
+        evidenceCalls += 1;
+        if (evidenceCalls === 2) {
+          poll2MetaRequested.resolve();
+          await poll2MetaGate.promise;
+        }
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: uploadId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:seed-recover-purge',
+              locator: 'char:0-71',
+              content_sha256: uploadSha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        if (id !== uploadId) {
+          await route.fulfill({ status: 404, body: '{}' });
+          return;
+        }
+        excerptCalls += 1;
+        const call = excerptCalls;
+        if (call === 1) {
+          await route.fulfill({
+            status: 503,
+            contentType: 'application/json',
+            body: JSON.stringify({ detail: 'Transient 503 on initial load' }),
+          });
+          return;
+        }
+        if (call === 2) {
+          await fulfillJson(route, {
+            evidence_id: uploadId,
+            run_id: runId,
+            locator: 'char:0-71',
+            content_sha256: uploadSha,
+            availability: 'available',
+            excerpt: recoveredExcerpt,
+          });
+          return;
+        }
+        if (call === 3) {
+          refresh2Requested.resolve();
+          await refresh2Gate.promise;
+        }
+        await fulfillJson(route, {
+          evidence_id: uploadId,
+          run_id: runId,
+          locator: 'char:0-71',
+          content_sha256: uploadSha,
+          availability: 'unavailable',
+          excerpt: null,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect(page.getByText(uploadSha.slice(0, 12))).toBeVisible();
+      expect(excerptCalls).toBe(1);
+
+      // t=31.5s: poll #2 starts with slow metadata; seeded retry #1 recovers live plaintext.
+      await page.clock.runFor(31_500);
+      await poll2MetaRequested.promise;
+      await expect.poll(() => excerptCalls).toBe(2);
+      await expect(page.getByText(recoveredExcerpt)).toBeVisible();
+
+      // t=61.5s: newer seeded refresh #2 dispatches while metadata is still pending; hold it in flight.
+      await page.clock.runFor(30_000);
+      await refresh2Requested.promise;
+      expect(excerptCalls).toBe(3);
+
+      // t=65s: metadata arrives while newer refresh #2 is STILL in flight (35s < 45s page timeout).
+      await page.clock.runFor(3_500);
+      const poll2MetaResponse = page.waitForResponse((response) =>
+        response.url().includes(`/runs/${runId}/evidence`),
+      );
+      poll2MetaGate.resolve();
+      await poll2MetaResponse;
+
+      // t=66s: pause clock so no follow-up poll can mask a stale final collection, then confirm purge:
+      // final collection MUST clear plaintext immediately instead of republishing old live text.
+      await page.clock.runFor(1_000);
+      const beforePurge = await page.evaluate(() => Date.now());
+      await page.clock.pauseAt(beforePurge + 100);
+      const purgeResponse = page.waitForResponse((response) =>
+        response.url().includes(`/runs/${runId}/evidence/${uploadId}/excerpt`),
+      );
+      refresh2Gate.resolve();
+      await purgeResponse;
+      await page.clock.runFor(0);
+
+      expect(evidenceCalls).toBe(2);
+      expect(excerptCalls).toBe(3);
+      await expect(page.getByText(recoveredExcerpt)).toHaveCount(0);
+      await expect(page.getByText(uploadSha.slice(0, 12))).toBeVisible();
+      await page.clock.resume();
+      await page.clock.runFor(60_000);
+      expect(evidenceCalls).toBe(2);
+      expect(excerptCalls).toBe(3);
+    } finally {
+      poll2MetaGate.resolve();
+      refresh2Gate.resolve();
+    }
+  });
+
+  test('seeds cached live upload deadlines during a slow metadata page so a t0 receipt refreshes before t60 and deduplicates at t70', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-seed-live-t0-t70';
+    const uploadId = 'ev-upload-seed-live-t0';
+    const uploadSha = '8'.repeat(64);
+    const initialExcerpt = 'Cached live upload receipt at t=0 before slow metadata poll.';
+    const refreshedAt30 = 'Seeded live refresh at t=30s while metadata page is slow.';
+    const refreshedAt60 = 'Seeded live refresh at t=60s preventing local expiry before t=70s.';
+    const poll2MetaRequested = createDeferred();
+    const poll2MetaGate = createDeferred();
+    let evidenceCalls = 0;
+    let excerptCalls = 0;
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify cached live upload receipt at t0 refreshes during a t30..t70 metadata poll and deduplicates on arrival.',
+      onEvidence: async (route) => {
+        evidenceCalls += 1;
+        if (evidenceCalls === 2) {
+          poll2MetaRequested.resolve();
+          await poll2MetaGate.promise;
+        }
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: uploadId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:seed-live-t0',
+              locator: 'char:0-66',
+              content_sha256: uploadSha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        if (id !== uploadId) {
+          await route.fulfill({ status: 404, body: '{}' });
+          return;
+        }
+        excerptCalls += 1;
+        const texts: Record<number, string> = {
+          1: initialExcerpt,
+          2: refreshedAt30,
+          3: refreshedAt60,
+        };
+        await fulfillJson(route, {
+          evidence_id: uploadId,
+          run_id: runId,
+          locator: 'char:0-66',
+          content_sha256: uploadSha,
+          availability: 'available',
+          excerpt: texts[excerptCalls] ?? refreshedAt60,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect(page.getByText(initialExcerpt)).toBeVisible();
+      expect(excerptCalls).toBe(1);
+
+      // t=31.5s: poll #2 metadata stalls until t=70s; cached live deadline MUST refresh before expiry.
+      await page.clock.runFor(31_500);
+      await poll2MetaRequested.promise;
+      await expect.poll(() => excerptCalls).toBe(2);
+      await expect(page.getByText(refreshedAt30)).toBeVisible();
+
+      // t=61.5s: past original t=60s TTL while metadata is STILL pending; second refresh keeps upload live!
+      await page.clock.runFor(30_000);
+      await expect.poll(() => excerptCalls).toBe(3);
+      await expect(page.getByText(refreshedAt60)).toBeVisible();
+
+      // t=70s: metadata arrives; upload MUST deduplicate (no 4th /excerpt request) and stay visible.
+      await page.clock.runFor(8_500);
+      const poll2Response = page.waitForResponse((response) =>
+        response.url().includes(`/runs/${runId}/evidence`),
+      );
+      poll2MetaGate.resolve();
+      await poll2Response;
+      await page.clock.runFor(100);
+      expect(excerptCalls).toBe(3);
+      await expect(page.getByText(refreshedAt60)).toBeVisible();
+    } finally {
+      poll2MetaGate.resolve();
+    }
+  });
+
+  test('preserves the four-request concurrency cap when four post-failure upload refreshes overlap an immediate retry', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-post-failure-retry-cap';
+    const uploadIds = ['ev-cap-u1', 'ev-cap-u2', 'ev-cap-u3', 'ev-cap-u4'];
+    const wave2MetaFailGate = createDeferred();
+    const wave2AllRefreshesStarted = createDeferred();
+    const wave2RefreshGates = new Map<string, ReturnType<typeof createDeferred>>();
+    const wave3MetaArrived = createDeferred();
+    const counts = new Map<string, number>();
+    let evidenceCalls = 0;
+    let inFlight = 0;
+    let peakInFlight = 0;
+
+    const buildUploadItems = () =>
+      uploadIds.map((id, idx) => ({
+        evidence_id: id,
+        source_type: 'uploaded_document',
+        source_uri: `urn:cerebro:upload:cap-${idx + 1}`,
+        locator: 'char:0-48',
+        content_sha256: `${String(idx + 10).padStart(2, '0')}${'9'.repeat(62)}`,
+        trust: 'user_supplied',
+        acquired_at: `2026-12-01T10:00:1${idx}Z`,
+        source_status: 'available',
+      }));
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify four surviving upload refreshes after a metadata failure share the four-request cap with an immediate retry.',
+      onEvidence: async (route) => {
+        evidenceCalls += 1;
+        if (evidenceCalls === 2) {
+          await wave2MetaFailGate.promise;
+          await route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ detail: 'Simulated metadata failure with 4 in-flight refreshes' }),
+          });
+          return;
+        }
+        if (evidenceCalls === 3) wave3MetaArrived.resolve();
+        await fulfillJson(route, {
+          run_id: runId,
+          items: buildUploadItems(),
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        const count = (counts.get(id) ?? 0) + 1;
+        counts.set(id, count);
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        try {
+          if (count === 1) {
+            await route.fulfill({
+              status: 503,
+              contentType: 'application/json',
+              body: JSON.stringify({ detail: 'Initial 503 to seed 4 concurrent retries' }),
+            });
+            return;
+          }
+          if (count === 2) {
+            const gate = createDeferred();
+            wave2RefreshGates.set(id, gate);
+            if (wave2RefreshGates.size === 4) wave2AllRefreshesStarted.resolve();
+            await gate.promise;
+          }
+          const isPurged = id === uploadIds[0] && count >= 2;
+          await fulfillJson(route, {
+            evidence_id: id,
+            run_id: runId,
+            locator: 'char:0-48',
+            content_sha256: '9'.repeat(64),
+            availability: isPurged ? 'unavailable' : 'available',
+            excerpt: isPurged ? null : `Recovered cap upload ${id} call ${count}`,
+          });
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect.poll(() => counts.get(uploadIds[3])).toBe(1);
+      expect(peakInFlight).toBeLessThanOrEqual(4);
+
+      // t=31.5s: poll #2 starts, all 4 seeded retries enter flight, then poll #2 metadata fails with 500.
+      await page.clock.runFor(31_500);
+      await wave2AllRefreshesStarted.promise;
+      expect(inFlight).toBe(4);
+      wave2MetaFailGate.resolve();
+
+      // Advance 2s: TanStack Query retries poll #2 (evidenceCalls === 3) while 4 refreshes are still in flight.
+      await page.clock.runFor(2_000);
+      await wave3MetaArrived.promise;
+      await page.clock.runFor(200);
+      expect(peakInFlight).toBe(4);
+      expect(inFlight).toBe(4);
+
+      // Release all 4 surviving refreshes (u1 confirms purge, u2..u4 recover live) and verify retry completes within cap 4.
+      for (const gate of wave2RefreshGates.values()) gate.resolve();
+      await expect(page.getByText(`Recovered cap upload ${uploadIds[1]} call 3`)).toBeVisible();
+      await expect(page.getByText(`Recovered cap upload ${uploadIds[3]} call 3`)).toBeVisible();
+      await expect(page.getByText(`Recovered cap upload ${uploadIds[0]} call 2`)).toHaveCount(0);
+      expect(peakInFlight).toBe(4);
+    } finally {
+      wave2MetaFailGate.resolve();
+      for (const gate of wave2RefreshGates.values()) gate.resolve();
     }
   });
 

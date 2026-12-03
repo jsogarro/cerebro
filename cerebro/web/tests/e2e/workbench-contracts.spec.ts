@@ -1,5 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
+import { AxiosError, type AxiosAdapter, type InternalAxiosRequestConfig } from 'axios';
+import { apiClient } from '../../src/api/client';
 import {
   adaptArtifact,
   adaptClaimSupport,
@@ -17,6 +19,7 @@ import {
   evidenceRefetchInterval,
   EXCERPT_REQUEST_TIMEOUT_MS,
   expireStaleUploadEvidence,
+  fetchRunEvidence,
   nextUploadEvidenceDeadline,
   nextUploadEvidenceRemainingMs,
   reconcileEvidenceCollection,
@@ -25,6 +28,8 @@ import {
   subresourceRefetchInterval,
   UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
   UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS,
+  type EvidenceCollectionContract,
+  type UploadEvidenceUpdate,
 } from '../../src/api/runs';
 import {
   availableEvidenceFixture,
@@ -34,6 +39,163 @@ import {
   unavailableEvidenceFixture,
   workbenchContractFixtures,
 } from './fixtures/workbench-contract-fixtures';
+
+function createGate(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function buildAxiosResponse(config: InternalAxiosRequestConfig, data: unknown) {
+  return {
+    data,
+    status: 200,
+    statusText: 'OK',
+    headers: {},
+    config,
+  };
+}
+
+function buildAxiosStatusError(config: InternalAxiosRequestConfig, status: number): AxiosError {
+  return new AxiosError(
+    `Request failed with status code ${status}`,
+    AxiosError.ERR_BAD_RESPONSE,
+    config,
+    undefined,
+    { data: { detail: `HTTP ${status}` }, status, statusText: 'Error', headers: {}, config },
+  );
+}
+
+function buildAxiosCancelError(config: InternalAxiosRequestConfig): AxiosError {
+  const error = new AxiosError('canceled', AxiosError.ERR_CANCELED, config);
+  error.name = 'CanceledError';
+  return error;
+}
+
+function awaitGateOrAbort(
+  gate: Promise<void>,
+  config: InternalAxiosRequestConfig,
+  onAbort?: () => void,
+): Promise<void> {
+  const signal = config.signal as AbortSignal | undefined;
+  if (signal?.aborted) {
+    onAbort?.();
+    return Promise.reject(buildAxiosCancelError(config));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const handleAbort = () => {
+      onAbort?.();
+      reject(buildAxiosCancelError(config));
+    };
+    signal?.addEventListener('abort', handleAbort, { once: true });
+    void gate.then(() => {
+      signal?.removeEventListener('abort', handleAbort);
+      resolve();
+    });
+  });
+}
+
+async function withMockApiAdapter<T>(adapter: AxiosAdapter, run: () => Promise<T>): Promise<T> {
+  const previous = apiClient.defaults.adapter;
+  apiClient.defaults.adapter = adapter;
+  try {
+    return await run();
+  } finally {
+    apiClient.defaults.adapter = previous;
+  }
+}
+
+function currentMonotonicMs(): number {
+  return typeof performance === 'undefined' ? Date.now() : performance.now();
+}
+
+function buildSeededLiveCollection(
+  runId: string,
+  ids: readonly string[],
+  purgedIds: readonly string[] = [],
+): EvidenceCollectionContract {
+  const monoNow = currentMonotonicMs();
+  const wallNow = Date.now();
+  const liveOffset = UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS;
+  const rawItems = [
+    ...ids.map((id, idx) => ({
+      ...availableEvidenceFixture,
+      evidence_id: id,
+      run_id: runId,
+      source_type: 'uploaded_document',
+      content_sha256: `${String(idx + 10).padStart(2, '0')}${'a'.repeat(62)}`,
+      excerpt: `Cached live excerpt for ${id}`,
+    })),
+    ...purgedIds.map((id, idx) => ({
+      ...unavailableEvidenceFixture,
+      evidence_id: id,
+      run_id: runId,
+      source_type: 'uploaded_document',
+      source_status: 'source_purged',
+      content_sha256: `${String(idx + 50).padStart(2, '0')}${'b'.repeat(62)}`,
+      excerpt: null,
+    })),
+  ];
+  const base = adaptEvidenceCollection({ run_id: runId, items: rawItems });
+  const uploadExcerptReceivedAt: Record<string, number> = {};
+  const uploadExcerptWallReceivedAt: Record<string, number> = {};
+  for (const id of ids) {
+    uploadExcerptReceivedAt[id] = monoNow - liveOffset;
+    uploadExcerptWallReceivedAt[id] = wallNow - liveOffset;
+  }
+  return {
+    ...base,
+    uploadExcerptReceivedAt,
+    uploadExcerptWallReceivedAt,
+  };
+}
+
+function buildSeededRetryCollection(
+  runId: string,
+  ids: readonly string[],
+): EvidenceCollectionContract {
+  const monoNow = currentMonotonicMs();
+  const wallNow = Date.now();
+  const offset = UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS;
+  const base = adaptEvidenceCollection({
+    run_id: runId,
+    items: ids.map((id, idx) => ({
+      ...unavailableEvidenceFixture,
+      evidence_id: id,
+      run_id: runId,
+      source_type: 'uploaded_document',
+      content_sha256: `${String(idx + 10).padStart(2, '0')}${'d'.repeat(62)}`,
+      excerpt: null,
+    })),
+  });
+  const uploadExcerptRetryAt: Record<string, number> = {};
+  const uploadExcerptWallRetryAt: Record<string, number> = {};
+  for (const id of ids) {
+    uploadExcerptRetryAt[id] = monoNow - offset;
+    uploadExcerptWallRetryAt[id] = wallNow - offset;
+  }
+  return {
+    ...base,
+    hasRetryableExcerptErrors: true,
+    retryableUploadEvidenceIds: [...ids],
+    uploadExcerptRetryAt,
+    uploadExcerptWallRetryAt,
+  };
+}
+
+function buildRawUploadMeta(runId: string, id: string, purged = false): Record<string, unknown> {
+  return {
+    evidence_id: id,
+    run_id: runId,
+    source_type: 'uploaded_document',
+    locator: 'char:0-40',
+    content_sha256: 'c'.repeat(64),
+    source_status: purged ? 'source_purged' : 'available',
+    ...(purged ? { availability: 'unavailable', excerpt: null } : {}),
+  };
+}
 
 async function runAntiStarvationTrial(
   totalUploads: number,
@@ -1978,5 +2140,209 @@ test.describe('workbench transport contracts', () => {
       unsubscribe();
       queryClient.clear();
     }
+  });
+
+  test('seeds cached live upload deadlines during a slow metadata page without seeding purged uploads and deduplicates on arrival', async () => {
+    const runId = 'run-contract-seed-live-dedupe';
+    const liveId = 'ev-live-seeded';
+    const purgedId = 'ev-purged-skipped';
+    const cached = buildSeededLiveCollection(runId, [liveId], [purgedId]);
+    const metaGate = createGate();
+    const liveRequested = createGate();
+    const excerptCounts = new Map<string, number>();
+    const updates: UploadEvidenceUpdate[] = [];
+
+    const adapter: AxiosAdapter = async (config) => {
+      const url = config.url ?? '';
+      if (url === `/runs/${runId}/evidence`) {
+        await awaitGateOrAbort(metaGate.promise, config);
+        return buildAxiosResponse(config, {
+          run_id: runId,
+          items: [buildRawUploadMeta(runId, liveId), buildRawUploadMeta(runId, purgedId, true)],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      const match = /^\/runs\/[^/]+\/evidence\/([^/]+)\/excerpt$/.exec(url);
+      if (match?.[1] !== undefined) {
+        const id = match[1];
+        excerptCounts.set(id, (excerptCounts.get(id) ?? 0) + 1);
+        if (id === liveId) liveRequested.resolve();
+        return buildAxiosResponse(config, {
+          evidence_id: id,
+          run_id: runId,
+          locator: 'char:0-40',
+          content_sha256: 'c'.repeat(64),
+          availability: 'available',
+          excerpt: `Refreshed live excerpt for ${id}`,
+        });
+      }
+      throw buildAxiosStatusError(config, 404);
+    };
+
+    const result = await withMockApiAdapter(adapter, async () => {
+      const fetchPromise = fetchRunEvidence(runId, undefined, {
+        cachedEvidence: cached,
+        onUploadUpdate: (update) => updates.push(update),
+      });
+      await liveRequested.promise;
+      await expect.poll(() => updates.length).toBe(1);
+      expect(updates[0]?.evidence).toMatchObject({
+        id: liveId,
+        availability: 'available',
+        excerpt: `Refreshed live excerpt for ${liveId}`,
+      });
+      expect(excerptCounts.get(purgedId) ?? 0).toBe(0);
+      metaGate.resolve();
+      return fetchPromise;
+    });
+
+    expect(excerptCounts.get(liveId)).toBe(1);
+    expect(excerptCounts.get(purgedId) ?? 0).toBe(0);
+    expect(result.items[0]).toMatchObject({
+      id: liveId,
+      availability: 'available',
+      excerpt: `Refreshed live excerpt for ${liveId}`,
+    });
+    expect(result.items[1]).toMatchObject({
+      id: purgedId,
+      availability: 'unavailable',
+      excerpt: null,
+    });
+  });
+
+  test('preserves the global per-run 4-request cap across metadata failure and immediate retry without losing purge updates or blocking abort', async () => {
+    const runId = 'run-contract-global-cap';
+    const wave1Ids = ['ev-cap-1', 'ev-cap-2', 'ev-cap-3', 'ev-cap-4'];
+    const wave2Ids = ['ev-cap-5', 'ev-cap-6', 'ev-cap-7', 'ev-cap-8'];
+    const cached = buildSeededRetryCollection(runId, wave1Ids);
+    let inFlight = 0;
+    let peakInFlight = 0;
+    let abortedExcerpts = 0;
+    let evidenceCall = 0;
+    const wave1Gates = new Map<string, ReturnType<typeof createGate>>();
+    const wave2Gates = new Map<string, ReturnType<typeof createGate>>();
+    const wave1AllStarted = createGate();
+    const updates: UploadEvidenceUpdate[] = [];
+    let metaFailGate = createGate();
+    let gateWave2 = true;
+
+    const handleWave1Excerpt = async (config: InternalAxiosRequestConfig, id: string) => {
+      const gate = createGate();
+      wave1Gates.set(id, gate);
+      if (wave1Gates.size === 4) wave1AllStarted.resolve();
+      await awaitGateOrAbort(gate.promise, config, () => {
+        abortedExcerpts += 1;
+      });
+      const isPurged = id === wave1Ids[0];
+      return buildAxiosResponse(config, {
+        evidence_id: id,
+        run_id: runId,
+        locator: 'char:0-40',
+        content_sha256: 'c'.repeat(64),
+        availability: isPurged ? 'unavailable' : 'available',
+        excerpt: isPurged ? null : `Settled wave1 ${id}`,
+      });
+    };
+
+    const handleWave2Excerpt = async (config: InternalAxiosRequestConfig, id: string) => {
+      if (gateWave2) {
+        const gate = createGate();
+        wave2Gates.set(id, gate);
+        await awaitGateOrAbort(gate.promise, config);
+      }
+      return buildAxiosResponse(config, {
+        evidence_id: id,
+        run_id: runId,
+        locator: 'char:0-40',
+        content_sha256: 'c'.repeat(64),
+        availability: 'available',
+        excerpt: `Wave2 ${id}`,
+      });
+    };
+
+    const adapter: AxiosAdapter = async (config) => {
+      const url = config.url ?? '';
+      if (url === `/runs/${runId}/evidence`) {
+        evidenceCall += 1;
+        if (evidenceCall === 1 || evidenceCall === 3) {
+          await awaitGateOrAbort(metaFailGate.promise, config);
+          throw buildAxiosStatusError(config, 500);
+        }
+        return buildAxiosResponse(config, {
+          run_id: runId,
+          items: wave2Ids.map((id) => buildRawUploadMeta(runId, id)),
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      const id = /^\/runs\/[^/]+\/evidence\/([^/]+)\/excerpt$/.exec(url)?.[1];
+      if (id === undefined) throw buildAxiosStatusError(config, 404);
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      try {
+        return wave1Ids.includes(id)
+          ? await handleWave1Excerpt(config, id)
+          : await handleWave2Excerpt(config, id);
+      } finally {
+        inFlight -= 1;
+      }
+    };
+
+    await withMockApiAdapter(adapter, async () => {
+      const attempt1 = fetchRunEvidence(runId, undefined, {
+        cachedEvidence: cached,
+        onUploadUpdate: (update) => updates.push(update),
+      });
+      await wave1AllStarted.promise;
+      expect(inFlight).toBe(4);
+      metaFailGate.resolve();
+      await expect(attempt1).rejects.toMatchObject({ response: { status: 500 } });
+      expect(inFlight).toBe(4);
+      expect(abortedExcerpts).toBe(0);
+
+      // Immediate retry while all 4 wave-1 refreshes are still in flight must NOT exceed 4 concurrent requests.
+      const attempt2 = fetchRunEvidence(runId);
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      expect(peakInFlight).toBe(4);
+      expect(inFlight).toBe(4);
+      expect(wave2Gates.size).toBe(0);
+
+      gateWave2 = false;
+      for (const gate of wave1Gates.values()) gate.resolve();
+      const attempt2Result = await attempt2;
+      expect(attempt2Result.items).toHaveLength(4);
+      expect(peakInFlight).toBe(4);
+      expect(inFlight).toBe(0);
+      expect(updates.some((u) => u.evidence.id === wave1Ids[0] && u.evidence.excerpt === null)).toBe(
+        true,
+      );
+
+      // Navigation abort cancels surviving refreshes and queued retries immediately without blocking.
+      wave1Gates.clear();
+      metaFailGate = createGate();
+      const navController1 = new AbortController();
+      const navController2 = new AbortController();
+      const attempt3 = fetchRunEvidence(runId, navController1.signal, { cachedEvidence: cached });
+      await expect.poll(() => wave1Gates.size).toBe(4);
+      metaFailGate.resolve();
+      await expect(attempt3).rejects.toMatchObject({ response: { status: 500 } });
+      expect(inFlight).toBe(4);
+
+      const attempt4 = fetchRunEvidence(runId, navController2.signal);
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+      expect(peakInFlight).toBe(4);
+
+      navController1.abort();
+      navController2.abort();
+      await expect(attempt4).rejects.toMatchObject({ name: 'AbortError' });
+      await expect.poll(() => abortedExcerpts).toBe(4);
+      await expect.poll(() => inFlight).toBe(0);
+
+      // Subsequent attempt for the same run works cleanly after abort cleanup.
+      const attempt5 = await fetchRunEvidence(runId);
+      expect(attempt5.items).toHaveLength(4);
+      expect(peakInFlight).toBe(4);
+    });
   });
 });

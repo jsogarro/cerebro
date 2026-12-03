@@ -176,6 +176,7 @@ export const EXCERPT_REQUEST_TIMEOUT_MS = 15_000;
 export const EVIDENCE_PAGE_REQUEST_TIMEOUT_MS = 45_000;
 const UPLOAD_CLOCK_DIVERGENCE_TOLERANCE_MS = 1_000;
 const UPLOAD_EVIDENCE_WAKE_CHECK_INTERVAL_MS = 1_000;
+const SEEDED_UPLOAD_METADATA_GRACE_MS = 1_000;
 const MAX_POLL_FAILURES = 3;
 
 function requiredStrings(
@@ -1621,7 +1622,11 @@ function abortErrorForSignal(signal: AbortSignal): Error {
   return error;
 }
 
-function enqueueQueuedTask(queue: QueuedTask[], task: Omit<QueuedTask, 'onAbort'>): void {
+function enqueueQueuedTask(
+  queue: QueuedTask[],
+  task: Omit<QueuedTask, 'onAbort'>,
+  onAbortComplete?: () => void,
+): void {
   const entry: QueuedTask = { ...task };
   const { signal } = entry;
   if (signal !== undefined) {
@@ -1629,6 +1634,7 @@ function enqueueQueuedTask(queue: QueuedTask[], task: Omit<QueuedTask, 'onAbort'
       const idx = queue.indexOf(entry);
       if (idx !== -1) queue.splice(idx, 1);
       entry.cancel();
+      onAbortComplete?.();
     };
     entry.onAbort = onAbort;
     signal.addEventListener('abort', onAbort, { once: true });
@@ -1681,13 +1687,28 @@ function dequeueFairTask(
   return { task: normal, nextConsecutiveHigh: normal === null ? consecutiveHigh : 0 };
 }
 
-export function createBoundedScheduler(concurrency: number): BoundedScheduler {
+interface ManagedBoundedScheduler {
+  scheduler: BoundedScheduler;
+  isIdle: () => boolean;
+}
+
+function cancelQueuedRejection(signal: AbortSignal | undefined, reject: (err: Error) => void) {
+  return () => {
+    reject(signal ? abortErrorForSignal(signal) : new Error('The operation was aborted.'));
+  };
+}
+
+function createManagedBoundedScheduler(
+  concurrency: number,
+  onIdle?: () => void,
+): ManagedBoundedScheduler {
   const limit = Math.max(1, concurrency);
   const highBurstLimit = Math.max(1, Math.floor(limit / 2));
   let active = 0;
   let consecutiveHigh = 0;
   const queues: SchedulerQueues = { high: [], normal: [] };
-
+  const isIdle = () => active === 0 && queues.high.length === 0 && queues.normal.length === 0;
+  const notifyIfIdle = () => { if (isIdle()) onIdle?.(); };
   const drain = () => {
     while (active < limit) {
       const result = dequeueFairTask(queues, { consecutiveHigh, highBurstLimit });
@@ -1697,37 +1718,71 @@ export function createBoundedScheduler(concurrency: number): BoundedScheduler {
       result.task.execute();
     }
   };
-
   const settle =
     <R>(done: (value: R) => void) =>
     (value: R) => {
       active -= 1;
       drain();
+      notifyIfIdle();
       done(value);
     };
+  const run: BoundedScheduler['run'] = (task, signal, options) => {
+    if (signal?.aborted) return Promise.reject(abortErrorForSignal(signal));
+    return new Promise((resolve, reject) => {
+      const execute = () => { Promise.resolve().then(task).then(settle(resolve), settle(reject)); };
+      if (active < limit) {
+        active += 1;
+        execute();
+        return;
+      }
+      const target = options?.priority === 'high' ? queues.high : queues.normal;
+      const cancel = cancelQueuedRejection(signal, reject);
+      enqueueQueuedTask(target, { execute, cancel, signal }, notifyIfIdle);
+    });
+  };
+  return { scheduler: { run }, isIdle };
+}
 
+export function createBoundedScheduler(concurrency: number): BoundedScheduler {
+  return createManagedBoundedScheduler(concurrency).scheduler;
+}
+
+interface RunExcerptSchedulerEntry {
+  scheduler: BoundedScheduler;
+  leases: number;
+  isIdle: () => boolean;
+}
+
+const runExcerptSchedulers = new Map<string, RunExcerptSchedulerEntry>();
+
+function pruneRunExcerptScheduler(runId: string, entry: RunExcerptSchedulerEntry): void {
+  if (entry.leases === 0 && entry.isIdle() && runExcerptSchedulers.get(runId) === entry) {
+    runExcerptSchedulers.delete(runId);
+  }
+}
+
+function acquireRunExcerptScheduler(runId: string): {
+  scheduler: BoundedScheduler;
+  release: () => void;
+} {
+  let entry = runExcerptSchedulers.get(runId);
+  if (entry === undefined) {
+    const managed = createManagedBoundedScheduler(EXCERPT_FETCH_CONCURRENCY, () => {
+      if (entry !== undefined) pruneRunExcerptScheduler(runId, entry);
+    });
+    entry = { scheduler: managed.scheduler, leases: 0, isIdle: managed.isIdle };
+    runExcerptSchedulers.set(runId, entry);
+  }
+  const leased = entry;
+  leased.leases += 1;
+  let released = false;
   return {
-    run<T>(
-      task: () => Promise<T>,
-      signal?: AbortSignal,
-      options?: BoundedSchedulerRunOptions,
-    ): Promise<T> {
-      if (signal?.aborted) return Promise.reject(abortErrorForSignal(signal));
-      return new Promise<T>((resolve, reject) => {
-        const execute = () => {
-          Promise.resolve().then(task).then(settle(resolve), settle(reject));
-        };
-        if (active < limit) {
-          active += 1;
-          execute();
-          return;
-        }
-        const cancel = () => {
-          reject(signal ? abortErrorForSignal(signal) : new Error('The operation was aborted.'));
-        };
-        const target = options?.priority === 'high' ? queues.high : queues.normal;
-        enqueueQueuedTask(target, { execute, cancel, signal });
-      });
+    scheduler: leased.scheduler,
+    release: () => {
+      if (released) return;
+      released = true;
+      leased.leases = Math.max(0, leased.leases - 1);
+      pruneRunExcerptScheduler(runId, leased);
     },
   };
 }
@@ -1781,12 +1836,25 @@ function createTimerBag() {
   };
 }
 
-function createAbortLinkedRetryPool(parentSignal?: AbortSignal) {
+function settlePoolError(
+  inFlight: ReadonlySet<Promise<void>>,
+  hooks: { parentAborted: boolean; controller: AbortController; cleanup: () => void },
+): void {
+  if (hooks.parentAborted || inFlight.size === 0) {
+    hooks.controller.abort();
+    hooks.cleanup();
+    return;
+  }
+  void Promise.allSettled(Array.from(inFlight)).finally(hooks.cleanup);
+}
+
+function createAbortLinkedRetryPool(parentSignal?: AbortSignal, onCleanup?: () => void) {
   const controller = new AbortController();
   const queueController = new AbortController();
   const pendingController = new AbortController();
   const timers = createTimerBag();
   let stopped = false;
+  let cleanedUp = false;
   const stopScheduling = () => {
     stopped = true;
     timers.clear();
@@ -1798,8 +1866,11 @@ function createAbortLinkedRetryPool(parentSignal?: AbortSignal) {
     controller.abort();
   };
   const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
     timers.clear();
     parentSignal?.removeEventListener('abort', stopAndAbort);
+    onCleanup?.();
   };
   if (parentSignal?.aborted) stopAndAbort();
   else parentSignal?.addEventListener('abort', stopAndAbort, { once: true });
@@ -1818,12 +1889,7 @@ function createAbortLinkedRetryPool(parentSignal?: AbortSignal) {
     stopForError: (inFlight: ReadonlySet<Promise<void>>) => {
       stopScheduling();
       pendingController.abort();
-      if (parentSignal?.aborted || inFlight.size === 0) {
-        controller.abort();
-        cleanup();
-      } else {
-        void Promise.allSettled(Array.from(inFlight)).finally(cleanup);
-      }
+      settlePoolError(inFlight, { parentAborted: Boolean(parentSignal?.aborted), controller, cleanup });
     },
     abort: stopAndAbort,
     cleanup,
@@ -1975,7 +2041,11 @@ interface SeededRetryEntryState {
 type SeededClaimResult =
   | { kind: 'none' }
   | { kind: 'resolved'; result: EnrichedEvidenceEntry }
-  | { kind: 'in-flight'; promise: Promise<EnrichedEvidenceEntry | null> };
+  | {
+      kind: 'in-flight';
+      promise: Promise<EnrichedEvidenceEntry | null>;
+      fallback?: EnrichedEvidenceEntry;
+    };
 
 interface SeededRetryTracker {
   seed: (cachedEvidence: EvidenceCollectionContract | undefined) => void;
@@ -2034,18 +2104,17 @@ function publishSeededUploadResult(
   });
 }
 
-function seededRetryDelayMs(
+function seededUploadDelayMs(
   contract: EvidenceCollectionContract,
-  evidenceId: string,
+  item: Evidence,
   now: UploadClock,
 ): number {
-  const remaining = remainingFromReceiptPair(
-    contract.uploadExcerptRetryAt?.[evidenceId],
-    contract.uploadExcerptWallRetryAt?.[evidenceId],
-    now,
-  );
+  const remaining = itemRevalidationRemainingMs(item, contract, now);
   if (remaining === null) return UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS;
-  return Math.max(1, Math.min(UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS, Math.ceil(remaining)));
+  return Math.max(
+    SEEDED_UPLOAD_METADATA_GRACE_MS,
+    Math.min(UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS, Math.ceil(remaining)),
+  );
 }
 
 interface SeededRetryContext {
@@ -2075,10 +2144,25 @@ function handleSeededResolution(
     states.delete(evidenceId);
     return;
   }
+  if (latest.resolved !== null && shouldSkipUploadResult(latest.resolved, refreshResult)) {
+    states.set(evidenceId, { ...latest, inFlight: null });
+    return;
+  }
   states.set(evidenceId, { ...latest, inFlight: null, resolved: refreshResult });
   publishSeededUploadResult(latest.cachedItem, refreshResult, context.publish);
   const nextDelay = nextUploadRevalidateDelayMs(refreshResult);
   if (nextDelay !== null && !context.retries.isStopped()) scheduleNext(evidenceId, nextDelay);
+}
+
+function clearSettledSeededInFlight(
+  states: Map<string, SeededRetryEntryState>,
+  evidenceId: string,
+  attempt: Promise<EnrichedEvidenceEntry | null>,
+): void {
+  const latest = states.get(evidenceId);
+  if (latest !== undefined && latest.inFlight === attempt) {
+    states.set(evidenceId, { ...latest, inFlight: null });
+  }
 }
 
 function createSeededAttemptLauncher(
@@ -2093,7 +2177,6 @@ function createSeededAttemptLauncher(
     isStopped: retries.isStopped,
     scheduler,
   };
-
   const scheduleAttempt = (evidenceId: string, delayMs: number) => {
     const entryState = states.get(evidenceId);
     if (entryState === undefined) return;
@@ -2114,12 +2197,14 @@ function createSeededAttemptLauncher(
       states.set(evidenceId, { ...current, cancelTimer: null, inFlight: attempt });
       const tracked = attempt
         .then((refreshResult) => {
-          if (refreshResult !== null) {
-            handleSeededResolution(
-              { evidenceId, refreshResult, states, scheduleNext: scheduleAttempt },
-              context,
-            );
+          if (refreshResult === null) {
+            clearSettledSeededInFlight(states, evidenceId, attempt);
+            return;
           }
+          handleSeededResolution(
+            { evidenceId, refreshResult, states, scheduleNext: scheduleAttempt },
+            context,
+          );
         })
         .finally(() => {
           coordinator.inFlightRefreshes.delete(tracked);
@@ -2139,18 +2224,21 @@ function claimSeededEntry(
   const state = states.get(evidenceId);
   if (state === undefined) return { kind: 'none' };
   state.cancelTimer?.();
-  if (state.resolved !== null) {
-    states.delete(evidenceId);
-    return { kind: 'resolved', result: mergeSeededResultWithItem(entry.item, state.resolved) };
-  }
   if (state.inFlight !== null) {
     states.set(evidenceId, { ...state, cancelTimer: null, claimed: { index, entry } });
+    const fallback =
+      state.resolved === null ? undefined : mergeSeededResultWithItem(entry.item, state.resolved);
     return {
       kind: 'in-flight',
       promise: state.inFlight.then((res) =>
         res === null ? null : mergeSeededResultWithItem(entry.item, res),
       ),
+      ...(fallback === undefined ? {} : { fallback }),
     };
+  }
+  if (state.resolved !== null) {
+    states.delete(evidenceId);
+    return { kind: 'resolved', result: mergeSeededResultWithItem(entry.item, state.resolved) };
   }
   states.delete(evidenceId);
   return { kind: 'none' };
@@ -2168,7 +2256,7 @@ function createSeededRetryTracker(context: SeededRetryContext): SeededRetryTrack
         if (
           item.sourceType !== 'uploaded_document' ||
           item.runId !== context.runId ||
-          !isEvidenceIdRetryable(cachedEvidence, item.id)
+          (!isLiveUploadExcerpt(item) && !isEvidenceIdRetryable(cachedEvidence, item.id))
         ) {
           continue;
         }
@@ -2179,7 +2267,7 @@ function createSeededRetryTracker(context: SeededRetryContext): SeededRetryTrack
           resolved: null,
           claimed: null,
         });
-        scheduleAttempt(item.id, seededRetryDelayMs(cachedEvidence, item.id, now));
+        scheduleAttempt(item.id, seededUploadDelayMs(cachedEvidence, item, now));
       }
     },
     claim: (evidenceId, index, entry) => claimSeededEntry(states, { evidenceId, index, entry }),
@@ -2227,7 +2315,10 @@ function tryClaimSeededItem(
     context.coordinator.scheduleRefresh(index, entry, claimed.result);
     return true;
   }
-  context.results.push(undefined);
+  context.results.push(claimed.fallback);
+  if (claimed.fallback !== undefined) {
+    context.resolvedByIndex.set(index, claimed.fallback);
+  }
   context.incrementPending();
   context.pendingPromises.push(
     claimed.promise.then((result) => {
@@ -2400,8 +2491,8 @@ function createEvidenceFetchSession(
           if (!signal?.aborted) options.onUploadUpdate?.(update);
         };
   const resolvedByIndex = new Map<number, EnrichedEvidenceEntry>();
-  const scheduler = createBoundedScheduler(EXCERPT_FETCH_CONCURRENCY);
-  const retries = createAbortLinkedRetryPool(signal);
+  const { scheduler, release: releaseScheduler } = acquireRunExcerptScheduler(runId);
+  const retries = createAbortLinkedRetryPool(signal, releaseScheduler);
   let paginationActive = true;
   let remainingPending = 0;
   const coordinator = createUploadRefreshCoordinator({
