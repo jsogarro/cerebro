@@ -8,11 +8,13 @@ import os
 import socket
 import sys
 from collections.abc import AsyncGenerator, Generator
+from pathlib import Path
 from typing import Any
 
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient
+from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -195,7 +197,9 @@ def event_loop() -> Generator:
 
 
 @pytest_asyncio.fixture
-async def async_client() -> AsyncGenerator[AsyncClient, None]:
+async def async_client(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> AsyncGenerator[AsyncClient, None]:
     """Create an async HTTP client for testing FastAPI endpoints.
 
     ASGITransport does not fire FastAPI's lifespan startup/shutdown hooks,
@@ -204,53 +208,50 @@ async def async_client() -> AsyncGenerator[AsyncClient, None]:
     schema here, mirroring the pattern in test_e2e_research_flow.py's
     `client` fixture but reusable across all conftest consumers.
     """
-    import pathlib
-
     from httpx import ASGITransport
 
+    from src.core import config as config_mod
     from src.models.db import session as db_session_mod
     from src.models.db.base import Base
     from src.models.db.session import close_db, init_db
 
-    # Use a per-fixture sqlite file so concurrent tests don't share state.
-    test_db_file = pathlib.Path("/tmp/cerebro_async_client_test.db")
-    test_db_file.unlink(missing_ok=True)
-    test_db_url = f"sqlite+aiosqlite:///{test_db_file}"
-
-    # Reset module-level engine/session state so init_db starts clean.
-    db_session_mod._engine = None
-    db_session_mod._async_session_factory = None
-    os.environ["DATABASE_URL"] = test_db_url
-
-    await init_db(database_url=test_db_url)
-
-    # Register the SQLite-compatible DB models. Other tables (e.g. mfa_settings,
-    # which uses a Postgres-only ARRAY column) are intentionally excluded from
-    # test schema creation since SQLite cannot compile them.
-    from src.models.db.research_project import ResearchProject as DBProject
-    from src.models.db.research_result import ResearchResult
-    from src.models.db.workflow_checkpoint import WorkflowCheckpoint
-
-    sqlite_compatible_tables = [
-        Base.metadata.tables[t.__tablename__]
-        for t in [DBProject, ResearchResult, WorkflowCheckpoint]
-        if t.__tablename__ in Base.metadata.tables
-    ]
-    if db_session_mod._engine is not None and sqlite_compatible_tables:
-        async with db_session_mod._engine.begin() as conn:
-            await conn.run_sync(
-                Base.metadata.create_all, tables=sqlite_compatible_tables
-            )
-
-    # Import app AFTER DB init so any module-level dependencies see ready state.
-    from src.api.main import app
-
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
-        yield client
+    test_db_file = tmp_path / "async_client.db"
+    test_db_url = URL.create(
+        "sqlite+aiosqlite", database=str(test_db_file)
+    ).render_as_string(hide_password=False)
 
     await close_db()
-    test_db_file.unlink(missing_ok=True)
+    monkeypatch.setenv("DATABASE_URL", test_db_url)
+    monkeypatch.setattr(config_mod.settings, "DATABASE_URL", test_db_url)
+
+    try:
+        await init_db(database_url=test_db_url)
+
+        # Register the SQLite-compatible DB models. Other tables (e.g. mfa_settings,
+        # which uses a Postgres-only ARRAY column) are intentionally excluded from
+        # test schema creation since SQLite cannot compile them.
+        from src.models.db.research_project import ResearchProject as DBProject
+        from src.models.db.research_result import ResearchResult
+        from src.models.db.workflow_checkpoint import WorkflowCheckpoint
+
+        sqlite_compatible_tables = [
+            Base.metadata.tables[t.__tablename__]
+            for t in [DBProject, ResearchResult, WorkflowCheckpoint]
+            if t.__tablename__ in Base.metadata.tables
+        ]
+        if db_session_mod._engine is not None and sqlite_compatible_tables:
+            async with db_session_mod._engine.begin() as conn:
+                await conn.run_sync(
+                    Base.metadata.create_all, tables=sqlite_compatible_tables
+                )
+
+        from src.api.main import app
+
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            yield client
+    finally:
+        await close_db()
 
 
 @pytest_asyncio.fixture

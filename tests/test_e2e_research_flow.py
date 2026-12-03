@@ -7,16 +7,16 @@ which provides an HTTPX AsyncClient connected to the FastAPI app via ASGITranspo
 """
 
 import os
+from pathlib import Path
+from typing import Any
 
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.engine import URL
 
 from src.models.db.base import Base
 from src.models.db.session import close_db, init_db
-
-_TEST_DB_FILE = "/tmp/cerebro_test.db"
-_TEST_DB_URL = f"sqlite+aiosqlite:///{_TEST_DB_FILE}"
 
 # Six project-CRUD tests below now return 401 because group-012 multi-tenancy
 # moved /api/v1/research/projects/* behind JWT + Postgres SET LOCAL for RLS.
@@ -31,74 +31,67 @@ _AUTH_RLS_SKIP_REASON = (
 
 
 @pytest_asyncio.fixture
-async def client(monkeypatch: pytest.MonkeyPatch) -> AsyncClient:
+async def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncClient:
     """Create a test client with initialized database."""
-    import pathlib
+    test_db_file = tmp_path / "e2e_research_flow.db"
+    test_db_url = URL.create(
+        "sqlite+aiosqlite", database=str(test_db_file)
+    ).render_as_string(hide_password=False)
 
-    # Clean up any previous test DB
-    pathlib.Path(_TEST_DB_FILE).unlink(missing_ok=True)
+    await close_db()
+    monkeypatch.setenv("DATABASE_URL", test_db_url)
 
-    # Reset DB module state for clean initialization
-    from src.models.db import session as db_session_mod
-
-    db_session_mod._engine = None
-    db_session_mod._async_session_factory = None
-
-    # Override DATABASE_URL so the app sees our test DB
-    monkeypatch.setenv("DATABASE_URL", _TEST_DB_URL)
-
-    # Reload settings to pick up the new DATABASE_URL. Uses monkeypatch (not
-    # a raw assignment) so the *original* settings object — not just its
-    # DATABASE_URL field — is restored after the test; every module that
-    # already holds `from src.core.config import settings` (captured at its
-    # own import time, not re-read per call) would otherwise keep pointing
-    # at this test's throwaway instance for the rest of the process.
+    # Patch DATABASE_URL on the shared settings singleton so modules that
+    # imported `settings` at import time see this test's DB URL and restore
+    # the original value on teardown.
     from src.core import config as config_mod
 
-    monkeypatch.setattr(config_mod, "settings", config_mod.Settings())
+    monkeypatch.setattr(config_mod.settings, "DATABASE_URL", test_db_url)
 
-    await init_db(database_url=_TEST_DB_URL)
-
-    from src.models.db.research_project import ResearchProject as DBProject
-    from src.models.db.research_result import ResearchResult
-    from src.models.db.session import _engine
-    from src.models.db.workflow_checkpoint import WorkflowCheckpoint
-
-    tables = [
-        Base.metadata.tables[t.__tablename__]
-        for t in [DBProject, ResearchResult, WorkflowCheckpoint]
-        if t.__tablename__ in Base.metadata.tables
-    ]
-    if _engine is not None and tables:
-        async with _engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all, tables=tables)
-
-    from src.api.main import app
-    from src.api.services.direct_execution_service import (
-        get_application_direct_execution_service,
-        get_direct_execution_service,
-    )
-
-    # This fixture talks to `app` via a raw ASGITransport, which never sends
-    # ASGI lifespan events — so `app.state.direct_execution_service`
-    # (populated only by the app's `lifespan()`) is never set and
-    # `get_application_direct_execution_service` would otherwise raise a 503
-    # on every request. Fall back to the legacy process-wide singleton, which
-    # is how these endpoints resolved the service before it became
-    # lifespan-owned app state.
-    app.dependency_overrides[get_application_direct_execution_service] = lambda: (
-        get_direct_execution_service()
-    )
-
-    transport = ASGITransport(app=app)
     try:
+        await init_db(database_url=test_db_url)
+
+        from src.models.db.research_project import ResearchProject as DBProject
+        from src.models.db.research_result import ResearchResult
+        from src.models.db.session import _engine
+        from src.models.db.workflow_checkpoint import WorkflowCheckpoint
+
+        tables = [
+            Base.metadata.tables[t.__tablename__]
+            for t in [DBProject, ResearchResult, WorkflowCheckpoint]
+            if t.__tablename__ in Base.metadata.tables
+        ]
+        if _engine is not None and tables:
+            async with _engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all, tables=tables)
+
+        from src.api.main import app
+        from src.api.services.direct_execution_service import (
+            get_application_direct_execution_service,
+            get_direct_execution_service,
+        )
+
+        def _direct_execution_service() -> Any:
+            return get_direct_execution_service()
+
+        # This fixture talks to `app` via a raw ASGITransport, which never sends
+        # ASGI lifespan events — so `app.state.direct_execution_service`
+        # (populated only by the app's `lifespan()`) is never set and
+        # `get_application_direct_execution_service` would otherwise raise a 503
+        # on every request. Fall back to the legacy process-wide singleton, which
+        # is how these endpoints resolved the service before it became
+        # lifespan-owned app state.
+        monkeypatch.setitem(
+            app.dependency_overrides,
+            get_application_direct_execution_service,
+            _direct_execution_service,
+        )
+
+        transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as c:
             yield c
     finally:
-        app.dependency_overrides.pop(get_application_direct_execution_service, None)
-
-    await close_db()
-    pathlib.Path(_TEST_DB_FILE).unlink(missing_ok=True)
+        await close_db()
 
 
 class TestAppBoot:

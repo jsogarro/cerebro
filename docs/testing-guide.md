@@ -37,7 +37,7 @@ From `[tool.pytest.ini_options]` in `pyproject.toml`:
 - At import it sets `CEREBRO_DISABLE_DOTENV=true`, `ENVIRONMENT=test`, `DATABASE_URL=sqlite+aiosqlite:///:memory:`, `REDIS_URL=redis://localhost:6379/15`, a test `SECRET_KEY` and `ENABLE_RATE_LIMITING=false`.
 - The autouse fixture `install_test_audit_logger` puts an in-memory audit logger on `app.state.audit_logger` for each test and restores the previous value afterwards.
 - The autouse fixture `block_external_sockets` fails any test that opens a non-loopback socket, including when the code under test swallows the error. Tests under `tests/integration/` or `tests/e2e/` and tests marked `live_eval`, `integration` or `e2e` are exempt. `tests/test_no_network_in_unit_tests.py` covers it.
-- Fixtures: `async_client` (an `httpx.AsyncClient` over `ASGITransport` with a SQLite file database at `/tmp/cerebro_async_client_test.db` and the SQLite-compatible tables `ResearchProject`, `ResearchResult`, `WorkflowCheckpoint`), `db_session` (in-memory SQLite), `mock_gemini_client`, `mock_temporal_client`, `sample_research_query`, `sample_research_project`.
+- Fixtures: `async_client` (an `httpx.AsyncClient` over `ASGITransport` with a SQLite file database under pytest's `tmp_path` and the SQLite-compatible tables `ResearchProject`, `ResearchResult`, `WorkflowCheckpoint`), `db_session` (in-memory SQLite), `mock_gemini_client`, `mock_temporal_client`, `sample_research_query`, `sample_research_project`.
 
 ## Running tests
 
