@@ -47,9 +47,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import os
 import re
-import secrets
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -78,6 +76,10 @@ from src.core.acquisition.snapshots import FilesystemSnapshotStore, SnapshotStor
 from src.core.config import settings
 from src.core.contracts.capabilities import SensitivityClass
 from src.core.tools import ToolCallContext, ToolSpec
+from src.core.tools.boundary import (
+    canonical_replay_hmac_key,
+    resolve_replay_hmac_keys,
+)
 from src.core.tools.outbound import (
     ACADEMIC_SEARCH_DATABASE_HOSTS,
     ACADEMIC_SEARCH_OUTBOUND_HOSTS,
@@ -395,17 +397,23 @@ def doi_lookup_key(value: object) -> str | None:
 
 
 _HEX_SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
-_FALLBACK_VERIFICATION_HMAC_KEY: Final[bytes] = secrets.token_bytes(32)
 MAX_TITLE_FINGERPRINT_CHARS: Final[int] = 2048
 MAX_TITLE_FINGERPRINT_TOKENS: Final[int] = 128
 
 
-def _verification_hmac_key() -> bytes:
-    """Return a deployment-stable HMAC key for opaque Crossref verification digests."""
-    for candidate in (settings.SECRET_KEY, os.environ.get("SECRET_KEY", "")):
-        if isinstance(candidate, str) and len(candidate) >= 32:
-            return candidate.encode("utf-8")
-    return _FALLBACK_VERIFICATION_HMAC_KEY
+def _verification_hmac_keys() -> tuple[bytes, tuple[bytes, ...]]:
+    """Return ``(write_key, verify_keys)`` for opaque Crossref verification digests.
+
+    Shares the pinned replay HMAC key ring (``TOOL_BOUNDARY_REPLAY_HMAC_KEY``,
+    defaulting to exact ``SECRET_KEY`` bytes, plus
+    ``TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS``) and fails closed on missing,
+    short, or malformed configuration rather than falling back to process-local
+    random bytes. Writing on the oldest retained key keeps mixed-deployment
+    workers aligned while verification accepts any retained generation.
+    """
+    active_key, previous_keys = resolve_replay_hmac_keys(require_durable=True)
+    write_key, alternate_keys = canonical_replay_hmac_key(active_key, previous_keys)
+    return write_key, (write_key, *alternate_keys)
 
 
 def is_valid_verification_digest(value: object) -> bool:
@@ -413,33 +421,69 @@ def is_valid_verification_digest(value: object) -> bool:
     return isinstance(value, str) and _HEX_SHA256_RE.match(value) is not None
 
 
-def doi_verification_digest(canonical_doi_key: str) -> str:
-    """Return a keyed opaque digest for an ASCII-folded validated DOI key."""
+def _doi_verification_digest_for_key(canonical_doi_key: str, key: bytes) -> str:
     return hmac.new(
-        _verification_hmac_key(),
+        key,
         f"crossref-doi-v1:{canonical_doi_key}".encode(),
         hashlib.sha256,
     ).hexdigest()
 
 
-def title_token_fingerprints(title: object) -> list[str]:
-    """Return sorted keyed opaque digests for normalized title tokens, failing closed on oversized input."""
-    if not isinstance(title, str) or len(title) > MAX_TITLE_FINGERPRINT_CHARS:
-        return []
-    tokens = _title_tokens(title)
-    if not tokens or len(tokens) > MAX_TITLE_FINGERPRINT_TOKENS:
-        return []
-    key = _verification_hmac_key()
+def doi_verification_digest(
+    canonical_doi_key: str, *, hmac_key: bytes | None = None
+) -> str:
+    """Return a keyed opaque digest for an ASCII-folded validated DOI key."""
+    key = _verification_hmac_keys()[0] if hmac_key is None else hmac_key
+    return _doi_verification_digest_for_key(canonical_doi_key, key)
+
+
+def match_doi_verification_digest(
+    stored_digest: object, canonical_doi_key: str
+) -> bytes | None:
+    """Return the retained HMAC key matching ``stored_digest``, or None if unverified."""
+    _, verify_keys = _verification_hmac_keys()
+    if not isinstance(stored_digest, str) or not is_valid_verification_digest(
+        stored_digest
+    ):
+        return None
+    for key in verify_keys:
+        if hmac.compare_digest(
+            stored_digest, _doi_verification_digest_for_key(canonical_doi_key, key)
+        ):
+            return key
+    return None
+
+
+def _title_token_fingerprints_for_key(tokens: set[str], key: bytes) -> list[str]:
     return sorted(
         hmac.new(key, f"title-token-v1:{token}".encode(), hashlib.sha256).hexdigest()
         for token in tokens
     )
 
 
+def title_token_fingerprints(
+    title: object, *, hmac_key: bytes | None = None
+) -> list[str]:
+    """Return sorted keyed opaque digests for normalized title tokens, failing closed on oversized input."""
+    key = _verification_hmac_keys()[0] if hmac_key is None else hmac_key
+    if not isinstance(title, str) or len(title) > MAX_TITLE_FINGERPRINT_CHARS:
+        return []
+    tokens = _title_tokens(title)
+    if not tokens or len(tokens) > MAX_TITLE_FINGERPRINT_TOKENS:
+        return []
+    return _title_token_fingerprints_for_key(tokens, key)
+
+
 def title_fingerprints_match(
-    source_title: str | None, stored_fingerprints: object
+    source_title: str | None,
+    stored_fingerprints: object,
+    *,
+    hmac_key: bytes | None = None,
 ) -> bool:
-    """Return True when source title tokens match stored fingerprints with Jaccard >= 0.8."""
+    """Return True when source title tokens match stored fingerprints under one retained key with Jaccard >= 0.8."""
+    candidate_keys = (
+        (hmac_key,) if hmac_key is not None else _verification_hmac_keys()[1]
+    )
     if (
         not isinstance(stored_fingerprints, list | tuple)
         or not stored_fingerprints
@@ -451,10 +495,19 @@ def title_fingerprints_match(
         if not isinstance(item, str) or not is_valid_verification_digest(item):
             return False
         target.add(item)
-    source_fps = set(title_token_fingerprints(source_title))
-    if not source_fps or not target:
+    if (
+        not isinstance(source_title, str)
+        or len(source_title) > MAX_TITLE_FINGERPRINT_CHARS
+    ):
         return False
-    return len(source_fps & target) / len(source_fps | target) >= TITLE_MATCH_THRESHOLD
+    tokens = _title_tokens(source_title)
+    if not tokens or len(tokens) > MAX_TITLE_FINGERPRINT_TOKENS or not target:
+        return False
+    for key in candidate_keys:
+        source_fps = set(_title_token_fingerprints_for_key(tokens, key))
+        if len(source_fps & target) / len(source_fps | target) >= TITLE_MATCH_THRESHOLD:
+            return True
+    return False
 
 
 def sanitize(sanitizer: ContentSanitizer, value: Any) -> Any:

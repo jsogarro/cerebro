@@ -941,8 +941,19 @@ async def test_replay_scope_tag_enforces_worker_scope_digest_agreement_and_legac
                 )
             )
 
-    # 3. Historical caller field '$boundary_replay' replays verbatim as INVALID_INPUT.
+    # 3. Historical caller field '$boundary_replay' replays verbatim as INVALID_INPUT when derived key proves scope.
     hist_br_payload: dict[str, Any] = {"$boundary_replay": "legacy-caller-val"}
+    hist_br_key = boundary_digest(
+        {
+            "tool_name": TOOL,
+            "tool_version": VERSION,
+            "run_id": RUN_ID,
+            "task_id": TASK_ID,
+            "attempt_id": ATTEMPT_ID,
+            "capability_scope": SCOPE,
+            "input_sha256": boundary_digest(hist_br_payload),
+        }
+    )
     hist_br_dec = decide_capability(
         request=CapabilityRequest(
             run_id=RUN_ID,
@@ -970,7 +981,7 @@ async def test_replay_scope_tag_enforces_worker_scope_digest_agreement_and_legac
                 tool_version=VERSION,
                 status=ToolInvocationStatus.FAILED,
                 capability_scope=SCOPE,
-                idempotency_key="pg-hist-br-key",
+                idempotency_key=hist_br_key,
                 input=hist_br_payload,
                 input_trust=TrustClassification.USER_SUPPLIED,
                 error_code="invalid_input",
@@ -986,7 +997,7 @@ async def test_replay_scope_tag_enforces_worker_scope_digest_agreement_and_legac
     hist_replay = await boundary.invoke(
         **_call_kwargs(
             grants=_grants(),
-            idempotency_key="pg-hist-br-key",
+            idempotency_key=hist_br_key,
             arguments=hist_br_payload,
         )
     )
@@ -1287,25 +1298,64 @@ async def test_replay_safety_atomic_legacy_empty_key_null_tag_and_pinned_hmac_po
     assert legacy_row.status == ToolInvocationStatus.REQUESTED.value
     assert legacy_row.lease_owner_id == "pg-legacy-owner"
 
-    # Historical plain NULL-tag explicit replay fails closed across workers while proven derived key replays.
-    with pytest.raises(IdempotencyConflictError):
-        await boundary.invoke(
-            **_call_kwargs(
-                grants=_grants(),
-                idempotency_key="pg-hist-explicit-key",
-                worker_scope="pg-worker-b",
-                arguments=plain_payload,
-            )
+    # Historical plain NULL-tag explicit replay fails closed across workers AND worker_scope=None,
+    # while proven derived keys (both named worker and worker_scope=None) replay cleanly.
+    plain_unscoped_payload: dict[str, Any] = {"query": "pg-hist-plain-unscoped"}
+    plain_derived_unscoped = boundary_digest(
+        {
+            "tool_name": TOOL,
+            "tool_version": VERSION,
+            "run_id": RUN_ID,
+            "task_id": TASK_ID,
+            "attempt_id": ATTEMPT_ID,
+            "capability_scope": SCOPE,
+            "input_sha256": boundary_digest(plain_unscoped_payload),
+        }
+    )
+    async with session_factory() as session:
+        await ToolInvocationRepository(session).create_tool_invocation(
+            ToolInvocation(
+                tool_invocation_id="pg-hist-plain-unscoped",
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                attempt_id=ATTEMPT_ID,
+                tool_name=TOOL,
+                tool_version=VERSION,
+                status=ToolInvocationStatus.SUCCEEDED,
+                capability_scope=SCOPE,
+                idempotency_key=plain_derived_unscoped,
+                input=plain_unscoped_payload,
+                input_trust=TrustClassification.USER_SUPPLIED,
+                output={"hits": 11},
+                output_trust=TrustClassification.USER_SUPPLIED,
+                requested_at=NOW,
+                completed_at=NOW,
+                replay_scope_tag=None,
+            ),
+            organization_id=ORG_ID,
+            capability_decision=_allow_for(plain_unscoped_payload),
         )
-    with pytest.raises(IdempotencyConflictError):
-        await boundary.invoke(
-            **_call_kwargs(
-                grants=_grants(),
-                idempotency_key=plain_derived_a,
-                worker_scope="pg-worker-b",
-                arguments=plain_payload,
+        await session.commit()
+
+    for ws in ("pg-worker-b", None):
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **_call_kwargs(
+                    grants=_grants(),
+                    idempotency_key="pg-hist-explicit-key",
+                    worker_scope=ws,
+                    arguments=plain_payload,
+                )
             )
-        )
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **_call_kwargs(
+                    grants=_grants(),
+                    idempotency_key=plain_derived_a,
+                    worker_scope=ws,
+                    arguments=plain_payload,
+                )
+            )
     replayed_plain = await boundary.invoke(
         **_call_kwargs(
             grants=_grants(),
@@ -1315,6 +1365,25 @@ async def test_replay_safety_atomic_legacy_empty_key_null_tag_and_pinned_hmac_po
     )
     assert replayed_plain.succeeded
     assert replayed_plain.invocation.tool_invocation_id == "pg-hist-plain-derived"
+
+    replayed_unscoped = await boundary.invoke(
+        **_call_kwargs(
+            grants=_grants(),
+            worker_scope=None,
+            arguments=plain_unscoped_payload,
+        )
+    )
+    assert replayed_unscoped.succeeded
+    assert replayed_unscoped.invocation.tool_invocation_id == "pg-hist-plain-unscoped"
+    with pytest.raises(IdempotencyConflictError):
+        await boundary.invoke(
+            **_call_kwargs(
+                grants=_grants(),
+                idempotency_key=plain_derived_unscoped,
+                worker_scope="pg-worker-a",
+                arguments=plain_unscoped_payload,
+            )
+        )
 
     # Pinned replay HMAC secret survives SECRET_KEY rotation without conflating distinct redacted DOIs.
     doi_a = {"query": "doi:sk-doiA11111"}
@@ -1345,10 +1414,80 @@ async def test_replay_safety_atomic_legacy_empty_key_null_tag_and_pinned_hmac_po
     )
     assert runs == ["doi:sk-doiA11111", "doi:sk-doiB22222"]
 
+    # Mixed replay HMAC deployment on PostgreSQL: B-with-previous-A and A-only converge in both orders,
+    # and all-generation lookup replays B-only rows too.
+    import json
+
+    replay_v2 = "c" * 32
+    doi_b_first = {"query": "doi:sk-pgMixB1"}
+    doi_a_first = {"query": "doi:sk-pgMixA2"}
+    doi_b_only = {"query": "doi:sk-pgMixBO3"}
+
+    # B-first -> A-only
+    monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", replay_v2)
+    monkeypatch.setenv(
+        "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", json.dumps([secret_v1])
+    )
+    pg_b1 = await boundary.invoke(
+        **_call_kwargs(grants=_grants(), worker_scope="w-pg-mix", arguments=doi_b_first)
+    )
+    assert pg_b1.succeeded
+
+    monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", secret_v1)
+    monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
+    pg_a1 = await boundary.invoke(
+        **_call_kwargs(grants=_grants(), worker_scope="w-pg-mix", arguments=doi_b_first)
+    )
+    assert pg_a1.succeeded
+    assert pg_a1.invocation.tool_invocation_id == pg_b1.invocation.tool_invocation_id
+
+    # A-first -> B-with-previous-A
+    pg_a2 = await boundary.invoke(
+        **_call_kwargs(grants=_grants(), worker_scope="w-pg-mix", arguments=doi_a_first)
+    )
+    assert pg_a2.succeeded
+
+    monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", replay_v2)
+    monkeypatch.setenv(
+        "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", json.dumps([secret_v1])
+    )
+    pg_b2 = await boundary.invoke(
+        **_call_kwargs(grants=_grants(), worker_scope="w-pg-mix", arguments=doi_a_first)
+    )
+    assert pg_b2.succeeded
+    assert pg_b2.invocation.tool_invocation_id == pg_a2.invocation.tool_invocation_id
+
+    # B-only -> B-with-previous-A
+    monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", replay_v2)
+    monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
+    pg_bonly = await boundary.invoke(
+        **_call_kwargs(grants=_grants(), worker_scope="w-pg-mix", arguments=doi_b_only)
+    )
+    assert pg_bonly.succeeded
+
+    monkeypatch.setenv(
+        "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", json.dumps([secret_v1])
+    )
+    pg_bprev = await boundary.invoke(
+        **_call_kwargs(grants=_grants(), worker_scope="w-pg-mix", arguments=doi_b_only)
+    )
+    assert pg_bprev.succeeded
+    assert (
+        pg_bprev.invocation.tool_invocation_id == pg_bonly.invocation.tool_invocation_id
+    )
+    assert runs == [
+        "doi:sk-doiA11111",
+        "doi:sk-doiB22222",
+        "doi:sk-pgMixB1",
+        "doi:sk-pgMixA2",
+        "doi:sk-pgMixBO3",
+    ]
+
     # Durable mode without any valid replay secret fails closed.
     import src.core.config as config_mod
 
     monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", raising=False)
+    monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
     monkeypatch.delenv("SECRET_KEY", raising=False)
     monkeypatch.setattr(config_mod.settings, "SECRET_KEY", "short")
     monkeypatch.setattr(config_mod.settings, "TOOL_BOUNDARY_REPLAY_HMAC_KEY", None)
@@ -1356,4 +1495,10 @@ async def test_replay_safety_atomic_legacy_empty_key_null_tag_and_pinned_hmac_po
         await boundary.invoke(
             **_call_kwargs(grants=_grants(), worker_scope="w-pg-nodur", arguments=doi_a)
         )
-    assert runs == ["doi:sk-doiA11111", "doi:sk-doiB22222"]
+    assert runs == [
+        "doi:sk-doiA11111",
+        "doi:sk-doiB22222",
+        "doi:sk-pgMixB1",
+        "doi:sk-pgMixA2",
+        "doi:sk-pgMixBO3",
+    ]

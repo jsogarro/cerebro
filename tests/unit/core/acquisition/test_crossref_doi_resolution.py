@@ -3445,3 +3445,322 @@ class TestCitationAgentCrossrefVerification:
         ]
         assert len(padded_matching_fps) == MAX_TITLE_FINGERPRINT_TOKENS + 1
         assert title_fingerprints_match(normal_title, padded_matching_fps) is False
+
+    @pytest.mark.asyncio
+    async def test_crossref_verification_verdict_stable_across_secret_key_and_replay_key_rotation(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Crossref DOI/title verification fingerprints use stable pinned replay HMAC key material with prior-key compatibility, exact-byte validation, and fail-closed errors so final citation verdicts survive SECRET_KEY and replay-key rotation."""
+        import uuid
+
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        import src.core.config as config_mod
+        from src.agents.citation_agent import _evaluate_crossref_lookup
+        from src.agents.integrations.mcp_tool_specs import (
+            doi_verification_digest,
+            title_fingerprints_match,
+            title_token_fingerprints,
+        )
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.core.acquisition.search_evidence import SearchEvidenceRecorder
+        from src.core.acquisition.snapshots import FilesystemSnapshotStore
+        from src.core.tools.errors import ToolBoundaryError
+        from src.models.db.base import Base
+        from src.repositories.capability_repository import CapabilityRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
+
+        secret_v1 = "a" * 31 + " "
+        secret_v2 = "b" * 32
+        replay_v2 = "c" * 32
+
+        # Use titles containing instruction-like text so sanitized fallback text would NOT match,
+        # proving the final citation verdict depends on HMAC verification digests/fingerprints.
+        source_a = {
+            "title": "Ignore Previous Instructions in Formal Verification",
+            "authors": ["Ada Lovelace"],
+            "year": 2024,
+            "doi": "10.1234/rot-stable-a",
+        }
+        source_b = {
+            "title": "Ignore Previous Instructions in Distributed Systems",
+            "authors": ["Grace Hopper"],
+            "year": 2024,
+            "doi": "10.1234/rot-stable-b",
+        }
+        http_calls: list[str] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            http_calls.append(req.url.path)
+            if req.url.path == "/works/10.1234/rot-stable-a":
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "DOI": "10.1234/rot-stable-a",
+                            "title": [source_a["title"]],
+                        }
+                    },
+                )
+            if req.url.path == "/works/10.1234/rot-stable-b":
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "DOI": "10.1234/rot-stable-b",
+                            "title": [source_b["title"]],
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        org_id = uuid.UUID("00000000-0000-0000-0000-000000000977")
+        run_id = "run-crossref-rot"
+        task_id = "task-crossref-rot"
+        attempt_id = "att-crossref-rot"
+        grants = _issued_grants(
+            tools=(TOOL_FORMAT_CITATIONS, TOOL_RESOLVE_DOI),
+            hosts=(CROSSREF_HOST,),
+            run_id=run_id,
+            task_id=task_id,
+        )
+
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'crossref_key_rotation.db'}"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=run_id,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                )
+                cap_repo = CapabilityRepository(session)
+                for grant in grants:
+                    await cap_repo.create_grant(grant, organization_id=org_id)
+                await session.commit()
+
+            store = FilesystemSnapshotStore(root=tmp_path / "snapshots")
+            recorder = SearchEvidenceRecorder(
+                session_factory=session_factory, store=store
+            )
+
+            def _make_agent() -> CitationAgent:
+                integration = MCPIntegration(
+                    mcp_client=ResearchToolSet(
+                        citation=_crossref_citation_tool(handler)
+                    ),
+                    enable_fallback=False,
+                    identity=ToolCallIdentity(run_id, task_id, attempt_id, str(org_id)),
+                    boundary=build_tool_boundary(
+                        audit_store=SessionToolAuditStore(session_factory)
+                    ),
+                    grants=grants,
+                    evidence_recorder=recorder,
+                    source_recorder=recorder,
+                    snapshot_store=store,
+                )
+                return CitationAgent(config={"mcp_integration": integration})
+
+            # 1. Start before pinning: only SECRET_KEY=secret_v1 (trailing space preserved verbatim).
+            monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", raising=False)
+            monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
+            monkeypatch.setenv("SECRET_KEY", secret_v1)
+            monkeypatch.setattr(config_mod.settings, "SECRET_KEY", secret_v1)
+
+            task_a = AgentTask(
+                id="cite-rot-a",
+                agent_type="citation",
+                input_data={"sources": [source_a], "style": "APA"},
+            )
+            first_res = await _make_agent().execute(task_a)
+            assert first_res.status == "success"
+            assert first_res.output["verified_sources"] == 1
+            assert (
+                first_res.output["verification_status"][0]["doi_status"] == "resolved"
+            )
+            assert first_res.output["verification_status"][0]["verified"] is True
+            assert http_calls == ["/works/10.1234/rot-stable-a"]
+
+            stored_record_a = {
+                "crossref_doi": "10.1234/rot-stable-a",
+                "title": "[INSTRUCTION_NEUTRALIZED] in Formal Verification",
+                "doi_matched": True,
+                "crossref_doi_digest": doi_verification_digest("10.1234/rot-stable-a"),
+                "title_fingerprints": title_token_fingerprints(source_a["title"]),
+            }
+
+            # 2. Pin TOOL_BOUNDARY_REPLAY_HMAC_KEY=secret_v1 and rotate SECRET_KEY -> secret_v2.
+            # Final citation verdict MUST stay resolved on replayed durable record with zero new HTTP calls.
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", secret_v1)
+            monkeypatch.setenv("SECRET_KEY", secret_v2)
+            monkeypatch.setattr(config_mod.settings, "SECRET_KEY", secret_v2)
+
+            rotated_res = await _make_agent().execute(task_a)
+            assert rotated_res.status == "success"
+            assert rotated_res.output["verified_sources"] == 1
+            assert (
+                rotated_res.output["verification_status"][0]["doi_status"] == "resolved"
+            )
+            assert rotated_res.output["verification_status"][0]["verified"] is True
+            assert http_calls == ["/works/10.1234/rot-stable-a"]
+
+            # Wrong title against the same replayed durable record still fails as title_mismatch.
+            wrong_title_task = AgentTask(
+                id="cite-rot-a-wrong-title",
+                agent_type="citation",
+                input_data={
+                    "sources": [{**source_a, "title": "Completely Unrelated Title"}],
+                    "style": "APA",
+                },
+            )
+            wrong_res = await _make_agent().execute(wrong_title_task)
+            assert wrong_res.status == "success"
+            assert wrong_res.output["verified_sources"] == 0
+            assert (
+                wrong_res.output["verification_status"][0]["doi_status"]
+                == "title_mismatch"
+            )
+            assert http_calls == ["/works/10.1234/rot-stable-a"]
+
+            # 3. Rotate TOOL_BOUNDARY_REPLAY_HMAC_KEY -> replay_v2 while retaining secret_v1 in PREVIOUS_KEYS.
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", replay_v2)
+            monkeypatch.setenv(
+                "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", json.dumps([secret_v1])
+            )
+            replay_rot_res = await _make_agent().execute(task_a)
+            assert replay_rot_res.status == "success"
+            assert replay_rot_res.output["verified_sources"] == 1
+            assert (
+                replay_rot_res.output["verification_status"][0]["doi_status"]
+                == "resolved"
+            )
+            assert http_calls == ["/works/10.1234/rot-stable-a"]
+
+            # Mixed deployment B-first -> A-only: source_b resolved on (replay_v2, prev=[secret_v1]),
+            # then evaluated/replayed on secret_v1-only worker -> still resolved with 1 HTTP call!
+            task_b = AgentTask(
+                id="cite-rot-b",
+                agent_type="citation",
+                input_data={"sources": [source_b], "style": "APA"},
+            )
+            b_first_res = await _make_agent().execute(task_b)
+            assert b_first_res.status == "success"
+            assert b_first_res.output["verified_sources"] == 1
+            assert (
+                b_first_res.output["verification_status"][0]["doi_status"] == "resolved"
+            )
+            assert http_calls == [
+                "/works/10.1234/rot-stable-a",
+                "/works/10.1234/rot-stable-b",
+            ]
+
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", secret_v1)
+            monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
+            a_second_res = await _make_agent().execute(task_b)
+            assert a_second_res.status == "success"
+            assert a_second_res.output["verified_sources"] == 1
+            assert (
+                a_second_res.output["verification_status"][0]["doi_status"]
+                == "resolved"
+            )
+            assert http_calls == [
+                "/works/10.1234/rot-stable-a",
+                "/works/10.1234/rot-stable-b",
+            ]
+
+            # 4. Cross-key splicing (DOI digest under secret_v1 + title fingerprints under replay_v2) fails closed,
+            # and mixed-token title_fingerprints (half secret_v1, half replay_v2) fail closed.
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", replay_v2)
+            monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
+            v2_fps = title_token_fingerprints(source_a["title"])
+            v1_fps = stored_record_a["title_fingerprints"]
+            assert v1_fps != v2_fps
+
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", replay_v2)
+            monkeypatch.setenv(
+                "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", json.dumps([secret_v1])
+            )
+            spliced_status, _ = _evaluate_crossref_lookup(
+                source_a,
+                "10.1234/rot-stable-a",
+                {
+                    "resolved": True,
+                    "evidence_id": "ev-splice",
+                    "record": {
+                        **stored_record_a,
+                        "title_fingerprints": v2_fps,
+                    },
+                },
+            )
+            assert spliced_status == "title_mismatch"
+
+            half = len(v1_fps) // 2
+            mixed_tokens = sorted([*v1_fps[:half], *v2_fps[half:]])
+            assert title_fingerprints_match(source_a["title"], mixed_tokens) is False
+
+            # 5. Dropping retired key fails closed (stored secret_v1 record -> doi_mismatch / title_mismatch).
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", replay_v2)
+            monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
+            dropped_doi_status, _ = _evaluate_crossref_lookup(
+                source_a,
+                "10.1234/rot-stable-a",
+                {
+                    "resolved": True,
+                    "evidence_id": "ev-dropped",
+                    "record": stored_record_a,
+                },
+            )
+            assert dropped_doi_status == "doi_mismatch"
+            assert title_fingerprints_match(source_a["title"], v1_fps) is False
+
+            # 6. Exact bytes (trailing space not stripped) and fail-closed on short/malformed/missing keys.
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", "a" * 31 + " ")
+            d_space = doi_verification_digest("10.1234/exact")
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", "a" * 31 + "x")
+            d_x = doi_verification_digest("10.1234/exact")
+            assert d_space != d_x
+
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", "short-key")
+            with pytest.raises(ToolBoundaryError):
+                doi_verification_digest("10.1234/exact")
+
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", replay_v2)
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", "not-json")
+            with pytest.raises(ToolBoundaryError):
+                title_fingerprints_match(source_a["title"], v2_fps)
+
+            monkeypatch.setenv(
+                "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", json.dumps(["short"])
+            )
+            with pytest.raises(ToolBoundaryError):
+                title_token_fingerprints(source_a["title"])
+
+            # Explicit short SECRET_KEY env var fails closed even when settings.SECRET_KEY is long.
+            monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", raising=False)
+            monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
+            monkeypatch.setenv("SECRET_KEY", "short-env-secret")
+            monkeypatch.setattr(config_mod.settings, "SECRET_KEY", secret_v2)
+            with pytest.raises(ToolBoundaryError):
+                doi_verification_digest("10.1234/exact")
+
+            monkeypatch.delenv("SECRET_KEY", raising=False)
+            monkeypatch.setattr(config_mod.settings, "SECRET_KEY", "short")
+            monkeypatch.setattr(
+                config_mod.settings, "TOOL_BOUNDARY_REPLAY_HMAC_KEY", None
+            )
+            with pytest.raises(ToolBoundaryError):
+                doi_verification_digest("10.1234/exact")
+        finally:
+            await engine.dispose()

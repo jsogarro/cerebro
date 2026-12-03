@@ -437,8 +437,11 @@ class ToolBoundary:
         spec = self.specification(tool_name)
         verified_prompt = self._verify_prompt(prompt, pinned_versions)
         secret_values = self._secret_provider.secret_values()
-        active_hmac_key, previous_hmac_keys = _resolve_replay_hmac_keys(
+        active_hmac_key, previous_hmac_keys = resolve_replay_hmac_keys(
             require_durable=isinstance(self._audit_store, LeaseAwareToolAuditStore)
+        )
+        reservation_hmac_key, alternate_hmac_keys = canonical_replay_hmac_key(
+            active_hmac_key, previous_hmac_keys
         )
         explicit_key = idempotency_key or None
 
@@ -453,8 +456,8 @@ class ToolBoundary:
             spec=spec,
             arguments=arguments,
             secret_values=secret_values,
-            hmac_key=active_hmac_key,
-            previous_hmac_keys=previous_hmac_keys,
+            hmac_key=reservation_hmac_key,
+            previous_hmac_keys=alternate_hmac_keys,
         )
         scope_fields: dict[str, JsonValue] = {
             "attempt_id": attempt_id,
@@ -470,8 +473,8 @@ class ToolBoundary:
             spec=spec,
             scope_fields=scope_fields,
             prepared=prepared,
-            hmac_key=active_hmac_key,
-            previous_hmac_keys=previous_hmac_keys,
+            hmac_key=reservation_hmac_key,
+            previous_hmac_keys=alternate_hmac_keys,
         )
         effective_key = (
             explicit_key
@@ -579,8 +582,8 @@ class ToolBoundary:
                     "capability_scope": grant.capability_scope,
                 },
                 prepared=prepared,
-                hmac_key=active_hmac_key,
-                previous_hmac_keys=previous_hmac_keys,
+                hmac_key=reservation_hmac_key,
+                previous_hmac_keys=alternate_hmac_keys,
             )
             effective_key = (
                 explicit_key
@@ -1802,7 +1805,7 @@ class ToolBoundary:
                 "historical redacted request identity is ambiguous without "
                 "replay metadata"
             )
-        elif call.worker_scope is not None and not _constant_time_equals(
+        elif not _constant_time_equals(
             recorded.idempotency_key, call.legacy_derived_idempotency_key
         ):
             mismatches.append(
@@ -2015,8 +2018,10 @@ def _resolve_active_replay_hmac_key(*, require_durable: bool) -> bytes:
             )
         return cfg_replay_key.encode("utf-8")
 
-    env_secret = os.environ.get("SECRET_KEY", "")
-    if len(env_secret) >= _MIN_REPLAY_HMAC_KEY_LEN:
+    env_secret = os.environ.get("SECRET_KEY")
+    if env_secret is not None and env_secret != "":
+        if len(env_secret) < _MIN_REPLAY_HMAC_KEY_LEN:
+            raise ToolBoundaryError("SECRET_KEY must be at least 32 characters")
         return env_secret.encode("utf-8")
 
     configured_secret = getattr(settings_obj, "SECRET_KEY", "")
@@ -2075,13 +2080,35 @@ def _resolve_previous_replay_hmac_keys(active_key: bytes) -> tuple[bytes, ...]:
     return tuple(keys)
 
 
-def _resolve_replay_hmac_keys(
+def resolve_replay_hmac_keys(
     *, require_durable: bool = False
 ) -> tuple[bytes, tuple[bytes, ...]]:
-    """Return active and validated prior replay HMAC keys."""
+    """Return active and validated prior replay HMAC keys (exact UTF-8 bytes)."""
     active_key = _resolve_active_replay_hmac_key(require_durable=require_durable)
     previous_keys = _resolve_previous_replay_hmac_keys(active_key)
     return active_key, previous_keys
+
+
+def canonical_replay_hmac_key(
+    active_key: bytes, previous_keys: tuple[bytes, ...]
+) -> tuple[bytes, tuple[bytes, ...]]:
+    """Return ``(write_key, alternate_keys)`` with canonical reservation on the oldest retained key.
+
+    When ``previous_keys`` is non-empty (ordered newest-to-oldest), new
+    reservations and scope tags use the oldest retained key
+    (``previous_keys[-1]``) so mixed deployments (``A``-only and ``B`` with
+    ``previous=[A]``) converge atomically on one key and scope tag in both
+    deployment orders, while lookups and verification check all retained
+    generations. Active attempts must be drained or fenced before removing a
+    key from ``TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS``.
+    """
+    all_keys = (active_key, *previous_keys)
+    write_key = all_keys[-1]
+    alternate_keys = tuple(key for key in all_keys if key != write_key)
+    return write_key, alternate_keys
+
+
+_resolve_replay_hmac_keys = resolve_replay_hmac_keys
 
 
 def _idempotency_hmac_key() -> bytes:

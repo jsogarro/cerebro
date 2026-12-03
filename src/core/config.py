@@ -32,11 +32,15 @@ class Settings(BaseSettings):
 
     # API Configuration
     SECRET_KEY: str = "MUST_SET_IN_ENV"  # Must be set via environment variable
-    # Dedicated HMAC key for durable tool-boundary replay tags/keys.
-    # Unset defaults to exact SECRET_KEY bytes; pin before rotating SECRET_KEY.
+    # Dedicated HMAC key for durable tool-boundary replay tags/keys and Crossref
+    # DOI/title verification digests. Unset defaults to exact SECRET_KEY bytes;
+    # pin to current SECRET_KEY before rotating SECRET_KEY.
     TOOL_BOUNDARY_REPLAY_HMAC_KEY: str | None = None
-    # Optional prior replay HMAC keys (JSON array of >=32-char strings) kept
-    # during key rotation so retryable in-flight/completed rows still verify.
+    # Optional prior replay/verification HMAC keys (JSON array of >=32-char
+    # strings, newest-to-oldest so the last entry is the oldest retained key).
+    # While non-empty, new reservations and verification digests write with the
+    # oldest retained key so mixed deployments converge atomically while lookups
+    # verify all generations; drain/fence active attempts before retiring a key.
     TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS: list[str] = Field(default_factory=list)
 
     # CORS

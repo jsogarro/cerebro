@@ -1226,7 +1226,10 @@ class TestAKeyIdentifiesOneRequestsContent:
                     )
                 )
 
-        # 7. Unambiguous historical plain (non-redacted) row still replays cleanly.
+        # 7. Historical NULL-tag plain row with explicit key fails closed (cannot prove scope),
+        # while a historical plain row whose derived key proves worker_scope=None replays cleanly.
+        from src.core.contracts.redaction import boundary_digest
+
         legacy_plain = ToolInvocation(
             tool_invocation_id="legacy-inv-plain",
             run_id=RUN_ID,
@@ -1248,14 +1251,54 @@ class TestAKeyIdentifiesOneRequestsContent:
             (RUN_ID, ATTEMPT_ID, ORG_ID, legacy_plain.idempotency_key)
         ] = legacy_plain
 
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=legacy_plain.idempotency_key,
+                    arguments={"query": "hello"},
+                )
+            )
+
+        legacy_plain_derived_key = boundary_digest(
+            {
+                "tool_name": "echo",
+                "tool_version": "1.0.0",
+                "run_id": RUN_ID,
+                "task_id": TASK_ID,
+                "attempt_id": ATTEMPT_ID,
+                "capability_scope": SCOPE,
+                "input_sha256": boundary_digest({"query": "hello"}),
+            }
+        )
+        legacy_plain_derived = ToolInvocation(
+            tool_invocation_id="legacy-inv-plain-derived",
+            run_id=RUN_ID,
+            task_id=TASK_ID,
+            attempt_id=ATTEMPT_ID,
+            tool_name="echo",
+            tool_version="1.0.0",
+            status=ToolInvocationStatus.SUCCEEDED,
+            capability_scope=SCOPE,
+            idempotency_key=legacy_plain_derived_key,
+            input={"query": "hello"},
+            input_trust=TrustClassification.USER_SUPPLIED,
+            output={"echoed": "legacy-plain-derived"},
+            output_trust=TrustClassification.USER_SUPPLIED,
+            requested_at=NOW,
+            completed_at=NOW,
+        )
+        audit_store.stored[(RUN_ID, ATTEMPT_ID, ORG_ID, legacy_plain_derived_key)] = (
+            legacy_plain_derived
+        )
+
         plain_replay = await boundary.invoke(
             **invoke_kwargs(
-                idempotency_key=legacy_plain.idempotency_key,
+                idempotency_key=legacy_plain_derived_key,
                 arguments={"query": "hello"},
             )
         )
         assert plain_replay.succeeded
-        assert plain_replay.invocation.tool_invocation_id == "legacy-inv-plain"
+        assert plain_replay.invocation.tool_invocation_id == "legacy-inv-plain-derived"
         assert runs == ["doi:sk-abcdefgh1", "doi:[REDACTED]", "doi:[REDACTED]"]
 
     async def test_derived_key_redacted_and_ambiguous_historical_rows_durable_session_store(
@@ -1515,9 +1558,38 @@ class TestAKeyIdentifiesOneRequestsContent:
                     )
                 )
 
-            # Control: unambiguous historical plain (unredacted) row in SQLite still replays.
+            # Control: historical NULL-tag explicit plain key fails closed, while a proven
+            # historical plain derived-key row in SQLite still replays.
+            hist_plain_derived_key = boundary_digest(
+                {
+                    "tool_name": "echo",
+                    "tool_version": "1.0.0",
+                    "run_id": RUN_ID,
+                    "task_id": TASK_ID,
+                    "attempt_id": ATTEMPT_ID,
+                    "capability_scope": SCOPE,
+                    "input_sha256": boundary_digest({"query": "plain-historical"}),
+                }
+            )
             hist_plain = ToolInvocation(
                 tool_invocation_id="hist-durable-plain",
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                attempt_id=ATTEMPT_ID,
+                tool_name="echo",
+                tool_version="1.0.0",
+                status=ToolInvocationStatus.SUCCEEDED,
+                capability_scope=SCOPE,
+                idempotency_key=hist_plain_derived_key,
+                input={"query": "plain-historical"},
+                input_trust=TrustClassification.USER_SUPPLIED,
+                output={"echoed": "historical-plain"},
+                output_trust=TrustClassification.USER_SUPPLIED,
+                requested_at=NOW,
+                completed_at=NOW,
+            )
+            hist_plain_explicit = ToolInvocation(
+                tool_invocation_id="hist-durable-plain-explicit",
                 run_id=RUN_ID,
                 task_id=TASK_ID,
                 attempt_id=ATTEMPT_ID,
@@ -1528,7 +1600,7 @@ class TestAKeyIdentifiesOneRequestsContent:
                 idempotency_key="hist-durable-plain-key",
                 input={"query": "plain-historical"},
                 input_trust=TrustClassification.USER_SUPPLIED,
-                output={"echoed": "historical-plain"},
+                output={"echoed": "historical-plain-explicit"},
                 output_trust=TrustClassification.USER_SUPPLIED,
                 requested_at=NOW,
                 completed_at=NOW,
@@ -1550,17 +1622,32 @@ class TestAKeyIdentifiesOneRequestsContent:
                 now=NOW,
             )
             async with session_factory() as session:
-                await ToolInvocationRepository(session).create_tool_invocation(
+                repo = ToolInvocationRepository(session)
+                await repo.create_tool_invocation(
                     hist_plain,
+                    organization_id=org_id,
+                    capability_decision=hist_plain_decision,
+                )
+                await repo.create_tool_invocation(
+                    hist_plain_explicit,
                     organization_id=org_id,
                     capability_decision=hist_plain_decision,
                 )
                 await session.commit()
 
+            with pytest.raises(IdempotencyConflictError):
+                await _make_boundary().invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key="hist-durable-plain-key",
+                        arguments={"query": "plain-historical"},
+                    )
+                )
+
             plain_replayed = await _make_boundary().invoke(
                 **invoke_kwargs(
                     **common,
-                    idempotency_key="hist-durable-plain-key",
+                    idempotency_key=hist_plain_derived_key,
                     arguments={"query": "plain-historical"},
                 )
             )
@@ -2557,12 +2644,29 @@ class TestAKeyIdentifiesOneRequestsContent:
                 "$boundary_replay": {"caller_value": "x", "extra": 1}
             }
 
+            def _hist_derived_key(payload: dict[str, Any]) -> str:
+                return boundary_digest(
+                    {
+                        "tool_name": "echo",
+                        "tool_version": "1.0.0",
+                        "run_id": RUN_ID,
+                        "task_id": TASK_ID,
+                        "attempt_id": ATTEMPT_ID,
+                        "capability_scope": SCOPE,
+                        "input_sha256": boundary_digest(payload),
+                    }
+                )
+
+            hist_str_key = _hist_derived_key(hist_str_payload)
+            hist_obj_key = _hist_derived_key(hist_obj_payload)
+            hist_obj2_key = _hist_derived_key(hist_obj2_payload)
+
             async with session_factory() as session:
                 repo = ToolInvocationRepository(session)
                 for inv_id, key, payload in (
-                    ("hist-br-str-inv", "hist-br-str-key", hist_str_payload),
-                    ("hist-br-obj-inv", "hist-br-obj-key", hist_obj_payload),
-                    ("hist-br-obj2-inv", "hist-br-obj2-key", hist_obj2_payload),
+                    ("hist-br-str-inv", hist_str_key, hist_str_payload),
+                    ("hist-br-obj-inv", hist_obj_key, hist_obj_payload),
+                    ("hist-br-obj2-inv", hist_obj2_key, hist_obj2_payload),
                 ):
                     await repo.create_tool_invocation(
                         ToolInvocation(
@@ -2622,9 +2726,9 @@ class TestAKeyIdentifiesOneRequestsContent:
 
             # Identical INVALID_INPUT retries for string and object '$boundary_replay' replay cleanly.
             for expected_id, key, payload in (
-                ("hist-br-str-inv", "hist-br-str-key", hist_str_payload),
-                ("hist-br-obj-inv", "hist-br-obj-key", hist_obj_payload),
-                ("hist-br-obj2-inv", "hist-br-obj2-key", hist_obj2_payload),
+                ("hist-br-str-inv", hist_str_key, hist_str_payload),
+                ("hist-br-obj-inv", hist_obj_key, hist_obj_payload),
+                ("hist-br-obj2-inv", hist_obj2_key, hist_obj2_payload),
             ):
                 replayed = await boundary.invoke(
                     **invoke_kwargs(**common, idempotency_key=key, arguments=payload)
@@ -2637,7 +2741,7 @@ class TestAKeyIdentifiesOneRequestsContent:
                 await boundary.invoke(
                     **invoke_kwargs(
                         **common,
-                        idempotency_key="hist-br-obj-key",
+                        idempotency_key=hist_obj_key,
                         arguments={"query": "hello"},
                     )
                 )
@@ -3341,8 +3445,8 @@ class TestAKeyIdentifiesOneRequestsContent:
                 "grants": [grant],
             }
 
-            # 1. Explicit caller-supplied key on a NULL-tag historical plain row fails closed for workers.
-            for ws in ("plan-1:worker-a", "plan-1:worker-b"):
+            # 1. Explicit caller-supplied key on a NULL-tag historical plain row fails closed for workers AND worker_scope=None.
+            for ws in ("plan-1:worker-a", "plan-1:worker-b", None):
                 with pytest.raises(IdempotencyConflictError):
                     await boundary.invoke(
                         **invoke_kwargs(
@@ -3353,18 +3457,92 @@ class TestAKeyIdentifiesOneRequestsContent:
                         )
                     )
 
-            # 2. Worker B supplying Worker A's historical derived key explicitly also fails closed.
+            # 2. Worker B AND worker_scope=None supplying Worker A's historical derived key explicitly also fail closed.
+            for other_ws in ("plan-1:worker-b", None):
+                with pytest.raises(IdempotencyConflictError):
+                    await boundary.invoke(
+                        **invoke_kwargs(
+                            **common,
+                            idempotency_key=derived_key_worker_a,
+                            worker_scope=other_ws,
+                            arguments=plain_derived_payload,
+                        )
+                    )
+
+            # 3. Historical plain NULL-tag row with worker_scope=None derived key replays for None and fails closed for named workers.
+            plain_unscoped_payload: dict[str, Any] = {"query": "plain-hist-unscoped"}
+            derived_key_unscoped = boundary_digest(
+                {
+                    "tool_name": "echo",
+                    "tool_version": "1.0.0",
+                    "run_id": RUN_ID,
+                    "task_id": TASK_ID,
+                    "attempt_id": ATTEMPT_ID,
+                    "capability_scope": SCOPE,
+                    "input_sha256": boundary_digest(plain_unscoped_payload),
+                }
+            )
+            async with session_factory() as session:
+                await ToolInvocationRepository(session).create_tool_invocation(
+                    ToolInvocation(
+                        tool_invocation_id="hist-plain-unscoped-inv",
+                        run_id=RUN_ID,
+                        task_id=TASK_ID,
+                        attempt_id=ATTEMPT_ID,
+                        tool_name="echo",
+                        tool_version="1.0.0",
+                        status=ToolInvocationStatus.SUCCEEDED,
+                        capability_scope=SCOPE,
+                        idempotency_key=derived_key_unscoped,
+                        input=plain_unscoped_payload,
+                        input_trust=TrustClassification.USER_SUPPLIED,
+                        output={"echoed": "derived-unscoped"},
+                        output_trust=TrustClassification.USER_SUPPLIED,
+                        requested_at=NOW,
+                        completed_at=NOW,
+                        replay_scope_tag=None,
+                    ),
+                    organization_id=org_id,
+                    capability_decision=_allow(plain_unscoped_payload),
+                )
+                await session.commit()
+
+            replayed_unscoped_derived = await boundary.invoke(
+                **invoke_kwargs(
+                    **common,
+                    worker_scope=None,
+                    arguments=plain_unscoped_payload,
+                )
+            )
+            assert replayed_unscoped_derived.succeeded
+            assert (
+                replayed_unscoped_derived.invocation.tool_invocation_id
+                == "hist-plain-unscoped-inv"
+            )
+            replayed_unscoped_explicit = await boundary.invoke(
+                **invoke_kwargs(
+                    **common,
+                    idempotency_key=derived_key_unscoped,
+                    worker_scope=None,
+                    arguments=plain_unscoped_payload,
+                )
+            )
+            assert replayed_unscoped_explicit.succeeded
+            assert (
+                replayed_unscoped_explicit.invocation.tool_invocation_id
+                == "hist-plain-unscoped-inv"
+            )
             with pytest.raises(IdempotencyConflictError):
                 await boundary.invoke(
                     **invoke_kwargs(
                         **common,
-                        idempotency_key=derived_key_worker_a,
-                        worker_scope="plan-1:worker-b",
-                        arguments=plain_derived_payload,
+                        idempotency_key=derived_key_unscoped,
+                        worker_scope="plan-1:worker-a",
+                        arguments=plain_unscoped_payload,
                     )
                 )
 
-            # 3. Worker A with proven derived key (derived mode or matching explicit derived key) replays cleanly.
+            # 4. Worker A with proven derived key (derived mode or matching explicit derived key) replays cleanly.
             replayed_derived = await boundary.invoke(
                 **invoke_kwargs(
                     **common,
@@ -3794,6 +3972,373 @@ class TestAKeyIdentifiesOneRequestsContent:
                     )
                 )
             assert runs == ["doi:sk-doiA11111", "doi:sk-doiB22222"]
+        finally:
+            await engine.dispose()
+
+    async def test_mixed_replay_hmac_deployment_is_atomic_in_both_orders_and_multi_generation(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Mixed A-only and B-with-previous-A workers converge atomically on one durable dispatch in both B-first and A-first orders (including concurrent in-flight, explicit keys, B-only rows, and multi-generation rotation)."""
+        import asyncio
+        import json
+        import uuid
+
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.core.tools.audit import NullEventPublisher
+        from src.core.tools.secrets import NullSecretProvider
+        from src.models.db.base import Base
+        from src.repositories.capability_repository import CapabilityRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
+
+        from .conftest import NOW, TASK_ID
+
+        org_id = uuid.UUID("00000000-0000-0000-0000-00000000099a")
+        grant = make_grant()
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'mixed_replay_hmac.db'}"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                )
+                await CapabilityRepository(session).create_grant(
+                    grant, organization_id=org_id
+                )
+                await session.commit()
+
+            runs: list[str] = []
+
+            async def counting(
+                args: EchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                runs.append(args.query)
+                return {"echoed": args.query}
+
+            def _make_boundary(handler: Any = counting) -> ToolBoundary:
+                b = ToolBoundary(
+                    secret_provider=NullSecretProvider(),
+                    audit_store=SessionToolAuditStore(
+                        session_factory, clock=lambda: NOW
+                    ),
+                    event_publisher=NullEventPublisher(),
+                    clock=lambda: NOW,
+                )
+                b.register(
+                    ToolSpec(
+                        name="echo",
+                        version="1.0.0",
+                        sensitivity=SensitivityClass.READ_ONLY,
+                        input_model=EchoInput,
+                        output_model=EchoOutput,
+                        timeout_seconds=5.0,
+                        handler=handler,
+                    )
+                )
+                return b
+
+            def _configure_worker(
+                active: str, previous: list[str] | None = None
+            ) -> None:
+                monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", active)
+                if previous:
+                    monkeypatch.setenv(
+                        "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS",
+                        json.dumps(previous),
+                    )
+                else:
+                    monkeypatch.delenv(
+                        "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False
+                    )
+
+            key_a = "a" * 31 + " "
+            key_b = "b" * 32
+            key_c = "c" * 32
+
+            common = {
+                "run_id": RUN_ID,
+                "task_id": TASK_ID,
+                "attempt_id": ATTEMPT_ID,
+                "organization_id": str(org_id),
+                "grants": [grant],
+            }
+
+            # 1. B-first (active=B, previous=[A]), then A-only (active=A) -> 1 dispatch, identical invocation ID.
+            req_b_first = {"query": "doi:sk-mixedB1111"}
+            _configure_worker(key_b, [key_a])
+            out_b1 = await _make_boundary().invoke(
+                **invoke_kwargs(**common, worker_scope="w-mixed", arguments=req_b_first)
+            )
+            assert out_b1.succeeded
+
+            _configure_worker(key_a)
+            out_a1 = await _make_boundary().invoke(
+                **invoke_kwargs(**common, worker_scope="w-mixed", arguments=req_b_first)
+            )
+            assert out_a1.succeeded
+            assert (
+                out_a1.invocation.tool_invocation_id
+                == out_b1.invocation.tool_invocation_id
+            )
+            assert runs == ["doi:sk-mixedB1111"]
+
+            # 2. A-first (active=A), then B-with-previous-A (active=B, previous=[A]) -> 1 dispatch.
+            req_a_first = {"query": "doi:sk-mixedA2222"}
+            _configure_worker(key_a)
+            out_a2 = await _make_boundary().invoke(
+                **invoke_kwargs(**common, worker_scope="w-mixed", arguments=req_a_first)
+            )
+            assert out_a2.succeeded
+
+            _configure_worker(key_b, [key_a])
+            out_b2 = await _make_boundary().invoke(
+                **invoke_kwargs(**common, worker_scope="w-mixed", arguments=req_a_first)
+            )
+            assert out_b2.succeeded
+            assert (
+                out_b2.invocation.tool_invocation_id
+                == out_a2.invocation.tool_invocation_id
+            )
+            assert runs == ["doi:sk-mixedB1111", "doi:sk-mixedA2222"]
+
+            # 3. Concurrent in-flight: B-with-prev-A starts first, A-only arrives while in-flight -> IN_PROGRESS, zero second dispatch.
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def blocking(
+                args: EchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                runs.append(args.query)
+                started.set()
+                await release.wait()
+                return {"echoed": args.query}
+
+            req_race_b = {"query": "doi:sk-mixedRace3"}
+            _configure_worker(key_b, [key_a])
+            in_flight_b = asyncio.create_task(
+                _make_boundary(blocking).invoke(
+                    **invoke_kwargs(
+                        **common, worker_scope="w-mixed", arguments=req_race_b
+                    )
+                )
+            )
+            await started.wait()
+            try:
+                _configure_worker(key_a)
+                during_b = await _make_boundary().invoke(
+                    **invoke_kwargs(
+                        **common, worker_scope="w-mixed", arguments=req_race_b
+                    )
+                )
+                assert during_b.status is ToolOutcomeStatus.IN_PROGRESS
+            finally:
+                release.set()
+            done_b = await in_flight_b
+            assert done_b.succeeded
+            assert (
+                during_b.invocation.tool_invocation_id
+                == done_b.invocation.tool_invocation_id
+            )
+            assert runs == [
+                "doi:sk-mixedB1111",
+                "doi:sk-mixedA2222",
+                "doi:sk-mixedRace3",
+            ]
+
+            # 4. Explicit key in mixed deployment (B-first -> A-only): same secret replays, different secret conflicts.
+            _configure_worker(key_b, [key_a])
+            exp_b = await _make_boundary().invoke(
+                **invoke_kwargs(
+                    **common,
+                    idempotency_key="mixed-explicit-key",
+                    worker_scope="w-mixed",
+                    arguments={"query": "doi:sk-mixedExp4"},
+                )
+            )
+            assert exp_b.succeeded
+
+            _configure_worker(key_a)
+            exp_a = await _make_boundary().invoke(
+                **invoke_kwargs(
+                    **common,
+                    idempotency_key="mixed-explicit-key",
+                    worker_scope="w-mixed",
+                    arguments={"query": "doi:sk-mixedExp4"},
+                )
+            )
+            assert exp_a.succeeded
+            assert (
+                exp_a.invocation.tool_invocation_id
+                == exp_b.invocation.tool_invocation_id
+            )
+            with pytest.raises(IdempotencyConflictError):
+                await _make_boundary().invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key="mixed-explicit-key",
+                        worker_scope="w-mixed",
+                        arguments={"query": "doi:sk-mixedExpDIFF"},
+                    )
+                )
+
+            # 5. B-only row already exists -> B-with-prev-A still finds and replays it via all-generation lookup.
+            req_b_only = {"query": "doi:sk-mixedBOnly5"}
+            _configure_worker(key_b)
+            out_bonly = await _make_boundary().invoke(
+                **invoke_kwargs(**common, worker_scope="w-mixed", arguments=req_b_only)
+            )
+            assert out_bonly.succeeded
+
+            _configure_worker(key_b, [key_a])
+            out_bprev_replay = await _make_boundary().invoke(
+                **invoke_kwargs(**common, worker_scope="w-mixed", arguments=req_b_only)
+            )
+            assert out_bprev_replay.succeeded
+            assert (
+                out_bprev_replay.invocation.tool_invocation_id
+                == out_bonly.invocation.tool_invocation_id
+            )
+
+            # 6. Multi-generation C with previous=[B, A]: reserves on oldest retained A (converges with A-only) AND replays B-only row.
+            req_multi = {"query": "doi:sk-mixedMulti6"}
+            _configure_worker(key_c, [key_b, key_a])
+            out_c = await _make_boundary().invoke(
+                **invoke_kwargs(**common, worker_scope="w-mixed", arguments=req_multi)
+            )
+            assert out_c.succeeded
+
+            out_c_sees_bonly = await _make_boundary().invoke(
+                **invoke_kwargs(**common, worker_scope="w-mixed", arguments=req_b_only)
+            )
+            assert out_c_sees_bonly.succeeded
+            assert (
+                out_c_sees_bonly.invocation.tool_invocation_id
+                == out_bonly.invocation.tool_invocation_id
+            )
+
+            _configure_worker(key_a)
+            out_a_sees_c = await _make_boundary().invoke(
+                **invoke_kwargs(**common, worker_scope="w-mixed", arguments=req_multi)
+            )
+            assert out_a_sees_c.succeeded
+            assert (
+                out_a_sees_c.invocation.tool_invocation_id
+                == out_c.invocation.tool_invocation_id
+            )
+
+            # 7. Distinct redacted inputs never conflate across mixed workers.
+            _configure_worker(key_b, [key_a])
+            dist_1 = await _make_boundary().invoke(
+                **invoke_kwargs(
+                    **common,
+                    worker_scope="w-mixed",
+                    arguments={"query": "doi:sk-mixedDist7"},
+                )
+            )
+            _configure_worker(key_a)
+            dist_2 = await _make_boundary().invoke(
+                **invoke_kwargs(
+                    **common,
+                    worker_scope="w-mixed",
+                    arguments={"query": "doi:sk-mixedDist8"},
+                )
+            )
+            assert dist_1.succeeded and dist_2.succeeded
+            assert (
+                dist_1.invocation.tool_invocation_id
+                != dist_2.invocation.tool_invocation_id
+            )
+            # 8. Grant scope override in mixed deployment (B-with-prev-A first -> A-only) also converges on one dispatch.
+            from src.core.contracts.capabilities import (
+                CapabilityDecision,
+                CapabilityDecisionEffect,
+            )
+
+            def _allow_grant_override(**kwargs: Any) -> CapabilityDecision:
+                req = kwargs["request"]
+                chosen = kwargs["grants"][0]
+                return CapabilityDecision(
+                    request_fingerprint=req.fingerprint(),
+                    effect=CapabilityDecisionEffect.ALLOW,
+                    grant_id=chosen.grant_id,
+                    decided_at=kwargs["now"],
+                )
+
+            def _make_override_boundary() -> ToolBoundary:
+                b = ToolBoundary(
+                    secret_provider=NullSecretProvider(),
+                    audit_store=SessionToolAuditStore(
+                        session_factory, clock=lambda: NOW
+                    ),
+                    event_publisher=NullEventPublisher(),
+                    clock=lambda: NOW,
+                    decide=_allow_grant_override,
+                )
+                b.register(
+                    ToolSpec(
+                        name="echo",
+                        version="1.0.0",
+                        sensitivity=SensitivityClass.READ_ONLY,
+                        input_model=EchoInput,
+                        output_model=EchoOutput,
+                        timeout_seconds=5.0,
+                        handler=counting,
+                    )
+                )
+                return b
+
+            req_override = {"query": "doi:sk-mixedOver9"}
+            _configure_worker(key_b, [key_a])
+            ov_b = await _make_override_boundary().invoke(
+                **invoke_kwargs(
+                    **common,
+                    capability_scope="caller-claimed-scope",
+                    worker_scope="w-mixed",
+                    arguments=req_override,
+                )
+            )
+            assert ov_b.succeeded
+
+            _configure_worker(key_a)
+            ov_a = await _make_override_boundary().invoke(
+                **invoke_kwargs(
+                    **common,
+                    capability_scope="caller-claimed-scope",
+                    worker_scope="w-mixed",
+                    arguments=req_override,
+                )
+            )
+            assert ov_a.succeeded
+            assert (
+                ov_a.invocation.tool_invocation_id == ov_b.invocation.tool_invocation_id
+            )
+
+            assert runs == [
+                "doi:sk-mixedB1111",
+                "doi:sk-mixedA2222",
+                "doi:sk-mixedRace3",
+                "doi:sk-mixedExp4",
+                "doi:sk-mixedBOnly5",
+                "doi:sk-mixedMulti6",
+                "doi:sk-mixedDist7",
+                "doi:sk-mixedDist8",
+                "doi:sk-mixedOver9",
+            ]
         finally:
             await engine.dispose()
 
