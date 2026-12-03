@@ -63,7 +63,7 @@ def span_survived(
     if not matching:
         return None
     sentence = answer_span["sentence"]
-    if not sentence:
+    if not isinstance(sentence, str) or not sentence.strip():
         return False
     for entry in matching:
         if (

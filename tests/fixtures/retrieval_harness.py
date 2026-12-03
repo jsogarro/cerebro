@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Any, Literal, TypeGuard, get_args
 
 from src.core.acquisition.search_result import (
     PromptSourceEntry,
@@ -120,8 +121,26 @@ class FixtureReport:
     cohorts: dict[Cohort, dict[str, ArmSummary]]
 
 
+def _is_mapping(value: Any) -> TypeGuard[Mapping[str, Any]]:
+    return isinstance(value, Mapping)
+
+
+def _is_sequence(value: Any) -> TypeGuard[Sequence[Any]]:
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant in fixture: {token!r}")
+
+
 def load_fixture(path: Path = GOLD_FIXTURE_PATH) -> dict[str, Any]:
-    return dict(json.loads(path.read_text(encoding="utf-8")))
+    raw = json.loads(
+        path.read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
+    )
+    if not _is_mapping(raw):
+        raise ValueError("retrieval fixture must be a JSON object")
+    return dict(raw)
 
 
 def resolve_private_fixture_path(env: Mapping[str, str] | None = None) -> Path | None:
@@ -322,6 +341,18 @@ def _table_banner(
     )
 
 
+def _validate_min_human_cases(value: Any) -> int:
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or value < DEFAULT_MIN_HUMAN_CASES
+    ):
+        raise ValueError(
+            f"min_human_cases must be an integer >= {DEFAULT_MIN_HUMAN_CASES}, got {value!r}"
+        )
+    return value
+
+
 def format_slice_table(
     summaries: Mapping[str, ArmSummary],
     *,
@@ -332,6 +363,7 @@ def format_slice_table(
     """Format a single- or multi-arm per-slice comparison table for ``pytest -s`` output."""
     if not summaries:
         raise ValueError("summaries must not be empty")
+    min_human = _validate_min_human_cases(min_human_cases)
     arm_names = list(summaries)
     first = summaries[arm_names[0]]
     slice_names = list(first.by_slice)
@@ -396,7 +428,7 @@ def format_slice_table(
 
     sep = "-" * len(_fmt_row(headers))
     lines = [
-        _table_banner(human_count, cohort=cohort, min_human_cases=min_human_cases),
+        _table_banner(human_count, cohort=cohort, min_human_cases=min_human),
         _fmt_row(headers),
         sep,
         *(_fmt_row(r) for r in rows),
@@ -414,6 +446,14 @@ _FLOOR_METRICS: dict[str, tuple[str, bool]] = {
 }
 
 
+def _is_finite_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
 def _check_pin(
     slice_name: str,
     metric_name: str,
@@ -422,11 +462,19 @@ def _check_pin(
     *,
     higher_is_better: bool = True,
 ) -> None:
+    if not _is_finite_number(pinned):
+        raise ValueError(
+            f"ratchet floor pin for {slice_name}.{metric_name} must be a finite number, got {pinned!r}"
+        )
     if actual is None:
         raise AssertionError(
             f"ratchet floor failed on {slice_name}.{metric_name}: actual is None, floor is {pinned:.4f}"
         )
-    actual_r, pinned_r = round(actual, 4), round(pinned, 4)
+    if not _is_finite_number(actual):
+        raise ValueError(
+            f"measured value for {slice_name}.{metric_name} must be a finite number, got {actual!r}"
+        )
+    actual_r, pinned_r = round(float(actual), 4), round(float(pinned), 4)
     delta = (actual_r - pinned_r) if higher_is_better else (pinned_r - actual_r)
     if delta < 0:
         op, bound = ("<", "floor") if higher_is_better else (">", "ceiling")
@@ -442,11 +490,41 @@ def _check_pin(
         )
 
 
+def _assert_slice_floor(
+    slice_name: str,
+    summary: SliceSummary,
+    pinned_metrics: Any,
+) -> None:
+    if not _is_mapping(pinned_metrics):
+        raise ValueError(
+            f"ratchet floor for slice {slice_name!r} must be a mapping, "
+            f"got {type(pinned_metrics).__name__}"
+        )
+    for key, (attr, _) in _FLOOR_METRICS.items():
+        if getattr(summary, attr) is not None and key not in pinned_metrics:
+            raise AssertionError(f"missing ratchet floor pin for {slice_name}.{key}")
+    for metric_key, pinned in pinned_metrics.items():
+        if metric_key not in _FLOOR_METRICS:
+            raise AssertionError(
+                f"unknown ratchet floor metric {slice_name}.{metric_key}"
+            )
+        attr, higher_is_better = _FLOOR_METRICS[metric_key]
+        _check_pin(
+            slice_name,
+            metric_key,
+            getattr(summary, attr),
+            pinned,
+            higher_is_better=higher_is_better,
+        )
+
+
 def assert_ratchet_floor(
     by_slice: Mapping[str, SliceSummary],
     floor: Mapping[str, Mapping[str, float]],
 ) -> None:
     """Enforce exact per-slice ratchet floor: missing pins, drops, and unpinned rises fail."""
+    if not _is_mapping(floor):
+        raise ValueError(f"ratchet floor must be a mapping, got {type(floor).__name__}")
     for slice_name in by_slice:
         if slice_name not in floor:
             raise AssertionError(
@@ -455,25 +533,7 @@ def assert_ratchet_floor(
     for slice_name, pinned_metrics in floor.items():
         if slice_name not in by_slice:
             raise AssertionError(f"missing slice {slice_name!r} in evaluation")
-        summary = by_slice[slice_name]
-        for key, (attr, _) in _FLOOR_METRICS.items():
-            if getattr(summary, attr) is not None and key not in pinned_metrics:
-                raise AssertionError(
-                    f"missing ratchet floor pin for {slice_name}.{key}"
-                )
-        for metric_key, pinned in pinned_metrics.items():
-            if metric_key not in _FLOOR_METRICS:
-                raise AssertionError(
-                    f"unknown ratchet floor metric {slice_name}.{metric_key}"
-                )
-            attr, higher_is_better = _FLOOR_METRICS[metric_key]
-            _check_pin(
-                slice_name,
-                metric_key,
-                getattr(summary, attr),
-                pinned,
-                higher_is_better=higher_is_better,
-            )
+        _assert_slice_floor(slice_name, by_slice[slice_name], pinned_metrics)
 
 
 def _is_int(value: Any) -> bool:
@@ -506,18 +566,22 @@ def _validate_answer_span(
 ) -> None:
     if not isinstance(span, Mapping) or "key" not in span or "sentence" not in span:
         raise ValueError(f"{cid}: answer_span must contain 'key' and 'sentence'")
-    span_key = str(span["key"])
-    sentence = str(span["sentence"])
+    span_key = span["key"]
+    if not isinstance(span_key, str) or not span_key.strip():
+        raise ValueError(f"{cid}: answer_span.key must be a non-empty string")
+    sentence = span["sentence"]
+    if not isinstance(sentence, str) or not sentence.strip():
+        raise ValueError(f"{cid}: answer_span.sentence must be a non-empty string")
     if span_key not in relevant_keys:
         raise ValueError(f"{cid}: answer_span.key {span_key!r} not in relevant_keys")
-    if not sentence:
-        raise ValueError(f"{cid}: answer_span.sentence must be non-empty")
-    matching_texts = [
-        source_text(src) for src in sources if str(src["key"]) == span_key
+    matching_abstracts = [
+        abstract
+        for src in sources
+        if src["key"] == span_key and isinstance(abstract := src.get("abstract"), str)
     ]
-    if not any(sentence in text for text in matching_texts):
+    if not any(sentence in abstract for abstract in matching_abstracts):
         raise ValueError(
-            f"{cid}: answer_span.sentence not found in source text for {span_key!r}"
+            f"{cid}: answer_span.sentence not found in source abstract for {span_key!r}"
         )
 
 
@@ -531,64 +595,92 @@ def _collect_pool_keys(cid: str, sources: Sequence[Mapping[str, Any]]) -> set[st
     return pool_keys
 
 
-def _validate_case(case: Mapping[str, Any]) -> None:
-    for field in _REQUIRED_CASE_FIELDS:
-        if field not in case:
-            raise ValueError(f"case missing required field {field!r}")
-    cid = str(case["id"])
-    _validate_case_fields(cid, case)
-
-    sources = case["sources"]
-    pool_keys = _collect_pool_keys(cid, sources)
-    relevant_keys = case["relevant_keys"]
+def _validate_relevant_keys(
+    cid: str,
+    slice_name: str,
+    raw_relevant: Any,
+    pool_keys: set[str],
+    span: Any,
+) -> list[str]:
+    if not _is_sequence(raw_relevant) or any(
+        not isinstance(k, str) or not k.strip() for k in raw_relevant
+    ):
+        raise ValueError(
+            f"{cid}: relevant_keys must be a sequence of non-empty strings"
+        )
+    relevant_keys = list(raw_relevant)
     missing_rel = [k for k in relevant_keys if k not in pool_keys]
     if missing_rel:
         raise ValueError(f"{cid}: relevant_keys not in pool: {', '.join(missing_rel)}")
-
-    span = case.get("answer_span")
-    if case["slice"] == "negative_control":
+    if slice_name == "negative_control":
         if relevant_keys:
             raise ValueError(f"{cid}: negative_control must have empty relevant_keys")
         if span is not None:
             raise ValueError(f"{cid}: negative_control must have answer_span=None")
     elif not relevant_keys:
         raise ValueError(
-            f"{cid}: slice {case['slice']!r} must have non-empty relevant_keys"
+            f"{cid}: slice {slice_name!r} must have non-empty relevant_keys"
         )
+    return relevant_keys
 
+
+def _validate_case(case: Any) -> None:
+    if not _is_mapping(case):
+        raise ValueError("case must be a mapping")
+    for field in _REQUIRED_CASE_FIELDS:
+        if field not in case:
+            raise ValueError(f"case missing required field {field!r}")
+    cid = case["id"]
+    if not isinstance(cid, str) or not cid.strip():
+        raise ValueError("case id must be a non-empty string")
+    slice_name = case["slice"]
+    if not isinstance(slice_name, str) or not slice_name.strip():
+        raise ValueError(f"{cid}: slice must be a non-empty string")
+    _validate_case_fields(cid, case)
+
+    sources = case["sources"]
+    if not _is_sequence(sources) or not sources:
+        raise ValueError(f"{cid}: sources must be a non-empty sequence")
+    pool_keys = _collect_pool_keys(cid, sources)
+    span = case.get("answer_span")
+    relevant_keys = _validate_relevant_keys(
+        cid, slice_name, case["relevant_keys"], pool_keys, span
+    )
     if span is not None:
         _validate_answer_span(cid, span, relevant_keys, sources)
 
 
-def _validate_fixture_cases(cases: Sequence[Mapping[str, Any]]) -> None:
+def _validate_fixture_cases(cases: Any) -> None:
+    if not _is_sequence(cases):
+        raise ValueError("retrieval fixture 'cases' must be a sequence")
     if not cases:
         raise ValueError("retrieval fixture contains no cases")
     for case in cases:
         _validate_case(case)
-    counts = Counter(str(c["id"]) for c in cases)
+    counts = Counter(case["id"] for case in cases)
     duplicates = sorted(cid for cid, n in counts.items() if n > 1)
     if duplicates:
         raise ValueError(f"duplicate case ids in fixture: {', '.join(duplicates)}")
 
 
-def _check_fixture_floors(
+def _validate_floor_mappings(
     fixture: Mapping[str, Any],
-    active_cohorts: Sequence[tuple[Cohort, ArmSummary]],
+    active_names: set[Cohort],
     *,
-    require_floor: bool,
+    is_mixed: bool,
+    has_per_cohort: bool,
 ) -> None:
-    active_names = {name for name, _ in active_cohorts}
+    for key in ("ratchet_floor", "ratchet_floor_human", "ratchet_floor_authored"):
+        if key in fixture and not _is_mapping(fixture[key]):
+            raise ValueError(
+                f"{key!r} must be a mapping, got {type(fixture[key]).__name__}"
+            )
     for cohort_name in ("human", "authored"):
         floor_key = f"ratchet_floor_{cohort_name}"
         if floor_key in fixture and cohort_name not in active_names:
             raise ValueError(
                 f"{floor_key!r} is pinned for {cohort_name} cohort with no cases"
             )
-
-    is_mixed = len(active_cohorts) > 1
-    has_per_cohort = any(
-        f"ratchet_floor_{name}" in fixture for name, _ in active_cohorts
-    )
     if "ratchet_floor" in fixture and is_mixed:
         raise ValueError(
             "mixed fixture must pin per-cohort floors ('ratchet_floor_human' and "
@@ -598,6 +690,22 @@ def _check_fixture_floors(
         raise ValueError(
             "fixture cannot specify both 'ratchet_floor' and per-cohort floors"
         )
+
+
+def _check_fixture_floors(
+    fixture: Mapping[str, Any],
+    active_cohorts: Sequence[tuple[Cohort, ArmSummary]],
+    *,
+    require_floor: bool,
+) -> None:
+    active_names = {name for name, _ in active_cohorts}
+    is_mixed = len(active_cohorts) > 1
+    has_per_cohort = any(
+        f"ratchet_floor_{name}" in fixture for name, _ in active_cohorts
+    )
+    _validate_floor_mappings(
+        fixture, active_names, is_mixed=is_mixed, has_per_cohort=has_per_cohort
+    )
     for cohort_name, summary in active_cohorts:
         floor_key = f"ratchet_floor_{cohort_name}"
         floor = fixture.get(floor_key)
@@ -623,9 +731,9 @@ def evaluate_fixture_report(
 ) -> FixtureReport:
     """Validate, evaluate each case once per arm, format cohort tables, and enforce floors on ``base``."""
     resolved_fixture = load_fixture() if fixture is None else fixture
-    cases = resolved_fixture.get("cases") or []
+    cases = resolved_fixture.get("cases", [])
     _validate_fixture_cases(cases)
-    min_human = int(
+    min_human = _validate_min_human_cases(
         resolved_fixture.get("min_human_cases_for_claims", DEFAULT_MIN_HUMAN_CASES)
     )
     resolved_arms: Mapping[str, ArmFn] = (

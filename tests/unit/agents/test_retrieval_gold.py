@@ -53,6 +53,7 @@ _LABEL_LEAK_RE = re.compile(
     r"(?:^|[^a-z])(rel|relevant|target|inrange|outrange|pos|positive|gold|answer|distractor|irrelevant)(?:$|[^a-z])",
     re.IGNORECASE,
 )
+_SYNTHETIC_META_RE = re.compile(r"(?:-09[789]$|-(?:u|d|p|inj)-|_mid_)", re.IGNORECASE)
 
 _SPAN_SENTENCE = "Stabilization threshold reached 29.8 percent."
 _SPAN_SNAPSHOT = f"Title\n\nIntro text. {_SPAN_SENTENCE} Closing text.".encode()
@@ -246,6 +247,12 @@ _TARGET_SPAN = {"key": "k1", "sentence": _SPAN_SENTENCE}
             False,
             id="empty_sentence_rejected",
         ),
+        pytest.param(
+            [_span_entry()],
+            {"key": "k1", "sentence": " "},
+            False,
+            id="whitespace_only_sentence_rejected",
+        ),
         pytest.param([_span_entry()], None, None, id="answer_span_none"),
     ],
 )
@@ -342,6 +349,9 @@ def test_gold_case_schema_and_opaque_keys(case: Mapping[str, Any]) -> None:
             value = str(src.get(field) or "")
             assert not _LABEL_LEAK_RE.search(value), (
                 f"{case['id']}: source {key} leaks label in {field}={value!r}"
+            )
+            assert not _SYNTHETIC_META_RE.search(value), (
+                f"{case['id']}: source {key} uses synthetic tag in {field}={value!r}"
             )
     for rel_key in case["relevant_keys"]:
         assert rel_key in keys_in_pool
@@ -527,6 +537,157 @@ def test_key_sorting_arm_falls_below_floor() -> None:
                 f"key-sorting arm {arm_name!r} MRR={s.mrr:.4f} >= "
                 f"floor {pins['mrr']:.4f} on {slice_name}"
             )
+
+
+def _metadata_sort_key_id_suffix_or_non_example(
+    src: Mapping[str, Any],
+) -> tuple[int, str]:
+    sid = str(src.get("id") or "")
+    url = str(src.get("url") or "").lower()
+    suspect = sid.endswith(("-097", "-098", "-099")) or ("example.org" not in url)
+    return (0 if suspect else 1, str(src["key"]))
+
+
+def _metadata_sort_key_non_example_or_non_1000_doi(
+    src: Mapping[str, Any],
+) -> tuple[int, str]:
+    url = str(src.get("url") or "").lower()
+    doi = str(src.get("doi") or "").lower()
+    suspect = "example.org" not in url or not doi or not doi.startswith("10.1000/")
+    return (0 if suspect else 1, str(src["key"]))
+
+
+def _metadata_sort_key_no_synthetic_tag(src: Mapping[str, Any]) -> tuple[int, str]:
+    sid = str(src.get("id") or "")
+    has_tag = any(tag in sid for tag in ("-u-", "-d-", "-inj-", "_mid_", "-p-"))
+    return (1 if has_tag else 0, str(src["key"]))
+
+
+def _metadata_sort_key_example_org_first(src: Mapping[str, Any]) -> tuple[int, str]:
+    url = str(src.get("url") or "").lower()
+    return (0 if "example.org" in url else 1, str(src["key"]))
+
+
+def _metadata_sort_key_no_doi_first(src: Mapping[str, Any]) -> tuple[int, str]:
+    return (0 if not src.get("doi") else 1, str(src["key"]))
+
+
+def _metadata_sort_key_id_len_desc(src: Mapping[str, Any]) -> tuple[int, str]:
+    return (-len(str(src.get("id") or "")), str(src["key"]))
+
+
+@pytest.mark.parametrize(
+    ("arm_name", "key_fn"),
+    [
+        pytest.param(
+            "id_suffix_or_non_example",
+            _metadata_sort_key_id_suffix_or_non_example,
+            id="id_suffix_or_non_example",
+        ),
+        pytest.param(
+            "non_example_or_non_1000_doi",
+            _metadata_sort_key_non_example_or_non_1000_doi,
+            id="non_example_or_non_1000_doi",
+        ),
+        pytest.param(
+            "no_synthetic_id_tag",
+            _metadata_sort_key_no_synthetic_tag,
+            id="no_synthetic_id_tag",
+        ),
+        pytest.param(
+            "example_org_first",
+            _metadata_sort_key_example_org_first,
+            id="example_org_first",
+        ),
+        pytest.param(
+            "no_doi_first",
+            _metadata_sort_key_no_doi_first,
+            id="no_doi_first",
+        ),
+        pytest.param(
+            "id_len_desc",
+            _metadata_sort_key_id_len_desc,
+            id="id_len_desc",
+        ),
+    ],
+)
+def test_query_blind_metadata_arms_fall_below_floor(
+    arm_name: str,
+    key_fn: Callable[[Mapping[str, Any]], Any],
+) -> None:
+    fixture = load_fixture()
+    floor = fixture["ratchet_floor"]
+
+    def metadata_arm(case: Mapping[str, Any]) -> list[ShownEntry]:
+        ranked = sorted(case["sources"], key=key_fn)[: case["max_prompt_sources"]]
+        return [
+            ShownEntry(key=str(s["key"]), origin="live", text=str(s["abstract"]))
+            for s in ranked
+        ]
+
+    summary = evaluate_arms(fixture["cases"], {arm_name: metadata_arm})[arm_name]
+    for slice_name, pins in floor.items():
+        if slice_name == "negative_control":
+            continue
+        s = summary.by_slice[slice_name]
+        assert s.recall_at_10 is not None and s.mrr is not None
+        assert s.recall_at_10 < pins["recall_at_10"], (
+            f"query-blind metadata arm {arm_name!r} R@10={s.recall_at_10:.4f} >= "
+            f"floor {pins['recall_at_10']:.4f} on {slice_name}"
+        )
+        assert s.mrr < pins["mrr"], (
+            f"query-blind metadata arm {arm_name!r} MRR={s.mrr:.4f} >= "
+            f"floor {pins['mrr']:.4f} on {slice_name}"
+        )
+
+
+def test_late_answer_span_cases_include_trailing_context() -> None:
+    late_cases = [c for c in _FIXTURE_CASES if c["slice"] == "late_answer_span"]
+    non_terminal = 0
+    for case in late_cases:
+        span = case["answer_span"]
+        assert span is not None
+        for src in case["sources"]:
+            if src["key"] == span["key"]:
+                ab = str(src["abstract"])
+                pos = ab.find(span["sentence"])
+                assert pos >= 0
+                trailing = len(ab) - (pos + len(span["sentence"]))
+                if trailing >= 300:
+                    non_terminal += 1
+    assert non_terminal >= 2, (
+        f"expected >= 2 late_answer_span cases with >= 300 chars of trailing text, got {non_terminal}"
+    )
+
+
+@pytest.mark.parametrize("mode", ["head_only", "tail_only"])
+def test_head_and_tail_only_excerpt_mutants_fail_late_span_floor(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    calls = 0
+
+    def mutant_excerpt(
+        abstract: str,
+        *,
+        max_chars: int,
+        **_kwargs: Any,
+    ) -> tuple[int, int]:
+        nonlocal calls
+        calls += 1
+        if len(abstract) <= max_chars:
+            return (0, len(abstract))
+        if mode == "head_only":
+            return (0, max_chars)
+        return (len(abstract) - max_chars, len(abstract))
+
+    monkeypatch.setattr(search_result_mod, "_extract_bounded_excerpt", mutant_excerpt)
+    with pytest.raises(
+        AssertionError,
+        match=r"ratchet floor regression on late_answer_span\.span_survival",
+    ):
+        evaluate_fixture_report(require_floor=True)
+    assert calls > 0
 
 
 def test_year_filter_removal_fails_floor() -> None:
@@ -958,7 +1119,7 @@ def test_duplicate_case_ids_and_missing_id_are_rejected() -> None:
                     "sentence": "sentence absent from source",
                 }
             },
-            r"answer_span\.sentence not found in source text",
+            r"answer_span\.sentence not found in source abstract",
             id="answer_span_sentence_missing_from_source",
         ),
         pytest.param(
@@ -993,6 +1154,100 @@ def test_duplicate_case_ids_and_missing_id_are_rejected() -> None:
             {"sources": [{**_FIXTURE_CASES[0]["sources"][0], "key": "   "}]},
             r"source\[0\] missing non-empty 'key'",
             id="source_blank_key",
+        ),
+        pytest.param(
+            {
+                "answer_span": {
+                    "key": _FIXTURE_CASES[0]["relevant_keys"][0],
+                    "sentence": "   ",
+                }
+            },
+            r"answer_span\.sentence must be a non-empty string",
+            id="answer_span_whitespace_sentence",
+        ),
+        pytest.param(
+            {
+                "answer_span": {
+                    "key": _FIXTURE_CASES[0]["relevant_keys"][0],
+                    "sentence": next(
+                        s["title"]
+                        for s in _FIXTURE_CASES[0]["sources"]
+                        if s["key"] == _FIXTURE_CASES[0]["relevant_keys"][0]
+                    ),
+                }
+            },
+            r"answer_span\.sentence not found in source abstract",
+            id="answer_span_title_only_rejected",
+        ),
+        pytest.param(
+            {
+                "answer_span": {
+                    "key": _FIXTURE_CASES[0]["relevant_keys"][0],
+                    "sentence": 1200,
+                }
+            },
+            r"answer_span\.sentence must be a non-empty string",
+            id="answer_span_non_string_sentence",
+        ),
+        pytest.param(
+            {
+                "answer_span": {
+                    "key": 123,
+                    "sentence": _FIXTURE_CASES[0]["answer_span"]["sentence"],
+                }
+            },
+            r"answer_span\.key must be a non-empty string",
+            id="answer_span_non_string_key",
+        ),
+        pytest.param(
+            {
+                "slice": "negative_control",
+                "relevant_keys": [],
+                "answer_span": None,
+                "sources": [],
+            },
+            r"human-bad-1: sources must be a non-empty sequence",
+            id="negative_control_with_empty_sources",
+        ),
+        pytest.param(
+            {"sources": "not-a-list"},
+            r"human-bad-1: sources must be a non-empty sequence",
+            id="non_sequence_sources",
+        ),
+        pytest.param(
+            {"sources": None},
+            r"human-bad-1: sources must be a non-empty sequence",
+            id="null_sources",
+        ),
+        pytest.param(
+            {"relevant_keys": _FIXTURE_CASES[0]["relevant_keys"][0]},
+            r"human-bad-1: relevant_keys must be a sequence of non-empty strings",
+            id="string_relevant_keys",
+        ),
+        pytest.param(
+            {"relevant_keys": None},
+            r"human-bad-1: relevant_keys must be a sequence of non-empty strings",
+            id="null_relevant_keys",
+        ),
+        pytest.param(
+            {"relevant_keys": [123]},
+            r"human-bad-1: relevant_keys must be a sequence of non-empty strings",
+            id="non_string_element_in_relevant_keys",
+        ),
+        pytest.param(
+            {"relevant_keys": ["   "]},
+            r"human-bad-1: relevant_keys must be a sequence of non-empty strings",
+            id="blank_element_in_relevant_keys",
+        ),
+        pytest.param(
+            {"slice": "   "},
+            r"human-bad-1: slice must be a non-empty string",
+            id="blank_slice",
+        ),
+        pytest.param(
+            {"slice": None},
+            r"human-bad-1: slice must be a non-empty string",
+            id="null_slice",
         ),
     ],
 )
@@ -1326,4 +1581,127 @@ def test_empty_private_fixture_and_empty_eval_with_nonempty_floor_fail(
         assert_ratchet_floor(
             {},
             {"exact_id": {"recall_at_10": 1.0, "mrr": 1.0, "span_survival": 1.0}},
+        )
+
+
+@pytest.mark.parametrize("bad_id", ["", "   ", None, 123])
+def test_malformed_case_ids_are_rejected(bad_id: Any) -> None:
+    bad_case = {**_FIXTURE_CASES[0], "id": bad_id}
+    with pytest.raises(ValueError, match=r"case id must be a non-empty string"):
+        evaluate_fixture_report({"version": "1.0.0", "cases": [bad_case]})
+
+
+@pytest.mark.parametrize("bad_min", [1, 0, -5, 49, True, None, "50", 50.5])
+def test_min_human_cases_below_floor_or_invalid_is_rejected(bad_min: Any) -> None:
+    human_case = {**_FIXTURE_CASES[0], "id": "h-min-1", "label_source": "human"}
+    with pytest.raises(ValueError, match=r"min_human_cases.*>= 50"):
+        evaluate_fixture_report(
+            {
+                "version": "1.0.0",
+                "min_human_cases_for_claims": bad_min,
+                "cases": [human_case],
+            }
+        )
+    summaries = evaluate_arms([human_case], {"base": select_bounded_arm})
+    with pytest.raises(ValueError, match=r"min_human_cases.*>= 50"):
+        format_slice_table(
+            summaries,
+            human_count=1,
+            cohort="human",
+            min_human_cases=bad_min,
+        )
+
+
+def test_min_human_cases_above_floor_is_honored() -> None:
+    human_case = {**_FIXTURE_CASES[0], "id": "h-min-60", "label_source": "human"}
+    report = evaluate_fixture_report(
+        {
+            "version": "1.0.0",
+            "min_human_cases_for_claims": 60,
+            "cases": [human_case],
+        }
+    )
+    assert "1/60" in report.table
+    assert "below 60-case minimum" in report.table
+
+
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+def test_load_fixture_rejects_non_finite_json_constants(
+    tmp_path: Path,
+    token: str,
+) -> None:
+    bad_json = tmp_path / f"bad_{token}.json"
+    bad_json.write_text(
+        '{"version": "1.0.0", "ratchet_floor": {"exact_id": {"recall_at_10": '
+        + token
+        + '}}, "cases": []}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"non-finite JSON constant"):
+        load_fixture(bad_json)
+
+
+@pytest.mark.parametrize(
+    "bad_pin",
+    [float("nan"), float("inf"), float("-inf"), True, None, "1.0"],
+)
+def test_assert_ratchet_floor_rejects_non_finite_or_non_numeric_pins(
+    bad_pin: Any,
+) -> None:
+    zero_summary = SliceSummary(
+        slice_name="exact_id",
+        count=1,
+        recall_at_10=0.0,
+        mrr=0.0,
+        span_survival=0.0,
+        span_defined_count=1,
+        span_total_count=1,
+        avg_neg_shown=None,
+        avg_neg_shown_by_origin=(),
+    )
+    with pytest.raises(ValueError, match=r"ratchet floor pin.*finite number"):
+        assert_ratchet_floor(
+            {"exact_id": zero_summary},
+            {"exact_id": {"recall_at_10": bad_pin, "mrr": 0.0, "span_survival": 0.0}},
+        )
+
+
+def test_assert_ratchet_floor_rejects_non_finite_actual_and_non_mapping_slice() -> None:
+    nan_summary = SliceSummary(
+        slice_name="exact_id",
+        count=1,
+        recall_at_10=float("nan"),
+        mrr=0.0,
+        span_survival=0.0,
+        span_defined_count=1,
+        span_total_count=1,
+        avg_neg_shown=None,
+        avg_neg_shown_by_origin=(),
+    )
+    with pytest.raises(ValueError, match=r"measured value.*finite number"):
+        assert_ratchet_floor(
+            {"exact_id": nan_summary},
+            {"exact_id": {"recall_at_10": 0.0, "mrr": 0.0, "span_survival": 0.0}},
+        )
+    with pytest.raises(
+        ValueError, match=r"ratchet floor for slice 'exact_id' must be a mapping"
+    ):
+        assert_ratchet_floor({"exact_id": nan_summary}, cast(Any, {"exact_id": None}))
+
+
+@pytest.mark.parametrize(
+    "floor_key",
+    ["ratchet_floor", "ratchet_floor_authored", "ratchet_floor_human"],
+)
+@pytest.mark.parametrize("bad_floor", [None, [], "bad"])
+def test_null_or_non_mapping_ratchet_floor_is_rejected_even_when_optional(
+    floor_key: str,
+    bad_floor: Any,
+) -> None:
+    cohort = "human" if floor_key == "ratchet_floor_human" else "authored"
+    case = {**_FIXTURE_CASES[0], "id": f"case-{cohort}", "label_source": cohort}
+    with pytest.raises(ValueError, match=rf"{floor_key}.*must be a mapping"):
+        evaluate_fixture_report(
+            {"version": "1.0.0", floor_key: bad_floor, "cases": [case]},
+            require_floor=False,
         )
