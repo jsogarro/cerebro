@@ -658,7 +658,7 @@ class TestRedactAfterLocate:
         # The whole reconciling rule in one test. The snapshot holds the
         # secret verbatim, because its digest and every offset depend on that;
         # the excerpt read back out of the quarantine does not.
-        secret = "sk-livesecret0123456789"
+        secret = "example-upstream-credential"
         page = f"The config contained {secret} in plain text.\n".encode()
         provider = MappingSecretProvider({"upstream": secret})
         service, _, evidence, _ = _build(
@@ -927,10 +927,16 @@ class TestHandleRedactionStability:
         # this handle alone is a property of the handle's shape rather than of
         # redaction being inert on strings.
         presigned = "https://KEYID:SECRETVALUE@bucket.example.com/obj"
-        tokenized = "https://store.example.com/obj?token=ghp_0123456789abcdefghij"
+        query_secret = "example-query-credential"
+        tokenized = f"https://store.example.com/obj?token={query_secret}"
 
-        assert redact({"storage_uri": presigned}) != {"storage_uri": presigned}
-        assert redact({"storage_uri": tokenized}) != {"storage_uri": tokenized}
+        assert redact({"storage_uri": presigned}) == {
+            "storage_uri": f"{REDACTION_MARKER}bucket.example.com/obj"
+        }
+        assert redact(
+            {"storage_uri": tokenized},
+            known_secret_values=frozenset({query_secret}),
+        ) == {"storage_uri": f"https://store.example.com/obj?token={REDACTION_MARKER}"}
 
     def test_the_filesystem_store_produces_a_credential_free_uri(
         self, store: FilesystemSnapshotStore

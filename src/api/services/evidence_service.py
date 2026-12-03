@@ -409,34 +409,38 @@ def _url_password_candidates(raw: str) -> tuple[str, ...]:
     return tuple(candidates)
 
 
+def _add_setting_secrets(secrets: dict[str, str], name: str) -> None:
+    comma_delimited = name in _COMMA_DELIMITED_SECRET_SETTINGS
+    idx = 0
+    for raw in (getattr(settings, name, None), os.getenv(name)):
+        if not isinstance(raw, str):
+            continue
+        parts = raw.split(",") if comma_delimited else (raw,)
+        for part in parts:
+            candidate = part.strip()
+            if len(candidate) >= MIN_REDACTABLE_SECRET_LENGTH:
+                secrets[name if idx == 0 else f"{name}:{idx}"] = candidate
+                idx += 1
+
+
+def _add_url_password_secrets(secrets: dict[str, str], name: str) -> None:
+    idx = 0
+    for raw in (getattr(settings, name, None), os.getenv(name)):
+        if not isinstance(raw, str):
+            continue
+        for candidate in _url_password_candidates(raw):
+            if candidate.strip() and len(candidate) >= MIN_REDACTABLE_SECRET_LENGTH:
+                key = f"{name}:password" if idx == 0 else f"{name}:password:{idx}"
+                secrets[key] = candidate
+                idx += 1
+
+
 def _configured_secrets() -> dict[str, str]:
     secrets: dict[str, str] = {}
     for name in _SECRET_SETTING_NAMES:
-        raw_sources = (getattr(settings, name, None), os.getenv(name))
-        idx = 0
-        for raw in raw_sources:
-            if not isinstance(raw, str):
-                continue
-            parts = (
-                raw.split(",") if name in _COMMA_DELIMITED_SECRET_SETTINGS else (raw,)
-            )
-            for part in parts:
-                candidate = part.strip()
-                if len(candidate) >= MIN_REDACTABLE_SECRET_LENGTH:
-                    key = name if idx == 0 else f"{name}:{idx}"
-                    secrets[key] = candidate
-                    idx += 1
+        _add_setting_secrets(secrets, name)
     for name in _URL_PASSWORD_SETTING_NAMES:
-        raw_sources = (getattr(settings, name, None), os.getenv(name))
-        idx = 0
-        for raw in raw_sources:
-            if not isinstance(raw, str):
-                continue
-            for candidate in _url_password_candidates(raw):
-                if candidate.strip() and len(candidate) >= MIN_REDACTABLE_SECRET_LENGTH:
-                    key = f"{name}:password" if idx == 0 else f"{name}:password:{idx}"
-                    secrets[key] = candidate
-                    idx += 1
+        _add_url_password_secrets(secrets, name)
     return secrets
 
 

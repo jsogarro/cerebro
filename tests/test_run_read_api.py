@@ -2782,3 +2782,54 @@ async def test_uploaded_document_evidence_excerpt_redacts_repeated_and_literal_h
         no_slash_decoded,
     ):
         assert secret not in resp.text
+
+
+def test_configured_secrets_collects_setting_env_and_url_password_sources(
+    monkeypatch,
+) -> None:
+    from src.api.services.evidence_service import _configured_secrets
+    from src.core.config import settings
+
+    for name in (
+        "DOCUMENT_ENCRYPTION_KEY",
+        "OPENALEX_API_KEY",
+        "REDIS_URL",
+        "MAINTENANCE_DATABASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    monkeypatch.setattr(
+        settings,
+        "DOCUMENT_ENCRYPTION_KEY",
+        " short , example-doc-key-one , example-doc-key-two ",
+    )
+    monkeypatch.setattr(settings, "OPENALEX_API_KEY", "example-key,with-comma")
+    monkeypatch.setenv("OPENALEX_API_KEY", "  example-env-openalex  ")
+    monkeypatch.setattr(
+        settings,
+        "REDIS_URL",
+        "redis://:example-settings-pw@redis.internal:6379/0",
+    )
+    monkeypatch.setenv(
+        "REDIS_URL",
+        "redis://:example-env-redis-pw@redis.internal:6380/0",
+    )
+    monkeypatch.setattr(
+        settings,
+        "MAINTENANCE_DATABASE_URL",
+        "postgresql+asyncpg://user:%20%20%20%20%20%20%20%20@db.internal:5432/app",
+    )
+
+    secrets = _configured_secrets()
+
+    assert secrets["DOCUMENT_ENCRYPTION_KEY"] == "example-doc-key-one"
+    assert secrets["DOCUMENT_ENCRYPTION_KEY:1"] == "example-doc-key-two"
+    assert "short" not in secrets.values()
+    assert secrets["OPENALEX_API_KEY"] == "example-key,with-comma"
+    assert secrets["OPENALEX_API_KEY:1"] == "example-env-openalex"
+    assert secrets["REDIS_URL:password"] == "example-settings-pw"
+    redis_pw_values = {
+        value for key, value in secrets.items() if key.startswith("REDIS_URL:password")
+    }
+    assert "example-env-redis-pw" in redis_pw_values
+    assert "        " not in secrets.values()
