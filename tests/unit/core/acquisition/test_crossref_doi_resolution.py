@@ -3202,13 +3202,34 @@ class TestCitationAgentCrossrefVerification:
 
     @pytest.mark.asyncio
     async def test_oversized_crossref_title_fails_closed_with_bounded_fingerprints_in_invocation_and_evidence(
-        self,
+        self, tmp_path: Any
     ) -> None:
-        """Oversized Crossref titles fail closed with bounded title_fingerprints in both invocation and evidence."""
+        """Oversized Crossref titles fail closed with empty/bounded title_fingerprints in real committed invocations and evidence snapshots."""
+        import uuid
+
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
         from src.agents.integrations.mcp_tool_specs import (
+            MAX_TITLE_FINGERPRINT_CHARS,
+            MAX_TITLE_FINGERPRINT_TOKENS,
             title_fingerprints_match,
             title_token_fingerprints,
         )
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.core.acquisition.search_evidence import SearchEvidenceRecorder
+        from src.core.acquisition.snapshots import FilesystemSnapshotStore
+        from src.core.acquisition.sources import SourceType
+        from src.models.db.artifact import AgentArtifact
+        from src.models.db.base import Base
+        from src.models.db.evidence import AgentEvidence
+        from src.models.db.tool_invocation import AgentToolInvocation
+        from src.repositories.capability_repository import CapabilityRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
 
         # Exact 4,889-byte / 1,000-token title that previously expanded to ~68KB of fingerprints.
         oversized_4889 = " ".join(f"w{i}" for i in range(1000))
@@ -3234,96 +3255,170 @@ class TestCitationAgentCrossrefVerification:
                 200, json={"message": {"DOI": doi_val, "title": [title_val]}}
             )
 
-        recorded_evidence: list[dict[str, Any]] = []
-
-        class _CapturingRecorder:
-            async def record_api_response(
-                self, invocation: Any, organization_id: Any, *, source_uri: str
-            ) -> str:
-                recorded_evidence.append(
-                    plain((invocation.output or {}).get("record") or {})
-                )
-                return f"ev-bounded-{len(recorded_evidence)}"
-
-            async def record_fetched(
-                self,
-                invocation: Any,
-                organization_id: Any,
-                *,
-                bibliography: Any = None,
-                search_evidence_id: Any = None,
-            ) -> dict[str, Any]:
-                return {"status": "no_text", "evidence_id": None}
-
-        audit_store = InMemoryToolAuditStore()
-        integration = MCPIntegration(
-            mcp_client=ResearchToolSet(citation=_crossref_citation_tool(handler)),
-            enable_fallback=False,
-            identity=ToolCallIdentity("run-cap", "task-cap", "att-cap", None),
-            boundary=build_tool_boundary(audit_store=audit_store),
-            source_recorder=_CapturingRecorder(),
+        org_id = uuid.UUID("00000000-0000-0000-0000-000000000988")
+        run_id = "run-cap-real"
+        task_id = "task-cap-real"
+        attempt_id = "att-cap-real"
+        grants = _issued_grants(
+            tools=(TOOL_FORMAT_CITATIONS, TOOL_RESOLVE_DOI),
+            hosts=(CROSSREF_HOST,),
+            run_id=run_id,
+            task_id=task_id,
         )
-        agent = CitationAgent(config={"mcp_integration": integration})
 
-        sources = [
-            {
-                "title": oversized_4889,
-                "authors": ["Ada"],
-                "year": 2024,
-                "doi": "10.1234/oversized-4889",
-            },
-            {
-                "title": many_tokens,
-                "authors": ["Ada"],
-                "year": 2024,
-                "doi": "10.1234/many-tokens",
-            },
-            {
-                "title": normal_title,
-                "authors": ["Ada"],
-                "year": 2024,
-                "doi": "10.1234/normal-title",
-            },
-        ]
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'oversized_crossref_evidence.db'}"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=run_id,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                )
+                cap_repo = CapabilityRepository(session)
+                for grant in grants:
+                    await cap_repo.create_grant(grant, organization_id=org_id)
+                await session.commit()
 
-        res = await agent._verify_sources_with_mcp(sources)
-        details = res["verification_details"]
+            store = FilesystemSnapshotStore(root=tmp_path / "snapshots")
+            audit_store = SessionToolAuditStore(session_factory)
+            recorder = SearchEvidenceRecorder(
+                session_factory=session_factory, store=store
+            )
+            integration = MCPIntegration(
+                mcp_client=ResearchToolSet(citation=_crossref_citation_tool(handler)),
+                enable_fallback=False,
+                identity=ToolCallIdentity(run_id, task_id, attempt_id, str(org_id)),
+                boundary=build_tool_boundary(audit_store=audit_store),
+                grants=grants,
+                evidence_recorder=recorder,
+                source_recorder=recorder,
+                snapshot_store=store,
+            )
+            agent = CitationAgent(config={"mcp_integration": integration})
 
-        # Both oversized titles fail closed even when source title matches Crossref title verbatim.
-        assert details[0]["doi_status"] == "title_mismatch"
-        assert details[0]["verified"] is False
-        assert details[1]["doi_status"] == "title_mismatch"
-        assert details[1]["verified"] is False
-        # Normal title still resolves cleanly.
-        assert details[2]["doi_status"] == "resolved"
-        assert details[2]["verified"] is True
+            sources = [
+                {
+                    "title": oversized_4889,
+                    "authors": ["Ada"],
+                    "year": 2024,
+                    "doi": "10.1234/oversized-4889",
+                },
+                {
+                    "title": many_tokens,
+                    "authors": ["Ada"],
+                    "year": 2024,
+                    "doi": "10.1234/many-tokens",
+                },
+                {
+                    "title": normal_title,
+                    "authors": ["Ada"],
+                    "year": 2024,
+                    "doi": "10.1234/normal-title",
+                },
+            ]
 
-        # Stored title_fingerprints are bounded ([]) in both durable invocations and recorded evidence.
-        assert len(recorded_evidence) == 3
-        for idx in (0, 1):
-            ev_fps = recorded_evidence[idx]["title_fingerprints"]
-            assert ev_fps == []
-            assert len(json.dumps(ev_fps)) <= 256
+            res = await agent._verify_sources_with_mcp(sources)
+            details = res["verification_details"]
 
-        resolve_invs = [
-            inv
-            for inv in audit_store.invocations
-            if inv.tool_name == TOOL_RESOLVE_DOI
-            and inv.status is ToolInvocationStatus.SUCCEEDED
-        ]
-        assert len(resolve_invs) == 3
-        for inv in resolve_invs[:2]:
-            inv_record = plain((inv.output or {}).get("record") or {})
-            inv_fps = inv_record["title_fingerprints"]
-            assert inv_fps == []
-            assert len(json.dumps(inv_fps)) <= 256
+            # Both oversized titles fail closed even when source title matches Crossref title verbatim.
+            assert details[0]["doi_status"] == "title_mismatch"
+            assert details[0]["verified"] is False
+            assert details[1]["doi_status"] == "title_mismatch"
+            assert details[1]["verified"] is False
+            # Normal title still resolves cleanly.
+            assert details[2]["doi_status"] == "resolved"
+            assert details[2]["verified"] is True
+
+            # Verify real committed evidence rows, artifact snapshots (canonical JSON), and durable invocations.
+            expected_uris = (
+                "https://doi.org/10.1234/oversized-4889",
+                "https://doi.org/10.1234/many-tokens",
+                "https://doi.org/10.1234/normal-title",
+            )
+            async with session_factory() as session:
+                ev_rows = (
+                    (
+                        await session.execute(
+                            select(AgentEvidence).where(AgentEvidence.run_id == run_id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert len(ev_rows) == 3
+                ev_by_id = {row.evidence_id: row for row in ev_rows}
+
+                inv_rows = (
+                    (
+                        await session.execute(
+                            select(AgentToolInvocation).where(
+                                AgentToolInvocation.run_id == run_id,
+                                AgentToolInvocation.tool_name == TOOL_RESOLVE_DOI,
+                                AgentToolInvocation.status
+                                == ToolInvocationStatus.SUCCEEDED.value,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert len(inv_rows) == 3
+                inv_by_id = {row.tool_invocation_id: row for row in inv_rows}
+
+                for idx, expected_uri in enumerate(expected_uris):
+                    ev_id = details[idx]["evidence_id"]
+                    assert isinstance(ev_id, str)
+                    ev = ev_by_id[ev_id]
+                    assert ev.source_type == SourceType.API_RESPONSE.value
+                    assert ev.source_uri == expected_uri
+                    assert ev.producer_kind == "system"
+                    assert ev.producer_tool_invocation_id in inv_by_id
+
+                    art = (
+                        await session.execute(
+                            select(AgentArtifact).where(
+                                AgentArtifact.artifact_id == ev.snapshot_artifact_id
+                            )
+                        )
+                    ).scalar_one()
+                    snapshot_bytes = store.get(art.storage_uri)
+                    parsed_snapshot = json.loads(snapshot_bytes.decode("utf-8"))
+                    expected_canonical = json.dumps(
+                        parsed_snapshot,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    assert snapshot_bytes == expected_canonical
+
+                    inv_record = (
+                        inv_by_id[ev.producer_tool_invocation_id].output or {}
+                    ).get("record") or {}
+                    assert inv_record == parsed_snapshot
+
+                    fps = parsed_snapshot["title_fingerprints"]
+                    if idx in (0, 1):
+                        assert fps == []
+                        assert len(json.dumps(fps)) <= 256
+                        # Ensure the committed canonical JSON snapshot did not expand into ~68KB of fingerprints.
+                        title_bytes = len(sources[idx]["title"].encode("utf-8"))
+                        assert len(snapshot_bytes) < title_bytes + 1024
+                    else:
+                        assert fps == title_token_fingerprints(normal_title)
+                        assert 0 < len(fps) <= MAX_TITLE_FINGERPRINT_TOKENS
+        finally:
+            await engine.dispose()
 
         # Direct helper bounds: oversized titles produce [], exact caps work, and oversized stored lists fail closed.
-        from src.agents.integrations.mcp_tool_specs import (
-            MAX_TITLE_FINGERPRINT_CHARS,
-            MAX_TITLE_FINGERPRINT_TOKENS,
-        )
-
         exact_tokens = " ".join(f"t{i}" for i in range(MAX_TITLE_FINGERPRINT_TOKENS))
         over_tokens = " ".join(f"t{i}" for i in range(MAX_TITLE_FINGERPRINT_TOKENS + 1))
         exact_chars = "a" * MAX_TITLE_FINGERPRINT_CHARS

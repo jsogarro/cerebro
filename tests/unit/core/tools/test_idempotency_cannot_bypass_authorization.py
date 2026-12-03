@@ -32,6 +32,7 @@ denied row neither answers a later request nor blocks one.
 Scenario ids refer to the adversarial corpus in `tests/security/adversarial/`.
 """
 
+from collections.abc import Mapping
 from typing import Any
 
 import pytest
@@ -644,7 +645,13 @@ class TestAKeyIdentifiesOneRequestsContent:
         ):
             assert "sk-abcdefgh1" not in outcome.invocation.idempotency_key
             assert "sk-abcdefgh2" not in outcome.invocation.idempotency_key
-            assert outcome.invocation.input == {"query": "doi:[REDACTED]"}
+            assert outcome.invocation.input["query"] == "doi:[REDACTED]"
+            replay_meta = outcome.invocation.input.get("$boundary_replay")
+            assert isinstance(replay_meta, Mapping)
+            tag_val = replay_meta.get("raw_input_tag")
+            assert isinstance(tag_val, str) and len(tag_val) == 64
+            assert "sk-abcdefgh1" not in str(dict(outcome.invocation.input))
+            assert "sk-abcdefgh2" not in str(dict(outcome.invocation.input))
 
     async def test_explicit_key_distinct_redacted_inputs_raise_conflict_and_same_raw_replays(
         self, boundary_dependencies: dict[str, Any]
@@ -983,3 +990,840 @@ class TestAKeyIdentifiesOneRequestsContent:
         }
         assert len(digests) == 4
         assert len(tags) == 4
+
+    async def test_derived_key_redacted_then_explicit_key_literal_redacted_conflicts_and_same_raw_replays(
+        self,
+        boundary_dependencies: dict[str, Any],
+        audit_store: RecordingAuditStore,
+    ) -> None:
+        """Derived-key redacted calls must persist scope tags so explicit-key literal-redacted replays conflict and historical tagless redacted rows fail closed."""
+        from src.core.contracts.provenance import ToolInvocation, ToolInvocationStatus
+        from src.core.contracts.trust import TrustClassification
+
+        from .conftest import NOW, ORG_ID, SCOPE, TASK_ID
+
+        runs: list[str] = []
+
+        async def counting(args: EchoInput, context: ToolCallContext) -> dict[str, str]:
+            runs.append(args.query)
+            return {"echoed": "ok"}
+
+        boundary = ToolBoundary(**boundary_dependencies)
+        boundary.register(
+            ToolSpec(
+                name="echo",
+                version="1.0.0",
+                sensitivity=SensitivityClass.READ_ONLY,
+                input_model=EchoInput,
+                output_model=EchoOutput,
+                timeout_seconds=5.0,
+                handler=counting,
+            )
+        )
+
+        # 1. Derived-key redacted invocation.
+        first = await boundary.invoke(
+            **invoke_kwargs(arguments={"query": "doi:sk-abcdefgh1"})
+        )
+        assert first.succeeded
+        recorded_key = first.invocation.idempotency_key
+        assert runs == ["doi:sk-abcdefgh1"]
+
+        # 2. Explicit key equal to recorded key with literal '[REDACTED]' must conflict.
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=recorded_key,
+                    arguments={"query": "doi:[REDACTED]"},
+                )
+            )
+
+        # 3. Explicit key equal to recorded key with distinct secret must conflict.
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=recorded_key,
+                    arguments={"query": "doi:sk-abcdefgh2"},
+                )
+            )
+
+        # 4. Explicit key equal to recorded key with same raw under a different worker_scope must conflict.
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=recorded_key,
+                    arguments={"query": "doi:sk-abcdefgh1"},
+                    worker_scope="worker-b",
+                )
+            )
+
+        # 5. Explicit key equal to recorded key with same raw input & scope replays.
+        replayed = await boundary.invoke(
+            **invoke_kwargs(
+                idempotency_key=recorded_key,
+                arguments={"query": "doi:sk-abcdefgh1"},
+            )
+        )
+        assert replayed.succeeded
+        assert (
+            replayed.invocation.tool_invocation_id
+            == first.invocation.tool_invocation_id
+        )
+        assert runs == ["doi:sk-abcdefgh1"]
+
+        # 5b. A new literal '[REDACTED]' invocation (derived and explicit) replays identically and conflicts on secret.
+        for lit_key in (None, "new-literal-redacted-key"):
+            lit_first = await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=lit_key,
+                    arguments={"query": "doi:[REDACTED]"},
+                )
+            )
+            assert lit_first.succeeded
+            lit_retry = await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=lit_first.invocation.idempotency_key,
+                    arguments={"query": "doi:[REDACTED]"},
+                )
+            )
+            assert lit_retry.succeeded
+            assert (
+                lit_retry.invocation.tool_invocation_id
+                == lit_first.invocation.tool_invocation_id
+            )
+            with pytest.raises(IdempotencyConflictError):
+                await boundary.invoke(
+                    **invoke_kwargs(
+                        idempotency_key=lit_first.invocation.idempotency_key,
+                        arguments={"query": "doi:sk-abcdefgh1"},
+                    )
+                )
+        assert runs == ["doi:sk-abcdefgh1", "doi:[REDACTED]", "doi:[REDACTED]"]
+
+        # 6. Ambiguous historical tagless rows carrying '[REDACTED]' must fail closed.
+        legacy_redacted = ToolInvocation(
+            tool_invocation_id="legacy-inv-redacted",
+            run_id=RUN_ID,
+            task_id=TASK_ID,
+            attempt_id=ATTEMPT_ID,
+            tool_name="echo",
+            tool_version="1.0.0",
+            status=ToolInvocationStatus.SUCCEEDED,
+            capability_scope=SCOPE,
+            idempotency_key="legacy-explicit-redacted-key",
+            input={"query": "doi:[REDACTED]"},
+            input_trust=TrustClassification.USER_SUPPLIED,
+            output={"echoed": "legacy"},
+            output_trust=TrustClassification.USER_SUPPLIED,
+            requested_at=NOW,
+            completed_at=NOW,
+        )
+        audit_store.stored[
+            (RUN_ID, ATTEMPT_ID, ORG_ID, legacy_redacted.idempotency_key)
+        ] = legacy_redacted
+
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=legacy_redacted.idempotency_key,
+                    arguments={"query": "doi:[REDACTED]"},
+                )
+            )
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=legacy_redacted.idempotency_key,
+                    arguments={"query": "doi:sk-abcdefgh1"},
+                )
+            )
+
+        # Historical tagless row whose key equals a derived redacted key rejects literal '[REDACTED]' and wrong secret.
+        legacy_derived_tagless = ToolInvocation(
+            tool_invocation_id="legacy-inv-derived-tagless",
+            run_id=RUN_ID,
+            task_id=TASK_ID,
+            attempt_id=ATTEMPT_ID,
+            tool_name="echo",
+            tool_version="1.0.0",
+            status=ToolInvocationStatus.SUCCEEDED,
+            capability_scope=SCOPE,
+            idempotency_key=recorded_key,
+            input={"query": "doi:[REDACTED]"},
+            input_trust=TrustClassification.USER_SUPPLIED,
+            output={"echoed": "legacy-derived"},
+            output_trust=TrustClassification.USER_SUPPLIED,
+            requested_at=NOW,
+            completed_at=NOW,
+        )
+        audit_store.stored[(RUN_ID, ATTEMPT_ID, ORG_ID, recorded_key)] = (
+            legacy_derived_tagless
+        )
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=recorded_key,
+                    arguments={"query": "doi:[REDACTED]"},
+                )
+            )
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=recorded_key,
+                    arguments={"query": "doi:sk-abcdefgh2"},
+                )
+            )
+        # Corrupted replay metadata (e.g. non-ASCII tag or wrong type) fails closed with IdempotencyConflictError.
+        for bad_idx, (bad_input, retry_args) in enumerate(
+            (
+                (
+                    {
+                        "query": "doi:[REDACTED]",
+                        "$boundary_replay": {"raw_input_tag": "clé"},
+                    },
+                    {"query": "doi:sk-abcdefgh1"},
+                ),
+                (
+                    {"query": "hello", "$boundary_replay": {"raw_input_tag": "clé"}},
+                    {"query": "hello"},
+                ),
+                (
+                    {"query": "doi:[REDACTED]", "$boundary_replay": "not-a-mapping"},
+                    {"query": "doi:sk-abcdefgh1"},
+                ),
+                (
+                    {
+                        "query": "doi:[REDACTED]",
+                        "$boundary_replay": {"unexpected": True},
+                    },
+                    {"query": "doi:sk-abcdefgh1"},
+                ),
+            )
+        ):
+            bad_key = f"corrupt-meta-{bad_idx}"
+            audit_store.stored[(RUN_ID, ATTEMPT_ID, ORG_ID, bad_key)] = ToolInvocation(
+                tool_invocation_id=f"corrupt-inv-{bad_idx}",
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                attempt_id=ATTEMPT_ID,
+                tool_name="echo",
+                tool_version="1.0.0",
+                status=ToolInvocationStatus.SUCCEEDED,
+                capability_scope=SCOPE,
+                idempotency_key=bad_key,
+                input=bad_input,
+                input_trust=TrustClassification.USER_SUPPLIED,
+                output={"echoed": "corrupt"},
+                output_trust=TrustClassification.USER_SUPPLIED,
+                requested_at=NOW,
+                completed_at=NOW,
+            )
+            with pytest.raises(IdempotencyConflictError):
+                await boundary.invoke(
+                    **invoke_kwargs(
+                        idempotency_key=bad_key,
+                        arguments=retry_args,
+                    )
+                )
+
+        # 7. Unambiguous historical plain (non-redacted) row still replays cleanly.
+        legacy_plain = ToolInvocation(
+            tool_invocation_id="legacy-inv-plain",
+            run_id=RUN_ID,
+            task_id=TASK_ID,
+            attempt_id=ATTEMPT_ID,
+            tool_name="echo",
+            tool_version="1.0.0",
+            status=ToolInvocationStatus.SUCCEEDED,
+            capability_scope=SCOPE,
+            idempotency_key="legacy-explicit-plain-key",
+            input={"query": "hello"},
+            input_trust=TrustClassification.USER_SUPPLIED,
+            output={"echoed": "legacy-plain"},
+            output_trust=TrustClassification.USER_SUPPLIED,
+            requested_at=NOW,
+            completed_at=NOW,
+        )
+        audit_store.stored[
+            (RUN_ID, ATTEMPT_ID, ORG_ID, legacy_plain.idempotency_key)
+        ] = legacy_plain
+
+        plain_replay = await boundary.invoke(
+            **invoke_kwargs(
+                idempotency_key=legacy_plain.idempotency_key,
+                arguments={"query": "hello"},
+            )
+        )
+        assert plain_replay.succeeded
+        assert plain_replay.invocation.tool_invocation_id == "legacy-inv-plain"
+        assert runs == ["doi:sk-abcdefgh1", "doi:[REDACTED]", "doi:[REDACTED]"]
+
+    async def test_derived_key_redacted_and_ambiguous_historical_rows_durable_session_store(
+        self, tmp_path: Any
+    ) -> None:
+        """Derived-key persisted tags and fail-closed historical row checks hold across SessionToolAuditStore round-trips."""
+        import asyncio
+        import uuid
+
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.core.contracts.provenance import ToolInvocation, ToolInvocationStatus
+        from src.core.contracts.trust import TrustClassification
+        from src.core.tools.audit import NullEventPublisher
+        from src.core.tools.secrets import NullSecretProvider
+        from src.models.db.base import Base
+        from src.models.db.tool_invocation import AgentToolInvocation
+        from src.repositories.capability_repository import CapabilityRepository
+        from src.repositories.tool_invocation_repository import ToolInvocationRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
+
+        from .conftest import NOW, SCOPE, TASK_ID
+
+        org_id = uuid.UUID("00000000-0000-0000-0000-000000000978")
+        grant = make_grant()
+
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'derived_redacted_durable.db'}"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                )
+                await CapabilityRepository(session).create_grant(
+                    grant, organization_id=org_id
+                )
+                await session.commit()
+
+            runs: list[str] = []
+
+            async def counting(
+                args: EchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                runs.append(args.query)
+                return {"echoed": "durable-derived-ok"}
+
+            def _make_boundary(handler: Any = counting) -> ToolBoundary:
+                b = ToolBoundary(
+                    secret_provider=NullSecretProvider(),
+                    audit_store=SessionToolAuditStore(
+                        session_factory, clock=lambda: NOW
+                    ),
+                    event_publisher=NullEventPublisher(),
+                    clock=lambda: NOW,
+                )
+                b.register(
+                    ToolSpec(
+                        name="echo",
+                        version="1.0.0",
+                        sensitivity=SensitivityClass.READ_ONLY,
+                        input_model=EchoInput,
+                        output_model=EchoOutput,
+                        timeout_seconds=5.0,
+                        handler=handler,
+                    )
+                )
+                return b
+
+            common = {
+                "run_id": RUN_ID,
+                "task_id": TASK_ID,
+                "attempt_id": ATTEMPT_ID,
+                "organization_id": str(org_id),
+                "grants": [grant],
+            }
+
+            # Derived-key redacted invocation persisted to SQLite.
+            first = await _make_boundary().invoke(
+                **invoke_kwargs(**common, arguments={"query": "doi:sk-abcdefgh1"})
+            )
+            assert first.succeeded
+            recorded_key = first.invocation.idempotency_key
+
+            # Fresh boundary + explicit key == recorded_key + same raw -> replays.
+            replayed = await _make_boundary().invoke(
+                **invoke_kwargs(
+                    **common,
+                    idempotency_key=recorded_key,
+                    arguments={"query": "doi:sk-abcdefgh1"},
+                )
+            )
+            assert replayed.succeeded
+            assert (
+                replayed.invocation.tool_invocation_id
+                == first.invocation.tool_invocation_id
+            )
+
+            # Fresh boundary + explicit key == recorded_key + literal '[REDACTED]' -> conflicts.
+            with pytest.raises(IdempotencyConflictError):
+                await _make_boundary().invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key=recorded_key,
+                        arguments={"query": "doi:[REDACTED]"},
+                    )
+                )
+
+            # Fresh boundary + explicit key == recorded_key + distinct secret -> conflicts.
+            with pytest.raises(IdempotencyConflictError):
+                await _make_boundary().invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key=recorded_key,
+                        arguments={"query": "doi:sk-abcdefgh2"},
+                    )
+                )
+
+            # In-flight derived-key redacted invocation also conflicts on explicit-key literal '[REDACTED]'.
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def blocking(
+                args: EchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                runs.append(args.query)
+                started.set()
+                await release.wait()
+                return {"echoed": "pending-derived-ok"}
+
+            pending_task = asyncio.create_task(
+                _make_boundary(blocking).invoke(
+                    **invoke_kwargs(
+                        **common,
+                        worker_scope="w-pending",
+                        arguments={"query": "doi:sk-abcdefgh1"},
+                    )
+                )
+            )
+            await started.wait()
+            try:
+                async with session_factory() as session:
+                    pending_rows = (
+                        (
+                            await session.execute(
+                                select(AgentToolInvocation).where(
+                                    AgentToolInvocation.status == "requested"
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    assert len(pending_rows) == 1
+                    pending_key = pending_rows[0].idempotency_key
+
+                same_pending = await _make_boundary().invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key=pending_key,
+                        worker_scope="w-pending",
+                        arguments={"query": "doi:sk-abcdefgh1"},
+                    )
+                )
+                assert same_pending.status is ToolOutcomeStatus.IN_PROGRESS
+
+                with pytest.raises(IdempotencyConflictError):
+                    await _make_boundary().invoke(
+                        **invoke_kwargs(
+                            **common,
+                            idempotency_key=pending_key,
+                            worker_scope="w-pending",
+                            arguments={"query": "doi:[REDACTED]"},
+                        )
+                    )
+            finally:
+                release.set()
+            pending_done = await pending_task
+            assert pending_done.succeeded
+
+            # Seed an ambiguous historical tagless row directly into SQLite (no replay metadata).
+            from src.core.contracts.capabilities import decide_capability
+            from src.core.contracts.redaction import boundary_digest
+
+            hist_inv = ToolInvocation(
+                tool_invocation_id="hist-durable-redacted",
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                attempt_id=ATTEMPT_ID,
+                tool_name="echo",
+                tool_version="1.0.0",
+                status=ToolInvocationStatus.SUCCEEDED,
+                capability_scope=SCOPE,
+                idempotency_key="hist-durable-key",
+                input={"query": "doi:[REDACTED]"},
+                input_trust=TrustClassification.USER_SUPPLIED,
+                output={"echoed": "historical"},
+                output_trust=TrustClassification.USER_SUPPLIED,
+                requested_at=NOW,
+                completed_at=NOW,
+            )
+            from src.core.contracts.capabilities import CapabilityRequest
+
+            hist_decision = decide_capability(
+                request=CapabilityRequest(
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                    tool_name="echo",
+                    tool_version="1.0.0",
+                    capability_scope=SCOPE,
+                    sensitivity=SensitivityClass.READ_ONLY,
+                    input_trust=TrustClassification.USER_SUPPLIED,
+                    input_sha256=boundary_digest({"query": "doi:[REDACTED]"}),
+                    requested_at=NOW,
+                ),
+                grants=[grant],
+                now=NOW,
+            )
+            async with session_factory() as session:
+                await ToolInvocationRepository(session).create_tool_invocation(
+                    hist_inv,
+                    organization_id=org_id,
+                    capability_decision=hist_decision,
+                )
+                await session.commit()
+
+            with pytest.raises(IdempotencyConflictError):
+                await _make_boundary().invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key="hist-durable-key",
+                        arguments={"query": "doi:[REDACTED]"},
+                    )
+                )
+            with pytest.raises(IdempotencyConflictError):
+                await _make_boundary().invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key="hist-durable-key",
+                        arguments={"query": "doi:sk-abcdefgh1"},
+                    )
+                )
+
+            # Control: unambiguous historical plain (unredacted) row in SQLite still replays.
+            hist_plain = ToolInvocation(
+                tool_invocation_id="hist-durable-plain",
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                attempt_id=ATTEMPT_ID,
+                tool_name="echo",
+                tool_version="1.0.0",
+                status=ToolInvocationStatus.SUCCEEDED,
+                capability_scope=SCOPE,
+                idempotency_key="hist-durable-plain-key",
+                input={"query": "plain-historical"},
+                input_trust=TrustClassification.USER_SUPPLIED,
+                output={"echoed": "historical-plain"},
+                output_trust=TrustClassification.USER_SUPPLIED,
+                requested_at=NOW,
+                completed_at=NOW,
+            )
+            hist_plain_decision = decide_capability(
+                request=CapabilityRequest(
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                    tool_name="echo",
+                    tool_version="1.0.0",
+                    capability_scope=SCOPE,
+                    sensitivity=SensitivityClass.READ_ONLY,
+                    input_trust=TrustClassification.USER_SUPPLIED,
+                    input_sha256=boundary_digest({"query": "plain-historical"}),
+                    requested_at=NOW,
+                ),
+                grants=[grant],
+                now=NOW,
+            )
+            async with session_factory() as session:
+                await ToolInvocationRepository(session).create_tool_invocation(
+                    hist_plain,
+                    organization_id=org_id,
+                    capability_decision=hist_plain_decision,
+                )
+                await session.commit()
+
+            plain_replayed = await _make_boundary().invoke(
+                **invoke_kwargs(
+                    **common,
+                    idempotency_key="hist-durable-plain-key",
+                    arguments={"query": "plain-historical"},
+                )
+            )
+            assert plain_replayed.succeeded
+            assert plain_replayed.invocation.tool_invocation_id == "hist-durable-plain"
+            assert runs == ["doi:sk-abcdefgh1", "doi:sk-abcdefgh1"]
+        finally:
+            await engine.dispose()
+
+    async def test_caller_field_named_raw_input_tag_and_replay_meta_key_never_collide_on_retry(
+        self, boundary_dependencies: dict[str, Any]
+    ) -> None:
+        """Caller fields named '$raw_input_tag' or internal metadata keys must not collide with replay metadata."""
+        runs: list[str] = []
+
+        async def counting(args: EchoInput, context: ToolCallContext) -> dict[str, str]:
+            runs.append(args.query)
+            return {"echoed": "ok"}
+
+        boundary = ToolBoundary(**boundary_dependencies)
+        boundary.register(
+            ToolSpec(
+                name="echo",
+                version="1.0.0",
+                sensitivity=SensitivityClass.READ_ONLY,
+                input_model=EchoInput,
+                output_model=EchoOutput,
+                timeout_seconds=5.0,
+                handler=counting,
+            )
+        )
+
+        # 1. Malformed request carrying caller field '$raw_input_tag' retries identically (derived & explicit).
+        for explicit in (None, "malformed-raw-tag-key"):
+            first_bad = await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=explicit,
+                    arguments={"$raw_input_tag": "caller-supplied-value"},
+                )
+            )
+            assert first_bad.status is ToolOutcomeStatus.INVALID_INPUT
+            retry_bad = await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=explicit,
+                    arguments={"$raw_input_tag": "caller-supplied-value"},
+                )
+            )
+            assert retry_bad.status is ToolOutcomeStatus.INVALID_INPUT
+            assert (
+                retry_bad.invocation.tool_invocation_id
+                == first_bad.invocation.tool_invocation_id
+            )
+
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key="malformed-raw-tag-key",
+                    arguments={"$raw_input_tag": "different-caller-value"},
+                )
+            )
+
+        # 2. Malformed request with a secret inside '$raw_input_tag' replays identical and conflicts on distinct secret/literal.
+        bad_secret = await boundary.invoke(
+            **invoke_kwargs(
+                idempotency_key="malformed-secret-tag-key",
+                arguments={"$raw_input_tag": "doi:sk-abcdefgh1"},
+            )
+        )
+        assert bad_secret.status is ToolOutcomeStatus.INVALID_INPUT
+        bad_secret_retry = await boundary.invoke(
+            **invoke_kwargs(
+                idempotency_key="malformed-secret-tag-key",
+                arguments={"$raw_input_tag": "doi:sk-abcdefgh1"},
+            )
+        )
+        assert (
+            bad_secret_retry.invocation.tool_invocation_id
+            == bad_secret.invocation.tool_invocation_id
+        )
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key="malformed-secret-tag-key",
+                    arguments={"$raw_input_tag": "doi:sk-abcdefgh2"},
+                )
+            )
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key="malformed-secret-tag-key",
+                    arguments={"$raw_input_tag": "doi:[REDACTED]"},
+                )
+            )
+
+        # 3. Caller attempting to spoof internal '$boundary_replay' metadata key still retries identically and cannot spoof tags.
+        for key_name, payload in (
+            ("spoof-scalar", {"$boundary_replay": "caller-scalar"}),
+            (
+                "spoof-dict",
+                {"$boundary_replay": {"raw_input_tag": "0" * 64, "caller_value": 1}},
+            ),
+            (
+                "spoof-with-secret",
+                {
+                    "$boundary_replay": {"raw_input_tag": "0" * 64},
+                    "extra": "doi:sk-abcdefgh1",
+                },
+            ),
+        ):
+            first_spoof = await boundary.invoke(
+                **invoke_kwargs(idempotency_key=key_name, arguments=payload)
+            )
+            assert first_spoof.status is ToolOutcomeStatus.INVALID_INPUT
+            retry_spoof = await boundary.invoke(
+                **invoke_kwargs(idempotency_key=key_name, arguments=payload)
+            )
+            assert (
+                retry_spoof.invocation.tool_invocation_id
+                == first_spoof.invocation.tool_invocation_id
+            )
+            with pytest.raises(IdempotencyConflictError):
+                await boundary.invoke(
+                    **invoke_kwargs(
+                        idempotency_key=key_name,
+                        arguments={"$boundary_replay": "other"},
+                    )
+                )
+
+        # Spoofed metadata with a secret still conflicts against a different secret and against literal '[REDACTED]'.
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key="spoof-with-secret",
+                    arguments={
+                        "$boundary_replay": {"raw_input_tag": "0" * 64},
+                        "extra": "doi:sk-abcdefgh2",
+                    },
+                )
+            )
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key="spoof-with-secret",
+                    arguments={
+                        "$boundary_replay": {"raw_input_tag": "0" * 64},
+                        "extra": "doi:[REDACTED]",
+                    },
+                )
+            )
+        assert runs == []
+
+    async def test_unicode_explicit_idempotency_key_raises_conflict_never_type_error(
+        self,
+        boundary_dependencies: dict[str, Any],
+        audit_store: RecordingAuditStore,
+    ) -> None:
+        """Non-ASCII explicit idempotency keys must raise IdempotencyConflictError on true conflict, never TypeError."""
+        from src.core.contracts.provenance import ToolInvocation, ToolInvocationStatus
+        from src.core.contracts.trust import TrustClassification
+
+        from .conftest import NOW, ORG_ID, SCOPE, TASK_ID
+
+        runs: list[str] = []
+
+        async def counting(args: EchoInput, context: ToolCallContext) -> dict[str, str]:
+            runs.append(args.query)
+            return {"echoed": "ok"}
+
+        boundary = ToolBoundary(**boundary_dependencies)
+        boundary.register(
+            ToolSpec(
+                name="echo",
+                version="1.0.0",
+                sensitivity=SensitivityClass.READ_ONLY,
+                input_model=EchoInput,
+                output_model=EchoOutput,
+                timeout_seconds=5.0,
+                handler=counting,
+            )
+        )
+
+        # 1. Literal '[REDACTED]' first under Unicode key, then redacted secret -> IdempotencyConflictError (never TypeError).
+        for unicode_key in ("clé", "clé-🔑"):
+            lit = await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=unicode_key,
+                    arguments={"query": "doi:[REDACTED]"},
+                )
+            )
+            assert lit.succeeded
+            with pytest.raises(IdempotencyConflictError):
+                await boundary.invoke(
+                    **invoke_kwargs(
+                        idempotency_key=unicode_key,
+                        arguments={"query": "doi:sk-abcdefgh1"},
+                    )
+                )
+
+        # 2. Redacted secret first under Unicode key -> replays same raw, conflicts on different secret or literal.
+        red_first = await boundary.invoke(
+            **invoke_kwargs(
+                idempotency_key="clé-redacted",
+                arguments={"query": "doi:sk-abcdefgh1"},
+            )
+        )
+        assert red_first.succeeded
+        red_replay = await boundary.invoke(
+            **invoke_kwargs(
+                idempotency_key="clé-redacted",
+                arguments={"query": "doi:sk-abcdefgh1"},
+            )
+        )
+        assert (
+            red_replay.invocation.tool_invocation_id
+            == red_first.invocation.tool_invocation_id
+        )
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key="clé-redacted",
+                    arguments={"query": "doi:sk-abcdefgh2"},
+                )
+            )
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key="clé-redacted",
+                    arguments={"query": "doi:[REDACTED]"},
+                )
+            )
+
+        # 3. Historical tagless row under Unicode key -> redacted secret raises IdempotencyConflictError (never TypeError).
+        legacy_unicode = ToolInvocation(
+            tool_invocation_id="legacy-unicode-inv",
+            run_id=RUN_ID,
+            task_id=TASK_ID,
+            attempt_id=ATTEMPT_ID,
+            tool_name="echo",
+            tool_version="1.0.0",
+            status=ToolInvocationStatus.SUCCEEDED,
+            capability_scope=SCOPE,
+            idempotency_key="clé-héritée",
+            input={"query": "doi:[REDACTED]"},
+            input_trust=TrustClassification.USER_SUPPLIED,
+            output={"echoed": "legacy"},
+            output_trust=TrustClassification.USER_SUPPLIED,
+            requested_at=NOW,
+            completed_at=NOW,
+        )
+        audit_store.stored[
+            (RUN_ID, ATTEMPT_ID, ORG_ID, legacy_unicode.idempotency_key)
+        ] = legacy_unicode
+
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key="clé-héritée",
+                    arguments={"query": "doi:sk-abcdefgh1"},
+                )
+            )
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key="clé-héritée",
+                    arguments={"query": "doi:[REDACTED]"},
+                )
+            )

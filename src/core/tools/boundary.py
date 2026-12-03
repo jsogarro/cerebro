@@ -88,7 +88,12 @@ from src.core.contracts.provenance import (
     ToolInvocation,
     ToolInvocationStatus,
 )
-from src.core.contracts.redaction import SecretRef, boundary_digest, redact
+from src.core.contracts.redaction import (
+    REDACTION_MARKER,
+    SecretRef,
+    boundary_digest,
+    redact,
+)
 from src.core.contracts.trust import TrustClassification, propagate_trust
 from src.core.otel import traced_tool_invocation
 
@@ -436,11 +441,9 @@ class ToolBoundary:
             input_sha256=prepared.input_sha256,
             raw_input_digest=prepared.raw_input_digest,
         )
-        has_explicit_key = bool(idempotency_key)
         effective_key = idempotency_key or derived_key
         recorded_input = _persisted_input(
             prepared.redacted_input,
-            explicit_key=has_explicit_key,
             raw_input_tag=raw_input_tag,
         )
 
@@ -553,7 +556,6 @@ class ToolBoundary:
                 derived_idempotency_key=grant_derived_key,
                 redacted_input=_persisted_input(
                     prepared.redacted_input,
-                    explicit_key=has_explicit_key,
                     raw_input_tag=grant_raw_tag,
                 ),
             )
@@ -1182,6 +1184,17 @@ class ToolBoundary:
             raw_payload = _json_ready(validated)
             redacted = _redact_object(raw_payload, secret_values)
             _ensure_representable(redacted)
+            if _REPLAY_METADATA_KEY in redacted:
+                _ensure_representable(
+                    {
+                        **redacted,
+                        _REPLAY_METADATA_KEY: {
+                            _REPLAY_METADATA_CALLER_FIELD: redacted[
+                                _REPLAY_METADATA_KEY
+                            ]
+                        },
+                    }
+                )
             digest = boundary_digest(redacted)
             raw_input_digest = _raw_input_digest_if_redacted(raw_payload, redacted)
         except (
@@ -1230,6 +1243,17 @@ class ToolBoundary:
             raw_payload = _json_ready(dict(arguments))
             redacted = _redact_object(raw_payload, secret_values)
             _ensure_representable(redacted)
+            if _REPLAY_METADATA_KEY in redacted:
+                _ensure_representable(
+                    {
+                        **redacted,
+                        _REPLAY_METADATA_KEY: {
+                            _REPLAY_METADATA_CALLER_FIELD: redacted[
+                                _REPLAY_METADATA_KEY
+                            ]
+                        },
+                    }
+                )
             digest = boundary_digest(redacted)
             raw_input_digest = _raw_input_digest_if_redacted(raw_payload, redacted)
         except (ValidationError, RecursionError, TypeError, ValueError):
@@ -1562,12 +1586,14 @@ class ToolBoundary:
                 f"capability_scope {recorded.capability_scope!r} != "
                 f"{capability_scope!r}"
             )
-        recorded_input, recorded_tag = _split_persisted_input(recorded.input)
-        if boundary_digest(recorded_input) != input_sha256:
+        decoded = _split_persisted_input(recorded.input)
+        if decoded.malformed_metadata:
+            mismatches.append("recorded replay metadata is malformed")
+        elif boundary_digest(decoded.caller_input) != input_sha256:
             mismatches.append("input differs from the recorded request")
         elif not _raw_input_tag_matches(
             recorded,
-            recorded_tag=recorded_tag,
+            decoded=decoded,
             raw_input_tag=raw_input_tag,
             derived_idempotency_key=derived_idempotency_key,
         ):
@@ -1750,7 +1776,10 @@ def _redact_text(value: str | None, secret_values: frozenset[str]) -> str | None
     return cast(str, redact(value, known_secret_values=secret_values))
 
 
-_REDACTED_INPUT_TAG_KEY: Final[str] = "$raw_input_tag"
+_REPLAY_METADATA_KEY: Final[str] = "$boundary_replay"
+_REPLAY_METADATA_TAG_FIELD: Final[str] = "raw_input_tag"
+_REPLAY_METADATA_CALLER_FIELD: Final[str] = "caller_value"
+_HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdef")
 _FALLBACK_IDEMPOTENCY_HMAC_KEY: Final[bytes] = secrets.token_bytes(32)
 
 
@@ -1813,40 +1842,133 @@ def _build_raw_input_tag(
     return _scoped_raw_input_tag({**scope, "raw_input_digest": raw_input_digest})
 
 
+@final
+@dataclass(frozen=True, slots=True)
+class _DecodedPersistedInput:
+    """Caller-visible redacted input separated from boundary replay metadata."""
+
+    caller_input: Mapping[str, JsonValue]
+    raw_input_tag: str | None
+    has_replay_metadata: bool
+    malformed_metadata: bool = False
+
+
+def _constant_time_equals(left: str, right: str) -> bool:
+    return hmac.compare_digest(
+        left.encode("utf-8", "surrogatepass"),
+        right.encode("utf-8", "surrogatepass"),
+    )
+
+
+def _is_valid_tag_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in _HEX_CHARS for ch in value)
+    )
+
+
+def _contains_redaction_marker(value: Any) -> bool:
+    if isinstance(value, str):
+        return REDACTION_MARKER in value
+    if isinstance(value, Mapping):
+        return any(
+            _contains_redaction_marker(key) or _contains_redaction_marker(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, list | tuple):
+        return any(_contains_redaction_marker(item) for item in value)
+    return False
+
+
 def _persisted_input(
     redacted_input: Mapping[str, JsonValue],
     *,
-    explicit_key: bool,
     raw_input_tag: str | None,
 ) -> Mapping[str, JsonValue]:
-    if explicit_key and raw_input_tag is not None:
-        return {**redacted_input, _REDACTED_INPUT_TAG_KEY: raw_input_tag}
-    return redacted_input
+    has_caller_collision = _REPLAY_METADATA_KEY in redacted_input
+    needs_tag_metadata = raw_input_tag is not None or _contains_redaction_marker(
+        redacted_input
+    )
+    if not has_caller_collision and not needs_tag_metadata:
+        return redacted_input
+    meta: dict[str, JsonValue] = {}
+    if needs_tag_metadata:
+        meta[_REPLAY_METADATA_TAG_FIELD] = raw_input_tag
+    if has_caller_collision:
+        meta[_REPLAY_METADATA_CALLER_FIELD] = redacted_input[_REPLAY_METADATA_KEY]
+    return {**redacted_input, _REPLAY_METADATA_KEY: meta}
 
 
 def _split_persisted_input(
     recorded_input: Mapping[str, JsonValue],
-) -> tuple[Mapping[str, JsonValue], str | None]:
-    if _REDACTED_INPUT_TAG_KEY not in recorded_input:
-        return recorded_input, None
-    tag_value = recorded_input[_REDACTED_INPUT_TAG_KEY]
-    recorded_tag = tag_value if isinstance(tag_value, str) else ""
-    stripped = {k: v for k, v in recorded_input.items() if k != _REDACTED_INPUT_TAG_KEY}
-    return stripped, recorded_tag
+) -> _DecodedPersistedInput:
+    if _REPLAY_METADATA_KEY not in recorded_input:
+        return _DecodedPersistedInput(
+            caller_input=recorded_input,
+            raw_input_tag=None,
+            has_replay_metadata=False,
+        )
+    meta = recorded_input[_REPLAY_METADATA_KEY]
+    allowed_keys = {_REPLAY_METADATA_TAG_FIELD, _REPLAY_METADATA_CALLER_FIELD}
+    if not isinstance(meta, Mapping) or not meta or not set(meta) <= allowed_keys:
+        return _DecodedPersistedInput(
+            caller_input=recorded_input,
+            raw_input_tag=None,
+            has_replay_metadata=False,
+            malformed_metadata=True,
+        )
+    stripped: dict[str, JsonValue] = {
+        k: v for k, v in recorded_input.items() if k != _REPLAY_METADATA_KEY
+    }
+    if _REPLAY_METADATA_CALLER_FIELD in meta:
+        stripped[_REPLAY_METADATA_KEY] = meta[_REPLAY_METADATA_CALLER_FIELD]
+    if _REPLAY_METADATA_TAG_FIELD not in meta:
+        return _DecodedPersistedInput(
+            caller_input=stripped,
+            raw_input_tag=None,
+            has_replay_metadata=False,
+        )
+    tag_value = meta[_REPLAY_METADATA_TAG_FIELD]
+    if tag_value is None:
+        return _DecodedPersistedInput(
+            caller_input=stripped,
+            raw_input_tag=None,
+            has_replay_metadata=True,
+        )
+    if _is_valid_tag_hex(tag_value):
+        return _DecodedPersistedInput(
+            caller_input=stripped,
+            raw_input_tag=cast(str, tag_value),
+            has_replay_metadata=True,
+        )
+    return _DecodedPersistedInput(
+        caller_input=stripped,
+        raw_input_tag=None,
+        has_replay_metadata=False,
+        malformed_metadata=True,
+    )
 
 
 def _raw_input_tag_matches(
     recorded: ToolInvocation,
     *,
-    recorded_tag: str | None,
+    decoded: _DecodedPersistedInput,
     raw_input_tag: str | None,
     derived_idempotency_key: str | None,
 ) -> bool:
+    if decoded.malformed_metadata:
+        return False
+    if decoded.has_replay_metadata:
+        if raw_input_tag is None:
+            return decoded.raw_input_tag is None
+        return decoded.raw_input_tag is not None and _constant_time_equals(
+            decoded.raw_input_tag, raw_input_tag
+        )
+    # Fail closed on ambiguous historical rows that contain '[REDACTED]' without replay metadata.
     if raw_input_tag is None:
-        return recorded_tag is None
-    if recorded_tag is not None:
-        return hmac.compare_digest(recorded_tag, raw_input_tag)
-    return derived_idempotency_key is not None and hmac.compare_digest(
+        return not _contains_redaction_marker(decoded.caller_input)
+    return derived_idempotency_key is not None and _constant_time_equals(
         recorded.idempotency_key, derived_idempotency_key
     )
 
