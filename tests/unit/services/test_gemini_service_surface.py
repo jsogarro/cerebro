@@ -6,6 +6,8 @@ import dataclasses
 import importlib
 import importlib.util
 import inspect
+import os
+from collections.abc import Iterator, Mapping, MutableMapping
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -40,6 +42,36 @@ DELETED_CONFIG_FIELDS = frozenset(
     }
 )
 
+DELETED_CACHE_ENV_VARS = frozenset(
+    {
+        "GEMINI_CACHE_ENABLED",
+        "GEMINI_CACHE_TTL",
+    }
+)
+
+
+class _TrackingEnv(MutableMapping[str, str]):
+    def __init__(self, initial: Mapping[str, str]) -> None:
+        self._data = dict(initial)
+        self.accessed_keys: set[str] = set()
+
+    def __getitem__(self, key: str) -> str:
+        self.accessed_keys.add(key)
+        return self._data[key]
+
+    def __setitem__(self, key: str, value: str) -> None:
+        self._data[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        del self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+
 DELETED_MODULES = (
     "src.services.prompts.research_prompts",
     "src.services.prompts.validation_prompts",
@@ -50,14 +82,12 @@ DELETED_MODULES = (
 
 
 def test_gemini_service_public_methods_are_pinned() -> None:
-    public_methods = {
+    public_callables = {
         name
-        for name, member in inspect.getmembers(
-            GeminiService, predicate=inspect.isfunction
-        )
+        for name, _ in inspect.getmembers(GeminiService, predicate=callable)
         if not name.startswith("_")
     }
-    assert public_methods == EXPECTED_PUBLIC_METHODS
+    assert public_callables == EXPECTED_PUBLIC_METHODS
 
     present_deleted_privates = {
         name for name in DELETED_PRIVATE_HELPERS if hasattr(GeminiService, name)
@@ -76,18 +106,37 @@ def test_gemini_service_constructor_has_no_cache_client() -> None:
     assert not hasattr(service, "_cache_enabled")
 
 
-def test_gemini_config_omits_deleted_retry_and_cache_fields(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_gemini_config_omits_deleted_retry_and_cache_fields() -> None:
     field_names = {f.name for f in dataclasses.fields(GeminiConfig)}
     assert field_names.isdisjoint(DELETED_CONFIG_FIELDS)
 
-    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setenv("GEMINI_CACHE_ENABLED", "invalid")
-    monkeypatch.setenv("GEMINI_CACHE_TTL", "not-an-int")
 
-    cfg = GeminiConfig.from_env()
+@pytest.mark.parametrize(
+    ("cache_enabled", "cache_ttl"),
+    [
+        ("false", "3600"),
+        ("invalid", "not-an-int"),
+    ],
+)
+def test_gemini_config_from_env_does_not_read_deleted_cache_vars(
+    cache_enabled: str,
+    cache_ttl: str,
+) -> None:
+    tracked_env = _TrackingEnv(
+        {
+            "CEREBRO_DISABLE_DOTENV": "true",
+            "GEMINI_API_KEY": "test-key",
+            "GEMINI_CACHE_ENABLED": cache_enabled,
+            "GEMINI_CACHE_TTL": cache_ttl,
+        }
+    )
+
+    with patch.object(os, "environ", tracked_env):
+        cfg = GeminiConfig.from_env()
+
     assert cfg.api_key == "test-key"
+    assert "GEMINI_API_KEY" in tracked_env.accessed_keys
+    assert tracked_env.accessed_keys.isdisjoint(DELETED_CACHE_ENV_VARS)
 
 
 @pytest.mark.parametrize("module_name", DELETED_MODULES)
