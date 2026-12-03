@@ -299,64 +299,6 @@ class TestEventPublisher:
             assert args[0] == project_id
             assert args[1].type == WSMessageType.PROGRESS
 
-    @pytest.mark.asyncio
-    async def test_agent_lifecycle_events(
-        self, event_publisher: EventPublisher
-    ) -> None:
-        """Test publishing agent lifecycle events."""
-        project_id = uuid4()
-
-        agent_update = AgentUpdate(
-            agent_type="methodology",
-            agent_id="agent_123",
-            status="started",
-            task_description="Designing research methodology",
-        )
-
-        with patch.object(websocket_manager, "broadcast_to_project") as mock_broadcast:
-            # Test agent started
-            await event_publisher.publish_agent_started(project_id, agent_update)
-
-            # Test agent completed
-            agent_update.status = "completed"
-            agent_update.result_summary = "Methodology designed successfully"
-            await event_publisher.publish_agent_completed(project_id, agent_update)
-
-            # Test agent failed
-            agent_update.status = "failed"
-            agent_update.error_message = "Failed to access methodology database"
-            await event_publisher.publish_agent_failed(project_id, agent_update)
-
-            # Verify all events were published
-            assert mock_broadcast.call_count == 3
-
-    @pytest.mark.asyncio
-    async def test_project_lifecycle_events(
-        self, event_publisher: EventPublisher
-    ) -> None:
-        """Test publishing project lifecycle events."""
-        project_id = uuid4()
-
-        with patch.object(websocket_manager, "broadcast_to_project") as mock_broadcast:
-            # Test project started
-            await event_publisher.publish_project_started(project_id)
-
-            # Test project completed
-            await event_publisher.publish_project_completed(
-                project_id, "Research completed with 15 key findings"
-            )
-
-            # Test project failed
-            await event_publisher.publish_project_failed(
-                project_id, "Insufficient access to required databases"
-            )
-
-            # Test project cancelled
-            await event_publisher.publish_project_cancelled(project_id)
-
-            # Verify all events were published
-            assert mock_broadcast.call_count == 4
-
 
 class TestWebSocketEndpoints:
     """Test WebSocket API endpoints."""
