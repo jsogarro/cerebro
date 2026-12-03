@@ -773,3 +773,323 @@ async def test_a_non_durable_identity_is_refused_by_the_durable_store(
     async with session_factory() as session:
         assert list((await session.scalars(select(AgentToolInvocation))).all()) == []
         assert list((await session.scalars(select(AgentRunEvent))).all()) == []
+
+
+@pytest.mark.asyncio
+async def test_replay_scope_tag_enforces_worker_scope_digest_agreement_and_legacy_fail_closed(
+    store: SessionToolAuditStore,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Real PostgreSQL coverage of replay_scope_tag, input_sha256 agreement, worker_scope binding, legacy redacted fail-closed, and verbatim historical $boundary_replay."""
+    from src.core.contracts.capabilities import CapabilityRequest, decide_capability
+    from src.core.contracts.redaction import boundary_digest
+    from src.core.tools.errors import IdempotencyConflictError
+    from src.repositories.tool_invocation_repository import ToolInvocationRepository
+
+    runs: list[str] = []
+
+    async def counting_search(
+        args: SearchInput, context: ToolCallContext
+    ) -> dict[str, Any]:
+        runs.append(args.query)
+        return {"hits": 1}
+
+    boundary = _boundary(store, handler=counting_search)
+
+    # 1. Redacted & plain calls: row.input_sha256, request event input_sha256, and request_fingerprint agree.
+    for key, raw_query, expected_query in (
+        ("pg-redacted", "doi:sk-abcdefgh1", "doi:[REDACTED]"),
+        ("pg-plain", "plain-pg", "plain-pg"),
+        ("pg-literal", "doi:[REDACTED]", "doi:[REDACTED]"),
+    ):
+        outcome = await boundary.invoke(
+            **_call_kwargs(
+                grants=_grants(),
+                idempotency_key=key,
+                worker_scope="plan-pg:worker-a",
+                arguments={"query": raw_query},
+            )
+        )
+        assert outcome.succeeded
+        expected_input = {"query": expected_query}
+        expected_sha = boundary_digest(expected_input)
+        expected_fp = CapabilityRequest(
+            run_id=RUN_ID,
+            task_id=TASK_ID,
+            attempt_id=ATTEMPT_ID,
+            tool_name=TOOL,
+            tool_version=VERSION,
+            capability_scope=SCOPE,
+            sensitivity=SensitivityClass.READ_ONLY,
+            input_trust=TrustClassification.USER_SUPPLIED,
+            input_sha256=expected_sha,
+            requested_at=NOW,
+        ).fingerprint()
+
+        async with session_factory() as session:
+            row = (
+                await session.execute(
+                    select(AgentToolInvocation).where(
+                        AgentToolInvocation.tool_invocation_id
+                        == outcome.invocation.tool_invocation_id
+                    )
+                )
+            ).scalar_one()
+            req_event = (
+                await session.execute(
+                    select(AgentRunEvent).where(
+                        AgentRunEvent.aggregate_id
+                        == outcome.invocation.tool_invocation_id,
+                        AgentRunEvent.event_type == EVENT_REQUESTED,
+                    )
+                )
+            ).scalar_one()
+
+        assert row.input == expected_input
+        assert row.input_sha256 == expected_sha
+        assert row.request_fingerprint == expected_fp
+        assert req_event.payload["input_sha256"] == row.input_sha256
+        assert row.replay_scope_tag is not None
+        assert row.replay_scope_tag.startswith("v1:")
+
+        # Another worker_scope cannot replay plain, literal, or redacted keys.
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **_call_kwargs(
+                    grants=_grants(),
+                    idempotency_key=key,
+                    worker_scope="plan-pg:worker-b",
+                    arguments={"query": raw_query},
+                )
+            )
+
+    # 2. Legacy origin/main derived-key redacted completed and REQUESTED rows fail closed with zero dispatch.
+    legacy_input = {"query": "doi:[REDACTED]"}
+    for inv_id, status, ws in (
+        ("pg-legacy-done", ToolInvocationStatus.SUCCEEDED, "w-legacy-done"),
+        ("pg-legacy-req", ToolInvocationStatus.REQUESTED, "w-legacy-req"),
+    ):
+        legacy_key = boundary_digest(
+            {
+                "worker_scope": ws,
+                "tool_name": TOOL,
+                "tool_version": VERSION,
+                "run_id": RUN_ID,
+                "task_id": TASK_ID,
+                "attempt_id": ATTEMPT_ID,
+                "capability_scope": SCOPE,
+                "input_sha256": boundary_digest(legacy_input),
+            }
+        )
+        legacy_dec = decide_capability(
+            request=CapabilityRequest(
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                attempt_id=ATTEMPT_ID,
+                tool_name=TOOL,
+                tool_version=VERSION,
+                capability_scope=SCOPE,
+                sensitivity=SensitivityClass.READ_ONLY,
+                input_trust=TrustClassification.USER_SUPPLIED,
+                input_sha256=boundary_digest(legacy_input),
+                requested_at=NOW,
+            ),
+            grants=_grants(),
+            now=NOW,
+        )
+        inv = ToolInvocation(
+            tool_invocation_id=inv_id,
+            run_id=RUN_ID,
+            task_id=TASK_ID,
+            attempt_id=ATTEMPT_ID,
+            tool_name=TOOL,
+            tool_version=VERSION,
+            status=status,
+            capability_scope=SCOPE,
+            idempotency_key=legacy_key,
+            input=legacy_input,
+            input_trust=TrustClassification.USER_SUPPLIED,
+            output={"hits": 1} if status is ToolInvocationStatus.SUCCEEDED else None,
+            output_trust=(
+                TrustClassification.USER_SUPPLIED
+                if status is ToolInvocationStatus.SUCCEEDED
+                else None
+            ),
+            requested_at=NOW,
+            completed_at=NOW if status is ToolInvocationStatus.SUCCEEDED else None,
+            lease_owner_id="legacy-owner"
+            if status is ToolInvocationStatus.REQUESTED
+            else None,
+            lease_expires_at=(
+                NOW + timedelta(seconds=60)
+                if status is ToolInvocationStatus.REQUESTED
+                else None
+            ),
+        )
+        async with session_factory() as session:
+            await ToolInvocationRepository(session).create_tool_invocation(
+                inv, organization_id=ORG_ID, capability_decision=legacy_dec
+            )
+            await session.commit()
+
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **_call_kwargs(
+                    grants=_grants(),
+                    worker_scope=ws,
+                    arguments={"query": "doi:sk-abcdefgh1"},
+                )
+            )
+
+    # 3. Historical caller field '$boundary_replay' replays verbatim as INVALID_INPUT.
+    hist_br_payload: dict[str, Any] = {"$boundary_replay": "legacy-caller-val"}
+    hist_br_dec = decide_capability(
+        request=CapabilityRequest(
+            run_id=RUN_ID,
+            task_id=TASK_ID,
+            attempt_id=ATTEMPT_ID,
+            tool_name=TOOL,
+            tool_version=VERSION,
+            capability_scope=SCOPE,
+            sensitivity=SensitivityClass.READ_ONLY,
+            input_trust=TrustClassification.USER_SUPPLIED,
+            input_sha256=boundary_digest(hist_br_payload),
+            requested_at=NOW,
+        ),
+        grants=_grants(),
+        now=NOW,
+    )
+    async with session_factory() as session:
+        await ToolInvocationRepository(session).create_tool_invocation(
+            ToolInvocation(
+                tool_invocation_id="pg-hist-br-inv",
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                attempt_id=ATTEMPT_ID,
+                tool_name=TOOL,
+                tool_version=VERSION,
+                status=ToolInvocationStatus.FAILED,
+                capability_scope=SCOPE,
+                idempotency_key="pg-hist-br-key",
+                input=hist_br_payload,
+                input_trust=TrustClassification.USER_SUPPLIED,
+                error_code="invalid_input",
+                status_reason="validation failed",
+                requested_at=NOW,
+                completed_at=NOW,
+            ),
+            organization_id=ORG_ID,
+            capability_decision=hist_br_dec,
+        )
+        await session.commit()
+
+    hist_replay = await boundary.invoke(
+        **_call_kwargs(
+            grants=_grants(),
+            idempotency_key="pg-hist-br-key",
+            arguments=hist_br_payload,
+        )
+    )
+    assert hist_replay.status is ToolOutcomeStatus.INVALID_INPUT
+    assert hist_replay.invocation.tool_invocation_id == "pg-hist-br-inv"
+    assert runs == ["doi:sk-abcdefgh1", "plain-pg", "doi:[REDACTED]"]
+
+
+@pytest.mark.asyncio
+async def test_replay_scope_tag_alembic_upgrade_and_downgrade_postgres(
+    postgres_container: Any,
+) -> None:
+    """Real PostgreSQL Alembic upgrade/downgrade for b2c3d4e5f6a7 adds and drops nullable replay_scope_tag cleanly."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    repo_root = Path(__file__).resolve().parents[2]
+    alembic_bin = Path(sys.executable).parent / "alembic"
+    host = postgres_container.get_container_host_ip()
+    port = postgres_container.get_exposed_port(5432)
+    user = postgres_container.username
+    password = postgres_container.password
+    admin_url = f"postgresql+asyncpg://{user}:{password}@{host}:{port}/postgres"
+    db_name = f"replay_mig_{uuid.uuid4().hex[:10]}"
+    sync_db_url = f"postgresql://{user}:{password}@{host}:{port}/{db_name}"
+    async_db_url = f"postgresql+asyncpg://{user}:{password}@{host}:{port}/{db_name}"
+
+    admin_engine = create_async_engine(admin_url, isolation_level="AUTOCOMMIT")
+    try:
+        async with admin_engine.connect() as conn:
+            await conn.execute(text(f'CREATE DATABASE "{db_name}"'))
+
+        env = {**os.environ, "DATABASE_URL": sync_db_url}
+        up_parent = subprocess.run(
+            [str(alembic_bin), "upgrade", "a1f4c8e2d9b7"],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert up_parent.returncode == 0, up_parent.stderr
+
+        up_head = subprocess.run(
+            [str(alembic_bin), "upgrade", "b2c3d4e5f6a7"],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert up_head.returncode == 0, up_head.stderr
+
+        engine = create_async_engine(async_db_url)
+        try:
+            async with engine.connect() as conn:
+                col_row = (
+                    await conn.execute(
+                        text(
+                            "SELECT is_nullable, character_maximum_length "
+                            "FROM information_schema.columns "
+                            "WHERE table_name = 'agent_tool_invocations' "
+                            "AND column_name = 'replay_scope_tag'"
+                        )
+                    )
+                ).one()
+                assert col_row == ("YES", 128)
+        finally:
+            await engine.dispose()
+
+        down_parent = subprocess.run(
+            [str(alembic_bin), "downgrade", "a1f4c8e2d9b7"],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert down_parent.returncode == 0, down_parent.stderr
+
+        engine2 = create_async_engine(async_db_url)
+        try:
+            async with engine2.connect() as conn:
+                remaining = (
+                    await conn.execute(
+                        text(
+                            "SELECT column_name FROM information_schema.columns "
+                            "WHERE table_name = 'agent_tool_invocations' "
+                            "AND column_name = 'replay_scope_tag'"
+                        )
+                    )
+                ).all()
+                assert remaining == []
+        finally:
+            await engine2.dispose()
+    finally:
+        async with admin_engine.connect() as conn:
+            await conn.execute(
+                text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
+            )
+        await admin_engine.dispose()

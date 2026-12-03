@@ -265,8 +265,10 @@ class _Call:
     idempotency_key: str
     redacted_input: Mapping[str, JsonValue]
     input_sha256: str
-    raw_input_tag: str | None
+    raw_input_digest: str | None
+    replay_scope_tag: str
     derived_idempotency_key: str
+    legacy_derived_idempotency_key: str
     input_trust: TrustClassification
     producer_kind: ProducerKind
     prompt: RenderedPrompt | None
@@ -429,7 +431,11 @@ class ToolBoundary:
             "tool_version": spec.version,
             "worker_scope": worker_scope,
         }
-        raw_input_tag = _build_raw_input_tag(scope_fields, prepared.raw_input_digest)
+        replay_scope_tag = _build_replay_scope_tag(
+            scope_fields,
+            input_sha256=prepared.input_sha256,
+            raw_input_digest=prepared.raw_input_digest,
+        )
         derived_key = self._derive_idempotency_key(
             spec=spec,
             run_id=run_id,
@@ -441,11 +447,18 @@ class ToolBoundary:
             input_sha256=prepared.input_sha256,
             raw_input_digest=prepared.raw_input_digest,
         )
-        effective_key = idempotency_key or derived_key
-        recorded_input = _persisted_input(
-            prepared.redacted_input,
-            raw_input_tag=raw_input_tag,
+        legacy_derived_key = self._derive_idempotency_key(
+            spec=spec,
+            run_id=run_id,
+            task_id=task_id,
+            attempt_id=attempt_id,
+            organization_id=organization_id,
+            worker_scope=worker_scope,
+            capability_scope=capability_scope,
+            input_sha256=prepared.input_sha256,
+            raw_input_digest=None,
         )
+        effective_key = idempotency_key or derived_key
 
         tool_invocation_id = self._id_factory()
         lease_duration = _lease_duration(spec.timeout_seconds)
@@ -458,10 +471,12 @@ class ToolBoundary:
             organization_id=organization_id,
             capability_scope=capability_scope,
             idempotency_key=effective_key,
-            redacted_input=recorded_input,
+            redacted_input=prepared.redacted_input,
             input_sha256=prepared.input_sha256,
-            raw_input_tag=raw_input_tag,
+            raw_input_digest=prepared.raw_input_digest,
+            replay_scope_tag=replay_scope_tag,
             derived_idempotency_key=derived_key,
+            legacy_derived_idempotency_key=legacy_derived_key,
             input_trust=input_trust,
             producer_kind=(
                 ProducerKind.SYSTEM
@@ -534,9 +549,10 @@ class ToolBoundary:
         # that actually authorized the call.
         grant = self._resolve_grant(decision, grants)
         if grant.capability_scope != call.capability_scope:
-            grant_raw_tag = _build_raw_input_tag(
+            grant_replay_tag = _build_replay_scope_tag(
                 {**scope_fields, "capability_scope": grant.capability_scope},
-                prepared.raw_input_digest,
+                input_sha256=prepared.input_sha256,
+                raw_input_digest=prepared.raw_input_digest,
             )
             grant_derived_key = self._derive_idempotency_key(
                 spec=spec,
@@ -549,15 +565,25 @@ class ToolBoundary:
                 input_sha256=prepared.input_sha256,
                 raw_input_digest=prepared.raw_input_digest,
             )
+            grant_legacy_derived_key = self._derive_idempotency_key(
+                spec=spec,
+                run_id=run_id,
+                task_id=task_id,
+                attempt_id=attempt_id,
+                organization_id=organization_id,
+                worker_scope=worker_scope,
+                capability_scope=grant.capability_scope,
+                input_sha256=prepared.input_sha256,
+                raw_input_digest=None,
+            )
+            effective_key = idempotency_key or grant_derived_key
             call = replace(
                 call,
                 capability_scope=grant.capability_scope,
-                raw_input_tag=grant_raw_tag,
+                idempotency_key=effective_key,
+                replay_scope_tag=grant_replay_tag,
                 derived_idempotency_key=grant_derived_key,
-                redacted_input=_persisted_input(
-                    prepared.redacted_input,
-                    raw_input_tag=grant_raw_tag,
-                ),
+                legacy_derived_idempotency_key=grant_legacy_derived_key,
             )
         else:
             call = replace(call, capability_scope=grant.capability_scope)
@@ -593,14 +619,7 @@ class ToolBoundary:
                 now=now,
             )
             if recovered is not None:
-                self._require_same_request(
-                    recovered,
-                    spec=spec,
-                    capability_scope=call.capability_scope,
-                    input_sha256=call.input_sha256,
-                    raw_input_tag=call.raw_input_tag,
-                    derived_idempotency_key=call.derived_idempotency_key,
-                )
+                self._require_same_request(recovered, call=call)
                 if recovered.status in _REPLAYABLE_RECORD_STATUSES:
                     return self._replay(recovered, decision=decision)
                 if recovered.status in {
@@ -617,14 +636,7 @@ class ToolBoundary:
                 idempotency_key=effective_key,
             )
             if replayed is not None and replayed.status in _REPLAYABLE_RECORD_STATUSES:
-                self._require_same_request(
-                    replayed,
-                    spec=spec,
-                    capability_scope=call.capability_scope,
-                    input_sha256=call.input_sha256,
-                    raw_input_tag=call.raw_input_tag,
-                    derived_idempotency_key=call.derived_idempotency_key,
-                )
+                self._require_same_request(replayed, call=call)
                 return self._replay(replayed, decision=decision)
 
             # A terminal replay answers a completed request. A committed
@@ -641,15 +653,14 @@ class ToolBoundary:
                     idempotency_key=effective_key,
                 )
                 if pending is not None:
-                    self._require_same_request(
-                        pending,
-                        spec=spec,
-                        capability_scope=call.capability_scope,
-                        input_sha256=call.input_sha256,
-                        raw_input_tag=call.raw_input_tag,
-                        derived_idempotency_key=call.derived_idempotency_key,
-                    )
+                    self._require_same_request(pending, call=call)
                     return self._in_progress(pending, decision=decision)
+
+        if (
+            idempotency_key is None
+            and call.legacy_derived_idempotency_key != effective_key
+        ):
+            await self._check_legacy_derived_key_conflict(call)
 
         if isinstance(prepared, _RejectedInput):
             # The input rejection lands here, after authorization and after
@@ -697,6 +708,7 @@ class ToolBoundary:
             requested_at=now,
             lease_owner_id=call.lease_owner_id,
             lease_expires_at=call.lease_expires_at,
+            replay_scope_tag=call.replay_scope_tag,
         )
         if isinstance(self._audit_store, ToolAdmissionStore):
             existing = await self._audit_store.reserve_invocation(
@@ -704,14 +716,7 @@ class ToolBoundary:
                 organization_id=organization_id,
             )
             if existing is not None:
-                self._require_same_request(
-                    existing,
-                    spec=spec,
-                    capability_scope=call.capability_scope,
-                    input_sha256=call.input_sha256,
-                    raw_input_tag=call.raw_input_tag,
-                    derived_idempotency_key=call.derived_idempotency_key,
-                )
+                self._require_same_request(existing, call=call)
                 if existing.status in _REPLAYABLE_RECORD_STATUSES:
                     return self._replay(existing, decision=decision)
                 if existing.status in {
@@ -784,14 +789,7 @@ class ToolBoundary:
                     detail=str(publication_error),
                 )
             except ToolInvocationConflictError as conflict:
-                self._require_same_request(
-                    conflict.invocation,
-                    spec=spec,
-                    capability_scope=call.capability_scope,
-                    input_sha256=call.input_sha256,
-                    raw_input_tag=call.raw_input_tag,
-                    derived_idempotency_key=call.derived_idempotency_key,
-                )
+                self._require_same_request(conflict.invocation, call=call)
                 if conflict.invocation.status in _REPLAYABLE_RECORD_STATUSES:
                     return self._replay(conflict.invocation, decision=decision)
                 if conflict.invocation.status in {
@@ -1184,17 +1182,6 @@ class ToolBoundary:
             raw_payload = _json_ready(validated)
             redacted = _redact_object(raw_payload, secret_values)
             _ensure_representable(redacted)
-            if _REPLAY_METADATA_KEY in redacted:
-                _ensure_representable(
-                    {
-                        **redacted,
-                        _REPLAY_METADATA_KEY: {
-                            _REPLAY_METADATA_CALLER_FIELD: redacted[
-                                _REPLAY_METADATA_KEY
-                            ]
-                        },
-                    }
-                )
             digest = boundary_digest(redacted)
             raw_input_digest = _raw_input_digest_if_redacted(raw_payload, redacted)
         except (
@@ -1243,17 +1230,6 @@ class ToolBoundary:
             raw_payload = _json_ready(dict(arguments))
             redacted = _redact_object(raw_payload, secret_values)
             _ensure_representable(redacted)
-            if _REPLAY_METADATA_KEY in redacted:
-                _ensure_representable(
-                    {
-                        **redacted,
-                        _REPLAY_METADATA_KEY: {
-                            _REPLAY_METADATA_CALLER_FIELD: redacted[
-                                _REPLAY_METADATA_KEY
-                            ]
-                        },
-                    }
-                )
             digest = boundary_digest(redacted)
             raw_input_digest = _raw_input_digest_if_redacted(raw_payload, redacted)
         except (ValidationError, RecursionError, TypeError, ValueError):
@@ -1308,6 +1284,7 @@ class ToolBoundary:
             status_reason=_redact_text(detail, call.secret_values) or None,
             requested_at=call.requested_at,
             completed_at=completed_at,
+            replay_scope_tag=call.replay_scope_tag,
         )
         terminal_record = asyncio.create_task(
             self._record(
@@ -1340,14 +1317,7 @@ class ToolBoundary:
             # never return the late worker's output or overwrite the recovery
             # event. Replaying the fenced row also keeps the result fail-closed
             # when the recovery outcome is ``unknown_after_lease_expired``.
-            self._require_same_request(
-                conflict.invocation,
-                spec=call.spec,
-                capability_scope=call.capability_scope,
-                input_sha256=call.input_sha256,
-                raw_input_tag=call.raw_input_tag,
-                derived_idempotency_key=call.derived_idempotency_key,
-            )
+            self._require_same_request(conflict.invocation, call=call)
             if (
                 decision is not None
                 and conflict.invocation.status in _REPLAYABLE_RECORD_STATUSES
@@ -1546,22 +1516,62 @@ class ToolBoundary:
             }
         )
 
+    async def _check_legacy_derived_key_conflict(self, call: _Call) -> None:
+        """Fail closed when an origin/main legacy derived-key row exists for a redacted input."""
+
+        legacy_key = call.legacy_derived_idempotency_key
+        legacy_hit = await self._audit_store.find_invocation(
+            run_id=call.run_id,
+            attempt_id=call.attempt_id,
+            organization_id=call.organization_id,
+            idempotency_key=legacy_key,
+        )
+        if (
+            legacy_hit is not None
+            and legacy_hit.status not in _REPLAYABLE_RECORD_STATUSES
+        ):
+            legacy_hit = None
+        if legacy_hit is None and isinstance(self._audit_store, PendingToolAuditStore):
+            pending_hit = await self._audit_store.find_pending_invocation(
+                run_id=call.run_id,
+                attempt_id=call.attempt_id,
+                organization_id=call.organization_id,
+                idempotency_key=legacy_key,
+            )
+            if pending_hit is not None and pending_hit.status in {
+                ToolInvocationStatus.REQUESTED,
+                ToolInvocationStatus.RUNNING,
+            }:
+                legacy_hit = pending_hit
+        if legacy_hit is None:
+            return
+        if legacy_hit.replay_scope_tag is not None:
+            if not _is_valid_replay_scope_tag(legacy_hit.replay_scope_tag):
+                raise IdempotencyConflictError(
+                    f"idempotency key {legacy_hit.idempotency_key!r} carries "
+                    "malformed replay metadata"
+                )
+            return
+        raise IdempotencyConflictError(
+            f"legacy idempotency key {legacy_hit.idempotency_key!r} already "
+            "identifies an ambiguous historical redacted request; refusing "
+            "duplicate dispatch"
+        )
+
     def _require_same_request(
         self,
         recorded: ToolInvocation,
         *,
-        spec: ToolSpec,
-        capability_scope: str,
-        input_sha256: str,
-        raw_input_tag: str | None = None,
-        derived_idempotency_key: str | None = None,
+        call: _Call,
     ) -> None:
         """Refuse to treat a lookup hit as a replay unless it is the same call.
 
         An idempotency key asserts "this is the request I made before". The
-        assertion is checkable, so it is checked: same tool, same version, same
-        capability scope, same canonical input. A key that names a different
-        request is a collision, not a cache hit.
+        assertion is checkable, so it is checked: same run, task, attempt,
+        tool, version, capability scope, canonical input, and effective replay
+        scope tag (which binds worker_scope, organization_id, and redacted raw
+        input identity). A key that names a different request is a collision,
+        not a cache hit.
 
         Neither resolution a caller might hope for is safe. Serving the recorded
         result answers a question nobody asked. Executing the new request stores
@@ -1575,30 +1585,43 @@ class ToolBoundary:
         """
 
         mismatches: list[str] = []
-        if recorded.tool_name != spec.name:
-            mismatches.append(f"tool_name {recorded.tool_name!r} != {spec.name!r}")
-        if recorded.tool_version != spec.version:
+        if recorded.run_id != call.run_id:
+            mismatches.append(f"run_id {recorded.run_id!r} != {call.run_id!r}")
+        if recorded.task_id != call.task_id:
+            mismatches.append(f"task_id {recorded.task_id!r} != {call.task_id!r}")
+        if recorded.attempt_id != call.attempt_id:
             mismatches.append(
-                f"tool_version {recorded.tool_version!r} != {spec.version!r}"
+                f"attempt_id {recorded.attempt_id!r} != {call.attempt_id!r}"
             )
-        if recorded.capability_scope != capability_scope:
+        if recorded.tool_name != call.spec.name:
+            mismatches.append(f"tool_name {recorded.tool_name!r} != {call.spec.name!r}")
+        if recorded.tool_version != call.spec.version:
+            mismatches.append(
+                f"tool_version {recorded.tool_version!r} != {call.spec.version!r}"
+            )
+        if recorded.capability_scope != call.capability_scope:
             mismatches.append(
                 f"capability_scope {recorded.capability_scope!r} != "
-                f"{capability_scope!r}"
+                f"{call.capability_scope!r}"
             )
-        decoded = _split_persisted_input(recorded.input)
-        if decoded.malformed_metadata:
-            mismatches.append("recorded replay metadata is malformed")
-        elif boundary_digest(decoded.caller_input) != input_sha256:
+        if boundary_digest(recorded.input) != call.input_sha256:
             mismatches.append("input differs from the recorded request")
-        elif not _raw_input_tag_matches(
-            recorded,
-            decoded=decoded,
-            raw_input_tag=raw_input_tag,
-            derived_idempotency_key=derived_idempotency_key,
+        elif recorded.replay_scope_tag is not None:
+            if not _is_valid_replay_scope_tag(recorded.replay_scope_tag):
+                mismatches.append("recorded replay metadata is malformed")
+            elif not _constant_time_equals(
+                recorded.replay_scope_tag, call.replay_scope_tag
+            ):
+                mismatches.append(
+                    "effective scope or redacted input identity differs from "
+                    "the recorded request"
+                )
+        elif call.raw_input_digest is not None or _contains_redaction_marker(
+            recorded.input
         ):
             mismatches.append(
-                "redacted input identity differs from the recorded request"
+                "historical redacted request identity is ambiguous without "
+                "replay metadata"
             )
 
         if mismatches:
@@ -1776,9 +1799,7 @@ def _redact_text(value: str | None, secret_values: frozenset[str]) -> str | None
     return cast(str, redact(value, known_secret_values=secret_values))
 
 
-_REPLAY_METADATA_KEY: Final[str] = "$boundary_replay"
-_REPLAY_METADATA_TAG_FIELD: Final[str] = "raw_input_tag"
-_REPLAY_METADATA_CALLER_FIELD: Final[str] = "caller_value"
+_REPLAY_SCOPE_TAG_PREFIX: Final[str] = "v1:"
 _HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdef")
 _FALLBACK_IDEMPOTENCY_HMAC_KEY: Final[bytes] = secrets.token_bytes(32)
 
@@ -1842,15 +1863,30 @@ def _build_raw_input_tag(
     return _scoped_raw_input_tag({**scope, "raw_input_digest": raw_input_digest})
 
 
-@final
-@dataclass(frozen=True, slots=True)
-class _DecodedPersistedInput:
-    """Caller-visible redacted input separated from boundary replay metadata."""
-
-    caller_input: Mapping[str, JsonValue]
-    raw_input_tag: str | None
-    has_replay_metadata: bool
-    malformed_metadata: bool = False
+def _build_replay_scope_tag(
+    scope: Mapping[str, JsonValue],
+    *,
+    input_sha256: str,
+    raw_input_digest: str | None,
+) -> str:
+    """Compute a versioned keyed HMAC tag binding full effective scope and input identity."""
+    canonical = json.dumps(
+        {
+            **scope,
+            "input_sha256": input_sha256,
+            "raw_input_digest": raw_input_digest,
+        },
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    digest = hmac.new(
+        _idempotency_hmac_key(),
+        f"tool-boundary-replay-scope-v1:{canonical}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{_REPLAY_SCOPE_TAG_PREFIX}{digest}"
 
 
 def _constant_time_equals(left: str, right: str) -> bool:
@@ -1868,6 +1904,14 @@ def _is_valid_tag_hex(value: object) -> bool:
     )
 
 
+def _is_valid_replay_scope_tag(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value.startswith(_REPLAY_SCOPE_TAG_PREFIX)
+        and _is_valid_tag_hex(value[len(_REPLAY_SCOPE_TAG_PREFIX) :])
+    )
+
+
 def _contains_redaction_marker(value: Any) -> bool:
     if isinstance(value, str):
         return REDACTION_MARKER in value
@@ -1879,98 +1923,6 @@ def _contains_redaction_marker(value: Any) -> bool:
     if isinstance(value, list | tuple):
         return any(_contains_redaction_marker(item) for item in value)
     return False
-
-
-def _persisted_input(
-    redacted_input: Mapping[str, JsonValue],
-    *,
-    raw_input_tag: str | None,
-) -> Mapping[str, JsonValue]:
-    has_caller_collision = _REPLAY_METADATA_KEY in redacted_input
-    needs_tag_metadata = raw_input_tag is not None or _contains_redaction_marker(
-        redacted_input
-    )
-    if not has_caller_collision and not needs_tag_metadata:
-        return redacted_input
-    meta: dict[str, JsonValue] = {}
-    if needs_tag_metadata:
-        meta[_REPLAY_METADATA_TAG_FIELD] = raw_input_tag
-    if has_caller_collision:
-        meta[_REPLAY_METADATA_CALLER_FIELD] = redacted_input[_REPLAY_METADATA_KEY]
-    return {**redacted_input, _REPLAY_METADATA_KEY: meta}
-
-
-def _split_persisted_input(
-    recorded_input: Mapping[str, JsonValue],
-) -> _DecodedPersistedInput:
-    if _REPLAY_METADATA_KEY not in recorded_input:
-        return _DecodedPersistedInput(
-            caller_input=recorded_input,
-            raw_input_tag=None,
-            has_replay_metadata=False,
-        )
-    meta = recorded_input[_REPLAY_METADATA_KEY]
-    allowed_keys = {_REPLAY_METADATA_TAG_FIELD, _REPLAY_METADATA_CALLER_FIELD}
-    if not isinstance(meta, Mapping) or not meta or not set(meta) <= allowed_keys:
-        return _DecodedPersistedInput(
-            caller_input=recorded_input,
-            raw_input_tag=None,
-            has_replay_metadata=False,
-            malformed_metadata=True,
-        )
-    stripped: dict[str, JsonValue] = {
-        k: v for k, v in recorded_input.items() if k != _REPLAY_METADATA_KEY
-    }
-    if _REPLAY_METADATA_CALLER_FIELD in meta:
-        stripped[_REPLAY_METADATA_KEY] = meta[_REPLAY_METADATA_CALLER_FIELD]
-    if _REPLAY_METADATA_TAG_FIELD not in meta:
-        return _DecodedPersistedInput(
-            caller_input=stripped,
-            raw_input_tag=None,
-            has_replay_metadata=False,
-        )
-    tag_value = meta[_REPLAY_METADATA_TAG_FIELD]
-    if tag_value is None:
-        return _DecodedPersistedInput(
-            caller_input=stripped,
-            raw_input_tag=None,
-            has_replay_metadata=True,
-        )
-    if _is_valid_tag_hex(tag_value):
-        return _DecodedPersistedInput(
-            caller_input=stripped,
-            raw_input_tag=cast(str, tag_value),
-            has_replay_metadata=True,
-        )
-    return _DecodedPersistedInput(
-        caller_input=stripped,
-        raw_input_tag=None,
-        has_replay_metadata=False,
-        malformed_metadata=True,
-    )
-
-
-def _raw_input_tag_matches(
-    recorded: ToolInvocation,
-    *,
-    decoded: _DecodedPersistedInput,
-    raw_input_tag: str | None,
-    derived_idempotency_key: str | None,
-) -> bool:
-    if decoded.malformed_metadata:
-        return False
-    if decoded.has_replay_metadata:
-        if raw_input_tag is None:
-            return decoded.raw_input_tag is None
-        return decoded.raw_input_tag is not None and _constant_time_equals(
-            decoded.raw_input_tag, raw_input_tag
-        )
-    # Fail closed on ambiguous historical rows that contain '[REDACTED]' without replay metadata.
-    if raw_input_tag is None:
-        return not _contains_redaction_marker(decoded.caller_input)
-    return derived_idempotency_key is not None and _constant_time_equals(
-        recorded.idempotency_key, derived_idempotency_key
-    )
 
 
 def _uuid4_hex() -> str:

@@ -32,7 +32,6 @@ denied row neither answers a later request nor blocks one.
 Scenario ids refer to the adversarial corpus in `tests/security/adversarial/`.
 """
 
-from collections.abc import Mapping
 from typing import Any
 
 import pytest
@@ -645,11 +644,12 @@ class TestAKeyIdentifiesOneRequestsContent:
         ):
             assert "sk-abcdefgh1" not in outcome.invocation.idempotency_key
             assert "sk-abcdefgh2" not in outcome.invocation.idempotency_key
-            assert outcome.invocation.input["query"] == "doi:[REDACTED]"
-            replay_meta = outcome.invocation.input.get("$boundary_replay")
-            assert isinstance(replay_meta, Mapping)
-            tag_val = replay_meta.get("raw_input_tag")
-            assert isinstance(tag_val, str) and len(tag_val) == 64
+            assert outcome.invocation.input == {"query": "doi:[REDACTED]"}
+            tag_val = outcome.invocation.replay_scope_tag
+            assert isinstance(tag_val, str) and tag_val.startswith("v1:")
+            assert len(tag_val) == 67
+            assert "sk-abcdefgh1" not in tag_val
+            assert "sk-abcdefgh2" not in tag_val
             assert "sk-abcdefgh1" not in str(dict(outcome.invocation.input))
             assert "sk-abcdefgh2" not in str(dict(outcome.invocation.input))
 
@@ -1172,30 +1172,30 @@ class TestAKeyIdentifiesOneRequestsContent:
                     arguments={"query": "doi:sk-abcdefgh2"},
                 )
             )
-        # Corrupted replay metadata (e.g. non-ASCII tag or wrong type) fails closed with IdempotencyConflictError.
-        for bad_idx, (bad_input, retry_args) in enumerate(
+        # Corrupted replay_scope_tag metadata (e.g. non-ASCII tag, wrong version, wrong length, non-hex) fails closed with IdempotencyConflictError.
+        for bad_idx, (bad_input, bad_tag, retry_args) in enumerate(
             (
+                ({"query": "doi:[REDACTED]"}, "clé", {"query": "doi:sk-abcdefgh1"}),
+                ({"query": "hello"}, "clé", {"query": "hello"}),
                 (
-                    {
-                        "query": "doi:[REDACTED]",
-                        "$boundary_replay": {"raw_input_tag": "clé"},
-                    },
+                    {"query": "doi:[REDACTED]"},
+                    "not-versioned",
                     {"query": "doi:sk-abcdefgh1"},
                 ),
                 (
-                    {"query": "hello", "$boundary_replay": {"raw_input_tag": "clé"}},
+                    {"query": "hello"},
+                    f"v2:{'0' * 64}",
                     {"query": "hello"},
                 ),
                 (
-                    {"query": "doi:[REDACTED]", "$boundary_replay": "not-a-mapping"},
-                    {"query": "doi:sk-abcdefgh1"},
+                    {"query": "hello"},
+                    "v1:short",
+                    {"query": "hello"},
                 ),
                 (
-                    {
-                        "query": "doi:[REDACTED]",
-                        "$boundary_replay": {"unexpected": True},
-                    },
-                    {"query": "doi:sk-abcdefgh1"},
+                    {"query": "hello"},
+                    f"v1:{'g' * 64}",
+                    {"query": "hello"},
                 ),
             )
         ):
@@ -1216,8 +1216,9 @@ class TestAKeyIdentifiesOneRequestsContent:
                 output_trust=TrustClassification.USER_SUPPLIED,
                 requested_at=NOW,
                 completed_at=NOW,
+                replay_scope_tag=bad_tag,
             )
-            with pytest.raises(IdempotencyConflictError):
+            with pytest.raises(IdempotencyConflictError, match="malformed"):
                 await boundary.invoke(
                     **invoke_kwargs(
                         idempotency_key=bad_key,
@@ -1827,3 +1828,989 @@ class TestAKeyIdentifiesOneRequestsContent:
                     arguments={"query": "doi:[REDACTED]"},
                 )
             )
+
+    async def test_legacy_origin_main_derived_key_redacted_rows_fail_closed_without_duplicate_dispatch(
+        self, tmp_path: Any
+    ) -> None:
+        """On a new derived-key miss, detect origin/main legacy derived-key completed and REQUESTED/RUNNING rows for redacted inputs and fail closed without duplicate dispatch while preserving plain legacy replay."""
+        import uuid
+        from datetime import timedelta
+
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.core.contracts.capabilities import CapabilityRequest, decide_capability
+        from src.core.contracts.provenance import ToolInvocation, ToolInvocationStatus
+        from src.core.contracts.redaction import boundary_digest
+        from src.core.contracts.trust import TrustClassification
+        from src.core.tools.audit import NullEventPublisher
+        from src.core.tools.secrets import NullSecretProvider
+        from src.models.db.base import Base
+        from src.repositories.capability_repository import CapabilityRepository
+        from src.repositories.tool_invocation_repository import ToolInvocationRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
+
+        from .conftest import NOW, SCOPE, TASK_ID
+
+        org_id = uuid.UUID("00000000-0000-0000-0000-000000000991")
+        grant = make_grant()
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'legacy_derived_redacted.db'}"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                )
+                await CapabilityRepository(session).create_grant(
+                    grant, organization_id=org_id
+                )
+                await session.commit()
+
+            def _origin_main_derived_key(
+                *,
+                redacted_payload: dict[str, Any],
+                worker_scope: str | None = None,
+            ) -> str:
+                scope_part = (
+                    {} if worker_scope is None else {"worker_scope": worker_scope}
+                )
+                return boundary_digest(
+                    {
+                        **scope_part,
+                        "tool_name": "echo",
+                        "tool_version": "1.0.0",
+                        "run_id": RUN_ID,
+                        "task_id": TASK_ID,
+                        "attempt_id": ATTEMPT_ID,
+                        "capability_scope": SCOPE,
+                        "input_sha256": boundary_digest(redacted_payload),
+                    }
+                )
+
+            def _allow_for(redacted_payload: dict[str, Any]) -> Any:
+                return decide_capability(
+                    request=CapabilityRequest(
+                        run_id=RUN_ID,
+                        task_id=TASK_ID,
+                        attempt_id=ATTEMPT_ID,
+                        tool_name="echo",
+                        tool_version="1.0.0",
+                        capability_scope=SCOPE,
+                        sensitivity=SensitivityClass.READ_ONLY,
+                        input_trust=TrustClassification.USER_SUPPLIED,
+                        input_sha256=boundary_digest(redacted_payload),
+                        requested_at=NOW,
+                    ),
+                    grants=[grant],
+                    now=NOW,
+                )
+
+            redacted_payload = {"query": "doi:[REDACTED]"}
+            plain_payload = {"query": "plain-legacy-ok"}
+
+            legacy_rows = [
+                ToolInvocation(
+                    tool_invocation_id="legacy-completed-redacted",
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                    tool_name="echo",
+                    tool_version="1.0.0",
+                    status=ToolInvocationStatus.SUCCEEDED,
+                    capability_scope=SCOPE,
+                    idempotency_key=_origin_main_derived_key(
+                        redacted_payload=redacted_payload, worker_scope=None
+                    ),
+                    input=redacted_payload,
+                    input_trust=TrustClassification.USER_SUPPLIED,
+                    output={"echoed": "legacy-completed"},
+                    output_trust=TrustClassification.USER_SUPPLIED,
+                    requested_at=NOW,
+                    completed_at=NOW,
+                ),
+                ToolInvocation(
+                    tool_invocation_id="legacy-requested-redacted",
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                    tool_name="echo",
+                    tool_version="1.0.0",
+                    status=ToolInvocationStatus.REQUESTED,
+                    capability_scope=SCOPE,
+                    idempotency_key=_origin_main_derived_key(
+                        redacted_payload=redacted_payload, worker_scope="w-req"
+                    ),
+                    input=redacted_payload,
+                    input_trust=TrustClassification.USER_SUPPLIED,
+                    requested_at=NOW,
+                    lease_owner_id="legacy-worker-1",
+                    lease_expires_at=NOW + timedelta(seconds=60),
+                ),
+                ToolInvocation(
+                    tool_invocation_id="legacy-running-redacted",
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                    tool_name="echo",
+                    tool_version="1.0.0",
+                    status=ToolInvocationStatus.RUNNING,
+                    capability_scope=SCOPE,
+                    idempotency_key=_origin_main_derived_key(
+                        redacted_payload=redacted_payload, worker_scope="w-run"
+                    ),
+                    input=redacted_payload,
+                    input_trust=TrustClassification.USER_SUPPLIED,
+                    requested_at=NOW,
+                    lease_owner_id=None,
+                    lease_expires_at=None,
+                ),
+                ToolInvocation(
+                    tool_invocation_id="legacy-plain-completed",
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                    tool_name="echo",
+                    tool_version="1.0.0",
+                    status=ToolInvocationStatus.SUCCEEDED,
+                    capability_scope=SCOPE,
+                    idempotency_key=_origin_main_derived_key(
+                        redacted_payload=plain_payload, worker_scope="w-plain"
+                    ),
+                    input=plain_payload,
+                    input_trust=TrustClassification.USER_SUPPLIED,
+                    output={"echoed": "legacy-plain-answer"},
+                    output_trust=TrustClassification.USER_SUPPLIED,
+                    requested_at=NOW,
+                    completed_at=NOW,
+                ),
+            ]
+            async with session_factory() as session:
+                repo = ToolInvocationRepository(session)
+                for row_inv in legacy_rows:
+                    await repo.create_tool_invocation(
+                        row_inv,
+                        organization_id=org_id,
+                        capability_decision=_allow_for(dict(row_inv.input)),
+                    )
+                await session.commit()
+
+            runs: list[str] = []
+
+            async def counting(
+                args: EchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                runs.append(args.query)
+                return {"echoed": "new-dispatch"}
+
+            def _make_boundary() -> ToolBoundary:
+                b = ToolBoundary(
+                    secret_provider=NullSecretProvider(),
+                    audit_store=SessionToolAuditStore(
+                        session_factory, clock=lambda: NOW
+                    ),
+                    event_publisher=NullEventPublisher(),
+                    clock=lambda: NOW,
+                )
+                b.register(
+                    ToolSpec(
+                        name="echo",
+                        version="1.0.0",
+                        sensitivity=SensitivityClass.READ_ONLY,
+                        input_model=EchoInput,
+                        output_model=EchoOutput,
+                        timeout_seconds=5.0,
+                        handler=counting,
+                    )
+                )
+                return b
+
+            common = {
+                "run_id": RUN_ID,
+                "task_id": TASK_ID,
+                "attempt_id": ATTEMPT_ID,
+                "organization_id": str(org_id),
+                "grants": [grant],
+            }
+
+            # Legacy completed, REQUESTED, and RUNNING rows for redacted raw inputs must all fail closed with zero dispatch.
+            for ws in (None, "w-req", "w-run"):
+                with pytest.raises(IdempotencyConflictError):
+                    await _make_boundary().invoke(
+                        **invoke_kwargs(
+                            **common,
+                            worker_scope=ws,
+                            arguments={"query": "doi:sk-abcdefgh1"},
+                        )
+                    )
+            assert runs == []
+
+            # A corrupted replay_scope_tag on a row at the legacy key must also fail closed with zero dispatch.
+            corrupt_legacy_inv = ToolInvocation(
+                tool_invocation_id="legacy-corrupt-tag",
+                run_id=RUN_ID,
+                task_id=TASK_ID,
+                attempt_id=ATTEMPT_ID,
+                tool_name="echo",
+                tool_version="1.0.0",
+                status=ToolInvocationStatus.SUCCEEDED,
+                capability_scope=SCOPE,
+                idempotency_key=_origin_main_derived_key(
+                    redacted_payload=redacted_payload, worker_scope="w-corrupt"
+                ),
+                input=redacted_payload,
+                input_trust=TrustClassification.USER_SUPPLIED,
+                output={"echoed": "corrupt"},
+                output_trust=TrustClassification.USER_SUPPLIED,
+                requested_at=NOW,
+                completed_at=NOW,
+                replay_scope_tag="not-a-valid-v1-tag",
+            )
+            async with session_factory() as session:
+                await ToolInvocationRepository(session).create_tool_invocation(
+                    corrupt_legacy_inv,
+                    organization_id=org_id,
+                    capability_decision=_allow_for(redacted_payload),
+                )
+                await session.commit()
+
+            with pytest.raises(IdempotencyConflictError, match="malformed"):
+                await _make_boundary().invoke(
+                    **invoke_kwargs(
+                        **common,
+                        worker_scope="w-corrupt",
+                        arguments={"query": "doi:sk-abcdefgh1"},
+                    )
+                )
+            assert runs == []
+
+            # Safe plain legacy derived-key row still replays cleanly with zero dispatch.
+            plain_replayed = await _make_boundary().invoke(
+                **invoke_kwargs(
+                    **common,
+                    worker_scope="w-plain",
+                    arguments={"query": "plain-legacy-ok"},
+                )
+            )
+            assert plain_replayed.succeeded
+            assert (
+                plain_replayed.invocation.tool_invocation_id == "legacy-plain-completed"
+            )
+            assert runs == []
+
+            # A new-format literal '[REDACTED]' row at the legacy key must NOT block a new redacted secret call.
+            lit_new = await _make_boundary().invoke(
+                **invoke_kwargs(
+                    **common,
+                    worker_scope="w-new-both",
+                    arguments={"query": "doi:[REDACTED]"},
+                )
+            )
+            assert lit_new.succeeded
+            sec_new = await _make_boundary().invoke(
+                **invoke_kwargs(
+                    **common,
+                    worker_scope="w-new-both",
+                    arguments={"query": "doi:sk-abcdefgh1"},
+                )
+            )
+            assert sec_new.succeeded
+            assert (
+                sec_new.invocation.tool_invocation_id
+                != lit_new.invocation.tool_invocation_id
+            )
+            assert runs == ["doi:[REDACTED]", "doi:sk-abcdefgh1"]
+        finally:
+            await engine.dispose()
+
+    async def test_explicit_and_recorded_key_replay_binds_worker_scope_for_plain_and_literal_redacted_durable(
+        self, tmp_path: Any
+    ) -> None:
+        """Explicit and recorded idempotency replay must bind worker_scope even for plain or literal '[REDACTED]' inputs across SessionToolAuditStore."""
+        import asyncio
+        import uuid
+
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.core.tools.audit import NullEventPublisher
+        from src.core.tools.secrets import NullSecretProvider
+        from src.models.db.base import Base
+        from src.repositories.capability_repository import CapabilityRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
+
+        from .conftest import NOW, TASK_ID
+
+        org_id = uuid.UUID("00000000-0000-0000-0000-000000000992")
+        grant = make_grant()
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'worker_scope_plain_literal.db'}"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                )
+                await CapabilityRepository(session).create_grant(
+                    grant, organization_id=org_id
+                )
+                await session.commit()
+
+            runs: list[str] = []
+
+            async def counting(
+                args: EchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                runs.append(args.query)
+                return {"echoed": args.query}
+
+            def _make_boundary(handler: Any = counting) -> ToolBoundary:
+                b = ToolBoundary(
+                    secret_provider=NullSecretProvider(),
+                    audit_store=SessionToolAuditStore(
+                        session_factory, clock=lambda: NOW
+                    ),
+                    event_publisher=NullEventPublisher(),
+                    clock=lambda: NOW,
+                )
+                b.register(
+                    ToolSpec(
+                        name="echo",
+                        version="1.0.0",
+                        sensitivity=SensitivityClass.READ_ONLY,
+                        input_model=EchoInput,
+                        output_model=EchoOutput,
+                        timeout_seconds=5.0,
+                        handler=handler,
+                    )
+                )
+                return b
+
+            common = {
+                "run_id": RUN_ID,
+                "task_id": TASK_ID,
+                "attempt_id": ATTEMPT_ID,
+                "organization_id": str(org_id),
+                "grants": [grant],
+            }
+
+            # 1. Explicit key & derived key for both plain and literal '[REDACTED]' bind worker_scope.
+            for label, key, payload in (
+                ("plain-explicit", "explicit-plain-key", {"query": "plain-hello"}),
+                ("lit-explicit", "explicit-lit-key", {"query": "doi:[REDACTED]"}),
+                ("plain-derived", None, {"query": "plain-derived-hello"}),
+                ("lit-derived", None, {"query": "literal:[REDACTED]"}),
+            ):
+                first = await _make_boundary().invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key=key,
+                        worker_scope="plan-1:worker-a",
+                        arguments=payload,
+                    )
+                )
+                assert first.succeeded, label
+                recorded_key = first.invocation.idempotency_key
+
+                # Same worker replays cleanly.
+                same_worker = await _make_boundary().invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key=recorded_key,
+                        worker_scope="plan-1:worker-a",
+                        arguments=payload,
+                    )
+                )
+                assert same_worker.succeeded
+                assert (
+                    same_worker.invocation.tool_invocation_id
+                    == first.invocation.tool_invocation_id
+                )
+
+                # Different worker_scope (and worker_scope=None) cannot replay.
+                for other_ws in ("plan-1:worker-b", None):
+                    with pytest.raises(IdempotencyConflictError):
+                        await _make_boundary().invoke(
+                            **invoke_kwargs(
+                                **common,
+                                idempotency_key=recorded_key,
+                                worker_scope=other_ws,
+                                arguments=payload,
+                            )
+                        )
+
+            # 2. In-flight pending plain invocation also binds worker_scope.
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def blocking(
+                args: EchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                runs.append(args.query)
+                started.set()
+                await release.wait()
+                return {"echoed": "pending-plain"}
+
+            pending_task = asyncio.create_task(
+                _make_boundary(blocking).invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key="pending-plain-key",
+                        worker_scope="plan-1:worker-a",
+                        arguments={"query": "in-flight-plain"},
+                    )
+                )
+            )
+            await started.wait()
+            try:
+                same_pending = await _make_boundary().invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key="pending-plain-key",
+                        worker_scope="plan-1:worker-a",
+                        arguments={"query": "in-flight-plain"},
+                    )
+                )
+                assert same_pending.status is ToolOutcomeStatus.IN_PROGRESS
+
+                with pytest.raises(IdempotencyConflictError):
+                    await _make_boundary().invoke(
+                        **invoke_kwargs(
+                            **common,
+                            idempotency_key="pending-plain-key",
+                            worker_scope="plan-1:worker-b",
+                            arguments={"query": "in-flight-plain"},
+                        )
+                    )
+            finally:
+                release.set()
+            assert (await pending_task).succeeded
+            assert len(runs) == 5
+        finally:
+            await engine.dispose()
+
+    async def test_request_event_capability_fingerprint_and_invocation_row_input_sha256_agree_on_caller_input(
+        self, tmp_path: Any
+    ) -> None:
+        """Request event input_sha256, capability request_fingerprint, and invocation row input_sha256 must all hash canonical caller input without injected replay metadata."""
+        import uuid
+
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.core.contracts.capabilities import CapabilityRequest
+        from src.core.contracts.redaction import boundary_digest
+        from src.core.contracts.trust import TrustClassification
+        from src.core.tools.audit import EVENT_REQUESTED, NullEventPublisher
+        from src.core.tools.secrets import NullSecretProvider
+        from src.models.db.base import Base
+        from src.models.db.run_event import AgentRunEvent
+        from src.models.db.tool_invocation import AgentToolInvocation
+        from src.repositories.capability_repository import CapabilityRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
+
+        from .conftest import NOW, SCOPE, TASK_ID
+
+        org_id = uuid.UUID("00000000-0000-0000-0000-000000000993")
+        grant = make_grant()
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'digest_agreement.db'}"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                )
+                await CapabilityRepository(session).create_grant(
+                    grant, organization_id=org_id
+                )
+                await session.commit()
+
+            async def handler(
+                args: EchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                return {"echoed": "ok"}
+
+            boundary = ToolBoundary(
+                secret_provider=NullSecretProvider(),
+                audit_store=SessionToolAuditStore(session_factory, clock=lambda: NOW),
+                event_publisher=NullEventPublisher(),
+                clock=lambda: NOW,
+            )
+            boundary.register(
+                ToolSpec(
+                    name="echo",
+                    version="1.0.0",
+                    sensitivity=SensitivityClass.READ_ONLY,
+                    input_model=EchoInput,
+                    output_model=EchoOutput,
+                    timeout_seconds=5.0,
+                    handler=handler,
+                )
+            )
+            common = {
+                "run_id": RUN_ID,
+                "task_id": TASK_ID,
+                "attempt_id": ATTEMPT_ID,
+                "organization_id": str(org_id),
+                "grants": [grant],
+            }
+
+            cases: list[tuple[str, dict[str, Any], dict[str, Any], bool]] = [
+                ("plain", {"query": "hello"}, {"query": "hello"}, True),
+                (
+                    "redacted",
+                    {"query": "doi:sk-abcdefgh1"},
+                    {"query": "doi:[REDACTED]"},
+                    True,
+                ),
+                (
+                    "literal",
+                    {"query": "doi:[REDACTED]"},
+                    {"query": "doi:[REDACTED]"},
+                    True,
+                ),
+                (
+                    "invalid-br",
+                    {"$boundary_replay": "caller-literal"},
+                    {"$boundary_replay": "caller-literal"},
+                    False,
+                ),
+            ]
+            for key_label, raw_args, expected_caller_input, expect_requested in cases:
+                outcome = await boundary.invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key=f"agree-{key_label}",
+                        arguments=raw_args,
+                    )
+                )
+                expected_sha = boundary_digest(expected_caller_input)
+                expected_fp = CapabilityRequest(
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                    tool_name="echo",
+                    tool_version="1.0.0",
+                    capability_scope=SCOPE,
+                    sensitivity=SensitivityClass.READ_ONLY,
+                    input_trust=TrustClassification.USER_SUPPLIED,
+                    input_sha256=expected_sha,
+                    requested_at=NOW,
+                ).fingerprint()
+
+                async with session_factory() as session:
+                    row = (
+                        await session.execute(
+                            select(AgentToolInvocation).where(
+                                AgentToolInvocation.tool_invocation_id
+                                == outcome.invocation.tool_invocation_id
+                            )
+                        )
+                    ).scalar_one()
+                    events = (
+                        (
+                            await session.execute(
+                                select(AgentRunEvent).where(
+                                    AgentRunEvent.aggregate_id
+                                    == outcome.invocation.tool_invocation_id
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+
+                assert row.input == expected_caller_input
+                assert row.input_sha256 == expected_sha
+                assert row.request_fingerprint == expected_fp
+                assert "sk-abcdefgh1" not in str(row.input)
+                assert "sk-abcdefgh1" not in row.idempotency_key
+                if expect_requested:
+                    req_events = [
+                        ev for ev in events if ev.event_type == EVENT_REQUESTED
+                    ]
+                    assert len(req_events) == 1
+                    assert req_events[0].payload["input_sha256"] == row.input_sha256
+        finally:
+            await engine.dispose()
+
+    async def test_historical_caller_boundary_replay_field_verbatim_and_does_not_poison_valid_request(
+        self, tmp_path: Any
+    ) -> None:
+        """Historical caller field '$boundary_replay' (string or object) is treated verbatim: identical INVALID_INPUT retries replay and never poison a now-valid request."""
+        import uuid
+
+        from pydantic import ConfigDict
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.core.contracts.capabilities import CapabilityRequest, decide_capability
+        from src.core.contracts.provenance import ToolInvocation, ToolInvocationStatus
+        from src.core.contracts.redaction import boundary_digest
+        from src.core.contracts.trust import TrustClassification
+        from src.core.tools.audit import NullEventPublisher
+        from src.core.tools.secrets import NullSecretProvider
+        from src.models.db.base import Base
+        from src.repositories.capability_repository import CapabilityRepository
+        from src.repositories.tool_invocation_repository import ToolInvocationRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
+
+        from .conftest import NOW, SCOPE, TASK_ID
+
+        class StrictEchoInput(BaseModel):
+            model_config = ConfigDict(extra="forbid")
+            query: str
+
+        org_id = uuid.UUID("00000000-0000-0000-0000-000000000994")
+        grant = make_grant()
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'hist_boundary_replay.db'}"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                )
+                await CapabilityRepository(session).create_grant(
+                    grant, organization_id=org_id
+                )
+                await session.commit()
+
+            def _seed_decision(payload: dict[str, Any]) -> Any:
+                return decide_capability(
+                    request=CapabilityRequest(
+                        run_id=RUN_ID,
+                        task_id=TASK_ID,
+                        attempt_id=ATTEMPT_ID,
+                        tool_name="echo",
+                        tool_version="1.0.0",
+                        capability_scope=SCOPE,
+                        sensitivity=SensitivityClass.READ_ONLY,
+                        input_trust=TrustClassification.USER_SUPPLIED,
+                        input_sha256=boundary_digest(payload),
+                        requested_at=NOW,
+                    ),
+                    grants=[grant],
+                    now=NOW,
+                )
+
+            hist_str_payload: dict[str, Any] = {"$boundary_replay": "caller-string"}
+            hist_obj_payload: dict[str, Any] = {
+                "query": "hello",
+                "$boundary_replay": {"raw_input_tag": None},
+            }
+            hist_obj2_payload: dict[str, Any] = {
+                "$boundary_replay": {"caller_value": "x", "extra": 1}
+            }
+
+            async with session_factory() as session:
+                repo = ToolInvocationRepository(session)
+                for inv_id, key, payload in (
+                    ("hist-br-str-inv", "hist-br-str-key", hist_str_payload),
+                    ("hist-br-obj-inv", "hist-br-obj-key", hist_obj_payload),
+                    ("hist-br-obj2-inv", "hist-br-obj2-key", hist_obj2_payload),
+                ):
+                    await repo.create_tool_invocation(
+                        ToolInvocation(
+                            tool_invocation_id=inv_id,
+                            run_id=RUN_ID,
+                            task_id=TASK_ID,
+                            attempt_id=ATTEMPT_ID,
+                            tool_name="echo",
+                            tool_version="1.0.0",
+                            status=ToolInvocationStatus.FAILED,
+                            capability_scope=SCOPE,
+                            idempotency_key=key,
+                            input=payload,
+                            input_trust=TrustClassification.USER_SUPPLIED,
+                            error_code="invalid_input",
+                            status_reason="validation failed",
+                            requested_at=NOW,
+                            completed_at=NOW,
+                        ),
+                        organization_id=org_id,
+                        capability_decision=_seed_decision(payload),
+                    )
+                await session.commit()
+
+            runs: list[str] = []
+
+            async def counting(
+                args: StrictEchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                runs.append(args.query)
+                return {"echoed": args.query}
+
+            boundary = ToolBoundary(
+                secret_provider=NullSecretProvider(),
+                audit_store=SessionToolAuditStore(session_factory, clock=lambda: NOW),
+                event_publisher=NullEventPublisher(),
+                clock=lambda: NOW,
+            )
+            boundary.register(
+                ToolSpec(
+                    name="echo",
+                    version="1.0.0",
+                    sensitivity=SensitivityClass.READ_ONLY,
+                    input_model=StrictEchoInput,
+                    output_model=EchoOutput,
+                    timeout_seconds=5.0,
+                    handler=counting,
+                )
+            )
+            common = {
+                "run_id": RUN_ID,
+                "task_id": TASK_ID,
+                "attempt_id": ATTEMPT_ID,
+                "organization_id": str(org_id),
+                "grants": [grant],
+            }
+
+            # Identical INVALID_INPUT retries for string and object '$boundary_replay' replay cleanly.
+            for expected_id, key, payload in (
+                ("hist-br-str-inv", "hist-br-str-key", hist_str_payload),
+                ("hist-br-obj-inv", "hist-br-obj-key", hist_obj_payload),
+                ("hist-br-obj2-inv", "hist-br-obj2-key", hist_obj2_payload),
+            ):
+                replayed = await boundary.invoke(
+                    **invoke_kwargs(**common, idempotency_key=key, arguments=payload)
+                )
+                assert replayed.status is ToolOutcomeStatus.INVALID_INPUT
+                assert replayed.invocation.tool_invocation_id == expected_id
+
+            # A now-valid request without '$boundary_replay' must NOT replay the historical INVALID_INPUT row!
+            with pytest.raises(IdempotencyConflictError):
+                await boundary.invoke(
+                    **invoke_kwargs(
+                        **common,
+                        idempotency_key="hist-br-obj-key",
+                        arguments={"query": "hello"},
+                    )
+                )
+
+            # And under derived key, the valid request executes cleanly without poisoning.
+            valid = await boundary.invoke(
+                **invoke_kwargs(**common, arguments={"query": "hello"})
+            )
+            assert valid.succeeded
+            assert runs == ["hello"]
+        finally:
+            await engine.dispose()
+
+    async def test_grant_capability_scope_override_recomputes_effective_key_so_derived_calls_replay(
+        self, boundary_dependencies: dict[str, Any]
+    ) -> None:
+        """When grant.capability_scope differs from caller claim, effective_key and call.idempotency_key must derive from grant.capability_scope so identical authorized derived-key calls replay."""
+        from src.core.contracts.capabilities import (
+            CapabilityDecision,
+            CapabilityDecisionEffect,
+        )
+
+        from .conftest import NOW
+
+        authorized_grant = make_grant(capability_scope="authorized-scope")
+
+        def custom_decide(
+            *,
+            request: Any,
+            grants: Any,
+            now: Any,
+            approvals: Any = (),
+        ) -> CapabilityDecision:
+            return CapabilityDecision(
+                effect=CapabilityDecisionEffect.ALLOW,
+                grant_id=authorized_grant.grant_id,
+                request_fingerprint=request.fingerprint(),
+                decided_at=NOW,
+            )
+
+        runs: list[str] = []
+
+        async def counting(args: EchoInput, context: ToolCallContext) -> dict[str, str]:
+            runs.append(args.query)
+            return {"echoed": args.query}
+
+        deps = {**boundary_dependencies, "decide": custom_decide}
+        boundary = ToolBoundary(**deps)
+        boundary.register(
+            ToolSpec(
+                name="echo",
+                version="1.0.0",
+                sensitivity=SensitivityClass.READ_ONLY,
+                input_model=EchoInput,
+                output_model=EchoOutput,
+                timeout_seconds=5.0,
+                handler=counting,
+            )
+        )
+
+        for payload in ({"query": "plain-grant"}, {"query": "doi:sk-abcdefgh1"}):
+            first = await boundary.invoke(
+                **invoke_kwargs(
+                    capability_scope="caller-claim-a",
+                    grants=[authorized_grant],
+                    arguments=payload,
+                )
+            )
+            assert first.succeeded
+            assert first.invocation.capability_scope == "authorized-scope"
+
+            # Same authorized grant scope via a different caller claim OR directly via authorized-scope must replay!
+            second = await boundary.invoke(
+                **invoke_kwargs(
+                    capability_scope="caller-claim-b",
+                    grants=[authorized_grant],
+                    arguments=payload,
+                )
+            )
+            third = await boundary.invoke(
+                **invoke_kwargs(
+                    capability_scope="authorized-scope",
+                    grants=[authorized_grant],
+                    arguments=payload,
+                )
+            )
+            assert second.succeeded
+            assert third.succeeded
+            assert (
+                second.invocation.tool_invocation_id
+                == first.invocation.tool_invocation_id
+            )
+            assert (
+                third.invocation.tool_invocation_id
+                == first.invocation.tool_invocation_id
+            )
+            assert second.invocation.idempotency_key == first.invocation.idempotency_key
+            assert third.invocation.idempotency_key == first.invocation.idempotency_key
+
+        assert runs == ["plain-grant", "doi:sk-abcdefgh1"]
+
+    def test_replay_scope_tag_migration_upgrade_and_downgrade_sqlite(
+        self, tmp_path: Any
+    ) -> None:
+        """Real SQLite Alembic Operations upgrade/downgrade for b2c3d4e5f6a7 adds and drops nullable replay_scope_tag while preserving existing rows."""
+        import importlib.util
+        from pathlib import Path
+
+        from alembic.config import Config
+        from alembic.migration import MigrationContext
+        from alembic.operations import Operations
+        from alembic.script import ScriptDirectory
+        from sqlalchemy import create_engine, inspect, text
+
+        repo_root = Path(__file__).resolve().parents[4]
+        migration_path = (
+            repo_root
+            / "alembic"
+            / "versions"
+            / "b2c3d4e5f6a7_add_tool_invocation_replay_scope_tag.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            "replay_scope_tag_mig", migration_path
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        assert mod.revision == "b2c3d4e5f6a7"
+        assert mod.down_revision == "a1f4c8e2d9b7"
+
+        config = Config(str(repo_root / "alembic.ini"))
+        script = ScriptDirectory.from_config(config)
+        assert script.get_heads() == ["b2c3d4e5f6a7"]
+
+        engine = create_engine(f"sqlite:///{tmp_path / 'replay_mig.db'}")
+        try:
+            with engine.begin() as conn:
+                conn.exec_driver_sql(
+                    "CREATE TABLE agent_tool_invocations ("
+                    "tool_invocation_id VARCHAR(255) PRIMARY KEY, "
+                    "idempotency_key VARCHAR(512) NOT NULL)"
+                )
+                conn.exec_driver_sql(
+                    "INSERT INTO agent_tool_invocations (tool_invocation_id, idempotency_key) "
+                    "VALUES ('legacy-1', 'key-1')"
+                )
+            with engine.begin() as conn:
+                ctx = MigrationContext.configure(conn)
+                with Operations.context(ctx):
+                    mod.upgrade()
+
+            insp = inspect(engine)
+            cols = {c["name"]: c for c in insp.get_columns("agent_tool_invocations")}
+            assert "replay_scope_tag" in cols
+            assert cols["replay_scope_tag"]["nullable"] is True
+            with engine.connect() as conn:
+                row = conn.execute(
+                    text(
+                        "SELECT tool_invocation_id, replay_scope_tag "
+                        "FROM agent_tool_invocations WHERE tool_invocation_id = 'legacy-1'"
+                    )
+                ).one()
+                assert row == ("legacy-1", None)
+
+            with engine.begin() as conn:
+                ctx = MigrationContext.configure(conn)
+                with Operations.context(ctx):
+                    mod.downgrade()
+
+            insp_after = inspect(engine)
+            cols_after = {
+                c["name"] for c in insp_after.get_columns("agent_tool_invocations")
+            }
+            assert "replay_scope_tag" not in cols_after
+        finally:
+            engine.dispose()

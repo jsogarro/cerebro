@@ -511,6 +511,7 @@ class SessionToolAuditStore:
             ("producer_kind", row.producer_kind, invocation.producer_kind.value),
             ("requested_at", _utc(row.requested_at), _utc(invocation.requested_at)),
             ("schema_version", row.contract_schema_version, invocation.schema_version),
+            ("replay_scope_tag", row.replay_scope_tag, invocation.replay_scope_tag),
         )
         for field_name, persisted_value, requested_value in immutable_fields:
             if persisted_value != requested_value:
@@ -590,6 +591,7 @@ class SessionToolAuditStore:
             completed_at=_utc(row.completed_at),
             lease_owner_id=row.lease_owner_id,
             lease_expires_at=_utc(row.lease_expires_at),
+            replay_scope_tag=row.replay_scope_tag,
         )
 
     @staticmethod
