@@ -257,7 +257,7 @@ A field is listed here when a production module outside `src/core/config.py` rea
 | `ENABLE_TRACING` | `false` | `src/core/otel.py` (`is_otel_enabled`) | activates the private OpenTelemetry `TracerProvider` and FastAPI, SQLAlchemy, httpx and workflow/worker/provider/tool instrumentation in the API lifespan; overridden by `OTEL_SDK_DISABLED=true` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | `src/core/otel.py` (`init_otel`) | OTLP/HTTP trace endpoint (standard port `4318`; a base URL without `/v1/traces` has `/v1/traces` appended); supports standard OTLP collectors and Langfuse's OTLP endpoint; when unset with `ENABLE_TRACING=true`, spans stay in-process with no network export |
 | `OTEL_SERVICE_NAME` | `cerebro-api` | `src/core/otel.py` (`init_otel`) | `service.name` resource attribute on the private OpenTelemetry `TracerProvider` |
-| `ENABLE_CONTEXT_COMPACTION_TELEMETRY` | `false` | `src/core/telemetry.py` (`telemetry_enabled`) | token-count measurements logged by supervisors and `DirectExecutionService` |
+| `ENABLE_CONTEXT_COMPACTION_TELEMETRY` | `false` | `src/core/telemetry.py` (`telemetry_enabled`) | token-count measurements logged by `WorkingMemoryManager` and `MultiTierMemorySystem` |
 | `LANGFUSE_ENABLED` | `false` | `src/core/tracing.py` (`_initialize_langfuse`), `src/api/main.py` (`lifespan`) | enables the Langfuse client, created eagerly at startup |
 | `LANGFUSE_PUBLIC_KEY` | unset | `src/core/tracing.py` (`_initialize_langfuse`) | required when enabled; with a missing key the client is not created and a warning is logged |
 | `LANGFUSE_SECRET_KEY` | unset | `src/core/tracing.py` (`_initialize_langfuse`) | required when enabled; same rule as the public key |

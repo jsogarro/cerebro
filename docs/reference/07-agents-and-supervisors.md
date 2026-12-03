@@ -124,7 +124,7 @@ Every worker call in a supervisor phase goes through `_send_worker_verified`, wh
 
 `src/qa/mast.py` (`MASTLabeler`) labels each verification result with failure modes and returns them in `AgentResult.metadata` (`mast_failures`, `mast_confidence`, `verification_rounds`, `revision_history`). The labels are `FM-1.1` (disobey task specification), `FM-1.3` (step repetition), `FM-1.5` (unaware of termination conditions), `FM-2.6` (reasoning-action mismatch) and `FM-3.2` (no or incomplete verification).
 
-Concrete supervisor graph phases call workers one at a time through `_send_worker_verified`. Content, analytics and finance graphs run one pass; the research graph runs its own bounded refinement loop via the `continue` edge after `evaluate_consensus`. On the supervisor API, `coordination_mode` and `supervision_strategy` shape worker assignment, coordination plans and response metadata in `SupervisorCoordinationService` rather than changing execution inside the supervisor graphs.
+Concrete supervisor graph phases call workers one at a time through `_send_worker_verified`. Content, analytics and finance graphs run one pass; the research graph runs its own bounded refinement loop via the `continue` edge after `evaluate_consensus`. On the supervisor API, `coordination_mode` shapes worker assignment on `/execute` and the coordination plan on `/coordinate`, while `supervision_strategy` sets response metadata and the estimated `refinement_rounds`; neither changes execution inside the supervisor graphs.
 
 ### Where supervisors run
 
