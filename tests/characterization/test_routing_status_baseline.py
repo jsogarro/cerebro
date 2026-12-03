@@ -106,6 +106,7 @@ def test_parallel_status_and_event_vocabularies_remain_legacy_compatibility_inpu
         "cancelled",
     }
     assert {event.value for event in WSMessageType} >= {
+        "project.started",
         "project.completed",
         "project.failed",
         "project.cancelled",

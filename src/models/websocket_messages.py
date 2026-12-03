@@ -21,13 +21,19 @@ class WSMessageType(StrEnum):
 
     # Agent activity updates
     AGENT_STARTED = "agent.started"
+    AGENT_PROGRESS = "agent.progress"
     AGENT_COMPLETED = "agent.completed"
     AGENT_FAILED = "agent.failed"
 
     # Project lifecycle events
+    PROJECT_STARTED = "project.started"
     PROJECT_COMPLETED = "project.completed"
     PROJECT_FAILED = "project.failed"
     PROJECT_CANCELLED = "project.cancelled"
+
+    # Workflow events
+    WORKFLOW_PHASE_STARTED = "workflow.phase.started"
+    WORKFLOW_PHASE_COMPLETED = "workflow.phase.completed"
 
     # System events
     ERROR = "error"
@@ -84,6 +90,17 @@ class AgentUpdate(BaseModel):
     started_at: datetime | None = None
     completed_at: datetime | None = None
     estimated_duration_seconds: int | None = None
+
+
+class WorkflowPhaseUpdate(BaseModel):
+    """Workflow phase update data."""
+
+    phase_name: str = Field(..., description="Name of the workflow phase")
+    phase_status: str = Field(..., description="Phase execution status")
+    description: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    agents_involved: list[str] = Field(default_factory=list)
 
 
 class CLIProgressBar(BaseModel):
