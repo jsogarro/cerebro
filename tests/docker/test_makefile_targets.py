@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import re
+import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -30,6 +31,17 @@ def _target_block(makefile: str, target: str) -> tuple[str, list[str]]:
     header = match.group(1)
     recipe_lines = [line.lstrip("\t") for line in match.group(2).splitlines()]
     return header, recipe_lines
+
+
+def _documented_backup_all_block() -> str:
+    doc_text = BACKUP_RECOVERY_DOC_PATH.read_text(encoding="utf-8")
+    doc_match = re.search(
+        r"^```make\n(backup-all:\n[\s\S]*?)\n```$",
+        doc_text,
+        re.MULTILINE,
+    )
+    assert doc_match is not None, "backup-all make block missing"
+    return f"{doc_match.group(1)}\n"
 
 
 def test_makefile_has_no_test_docker_target_or_reference() -> None:
@@ -81,12 +93,12 @@ def test_backup_all_names_database_redis_and_backup_restore() -> None:
     assert "database" in message.lower() and "redis" in message.lower()
     assert "database and redis backup created in backups/" not in message.lower()
     assert re.search(
-        r"database\b(?:(?!redis)[^;\n])*\bbackups/(?!\$\$)",
+        r"""database\b(?:(?!redis)[^;\n])*(?<![/\w.-])backups/(?=$|[\s,;:)"']|\.(?=$|[\s)"']))""",
         message,
         re.IGNORECASE,
     )
     assert re.search(
-        r"redis\b(?:(?!database)[^;\n])*\bbackups/\$\$\(date \+%Y%m%d\)/redis_backup\.rdb",
+        r"""redis\b(?:(?!database)[^;\n])*(?<![/\w.-])backups/\$\$\(date \+%Y%m%d\)/redis_backup\.rdb(?=$|[\s,;:)"']|\.(?=$|[\s)"']))""",
         message,
         re.IGNORECASE,
     )
@@ -94,16 +106,12 @@ def test_backup_all_names_database_redis_and_backup_restore() -> None:
 
 def test_backup_all_docs_match_makefile_destinations() -> None:
     _, makefile_recipe = _target_block(_makefile_text(), "backup-all")
-    doc_text = BACKUP_RECOVERY_DOC_PATH.read_text(encoding="utf-8")
-    doc_match = re.search(
-        r"^```make\nbackup-all:\n((?:(?:    |\t)[^\n]*\n)+)```$",
-        doc_text,
-        re.MULTILINE,
-    )
-    assert (
-        doc_match is not None
-    ), "backup-all recipe block not found in docs/backup-recovery.md"
-    doc_recipe = [line.lstrip(" \t") for line in doc_match.group(1).splitlines()]
+    block_lines = _documented_backup_all_block().splitlines()
+    raw_recipe_lines = block_lines[1:]
+    assert raw_recipe_lines
+    for line in raw_recipe_lines:
+        assert line.startswith("\t"), f"expected tab-indented recipe line: {line!r}"
+    doc_recipe = [line.removeprefix("\t") for line in raw_recipe_lines]
     assert doc_recipe == makefile_recipe
 
     setup_lines = [
@@ -116,6 +124,23 @@ def test_backup_all_docs_match_makefile_destinations() -> None:
     assert "`make db-backup` (to `backups/`)" in setup_row
     assert "`backups/<date>/redis_backup.rdb`" in setup_row
     assert "`scripts/backup_restore.py`" in setup_row
+
+
+def test_backup_all_doc_recipe_passes_make_dry_run(tmp_path: Path) -> None:
+    _, makefile_recipe = _target_block(_makefile_text(), "backup-all")
+    doc_makefile = tmp_path / "Makefile"
+    doc_makefile.write_text(_documented_backup_all_block(), encoding="utf-8")
+
+    result = subprocess.run(
+        ["make", "-n", "-f", str(doc_makefile), "backup-all"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    expected_lines = [line.lstrip("@").replace("$$", "$") for line in makefile_recipe]
+    assert result.stdout.splitlines() == expected_lines
 
 
 def test_integration_conftest_removes_unused_docker_compose_fixtures() -> None:
