@@ -31,6 +31,7 @@ from src.core.claims._provenance_loader import (
     load_run_provenance_records_with_limit,
 )
 from src.core.claims.materiality import DELIVERABLE_ARTIFACT_KINDS
+from src.core.contracts.locators import InvalidLocatorError, parse_locator
 from src.core.contracts.redaction import (
     MIN_REDACTABLE_SECRET_LENGTH,
     REDACTION_MARKER,
@@ -79,7 +80,7 @@ _NESTED_USERINFO_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)(?:https?:[\\/]*|[\\/]{2,})[^\\/?#\s]*@"
 )
 _QUERY_CREDENTIAL_EXACT: Final[frozenset[str]] = frozenset(
-    {"sig", "jwt", "session", "key", "tempurlsig"}
+    {"sig", "jwt", "session", "key", "tempurlsig", "code"}
 )
 _QUERY_CREDENTIAL_SUFFIXES: Final[tuple[str, ...]] = (
     "signature",
@@ -111,6 +112,9 @@ _KEY_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]")
 _PARAM_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"[?&#;/]")
 _QUERY_DELIM_RE: Final[re.Pattern[str]] = re.compile(r"([&;])")
 _KEY_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"[\s,]+")
+_EMBEDDED_DOI_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)(?:https?://(?:[a-z0-9-]+\.)*doi\.org\.?(?::\d+)?/|doi:)"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -421,7 +425,7 @@ def _is_safe_doi(doi: str) -> bool:
     return not any(tok in lowered for tok in ("@", "://", ":/", "%40"))
 
 
-def _strip_http_authority_userinfo(scheme: str, netloc: str) -> str | None:
+def _strip_http_authority_userinfo(scheme: str, netloc: str) -> tuple[str, str] | None:
     hostport = netloc.rpartition("@")[2] if "@" in netloc else netloc
     if not hostport or "@" in hostport or "%40" in hostport.lower():
         return None
@@ -432,7 +436,41 @@ def _strip_http_authority_userinfo(scheme: str, netloc: str) -> str | None:
         _ = checked.port
     except ValueError:
         return None
-    return hostport
+    return hostport, checked.hostname
+
+
+def _is_doi_resolver_host(hostname: str) -> bool:
+    normalized = hostname.rstrip(".").lower()
+    return normalized == "doi.org" or normalized.endswith(".doi.org")
+
+
+def _has_doi_secret_variant(
+    uri: str, *, is_doi_host: bool, matcher: _SecretMatcher
+) -> bool:
+    if not matcher.raw_longest_first:
+        return False
+    variants, converged = _decode_variants(uri)
+    if not converged:
+        return True
+    candidates = (uri, *variants)
+    if not is_doi_host and not any(
+        _EMBEDDED_DOI_RE.search(candidate) for candidate in candidates
+    ):
+        return False
+    return any(
+        matcher.has_known_secret(candidate, case_insensitive=True)
+        for candidate in candidates
+    )
+
+
+def _upload_canonical_locator(raw_locator: str) -> str | None:
+    if not raw_locator:
+        return None
+    head = raw_locator.split("|", 1)[0]
+    try:
+        return str(parse_locator(head).canonical)
+    except InvalidLocatorError:
+        return None
 
 
 def _sanitize_http_uri(cleaned: str, *, matcher: _SecretMatcher) -> str | None:
@@ -445,9 +483,10 @@ def _sanitize_http_uri(cleaned: str, *, matcher: _SecretMatcher) -> str | None:
         return None
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         return None
-    hostport = _strip_http_authority_userinfo(parsed.scheme, parsed.netloc)
-    if hostport is None:
+    authority = _strip_http_authority_userinfo(parsed.scheme, parsed.netloc)
+    if authority is None:
         return None
+    hostport, hostname = authority
     path = _strip_nested_url_userinfo(parsed.path)
     query = _strip_nested_url_userinfo(parsed.query)
     fragment = _strip_nested_url_userinfo(parsed.fragment)
@@ -459,6 +498,10 @@ def _sanitize_http_uri(cleaned: str, *, matcher: _SecretMatcher) -> str | None:
     if path is None or query is None or fragment is None:
         return None
     rebuilt = urlunsplit((parsed.scheme, hostport, path, query, fragment))
+    if _has_doi_secret_variant(
+        rebuilt, is_doi_host=_is_doi_resolver_host(hostname), matcher=matcher
+    ):
+        return None
     return matcher.redact_uri(rebuilt)
 
 
@@ -803,19 +846,26 @@ def _build_evidence_entities(
         node = _node_id("evidence", ev.evidence_id)
         evidence_nodes[ev.evidence_id] = node
         snapshot = artifacts_by_id.get(ev.snapshot_artifact_id)
+        is_upload = _is_upload_evidence(ev, snapshot)
+        locator = (
+            _upload_canonical_locator(ev.locator)
+            if is_upload
+            else matcher.redact_text(ev.locator)
+        )
         attrs: dict[str, Any] = {
             "prov:type": _qname("cerebro:Evidence"),
             "cerebro:evidence_id": ev.evidence_id,
             "cerebro:content_sha256": ev.content_sha256,
-            "cerebro:locator": matcher.redact_text(ev.locator),
             "cerebro:trust": ev.trust,
             "cerebro:source_type": matcher.redact_text(ev.source_type),
             "cerebro:producer_kind": ev.producer_kind,
         }
+        if locator is not None:
+            attrs["cerebro:locator"] = locator
         doi = _snapshot_doi(snapshot, matcher=matcher)
         if doi is not None:
             attrs["cerebro:doi"] = doi
-        if not _is_upload_evidence(ev, snapshot) and (
+        if not is_upload and (
             snapshot is None or ev.source_uri != snapshot.storage_uri
         ):
             clean_uri = _sanitize_external_source_uri(ev.source_uri, matcher=matcher)

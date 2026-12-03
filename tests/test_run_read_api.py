@@ -3837,3 +3837,331 @@ async def test_run_provenance_sql_edge_precount_matches_emitted_edges_with_unres
     assert rejected.status_code == 413, rejected.text
     assert rejected.json()["error"]["details"]["counts"]["edges"] == 12
     assert not called
+
+
+async def test_run_provenance_api_redacts_azure_code_doi_org_secret_and_upload_locator_annotations(
+    seeded, monkeypatch
+) -> None:
+    from src.core.acquisition.search_result import RetrievedSource
+    from src.core.config import settings
+
+    mixed_secret = "Cerebro_DoiOrg_MixedCase_98765"
+    monkeypatch.setattr(settings, "OPENALEX_API_KEY", mixed_secret)
+
+    doi_org_uri = RetrievedSource(doi=f"10.1000/{mixed_secret.lower()}").uri()
+    assert doi_org_uri == f"https://doi.org/10.1000/{mixed_secret.lower()}"
+
+    client, factory = seeded
+    async with factory() as db:
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-re-review",
+            external_uri="https://myfunc.azurewebsites.net/api/search?code=API_AZURE_FUNC_KEY_999&ref=ok",
+        )
+        org_id = uuid.UUID(ORG_A)
+        db.add_all(
+            [
+                AgentEvidence(
+                    evidence_id="prov-re-review-ev-doi-org",
+                    run_id="prov-re-review",
+                    task_id="prov-re-review-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri=doi_org_uri,
+                    snapshot_artifact_id="prov-re-review-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:0-10",
+                    locator_scheme="bytes",
+                    locator_start=0,
+                    locator_end=10,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=30),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-re-review-ev-upload-heading",
+                    run_id="prov-re-review",
+                    task_id="prov-re-review-task",
+                    organization_id=org_id,
+                    source_type="uploaded_document",
+                    source_uri="uploaded-document://66666666-6666-6666-6666-666666666666",
+                    snapshot_artifact_id="prov-re-review-snap-upload",
+                    content_sha256="33" * 32,
+                    locator="char:0-64|heading:Confidential_Restructuring_Memo|page:4",
+                    locator_scheme="char",
+                    locator_start=0,
+                    locator_end=64,
+                    trust="user_supplied",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=31),
+                ),
+            ]
+        )
+        await db.commit()
+
+    resp = await client.get(
+        "/api/v1/runs/prov-re-review/provenance", headers=_as(ORG_A)
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.text
+    for forbidden in (
+        "API_AZURE_FUNC_KEY_999",
+        mixed_secret,
+        mixed_secret.lower(),
+        "Confidential_Restructuring_Memo",
+    ):
+        assert forbidden not in body, f"Leaked: {forbidden}"
+
+    doc = resp.json()
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert ev_by_id["prov-re-review-ev-1"]["cerebro:source_uri"] == (
+        "https://myfunc.azurewebsites.net/api/search?code=[REDACTED]&ref=ok"
+    )
+    assert "cerebro:source_uri" not in ev_by_id["prov-re-review-ev-doi-org"]
+    assert (
+        ev_by_id["prov-re-review-ev-upload-heading"]["cerebro:locator"] == "char:0-64"
+    )
+
+
+async def test_run_provenance_sqlite_parent_edge_precount_scales_linearly_with_indexed_plan() -> (
+    None
+):
+    from sqlalchemy import event
+
+    from src.core.claims._provenance_loader import (
+        _count_run_provenance_edges_sql,
+        _count_run_provenance_nodes,
+    )
+
+    org_a = uuid.UUID(ORG_A)
+    org_b = uuid.UUID(ORG_B)
+
+    async def _measure_sparse_graph(n: int) -> tuple[int, int, list[tuple[Any, ...]]]:
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with engine.begin() as conn:
+            for model in (
+                AgentRun,
+                AgentRunTask,
+                AgentTaskAttempt,
+                AgentRunConfigSnapshot,
+                AgentToolInvocation,
+                AgentArtifact,
+                AgentEvidence,
+                AgentClaimSupport,
+            ):
+                await conn.run_sync(model.__table__.create)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+
+        async with factory() as seed_db:
+            await _seed_provenance_run(
+                seed_db,
+                ORG_A,
+                "other-run",
+                upload_uri="uploaded-document://77777777-7777-7777-7777-777777777777",
+            )
+            await _seed_provenance_run(
+                seed_db,
+                ORG_B,
+                "other-org-run",
+                upload_uri="uploaded-document://88888888-8888-8888-8888-888888888888",
+            )
+            run_id = f"sparse-{n}"
+            seed_db.add(
+                AgentRun(
+                    run_id=run_id,
+                    tenant_id=ORG_A,
+                    organization_id=org_a,
+                    workflow_definition_id="research.literature",
+                    workflow_definition_version="1.0.0",
+                    routing_policy_id="policy.default",
+                    routing_policy_version="1.0.0",
+                    idempotency_key=f"idem-{run_id}",
+                    requested_by="user-1",
+                    status="succeeded",
+                    created_at=T0,
+                    updated_at=T0,
+                )
+            )
+            seed_db.add(
+                AgentRunTask(
+                    task_id=f"{run_id}-task",
+                    run_id=run_id,
+                    organization_id=org_a,
+                    task_key="lit",
+                    task_type="research",
+                    objective="obj",
+                    idempotency_key=f"idem-{run_id}-task",
+                    assigned_worker_type="literature_review",
+                    status="succeeded",
+                    created_at=T0,
+                    updated_at=T0,
+                )
+            )
+            seed_db.add(
+                AgentArtifact(
+                    artifact_id=f"{run_id}-snap",
+                    run_id=run_id,
+                    task_id=f"{run_id}-task",
+                    organization_id=org_a,
+                    kind="source_snapshot",
+                    media_type="text/plain",
+                    storage_uri="file:///tmp/sparse-snap",
+                    content_sha256="11" * 32,
+                    status="final",
+                    trust="external_untrusted",
+                    producer="fetcher",
+                    producer_kind="system",
+                    metadata_={},
+                    created_at=T0,
+                    updated_at=T0,
+                )
+            )
+            ev_rows = [
+                # Same run_id, different organization_id: exercises independent tenant scoping.
+                AgentEvidence(
+                    evidence_id=f"{run_id}-ev-foreign-org",
+                    run_id=run_id,
+                    task_id=f"{run_id}-task",
+                    organization_id=org_b,
+                    source_type="search_result",
+                    source_uri="https://papers.example.org/foreign-org",
+                    snapshot_artifact_id=f"{run_id}-snap",
+                    content_sha256="11" * 32,
+                    locator="bytes:9000-9001",
+                    locator_scheme="bytes",
+                    locator_start=9000,
+                    locator_end=9001,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0,
+                )
+            ]
+            for idx in range(n):
+                ev_id = f"{run_id}-ev-{idx}"
+                if idx == 0:
+                    parents: list[str] = [
+                        "missing-parent",
+                        "other-run-ev-1",
+                        "other-org-run-ev-1",
+                        f"{run_id}-ev-foreign-org",
+                    ]
+                elif idx == 1:
+                    parents = [ev_id]  # self-loop only -> 0 emitted parent edges
+                else:
+                    # 1 real in-run parent + duplicate + cross-run/cross-org noise
+                    parents = [
+                        f"{run_id}-ev-{idx - 1}",
+                        f"{run_id}-ev-{idx - 1}",
+                        "other-run-ev-1",
+                        "other-org-run-ev-1",
+                    ]
+                ev_rows.append(
+                    AgentEvidence(
+                        evidence_id=ev_id,
+                        run_id=run_id,
+                        task_id=f"{run_id}-task",
+                        organization_id=org_a,
+                        source_type="search_result",
+                        source_uri=f"https://papers.example.org/p/{idx}",
+                        snapshot_artifact_id=f"{run_id}-snap",
+                        content_sha256="11" * 32,
+                        locator=f"bytes:{idx}-{idx + 1}",
+                        locator_scheme="bytes",
+                        locator_start=idx,
+                        locator_end=idx + 1,
+                        trust="external_untrusted",
+                        producer_kind="system",
+                        parent_evidence_ids=parents,
+                        acquired_at=T0 + timedelta(seconds=idx),
+                    )
+                )
+            seed_db.add_all(ev_rows)
+            await seed_db.commit()
+
+        captured_parent_sql: list[tuple[str, Any]] = []
+
+        def _capture_sql(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            parameters: Any,
+            _context: Any,
+            _executemany: bool,
+        ) -> None:
+            if "parent_ev_elem" in statement:
+                captured_parent_sql.append((statement, parameters))
+
+        event.listen(engine.sync_engine, "before_cursor_execute", _capture_sql)
+        try:
+            async with factory() as db:
+                counts = await _count_run_provenance_nodes(
+                    db, run_id=f"sparse-{n}", organization_id=org_a
+                )
+                conn = await db.connection()
+                raw = await conn.get_raw_connection()
+                driver_conn = raw.driver_connection
+                vm_ticks = 0
+
+                def _tick() -> None:
+                    nonlocal vm_ticks
+                    vm_ticks += 1
+
+                await driver_conn.set_progress_handler(_tick, 1)
+                try:
+                    total_edges = await _count_run_provenance_edges_sql(
+                        db,
+                        run_id=f"sparse-{n}",
+                        organization_id=org_a,
+                        counts=counts,
+                    )
+                finally:
+                    await driver_conn.set_progress_handler(None, 0)
+
+                assert len(captured_parent_sql) == 1
+                parent_sql, parent_params = captured_parent_sql[0]
+                plan = list(
+                    (
+                        await conn.exec_driver_sql(
+                            f"EXPLAIN QUERY PLAN {parent_sql}", parent_params
+                        )
+                    ).all()
+                )
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", _capture_sql)
+            await engine.dispose()
+
+        return total_edges, vm_ticks, plan
+
+    edges_100, ops_100, plan_100 = await _measure_sparse_graph(100)
+    edges_200, ops_200, _ = await _measure_sparse_graph(200)
+    edges_400, ops_400, _ = await _measure_sparse_graph(400)
+
+    # Exact emitted edge count: N snapshot edges + (N - 2) resolved parent edges.
+    assert edges_100 == 100 + 98
+    assert edges_200 == 200 + 198
+    assert edges_400 == 400 + 398
+
+    # Deterministic SQLite query plan check: parent lookup uses unique evidence_id index,
+    # never a second idx_agent_evidence_org_run scan (which creates an O(N^2) nested loop).
+    plan_details = [str(row[-1]) for row in plan_100]
+    org_run_scans = [
+        line for line in plan_details if "idx_agent_evidence_org_run" in line
+    ]
+    assert len(org_run_scans) == 1, (
+        f"Quadratic double org_run scan in plan: {plan_details}"
+    )
+    assert any("evidence_id=?" in line for line in plan_details), (
+        f"Expected indexed evidence_id lookup in plan: {plan_details}"
+    )
+
+    # Deterministic SQLite VM-instruction scaling check (quadratic is ~4x per 2x N / ~16x for 4x N).
+    assert ops_200 / ops_100 < 3.0, f"Non-linear 2x scaling: {ops_100} -> {ops_200}"
+    assert ops_400 / ops_100 < 6.0, f"Non-linear 4x scaling: {ops_100} -> {ops_400}"

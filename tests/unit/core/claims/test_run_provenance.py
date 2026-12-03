@@ -1941,3 +1941,347 @@ def test_build_run_provenance_edge_limit_counts_only_emitted_edges() -> None:
     with pytest.raises(ProvenanceTooLargeError) as exc_info:
         build_run_provenance(records, max_edges=11)
     assert exc_info.value.counts["edges"] == 12
+
+
+def test_build_run_provenance_redacts_azure_functions_code_query_param() -> None:
+    base = _make_fixture_records()
+    cases = [
+        (
+            "ev-az-direct",
+            "https://myfunc.azurewebsites.net/api/fetch?code=AZURE_FUNC_DIRECT_KEY_111&ref=1",
+        ),
+        (
+            "ev-az-upper",
+            "https://myfunc.azurewebsites.net/api/fetch?CODE=AZURE_FUNC_UPPER_KEY_222&ref=2",
+        ),
+        (
+            "ev-az-nested",
+            "https://proxy.example.org/r?ref=3&next=https%3A%2F%2Fmyfunc.azurewebsites.net%2Fapi%2Ffetch%3Fcode%3DAZURE_FUNC_NESTED_KEY_333",
+        ),
+        (
+            "ev-az-semi-frag",
+            "https://myfunc.azurewebsites.net/api/fetch?ref=4;code=AZURE_FUNC_SEMI_KEY_444#/cb?code=AZURE_FUNC_FRAG_KEY_555",
+        ),
+        (
+            "ev-benign-code-suffix",
+            "https://papers.example.org/search?country_code=US&status_code=200",
+        ),
+    ]
+    extra_ev = [
+        AgentEvidence(
+            evidence_id=ev_id,
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri=uri,
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        )
+        for ev_id, uri in cases
+    ]
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=(*base.evidence, *extra_ev),
+        claim_supports=base.claim_supports,
+    )
+    doc = build_run_provenance(records)
+    serialized = json.dumps(doc)
+    for forbidden in (
+        "AZURE_FUNC_DIRECT_KEY_111",
+        "AZURE_FUNC_UPPER_KEY_222",
+        "AZURE_FUNC_NESTED_KEY_333",
+        "AZURE_FUNC_SEMI_KEY_444",
+        "AZURE_FUNC_FRAG_KEY_555",
+    ):
+        assert forbidden not in serialized, f"Leaked: {forbidden}"
+
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert ev_by_id["ev-az-direct"]["cerebro:source_uri"] == (
+        "https://myfunc.azurewebsites.net/api/fetch?code=[REDACTED]&ref=1"
+    )
+    assert "ref=3" in ev_by_id["ev-az-nested"]["cerebro:source_uri"]
+    assert "ref=4" in ev_by_id["ev-az-semi-frag"]["cerebro:source_uri"]
+    assert ev_by_id["ev-benign-code-suffix"]["cerebro:source_uri"] == (
+        "https://papers.example.org/search?country_code=US&status_code=200"
+    )
+
+
+def test_build_run_provenance_suppresses_configured_secret_variants_in_doi_resolver_urls() -> (
+    None
+):
+    from urllib.parse import quote
+
+    from src.core.acquisition.search_result import RetrievedSource
+
+    mixed_secret = "MiXeD_CaSe_SeCrEt_98765"
+    special_secret = "MiXeD+CaSe/SeCrEt_43210"
+    base = _make_fixture_records()
+
+    retrieved_uri = RetrievedSource(doi=f"10.1000/{mixed_secret.lower()}").uri()
+    assert retrieved_uri == f"https://doi.org/10.1000/{mixed_secret.lower()}"
+
+    encoded_lower_special = quote(special_secret.lower(), safe="")
+    cases = [
+        ("ev-doi-https-lower", retrieved_uri),
+        ("ev-doi-https-exact", f"https://doi.org/10.1000/{mixed_secret}"),
+        ("ev-doi-https-upper", f"https://DOI.ORG/10.1000/{mixed_secret.upper()}"),
+        ("ev-doi-http-dx", f"http://dx.doi.org/10.1000/{mixed_secret.lower()}"),
+        (
+            "ev-doi-https-pct",
+            "https://doi.org/10.1000/mixed%5fcase%5fsecret%5f98765",
+        ),
+        (
+            "ev-doi-https-special",
+            f"https://doi.org/10.1000/{encoded_lower_special}",
+        ),
+        (
+            "ev-doi-nested-lower",
+            f"https://proxy.example.org/r?next={quote(retrieved_uri, safe='')}",
+        ),
+        ("ev-doi-https-benign", "https://doi.org/10.1000/benign.paper.2026"),
+    ]
+    extra_ev = [
+        AgentEvidence(
+            evidence_id=ev_id,
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="search_result",
+            source_uri=uri,
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        )
+        for ev_id, uri in cases
+    ]
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=(*base.evidence, *extra_ev),
+        claim_supports=base.claim_supports,
+    )
+    doc = build_run_provenance(
+        records, known_secret_values=frozenset({mixed_secret, special_secret})
+    )
+    serialized = json.dumps(doc)
+    for forbidden in (
+        mixed_secret,
+        mixed_secret.lower(),
+        mixed_secret.upper(),
+        special_secret,
+        special_secret.lower(),
+        encoded_lower_special,
+    ):
+        assert forbidden not in serialized, f"Leaked: {forbidden}"
+
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    for suppressed in (
+        "ev-doi-https-lower",
+        "ev-doi-https-exact",
+        "ev-doi-https-upper",
+        "ev-doi-http-dx",
+        "ev-doi-https-pct",
+        "ev-doi-https-special",
+        "ev-doi-nested-lower",
+    ):
+        assert "cerebro:source_uri" not in ev_by_id[suppressed]
+    assert ev_by_id["ev-doi-https-benign"]["cerebro:source_uri"] == (
+        "https://doi.org/10.1000/benign.paper.2026"
+    )
+
+
+def test_build_run_provenance_emits_only_canonical_span_for_uploaded_document_locators() -> (
+    None
+):
+    from src.core.acquisition.resolution import resolve
+
+    base = _make_fixture_records()
+    doc_bytes = (
+        b"Confidential Restructuring Plan\n"
+        b"Executive compensation details and board minutes.\n"
+        b"Line three\nLine four\nLine five\n"
+    )
+    annotated_locator = "char:0-31|heading:Confidential_Restructuring_Plan|page:2"
+
+    extra_ev = [
+        AgentEvidence(
+            evidence_id="ev-upload-heading",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="uploaded_document",
+            source_uri="uploaded-document://11111111-1111-1111-1111-111111111111",
+            snapshot_artifact_id="snap-upload",
+            content_sha256=DIGEST_C,
+            locator=annotated_locator,
+            locator_scheme="char",
+            locator_start=0,
+            locator_end=31,
+            trust="user_supplied",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        ),
+        AgentEvidence(
+            evidence_id="ev-upload-uri-only",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri="uploaded-document://22222222-2222-2222-2222-222222222222",
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:10-40|xpath:/doc/sec[1]|sheet:Executive_Comp",
+            locator_scheme="bytes",
+            locator_start=10,
+            locator_end=40,
+            trust="user_supplied",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        ),
+        AgentEvidence(
+            evidence_id="ev-upload-snap-only",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri="https://internal.example.org/opaque",
+            snapshot_artifact_id="snap-upload",
+            content_sha256=DIGEST_C,
+            locator="line:1-5|css:div.SecretBoardTitle",
+            locator_scheme="line",
+            locator_start=1,
+            locator_end=5,
+            trust="user_supplied",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        ),
+        AgentEvidence(
+            evidence_id="ev-upload-bad-annotation",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="uploaded_document",
+            source_uri="uploaded-document://33333333-3333-3333-3333-333333333333",
+            snapshot_artifact_id="snap-upload",
+            content_sha256=DIGEST_C,
+            locator="char:5-20|heading:Secret Heading With Spaces",
+            locator_scheme="char",
+            locator_start=5,
+            locator_end=20,
+            trust="user_supplied",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        ),
+        AgentEvidence(
+            evidence_id="ev-upload-unparseable",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="uploaded_document",
+            source_uri="uploaded-document://44444444-4444-4444-4444-444444444444",
+            snapshot_artifact_id="snap-upload",
+            content_sha256=DIGEST_C,
+            locator="corrupt-RAW_DOCUMENT_EXCERPT_LEAK",
+            locator_scheme="invalid",
+            locator_start=0,
+            locator_end=0,
+            trust="user_supplied",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        ),
+        AgentEvidence(
+            evidence_id="ev-external-heading",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri="https://papers.example.org/public-paper",
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="char:0-31|heading:Public_Section",
+            locator_scheme="char",
+            locator_start=0,
+            locator_end=31,
+            trust="external_untrusted",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        ),
+    ]
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=(*base.evidence, *extra_ev),
+        claim_supports=base.claim_supports,
+    )
+    doc = build_run_provenance(records)
+    serialized = json.dumps(doc)
+
+    for forbidden in (
+        "Confidential_Restructuring_Plan",
+        "Executive_Comp",
+        "SecretBoardTitle",
+        "Secret Heading With Spaces",
+        "RAW_DOCUMENT_EXCERPT_LEAK",
+    ):
+        assert forbidden not in serialized, f"Leaked: {forbidden}"
+
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert ev_by_id["ev-upload-heading"]["cerebro:locator"] == "char:0-31"
+    assert resolve(ev_by_id["ev-upload-heading"]["cerebro:locator"], doc_bytes) == (
+        resolve(annotated_locator, doc_bytes)
+    )
+    assert ev_by_id["ev-upload-uri-only"]["cerebro:locator"] == "bytes:10-40"
+    assert ev_by_id["ev-upload-snap-only"]["cerebro:locator"] == "line:1-5"
+    assert ev_by_id["ev-upload-bad-annotation"]["cerebro:locator"] == "char:5-20"
+    assert "cerebro:locator" not in ev_by_id["ev-upload-unparseable"]
+    assert (
+        ev_by_id["ev-external-heading"]["cerebro:locator"]
+        == "char:0-31|heading:Public_Section"
+    )

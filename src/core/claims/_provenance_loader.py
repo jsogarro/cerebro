@@ -13,6 +13,7 @@ from sqlalchemy import (
     and_,
     case,
     cast,
+    exists,
     func,
     literal,
     not_,
@@ -325,20 +326,19 @@ async def _count_run_provenance_edges_sql(
         select(child_ev.evidence_id, parent_id.label("parent_id"))
         .select_from(child_ev)
         .join(parent_elem, true())
-        .join(
-            parent_ev,
-            and_(
-                parent_ev.evidence_id == parent_id,
-                parent_ev.run_id == run_id,
-                parent_ev.organization_id == organization_id,
-            ),
-        )
         .where(
             child_ev.run_id == run_id,
             child_ev.organization_id == organization_id,
             child_ev.parent_evidence_ids.is_not(None),
             parent_is_str,
             parent_id != child_ev.evidence_id,
+            exists(
+                select(literal(1)).where(
+                    parent_ev.evidence_id == parent_id,
+                    parent_ev.run_id == run_id,
+                    parent_ev.organization_id == organization_id,
+                )
+            ),
         )
         .distinct()
         .subquery()
