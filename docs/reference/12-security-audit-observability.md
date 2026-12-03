@@ -73,7 +73,11 @@ After buffering an event, `AuditLogger` checks alert conditions and writes a `se
 
 ### Audit queries
 
-`POST /api/v1/admin/alerts/{alert_id}/acknowledge` (superuser only, with the other `/api/v1/admin` reads) marks a `security_alerts` row `acknowledged` and records the acknowledging user's id in `acknowledged_by`; an unknown id returns 404.
+Superuser-only routes in `src/api/routes/admin_security.py` read and update the audit tables directly:
+
+- `GET /api/v1/admin/audit-events` returns `audit_logs` rows newest first, with optional `event_type` filtering and bounded `limit`/`offset` pagination (`limit` 1–200, default 50).
+- `GET /api/v1/admin/alerts` returns `security_alerts` rows newest first, with optional `alert_type` and `status` filtering and bounded `limit`/`offset` pagination (`limit` 1–200, default 50).
+- `POST /api/v1/admin/alerts/{alert_id}/acknowledge` marks a `security_alerts` row `acknowledged` and records the acknowledging user's id in `acknowledged_by`; an unknown id returns 404.
 
 ## Security headers
 

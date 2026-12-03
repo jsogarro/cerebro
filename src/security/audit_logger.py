@@ -123,7 +123,7 @@ class AuditLogger:
         self.cache = cache_manager
         self.buffer_size = buffer_size
         self.flush_interval = flush_interval
-        self.alert_threshold = alert_threshold or self._default_alert_thresholds()
+        self.alert_threshold = self._effective_alert_thresholds(alert_threshold)
 
         # Structured logger
         self.logger = structlog.get_logger(__name__)
@@ -163,6 +163,14 @@ class AuditLogger:
             # a single event already means a sustained breach.
             "rate_limit_exceeded": 1,
         }
+
+    def _effective_alert_thresholds(
+        self, overrides: Mapping[str, int] | None
+    ) -> dict[str, int]:
+        defaults = self._default_alert_thresholds()
+        if not overrides:
+            return defaults
+        return {key: overrides.get(key, default) for key, default in defaults.items()}
 
     async def start(self) -> None:
         """Start the audit logger background tasks."""
@@ -669,5 +677,5 @@ class AuditLogger:
         return {
             **self.metrics,
             "buffer_size": len(self.log_buffer),
-            "alert_thresholds": self.alert_threshold,
+            "alert_thresholds": self._effective_alert_thresholds(self.alert_threshold),
         }

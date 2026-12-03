@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import inspect
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import src.agents.tools as tools_package
 import src.agents.tools.registry as registry_module
 from src.middleware.auth_middleware import AuthMiddleware
 from src.models.db.audit_log import AuditEventType, AuditLog
+from src.models.db.base import Base
 from src.models.db.security_alert import AlertSeverity, AlertType, SecurityAlert
+from src.models.db.user import User
 from src.repositories.base import BaseRepository
 from src.security.audit_logger import AuditLogger
 
@@ -98,6 +103,35 @@ def test_audit_logger_only_exposes_live_alert_thresholds() -> None:
     }
 
 
+def test_get_metrics_reports_only_effective_live_thresholds_under_partial_override() -> (
+    None
+):
+    partial_with_retired = AuditLogger(
+        alert_threshold={"failed_login_attempts": 3, "suspicious_activity": 10}
+    )
+    assert partial_with_retired.get_metrics()["alert_thresholds"] == {
+        "failed_login_attempts": 3,
+        "rate_limit_exceeded": 1,
+    }
+
+    reverse_partial = AuditLogger(
+        alert_threshold={"rate_limit_exceeded": 4, "xss_attempt": 2}
+    )
+    assert reverse_partial.get_metrics()["alert_thresholds"] == {
+        "failed_login_attempts": 5,
+        "rate_limit_exceeded": 4,
+    }
+
+    reverse_partial.alert_threshold = {
+        "failed_login_attempts": 2,
+        "suspicious_activity": 9,
+    }
+    assert reverse_partial.get_metrics()["alert_thresholds"] == {
+        "failed_login_attempts": 2,
+        "rate_limit_exceeded": 1,
+    }
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     (
@@ -113,14 +147,28 @@ def test_audit_logger_only_exposes_live_alert_thresholds() -> None:
             AuditEventType.LOGIN_FAILED,
             AlertType.FAILED_LOGIN_ATTEMPTS,
             AlertSeverity.HIGH,
-            3,
+            2,
+        ),
+        (
+            "failed_login_attempts",
+            AuditEventType.LOGIN_FAILED,
+            AlertType.FAILED_LOGIN_ATTEMPTS,
+            AlertSeverity.HIGH,
+            4,
         ),
         (
             "rate_limit_exceeded",
             AuditEventType.RATE_LIMIT_EXCEEDED,
             AlertType.API_RATE_LIMIT,
             AlertSeverity.MEDIUM,
-            3,
+            2,
+        ),
+        (
+            "rate_limit_exceeded",
+            AuditEventType.RATE_LIMIT_EXCEEDED,
+            AlertType.API_RATE_LIMIT,
+            AlertSeverity.MEDIUM,
+            4,
         ),
     ],
 )
@@ -162,6 +210,120 @@ async def test_each_live_alert_threshold_triggers_on_nth_event(
     assert store.alerts[0].alert_type is expected_alert_type
     assert store.alerts[0].severity is expected_severity
     assert logger.metrics["alerts_generated"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "threshold_key",
+        "event_type",
+        "expected_alert_type",
+        "expected_severity",
+        "expired_minutes",
+    ),
+    [
+        (
+            "failed_login_attempts",
+            AuditEventType.LOGIN_FAILED,
+            AlertType.FAILED_LOGIN_ATTEMPTS,
+            AlertSeverity.HIGH,
+            30,
+        ),
+        (
+            "rate_limit_exceeded",
+            AuditEventType.RATE_LIMIT_EXCEEDED,
+            AlertType.API_RATE_LIMIT,
+            AlertSeverity.MEDIUM,
+            10,
+        ),
+    ],
+)
+async def test_threshold_window_counts_recent_and_ignores_expired_rows_in_sqlite(
+    threshold_key: str,
+    event_type: AuditEventType,
+    expected_alert_type: AlertType,
+    expected_severity: AlertSeverity,
+    expired_minutes: int,
+) -> None:
+    """Real SQLite time-window query counts recent rows and ignores expired rows."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                Base.metadata.create_all,
+                tables=[
+                    Base.metadata.tables[model.__tablename__]
+                    for model in (User, AuditLog, SecurityAlert)
+                ],
+            )
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        now = datetime.now(UTC)
+        expired_ip = "203.0.113.55"
+        recent_ip = "203.0.113.56"
+
+        async with factory() as session:
+            session.add_all(
+                [
+                    AuditLog(
+                        event_type=event_type,
+                        action="expired_probe",
+                        ip_address=expired_ip,
+                        result="failure",
+                        created_at=now - timedelta(minutes=expired_minutes),
+                    ),
+                    AuditLog(
+                        event_type=event_type,
+                        action="expired_probe",
+                        ip_address=expired_ip,
+                        result="failure",
+                        created_at=now - timedelta(minutes=expired_minutes + 5),
+                    ),
+                    AuditLog(
+                        event_type=event_type,
+                        action="recent_probe",
+                        ip_address=recent_ip,
+                        result="failure",
+                        created_at=now - timedelta(minutes=1),
+                    ),
+                ]
+            )
+            await session.commit()
+
+        logger = AuditLogger(
+            session_factory=factory,
+            alert_threshold={threshold_key: 2},
+        )
+
+        # Only expired rows exist for expired_ip, so the first new event stays below 2.
+        await logger.log_event(
+            event_type=event_type,
+            action="window_probe",
+            ip_address=expired_ip,
+            result="failure",
+        )
+        await logger.flush_buffer()
+
+        async with factory() as session:
+            alerts = list((await session.execute(select(SecurityAlert))).scalars())
+        assert alerts == []
+
+        # One recent row already exists for recent_ip, so one new event reaches 2.
+        await logger.log_event(
+            event_type=event_type,
+            action="window_probe",
+            ip_address=recent_ip,
+            result="failure",
+        )
+        await logger.flush_buffer()
+
+        async with factory() as session:
+            alerts = list((await session.execute(select(SecurityAlert))).scalars())
+        assert len(alerts) == 1
+        assert alerts[0].alert_type is expected_alert_type
+        assert alerts[0].severity is expected_severity
+        assert alerts[0].ip_address == recent_ip
+    finally:
+        await engine.dispose()
 
 
 def test_auth_middleware_has_no_exclude_paths_parameter() -> None:
