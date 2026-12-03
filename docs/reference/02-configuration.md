@@ -250,14 +250,14 @@ A field is listed here when a production module outside `src/core/config.py` rea
 
 ### Tracing and telemetry
 
-> **Off by default.** OpenTelemetry tracing (`ENABLE_TRACING=true`), Langfuse tracing (`LANGFUSE_ENABLED=true`, plus both keys) and compaction telemetry (`ENABLE_CONTEXT_COMPACTION_TELEMETRY=true`) are disabled. Setting `OTEL_EXPORTER_OTLP_ENDPOINT` alone does not activate OpenTelemetry tracing while `ENABLE_TRACING` is false, and setting `OTEL_SDK_DISABLED=true` overrides `ENABLE_TRACING=true`.
+> **Off by default.** OpenTelemetry tracing (`ENABLE_TRACING=true`) and Langfuse tracing (`LANGFUSE_ENABLED=true`, plus both keys) are disabled; compaction telemetry (`ENABLE_CONTEXT_COMPACTION_TELEMETRY=true`) is disabled and none of its three measurement helpers has a production caller in `src/`. Setting `OTEL_EXPORTER_OTLP_ENDPOINT` alone does not activate OpenTelemetry tracing while `ENABLE_TRACING` is false, and setting `OTEL_SDK_DISABLED=true` overrides `ENABLE_TRACING=true`.
 
 | Setting | Default | Read by | Effect |
 |---|---|---|---|
 | `ENABLE_TRACING` | `false` | `src/core/otel.py` (`is_otel_enabled`) | activates the private OpenTelemetry `TracerProvider` and FastAPI, SQLAlchemy, httpx and workflow/worker/provider/tool instrumentation in the API lifespan; overridden by `OTEL_SDK_DISABLED=true` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | `src/core/otel.py` (`init_otel`) | OTLP/HTTP trace endpoint (standard port `4318`; a base URL without `/v1/traces` has `/v1/traces` appended); supports standard OTLP collectors and Langfuse's OTLP endpoint; when unset with `ENABLE_TRACING=true`, spans stay in-process with no network export |
 | `OTEL_SERVICE_NAME` | `cerebro-api` | `src/core/otel.py` (`init_otel`) | `service.name` resource attribute on the private OpenTelemetry `TracerProvider` |
-| `ENABLE_CONTEXT_COMPACTION_TELEMETRY` | `false` | `src/core/telemetry.py` (`telemetry_enabled`) | token-count measurements logged by `WorkingMemoryManager` and `MultiTierMemorySystem` |
+| `ENABLE_CONTEXT_COMPACTION_TELEMETRY` | `false` | `src/core/telemetry.py` (`telemetry_enabled`) | guards token-count measurement helpers on `WorkingMemoryManager`, `MultiTierMemorySystem` and `DirectExecutionService` (none has a production caller in `src/`) |
 | `LANGFUSE_ENABLED` | `false` | `src/core/tracing.py` (`_initialize_langfuse`), `src/api/main.py` (`lifespan`) | enables the Langfuse client, created eagerly at startup |
 | `LANGFUSE_PUBLIC_KEY` | unset | `src/core/tracing.py` (`_initialize_langfuse`) | required when enabled; with a missing key the client is not created and a warning is logged |
 | `LANGFUSE_SECRET_KEY` | unset | `src/core/tracing.py` (`_initialize_langfuse`) | required when enabled; same rule as the public key |
