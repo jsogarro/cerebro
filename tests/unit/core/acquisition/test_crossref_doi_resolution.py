@@ -3131,3 +3131,222 @@ class TestCitationAgentCrossrefVerification:
                 "record": {"doi_matched": True, "title": "Unrelated Paper"},
             },
         ) == ("title_mismatch", "ev-4")
+
+    def test_trailing_space_secret_key_yields_stable_verification_hmac_across_fresh_processes_and_diverges(
+        self,
+    ) -> None:
+        """Validated SECRET_KEY with trailing space yields stable Crossref verification HMAC across fresh processes and diverges for distinct keys."""
+        import os
+        import subprocess
+        import sys
+
+        from src.core.config import Settings
+
+        key_trailing_space = "a" * 31 + " "
+        key_other = "a" * 31 + "b"
+        key_32 = "a" * 32
+        key_32_plus_space = "a" * 32 + " "
+
+        validated = Settings(_env_file=None, SECRET_KEY=key_trailing_space)
+        assert key_trailing_space == validated.SECRET_KEY
+
+        probe = (
+            "import json; "
+            "from src.agents.integrations.mcp_tool_specs import "
+            "doi_verification_digest, title_token_fingerprints; "
+            "print(json.dumps({"
+            "'doi': doi_verification_digest('10.1234/stable'), "
+            "'fps': title_token_fingerprints('Stable Academic Paper')"
+            "}))"
+        )
+
+        def _run_probe(secret_key: str) -> dict[str, Any]:
+            env = {
+                **os.environ,
+                "CEREBRO_DISABLE_DOTENV": "1",
+                "SECRET_KEY": secret_key,
+            }
+            proc = subprocess.run(
+                [sys.executable, "-c", probe],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return dict(json.loads(proc.stdout.strip()))
+
+        proc_a = _run_probe(key_trailing_space)
+        proc_b = _run_probe(key_trailing_space)
+        assert proc_a == proc_b
+
+        proc_other = _run_probe(key_other)
+        proc_32 = _run_probe(key_32)
+        proc_32_space = _run_probe(key_32_plus_space)
+        assert (
+            len(
+                {proc_a["doi"], proc_other["doi"], proc_32["doi"], proc_32_space["doi"]}
+            )
+            == 4
+        )
+        assert (
+            len(
+                {
+                    tuple(proc_a["fps"]),
+                    tuple(proc_other["fps"]),
+                    tuple(proc_32["fps"]),
+                    tuple(proc_32_space["fps"]),
+                }
+            )
+            == 4
+        )
+
+    @pytest.mark.asyncio
+    async def test_oversized_crossref_title_fails_closed_with_bounded_fingerprints_in_invocation_and_evidence(
+        self,
+    ) -> None:
+        """Oversized Crossref titles fail closed with bounded title_fingerprints in both invocation and evidence."""
+        from src.agents.integrations.mcp_tool_specs import (
+            title_fingerprints_match,
+            title_token_fingerprints,
+        )
+
+        # Exact 4,889-byte / 1,000-token title that previously expanded to ~68KB of fingerprints.
+        oversized_4889 = " ".join(f"w{i}" for i in range(1000))
+        assert len(oversized_4889.encode("utf-8")) == 4889
+        # Short string (<2048 chars) with too many distinct tokens (200 > cap).
+        many_tokens = " ".join(f"t{i}" for i in range(200))
+        assert len(many_tokens) < 2048
+        normal_title = "Bounded Title Verification in Academic Indexing"
+
+        titles_by_path = {
+            "/works/10.1234/oversized-4889": ("10.1234/oversized-4889", oversized_4889),
+            "/works/10.1234/many-tokens": ("10.1234/many-tokens", many_tokens),
+            "/works/10.1234/normal-title": ("10.1234/normal-title", normal_title),
+        }
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            raw_path = req.url.raw_path.decode("ascii")
+            entry = titles_by_path.get(raw_path)
+            if entry is None:
+                return httpx.Response(404)
+            doi_val, title_val = entry
+            return httpx.Response(
+                200, json={"message": {"DOI": doi_val, "title": [title_val]}}
+            )
+
+        recorded_evidence: list[dict[str, Any]] = []
+
+        class _CapturingRecorder:
+            async def record_api_response(
+                self, invocation: Any, organization_id: Any, *, source_uri: str
+            ) -> str:
+                recorded_evidence.append(
+                    plain((invocation.output or {}).get("record") or {})
+                )
+                return f"ev-bounded-{len(recorded_evidence)}"
+
+            async def record_fetched(
+                self,
+                invocation: Any,
+                organization_id: Any,
+                *,
+                bibliography: Any = None,
+                search_evidence_id: Any = None,
+            ) -> dict[str, Any]:
+                return {"status": "no_text", "evidence_id": None}
+
+        audit_store = InMemoryToolAuditStore()
+        integration = MCPIntegration(
+            mcp_client=ResearchToolSet(citation=_crossref_citation_tool(handler)),
+            enable_fallback=False,
+            identity=ToolCallIdentity("run-cap", "task-cap", "att-cap", None),
+            boundary=build_tool_boundary(audit_store=audit_store),
+            source_recorder=_CapturingRecorder(),
+        )
+        agent = CitationAgent(config={"mcp_integration": integration})
+
+        sources = [
+            {
+                "title": oversized_4889,
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/oversized-4889",
+            },
+            {
+                "title": many_tokens,
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/many-tokens",
+            },
+            {
+                "title": normal_title,
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/normal-title",
+            },
+        ]
+
+        res = await agent._verify_sources_with_mcp(sources)
+        details = res["verification_details"]
+
+        # Both oversized titles fail closed even when source title matches Crossref title verbatim.
+        assert details[0]["doi_status"] == "title_mismatch"
+        assert details[0]["verified"] is False
+        assert details[1]["doi_status"] == "title_mismatch"
+        assert details[1]["verified"] is False
+        # Normal title still resolves cleanly.
+        assert details[2]["doi_status"] == "resolved"
+        assert details[2]["verified"] is True
+
+        # Stored title_fingerprints are bounded ([]) in both durable invocations and recorded evidence.
+        assert len(recorded_evidence) == 3
+        for idx in (0, 1):
+            ev_fps = recorded_evidence[idx]["title_fingerprints"]
+            assert ev_fps == []
+            assert len(json.dumps(ev_fps)) <= 256
+
+        resolve_invs = [
+            inv
+            for inv in audit_store.invocations
+            if inv.tool_name == TOOL_RESOLVE_DOI
+            and inv.status is ToolInvocationStatus.SUCCEEDED
+        ]
+        assert len(resolve_invs) == 3
+        for inv in resolve_invs[:2]:
+            inv_record = plain((inv.output or {}).get("record") or {})
+            inv_fps = inv_record["title_fingerprints"]
+            assert inv_fps == []
+            assert len(json.dumps(inv_fps)) <= 256
+
+        # Direct helper bounds: oversized titles produce [], exact caps work, and oversized stored lists fail closed.
+        from src.agents.integrations.mcp_tool_specs import (
+            MAX_TITLE_FINGERPRINT_CHARS,
+            MAX_TITLE_FINGERPRINT_TOKENS,
+        )
+
+        exact_tokens = " ".join(f"t{i}" for i in range(MAX_TITLE_FINGERPRINT_TOKENS))
+        over_tokens = " ".join(f"t{i}" for i in range(MAX_TITLE_FINGERPRINT_TOKENS + 1))
+        exact_chars = "a" * MAX_TITLE_FINGERPRINT_CHARS
+        over_chars = "a" * (MAX_TITLE_FINGERPRINT_CHARS + 1)
+
+        assert (
+            len(title_token_fingerprints(exact_tokens)) == MAX_TITLE_FINGERPRINT_TOKENS
+        )
+        assert (
+            title_fingerprints_match(
+                exact_tokens, title_token_fingerprints(exact_tokens)
+            )
+            is True
+        )
+        assert title_token_fingerprints(over_tokens) == []
+        assert len(title_token_fingerprints(exact_chars)) == 1
+        assert title_token_fingerprints(over_chars) == []
+        assert title_token_fingerprints(oversized_4889) == []
+        assert title_token_fingerprints(many_tokens) == []
+        normal_fps = title_token_fingerprints(normal_title)
+        padded_matching_fps = [
+            *normal_fps,
+            *([normal_fps[0]] * (MAX_TITLE_FINGERPRINT_TOKENS + 1 - len(normal_fps))),
+        ]
+        assert len(padded_matching_fps) == MAX_TITLE_FINGERPRINT_TOKENS + 1
+        assert title_fingerprints_match(normal_title, padded_matching_fps) is False

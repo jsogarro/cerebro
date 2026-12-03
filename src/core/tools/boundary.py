@@ -62,6 +62,7 @@ import hmac
 import json
 import os
 import secrets
+import sys
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -258,6 +259,9 @@ class _Call:
     capability_scope: str
     idempotency_key: str
     redacted_input: Mapping[str, JsonValue]
+    input_sha256: str
+    raw_input_tag: str | None
+    derived_idempotency_key: str
     input_trust: TrustClassification
     producer_kind: ProducerKind
     prompt: RenderedPrompt | None
@@ -410,7 +414,18 @@ class ToolBoundary:
         prepared = self._prepare_input(
             spec=spec, arguments=arguments, secret_values=secret_values
         )
-        effective_key = idempotency_key or self._derive_idempotency_key(
+        scope_fields: dict[str, JsonValue] = {
+            "attempt_id": attempt_id,
+            "capability_scope": capability_scope,
+            "organization_id": organization_id,
+            "run_id": run_id,
+            "task_id": task_id,
+            "tool_name": spec.name,
+            "tool_version": spec.version,
+            "worker_scope": worker_scope,
+        }
+        raw_input_tag = _build_raw_input_tag(scope_fields, prepared.raw_input_digest)
+        derived_key = self._derive_idempotency_key(
             spec=spec,
             run_id=run_id,
             task_id=task_id,
@@ -420,6 +435,13 @@ class ToolBoundary:
             capability_scope=capability_scope,
             input_sha256=prepared.input_sha256,
             raw_input_digest=prepared.raw_input_digest,
+        )
+        has_explicit_key = bool(idempotency_key)
+        effective_key = idempotency_key or derived_key
+        recorded_input = _persisted_input(
+            prepared.redacted_input,
+            explicit_key=has_explicit_key,
+            raw_input_tag=raw_input_tag,
         )
 
         tool_invocation_id = self._id_factory()
@@ -433,7 +455,10 @@ class ToolBoundary:
             organization_id=organization_id,
             capability_scope=capability_scope,
             idempotency_key=effective_key,
-            redacted_input=prepared.redacted_input,
+            redacted_input=recorded_input,
+            input_sha256=prepared.input_sha256,
+            raw_input_tag=raw_input_tag,
+            derived_idempotency_key=derived_key,
             input_trust=input_trust,
             producer_kind=(
                 ProducerKind.SYSTEM
@@ -505,7 +530,35 @@ class ToolBoundary:
         # It is a provenance one: the recorded scope is sourced from an object
         # that actually authorized the call.
         grant = self._resolve_grant(decision, grants)
-        call = replace(call, capability_scope=grant.capability_scope)
+        if grant.capability_scope != call.capability_scope:
+            grant_raw_tag = _build_raw_input_tag(
+                {**scope_fields, "capability_scope": grant.capability_scope},
+                prepared.raw_input_digest,
+            )
+            grant_derived_key = self._derive_idempotency_key(
+                spec=spec,
+                run_id=run_id,
+                task_id=task_id,
+                attempt_id=attempt_id,
+                organization_id=organization_id,
+                worker_scope=worker_scope,
+                capability_scope=grant.capability_scope,
+                input_sha256=prepared.input_sha256,
+                raw_input_digest=prepared.raw_input_digest,
+            )
+            call = replace(
+                call,
+                capability_scope=grant.capability_scope,
+                raw_input_tag=grant_raw_tag,
+                derived_idempotency_key=grant_derived_key,
+                redacted_input=_persisted_input(
+                    prepared.redacted_input,
+                    explicit_key=has_explicit_key,
+                    raw_input_tag=grant_raw_tag,
+                ),
+            )
+        else:
+            call = replace(call, capability_scope=grant.capability_scope)
 
         # The dedup lookup happens **here**, downstream of the authorization
         # decision, and the ordering is the security property.
@@ -542,7 +595,9 @@ class ToolBoundary:
                     recovered,
                     spec=spec,
                     capability_scope=call.capability_scope,
-                    input_sha256=prepared.input_sha256,
+                    input_sha256=call.input_sha256,
+                    raw_input_tag=call.raw_input_tag,
+                    derived_idempotency_key=call.derived_idempotency_key,
                 )
                 if recovered.status in _REPLAYABLE_RECORD_STATUSES:
                     return self._replay(recovered, decision=decision)
@@ -564,7 +619,9 @@ class ToolBoundary:
                     replayed,
                     spec=spec,
                     capability_scope=call.capability_scope,
-                    input_sha256=prepared.input_sha256,
+                    input_sha256=call.input_sha256,
+                    raw_input_tag=call.raw_input_tag,
+                    derived_idempotency_key=call.derived_idempotency_key,
                 )
                 return self._replay(replayed, decision=decision)
 
@@ -586,7 +643,9 @@ class ToolBoundary:
                         pending,
                         spec=spec,
                         capability_scope=call.capability_scope,
-                        input_sha256=prepared.input_sha256,
+                        input_sha256=call.input_sha256,
+                        raw_input_tag=call.raw_input_tag,
+                        derived_idempotency_key=call.derived_idempotency_key,
                     )
                     return self._in_progress(pending, decision=decision)
 
@@ -627,7 +686,7 @@ class ToolBoundary:
             status=ToolInvocationStatus.REQUESTED,
             capability_scope=call.capability_scope,
             idempotency_key=effective_key,
-            input=prepared.redacted_input,
+            input=call.redacted_input,
             input_trust=input_trust,
             producer_kind=call.producer_kind,
             prompt_binding=(
@@ -647,7 +706,9 @@ class ToolBoundary:
                     existing,
                     spec=spec,
                     capability_scope=call.capability_scope,
-                    input_sha256=prepared.input_sha256,
+                    input_sha256=call.input_sha256,
+                    raw_input_tag=call.raw_input_tag,
+                    derived_idempotency_key=call.derived_idempotency_key,
                 )
                 if existing.status in _REPLAYABLE_RECORD_STATUSES:
                     return self._replay(existing, decision=decision)
@@ -725,7 +786,9 @@ class ToolBoundary:
                     conflict.invocation,
                     spec=spec,
                     capability_scope=call.capability_scope,
-                    input_sha256=prepared.input_sha256,
+                    input_sha256=call.input_sha256,
+                    raw_input_tag=call.raw_input_tag,
+                    derived_idempotency_key=call.derived_idempotency_key,
                 )
                 if conflict.invocation.status in _REPLAYABLE_RECORD_STATUSES:
                     return self._replay(conflict.invocation, decision=decision)
@@ -1121,7 +1184,12 @@ class ToolBoundary:
             _ensure_representable(redacted)
             digest = boundary_digest(redacted)
             raw_input_digest = _raw_input_digest_if_redacted(raw_payload, redacted)
-        except (ValidationError, RecursionError) as representation_error:
+        except (
+            ValidationError,
+            RecursionError,
+            TypeError,
+            ValueError,
+        ) as representation_error:
             return self._reject(
                 arguments=arguments,
                 error=representation_error,
@@ -1139,7 +1207,7 @@ class ToolBoundary:
         self,
         *,
         arguments: Mapping[str, Any],
-        error: ValidationError | RecursionError,
+        error: ValidationError | RecursionError | TypeError | ValueError,
         secret_values: frozenset[str],
     ) -> _RejectedInput:
         """Describe an unusable payload well enough to authorize and record it.
@@ -1164,7 +1232,7 @@ class ToolBoundary:
             _ensure_representable(redacted)
             digest = boundary_digest(redacted)
             raw_input_digest = _raw_input_digest_if_redacted(raw_payload, redacted)
-        except (ValidationError, RecursionError):
+        except (ValidationError, RecursionError, TypeError, ValueError):
             redacted = _unprocessable_input()
             digest = boundary_digest(redacted)
             raw_input_digest = None
@@ -1252,7 +1320,9 @@ class ToolBoundary:
                 conflict.invocation,
                 spec=call.spec,
                 capability_scope=call.capability_scope,
-                input_sha256=boundary_digest(call.redacted_input),
+                input_sha256=call.input_sha256,
+                raw_input_tag=call.raw_input_tag,
+                derived_idempotency_key=call.derived_idempotency_key,
             )
             if (
                 decision is not None
@@ -1424,20 +1494,21 @@ class ToolBoundary:
         scope: dict[str, JsonValue] = {}
         if worker_scope is not None:
             scope["worker_scope"] = worker_scope
-        if raw_input_digest is not None:
-            scope["raw_input_tag"] = _scoped_raw_input_tag(
-                {
-                    "attempt_id": attempt_id,
-                    "capability_scope": capability_scope,
-                    "organization_id": organization_id,
-                    "raw_input_digest": raw_input_digest,
-                    "run_id": run_id,
-                    "task_id": task_id,
-                    "tool_name": spec.name,
-                    "tool_version": spec.version,
-                    "worker_scope": worker_scope,
-                }
-            )
+        raw_input_tag = _build_raw_input_tag(
+            {
+                "attempt_id": attempt_id,
+                "capability_scope": capability_scope,
+                "organization_id": organization_id,
+                "run_id": run_id,
+                "task_id": task_id,
+                "tool_name": spec.name,
+                "tool_version": spec.version,
+                "worker_scope": worker_scope,
+            },
+            raw_input_digest,
+        )
+        if raw_input_tag is not None:
+            scope["raw_input_tag"] = raw_input_tag
         return boundary_digest(
             {
                 **scope,
@@ -1458,6 +1529,8 @@ class ToolBoundary:
         spec: ToolSpec,
         capability_scope: str,
         input_sha256: str,
+        raw_input_tag: str | None = None,
+        derived_idempotency_key: str | None = None,
     ) -> None:
         """Refuse to treat a lookup hit as a replay unless it is the same call.
 
@@ -1489,8 +1562,18 @@ class ToolBoundary:
                 f"capability_scope {recorded.capability_scope!r} != "
                 f"{capability_scope!r}"
             )
-        if boundary_digest(recorded.input) != input_sha256:
+        recorded_input, recorded_tag = _split_persisted_input(recorded.input)
+        if boundary_digest(recorded_input) != input_sha256:
             mismatches.append("input differs from the recorded request")
+        elif not _raw_input_tag_matches(
+            recorded,
+            recorded_tag=recorded_tag,
+            raw_input_tag=raw_input_tag,
+            derived_idempotency_key=derived_idempotency_key,
+        ):
+            mismatches.append(
+                "redacted input identity differs from the recorded request"
+            )
 
         if mismatches:
             raise IdempotencyConflictError(
@@ -1667,13 +1750,19 @@ def _redact_text(value: str | None, secret_values: frozenset[str]) -> str | None
     return cast(str, redact(value, known_secret_values=secret_values))
 
 
+_REDACTED_INPUT_TAG_KEY: Final[str] = "$raw_input_tag"
 _FALLBACK_IDEMPOTENCY_HMAC_KEY: Final[bytes] = secrets.token_bytes(32)
 
 
 def _idempotency_hmac_key() -> bytes:
     """Return a deployment-stable HMAC key for opaque raw-input idempotency tags."""
-    configured = os.environ.get("SECRET_KEY", "").strip()
-    if len(configured) >= 32:
+    env_key = os.environ.get("SECRET_KEY", "")
+    if len(env_key) >= 32:
+        return env_key.encode("utf-8")
+    config_mod = sys.modules.get("src.core.config")
+    settings_obj = getattr(config_mod, "settings", None)
+    configured = getattr(settings_obj, "SECRET_KEY", "")
+    if isinstance(configured, str) and len(configured) >= 32:
         return configured.encode("utf-8")
     return _FALLBACK_IDEMPOTENCY_HMAC_KEY
 
@@ -1685,16 +1774,13 @@ def _raw_input_digest_if_redacted(
     """Return a keyed opaque digest of ``raw_payload`` only when redaction changed it."""
     if redacted == raw_payload:
         return None
-    try:
-        canonical = json.dumps(
-            raw_payload,
-            allow_nan=False,
-            ensure_ascii=False,
-            separators=(",", ":"),
-            sort_keys=True,
-        )
-    except (TypeError, ValueError, RecursionError):
-        return None
+    canonical = json.dumps(
+        raw_payload,
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
     return hmac.new(
         _idempotency_hmac_key(),
         f"tool-boundary-raw-input-v1:{canonical}".encode(),
@@ -1716,6 +1802,53 @@ def _scoped_raw_input_tag(scope_payload: Mapping[str, JsonValue]) -> str:
         f"tool-boundary-idempotency-scope-v1:{canonical}".encode(),
         hashlib.sha256,
     ).hexdigest()
+
+
+def _build_raw_input_tag(
+    scope: Mapping[str, JsonValue],
+    raw_input_digest: str | None,
+) -> str | None:
+    if raw_input_digest is None:
+        return None
+    return _scoped_raw_input_tag({**scope, "raw_input_digest": raw_input_digest})
+
+
+def _persisted_input(
+    redacted_input: Mapping[str, JsonValue],
+    *,
+    explicit_key: bool,
+    raw_input_tag: str | None,
+) -> Mapping[str, JsonValue]:
+    if explicit_key and raw_input_tag is not None:
+        return {**redacted_input, _REDACTED_INPUT_TAG_KEY: raw_input_tag}
+    return redacted_input
+
+
+def _split_persisted_input(
+    recorded_input: Mapping[str, JsonValue],
+) -> tuple[Mapping[str, JsonValue], str | None]:
+    if _REDACTED_INPUT_TAG_KEY not in recorded_input:
+        return recorded_input, None
+    tag_value = recorded_input[_REDACTED_INPUT_TAG_KEY]
+    recorded_tag = tag_value if isinstance(tag_value, str) else ""
+    stripped = {k: v for k, v in recorded_input.items() if k != _REDACTED_INPUT_TAG_KEY}
+    return stripped, recorded_tag
+
+
+def _raw_input_tag_matches(
+    recorded: ToolInvocation,
+    *,
+    recorded_tag: str | None,
+    raw_input_tag: str | None,
+    derived_idempotency_key: str | None,
+) -> bool:
+    if raw_input_tag is None:
+        return recorded_tag is None
+    if recorded_tag is not None:
+        return hmac.compare_digest(recorded_tag, raw_input_tag)
+    return derived_idempotency_key is not None and hmac.compare_digest(
+        recorded.idempotency_key, derived_idempotency_key
+    )
 
 
 def _uuid4_hex() -> str:

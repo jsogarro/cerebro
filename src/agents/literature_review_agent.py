@@ -668,13 +668,18 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             if isinstance(raw_brief, DelegationContract) and not raw_brief.validate()
             else None
         )
+        raw_domains = task.input_data.get("domains", [])
+        domains = (
+            list(raw_domains) if isinstance(raw_domains, list | tuple) else raw_domains
+        )
         payload = {
-            "v": 4,
+            "v": 5,
             "agent_type": self.get_agent_type(),
             "agent_task_id": task.id,
             "query": task.input_data.get("query", ""),
-            "domains": sorted(task.input_data.get("domains", [])),
-            "max_sources": task.input_data.get("max_sources", 50),
+            "domains": domains,
+            "max_sources": task.input_data.get("max_sources", 20),
+            "prompt_max_sources": task.input_data.get("max_sources", 50),
             "year_start": task.input_data.get("year_start"),
             "year_end": task.input_data.get("year_end"),
             "depth_level": task.input_data.get(

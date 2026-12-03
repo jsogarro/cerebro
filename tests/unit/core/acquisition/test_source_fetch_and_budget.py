@@ -2251,6 +2251,155 @@ class TestLiteratureWorkerFullTextFetch:
         assert len(analysis_calls) == 5
 
     @pytest.mark.asyncio
+    async def test_literature_cache_key_and_offline_cache_distinguish_effective_max_sources_and_domain_order(
+        self,
+    ) -> None:
+        """Literature cache key distinguishes omitted vs explicit max_sources and preserves prompt-significant domain order."""
+        from src.agents.delegation_contract import (
+            DELEGATION_BRIEF_CONTEXT_KEY,
+            DelegationContract,
+        )
+        from src.agents.llm_worker_base import REVISION_FEEDBACK_CONTEXT_KEY
+
+        cache_store: dict[str, str] = {}
+
+        class _InMemoryCache:
+            async def get(self, key: str) -> str | None:
+                return cache_store.get(key)
+
+            async def setex(self, key: str, _ttl: int, value: str) -> None:
+                cache_store[key] = value
+
+        agent = LiteratureReviewAgent(cache_client=_InMemoryCache())
+
+        def _lit_task(
+            input_data: dict[str, Any], *, ctx: dict[str, Any] | None = None
+        ) -> AgentTask:
+            return AgentTask(
+                id="lit-cache-key-1",
+                agent_type="literature_review",
+                input_data=input_data,
+                context=ctx or {"task_id": "ctx-1"},
+            )
+
+        # Omitted max_sources (effective search=20, prompt=50) must differ from explicit 50, explicit 20, and explicit None.
+        t_omitted = _lit_task({"query": "consensus", "domains": ["medicine", "ai"]})
+        t_explicit_50 = _lit_task(
+            {"query": "consensus", "domains": ["medicine", "ai"], "max_sources": 50}
+        )
+        t_explicit_20 = _lit_task(
+            {"query": "consensus", "domains": ["medicine", "ai"], "max_sources": 20}
+        )
+        t_explicit_none = _lit_task(
+            {"query": "consensus", "domains": ["medicine", "ai"], "max_sources": None}
+        )
+        # Reversed domain order changes the rendered prompt ("Research domains: ai, medicine").
+        t_reordered = _lit_task({"query": "consensus", "domains": ["ai", "medicine"]})
+
+        keys = [
+            agent._generate_cache_key(t)
+            for t in (
+                t_omitted,
+                t_explicit_50,
+                t_explicit_20,
+                t_explicit_none,
+                t_reordered,
+            )
+        ]
+        assert len(set(keys)) == len(keys)
+
+        # Identical inputs still produce identical keys.
+        assert agent._generate_cache_key(t_omitted) == agent._generate_cache_key(
+            _lit_task({"query": "consensus", "domains": ["medicine", "ai"]})
+        )
+
+        # Revision feedback, delegation brief, and scope isolation remain intact.
+        brief = DelegationContract(
+            objective="Focus on empirical evaluations.",
+            output_format="JSON",
+            tool_guidance="No external tools.",
+            task_boundaries="Summarize retrieved sources only.",
+        )
+        isolated = [
+            agent._generate_cache_key(t_omitted),
+            agent._generate_cache_key(
+                _lit_task(
+                    t_omitted.input_data,
+                    ctx={"task_id": "ctx-1", REVISION_FEEDBACK_CONTEXT_KEY: "rev 1"},
+                )
+            ),
+            agent._generate_cache_key(
+                _lit_task(
+                    t_omitted.input_data,
+                    ctx={"task_id": "ctx-1", DELEGATION_BRIEF_CONTEXT_KEY: brief},
+                )
+            ),
+            agent._generate_cache_key(
+                _lit_task(
+                    t_omitted.input_data,
+                    ctx={"task_id": "ctx-1", "organization_id": "org-a"},
+                )
+            ),
+            agent._generate_cache_key(
+                _lit_task(
+                    t_omitted.input_data,
+                    ctx={"task_id": "ctx-1", "worker_scope": "w-2"},
+                )
+            ),
+        ]
+        assert len(set(isolated)) == len(isolated)
+
+        # End-to-end cacheable execution verifies distinct search limits and domain order do not collide.
+        observed_calls: list[tuple[int, list[str]]] = []
+
+        async def _stub_search(
+            input_data: dict[str, Any], _task: AgentTask | None = None
+        ) -> dict[str, Any]:
+            eff_max = input_data.get("max_sources", 20)
+            domains = list(input_data.get("domains", []))
+            observed_calls.append((eff_max, domains))
+            return {
+                "success": True,
+                "data_source": "mcp_tools",
+                "sources": [_make_source(1, url="https://example.org/non-arxiv")],
+                "total_found": 1,
+                "databases_searched": ["arxiv"],
+                "search_strategy": f"max={eff_max};domains={','.join(domains)}",
+            }
+
+        async def _stub_analysis(
+            input_data: dict[str, Any], *_args: Any, **_kwargs: Any
+        ) -> dict[str, Any]:
+            return {
+                "key_findings": [
+                    f"max={input_data.get('max_sources', 20)};domains={','.join(input_data.get('domains', []))}"
+                ],
+                "research_gaps": ["Gap"],
+                "methodologies_used": ["Method"],
+                "quality_assessment": "Solid",
+            }
+
+        agent._search_academic_sources = _stub_search  # type: ignore[method-assign]
+        agent._analyze_literature_with_gemini = _stub_analysis  # type: ignore[method-assign]
+
+        r_omitted = await agent.execute(t_omitted)
+        r_50 = await agent.execute(t_explicit_50)
+        r_reordered = await agent.execute(t_reordered)
+        r_omitted_repeat = await agent.execute(t_omitted)
+
+        assert observed_calls == [
+            (20, ["medicine", "ai"]),
+            (50, ["medicine", "ai"]),
+            (20, ["ai", "medicine"]),
+        ]
+        assert r_omitted.output["key_findings"] == ["max=20;domains=medicine,ai"]
+        assert r_50.output["key_findings"] == ["max=50;domains=medicine,ai"]
+        assert r_reordered.output["key_findings"] == ["max=20;domains=ai,medicine"]
+        assert (
+            r_omitted_repeat.output["key_findings"] == r_omitted.output["key_findings"]
+        )
+
+    @pytest.mark.asyncio
     async def test_mcp_search_distinct_redacted_queries_do_not_replay_within_attempt(
         self,
     ) -> None:

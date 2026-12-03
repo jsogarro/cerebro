@@ -645,3 +645,341 @@ class TestAKeyIdentifiesOneRequestsContent:
             assert "sk-abcdefgh1" not in outcome.invocation.idempotency_key
             assert "sk-abcdefgh2" not in outcome.invocation.idempotency_key
             assert outcome.invocation.input == {"query": "doi:[REDACTED]"}
+
+    async def test_explicit_key_distinct_redacted_inputs_raise_conflict_and_same_raw_replays(
+        self, boundary_dependencies: dict[str, Any]
+    ) -> None:
+        """Explicit caller idempotency keys must bind the opaque scoped tag so distinct redacted inputs conflict."""
+        runs: list[str] = []
+
+        async def counting(args: EchoInput, context: ToolCallContext) -> dict[str, str]:
+            runs.append(args.query)
+            return {"echoed": "ok"}
+
+        boundary = ToolBoundary(**boundary_dependencies)
+        boundary.register(
+            ToolSpec(
+                name="echo",
+                version="1.0.0",
+                sensitivity=SensitivityClass.READ_ONLY,
+                input_model=EchoInput,
+                output_model=EchoOutput,
+                timeout_seconds=5.0,
+                handler=counting,
+            )
+        )
+
+        explicit_key = "caller-explicit-redacted-key"
+        first = await boundary.invoke(
+            **invoke_kwargs(
+                idempotency_key=explicit_key,
+                arguments={"query": "doi:sk-abcdefgh1"},
+            )
+        )
+        assert first.succeeded
+        assert first.invocation.idempotency_key == explicit_key
+
+        # Identical raw input with the same explicit key replays without running again.
+        replayed = await boundary.invoke(
+            **invoke_kwargs(
+                idempotency_key=explicit_key,
+                arguments={"query": "doi:sk-abcdefgh1"},
+            )
+        )
+        assert replayed.succeeded
+        assert (
+            replayed.invocation.tool_invocation_id
+            == first.invocation.tool_invocation_id
+        )
+        assert runs == ["doi:sk-abcdefgh1"]
+
+        # Distinct raw input that redacts identically must raise IdempotencyConflictError.
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=explicit_key,
+                    arguments={"query": "doi:sk-abcdefgh2"},
+                )
+            )
+
+        # Literal unredacted '[REDACTED]' input against a redacted record must conflict.
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=explicit_key,
+                    arguments={"query": "doi:[REDACTED]"},
+                )
+            )
+
+        # Same raw input under a different worker_scope must also conflict (tag is scope-bound).
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=explicit_key,
+                    arguments={"query": "doi:sk-abcdefgh1"},
+                    worker_scope="worker-b",
+                )
+            )
+
+        # Reverse direction: literal '[REDACTED]' recorded first, redacted secret second must conflict.
+        literal_key = "caller-explicit-literal-first"
+        literal_first = await boundary.invoke(
+            **invoke_kwargs(
+                idempotency_key=literal_key,
+                arguments={"query": "doi:[REDACTED]"},
+            )
+        )
+        assert literal_first.succeeded
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    idempotency_key=literal_key,
+                    arguments={"query": "doi:sk-abcdefgh1"},
+                )
+            )
+
+        assert runs == ["doi:sk-abcdefgh1", "doi:[REDACTED]"]
+        assert "sk-abcdefgh1" not in str(dict(first.invocation.input))
+        assert "sk-abcdefgh2" not in str(dict(first.invocation.input))
+
+    async def test_explicit_key_redacted_conflict_persists_across_durable_session_store(
+        self, tmp_path: Any
+    ) -> None:
+        """Persisted opaque tag survives SessionToolAuditStore round-trips and pending conflict checks."""
+        import uuid
+
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.core.tools.audit import NullEventPublisher
+        from src.core.tools.secrets import NullSecretProvider
+        from src.models.db.base import Base
+        from src.repositories.capability_repository import CapabilityRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
+
+        from .conftest import NOW, TASK_ID
+
+        org_id = uuid.UUID("00000000-0000-0000-0000-000000000977")
+        grant = make_grant()
+
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'explicit_redacted.db'}"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=ATTEMPT_ID,
+                )
+                await CapabilityRepository(session).create_grant(
+                    grant, organization_id=org_id
+                )
+                await session.commit()
+
+            runs: list[str] = []
+
+            async def counting(
+                args: EchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                runs.append(args.query)
+                return {"echoed": "durable-ok"}
+
+            def _make_boundary() -> ToolBoundary:
+                b = ToolBoundary(
+                    secret_provider=NullSecretProvider(),
+                    audit_store=SessionToolAuditStore(
+                        session_factory, clock=lambda: NOW
+                    ),
+                    event_publisher=NullEventPublisher(),
+                    clock=lambda: NOW,
+                )
+                b.register(
+                    ToolSpec(
+                        name="echo",
+                        version="1.0.0",
+                        sensitivity=SensitivityClass.READ_ONLY,
+                        input_model=EchoInput,
+                        output_model=EchoOutput,
+                        timeout_seconds=5.0,
+                        handler=counting,
+                    )
+                )
+                return b
+
+            common = {
+                "run_id": RUN_ID,
+                "task_id": TASK_ID,
+                "attempt_id": ATTEMPT_ID,
+                "organization_id": str(org_id),
+                "grants": [grant],
+                "idempotency_key": SHARED_KEY,
+            }
+            first = await _make_boundary().invoke(
+                **invoke_kwargs(**common, arguments={"query": "doi:sk-abcdefgh1"})
+            )
+            assert first.succeeded
+
+            # Fresh boundary instance reads durable row: same raw input replays.
+            replayed = await _make_boundary().invoke(
+                **invoke_kwargs(**common, arguments={"query": "doi:sk-abcdefgh1"})
+            )
+            assert replayed.succeeded
+            assert (
+                replayed.invocation.tool_invocation_id
+                == first.invocation.tool_invocation_id
+            )
+            assert runs == ["doi:sk-abcdefgh1"]
+
+            # Fresh boundary instance with distinct redacted input raises IdempotencyConflictError.
+            with pytest.raises(IdempotencyConflictError):
+                await _make_boundary().invoke(
+                    **invoke_kwargs(**common, arguments={"query": "doi:sk-abcdefgh2"})
+                )
+            assert runs == ["doi:sk-abcdefgh1"]
+
+            # In-flight / pending explicit-key invocation must also bind the opaque tag:
+            # same raw input gets IN_PROGRESS, distinct redacted input raises IdempotencyConflictError.
+            import asyncio
+
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def blocking(
+                args: EchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                runs.append(args.query)
+                started.set()
+                await release.wait()
+                return {"echoed": "in-flight-ok"}
+
+            def _make_blocking_boundary() -> ToolBoundary:
+                b = ToolBoundary(
+                    secret_provider=NullSecretProvider(),
+                    audit_store=SessionToolAuditStore(
+                        session_factory, clock=lambda: NOW
+                    ),
+                    event_publisher=NullEventPublisher(),
+                    clock=lambda: NOW,
+                )
+                b.register(
+                    ToolSpec(
+                        name="echo",
+                        version="1.0.0",
+                        sensitivity=SensitivityClass.READ_ONLY,
+                        input_model=EchoInput,
+                        output_model=EchoOutput,
+                        timeout_seconds=5.0,
+                        handler=blocking,
+                    )
+                )
+                return b
+
+            pending_common = {**common, "idempotency_key": "pending-1"}
+            in_flight_task = asyncio.create_task(
+                _make_blocking_boundary().invoke(
+                    **invoke_kwargs(
+                        **pending_common, arguments={"query": "doi:sk-abcdefgh1"}
+                    )
+                )
+            )
+            await started.wait()
+            try:
+                same_pending = await _make_blocking_boundary().invoke(
+                    **invoke_kwargs(
+                        **pending_common, arguments={"query": "doi:sk-abcdefgh1"}
+                    )
+                )
+                assert same_pending.status is ToolOutcomeStatus.IN_PROGRESS
+
+                with pytest.raises(IdempotencyConflictError):
+                    await _make_blocking_boundary().invoke(
+                        **invoke_kwargs(
+                            **pending_common, arguments={"query": "doi:sk-abcdefgh2"}
+                        )
+                    )
+            finally:
+                release.set()
+            finished = await in_flight_task
+            assert finished.succeeded
+            assert runs == ["doi:sk-abcdefgh1", "doi:sk-abcdefgh1"]
+        finally:
+            await engine.dispose()
+
+    def test_trailing_space_secret_key_yields_stable_replay_hmac_across_fresh_processes_and_diverges(
+        self,
+    ) -> None:
+        """Validated SECRET_KEY ending with space produces stable replay HMAC across fresh processes and diverges for distinct keys."""
+        import json
+        import os
+        import subprocess
+        import sys
+
+        from src.core.config import Settings
+
+        key_trailing_space = "a" * 31 + " "
+        key_other = "a" * 31 + "b"
+        key_32 = "a" * 32
+        key_32_plus_space = "a" * 32 + " "
+
+        # Confirm Settings accepts the 32-char trailing-space key.
+        validated = Settings(_env_file=None, SECRET_KEY=key_trailing_space)
+        assert key_trailing_space == validated.SECRET_KEY
+
+        probe = (
+            "import json; "
+            "from src.core.tools.boundary import _raw_input_digest_if_redacted, _scoped_raw_input_tag; "
+            "raw = {'query': 'doi:sk-abcdefgh1'}; "
+            "red = {'query': 'doi:[REDACTED]'}; "
+            "d = _raw_input_digest_if_redacted(raw, red); "
+            "t = _scoped_raw_input_tag({'run_id': 'r1', 'raw_input_digest': d}); "
+            "print(json.dumps({'d': d, 't': t}))"
+        )
+
+        def _run_probe(secret_key: str) -> dict[str, str]:
+            env = {
+                **os.environ,
+                "CEREBRO_DISABLE_DOTENV": "1",
+                "SECRET_KEY": secret_key,
+            }
+            proc = subprocess.run(
+                [sys.executable, "-c", probe],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return dict(json.loads(proc.stdout.strip()))
+
+        proc_a = _run_probe(key_trailing_space)
+        proc_b = _run_probe(key_trailing_space)
+        assert proc_a == proc_b
+
+        proc_other = _run_probe(key_other)
+        proc_32 = _run_probe(key_32)
+        proc_32_space = _run_probe(key_32_plus_space)
+        digests = {
+            proc_a["d"],
+            proc_other["d"],
+            proc_32["d"],
+            proc_32_space["d"],
+        }
+        tags = {
+            proc_a["t"],
+            proc_other["t"],
+            proc_32["t"],
+            proc_32_space["t"],
+        }
+        assert len(digests) == 4
+        assert len(tags) == 4

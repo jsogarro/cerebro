@@ -396,14 +396,15 @@ def doi_lookup_key(value: object) -> str | None:
 
 _HEX_SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _FALLBACK_VERIFICATION_HMAC_KEY: Final[bytes] = secrets.token_bytes(32)
+MAX_TITLE_FINGERPRINT_CHARS: Final[int] = 2048
+MAX_TITLE_FINGERPRINT_TOKENS: Final[int] = 128
 
 
 def _verification_hmac_key() -> bytes:
     """Return a deployment-stable HMAC key for opaque Crossref verification digests."""
     for candidate in (settings.SECRET_KEY, os.environ.get("SECRET_KEY", "")):
-        cleaned = candidate.strip()
-        if len(cleaned) >= 32:
-            return cleaned.encode("utf-8")
+        if isinstance(candidate, str) and len(candidate) >= 32:
+            return candidate.encode("utf-8")
     return _FALLBACK_VERIFICATION_HMAC_KEY
 
 
@@ -422,11 +423,11 @@ def doi_verification_digest(canonical_doi_key: str) -> str:
 
 
 def title_token_fingerprints(title: object) -> list[str]:
-    """Return sorted keyed opaque digests for normalized title tokens."""
-    if not isinstance(title, str):
+    """Return sorted keyed opaque digests for normalized title tokens, failing closed on oversized input."""
+    if not isinstance(title, str) or len(title) > MAX_TITLE_FINGERPRINT_CHARS:
         return []
     tokens = _title_tokens(title)
-    if not tokens:
+    if not tokens or len(tokens) > MAX_TITLE_FINGERPRINT_TOKENS:
         return []
     key = _verification_hmac_key()
     return sorted(
@@ -439,7 +440,11 @@ def title_fingerprints_match(
     source_title: str | None, stored_fingerprints: object
 ) -> bool:
     """Return True when source title tokens match stored fingerprints with Jaccard >= 0.8."""
-    if not isinstance(stored_fingerprints, list | tuple) or not stored_fingerprints:
+    if (
+        not isinstance(stored_fingerprints, list | tuple)
+        or not stored_fingerprints
+        or len(stored_fingerprints) > MAX_TITLE_FINGERPRINT_TOKENS
+    ):
         return False
     target: set[str] = set()
     for item in stored_fingerprints:
