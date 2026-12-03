@@ -7693,3 +7693,682 @@ async def test_run_provenance_api_colliding_redacted_worker_name_matches_sql_pre
     details = rejected.json()["error"]["details"]
     assert details["counts"]["agents"] == 4
     assert details["counts"]["total"] == 20
+
+
+async def _assert_static_pool_phase_cancel_preserves_memory_db(
+    *,
+    monkeypatch: Any,
+    orig_cursor_execute: Any,
+    engine: Any,
+    factory: Any,
+    rec: Any,
+    connect_count_ref: list[int],
+    label: str,
+    sql_fragment: str,
+    forbidden_after_cancel: str | None,
+) -> None:
+    import asyncio
+
+    import aiosqlite
+    import pytest
+    from sqlalchemy import text
+
+    from src.core.claims import run_provenance
+    from src.models.db.session import sqlite_static_pool_active_checkouts
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    finished = [False]
+    armed = [True]
+    post_cancel_sql: list[str] = []
+    cancel_sent = [False]
+
+    async def _phase_blocking_execute(
+        self: aiosqlite.Cursor, sql: str, parameters: Any = None
+    ) -> aiosqlite.Cursor:
+        if cancel_sent[0]:
+            post_cancel_sql.append(sql)
+        if armed[0] and sql_fragment in sql:
+            armed[0] = False
+            entered.set()
+            await asyncio.wait_for(release.wait(), timeout=2.0)
+            try:
+                return await orig_cursor_execute(self, sql, parameters)
+            finally:
+                finished[0] = True
+        return await orig_cursor_execute(self, sql, parameters)
+
+    monkeypatch.setattr(aiosqlite.Cursor, "execute", _phase_blocking_execute)
+
+    loader_session_ref: list[Any] = []
+
+    async def _run_loader() -> Any:
+        async with factory() as sess:
+            loader_session_ref.append(sess)
+            return await run_provenance.load_run_provenance_records(
+                sess, run_id="prov-phase-cancel", organization_id=ORG_A
+            )
+
+    async def _waiter_read_sentinel() -> str:
+        async with factory() as other_db:
+            return str(
+                (
+                    await other_db.execute(
+                        text("SELECT v FROM committed_sentinel WHERE k = 'anchor'")
+                    )
+                ).scalar_one()
+            )
+
+    loader_task = asyncio.create_task(_run_loader())
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    assert sqlite_static_pool_active_checkouts(engine) == 1, label
+
+    waiter_task = asyncio.create_task(_waiter_read_sentinel())
+    await asyncio.sleep(0.01)
+    assert not waiter_task.done(), label
+
+    cancel_sent[0] = True
+    loader_task.cancel()
+    await asyncio.sleep(0.01)
+    loader_task.cancel()
+    await asyncio.sleep(0.01)
+
+    assert not loader_task.done(), (
+        f"{label}: loader exited before in-flight cursor.execute completed"
+    )
+    assert not finished[0], label
+    assert sqlite_static_pool_active_checkouts(engine) == 1, label
+    assert not waiter_task.done(), (
+        f"{label}: sibling waiter acquired connection during in-flight query"
+    )
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(loader_task, timeout=2.0)
+
+    assert finished[0], label
+    assert len(loader_session_ref) == 1
+    assert not loader_session_ref[0].in_transaction(), label
+    if forbidden_after_cancel is not None:
+        assert not any(forbidden_after_cancel in q for q in post_cancel_sql), (
+            f"{label}: ran later phase {forbidden_after_cancel!r} after cancel"
+        )
+
+    sentinel_val = await asyncio.wait_for(waiter_task, timeout=2.0)
+    assert sentinel_val == "sentinel-alive", label
+    assert connect_count_ref[0] == 0, (
+        f"{label}: sole :memory: StaticPool connection was invalidated"
+    )
+    assert sqlite_static_pool_active_checkouts(engine) == 0, label
+    assert not rec.driver_connection.in_transaction, label
+
+
+async def test_run_provenance_static_pool_cancel_during_lookup_counts_and_hydration_preserves_memory_db(
+    monkeypatch,
+) -> None:
+    import aiosqlite
+    from sqlalchemy import event, text
+
+    from src.core.claims import run_provenance
+
+    engine, factory = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    connect_count = [0]
+
+    def _on_connect(_dbapi_conn: Any, _conn_rec: Any) -> None:
+        connect_count[0] += 1
+
+    event.listen(engine.sync_engine, "connect", _on_connect)
+    orig_cursor_execute = aiosqlite.Cursor.execute
+    try:
+        async with engine.begin() as setup_conn:
+            await setup_conn.execute(
+                text(
+                    "CREATE TABLE committed_sentinel "
+                    "(k TEXT PRIMARY KEY, v TEXT NOT NULL)"
+                )
+            )
+            await setup_conn.execute(
+                text(
+                    "INSERT INTO committed_sentinel (k, v) "
+                    "VALUES ('anchor', 'sentinel-alive')"
+                )
+            )
+        async with factory() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-phase-cancel")
+        assert connect_count[0] == 0
+        rec = engine.sync_engine.pool.__dict__.get("connection")
+        assert rec is not None and rec.driver_connection is not None
+
+        phase_cases: list[tuple[str, str, str | None]] = [
+            ("agent_runs_lookup", "FROM agent_runs", "count(agent_task_attempts.id)"),
+            (
+                "node_counts",
+                "count(agent_task_attempts.id)",
+                "agent_artifacts.storage_uri",
+            ),
+            ("edge_counts", "json_each", "agent_artifacts.storage_uri"),
+            (
+                "hydration_claims",
+                "agent_claim_supports.claim_support_id",
+                "agent_artifacts.storage_uri",
+            ),
+            (
+                "hydration_tasks",
+                "agent_run_tasks.task_id",
+                "agent_artifacts.storage_uri",
+            ),
+            (
+                "hydration_config_snapshot",
+                "agent_run_config_snapshots",
+                "agent_artifacts.storage_uri",
+            ),
+            ("hydration_artifacts", "agent_artifacts.storage_uri", None),
+        ]
+
+        for label, sql_fragment, forbidden_after_cancel in phase_cases:
+            await _assert_static_pool_phase_cancel_preserves_memory_db(
+                monkeypatch=monkeypatch,
+                orig_cursor_execute=orig_cursor_execute,
+                engine=engine,
+                factory=factory,
+                rec=rec,
+                connect_count_ref=connect_count,
+                label=label,
+                sql_fragment=sql_fragment,
+                forbidden_after_cancel=forbidden_after_cancel,
+            )
+
+        monkeypatch.setattr(aiosqlite.Cursor, "execute", orig_cursor_execute)
+        async with factory() as verify_db:
+            loaded = await run_provenance.load_run_provenance_records(
+                verify_db, run_id="prov-phase-cancel", organization_id=ORG_A
+            )
+            assert loaded is not None
+            assert loaded.run.status == "succeeded"
+    finally:
+        monkeypatch.setattr(aiosqlite.Cursor, "execute", orig_cursor_execute)
+        event.remove(engine.sync_engine, "connect", _on_connect)
+        await engine.dispose()
+
+
+async def test_run_provenance_static_pool_cancel_preserves_caller_owned_transactions(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    import aiosqlite
+    import pytest
+    from sqlalchemy import event, text
+
+    from src.core.claims import run_provenance
+    from src.models.db.session import sqlite_static_pool_active_checkouts
+
+    engine, factory = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    connect_count = 0
+
+    def _on_connect(_dbapi_conn: Any, _conn_rec: Any) -> None:
+        nonlocal connect_count
+        connect_count += 1
+
+    event.listen(engine.sync_engine, "connect", _on_connect)
+    orig_cursor_execute = aiosqlite.Cursor.execute
+    try:
+        async with engine.begin() as setup_conn:
+            await setup_conn.execute(
+                text(
+                    "CREATE TABLE committed_sentinel "
+                    "(k TEXT PRIMARY KEY, v TEXT NOT NULL)"
+                )
+            )
+            await setup_conn.execute(
+                text(
+                    "INSERT INTO committed_sentinel (k, v) "
+                    "VALUES ('anchor', 'sentinel-alive')"
+                )
+            )
+        async with factory() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-phase-cancel")
+        assert connect_count == 0
+        rec = engine.sync_engine.pool.__dict__.get("connection")
+        assert rec is not None and rec.driver_connection is not None
+
+        # Caller-owned lazy transaction cancelled during agent_runs lookup must stay joined,
+        # keep the :memory: connection intact, and NOT have its transaction rolled back by loader.
+        lazy_entered, release_lazy, lazy_finished = _install_blocking_aiosqlite_execute(
+            monkeypatch, orig_cursor_execute, sql_fragment="FROM agent_runs"
+        )
+        caller_tx_intact_on_cancel = [False]
+
+        async def _run_lazy_caller_tx() -> None:
+            async with factory() as lazy_sess:
+                await lazy_sess.begin()
+                try:
+                    await run_provenance.load_run_provenance_records(
+                        lazy_sess, run_id="prov-phase-cancel", organization_id=ORG_A
+                    )
+                except asyncio.CancelledError:
+                    caller_tx_intact_on_cancel[0] = lazy_sess.in_transaction()
+                    raise
+
+        lazy_task = asyncio.create_task(_run_lazy_caller_tx())
+        await asyncio.wait_for(lazy_entered.wait(), timeout=2.0)
+        lazy_task.cancel()
+        await asyncio.sleep(0.01)
+        lazy_task.cancel()
+        await asyncio.sleep(0.01)
+        assert not lazy_task.done()
+        assert not lazy_finished[0]
+        assert sqlite_static_pool_active_checkouts(engine) == 1
+        release_lazy.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(lazy_task, timeout=2.0)
+        assert lazy_finished[0]
+        assert caller_tx_intact_on_cancel[0], (
+            "Loader rolled back caller-owned transaction on agent_runs cancellation"
+        )
+        assert connect_count == 0
+        assert sqlite_static_pool_active_checkouts(engine) == 0
+        assert not rec.driver_connection.in_transaction
+
+        # Outer engine.begin() + fresh AsyncSession(bind=conn) cancelled during agent_runs:
+        # catching CancelledError in caller preserves the outer transaction and commits its DML.
+        outer_entered, release_outer, outer_finished = (
+            _install_blocking_aiosqlite_execute(
+                monkeypatch, orig_cursor_execute, sql_fragment="FROM agent_runs"
+            )
+        )
+
+        async def _run_outer_tx_caught_cancel() -> None:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO committed_sentinel (k, v) "
+                        "VALUES ('outer-tx', 'survived-cancel')"
+                    )
+                )
+                async with AsyncSession(bind=conn, expire_on_commit=False) as sess:
+                    with pytest.raises(asyncio.CancelledError):
+                        await run_provenance.load_run_provenance_records(
+                            sess, run_id="prov-phase-cancel", organization_id=ORG_A
+                        )
+                    assert conn.in_transaction()
+
+        outer_task = asyncio.create_task(_run_outer_tx_caught_cancel())
+        await asyncio.wait_for(outer_entered.wait(), timeout=2.0)
+        outer_task.cancel()
+        await asyncio.sleep(0.02)
+        assert not outer_task.done()
+        assert not outer_finished[0]
+        release_outer.set()
+        await asyncio.wait_for(outer_task, timeout=2.0)
+        assert outer_finished[0]
+        assert connect_count == 0
+        assert sqlite_static_pool_active_checkouts(engine) == 0
+
+        async with engine.connect() as verify_conn:
+            outer_val = (
+                await verify_conn.execute(
+                    text("SELECT v FROM committed_sentinel WHERE k = 'outer-tx'")
+                )
+            ).scalar_one()
+            assert outer_val == "survived-cancel"
+    finally:
+        monkeypatch.setattr(aiosqlite.Cursor, "execute", orig_cursor_execute)
+        event.remove(engine.sync_engine, "connect", _on_connect)
+        await engine.dispose()
+
+
+async def test_run_provenance_static_pool_cancel_during_rollback_preserves_caller_identity_map(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    import aiosqlite
+    import pytest
+    from sqlalchemy import event, select
+
+    from src.core.claims import run_provenance
+    from src.models.db.session import sqlite_static_pool_active_checkouts
+
+    engine, factory = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    connect_count = 0
+
+    def _on_connect(_dbapi_conn: Any, _conn_rec: Any) -> None:
+        nonlocal connect_count
+        connect_count += 1
+
+    event.listen(engine.sync_engine, "connect", _on_connect)
+    orig_cursor_execute = aiosqlite.Cursor.execute
+    orig_conn_rollback = aiosqlite.Connection.rollback
+    try:
+        async with factory() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-rb-cancel")
+            await _seed_provenance_run(seed_db, ORG_A, "prov-rb-unrelated")
+        assert connect_count == 0
+
+        rb_entered = asyncio.Event()
+        release_rb = asyncio.Event()
+        rb_finished = [False]
+        rb_armed = [False]
+
+        async def _blocking_rollback(self: aiosqlite.Connection) -> None:
+            if rb_armed[0]:
+                rb_armed[0] = False
+                rb_entered.set()
+                await asyncio.wait_for(release_rb.wait(), timeout=2.0)
+                try:
+                    await orig_conn_rollback(self)
+                finally:
+                    rb_finished[0] = True
+                return
+            await orig_conn_rollback(self)
+
+        monkeypatch.setattr(aiosqlite.Connection, "rollback", _blocking_rollback)
+        lookup_entered = asyncio.Event()
+        release_lookup = asyncio.Event()
+        lookup_finished = [False]
+        lookup_armed = [False]
+
+        async def _rb_lookup_execute(
+            self: aiosqlite.Cursor, sql: str, parameters: Any = None
+        ) -> aiosqlite.Cursor:
+            if lookup_armed[0] and "FROM agent_runs" in sql:
+                lookup_armed[0] = False
+                lookup_entered.set()
+                await asyncio.wait_for(release_lookup.wait(), timeout=2.0)
+                try:
+                    return await orig_cursor_execute(self, sql, parameters)
+                finally:
+                    lookup_finished[0] = True
+            return await orig_cursor_execute(self, sql, parameters)
+
+        monkeypatch.setattr(aiosqlite.Cursor, "execute", _rb_lookup_execute)
+
+        async def _run_cancel_during_rollback_with_caller_obj() -> None:
+            async with factory() as sess:
+                other = (
+                    await sess.execute(
+                        select(AgentRun).where(AgentRun.run_id == "prov-rb-unrelated")
+                    )
+                ).scalar_one()
+                await sess.commit()
+                assert not sess.in_transaction()
+                lookup_armed[0] = True
+                rb_armed[0] = True
+                try:
+                    await run_provenance.load_run_provenance_records(
+                        sess, run_id="prov-rb-cancel", organization_id=ORG_A
+                    )
+                except asyncio.CancelledError:
+                    assert not sess.in_transaction()
+                    assert other in sess
+                    assert other.status == "succeeded"
+                    other.status = "cancelled"
+                    await sess.commit()
+                    raise
+
+        rb_task = asyncio.create_task(_run_cancel_during_rollback_with_caller_obj())
+        await asyncio.wait_for(lookup_entered.wait(), timeout=2.0)
+        rb_task.cancel()
+        await asyncio.sleep(0.01)
+        release_lookup.set()
+        await asyncio.wait_for(rb_entered.wait(), timeout=2.0)
+        rb_task.cancel()
+        await asyncio.sleep(0.02)
+        assert not rb_task.done()
+        assert not rb_finished[0]
+        release_rb.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(rb_task, timeout=2.0)
+        assert lookup_finished[0] and rb_finished[0]
+        assert connect_count == 0
+        assert sqlite_static_pool_active_checkouts(engine) == 0
+
+        monkeypatch.setattr(aiosqlite.Cursor, "execute", orig_cursor_execute)
+        monkeypatch.setattr(aiosqlite.Connection, "rollback", orig_conn_rollback)
+        async with factory() as verify_db:
+            persisted_other = (
+                await verify_db.execute(
+                    select(AgentRun.status).where(
+                        AgentRun.run_id == "prov-rb-unrelated"
+                    )
+                )
+            ).scalar_one()
+            assert persisted_other == "cancelled"
+    finally:
+        monkeypatch.setattr(aiosqlite.Cursor, "execute", orig_cursor_execute)
+        monkeypatch.setattr(aiosqlite.Connection, "rollback", orig_conn_rollback)
+        event.remove(engine.sync_engine, "connect", _on_connect)
+        await engine.dispose()
+
+
+async def test_run_provenance_loader_preserves_caller_identity_map_objects_across_sqlite_backends(
+    tmp_path, monkeypatch
+) -> None:
+    import pytest
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+    from sqlalchemy.pool import NullPool, StaticPool
+
+    from src.core.claims import run_provenance
+    from src.core.claims._provenance_loader import ProvenanceTooLargeError
+
+    backends: list[tuple[str, str, bool, Any]] = [
+        ("static_pool_memory", "sqlite+aiosqlite:///:memory:", False, None),
+        (
+            "static_pool_file",
+            f"sqlite+aiosqlite:///{tmp_path / 'idmap_static.db'}",
+            False,
+            StaticPool,
+        ),
+        (
+            "wal_null_pool",
+            f"sqlite+aiosqlite:///{tmp_path / 'idmap_wal.db'}",
+            True,
+            NullPool,
+        ),
+    ]
+
+    for label, url, use_wal, poolclass in backends:
+        engine, factory = await _create_provenance_sqlite_factory(
+            url, wal=use_wal, poolclass=poolclass
+        )
+        try:
+            async with factory() as seed_db:
+                await _seed_provenance_run(seed_db, ORG_A, f"prov-idmap-other-{label}")
+                await _seed_provenance_run(seed_db, ORG_A, f"prov-idmap-target-{label}")
+
+            # Case A: Missing-run lookup preserves unrelated caller-loaded object in
+            # identity map, keeps it readable without lazy IO, and persists later edits.
+            async with factory() as sess:
+                other = (
+                    await sess.execute(
+                        select(AgentRun).where(
+                            AgentRun.run_id == f"prov-idmap-other-{label}"
+                        )
+                    )
+                ).scalar_one()
+                other._caller_marker = "keep-me"  # type: ignore[attr-defined]
+                await sess.commit()
+                assert not sess.in_transaction()
+                assert other in sess
+
+                missing = await run_provenance.load_run_provenance_records(
+                    sess, run_id="prov-does-not-exist", organization_id=ORG_A
+                )
+                assert missing is None
+                assert not sess.in_transaction(), label
+                assert other in sess, (
+                    f"{label}: missing-run lookup detached caller object"
+                )
+                assert other.status == "succeeded", label
+                assert other._caller_marker == "keep-me"  # type: ignore[attr-defined]
+                assert not sess.dirty, label
+
+                other.status = "cancelled"
+                await sess.commit()
+
+            async with factory() as verify_db:
+                persisted = (
+                    await verify_db.execute(
+                        select(AgentRun.status).where(
+                            AgentRun.run_id == f"prov-idmap-other-{label}"
+                        )
+                    )
+                ).scalar_one()
+                assert persisted == "cancelled", (
+                    f"{label}: edit to caller object after missing-run lookup was lost"
+                )
+
+            # Case B: Existing different run lookup preserves unrelated caller object
+            # while still expunging newly loaded provenance rows so they stay readable.
+            async with factory() as sess:
+                other = (
+                    await sess.execute(
+                        select(AgentRun).where(
+                            AgentRun.run_id == f"prov-idmap-other-{label}"
+                        )
+                    )
+                ).scalar_one()
+                await sess.commit()
+                assert not sess.in_transaction()
+
+                records = await run_provenance.load_run_provenance_records(
+                    sess, run_id=f"prov-idmap-target-{label}", organization_id=ORG_A
+                )
+                assert records is not None
+                assert not sess.in_transaction(), label
+                assert other in sess, label
+                assert other.status == "cancelled", label
+                assert records.run not in sess, (
+                    f"{label}: loader leaked newly fetched run into caller identity map"
+                )
+                doc = run_provenance.build_run_provenance(records)
+                assert doc["entity"]
+
+                other.status = "failed"
+                await sess.commit()
+
+            async with factory() as verify_db:
+                persisted = (
+                    await verify_db.execute(
+                        select(AgentRun.status).where(
+                            AgentRun.run_id == f"prov-idmap-other-{label}"
+                        )
+                    )
+                ).scalar_one()
+                assert persisted == "failed", label
+
+            # Case C: Lookup of the SAME run already loaded by caller keeps it attached,
+            # readable by build_run_provenance without MissingGreenlet, and editable.
+            async with factory() as sess:
+                same_run = (
+                    await sess.execute(
+                        select(AgentRun).where(
+                            AgentRun.run_id == f"prov-idmap-target-{label}"
+                        )
+                    )
+                ).scalar_one()
+                await sess.commit()
+                assert not sess.in_transaction()
+
+                records = await run_provenance.load_run_provenance_records(
+                    sess, run_id=f"prov-idmap-target-{label}", organization_id=ORG_A
+                )
+                assert records is not None
+                assert not sess.in_transaction(), label
+                assert same_run in sess, label
+                assert records.run is same_run
+                doc = run_provenance.build_run_provenance(records)
+                assert doc["activity"]
+                assert same_run.status == "succeeded"
+
+                same_run.status = "cancelled"
+                await sess.commit()
+
+            async with factory() as verify_db:
+                persisted = (
+                    await verify_db.execute(
+                        select(AgentRun.status).where(
+                            AgentRun.run_id == f"prov-idmap-target-{label}"
+                        )
+                    )
+                ).scalar_one()
+                assert persisted == "cancelled", label
+
+            # Case D: ProvenanceTooLargeError cleanup also preserves caller identity map.
+            monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_NODES", 1)
+            try:
+                async with factory() as sess:
+                    other = (
+                        await sess.execute(
+                            select(AgentRun).where(
+                                AgentRun.run_id == f"prov-idmap-other-{label}"
+                            )
+                        )
+                    ).scalar_one()
+                    await sess.commit()
+                    with pytest.raises(ProvenanceTooLargeError):
+                        await run_provenance.load_run_provenance_records(
+                            sess,
+                            run_id=f"prov-idmap-target-{label}",
+                            organization_id=ORG_A,
+                        )
+                    assert not sess.in_transaction(), label
+                    assert other in sess, label
+                    assert other.status == "failed", label
+                    other.status = "succeeded"
+                    await sess.commit()
+            finally:
+                monkeypatch.undo()
+
+            async with factory() as verify_db:
+                persisted = (
+                    await verify_db.execute(
+                        select(AgentRun.status).where(
+                            AgentRun.run_id == f"prov-idmap-other-{label}"
+                        )
+                    )
+                ).scalar_one()
+                assert persisted == "succeeded", label
+
+            # Case E: expire_on_commit=True session still keeps caller object attached
+            # after missing-run lookup so post-lookup edits persist.
+            expiring_factory = async_sessionmaker(engine, expire_on_commit=True)
+            async with expiring_factory() as sess:
+                other = (
+                    await sess.execute(
+                        select(AgentRun).where(
+                            AgentRun.run_id == f"prov-idmap-other-{label}"
+                        )
+                    )
+                ).scalar_one()
+                await sess.commit()
+                assert not sess.in_transaction()
+
+                missing = await run_provenance.load_run_provenance_records(
+                    sess, run_id="prov-still-missing", organization_id=ORG_A
+                )
+                assert missing is None
+                assert not sess.in_transaction(), label
+                assert other in sess, label
+                other.status = "running"
+                await sess.commit()
+
+            async with factory() as verify_db:
+                persisted = (
+                    await verify_db.execute(
+                        select(AgentRun.status).where(
+                            AgentRun.run_id == f"prov-idmap-other-{label}"
+                        )
+                    )
+                ).scalar_one()
+                assert persisted == "running", label
+        finally:
+            await engine.dispose()

@@ -6,6 +6,7 @@ import asyncio
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Final
 from weakref import WeakKeyDictionary
@@ -24,9 +25,13 @@ from sqlalchemy import (
     select,
     true,
 )
+from sqlalchemy import (
+    inspect as sa_inspect,
+)
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, defer, load_only
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.pool import StaticPool
 
 from src.core.acquisition.service import SNAPSHOT_ARTIFACT_KIND
@@ -47,6 +52,9 @@ from src.repositories.tenant_scope import normalize_organization_id
 
 _ASCII_WHITESPACE: Final[str] = " \t\n\r"
 _SQLITE_CONNECTION_LOCKS: WeakKeyDictionary[Any, asyncio.Lock] = WeakKeyDictionary()
+_SHIELD_STATIC_POOL_READS: ContextVar[bool] = ContextVar(
+    "_shield_static_pool_reads", default=False
+)
 
 
 class ProvenanceTooLargeError(ValueError):
@@ -83,8 +91,15 @@ class RunProvenanceRecords:
     claim_supports: tuple[AgentClaimSupport, ...] = ()
 
 
+async def _execute_query(session: AsyncSession, stmt: Any) -> Any:
+    if _SHIELD_STATIC_POOL_READS.get():
+        return await _await_uninterruptible(session.execute(stmt))
+    return await session.execute(stmt)
+
+
 async def _scalar_count(session: AsyncSession, stmt: Any) -> int:
-    return int((await session.execute(stmt)).scalar_one() or 0)
+    result = await _execute_query(session, stmt)
+    return int(result.scalar_one() or 0)
 
 
 def _lock_for_sqlite_target(target: Any) -> asyncio.Lock:
@@ -151,35 +166,126 @@ async def _begin_sqlite_deferred_snapshot(conn: Any, driver_conn: Any) -> bool:
     return True
 
 
+def _identity_map_keys(session: AsyncSession) -> frozenset[Any]:
+    sync_session = getattr(session, "sync_session", None)
+    identity_map = getattr(sync_session, "identity_map", None)
+    if identity_map is None:
+        return frozenset()
+    return frozenset(identity_map.keys())
+
+
+def _expunge_loader_objects(
+    session: AsyncSession, preexisting_keys: frozenset[Any]
+) -> list[tuple[Any, Any, dict[str, Any], set[str]]]:
+    sync_session = getattr(session, "sync_session", None)
+    identity_map = getattr(sync_session, "identity_map", None)
+    if identity_map is None:
+        session.expunge_all()
+        return []
+    saved_states: list[tuple[Any, Any, dict[str, Any], set[str]]] = []
+    for key, obj in list(identity_map.items()):
+        if key not in preexisting_keys:
+            session.expunge(obj)
+            continue
+        state = sa_inspect(obj)
+        if not state.expired:
+            attrs = {
+                attr_name: attr_val
+                for attr_name, attr_val in state.dict.items()
+                if attr_name in state.manager
+            }
+            saved_states.append((key, obj, attrs, set(state.expired_attributes)))
+    return saved_states
+
+
+def _restore_identity_map_states(
+    session: AsyncSession,
+    saved_states: list[tuple[Any, Any, dict[str, Any], set[str]]],
+) -> None:
+    if not saved_states:
+        return
+    sync_session = getattr(session, "sync_session", None)
+    identity_map = getattr(sync_session, "identity_map", None)
+    if identity_map is None:
+        return
+    for key, obj, attrs, expired_attrs in saved_states:
+        if identity_map.get(key) is not obj:
+            continue
+        state = sa_inspect(obj)
+        state.expired = False
+        state.expired_attributes.clear()
+        state.expired_attributes.update(expired_attrs)
+        for attr_name, attr_val in attrs.items():
+            set_committed_value(obj, attr_name, attr_val)
+
+
+def _driver_needs_rollback(driver_conn: Any) -> bool:
+    return (
+        driver_conn is not None
+        and getattr(driver_conn, "_connection", None) is not None
+        and getattr(driver_conn, "in_transaction", False)
+    )
+
+
 async def _cleanup_loader_snapshot(
     session: AsyncSession,
     *,
     caller_owns_tx: bool,
     driver_conn: Any,
+    preexisting_keys: frozenset[Any] = frozenset(),
 ) -> None:
     if caller_owns_tx:
         return
-    needs_session_rollback = session.in_transaction()
-    needs_driver_rollback = (
-        driver_conn is not None
-        and getattr(driver_conn, "_connection", None) is not None
-        and getattr(driver_conn, "in_transaction", False)
-    )
-    if not needs_session_rollback and not needs_driver_rollback:
+    if not session.in_transaction() and not _driver_needs_rollback(driver_conn):
         return
 
     async def _rollback() -> None:
         if session.in_transaction():
-            session.expunge_all()
+            saved_states = _expunge_loader_objects(session, preexisting_keys)
             await session.rollback()
-        if (
-            driver_conn is not None
-            and getattr(driver_conn, "_connection", None) is not None
-            and getattr(driver_conn, "in_transaction", False)
-        ):
+            _restore_identity_map_states(session, saved_states)
+        if _driver_needs_rollback(driver_conn):
             await driver_conn.rollback()
 
     await _await_uninterruptible(_rollback())
+
+
+@asynccontextmanager
+async def _sqlite_static_pool_read_snapshot(
+    session: AsyncSession,
+    pool: StaticPool,
+    *,
+    caller_owns_tx: bool,
+    preexisting_keys: frozenset[Any],
+) -> AsyncIterator[None]:
+    async with sqlite_static_pool_lock(session):
+        active_checkouts = sqlite_static_pool_active_checkouts(pool)
+        session_checkouts = sqlite_static_pool_session_checkouts(session)
+        if active_checkouts > session_checkouts or (
+            session_checkouts == 0 and _static_pool_in_transaction(pool)
+        ):
+            raise RuntimeError(
+                "Cannot start an isolated SQLite provenance read snapshot while "
+                "another session holds an open checkout on the shared StaticPool connection"
+            )
+        driver_conn: Any = None
+        shield_token = _SHIELD_STATIC_POOL_READS.set(True)
+        try:
+            conn = await session.connection()
+            raw = await conn.get_raw_connection()
+            driver_conn = getattr(raw, "driver_connection", None)
+            if not caller_owns_tx and getattr(driver_conn, "in_transaction", False):
+                caller_owns_tx = True
+            await _begin_sqlite_deferred_snapshot(conn, driver_conn)
+            yield
+        finally:
+            _SHIELD_STATIC_POOL_READS.reset(shield_token)
+            await _cleanup_loader_snapshot(
+                session,
+                caller_owns_tx=caller_owns_tx,
+                driver_conn=driver_conn,
+                preexisting_keys=preexisting_keys,
+            )
 
 
 @asynccontextmanager
@@ -190,7 +296,9 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
     connection ownership across all borrowers, while same-task multi-session
     overlaps fail closed so a read snapshot cannot observe, roll back, or commit
     another session's pending writes. File-backed pooled connections stay
-    independent and concurrent.
+    independent and concurrent. On ``StaticPool`` connections, in-flight read
+    queries are shielded and joined across cancellation so SQLAlchemy never
+    invalidates the sole ``:memory:`` DBAPI connection.
     """
     bind = session.get_bind()
     if bind is None or bind.dialect.name != "sqlite":
@@ -199,32 +307,15 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
 
     pool = getattr(getattr(bind, "engine", None), "pool", None)
     caller_owns_tx = session.in_transaction() or _bind_in_transaction(bind)
+    preexisting_keys = frozenset() if caller_owns_tx else _identity_map_keys(session)
     if isinstance(pool, StaticPool):
-        async with sqlite_static_pool_lock(session):
-            active_checkouts = sqlite_static_pool_active_checkouts(pool)
-            session_checkouts = sqlite_static_pool_session_checkouts(session)
-            if active_checkouts > session_checkouts or (
-                session_checkouts == 0 and _static_pool_in_transaction(pool)
-            ):
-                raise RuntimeError(
-                    "Cannot start an isolated SQLite provenance read snapshot while "
-                    "another session holds an open checkout on the shared StaticPool connection"
-                )
-            driver_conn: Any = None
-            try:
-                conn = await session.connection()
-                raw = await conn.get_raw_connection()
-                driver_conn = getattr(raw, "driver_connection", None)
-                if not caller_owns_tx and getattr(driver_conn, "in_transaction", False):
-                    caller_owns_tx = True
-                await _begin_sqlite_deferred_snapshot(conn, driver_conn)
-                yield
-            finally:
-                await _cleanup_loader_snapshot(
-                    session,
-                    caller_owns_tx=caller_owns_tx,
-                    driver_conn=driver_conn,
-                )
+        async with _sqlite_static_pool_read_snapshot(
+            session,
+            pool,
+            caller_owns_tx=caller_owns_tx,
+            preexisting_keys=preexisting_keys,
+        ):
+            yield
         return
 
     driver_conn = None
@@ -243,6 +334,7 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
                     session,
                     caller_owns_tx=caller_owns_tx,
                     driver_conn=driver_conn,
+                    preexisting_keys=preexisting_keys,
                 )
             return
 
@@ -255,12 +347,14 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
                     session,
                     caller_owns_tx=caller_owns_tx,
                     driver_conn=driver_conn,
+                    preexisting_keys=preexisting_keys,
                 )
     except BaseException:
         await _cleanup_loader_snapshot(
             session,
             caller_owns_tx=caller_owns_tx,
             driver_conn=driver_conn,
+            preexisting_keys=preexisting_keys,
         )
         raise
 
@@ -622,7 +716,7 @@ async def _load_latest_claims_sql(
         )
         .order_by(AgentClaimSupport.artifact_id, AgentClaimSupport.claim_id)
     )
-    return list((await session.execute(stmt)).scalars().all())
+    return list((await _execute_query(session, stmt)).scalars().all())
 
 
 async def _load_participating_artifacts(
@@ -648,7 +742,8 @@ async def _load_participating_artifacts(
     )
     reports = list(
         (
-            await session.execute(
+            await _execute_query(
+                session,
                 select(AgentArtifact)
                 .where(
                     AgentArtifact.run_id == run_id,
@@ -656,7 +751,7 @@ async def _load_participating_artifacts(
                     report_cond,
                 )
                 .options(load_only(*base_cols), defer(AgentArtifact.metadata_))
-                .order_by(AgentArtifact.artifact_id)
+                .order_by(AgentArtifact.artifact_id),
             )
         )
         .scalars()
@@ -664,7 +759,8 @@ async def _load_participating_artifacts(
     )
     snapshots = list(
         (
-            await session.execute(
+            await _execute_query(
+                session,
                 select(AgentArtifact)
                 .where(
                     AgentArtifact.run_id == run_id,
@@ -672,7 +768,7 @@ async def _load_participating_artifacts(
                     snapshot_cond,
                 )
                 .options(load_only(*base_cols, AgentArtifact.metadata_))
-                .order_by(AgentArtifact.artifact_id)
+                .order_by(AgentArtifact.artifact_id),
             )
         )
         .scalars()
@@ -730,7 +826,7 @@ async def _load_participating_tasks(
         )
         .order_by(AgentRunTask.created_at, AgentRunTask.id)
     )
-    return list((await session.execute(stmt)).scalars().all())
+    return list((await _execute_query(session, stmt)).scalars().all())
 
 
 async def _load_evidence_and_execution_rows(
@@ -747,7 +843,8 @@ async def _load_evidence_and_execution_rows(
 ]:
     evidence = list(
         (
-            await session.execute(
+            await _execute_query(
+                session,
                 select(AgentEvidence)
                 .where(
                     AgentEvidence.run_id == run_id,
@@ -771,7 +868,7 @@ async def _load_evidence_and_execution_rows(
                         AgentEvidence.acquired_at,
                     )
                 )
-                .order_by(AgentEvidence.acquired_at, AgentEvidence.evidence_id)
+                .order_by(AgentEvidence.acquired_at, AgentEvidence.evidence_id),
             )
         )
         .scalars()
@@ -779,7 +876,8 @@ async def _load_evidence_and_execution_rows(
     )
     tool_invocations = list(
         (
-            await session.execute(
+            await _execute_query(
+                session,
                 select(AgentToolInvocation)
                 .where(
                     AgentToolInvocation.run_id == run_id,
@@ -808,7 +906,7 @@ async def _load_evidence_and_execution_rows(
                 .order_by(
                     AgentToolInvocation.requested_at,
                     AgentToolInvocation.tool_invocation_id,
-                )
+                ),
             )
         )
         .scalars()
@@ -816,7 +914,8 @@ async def _load_evidence_and_execution_rows(
     )
     attempts = list(
         (
-            await session.execute(
+            await _execute_query(
+                session,
                 select(AgentTaskAttempt)
                 .where(
                     AgentTaskAttempt.run_id == run_id,
@@ -839,7 +938,7 @@ async def _load_evidence_and_execution_rows(
                     AgentTaskAttempt.task_id,
                     AgentTaskAttempt.ordinal,
                     AgentTaskAttempt.attempt_id,
-                )
+                ),
             )
         )
         .scalars()
@@ -849,7 +948,8 @@ async def _load_evidence_and_execution_rows(
         session, run_id=run_id, organization_id=organization_id
     )
     config_snapshot = (
-        await session.execute(
+        await _execute_query(
+            session,
             select(AgentRunConfigSnapshot)
             .where(
                 AgentRunConfigSnapshot.run_id == run_id,
@@ -863,7 +963,7 @@ async def _load_evidence_and_execution_rows(
                     AgentRunConfigSnapshot.workflow_definition_id,
                     AgentRunConfigSnapshot.workflow_definition_version,
                 )
-            )
+            ),
         )
     ).scalar_one_or_none()
     return evidence, tool_invocations, attempts, tasks, config_snapshot
@@ -891,8 +991,13 @@ async def load_run_provenance_records_with_limit(
         )
 
     async with _sqlite_read_snapshot(session):
-        run = await RunLifecycleRepository(session).get_run(
+        run_lookup = RunLifecycleRepository(session).get_run(
             run_id, organization_id=org_id
+        )
+        run = (
+            await _await_uninterruptible(run_lookup)
+            if _SHIELD_STATIC_POOL_READS.get()
+            else await run_lookup
         )
         if run is None:
             return None
