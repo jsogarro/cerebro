@@ -47,7 +47,6 @@ class TestReportModels:
         assert request.include_executive_summary is True
         assert request.include_visualizations is True
         assert request.save_to_storage is True
-        assert request.notify_completion is False
 
     def test_create_report_request_minimal(self):
         """Test CreateReportRequest with minimal data."""

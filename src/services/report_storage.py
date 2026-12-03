@@ -404,6 +404,7 @@ class ReportStorageService:
         *,
         organization_id: UUID | str,
         offset: int = 0,
+        report_type: str | None = None,
     ) -> list[GeneratedReport]:
         return await self.report_repo.get_by_user_id(
             user_id,
@@ -411,6 +412,7 @@ class ReportStorageService:
             status_filter,
             organization_id=organization_id,
             offset=offset,
+            report_type=report_type,
         )
 
     async def count_user_reports(
@@ -419,10 +421,14 @@ class ReportStorageService:
         status_filter: str | None = None,
         *,
         organization_id: UUID | str,
+        report_type: str | None = None,
     ) -> int:
         """Count the reports list_user_reports pages through."""
         return await self.report_repo.count_by_user_id(
-            user_id, status_filter, organization_id=organization_id
+            user_id,
+            status_filter,
+            organization_id=organization_id,
+            report_type=report_type,
         )
 
     async def list_project_reports(

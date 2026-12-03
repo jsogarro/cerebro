@@ -161,17 +161,21 @@ class ReportRepository(BaseRepository[GeneratedReport]):
         *,
         organization_id: UUID | str,
         offset: int = 0,
+        report_type: str | None = None,
     ) -> list[GeneratedReport]:
         """Get all reports for a user."""
-        query = self._scoped_query(
-            organization_id=organization_id,
-            user_id=user_id,
+        formats_attr = cast(Any, GeneratedReport.formats)
+        query = (
+            self._user_reports_query(
+                user_id,
+                status_filter,
+                organization_id=organization_id,
+                report_type=report_type,
+            )
+            .options(selectinload(formats_attr))
+            .order_by(desc(GeneratedReport.created_at))
+            .offset(offset)
         )
-
-        if status_filter:
-            query = query.filter(GeneratedReport.generation_status == status_filter)
-
-        query = query.order_by(desc(GeneratedReport.created_at)).offset(offset)
 
         if limit:
             query = query.limit(limit)
@@ -185,13 +189,36 @@ class ReportRepository(BaseRepository[GeneratedReport]):
         status_filter: str | None = None,
         *,
         organization_id: UUID | str,
+        report_type: str | None = None,
     ) -> int:
         """Count the reports get_by_user_id would page through."""
-        query = self._scoped_query(organization_id=organization_id, user_id=user_id)
-        if status_filter:
-            query = query.where(GeneratedReport.generation_status == status_filter)
+        query = self._user_reports_query(
+            user_id,
+            status_filter,
+            organization_id=organization_id,
+            report_type=report_type,
+        )
         count_query = query.with_only_columns(func.count(GeneratedReport.id))
         return (await self.session.execute(count_query)).scalar() or 0
+
+    def _user_reports_query(
+        self,
+        user_id: UUID,
+        status_filter: str | None = None,
+        *,
+        organization_id: UUID | str,
+        report_type: str | None = None,
+    ) -> Select[GeneratedReport]:
+        """Build the shared filtered query for listing and counting user reports."""
+        query = self._scoped_query(
+            organization_id=organization_id,
+            user_id=user_id,
+        )
+        if status_filter:
+            query = query.where(GeneratedReport.generation_status == status_filter)
+        if report_type:
+            query = query.where(GeneratedReport.report_type == report_type)
+        return query
 
     async def get_public_reports(
         self,

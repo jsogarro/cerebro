@@ -104,9 +104,6 @@ class CreateReportRequest(BaseModel):
 
     # Settings
     save_to_storage: bool = Field(default=True, description="Save report to storage")
-    notify_completion: bool = Field(
-        default=False, description="Send notification on completion"
-    )
 
 
 class ReportResponse(BaseModel):
@@ -383,7 +380,6 @@ async def generate_report(
             configuration=config,
             formats=request.formats,
             save_to_storage=request.save_to_storage,
-            notify_completion=request.notify_completion,
         )
 
         # Persist the request before queueing work. The response ID and timestamp
@@ -654,11 +650,13 @@ async def list_reports(
             status_filter=status_filter,
             organization_id=organization_id,
             offset=offset,
+            report_type=report_type,
         )
         total_count = await storage_service.count_user_reports(
             authenticated_user_id,
             status_filter=status_filter,
             organization_id=organization_id,
+            report_type=report_type,
         )
         has_more = offset + len(reports) < total_count
 

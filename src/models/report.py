@@ -499,9 +499,6 @@ class ReportGenerationRequest(BaseModel):
         default=[ReportFormat.HTML], description="Desired output formats"
     )
     save_to_storage: bool = Field(default=True, description="Save generated reports")
-    notify_completion: bool = Field(
-        default=False, description="Send completion notification"
-    )
 
 
 class ReportGenerationResponse(BaseModel):

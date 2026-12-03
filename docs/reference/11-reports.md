@@ -13,7 +13,6 @@ The reports subsystem renders structured research reports into HTML, Markdown, J
 | PDF, LaTeX and DOCX export | Active | `ReportOutputGenerator.generate_formats` | `src/services/exporters/` (`PDFExporter`, `LaTeXExporter`, `DOCXExporter`) |
 | Report storage and integrity check | Active | `ReportStorageService` | `src/services/report_storage.py` (`ReportStorageService`) |
 | Chart data tables | Active | `ReportOutputGenerator.generate_html` | `src/services/chart_specs.py`, `src/templates/reports/_visualization.html.j2` |
-| Completion notification | Not wired | `notify_completion` request field | `src/api/routes/reports.py` (`CreateReportRequest`) |
 
 ## Routes
 
@@ -35,7 +34,7 @@ Every handler wraps unexpected exceptions into a 500, so each route can also ret
 Details:
 
 - **Create.** The route validates the user and project, builds a `ReportConfiguration`, inserts the report row with `generation_status="pending"`, reloads it, queues `_generate_report_task` as a background task and returns the row. The response `id` is the id of that row. Every `ReportResponse` carries `id`, `title`, `query`, `report_type`, `generation_status`, `formats_generated`, `word_count`, `page_count`, `quality_score`, `confidence_score`, `created_at`, `generation_time_seconds` and `download_urls`.
-- **List.** Query parameters are `user_id`, `status_filter`, `page` (default 1), `page_size` (default 20, at most 100) and `report_type`. Results are newest first, `total_count` comes from a count query over the same filter, and `has_more` is true when `offset + len(reports) < total_count`. The `report_type` parameter is declared but not applied to the query.
+- **List.** Query parameters are `user_id`, `status_filter`, `page` (default 1), `page_size` (default 20, at most 100) and `report_type`. Results are newest first, `report_type` filters both the list and the count by exact match on `generated_reports.report_type` (the same comparison search uses), `total_count` comes from a count query over the same filter, and `has_more` is true when `offset + len(reports) < total_count`.
 - **Search.** The body takes `search_term`, optional `user_id`, `report_type`, `min_quality_score` (0 to 1), `limit` (default 20, at most 100) and `offset` (default 0). It matches `title`, `query` and `content_preview` case-insensitively, returns only reports with status `completed` and orders newest first.
 - **Statistics.** Query parameters are `user_id` and `days` (default 30, 1 to 365). The response holds `total_reports`, `status_counts`, `type_counts`, the average quality score, confidence score, generation time and word count, `total_access_count` and `storage_statistics` with `total_storage_mb` and `total_files`.
 - **Download.** The `format_type` path segment is matched against stored formats. The response sets `Content-Disposition: attachment; filename=report_<id>.<extension>` and the stored MIME type, and updates the report's access statistics. Content is read from the database columns `content_text` or `content_binary`; the file on disk is read only when both are empty.
@@ -57,12 +56,11 @@ Details:
 | `report_type` | `comprehensive` | `comprehensive`, `executive_summary`, `academic`, `literature_review`, `methodology`, `synthesis` |
 | `citation_style` | `APA` | `APA`, `MLA`, `Chicago`, `IEEE`, `Harvard` |
 | `formats` | `html`, `markdown` | `markdown`, `html`, `pdf`, `latex`, `docx`, `json` |
-| `include_toc`, `include_executive_summary`, `include_visualizations`, `include_citations`, `include_methodology` | true | stored in the report configuration |
+| `include_toc`, `include_executive_summary`, `include_visualizations`, `include_citations`, `include_methodology` | true | stored in the report configuration; `include_methodology=false` omits the methodology section |
 | `workflow_data` | `{}` | input data for the report body |
 | `save_to_storage` | true | false marks the row completed with no stored formats |
-| `notify_completion` | false | accepted and passed on; no code reads it |
 
-The first entry of `formats` becomes the configuration's `format`. `include_methodology` is stored in the configuration; no generation code reads it. `include_toc`, `include_executive_summary`, `include_visualizations` and `include_citations` are read by the HTML templates and the DOCX and LaTeX exporters (`include_visualizations` and `include_executive_summary` also gate steps in the generator).
+The first entry of `formats` becomes the configuration's `format`. When `include_methodology` is false, `ReportStructureBuilder.build_sections` omits the methodology section. `include_toc`, `include_executive_summary`, `include_visualizations` and `include_citations` are read by the HTML templates and the DOCX and LaTeX exporters (`include_visualizations` and `include_executive_summary` also gate steps in the generator).
 
 ## Data source
 
