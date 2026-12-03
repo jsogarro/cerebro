@@ -58,12 +58,16 @@ _FULL_TEXT_FETCH_CLEANUP_TIMEOUT_SECONDS: Final[float] = 2.0
 _BACKGROUND_FETCH_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
 
 
-def _release_background_fetch_task(task: asyncio.Task[Any]) -> None:
-    """Drop reference and consume any late exception once a quarantined fetch settles."""
-    _BACKGROUND_FETCH_CLEANUP_TASKS.discard(task)
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
     if not task.cancelled():
         with suppress(BaseException):
             task.exception()
+
+
+def _release_background_fetch_task(task: asyncio.Task[Any]) -> None:
+    """Drop reference and consume any late exception once a quarantined fetch settles."""
+    _BACKGROUND_FETCH_CLEANUP_TASKS.discard(task)
+    _consume_task_exception(task)
 
 
 _ARXIV_ELIGIBLE_HOSTS: Final[frozenset[str]] = frozenset(
@@ -82,15 +86,19 @@ _ARXIV_OLD_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
 
 def _is_valid_arxiv_id(candidate: str) -> bool:
     """Validate arXiv identifier syntax and calendar, sequence, and version components."""
-    match = _ARXIV_NEW_ID_PATTERN.fullmatch(
-        candidate
-    ) or _ARXIV_OLD_ID_PATTERN.fullmatch(candidate)
+    new_match = _ARXIV_NEW_ID_PATTERN.fullmatch(candidate)
+    match = new_match or _ARXIV_OLD_ID_PATTERN.fullmatch(candidate)
     if match is None:
         return False
     month = int(match.group("month"))
     if not 1 <= month <= 12:
         return False
-    if int(match.group("seq")) < 1:
+    seq = match.group("seq")
+    if new_match is not None and len(seq) != (
+        5 if int(new_match.group("year")) >= 15 else 4
+    ):
+        return False
+    if int(seq) < 1:
         return False
     version = match.group("version")
     return version is None or not version.startswith("0")
@@ -1046,19 +1054,40 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         return completed, remaining
 
     @staticmethod
+    def _cancel_pending_fetch_tasks(
+        tasks: set[asyncio.Task[dict[str, Any]]],
+    ) -> set[asyncio.Task[dict[str, Any]]]:
+        pending: set[asyncio.Task[dict[str, Any]]] = set()
+        for task in tasks:
+            if task.done():
+                _consume_task_exception(task)
+            else:
+                task.cancel()
+                pending.add(task)
+        return pending
+
+    @staticmethod
+    def _quarantine_pending_fetch_tasks(
+        pending: set[asyncio.Task[dict[str, Any]]],
+    ) -> None:
+        logger.warning(
+            "full_text_fetch_cleanup_timed_out",
+            pending_count=len(pending),
+            cleanup_timeout_seconds=_FULL_TEXT_FETCH_CLEANUP_TIMEOUT_SECONDS,
+        )
+        for task in pending:
+            if task.done():
+                _consume_task_exception(task)
+            else:
+                _BACKGROUND_FETCH_CLEANUP_TASKS.add(task)
+                task.add_done_callback(_release_background_fetch_task)
+
+    @classmethod
     async def _cancel_and_join_tasks(
+        cls,
         tasks: set[asyncio.Task[dict[str, Any]]],
     ) -> None:
-        if not tasks:
-            return
-        pending: set[asyncio.Task[dict[str, Any]]] = set()
-        for t in tasks:
-            if not t.done():
-                t.cancel()
-                pending.add(t)
-            elif not t.cancelled():
-                with suppress(BaseException):
-                    t.exception()
+        pending = cls._cancel_pending_fetch_tasks(tasks)
         if not pending:
             return
 
@@ -1074,28 +1103,13 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             except asyncio.CancelledError as exc:
                 caught_cancel = exc
                 continue
-            for t in done:
-                if not t.cancelled():
-                    with suppress(BaseException):
-                        t.exception()
+            for task in done:
+                _consume_task_exception(task)
             if not done:
                 break
 
         if pending:
-            logger.warning(
-                "full_text_fetch_cleanup_timed_out",
-                pending_count=len(pending),
-                cleanup_timeout_seconds=_FULL_TEXT_FETCH_CLEANUP_TIMEOUT_SECONDS,
-            )
-            for t in pending:
-                if t.done():
-                    if not t.cancelled():
-                        with suppress(BaseException):
-                            t.exception()
-                    continue
-                _BACKGROUND_FETCH_CLEANUP_TASKS.add(t)
-                t.add_done_callback(_release_background_fetch_task)
-
+            cls._quarantine_pending_fetch_tasks(pending)
         if caught_cancel is not None:
             raise caught_cancel
 
