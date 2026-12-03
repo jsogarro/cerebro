@@ -209,7 +209,7 @@ Targets whose recipes reference only files and services that exist:
 | `dev-workflow`, `ci-workflow`, `quick-test`, `quick-format` | `make format lint type-check test`; `make quality test`; `pytest tests/unit -x -v`; `black src tests && ruff check --fix src tests` |
 | `docker-login`, `docker-push-dev`, `docker-push-prod` | `docker login` with `DOCKER_REGISTRY_TOKEN` and `DOCKER_REGISTRY`; `docker compose build` and `push` for the dev and production files |
 | `version` | prints Python, Docker, `docker compose` and `kubectl` versions |
-| `backup-all` | `make db-backup`, then a Redis RDB dump (`redis-cli --rdb` inside `redis`, copied out with `compose.sh cp`) into `backups/<date>/` |
+| `backup-all` | `make db-backup` (to `backups/`), then a Redis RDB dump (`redis-cli --rdb` inside `redis`, copied out with `compose.sh cp` to `backups/<date>/redis_backup.rdb`); database and Redis only (use `scripts/backup_restore.py` for snapshots and report exports) |
 
 ## Repository layout
 

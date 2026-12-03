@@ -8,6 +8,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MAKEFILE_PATH = REPO_ROOT / "Makefile"
+BACKUP_RECOVERY_DOC_PATH = REPO_ROOT / "docs" / "backup-recovery.md"
+DEV_SETUP_DOC_PATH = REPO_ROOT / "docs" / "development-setup-guide.md"
 INTEGRATION_DIR = REPO_ROOT / "tests" / "integration"
 INTEGRATION_CONFTEST_PATH = INTEGRATION_DIR / "conftest.py"
 INTEGRATION_COMPOSE_PATH = INTEGRATION_DIR / "docker-compose.test.yml"
@@ -46,19 +48,74 @@ def test_makefile_has_no_temporal_reference() -> None:
     assert not temporal_lines
 
 
+def test_backup_all_runs_db_and_redis_host_copy_commands_in_order() -> None:
+    _, db_recipe_lines = _target_block(_makefile_text(), "db-backup")
+    db_operational = [line for line in db_recipe_lines if not line.startswith("@echo")]
+    assert any(
+        "pg_dump" in line and "> backups/backup_$$(date +%Y%m%d_%H%M%S).sql" in line
+        for line in db_operational
+    )
+
+    _, recipe_lines = _target_block(_makefile_text(), "backup-all")
+    operational_lines = [line for line in recipe_lines if not line.startswith("@echo")]
+    assert operational_lines == [
+        "@mkdir -p backups/$$(date +%Y%m%d)",
+        "make db-backup",
+        "./scripts/compose.sh exec redis redis-cli --rdb /tmp/redis_backup.rdb",
+        "./scripts/compose.sh cp redis:/tmp/redis_backup.rdb backups/$$(date +%Y%m%d)/redis_backup.rdb",
+    ]
+
+
 def test_backup_all_names_database_redis_and_backup_restore() -> None:
     header, recipe_lines = _target_block(_makefile_text(), "backup-all")
-    recipe = "\n".join(recipe_lines)
+    echo_lines = [line for line in recipe_lines if line.startswith("@echo")]
+    assert len(echo_lines) == 1
+    message = echo_lines[0]
+
     assert "full system backup" not in header.lower()
-    assert "Full system backup" not in recipe
-    assert "full system backup" not in recipe.lower()
+    assert "Full system backup" not in message
+    assert "full system backup" not in message.lower()
     assert "scripts/backup_restore.py" in header
-    assert "scripts/backup_restore.py" in recipe
+    assert "scripts/backup_restore.py" in message
     assert "database" in header.lower() and "redis" in header.lower()
-    assert "database" in recipe.lower() and "redis" in recipe.lower()
-    assert "make db-backup" in recipe_lines
-    redis_dump = "./scripts/compose.sh exec redis redis-cli --rdb /tmp/redis_backup.rdb"
-    assert redis_dump in recipe_lines
+    assert "database" in message.lower() and "redis" in message.lower()
+    assert "database and redis backup created in backups/" not in message.lower()
+    assert re.search(
+        r"database\b(?:(?!redis)[^;\n])*\bbackups/(?!\$\$)",
+        message,
+        re.IGNORECASE,
+    )
+    assert re.search(
+        r"redis\b(?:(?!database)[^;\n])*\bbackups/\$\$\(date \+%Y%m%d\)/redis_backup\.rdb",
+        message,
+        re.IGNORECASE,
+    )
+
+
+def test_backup_all_docs_match_makefile_destinations() -> None:
+    _, makefile_recipe = _target_block(_makefile_text(), "backup-all")
+    doc_text = BACKUP_RECOVERY_DOC_PATH.read_text(encoding="utf-8")
+    doc_match = re.search(
+        r"^```make\nbackup-all:\n((?:(?:    |\t)[^\n]*\n)+)```$",
+        doc_text,
+        re.MULTILINE,
+    )
+    assert (
+        doc_match is not None
+    ), "backup-all recipe block not found in docs/backup-recovery.md"
+    doc_recipe = [line.lstrip(" \t") for line in doc_match.group(1).splitlines()]
+    assert doc_recipe == makefile_recipe
+
+    setup_lines = [
+        line
+        for line in DEV_SETUP_DOC_PATH.read_text(encoding="utf-8").splitlines()
+        if line.startswith("| `backup-all` |")
+    ]
+    assert len(setup_lines) == 1
+    setup_row = setup_lines[0]
+    assert "`make db-backup` (to `backups/`)" in setup_row
+    assert "`backups/<date>/redis_backup.rdb`" in setup_row
+    assert "`scripts/backup_restore.py`" in setup_row
 
 
 def test_integration_conftest_removes_unused_docker_compose_fixtures() -> None:

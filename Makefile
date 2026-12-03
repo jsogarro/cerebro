@@ -179,7 +179,7 @@ backup-all: ## Backup database and Redis only (use scripts/backup_restore.py for
 	make db-backup
 	./scripts/compose.sh exec redis redis-cli --rdb /tmp/redis_backup.rdb
 	./scripts/compose.sh cp redis:/tmp/redis_backup.rdb backups/$$(date +%Y%m%d)/redis_backup.rdb
-	@echo "Database and Redis backup created in backups/$$(date +%Y%m%d)/ (database and Redis only; use scripts/backup_restore.py for snapshots and report exports)"
+	@echo "Database backup created in backups/ and Redis backup created in backups/$$(date +%Y%m%d)/redis_backup.rdb (database and Redis only; use scripts/backup_restore.py for snapshots and report exports)"
 
 ## Performance Testing
 load-test: ## Run load testing with locust
