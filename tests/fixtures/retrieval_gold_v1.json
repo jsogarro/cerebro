@@ -299,8 +299,8 @@
           "url": "https://example.org/records/2407.10924",
           "doi": "10.48550/arXiv.2407.10924",
           "authors": [
-            "V. Collodi",
-            "Z. Degard"
+            "S. Alvarez",
+            "J. Wu"
           ]
         },
         {
@@ -1448,8 +1448,8 @@
           "url": "https://pubs.acs.org/doi/10.1021/acs.0331716",
           "doi": "10.1021/acs.0331716",
           "authors": [
-            "A. Koster",
-            "M. Graetzel"
+            "C. Wastuti",
+            "A. Bala"
           ]
         }
       ],
@@ -2220,8 +2220,8 @@
           "url": "https://arxiv.org/abs/2412.11570v2",
           "doi": "10.48550/arXiv.2412.11570",
           "authors": [
-            "M. Bailey",
-            "P. Ionescu"
+            "R. Barber",
+            "E. Candes"
           ]
         },
         {
@@ -4072,8 +4072,8 @@
           "url": "https://pubmed.ncbi.nlm.nih.gov/30917968/",
           "doi": "10.1038/nature.0919313",
           "authors": [
-            "C. Wastuti",
-            "A. Bala"
+            "A. Koster",
+            "M. Graetzel"
           ]
         },
         {
@@ -5677,8 +5677,8 @@
           "url": "https://arxiv.org/abs/2408.13393v1",
           "doi": "10.1000/archive.1234393",
           "authors": [
-            "L. Conti",
-            "P. Novak"
+            "H. Paruta",
+            "D. Faruga"
           ]
         }
       ],
@@ -6002,8 +6002,8 @@
           "url": "https://arxiv.org/abs/2410.13130v1",
           "doi": "10.1101/biorxiv.1322130",
           "authors": [
-            "H. Paruta",
-            "D. Faruga"
+            "L. Conti",
+            "P. Novak"
           ]
         },
         {
@@ -8627,8 +8627,8 @@
           "url": "https://arxiv.org/abs/2304.13980v2",
           "doi": "10.1000/archive.1726980",
           "authors": [
-            "H. Barta",
-            "M. Gomes"
+            "J. Nelson",
+            "D. Liu"
           ]
         },
         {
@@ -10196,8 +10196,8 @@
           "url": "https://www.semanticscholar.org/paper/s2-14728-2033",
           "doi": "10.1000/rec.2033728",
           "authors": [
-            "J. Nelson",
-            "D. Liu"
+            "H. Barta",
+            "M. Gomes"
           ]
         }
       ],
@@ -10683,8 +10683,8 @@
           "url": "https://biorxiv.org/content/10.1101/2024.01.252406",
           "doi": "10.1101/2024.01.252406",
           "authors": [
-            "S. Alvarez",
-            "J. Wu"
+            "V. Collodi",
+            "Z. Degard"
           ]
         }
       ],
@@ -12644,8 +12644,8 @@
           "url": "https://example.org/records/W425252894",
           "doi": "10.1101/biorxiv.252894",
           "authors": [
-            "R. Barber",
-            "E. Candes"
+            "M. Bailey",
+            "P. Ionescu"
           ]
         }
       ],

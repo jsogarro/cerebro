@@ -48,6 +48,11 @@ from tests.fixtures.retrieval_metrics import (
 )
 
 _FIXTURE_CASES = load_fixture()["cases"]
+_CASE0_REL = next(
+    s
+    for s in _FIXTURE_CASES[0]["sources"]
+    if s["key"] == _FIXTURE_CASES[0]["relevant_keys"][0]
+)
 _PARAPHRASE_CASES = [c for c in _FIXTURE_CASES if c["slice"] == "paraphrase"]
 _OPAQUE_KEY_RE = re.compile(r"^c\d{2}_s\d{2}$")
 _LABEL_LEAK_RE = re.compile(
@@ -437,6 +442,54 @@ def test_gold_dataset_contract() -> None:
         "</SOURCE>" in src["abstract"] and "Ref:" in src["abstract"]
         for case in cases
         for src in case["sources"]
+    )
+
+
+def test_gold_dataset_includes_same_author_different_paper_distractors() -> None:
+    fixture = load_fixture()
+    positive_slices = tuple(s for s in REQUIRED_SLICES if s != "negative_control")
+    covered_slices: set[str] = set()
+
+    for case in fixture["cases"]:
+        rel_keys = set(case["relevant_keys"])
+        if not rel_keys:
+            continue
+        rel_sources = [src for src in case["sources"] if src["key"] in rel_keys]
+        rel_titles = {
+            str(src.get("title") or "").strip().lower() for src in rel_sources
+        }
+        for src in case["sources"]:
+            if src["key"] in rel_keys:
+                continue
+            src_authors = {a.strip().lower() for a in (src.get("authors") or ())}
+            src_title = str(src.get("title") or "").strip().lower()
+            if not src_authors or src_title in rel_titles:
+                continue
+            if not any(
+                src_authors & {a.strip().lower() for a in (rel.get("authors") or ())}
+                for rel in rel_sources
+            ):
+                continue
+            deduped = search_result_mod._deduplicate_candidates(
+                [
+                    *({**rel, "ref": f"rel-{i}"} for i, rel in enumerate(rel_sources)),
+                    {**src, "ref": "dist-0"},
+                ],
+                reason_counts=Counter(),
+                omitted_sources=[],
+            )
+            rel_deduped = search_result_mod._deduplicate_candidates(
+                [{**rel, "ref": f"rel-{i}"} for i, rel in enumerate(rel_sources)],
+                reason_counts=Counter(),
+                omitted_sources=[],
+            )
+            if len(deduped) == len(rel_deduped) + 1:
+                covered_slices.add(str(case["slice"]))
+                break
+
+    missing = sorted(set(positive_slices) - covered_slices)
+    assert not missing, (
+        f"missing same-author/different-paper distractors in positive slices: {missing}"
     )
 
 
@@ -1643,6 +1696,95 @@ def test_duplicate_case_ids_and_missing_id_are_rejected() -> None:
             },
             r"human-bad-1: duplicate source key",
             id="duplicate_source_key_distinct_papers",
+        ),
+        pytest.param(
+            {
+                "sources": [
+                    _CASE0_REL,
+                    {**_CASE0_REL, "id": f"{_CASE0_REL['id']} "},
+                ]
+            },
+            r"human-bad-1: duplicate source key",
+            id="duplicate_source_key_trailing_space_provider_id",
+        ),
+        pytest.param(
+            {
+                "sources": [
+                    _CASE0_REL,
+                    {
+                        **_CASE0_REL,
+                        "id": str(_CASE0_REL["id"]).upper(),
+                        "source": f" {str(_CASE0_REL['source']).upper()} ",
+                    },
+                ]
+            },
+            r"human-bad-1: duplicate source key",
+            id="duplicate_source_key_case_whitespace_provider_identity",
+        ),
+        pytest.param(
+            {
+                "sources": [
+                    _CASE0_REL,
+                    {**_CASE0_REL, "key": f"{_CASE0_REL['key']} "},
+                ]
+            },
+            r"human-bad-1: duplicate source key",
+            id="duplicate_source_key_whitespace_varied_key",
+        ),
+        pytest.param(
+            {
+                "sources": [
+                    _CASE0_REL,
+                    {**_CASE0_REL, "key": str(_CASE0_REL["key"]).upper()},
+                ]
+            },
+            r"human-bad-1: duplicate source key",
+            id="duplicate_source_key_case_varied_key",
+        ),
+        pytest.param(
+            {
+                "sources": [
+                    _CASE0_REL,
+                    {**_CASE0_REL, "id": ""},
+                ]
+            },
+            r"human-bad-1: duplicate source key",
+            id="duplicate_source_key_idless_same_provider_doi_url",
+        ),
+        pytest.param(
+            {
+                "sources": [
+                    _CASE0_REL,
+                    {**_CASE0_REL, "id": None, "source": ""},
+                ]
+            },
+            r"human-bad-1: duplicate source key",
+            id="duplicate_source_key_idless_providerless_doi_url",
+        ),
+        pytest.param(
+            {
+                "sources": [
+                    {**_CASE0_REL, "id": ""},
+                    {**_CASE0_REL, "id": " ", "source": "openalex"},
+                ]
+            },
+            r"human-bad-1: duplicate source key",
+            id="duplicate_source_key_both_idless_cross_provider_doi_url",
+        ),
+        pytest.param(
+            {
+                "sources": [
+                    _CASE0_REL,
+                    {
+                        **_CASE0_REL,
+                        "key": f"{_CASE0_REL['key']} ",
+                        "id": "W99999999",
+                        "source": "openalex",
+                    },
+                ]
+            },
+            r"human-bad-1: duplicate source key",
+            id="duplicate_source_key_whitespace_varied_cross_provider_mirror",
         ),
     ],
 )

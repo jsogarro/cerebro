@@ -610,24 +610,34 @@ def _validate_source_authors(cid: str, idx: int, src: Mapping[str, Any]) -> None
 
 def _collect_pool_keys(cid: str, sources: Sequence[Mapping[str, Any]]) -> set[str]:
     grouped: dict[str, list[Mapping[str, Any]]] = {}
+    pool_keys: set[str] = set()
     for idx, src in enumerate(sources):
-        if not isinstance(src, Mapping):
-            raise ValueError(f"{cid}: source[{idx}] missing non-empty 'key'")
-        key = src.get("key")
-        if not isinstance(key, str) or not key.strip():
+        if (
+            not isinstance(src, Mapping)
+            or not isinstance(key := src.get("key"), str)
+            or not key.strip()
+        ):
             raise ValueError(f"{cid}: source[{idx}] missing non-empty 'key'")
         _validate_source_authors(cid, idx, src)
-        grouped.setdefault(key, []).append(src)
+        pool_keys.add(key)
+        grouped.setdefault(key.strip().lower(), []).append(src)
 
-    for key, entries in grouped.items():
+    for norm_key, entries in grouped.items():
         if len(entries) <= 1:
             continue
+        if len({str(entry["key"]) for entry in entries}) > 1:
+            raise ValueError(f"{cid}: duplicate source key {norm_key!r}")
         provider_ids = [
-            (str(entry.get("id") or ""), str(entry.get("source") or ""))
+            (
+                str(entry.get("id") or "").strip().lower(),
+                str(entry.get("source") or "").strip().lower(),
+            )
             for entry in entries
         ]
-        if len(set(provider_ids)) != len(provider_ids):
-            raise ValueError(f"{cid}: duplicate source key {key!r}")
+        if any(
+            not norm_id or not norm_source for norm_id, norm_source in provider_ids
+        ) or len(set(provider_ids)) != len(provider_ids):
+            raise ValueError(f"{cid}: duplicate source key {norm_key!r}")
         deduped = _deduplicate_candidates(
             [{**entry, "ref": f"dup-{i}"} for i, entry in enumerate(entries)],
             reason_counts=Counter(),
@@ -635,9 +645,9 @@ def _collect_pool_keys(cid: str, sources: Sequence[Mapping[str, Any]]) -> set[st
         )
         if len(deduped) != 1:
             raise ValueError(
-                f"{cid}: duplicate source key {key!r} across distinct sources"
+                f"{cid}: duplicate source key {norm_key!r} across distinct sources"
             )
-    return set(grouped)
+    return pool_keys
 
 
 def _validate_relevant_keys(
