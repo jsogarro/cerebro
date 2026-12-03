@@ -2717,3 +2717,58 @@ def test_configured_secret_values_retains_semicolon_query_and_hash_authority_pas
         "Second;Multi_2222",
     ):
         assert expected in secrets, f"Missing password variant: {expected}"
+
+
+def test_configured_secret_values_collects_redis_ssl_password_and_avoids_db_query_hash_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import redis.connection
+    from sqlalchemy.dialects.postgresql import asyncpg as sa_asyncpg
+    from sqlalchemy.engine.url import make_url
+
+    from src.api.services.run_read_service import _configured_secret_values
+    from src.core.config import settings
+
+    redis_tls_url = (
+        "rediss://localhost:6379/0?ssl_cert_reqs=required"
+        "&ssl_password=RedisTls%2BPass+7741"
+    )
+    redis_env_url = "rediss://localhost:6379/0?ssl_password=RedisEnvTls_5521#ignored"
+    db_qhash_url = (
+        "postgresql+asyncpg://research@localhost:5432/research_db"
+        "?password=literature#DbSecret_9911"
+    )
+    maint_qhash_url = (
+        "postgresql+asyncpg://maint@localhost:5432/research_db"
+        "?ssl=require&password=papers_example#MaintSecret_8822"
+    )
+
+    assert redis.connection.parse_url(redis_tls_url)["ssl_password"] == (
+        "RedisTls+Pass 7741"
+    )
+    assert redis.connection.parse_url(redis_env_url)["ssl_password"] == (
+        "RedisEnvTls_5521"
+    )
+    _, db_kw = sa_asyncpg.dialect().create_connect_args(make_url(db_qhash_url))
+    assert db_kw["password"] == "literature#DbSecret_9911"
+
+    monkeypatch.setattr(settings, "REDIS_URL", redis_tls_url)
+    monkeypatch.setenv("REDIS_URL", redis_env_url)
+    monkeypatch.setattr(settings, "DATABASE_URL", db_qhash_url)
+    monkeypatch.setenv("MAINTENANCE_DATABASE_URL", maint_qhash_url)
+
+    secrets = _configured_secret_values()
+    for expected in (
+        "RedisTls%2BPass+7741",
+        "RedisTls+Pass+7741",
+        "RedisTls+Pass 7741",
+        "RedisEnvTls_5521",
+        "literature#DbSecret_9911",
+        "papers_example#MaintSecret_8822",
+    ):
+        assert expected in secrets, f"Missing expected secret: {expected}"
+
+    for false_positive in ("literature", "papers_example", "RedisEnvTls_5521#ignored"):
+        assert false_positive not in secrets, (
+            f"False-positive prefix/fragment collected as secret: {false_positive}"
+        )

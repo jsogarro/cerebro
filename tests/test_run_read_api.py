@@ -5381,3 +5381,597 @@ async def test_run_provenance_two_session_sqlite_wal_isolation_and_writer_rollba
             assert wal_status == "succeeded"
     finally:
         await wal_engine.dispose()
+
+
+async def test_run_provenance_redacts_redis_ssl_password_and_preserves_db_query_hash_prefix(
+    seeded, monkeypatch
+) -> None:
+    import redis.connection
+    from sqlalchemy.dialects.postgresql import asyncpg as sa_asyncpg
+    from sqlalchemy.engine.url import make_url
+
+    from src.core.config import settings
+
+    redis_tls_url = (
+        "rediss://localhost:6379/0?ssl_cert_reqs=required"
+        "&ssl_password=RedisTls%2BPass+7741"
+    )
+    db_qhash_url = (
+        "postgresql+asyncpg://research@localhost:5432/research_db"
+        "?password=literature_review#DbSecret_9911"
+    )
+    assert redis.connection.parse_url(redis_tls_url)["ssl_password"] == (
+        "RedisTls+Pass 7741"
+    )
+    _, db_kw = sa_asyncpg.dialect().create_connect_args(make_url(db_qhash_url))
+    assert db_kw["password"] == "literature_review#DbSecret_9911"
+
+    monkeypatch.setattr(settings, "REDIS_URL", redis_tls_url)
+    monkeypatch.setattr(settings, "DATABASE_URL", db_qhash_url)
+
+    client, factory = seeded
+    org_id = uuid.UUID(ORG_A)
+    async with factory() as db:
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-redis-qhash",
+            external_uri=(
+                "https://papers.example.org/archive/RedisTls+Pass%207741/summary"
+            ),
+        )
+        db.add_all(
+            [
+                AgentEvidence(
+                    evidence_id="prov-redis-qhash-ev-raw-tls",
+                    run_id="prov-redis-qhash",
+                    task_id="prov-redis-qhash-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri=(
+                        "https://papers.example.org/archive/RedisTls%2BPass+7741/raw"
+                    ),
+                    snapshot_artifact_id="prov-redis-qhash-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:0-10",
+                    locator_scheme="bytes",
+                    locator_start=0,
+                    locator_end=10,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=30),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-redis-qhash-ev-full-db",
+                    run_id="prov-redis-qhash",
+                    task_id="prov-redis-qhash-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri=(
+                        "https://papers.example.org/archive/"
+                        "literature_review#DbSecret_9911"
+                    ),
+                    snapshot_artifact_id="prov-redis-qhash-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:11-20",
+                    locator_scheme="bytes",
+                    locator_start=11,
+                    locator_end=20,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=31),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-redis-qhash-ev-ordinary",
+                    run_id="prov-redis-qhash",
+                    task_id="prov-redis-qhash-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri=(
+                        "https://papers.example.org/topics/literature_review/summary"
+                    ),
+                    snapshot_artifact_id="prov-redis-qhash-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:21-30",
+                    locator_scheme="bytes",
+                    locator_start=21,
+                    locator_end=30,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=32),
+                ),
+            ]
+        )
+        await db.commit()
+
+    resp = await client.get(
+        "/api/v1/runs/prov-redis-qhash/provenance", headers=_as(ORG_A)
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.text
+    for forbidden in (
+        "RedisTls%2BPass+7741",
+        "RedisTls+Pass+7741",
+        "RedisTls+Pass 7741",
+        "RedisTls+Pass%207741",
+        "DbSecret_9911",
+    ):
+        assert forbidden not in body, f"Leaked secret: {forbidden}"
+
+    doc = resp.json()
+    worker_types = {attrs["cerebro:worker_type"] for attrs in doc["agent"].values()}
+    assert worker_types == {"literature_review"}
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert ev_by_id["prov-redis-qhash-ev-ordinary"]["cerebro:source_uri"] == (
+        "https://papers.example.org/topics/literature_review/summary"
+    )
+
+
+async def test_run_provenance_static_pool_lazy_begin_same_task_overlap_fails_closed() -> (
+    None
+):
+    import pytest
+    from sqlalchemy import select, update
+
+    from src.core.claims import run_provenance
+
+    engine, factory = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    try:
+        async with factory() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-lazy-begin")
+
+        async with factory() as writer_db:
+            await writer_db.execute(
+                update(AgentRun)
+                .where(AgentRun.run_id == "prov-lazy-begin")
+                .values(status="failed")
+            )
+            async with factory() as reader_db, reader_db.begin():
+                assert reader_db.in_transaction()
+                with pytest.raises(RuntimeError, match="StaticPool"):
+                    await run_provenance.load_run_provenance_records(
+                        reader_db, run_id="prov-lazy-begin", organization_id=ORG_A
+                    )
+            pending = (
+                await writer_db.execute(
+                    select(AgentRun.status).where(AgentRun.run_id == "prov-lazy-begin")
+                )
+            ).scalar_one()
+            assert pending == "failed"
+            await writer_db.rollback()
+
+        persisted_status, _ = await _persisted_run_and_workers(
+            factory, "prov-lazy-begin"
+        )
+        assert persisted_status == "succeeded"
+    finally:
+        await engine.dispose()
+
+
+async def test_run_provenance_static_pool_dead_child_owner_and_abandoned_session(
+    tmp_path, monkeypatch
+) -> None:
+    import asyncio
+
+    from sqlalchemy import select, update
+    from sqlalchemy.pool import StaticPool
+
+    from src.core.claims import run_provenance
+    from src.models.db import session as db_session_mod
+
+    # Part A: finished child task checked out writer_db; parent still holds live checkout.
+    # Another task must wait instead of pruning ownership and dirty-reading/committing.
+    engine_live, factory_live = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    try:
+        async with factory_live() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-dead-child")
+
+        child_done = asyncio.Event()
+        events: list[str] = []
+
+        async def _parent_with_child_checkout() -> None:
+            async with factory_live() as writer_db:
+
+                async def _child_write() -> None:
+                    await writer_db.execute(
+                        update(AgentRun)
+                        .where(AgentRun.run_id == "prov-dead-child")
+                        .values(status="failed")
+                    )
+
+                child_task = asyncio.create_task(_child_write())
+                await child_task
+                assert child_task.done()
+                events.append("child_done")
+                child_done.set()
+                await asyncio.sleep(0.06)
+                events.append("parent_rollback")
+                await writer_db.rollback()
+
+        async def _concurrent_export_and_commit() -> str:
+            await child_done.wait()
+            async with factory_live() as export_db:
+                records = await run_provenance.load_run_provenance_records(
+                    export_db, run_id="prov-dead-child", organization_id=ORG_A
+                )
+                events.append("export_loaded")
+                await export_db.commit()
+                assert records is not None
+                return records.run.status
+
+        _, seen_status = await asyncio.gather(
+            _parent_with_child_checkout(),
+            _concurrent_export_and_commit(),
+        )
+        assert seen_status == "succeeded"
+        assert events == ["child_done", "parent_rollback", "export_loaded"]
+        persisted, _ = await _persisted_run_and_workers(factory_live, "prov-dead-child")
+        assert persisted == "succeeded"
+
+        # Same scenario with a raw SELECT+commit borrower (no sqlite_static_pool_lock):
+        # must also wait for the live checkout instead of dirty-reading and committing.
+        raw_child_done = asyncio.Event()
+
+        async def _parent_with_child_for_raw_reader() -> None:
+            async with factory_live() as writer_db:
+                await asyncio.create_task(
+                    writer_db.execute(
+                        update(AgentRun)
+                        .where(AgentRun.run_id == "prov-dead-child")
+                        .values(status="failed")
+                    )
+                )
+                raw_child_done.set()
+                await asyncio.sleep(0.06)
+                await writer_db.rollback()
+
+        async def _concurrent_raw_reader_and_commit() -> str:
+            await raw_child_done.wait()
+            async with factory_live() as reader_db:
+                status = str(
+                    (
+                        await reader_db.execute(
+                            select(AgentRun.status).where(
+                                AgentRun.run_id == "prov-dead-child"
+                            )
+                        )
+                    ).scalar_one()
+                )
+                await reader_db.commit()
+                return status
+
+        _, raw_seen_status = await asyncio.gather(
+            _parent_with_child_for_raw_reader(),
+            _concurrent_raw_reader_and_commit(),
+        )
+        assert raw_seen_status == "succeeded"
+        persisted_after_raw, _ = await _persisted_run_and_workers(
+            factory_live, "prov-dead-child"
+        )
+        assert persisted_after_raw == "succeeded"
+
+        # Same parent task calling load_run_provenance_records on its own child-checked-out
+        # writer_db must succeed without deadlocking.
+        async with factory_live() as same_writer:
+            await asyncio.create_task(
+                same_writer.execute(
+                    update(AgentRun)
+                    .where(AgentRun.run_id == "prov-dead-child")
+                    .values(status="failed")
+                )
+            )
+            own_records = await asyncio.wait_for(
+                run_provenance.load_run_provenance_records(
+                    same_writer, run_id="prov-dead-child", organization_id=ORG_A
+                ),
+                timeout=2.0,
+            )
+            assert own_records is not None
+            assert own_records.run.status == "failed"
+            await same_writer.rollback()
+    finally:
+        await engine_live.dispose()
+
+    # Part B: a task that exits with an unclosed session (or unclosed get_session())
+    # must not strand waiters already blocked on the StaticPool.
+    db_file = tmp_path / "static_pool_abandoned.db"
+    engine_abandoned, factory_abandoned = await _create_provenance_sqlite_factory(
+        f"sqlite+aiosqlite:///{db_file}", poolclass=StaticPool
+    )
+    try:
+        async with factory_abandoned() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-abandoned")
+
+        checked_out = asyncio.Event()
+
+        async def _leaky_raw_session_task() -> None:
+            leaked = factory_abandoned()
+            await leaked.execute(select(1))
+            checked_out.set()
+            await asyncio.sleep(0.04)
+            # Intentionally exit without closing `leaked`.
+
+        async def _waiter_task() -> str:
+            await checked_out.wait()
+            async with factory_abandoned() as export_db:
+                records = await run_provenance.load_run_provenance_records(
+                    export_db, run_id="prov-abandoned", organization_id=ORG_A
+                )
+                assert records is not None
+                return records.run.status
+
+        _, waiter_status = await asyncio.wait_for(
+            asyncio.gather(_leaky_raw_session_task(), _waiter_task()),
+            timeout=2.0,
+        )
+        assert waiter_status == "succeeded"
+
+        # Also cover an abandoned unclosed get_session() async generator.
+        monkeypatch.setattr(db_session_mod, "_async_session_factory", factory_abandoned)
+        scope_entered = asyncio.Event()
+
+        async def _leaky_get_session_task() -> None:
+            gen = db_session_mod.get_session()
+            leaked_sess = await gen.__anext__()
+            await leaked_sess.execute(select(1))
+            scope_entered.set()
+            await asyncio.sleep(0.04)
+            # Intentionally exit without closing `gen`.
+
+        async def _waiter_after_leaky_scope() -> str:
+            await scope_entered.wait()
+            async with factory_abandoned() as export_db:
+                records = await run_provenance.load_run_provenance_records(
+                    export_db, run_id="prov-abandoned", organization_id=ORG_A
+                )
+                assert records is not None
+                return records.run.status
+
+        _, scope_waiter_status = await asyncio.wait_for(
+            asyncio.gather(_leaky_get_session_task(), _waiter_after_leaky_scope()),
+            timeout=2.0,
+        )
+        assert scope_waiter_status == "succeeded"
+    finally:
+        await engine_abandoned.dispose()
+
+
+async def test_run_provenance_static_pool_scoped_session_child_task_and_shielded_work(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    from sqlalchemy import select, update
+
+    from src.core.claims import run_provenance
+    from src.models.db import session as db_session_mod
+
+    engine, factory = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    try:
+        async with factory() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-scoped-child")
+
+        # 1. tenant_session delegated to a child task BEFORE physical checkout must not deadlock,
+        # while a concurrent sibling outside the scope still waits until the scope finishes.
+        inside_scope = asyncio.Event()
+        order: list[str] = []
+
+        async def _scoped_parent_with_child() -> str:
+            async with db_session_mod.tenant_session(factory, ORG_A) as session:
+                inside_scope.set()
+
+                async def _child_load() -> str:
+                    await asyncio.sleep(0.04)
+                    records = await run_provenance.load_run_provenance_records(
+                        session, run_id="prov-scoped-child", organization_id=ORG_A
+                    )
+                    assert records is not None
+                    order.append("child_done")
+                    return records.run.status
+
+                return await asyncio.wait_for(
+                    asyncio.create_task(_child_load()), timeout=2.0
+                )
+
+        async def _sibling_task() -> int:
+            await inside_scope.wait()
+            async with factory() as other_db:
+                val = int((await other_db.execute(select(1))).scalar_one())
+                order.append("sibling_done")
+                return val
+
+        child_status, sibling_val = await asyncio.wait_for(
+            asyncio.gather(_scoped_parent_with_child(), _sibling_task()),
+            timeout=2.0,
+        )
+        assert child_status == "succeeded"
+        assert sibling_val == 1
+        assert order == ["child_done", "sibling_done"]
+
+        # 2. Shielded execute and shielded commit inside get_session() must not deadlock.
+        monkeypatch.setattr(db_session_mod, "_async_session_factory", factory)
+        gen = db_session_mod.get_session()
+        sess = await gen.__anext__()
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(
+                    sess.execute(
+                        update(AgentRun)
+                        .where(AgentRun.run_id == "prov-scoped-child")
+                        .values(status="failed")
+                    )
+                ),
+                timeout=2.0,
+            )
+            await asyncio.wait_for(asyncio.shield(sess.commit()), timeout=2.0)
+        finally:
+            await gen.aclose()
+
+        persisted, _ = await _persisted_run_and_workers(factory, "prov-scoped-child")
+        assert persisted == "failed"
+
+        # 3. Shielded commit on a fresh get_session() with pending ORM state before checkout.
+        gen2 = db_session_mod.get_session()
+        sess2 = await gen2.__anext__()
+        try:
+            sess2.add(
+                AgentRunTask(
+                    task_id="prov-scoped-child-shield-task",
+                    run_id="prov-scoped-child",
+                    organization_id=uuid.UUID(ORG_A),
+                    task_key="shield-task",
+                    task_type="research",
+                    objective="shield commit",
+                    idempotency_key="prov-scoped-child-shield-idem",
+                    assigned_worker_type="shield_worker",
+                    status="succeeded",
+                    created_at=T0,
+                    updated_at=T0,
+                )
+            )
+            await asyncio.wait_for(asyncio.shield(sess2.commit()), timeout=2.0)
+        finally:
+            await gen2.aclose()
+
+        _, workers = await _persisted_run_and_workers(factory, "prov-scoped-child")
+        assert "shield_worker" in workers
+    finally:
+        await engine.dispose()
+
+
+async def test_run_provenance_static_pool_failed_first_connect_listener_releases_ownership() -> (
+    None
+):
+    import asyncio
+
+    import pytest
+    from sqlalchemy import event, text
+
+    from src.models.db.session import sqlite_static_pool_active_checkouts
+
+    # 1. Failed initial connect listener must not leak StaticPool ownership.
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    attempts = 0
+
+    def _fail_first_connect(_dbapi_conn: Any, _conn_rec: Any) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("connect listener boom")
+
+    event.listen(engine.sync_engine, "connect", _fail_first_connect)
+    try:
+
+        async def _first_caller() -> None:
+            async with engine.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+
+        async def _second_caller() -> int:
+            async with engine.connect() as conn:
+                return int((await conn.execute(text("SELECT 1"))).scalar_one())
+
+        with pytest.raises(RuntimeError, match="connect listener boom"):
+            await asyncio.create_task(_first_caller())
+
+        assert sqlite_static_pool_active_checkouts(engine) == 0
+        val = await asyncio.wait_for(asyncio.create_task(_second_caller()), timeout=2.0)
+        assert val == 1
+        assert sqlite_static_pool_active_checkouts(engine) == 0
+    finally:
+        await engine.dispose()
+
+    # 2. Failed initial checkout listener must also release ownership cleanly.
+    engine2 = create_async_engine("sqlite+aiosqlite:///:memory:")
+    checkout_attempts = 0
+
+    def _fail_first_checkout(_dbapi_conn: Any, _conn_rec: Any, _fairy: Any) -> None:
+        nonlocal checkout_attempts
+        checkout_attempts += 1
+        if checkout_attempts == 1:
+            raise RuntimeError("checkout listener boom")
+
+    event.listen(engine2.sync_engine, "checkout", _fail_first_checkout)
+    try:
+
+        async def _first_checkout_caller() -> None:
+            async with engine2.connect() as conn:
+                await conn.execute(text("SELECT 1"))
+
+        async def _second_checkout_caller() -> int:
+            async with engine2.connect() as conn:
+                return int((await conn.execute(text("SELECT 1"))).scalar_one())
+
+        with pytest.raises(RuntimeError, match="checkout listener boom"):
+            await asyncio.create_task(_first_checkout_caller())
+
+        assert sqlite_static_pool_active_checkouts(engine2) == 0
+        val2 = await asyncio.wait_for(
+            asyncio.create_task(_second_checkout_caller()), timeout=2.0
+        )
+        assert val2 == 1
+        assert sqlite_static_pool_active_checkouts(engine2) == 0
+    finally:
+        await engine2.dispose()
+
+
+async def test_run_provenance_static_pool_concurrent_cold_first_checkouts_serialize_single_connection() -> (
+    None
+):
+    import asyncio
+
+    from sqlalchemy import event, text
+
+    from src.models.db.session import sqlite_static_pool_active_checkouts
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    connect_count = 0
+    seen_driver_conns: set[int] = set()
+    in_flight = 0
+    max_in_flight = 0
+
+    def _count_connect(_dbapi_conn: Any, _conn_rec: Any) -> None:
+        nonlocal connect_count
+        connect_count += 1
+
+    event.listen(engine.sync_engine, "connect", _count_connect)
+    try:
+
+        async def _cold_borrower(idx: int) -> int:
+            nonlocal in_flight, max_in_flight
+            async with factory() as sess:
+                val = int((await sess.execute(text(f"SELECT {idx}"))).scalar_one())
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                conn = await sess.connection()
+                raw = await conn.get_raw_connection()
+                seen_driver_conns.add(id(getattr(raw, "driver_connection", None)))
+                await asyncio.sleep(0.03)
+                in_flight -= 1
+                return val
+
+        results = await asyncio.wait_for(
+            asyncio.gather(_cold_borrower(1), _cold_borrower(2), _cold_borrower(3)),
+            timeout=3.0,
+        )
+        assert results == [1, 2, 3]
+        assert connect_count == 1, f"Expected 1 cold connection, got {connect_count}"
+        assert len(seen_driver_conns) == 1
+        assert max_in_flight == 1, f"Expected serialized checkouts, saw {max_in_flight}"
+        assert sqlite_static_pool_active_checkouts(engine) == 0
+    finally:
+        await engine.dispose()

@@ -40,6 +40,7 @@ from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
 from src.models.db.session import (
     sqlite_static_pool_active_checkouts,
     sqlite_static_pool_lock,
+    sqlite_static_pool_session_checkouts,
 )
 from src.models.db.tool_invocation import AgentToolInvocation
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
@@ -129,12 +130,12 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
     pool = getattr(getattr(bind, "engine", None), "pool", None)
     had_session_tx = session.in_transaction()
     if isinstance(pool, StaticPool):
-        async with sqlite_static_pool_lock(pool):
+        async with sqlite_static_pool_lock(session):
             active_checkouts = sqlite_static_pool_active_checkouts(pool)
-            if (
-                not had_session_tx
-                and (active_checkouts > 0 or _static_pool_in_transaction(pool))
-            ) or (had_session_tx and active_checkouts > 1):
+            session_checkouts = sqlite_static_pool_session_checkouts(session)
+            if active_checkouts > session_checkouts or (
+                session_checkouts == 0 and _static_pool_in_transaction(pool)
+            ):
                 raise RuntimeError(
                     "Cannot start an isolated SQLite provenance read snapshot while "
                     "another session holds an open checkout on the shared StaticPool connection"

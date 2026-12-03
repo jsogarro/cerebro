@@ -72,8 +72,9 @@ _PROVENANCE_SECRET_URL_NAMES: Final[tuple[str, ...]] = (
     "REDIS_URL",
 )
 _URL_PASSWORD_QUERY_KEYS: Final[frozenset[str]] = frozenset(
-    {"password", "passwd", "pwd", "sslpassword"}
+    {"password", "passwd", "pwd", "sslpassword", "ssl_password"}
 )
+_REDIS_URL_SCHEMES: Final[frozenset[str]] = frozenset({"redis", "rediss", "unix"})
 _SA_AUTH_PASSWORD_RE: Final[re.Pattern[str]] = re.compile(r"^[\w+]+://[^:/]*:([^@]*)@")
 
 
@@ -114,11 +115,13 @@ def _add_query_password_candidates(values: set[str], raw_query: str) -> None:
                     _add_query_password_variants(values, sub_value)
 
 
-def _add_sqlalchemy_url_password_candidates(values: set[str], cleaned_url: str) -> str:
+def _add_sqlalchemy_url_password_candidates(
+    values: set[str], cleaned_url: str
+) -> tuple[bool, str]:
     try:
         sa_url = make_url(cleaned_url)
     except (ArgumentError, ValueError):
-        return cleaned_url.split("://", 1)[1]
+        return False, cleaned_url.split("://", 1)[1]
 
     if sa_url.password:
         _add_secret_candidate(values, sa_url.password)
@@ -136,18 +139,11 @@ def _add_sqlalchemy_url_password_candidates(values: set[str], cleaned_url: str) 
         raw_pw = auth_match.group(1)
         _add_secret_candidate(values, raw_pw)
         _add_secret_candidate(values, unquote(raw_pw))
-        return cleaned_url[auth_match.end() :]
-    return cleaned_url.split("://", 1)[1]
+        return True, cleaned_url[auth_match.end() :]
+    return True, cleaned_url.split("://", 1)[1]
 
 
-def _add_url_password_candidates(values: set[str], raw_url: str) -> None:
-    cleaned_url = raw_url.strip()
-    if "://" not in cleaned_url:
-        return
-    after_auth = _add_sqlalchemy_url_password_candidates(values, cleaned_url)
-    if "?" in after_auth:
-        _add_query_password_candidates(values, after_auth.split("?", 1)[1])
-
+def _add_urlsplit_password_candidates(values: set[str], cleaned_url: str) -> None:
     try:
         parsed = urlsplit(cleaned_url)
     except ValueError:
@@ -157,6 +153,22 @@ def _add_url_password_candidates(values: set[str], raw_url: str) -> None:
         _add_secret_candidate(values, unquote(parsed.password))
     if parsed.query:
         _add_query_password_candidates(values, parsed.query)
+
+
+def _add_url_password_candidates(values: set[str], raw_url: str) -> None:
+    cleaned_url = raw_url.strip()
+    if "://" not in cleaned_url:
+        return
+    scheme = cleaned_url.split("://", 1)[0].lower()
+    if scheme in _REDIS_URL_SCHEMES:
+        _add_urlsplit_password_candidates(values, cleaned_url)
+        return
+
+    parsed_ok, after_auth = _add_sqlalchemy_url_password_candidates(values, cleaned_url)
+    if "?" in after_auth:
+        _add_query_password_candidates(values, after_auth.split("?", 1)[1])
+    if not parsed_ok:
+        _add_urlsplit_password_candidates(values, cleaned_url)
 
 
 def _configured_secret_values() -> frozenset[str]:
