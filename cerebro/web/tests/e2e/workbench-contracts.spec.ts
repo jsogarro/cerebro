@@ -13,6 +13,7 @@ import {
   evidenceRefetchInterval,
   expireStaleUploadEvidence,
   nextUploadEvidenceDeadline,
+  nextUploadEvidenceRemainingMs,
   runRefetchInterval,
   runsRefetchInterval,
   subresourceRefetchInterval,
@@ -583,5 +584,202 @@ test.describe('workbench transport contracts', () => {
     });
     expect(collection.items).toHaveLength(1);
     expect(collection.items[0]?.runId).toBe('run-1');
+  });
+
+  test('restricts completed-run retryable excerpt polling to uploaded_document evidence', () => {
+    const searchOnlyEvidence = adaptEvidenceCollection({
+      items: [
+        {
+          ...unavailableEvidenceFixture,
+          evidence_id: 'ev-search-503',
+          source_type: 'search_result',
+          excerpt: null,
+        },
+      ],
+    });
+    const uploadEvidence = adaptEvidenceCollection({
+      items: [
+        {
+          ...unavailableEvidenceFixture,
+          evidence_id: 'ev-upload-503',
+          source_type: 'uploaded_document',
+          excerpt: null,
+        },
+      ],
+    });
+
+    expect(
+      evidenceRefetchInterval(
+        'completed',
+        { ...searchOnlyEvidence, hasRetryableExcerptErrors: true },
+        0,
+      ),
+    ).toBe(false);
+    expect(
+      evidenceRefetchInterval(
+        'completed',
+        { ...uploadEvidence, hasRetryableExcerptErrors: true },
+        0,
+      ),
+    ).toBe(UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS);
+  });
+
+  test('preserves actual raw source_status for source_purged evidence without inventing raw unavailable', () => {
+    const purgedWithoutAvailability = adaptEvidence({
+      evidence_id: 'ev-purged-no-availability',
+      run_id: 'run-1',
+      source_type: 'uploaded_document',
+      locator: 'char:0-10',
+      source_status: 'source_purged',
+    });
+    expect(purgedWithoutAvailability.presentation.state).toBe('ready');
+    expect(purgedWithoutAvailability.value).toMatchObject({
+      availability: 'unavailable',
+      rawAvailability: 'source_purged',
+      excerpt: null,
+    });
+
+    const purgedWithStaleAvailable = adaptEvidence({
+      evidence_id: 'ev-purged-stale-available',
+      run_id: 'run-1',
+      source_type: 'uploaded_document',
+      locator: 'char:0-10',
+      source_status: 'source_purged',
+      availability: 'available',
+      excerpt: 'Must never surface after purge',
+    });
+    expect(purgedWithStaleAvailable.presentation.state).toBe('ready');
+    expect(purgedWithStaleAvailable.value).toMatchObject({
+      availability: 'unavailable',
+      rawAvailability: 'source_purged',
+      excerpt: null,
+    });
+
+    const plainUnavailable = adaptEvidence({
+      evidence_id: 'ev-plain-unavailable',
+      run_id: 'run-1',
+      source_type: 'uploaded_document',
+      locator: 'char:0-10',
+      availability: 'unavailable',
+      excerpt: null,
+    });
+    expect(plainUnavailable.value).toMatchObject({
+      availability: 'unavailable',
+      rawAvailability: null,
+      excerpt: null,
+    });
+  });
+
+  test('checks wall elapsed time across sleep while preserving monotonic expiry and per-upload deadlines', () => {
+    const base = adaptEvidenceCollection({
+      items: [
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-early',
+          source_type: 'uploaded_document',
+          excerpt: 'Early upload excerpt',
+        },
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-late',
+          source_type: 'uploaded_document',
+          excerpt: 'Late upload excerpt',
+        },
+      ],
+    });
+    const batch = {
+      ...base,
+      uploadExcerptReceivedAt: {
+        'ev-upload-early': 1_000,
+        'ev-upload-late': 41_000,
+      },
+      uploadExcerptWallReceivedAt: {
+        'ev-upload-early': 1_000_000,
+        'ev-upload-late': 1_040_000,
+      },
+    };
+
+    // Wall clock jumps backward by 300s after 20s awake: remaining tracks monotonic clock.
+    expect(nextUploadEvidenceRemainingMs(batch, { monotonicMs: 21_000, wallMs: 720_000 })).toBe(
+      40_000,
+    );
+    expect(expireStaleUploadEvidence(batch, { monotonicMs: 60_999, wallMs: 759_999 })).toBe(batch);
+    const expiredByMono = expireStaleUploadEvidence(batch, {
+      monotonicMs: 61_000,
+      wallMs: 760_000,
+    });
+    expect(expiredByMono.items[0]).toMatchObject({
+      id: 'ev-upload-early',
+      availability: 'unavailable',
+      excerpt: null,
+    });
+    expect(expiredByMono.items[1]).toMatchObject({
+      id: 'ev-upload-late',
+      availability: 'available',
+      excerpt: 'Late upload excerpt',
+    });
+    expect(expiredByMono.uploadExcerptReceivedAt).toEqual({ 'ev-upload-late': 41_000 });
+    expect(expiredByMono.uploadExcerptWallReceivedAt).toEqual({ 'ev-upload-late': 1_040_000 });
+
+    // Laptop sleeps 25s at t=41s (monotonic stays paused at 41_000 while wall reaches 1_065_000):
+    // early upload wall-expires while late upload stays live with 35s wall remaining.
+    expect(nextUploadEvidenceRemainingMs(batch, { monotonicMs: 41_000, wallMs: 1_065_000 })).toBe(
+      -5_000,
+    );
+    const expiredAcrossSleep = expireStaleUploadEvidence(batch, {
+      monotonicMs: 41_000,
+      wallMs: 1_065_000,
+    });
+    expect(expiredAcrossSleep.hasRetryableExcerptErrors).toBe(true);
+    expect(expiredAcrossSleep.items[0]).toMatchObject({
+      id: 'ev-upload-early',
+      availability: 'unavailable',
+      excerpt: null,
+    });
+    expect(expiredAcrossSleep.items[1]).toMatchObject({
+      id: 'ev-upload-late',
+      availability: 'available',
+      excerpt: 'Late upload excerpt',
+    });
+    expect(expiredAcrossSleep.uploadExcerptWallReceivedAt).toEqual({
+      'ev-upload-late': 1_040_000,
+    });
+    expect(
+      nextUploadEvidenceRemainingMs(expiredAcrossSleep, {
+        monotonicMs: 41_000,
+        wallMs: 1_065_000,
+      }),
+    ).toBe(35_000);
+
+    // Renewal propagates wallReceivedAt and clears wall-stale updates immediately.
+    const renewedLate = adaptEvidence({
+      ...availableEvidenceFixture,
+      evidence_id: 'ev-upload-late',
+      source_type: 'uploaded_document',
+      excerpt: 'Renewed late excerpt',
+    }).value;
+    if (renewedLate === null) throw new Error('Expected valid renewed upload evidence');
+    const afterRenew = applyUploadEvidenceUpdate(
+      expiredAcrossSleep,
+      {
+        evidence: renewedLate,
+        receivedAt: 42_000,
+        wallReceivedAt: 1_070_000,
+        retryable: false,
+      },
+      { monotonicMs: 42_000, wallMs: 1_070_000 },
+    );
+    expect(afterRenew.uploadExcerptWallReceivedAt).toEqual({ 'ev-upload-late': 1_070_000 });
+    const afterLateWallSleep = expireStaleUploadEvidence(afterRenew, {
+      monotonicMs: 43_000,
+      wallMs: 1_070_000 + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
+    });
+    expect(afterLateWallSleep.items[1]).toMatchObject({
+      id: 'ev-upload-late',
+      availability: 'unavailable',
+      excerpt: null,
+    });
+    expect(afterLateWallSleep.uploadExcerptReceivedAt).toBeUndefined();
+    expect(afterLateWallSleep.uploadExcerptWallReceivedAt).toBeUndefined();
   });
 });

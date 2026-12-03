@@ -172,6 +172,7 @@ export const runKeys = {
 const ACTIVE_POLL_INTERVAL_MS = 2_000;
 export const UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS = 30_000;
 export const UPLOAD_EVIDENCE_FRESHNESS_TTL_MS = UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS * 2;
+const UPLOAD_EVIDENCE_WAKE_CHECK_INTERVAL_MS = 1_000;
 const MAX_POLL_FAILURES = 3;
 
 function requiredStrings(
@@ -493,9 +494,10 @@ export function adaptEvidence(value: unknown): ResourceContract<Evidence> {
   if (required.issues.length > 0) {
     return { value: null, presentation: presentation.malformed(required.issues) };
   }
-  const isPurged = readString(value, 'source_status') === 'source_purged';
+  const sourceStatus = readString(value, 'source_status');
+  const isPurged = sourceStatus === 'source_purged';
   const availability = isPurged
-    ? { state: 'unavailable' as const, raw: 'unavailable' }
+    ? { state: 'unavailable' as const, raw: sourceStatus }
     : parseAvailabilityState(value.availability ?? value.availability_status);
   const issues =
     availability.state === 'unknown'
@@ -530,6 +532,7 @@ export function adaptEvidence(value: unknown): ResourceContract<Evidence> {
 export interface EvidenceCollectionContract extends CollectionContract<Evidence> {
   hasRetryableExcerptErrors?: boolean;
   uploadExcerptReceivedAt?: Readonly<Record<string, number>>;
+  uploadExcerptWallReceivedAt?: Readonly<Record<string, number>>;
 }
 
 export function adaptEvidenceCollection(value: unknown): EvidenceCollectionContract {
@@ -1025,16 +1028,51 @@ function monotonicNow(): number {
     : Date.now();
 }
 
+export interface UploadClockReading {
+  monotonicMs: number;
+  wallMs?: number;
+}
+
+export interface UploadReceiptFallback {
+  monotonicMs?: number;
+  wallMs?: number;
+}
+
+interface UploadClock {
+  monotonicMs: number;
+  wallMs: number;
+}
+
+function captureUploadClock(): UploadClock {
+  return { monotonicMs: monotonicNow(), wallMs: Date.now() };
+}
+
+function normalizeClockReading(
+  value: number | UploadClockReading | undefined,
+): { monotonicMs?: number; wallMs?: number } {
+  if (value === undefined) return {};
+  return typeof value === 'number' ? { monotonicMs: value } : value;
+}
+
+function normalizeReceiptFallback(
+  value: number | UploadReceiptFallback | undefined,
+): UploadReceiptFallback {
+  if (value === undefined) return {};
+  return typeof value === 'number' ? { monotonicMs: value } : value;
+}
+
 interface ResolvedEvidenceExcerpt {
   availability: string;
   excerpt: string | null;
   retryable: boolean;
   receivedAt: number;
+  wallReceivedAt: number;
 }
 
 export interface UploadEvidenceUpdate {
   evidence: Evidence;
   receivedAt: number | null;
+  wallReceivedAt?: number | null;
   retryable: boolean;
 }
 
@@ -1048,7 +1086,10 @@ async function fetchEvidenceExcerpt(
   const cacheKey = `${runId}:${evidenceId}:${contentSha256 ?? ''}`;
   if (cacheable) {
     const cached = resolvedExcerptCache.get(cacheKey);
-    if (cached !== undefined) return { ...cached, retryable: false, receivedAt: monotonicNow() };
+    if (cached !== undefined) {
+      const clock = captureUploadClock();
+      return { ...cached, retryable: false, receivedAt: clock.monotonicMs, wallReceivedAt: clock.wallMs };
+    }
   }
 
   try {
@@ -1056,7 +1097,7 @@ async function fetchEvidenceExcerpt(
       `/runs/${encodeURIComponent(runId)}/evidence/${encodeURIComponent(evidenceId)}/excerpt`,
       { handleErrorLocally: true, signal },
     );
-    const receivedAt = monotonicNow();
+    const clock = captureUploadClock();
     if (!isRecord(data)) return null;
     const availability = readString(data, 'availability') ?? 'unavailable';
     const excerpt = typeof data.excerpt === 'string' ? data.excerpt : null;
@@ -1064,15 +1105,22 @@ async function fetchEvidenceExcerpt(
     if (cacheable && availability === 'available' && excerpt !== null) {
       rememberResolvedExcerpt(cacheKey, resolved);
     }
-    return { ...resolved, retryable: false, receivedAt };
+    return {
+      ...resolved,
+      retryable: false,
+      receivedAt: clock.monotonicMs,
+      wallReceivedAt: clock.wallMs,
+    };
   } catch (error) {
     if (isAbortLikeError(error, signal)) throw error;
     if (axios.isAxiosError(error)) {
+      const clock = captureUploadClock();
       return {
         availability: 'unavailable',
         excerpt: null,
         retryable: isRetryableExcerptError(error),
-        receivedAt: monotonicNow(),
+        receivedAt: clock.monotonicMs,
+        wallReceivedAt: clock.wallMs,
       };
     }
     throw error;
@@ -1081,22 +1129,28 @@ async function fetchEvidenceExcerpt(
 
 interface PagedEvidenceEntry {
   item: unknown;
-  pageReceivedAt: number;
+  pageClock: UploadClock;
+}
+
+interface UploadReceipt {
+  evidenceId: string;
+  receivedAt: number;
+  wallReceivedAt: number;
 }
 
 interface EnrichedEvidenceEntry {
   item: unknown;
   retryable: boolean;
-  uploadReceipt?: { evidenceId: string; receivedAt: number };
+  uploadReceipt?: UploadReceipt;
 }
 
 function inlineUploadReceipt(
   sourceType: string | null,
   evidenceId: string | null,
-  receivedAt: number,
-): { evidenceId: string; receivedAt: number } | undefined {
+  clock: UploadClock,
+): UploadReceipt | undefined {
   return sourceType === 'uploaded_document' && evidenceId !== null
-    ? { evidenceId, receivedAt }
+    ? { evidenceId, receivedAt: clock.monotonicMs, wallReceivedAt: clock.wallMs }
     : undefined;
 }
 
@@ -1104,7 +1158,7 @@ function enrichSyncEvidenceEntry(
   runId: string,
   entry: PagedEvidenceEntry,
 ): EnrichedEvidenceEntry | null {
-  const { item, pageReceivedAt } = entry;
+  const { item, pageClock } = entry;
   if (!isRecord(item)) return { item, retryable: false };
   const evidenceId = readString(item, 'evidence_id') ?? readString(item, 'id');
   const contentSha256 = readString(item, 'content_sha256') ?? readString(item, 'content_hash');
@@ -1112,7 +1166,7 @@ function enrichSyncEvidenceEntry(
     if (evidenceId !== null) {
       resolvedExcerptCache.delete(`${runId}:${evidenceId}:${contentSha256 ?? ''}`);
     }
-    return { item: { ...item, availability: 'unavailable', excerpt: null }, retryable: false };
+    return { item: { ...item, excerpt: null }, retryable: false };
   }
   const sourceType = readString(item, 'source_type');
   const hasInline = 'availability' in item || 'availability_status' in item || 'excerpt' in item;
@@ -1123,9 +1177,7 @@ function enrichSyncEvidenceEntry(
     return {
       item,
       retryable: false,
-      uploadReceipt: inlineIsLive
-        ? inlineUploadReceipt(sourceType, evidenceId, pageReceivedAt)
-        : undefined,
+      uploadReceipt: inlineIsLive ? inlineUploadReceipt(sourceType, evidenceId, pageClock) : undefined,
     };
   }
   return null;
@@ -1153,9 +1205,12 @@ async function enrichAsyncEvidenceEntry(
   const isLive = resolved.availability === 'available' || resolved.excerpt !== null;
   return {
     item: { ...item, availability: resolved.availability, excerpt: resolved.excerpt },
-    retryable: resolved.retryable,
+    retryable: sourceType === 'uploaded_document' && resolved.retryable,
     uploadReceipt: isLive
-      ? inlineUploadReceipt(sourceType, evidenceId, resolved.receivedAt)
+      ? inlineUploadReceipt(sourceType, evidenceId, {
+          monotonicMs: resolved.receivedAt,
+          wallMs: resolved.wallReceivedAt,
+        })
       : undefined,
   };
 }
@@ -1171,42 +1226,54 @@ function publishUploadEntry(
     entry.item.run_id === undefined ? { run_id: runId, ...entry.item } : entry.item;
   const adapted = adaptEvidence(itemWithRunId);
   if (adapted.value === null) return;
+  const isLive = isLiveUploadExcerpt(adapted.value);
   onUploadUpdate({
     evidence: adapted.value,
-    receivedAt: isLiveUploadExcerpt(adapted.value)
-      ? (entry.uploadReceipt?.receivedAt ?? null)
-      : null,
+    receivedAt: isLive ? (entry.uploadReceipt?.receivedAt ?? null) : null,
+    wallReceivedAt: isLive ? (entry.uploadReceipt?.wallReceivedAt ?? null) : null,
     retryable: entry.retryable,
   });
 }
 
 function stampLiveUploadReceipts(
   adapted: EvidenceCollectionContract,
-  receivedAt: number,
+  clock: UploadClock,
 ): EvidenceCollectionContract {
   const uploadExcerptReceivedAt: Record<string, number> = {};
+  const uploadExcerptWallReceivedAt: Record<string, number> = {};
   for (const item of adapted.items) {
     if (isLiveUploadExcerpt(item)) {
-      uploadExcerptReceivedAt[item.id] = receivedAt;
+      uploadExcerptReceivedAt[item.id] = clock.monotonicMs;
+      uploadExcerptWallReceivedAt[item.id] = clock.wallMs;
     }
   }
   return {
     ...adapted,
-    ...(Object.keys(uploadExcerptReceivedAt).length > 0 ? { uploadExcerptReceivedAt } : {}),
+    ...(Object.keys(uploadExcerptReceivedAt).length > 0
+      ? { uploadExcerptReceivedAt, uploadExcerptWallReceivedAt }
+      : {}),
   };
 }
 
-function collectUploadReceipts(results: EnrichedEvidenceEntry[]): Record<string, number> {
-  const receipts: Record<string, number> = {};
+function collectUploadReceipts(results: EnrichedEvidenceEntry[]): {
+  monotonic: Record<string, number>;
+  wall: Record<string, number>;
+} {
+  const monotonic: Record<string, number> = {};
+  const wall: Record<string, number> = {};
   for (const result of results) {
     const receipt = result.uploadReceipt;
     if (receipt === undefined) continue;
-    const existing = receipts[receipt.evidenceId];
-    if (existing === undefined || receipt.receivedAt < existing) {
-      receipts[receipt.evidenceId] = receipt.receivedAt;
+    const existingMono = monotonic[receipt.evidenceId];
+    if (existingMono === undefined || receipt.receivedAt < existingMono) {
+      monotonic[receipt.evidenceId] = receipt.receivedAt;
+    }
+    const existingWall = wall[receipt.evidenceId];
+    if (existingWall === undefined || receipt.wallReceivedAt < existingWall) {
+      wall[receipt.evidenceId] = receipt.wallReceivedAt;
     }
   }
-  return receipts;
+  return { monotonic, wall };
 }
 
 async function mapWithConcurrency<T, R>(
@@ -1258,13 +1325,13 @@ export async function fetchRunEvidence(
         signal,
       },
     );
-    const pageReceivedAt = monotonicNow();
+    const pageClock = captureUploadClock();
     if (!isRecord(data) || !Array.isArray(data.items)) {
-      return stampLiveUploadReceipts(adaptEvidenceCollection(data), pageReceivedAt);
+      return stampLiveUploadReceipts(adaptEvidenceCollection(data), pageClock);
     }
     lastData = data;
     for (const item of data.items) {
-      const entry: PagedEvidenceEntry = { item, pageReceivedAt };
+      const entry: PagedEvidenceEntry = { item, pageClock };
       const index = results.length;
       const syncResult = enrichSyncEvidenceEntry(runId, entry);
       if (syncResult === null) {
@@ -1291,15 +1358,20 @@ export async function fetchRunEvidence(
     ...lastData,
     items: resolvedResults.map((result) => result.item),
   });
-  const uploadExcerptReceivedAt = collectUploadReceipts(resolvedResults);
+  const uploadReceipts = collectUploadReceipts(resolvedResults);
   const withMetadata: EvidenceCollectionContract = {
     ...adapted,
     ...(resolvedResults.some((result) => result.retryable)
       ? { hasRetryableExcerptErrors: true }
       : {}),
-    ...(Object.keys(uploadExcerptReceivedAt).length > 0 ? { uploadExcerptReceivedAt } : {}),
+    ...(Object.keys(uploadReceipts.monotonic).length > 0
+      ? { uploadExcerptReceivedAt: uploadReceipts.monotonic }
+      : {}),
+    ...(Object.keys(uploadReceipts.wall).length > 0
+      ? { uploadExcerptWallReceivedAt: uploadReceipts.wall }
+      : {}),
   };
-  return expireStaleUploadEvidence(withMetadata, monotonicNow());
+  return expireStaleUploadEvidence(withMetadata, captureUploadClock());
 }
 
 export const fetchRunArtifacts = (runId: string, signal?: AbortSignal) =>
@@ -1340,12 +1412,16 @@ function hasLiveUploadExcerpt(contract: EvidenceCollectionContract | undefined):
   return contract?.items.some(isLiveUploadExcerpt) ?? false;
 }
 
-function resolveUploadReceipt(
-  contract: EvidenceCollectionContract,
+function hasUploadEvidence(contract: EvidenceCollectionContract | undefined): boolean {
+  return contract?.items.some((item) => item.sourceType === 'uploaded_document') ?? false;
+}
+
+function resolveReceiptTimestamp(
+  receipts: Readonly<Record<string, number>> | undefined,
   evidenceId: string,
   fallbackReceivedAt?: number,
 ): number | undefined {
-  const recorded = contract.uploadExcerptReceivedAt?.[evidenceId];
+  const recorded = receipts?.[evidenceId];
   if (recorded !== undefined) return recorded;
   return fallbackReceivedAt !== undefined &&
     Number.isFinite(fallbackReceivedAt) &&
@@ -1354,15 +1430,16 @@ function resolveUploadReceipt(
     : undefined;
 }
 
-export function nextUploadEvidenceDeadline(
+function earliestReceiptDeadline(
   contract: EvidenceCollectionContract | undefined,
+  receipts: Readonly<Record<string, number>> | undefined,
   fallbackReceivedAt?: number,
 ): number | null {
   if (contract === undefined) return null;
   let earliest: number | null = null;
   for (const item of contract.items) {
     if (!isLiveUploadExcerpt(item)) continue;
-    const receivedAt = resolveUploadReceipt(contract, item.id, fallbackReceivedAt);
+    const receivedAt = resolveReceiptTimestamp(receipts, item.id, fallbackReceivedAt);
     if (receivedAt === undefined) continue;
     const deadline = receivedAt + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS;
     if (earliest === null || deadline < earliest) earliest = deadline;
@@ -1370,27 +1447,86 @@ export function nextUploadEvidenceDeadline(
   return earliest;
 }
 
-function isExpiredAt(receivedAt: number | undefined, nowMs: number | undefined): boolean {
-  if (nowMs === undefined) return true;
-  return receivedAt === undefined || nowMs - receivedAt >= UPLOAD_EVIDENCE_FRESHNESS_TTL_MS;
+export function nextUploadEvidenceDeadline(
+  contract: EvidenceCollectionContract | undefined,
+  fallbackReceivedAt?: number,
+): number | null {
+  return earliestReceiptDeadline(
+    contract,
+    contract?.uploadExcerptReceivedAt,
+    fallbackReceivedAt,
+  );
+}
+
+export function nextUploadEvidenceRemainingMs(
+  contract: EvidenceCollectionContract | undefined,
+  now: UploadClockReading,
+  fallback?: UploadReceiptFallback,
+): number | null {
+  const monoDeadline = nextUploadEvidenceDeadline(contract, fallback?.monotonicMs);
+  const wallDeadline =
+    now.wallMs === undefined
+      ? null
+      : earliestReceiptDeadline(
+          contract,
+          contract?.uploadExcerptWallReceivedAt,
+          fallback?.wallMs,
+        );
+  const monoRemaining = monoDeadline === null ? null : monoDeadline - now.monotonicMs;
+  const wallRemaining =
+    wallDeadline === null || now.wallMs === undefined ? null : wallDeadline - now.wallMs;
+  if (monoRemaining === null) return wallRemaining;
+  if (wallRemaining === null) return monoRemaining;
+  return Math.min(monoRemaining, wallRemaining);
+}
+
+function isExpiredAt(
+  receipt: { monotonicMs?: number; wallMs?: number },
+  now: { monotonicMs?: number; wallMs?: number },
+): boolean {
+  if (now.monotonicMs === undefined) return true;
+  if (
+    receipt.monotonicMs === undefined ||
+    now.monotonicMs - receipt.monotonicMs >= UPLOAD_EVIDENCE_FRESHNESS_TTL_MS
+  ) {
+    return true;
+  }
+  return (
+    receipt.wallMs !== undefined &&
+    now.wallMs !== undefined &&
+    now.wallMs - receipt.wallMs >= UPLOAD_EVIDENCE_FRESHNESS_TTL_MS
+  );
 }
 
 export function expireStaleUploadEvidence(
   contract: EvidenceCollectionContract,
-  nowMs?: number,
-  fallbackReceivedAt?: number,
+  now?: number | UploadClockReading,
+  fallback?: number | UploadReceiptFallback,
 ): EvidenceCollectionContract {
   if (!hasLiveUploadExcerpt(contract)) return contract;
+  const clock = normalizeClockReading(now);
+  const fallbackReceipt = normalizeReceiptFallback(fallback);
   let expiredAny = false;
   const nextReceipts: Record<string, number> = {};
+  const nextWallReceipts: Record<string, number> = {};
   const nextItems = contract.items.map((item) => {
     if (!isLiveUploadExcerpt(item)) return item;
-    const receivedAt = resolveUploadReceipt(contract, item.id, fallbackReceivedAt);
-    if (isExpiredAt(receivedAt, nowMs)) {
+    const receivedAt = resolveReceiptTimestamp(
+      contract.uploadExcerptReceivedAt,
+      item.id,
+      fallbackReceipt.monotonicMs,
+    );
+    const wallReceivedAt = resolveReceiptTimestamp(
+      contract.uploadExcerptWallReceivedAt,
+      item.id,
+      fallbackReceipt.wallMs,
+    );
+    if (isExpiredAt({ monotonicMs: receivedAt, wallMs: wallReceivedAt }, clock)) {
       expiredAny = true;
       return { ...item, availability: 'unavailable' as const, excerpt: null };
     }
     if (receivedAt !== undefined) nextReceipts[item.id] = receivedAt;
+    if (wallReceivedAt !== undefined) nextWallReceipts[item.id] = wallReceivedAt;
     return item;
   });
   if (!expiredAny) return contract;
@@ -1403,6 +1539,11 @@ export function expireStaleUploadEvidence(
     next.uploadExcerptReceivedAt = nextReceipts;
   } else {
     delete next.uploadExcerptReceivedAt;
+  }
+  if (Object.keys(nextWallReceipts).length > 0) {
+    next.uploadExcerptWallReceivedAt = nextWallReceipts;
+  } else {
+    delete next.uploadExcerptWallReceivedAt;
   }
   return next;
 }
@@ -1427,12 +1568,14 @@ function updateUploadReceipts(
 export function applyUploadEvidenceUpdate(
   contract: EvidenceCollectionContract,
   update: UploadEvidenceUpdate,
-  nowMs: number = monotonicNow(),
+  now: number | UploadClockReading = captureUploadClock(),
 ): EvidenceCollectionContract {
   const itemIndex = contract.items.findIndex((item) => item.id === update.evidence.id);
   if (itemIndex === -1) return contract;
 
-  const nextReceipt = isLiveUploadExcerpt(update.evidence) ? update.receivedAt : null;
+  const isLive = isLiveUploadExcerpt(update.evidence);
+  const nextReceipt = isLive ? update.receivedAt : null;
+  const nextWallReceipt = isLive ? (update.wallReceivedAt ?? null) : null;
   const existingReceipt = contract.uploadExcerptReceivedAt?.[update.evidence.id];
   if (nextReceipt !== null && existingReceipt !== undefined && nextReceipt < existingReceipt) {
     return contract;
@@ -1445,6 +1588,11 @@ export function applyUploadEvidenceUpdate(
     update.evidence.id,
     nextReceipt,
   );
+  const nextWallReceipts = updateUploadReceipts(
+    contract.uploadExcerptWallReceivedAt,
+    update.evidence.id,
+    nextWallReceipt,
+  );
   const next: EvidenceCollectionContract = {
     ...contract,
     items: nextItems,
@@ -1455,7 +1603,12 @@ export function applyUploadEvidenceUpdate(
   } else {
     next.uploadExcerptReceivedAt = nextReceipts;
   }
-  return expireStaleUploadEvidence(next, nowMs);
+  if (nextWallReceipts === undefined) {
+    delete next.uploadExcerptWallReceivedAt;
+  } else {
+    next.uploadExcerptWallReceivedAt = nextWallReceipts;
+  }
+  return expireStaleUploadEvidence(next, now);
 }
 
 export function evidenceRefetchInterval(
@@ -1466,7 +1619,10 @@ export function evidenceRefetchInterval(
   if (failureCount >= MAX_POLL_FAILURES) return false;
   const activeInterval = subresourceRefetchInterval(runStatus, failureCount);
   if (activeInterval !== false) return activeInterval;
-  if (contract?.hasRetryableExcerptErrors === true || hasLiveUploadExcerpt(contract)) {
+  if (
+    hasLiveUploadExcerpt(contract) ||
+    (contract?.hasRetryableExcerptErrors === true && hasUploadEvidence(contract))
+  ) {
     return UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS;
   }
   return false;
@@ -1631,48 +1787,69 @@ export function useRunEvidence(runId: string, options: RunSubresourceOptions = {
     if (runId.length === 0 || effectData === undefined || !hasLiveUploadExcerpt(effectData)) {
       return;
     }
-    const hasMissingReceipt = effectData.items.some(
+    const hasMissingMonoReceipt = effectData.items.some(
       (item) =>
         isLiveUploadExcerpt(item) &&
         effectData.uploadExcerptReceivedAt?.[item.id] === undefined,
     );
-    const fallbackReceivedAt = hasMissingReceipt ? monotonicNow() : undefined;
-    const nextDeadline = nextUploadEvidenceDeadline(effectData, fallbackReceivedAt);
-    if (nextDeadline === null) {
+    const hasMissingWallReceipt = effectData.items.some(
+      (item) =>
+        isLiveUploadExcerpt(item) &&
+        effectData.uploadExcerptWallReceivedAt?.[item.id] === undefined,
+    );
+    const fallback: UploadReceiptFallback = {
+      monotonicMs: hasMissingMonoReceipt ? monotonicNow() : undefined,
+      wallMs: hasMissingWallReceipt ? Date.now() : undefined,
+    };
+    const remainingAt = (now: UploadClock) =>
+      nextUploadEvidenceRemainingMs(effectData, now, fallback);
+    if (remainingAt(captureUploadClock()) === null) {
       return;
     }
     let timer: number | undefined;
     const expireIfStale = (): boolean => {
-      const now = monotonicNow();
-      if (now < nextDeadline) return false;
+      const now = captureUploadClock();
+      const remaining = remainingAt(now);
+      if (remaining === null || remaining > 0) return false;
       queryClient.setQueryData<EvidenceCollectionContract>(
         runKeys.evidence(runId),
         (current) => {
           if (!current) return current;
-          if (current !== effectData && current.uploadExcerptReceivedAt === undefined) {
+          if (
+            current !== effectData &&
+            current.uploadExcerptReceivedAt === undefined &&
+            current.uploadExcerptWallReceivedAt === undefined
+          ) {
             return current;
           }
           return expireStaleUploadEvidence(
             current,
             now,
-            current === effectData ? fallbackReceivedAt : undefined,
+            current === effectData ? fallback : undefined,
           );
         },
       );
       return true;
     };
+    const scheduleNextCheck = () => {
+      const remaining = remainingAt(captureUploadClock());
+      if (remaining === null) return;
+      if (remaining <= 0) {
+        expireIfStale();
+        return;
+      }
+      timer = window.setTimeout(
+        onTimer,
+        Math.max(1, Math.min(Math.ceil(remaining), UPLOAD_EVIDENCE_WAKE_CHECK_INTERVAL_MS)),
+      );
+    };
     const onTimer = () => {
       timer = undefined;
       if (!expireIfStale()) {
-        timer = window.setTimeout(onTimer, Math.max(1, Math.ceil(nextDeadline - monotonicNow())));
+        scheduleNextCheck();
       }
     };
-    const remainingMs = nextDeadline - monotonicNow();
-    if (remainingMs <= 0) {
-      expireIfStale();
-      return;
-    }
-    timer = window.setTimeout(onTimer, Math.max(1, Math.ceil(remainingMs)));
+    scheduleNextCheck();
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         expireIfStale();
@@ -1680,10 +1857,12 @@ export function useRunEvidence(runId: string, options: RunSubresourceOptions = {
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('focus', expireIfStale);
+    window.addEventListener('pageshow', expireIfStale);
     return () => {
       if (timer !== undefined) window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('focus', expireIfStale);
+      window.removeEventListener('pageshow', expireIfStale);
     };
   }, [effectData, queryClient, runId]);
 

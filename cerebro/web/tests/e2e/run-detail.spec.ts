@@ -1255,4 +1255,322 @@ test.describe('inspectable run detail', () => {
     await expect(page.getByText(slowExcerpt)).toBeVisible();
   });
 
+  test('expires offline uploaded-document excerpt across sleep when performance.now pauses and Date.now advances past TTL', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-sleep-wall-expiry';
+    const evidenceId = 'ev-upload-sleep';
+    const contentSha256 = 'c'.repeat(64);
+    const secretExcerpt = 'Offline upload excerpt that must expire when wall time passes during sleep.';
+    const tracker = await installUploadRevalidationRoutes(page, {
+      runId,
+      evidenceId,
+      contentSha256,
+      objective: 'Verify offline upload expiry survives macOS sleep pausing performance.now.',
+      sourceUri: 'urn:cerebro:upload:sleep-expiry',
+      locator: 'char:0-75',
+      getExcerptResponse: () => ({
+        status: 200,
+        body: {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'char:0-75',
+          content_sha256: contentSha256,
+          availability: 'available',
+          excerpt: secretExcerpt,
+        },
+      }),
+    });
+
+    await page.clock.install({ time: new Date('2026-12-03T12:00:00Z') });
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
+
+    await page.context().setOffline(true);
+    await page.clock.runFor(10_000);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+
+    const beforeSleep = await page.evaluate(() => ({
+      wall: Date.now(),
+      mono: performance.now(),
+    }));
+    await page.clock.setSystemTime(beforeSleep.wall + 65_000);
+    const afterSleep = await page.evaluate(() => ({
+      wall: Date.now(),
+      mono: performance.now(),
+    }));
+    expect(afterSleep.wall - beforeSleep.wall).toBeGreaterThanOrEqual(65_000);
+    expect(afterSleep.mono - beforeSleep.mono).toBeLessThan(1_000);
+
+    // Wake without a visibilitychange or focus event: bounded wake check must clear promptly
+    // rather than waiting out the remaining ~50s of paused monotonic time.
+    await page.clock.runFor(2_000);
+    await expect(page.getByText(secretExcerpt)).toHaveCount(0);
+    await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+    expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
+
+    await page.context().setOffline(false);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(tracker.getCounts().evidence).toBeGreaterThanOrEqual(2);
+    expect(tracker.getCounts().excerpt).toBeGreaterThanOrEqual(2);
+  });
+
+  test('expires offline uploaded-document excerpt immediately on focus wake after sleep without waiting for timer', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-sleep-focus-wake';
+    const evidenceId = 'ev-upload-sleep-focus';
+    const contentSha256 = 'd'.repeat(64);
+    const secretExcerpt = 'Offline upload excerpt that must expire immediately on focus wake.';
+    const tracker = await installUploadRevalidationRoutes(page, {
+      runId,
+      evidenceId,
+      contentSha256,
+      objective: 'Verify focus wake immediately expires wall-stale upload excerpts.',
+      sourceUri: 'urn:cerebro:upload:sleep-focus',
+      locator: 'char:0-66',
+      getExcerptResponse: () => ({
+        status: 200,
+        body: {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'char:0-66',
+          content_sha256: contentSha256,
+          availability: 'available',
+          excerpt: secretExcerpt,
+        },
+      }),
+    });
+
+    await page.clock.install({ time: new Date('2026-12-03T12:00:00Z') });
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+
+    await page.context().setOffline(true);
+    await page.clock.runFor(10_000);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+
+    const beforeSleep = await page.evaluate(() => Date.now());
+    await page.clock.setSystemTime(beforeSleep + 65_000);
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+
+    await expect(page.getByText(secretExcerpt)).toHaveCount(0);
+    expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
+  });
+
+  test('preserves independent per-upload deadlines across sleep so only wall-expired sibling clears', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-sleep-per-upload';
+    const earlyId = 'ev-upload-sleep-early';
+    const lateId = 'ev-upload-sleep-late';
+    const earlySha = 'e'.repeat(64);
+    const lateSha = 'f'.repeat(64);
+    const earlyExcerpt = 'Early upload excerpt expiring across 25s sleep after 40s.';
+    const lateExcerpt = 'Late sibling upload excerpt staying live across 25s sleep.';
+    const lateRequested = createDeferred();
+    const lateGate = createDeferred();
+
+    await installDualUploadRevalidationRoutes(page, {
+      runId,
+      objective: 'Verify per-upload wall deadlines stay independent across sleep.',
+      uploads: [
+        {
+          evidenceId: earlyId,
+          contentSha256: earlySha,
+          sourceUri: 'urn:cerebro:upload:sleep-early',
+          locator: 'char:0-57',
+          getExcerpt: () => earlyExcerpt,
+        },
+        {
+          evidenceId: lateId,
+          contentSha256: lateSha,
+          sourceUri: 'urn:cerebro:upload:sleep-late',
+          locator: 'char:0-58',
+          getExcerpt: async (count) => {
+            if (count === 1) {
+              lateRequested.resolve();
+              await lateGate.promise;
+            }
+            return lateExcerpt;
+          },
+        },
+      ],
+    });
+
+    await page.clock.install({ time: new Date('2026-12-03T12:00:00Z') });
+    const earlyFirstResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${earlyId}/excerpt`),
+    );
+    const lateFirstResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${lateId}/excerpt`),
+    );
+    await page.goto(`/app/runs/${runId}`);
+
+    await earlyFirstResponse;
+    await lateRequested.promise;
+    await page.clock.runFor(100);
+    await page.clock.runFor(40_000);
+
+    lateGate.resolve();
+    await lateFirstResponse;
+
+    await expect(page.getByText(earlyExcerpt)).toBeVisible();
+    await expect(page.getByText(lateExcerpt)).toBeVisible();
+
+    await page.context().setOffline(true);
+    const beforeFirstSleep = await page.evaluate(() => Date.now());
+    await page.clock.setSystemTime(beforeFirstSleep + 25_000);
+    await page.clock.runFor(2_000);
+
+    await expect(page.getByText(earlyExcerpt)).toHaveCount(0);
+    await expect(page.getByText(lateExcerpt)).toBeVisible();
+
+    const beforeSecondSleep = await page.evaluate(() => Date.now());
+    await page.clock.setSystemTime(beforeSecondSleep + 40_000);
+    await page.clock.runFor(2_000);
+
+    await expect(page.getByText(lateExcerpt)).toHaveCount(0);
+  });
+
+  test('does not keep polling a completed run when a search_result excerpt returns 503', async ({
+    page,
+  }) => {
+    const runId = 'run-search-503-no-poll';
+    const searchEvidenceId = 'ev-search-503';
+    const uploadEvidenceId = 'ev-upload-purged-mixed';
+    const searchSha = '1'.repeat(64);
+    const uploadSha = '2'.repeat(64);
+    let evidenceFetches = 0;
+    let searchExcerptFetches = 0;
+    let uploadExcerptFetches = 0;
+    const staticResponses = buildUploadRunStaticResponses(
+      runId,
+      'Verify completed run does not poll indefinitely on search_result 503 excerpt errors.',
+    );
+
+    await page.route('**/api/v1/runs**', async (route) => {
+      const path = new URL(route.request().url()).pathname.replace('/api/v1', '');
+      if (path in staticResponses) {
+        await fulfillJson(route, staticResponses[path]);
+        return;
+      }
+      if (path === `/runs/${runId}/evidence`) {
+        evidenceFetches += 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: searchEvidenceId,
+              source_type: 'search_result',
+              source_uri: 'https://example.org/search-record',
+              locator: 'char:0-40',
+              content_sha256: searchSha,
+              trust: 'external',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: 'available',
+            },
+            {
+              evidence_id: uploadEvidenceId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:confirmed-unavailable',
+              locator: 'char:0-40',
+              content_sha256: uploadSha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:11Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+        return;
+      }
+      if (path === `/runs/${runId}/evidence/${searchEvidenceId}/excerpt`) {
+        searchExcerptFetches += 1;
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ detail: 'Transient search snapshot error' }),
+        });
+        return;
+      }
+      if (path === `/runs/${runId}/evidence/${uploadEvidenceId}/excerpt`) {
+        uploadExcerptFetches += 1;
+        await fulfillJson(route, {
+          evidence_id: uploadEvidenceId,
+          run_id: runId,
+          locator: 'char:0-40',
+          content_sha256: uploadSha,
+          availability: 'unavailable',
+          excerpt: null,
+        });
+        return;
+      }
+      await route.fulfill({ status: 404, body: '{}' });
+    });
+
+    await page.clock.install();
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(searchSha.slice(0, 12))).toBeVisible();
+    await expect(page.getByText(uploadSha.slice(0, 12))).toBeVisible();
+    expect(evidenceFetches).toBe(1);
+    expect(searchExcerptFetches).toBe(1);
+    expect(uploadExcerptFetches).toBe(1);
+
+    await page.clock.runFor(90_000);
+    expect(evidenceFetches).toBe(1);
+    expect(searchExcerptFetches).toBe(1);
+    expect(uploadExcerptFetches).toBe(1);
+  });
+
+  test('renders source_purged badge with actual raw status instead of an invented unavailable label', async ({
+    page,
+  }) => {
+    const runId = 'run-source-purged-badge';
+    const evidenceId = 'ev-source-purged-badge';
+    const contentSha256 = '3'.repeat(64);
+    const staticResponses = buildUploadRunStaticResponses(
+      runId,
+      'Verify source_purged metadata preserves its raw status in the badge.',
+    );
+
+    await page.route('**/api/v1/runs**', async (route) => {
+      const path = new URL(route.request().url()).pathname.replace('/api/v1', '');
+      if (path in staticResponses) {
+        await fulfillJson(route, staticResponses[path]);
+        return;
+      }
+      if (path === `/runs/${runId}/evidence`) {
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: evidenceId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:purged-badge',
+              locator: 'char:0-24',
+              content_sha256: contentSha256,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: 'source_purged',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+        return;
+      }
+      await route.fulfill({ status: 404, body: '{}' });
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+    const record = page.locator('.run-evidence-record').first();
+    await expect(record.locator('.wb-badge')).toContainText('Unavailable');
+    await expect(record.locator('.wb-badge')).toContainText('(reported as "source_purged")');
+    await expect(record.locator('.wb-badge')).not.toContainText('(reported as "unavailable")');
+  });
+
 });
