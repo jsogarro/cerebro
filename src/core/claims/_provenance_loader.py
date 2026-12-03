@@ -111,6 +111,25 @@ async def _begin_sqlite_deferred_snapshot(conn: Any, driver_conn: Any) -> bool:
     return True
 
 
+async def _cleanup_loader_snapshot(
+    session: AsyncSession,
+    *,
+    had_session_tx: bool,
+    driver_conn: Any,
+) -> None:
+    if had_session_tx:
+        return
+    if session.in_transaction():
+        session.expunge_all()
+        await session.rollback()
+    if (
+        driver_conn is not None
+        and getattr(driver_conn, "_connection", None) is not None
+        and getattr(driver_conn, "in_transaction", False)
+    ):
+        await driver_conn.rollback()
+
+
 @asynccontextmanager
 async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
     """Pin one SQLite read snapshot across the full provenance load scope.
@@ -139,39 +158,55 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
                     "Cannot start an isolated SQLite provenance read snapshot while "
                     "another session holds an open checkout on the shared StaticPool connection"
                 )
-            conn = await session.connection()
-            raw = await conn.get_raw_connection()
-            driver_conn = getattr(raw, "driver_connection", None)
-            started_snapshot = await _begin_sqlite_deferred_snapshot(conn, driver_conn)
+            driver_conn: Any = None
             try:
+                conn = await session.connection()
+                raw = await conn.get_raw_connection()
+                driver_conn = getattr(raw, "driver_connection", None)
+                await _begin_sqlite_deferred_snapshot(conn, driver_conn)
                 yield
             finally:
-                if started_snapshot and not had_session_tx:
-                    session.expunge_all()
-                    await session.rollback()
+                await _cleanup_loader_snapshot(
+                    session,
+                    had_session_tx=had_session_tx,
+                    driver_conn=driver_conn,
+                )
         return
 
-    conn = await session.connection()
-    raw = await conn.get_raw_connection()
-    driver_conn = getattr(raw, "driver_connection", None)
-    if driver_conn is None:
-        started_snapshot = await _begin_sqlite_deferred_snapshot(conn, driver_conn)
-        try:
-            yield
-        finally:
-            if started_snapshot and not had_session_tx:
-                session.expunge_all()
-                await session.rollback()
-        return
+    driver_conn = None
+    try:
+        conn = await session.connection()
+        raw = await conn.get_raw_connection()
+        driver_conn = getattr(raw, "driver_connection", None)
+        if driver_conn is None:
+            try:
+                await _begin_sqlite_deferred_snapshot(conn, driver_conn)
+                yield
+            finally:
+                await _cleanup_loader_snapshot(
+                    session,
+                    had_session_tx=had_session_tx,
+                    driver_conn=driver_conn,
+                )
+            return
 
-    async with _lock_for_sqlite_target(driver_conn):
-        started_snapshot = await _begin_sqlite_deferred_snapshot(conn, driver_conn)
-        try:
-            yield
-        finally:
-            if started_snapshot and not had_session_tx:
-                session.expunge_all()
-                await session.rollback()
+        async with _lock_for_sqlite_target(driver_conn):
+            try:
+                await _begin_sqlite_deferred_snapshot(conn, driver_conn)
+                yield
+            finally:
+                await _cleanup_loader_snapshot(
+                    session,
+                    had_session_tx=had_session_tx,
+                    driver_conn=driver_conn,
+                )
+    except BaseException:
+        await _cleanup_loader_snapshot(
+            session,
+            had_session_tx=had_session_tx,
+            driver_conn=driver_conn,
+        )
+        raise
 
 
 def _is_postgres(session: AsyncSession) -> bool:

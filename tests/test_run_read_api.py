@@ -5273,27 +5273,22 @@ async def test_run_provenance_raw_static_pool_prior_select_reader_isolates_write
         )
         assert persisted_status_b2 == "succeeded"
 
-        # Same-task nested conflict with prior SELECT on reader must also fail closed
-        # without reading or committing the writer's pending update.
+        # Same-task nested conflict with prior SELECT on reader must fail closed
+        # immediately when a second session attempts to share the live checkout.
         async with factory_b2() as reader_db:
             await reader_db.execute(select(1))
             async with factory_b2() as writer_db:
-                await writer_db.execute(
-                    update(AgentRun)
-                    .where(AgentRun.run_id == "prov-raw-b2")
-                    .values(status="failed")
-                )
                 with pytest.raises(RuntimeError, match="StaticPool"):
-                    await run_provenance.load_run_provenance_records(
-                        reader_db, run_id="prov-raw-b2", organization_id=ORG_A
-                    )
-                pending = (
                     await writer_db.execute(
-                        select(AgentRun.status).where(AgentRun.run_id == "prov-raw-b2")
+                        update(AgentRun)
+                        .where(AgentRun.run_id == "prov-raw-b2")
+                        .values(status="failed")
                     )
-                ).scalar_one()
-                assert pending == "failed"
-                await writer_db.rollback()
+            records_after_conflict = await run_provenance.load_run_provenance_records(
+                reader_db, run_id="prov-raw-b2", organization_id=ORG_A
+            )
+            assert records_after_conflict is not None
+            assert records_after_conflict.run.status == "succeeded"
             await reader_db.rollback()
 
         persisted_after_nested, _ = await _persisted_run_and_workers(
@@ -6447,3 +6442,588 @@ async def test_run_provenance_static_pool_raw_session_delegation_and_same_task_d
         assert persisted == "succeeded"
     finally:
         await engine2.dispose()
+
+
+async def test_run_provenance_static_pool_same_task_second_session_and_engine_begin_fail_closed() -> (
+    None
+):
+    import asyncio
+
+    import pytest
+    from sqlalchemy import select, text, update
+
+    from src.core.claims import run_provenance
+    from src.core.claims._provenance_loader import _sqlite_read_snapshot
+    from src.models.db import session as db_session_mod
+
+    engine, factory = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    try:
+        async with factory() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-same-task-1")
+            await _seed_provenance_run(seed_db, ORG_A, "prov-same-task-2")
+            await _seed_provenance_run(seed_db, ORG_A, "prov-same-task-3")
+
+        # Case 1a: Same task opens a second AsyncSession inside a live export snapshot ->
+        # must fail closed instead of dirty-reading and silently losing the write on rollback.
+        async with factory() as exp_db, _sqlite_read_snapshot(exp_db):
+            async with factory() as wdb:
+                with pytest.raises(RuntimeError, match="StaticPool"):
+                    await wdb.execute(
+                        update(AgentRun)
+                        .where(AgentRun.run_id == "prov-same-task-1")
+                        .values(status="failed")
+                    )
+            seen_in_snapshot = (
+                await exp_db.execute(
+                    select(AgentRun.status).where(AgentRun.run_id == "prov-same-task-1")
+                )
+            ).scalar_one()
+            assert seen_in_snapshot == "succeeded"
+
+        persisted1, _ = await _persisted_run_and_workers(factory, "prov-same-task-1")
+        assert persisted1 == "succeeded"
+
+        # Case 1b: Same task opens engine.begin() inside a live export snapshot ->
+        # must fail closed instead of committing inside the snapshot.
+        async with factory() as exp_db2, _sqlite_read_snapshot(exp_db2):
+            with pytest.raises(RuntimeError, match="StaticPool"):
+                async with engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "UPDATE agent_runs SET status = 'failed' "
+                            "WHERE run_id = 'prov-same-task-2'"
+                        )
+                    )
+            seen_in_snapshot2 = (
+                await exp_db2.execute(
+                    select(AgentRun.status).where(AgentRun.run_id == "prov-same-task-2")
+                )
+            ).scalar_one()
+            assert seen_in_snapshot2 == "succeeded"
+
+        persisted2, _ = await _persisted_run_and_workers(factory, "prov-same-task-2")
+        assert persisted2 == "succeeded"
+
+        # Case 1c: Same task holds a live writer checkout -> second AsyncSession and
+        # engine.begin() in the same task must both fail closed without committing or
+        # discarding the writer's pending update.
+        async with factory() as writer_db:
+            await writer_db.execute(
+                update(AgentRun)
+                .where(AgentRun.run_id == "prov-same-task-3")
+                .values(status="failed")
+            )
+            async with factory() as reader_db:
+                with pytest.raises(RuntimeError, match="StaticPool"):
+                    await reader_db.execute(
+                        select(AgentRun.status).where(
+                            AgentRun.run_id == "prov-same-task-3"
+                        )
+                    )
+            with pytest.raises(RuntimeError, match="StaticPool"):
+                async with engine.begin() as conn:
+                    await conn.execute(text("SELECT 1"))
+            with pytest.raises(RuntimeError, match="StaticPool"):
+                async with db_session_mod.tenant_session(factory, ORG_A):
+                    pass
+
+            pending = (
+                await writer_db.execute(
+                    select(AgentRun.status).where(AgentRun.run_id == "prov-same-task-3")
+                )
+            ).scalar_one()
+            assert pending == "failed"
+
+            # Positive control: exact-session child delegation still works.
+            delegated = await asyncio.wait_for(
+                asyncio.create_task(
+                    run_provenance.load_run_provenance_records(
+                        writer_db, run_id="prov-same-task-3", organization_id=ORG_A
+                    )
+                ),
+                timeout=2.0,
+            )
+            assert delegated is not None
+            assert delegated.run.status == "failed"
+            await writer_db.rollback()
+
+        persisted3, _ = await _persisted_run_and_workers(factory, "prov-same-task-3")
+        assert persisted3 == "succeeded"
+    finally:
+        await engine.dispose()
+
+
+async def test_run_provenance_static_pool_abandoned_memory_session_preserves_tables_and_rolls_back_pending_writes(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    from sqlalchemy import event, select, update
+
+    from src.core.claims import run_provenance
+    from src.models.db import session as db_session_mod
+
+    engine, factory = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    connect_count = 0
+
+    def _on_connect(_dbapi_conn: Any, _conn_rec: Any) -> None:
+        nonlocal connect_count
+        connect_count += 1
+
+    event.listen(engine.sync_engine, "connect", _on_connect)
+    try:
+        async with factory() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-mem-abandoned")
+        assert connect_count == 0  # connection already established during schema setup
+
+        # Part A: Crashed task with unclosed raw session holding an uncommitted write.
+        crash_ready = asyncio.Event()
+
+        async def _crashing_writer() -> None:
+            leaked = factory()
+            await leaked.execute(
+                update(AgentRun)
+                .where(AgentRun.run_id == "prov-mem-abandoned")
+                .values(status="failed")
+            )
+            crash_ready.set()
+            await asyncio.sleep(0.02)
+            raise RuntimeError("crash with pending write")
+
+        async def _waiter_after_crash() -> str:
+            await crash_ready.wait()
+            async with factory() as db:
+                records = await run_provenance.load_run_provenance_records(
+                    db, run_id="prov-mem-abandoned", organization_id=ORG_A
+                )
+                assert records is not None
+                return records.run.status
+
+        crash_res = await asyncio.wait_for(
+            asyncio.gather(
+                _crashing_writer(), _waiter_after_crash(), return_exceptions=True
+            ),
+            timeout=2.0,
+        )
+        assert isinstance(crash_res[0], RuntimeError)
+        assert crash_res[1] == "succeeded", (
+            f"Expected pending write rolled back and committed row intact, got {crash_res[1]!r}"
+        )
+        assert connect_count == 0, (
+            "Sole :memory: StaticPool connection was terminated and recreated on crash reclamation"
+        )
+
+        # Part B: Cleanly exiting task with unclosed raw session holding an uncommitted write.
+        clean_ready = asyncio.Event()
+
+        async def _clean_exit_leaky_writer() -> None:
+            leaked = factory()
+            await leaked.execute(
+                update(AgentRun)
+                .where(AgentRun.run_id == "prov-mem-abandoned")
+                .values(status="cancelled")
+            )
+            clean_ready.set()
+            await asyncio.sleep(0.02)
+            # Exit cleanly without closing `leaked`.
+
+        async def _waiter_after_clean_exit() -> str:
+            await clean_ready.wait()
+            async with factory() as db:
+                return str(
+                    (
+                        await db.execute(
+                            select(AgentRun.status).where(
+                                AgentRun.run_id == "prov-mem-abandoned"
+                            )
+                        )
+                    ).scalar_one()
+                )
+
+        _, clean_seen = await asyncio.wait_for(
+            asyncio.gather(_clean_exit_leaky_writer(), _waiter_after_clean_exit()),
+            timeout=2.0,
+        )
+        assert clean_seen == "succeeded"
+        assert connect_count == 0, (
+            "Sole :memory: StaticPool connection was terminated on clean-exit reclamation"
+        )
+
+        # Part C: Crashed and cleanly exiting unclosed tenant_session / get_session on :memory:.
+        monkeypatch.setattr(db_session_mod, "_async_session_factory", factory)
+        tenant_ready = asyncio.Event()
+
+        async def _crashing_tenant_writer() -> None:
+            cm = db_session_mod.tenant_session(factory, ORG_A)
+            leaked = await cm.__aenter__()
+            await leaked.execute(
+                update(AgentRun)
+                .where(AgentRun.run_id == "prov-mem-abandoned")
+                .values(status="failed")
+            )
+            tenant_ready.set()
+            await asyncio.sleep(0.02)
+            raise ValueError("crash inside unclosed tenant_session")
+
+        async def _waiter_after_tenant_crash() -> str:
+            await tenant_ready.wait()
+            async with factory() as db:
+                records = await run_provenance.load_run_provenance_records(
+                    db, run_id="prov-mem-abandoned", organization_id=ORG_A
+                )
+                assert records is not None
+                return records.run.status
+
+        tenant_res = await asyncio.wait_for(
+            asyncio.gather(
+                _crashing_tenant_writer(),
+                _waiter_after_tenant_crash(),
+                return_exceptions=True,
+            ),
+            timeout=2.0,
+        )
+        assert isinstance(tenant_res[0], ValueError)
+        assert tenant_res[1] == "succeeded"
+        assert connect_count == 0
+
+        gen_ready = asyncio.Event()
+
+        async def _clean_exit_get_session_writer() -> None:
+            gen = db_session_mod.get_session()
+            leaked = await gen.__anext__()
+            await leaked.execute(
+                update(AgentRun)
+                .where(AgentRun.run_id == "prov-mem-abandoned")
+                .values(status="cancelled")
+            )
+            gen_ready.set()
+            await asyncio.sleep(0.02)
+
+        async def _waiter_after_get_session_exit() -> str:
+            await gen_ready.wait()
+            async with factory() as db:
+                return str(
+                    (
+                        await db.execute(
+                            select(AgentRun.status).where(
+                                AgentRun.run_id == "prov-mem-abandoned"
+                            )
+                        )
+                    ).scalar_one()
+                )
+
+        _, gen_seen = await asyncio.wait_for(
+            asyncio.gather(
+                _clean_exit_get_session_writer(), _waiter_after_get_session_exit()
+            ),
+            timeout=2.0,
+        )
+        assert gen_seen == "succeeded"
+        assert connect_count == 0
+    finally:
+        await engine.dispose()
+
+
+async def test_run_provenance_static_pool_finished_child_returned_session_in_containers_fails_closed() -> (
+    None
+):
+    import asyncio
+    from types import SimpleNamespace
+
+    import pytest
+    from sqlalchemy import select, update
+
+    from src.core.claims import run_provenance
+
+    class _SlottedHolder:
+        __slots__ = ("sess",)
+
+        def __init__(self, sess: Any) -> None:
+            self.sess = sess
+
+    engine, factory = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    try:
+        async with factory() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-container-conflict")
+
+        async def _open_in_child(wrap: Any) -> Any:
+            s = factory()
+            await s.execute(
+                update(AgentRun)
+                .where(AgentRun.run_id == "prov-container-conflict")
+                .values(status="failed")
+            )
+            return wrap(s)
+
+        cases: list[tuple[str, Any, Any]] = [
+            ("list", lambda s: [s], lambda h: h[0]),
+            ("dict", lambda s: {"sess": s}, lambda h: h["sess"]),
+            ("object", lambda s: SimpleNamespace(sess=s), lambda h: h.sess),
+            ("slotted_object", _SlottedHolder, lambda h: h.sess),
+            ("closure", lambda s: lambda: s, lambda h: h()),
+        ]
+
+        for label, wrap, unwrap in cases:
+            holder = await asyncio.create_task(_open_in_child(wrap))
+            try:
+                async with factory() as separate_db:
+                    with pytest.raises(RuntimeError, match="StaticPool"):
+                        await asyncio.wait_for(
+                            run_provenance.load_run_provenance_records(
+                                separate_db,
+                                run_id="prov-container-conflict",
+                                organization_id=ORG_A,
+                            ),
+                            timeout=0.5,
+                        )
+                    with pytest.raises(RuntimeError, match="StaticPool"):
+                        await asyncio.wait_for(
+                            separate_db.execute(select(1)),
+                            timeout=0.5,
+                        )
+
+                # Positive control: exact-checkout delegation still succeeds.
+                delegated = await asyncio.wait_for(
+                    asyncio.create_task(
+                        run_provenance.load_run_provenance_records(
+                            unwrap(holder),
+                            run_id="prov-container-conflict",
+                            organization_id=ORG_A,
+                        )
+                    ),
+                    timeout=2.0,
+                )
+                assert delegated is not None, f"{label}: exact delegation returned None"
+                assert delegated.run.status == "failed"
+            finally:
+                held = unwrap(holder)
+                await held.rollback()
+                await held.close()
+
+        persisted, _ = await _persisted_run_and_workers(
+            factory, "prov-container-conflict"
+        )
+        assert persisted == "succeeded"
+    finally:
+        await engine.dispose()
+
+
+async def _assert_sqlite_master_cleanup_for_backend(
+    monkeypatch,
+    *,
+    label: str,
+    url: str,
+    use_wal: bool,
+    poolclass: Any,
+    is_static: bool,
+) -> None:
+    import asyncio
+
+    import pytest
+    from sqlalchemy import event, select, update
+    from sqlalchemy.ext.asyncio import AsyncConnection
+
+    from src.core.claims import run_provenance
+    from src.models.db.session import sqlite_static_pool_active_checkouts
+
+    def _assert_static_clean(engine: Any, *, allow_invalidated: bool = False) -> None:
+        if not is_static:
+            return
+        assert sqlite_static_pool_active_checkouts(engine) == 0
+        rec = engine.sync_engine.pool.__dict__.get("connection")
+        if allow_invalidated:
+            assert (
+                rec is None
+                or rec.driver_connection is None
+                or not rec.driver_connection.in_transaction
+            )
+            return
+        assert rec is not None
+        assert rec.driver_connection is not None
+        assert not rec.driver_connection.in_transaction
+
+    orig_exec_driver_sql = AsyncConnection.exec_driver_sql
+    engine, factory = await _create_provenance_sqlite_factory(
+        url, wal=use_wal, poolclass=poolclass
+    )
+    try:
+        async with factory() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, f"prov-sm-{label}")
+
+        inject_exc: list[BaseException | None] = [None]
+
+        def _maybe_fail_sqlite_master(
+            _conn: Any,
+            _cursor: Any,
+            statement: str,
+            _params: Any,
+            _context: Any,
+            _executemany: bool,
+        ) -> None:
+            if "sqlite_master" in statement and inject_exc[0] is not None:
+                exc = inject_exc[0]
+                inject_exc[0] = None
+                raise exc
+
+        event.listen(
+            engine.sync_engine, "before_cursor_execute", _maybe_fail_sqlite_master
+        )
+        try:
+            # Case 4a: RuntimeError during sqlite_master read cleans up loader-started tx & checkout.
+            async with factory() as sess:
+                inject_exc[0] = RuntimeError("sqlite_master read failure")
+                with pytest.raises(RuntimeError, match="sqlite_master read failure"):
+                    await run_provenance.load_run_provenance_records(
+                        sess, run_id=f"prov-sm-{label}", organization_id=ORG_A
+                    )
+                assert not sess.in_transaction(), (
+                    f"{label}: SQLAlchemy transaction leaked after sqlite_master failure"
+                )
+                _assert_static_clean(engine)
+
+                ok = await run_provenance.load_run_provenance_records(
+                    sess, run_id=f"prov-sm-{label}", organization_id=ORG_A
+                )
+                assert ok is not None
+                assert not sess.in_transaction()
+
+            # Case 4b-i: Task cancellation at the sqlite_master await after BEGIN DEFERRED
+            # cleans up SQLAlchemy tx, driver tx, and checkout while keeping :memory: intact.
+            cancel_flag = [True]
+
+            async def _cancel_on_sqlite_master(
+                self: AsyncConnection,
+                statement: str,
+                *args: Any,
+                **kwargs: Any,
+            ) -> Any:
+                if "sqlite_master" in statement and cancel_flag[0]:
+                    cancel_flag[0] = False
+                    raise asyncio.CancelledError()
+                return await orig_exec_driver_sql(self, statement, *args, **kwargs)
+
+            monkeypatch.setattr(
+                AsyncConnection, "exec_driver_sql", _cancel_on_sqlite_master
+            )
+            try:
+                async with factory() as sess2:
+                    with pytest.raises(asyncio.CancelledError):
+                        await run_provenance.load_run_provenance_records(
+                            sess2, run_id=f"prov-sm-{label}", organization_id=ORG_A
+                        )
+                    assert not sess2.in_transaction(), (
+                        f"{label}: SQLAlchemy tx leaked after sqlite_master cancellation"
+                    )
+                    _assert_static_clean(engine)
+
+                    await sess2.execute(
+                        update(AgentRun)
+                        .where(AgentRun.run_id == f"prov-sm-{label}")
+                        .values(status="cancelled")
+                    )
+                    await sess2.commit()
+            finally:
+                monkeypatch.setattr(
+                    AsyncConnection, "exec_driver_sql", orig_exec_driver_sql
+                )
+
+            # Case 4b-ii: Cancellation inside cursor execution (file-backed StaticPool & WAL NullPool).
+            if label != "static_pool_memory":
+                async with factory() as sess2b:
+                    inject_exc[0] = asyncio.CancelledError()
+                    with pytest.raises(asyncio.CancelledError):
+                        await run_provenance.load_run_provenance_records(
+                            sess2b, run_id=f"prov-sm-{label}", organization_id=ORG_A
+                        )
+                    assert not sess2b.in_transaction()
+                    _assert_static_clean(engine, allow_invalidated=True)
+                    ok2 = await run_provenance.load_run_provenance_records(
+                        sess2b, run_id=f"prov-sm-{label}", organization_id=ORG_A
+                    )
+                    assert ok2 is not None
+                    assert ok2.run.status == "cancelled"
+
+            # Case 4c: Caller-started transactions (lazy begin and active write) are preserved.
+            async with factory() as sess3:
+                await sess3.begin()
+                assert sess3.in_transaction()
+                inject_exc[0] = RuntimeError("sqlite_master caller tx failure")
+                with pytest.raises(
+                    RuntimeError, match="sqlite_master caller tx failure"
+                ):
+                    await run_provenance.load_run_provenance_records(
+                        sess3, run_id=f"prov-sm-{label}", organization_id=ORG_A
+                    )
+                assert sess3.in_transaction(), (
+                    f"{label}: caller-started lazy transaction was rolled back"
+                )
+                await sess3.rollback()
+
+            async with factory() as sess4:
+                await sess4.execute(
+                    update(AgentRun)
+                    .where(AgentRun.run_id == f"prov-sm-{label}")
+                    .values(status="failed")
+                )
+                loaded = await run_provenance.load_run_provenance_records(
+                    sess4, run_id=f"prov-sm-{label}", organization_id=ORG_A
+                )
+                assert loaded is not None
+                assert loaded.run.status == "failed"
+                assert sess4.in_transaction()
+                still_pending = (
+                    await sess4.execute(
+                        select(AgentRun.status).where(
+                            AgentRun.run_id == f"prov-sm-{label}"
+                        )
+                    )
+                ).scalar_one()
+                assert still_pending == "failed"
+                await sess4.rollback()
+        finally:
+            event.remove(
+                engine.sync_engine,
+                "before_cursor_execute",
+                _maybe_fail_sqlite_master,
+            )
+    finally:
+        await engine.dispose()
+
+
+async def test_run_provenance_sqlite_snapshot_cleans_up_on_sqlite_master_failure_and_cancellation(
+    tmp_path, monkeypatch
+) -> None:
+    from sqlalchemy.pool import NullPool, StaticPool
+
+    backends: list[tuple[str, str, bool, Any, bool]] = [
+        ("static_pool_memory", "sqlite+aiosqlite:///:memory:", False, None, True),
+        (
+            "static_pool_file",
+            f"sqlite+aiosqlite:///{tmp_path / 'sqlite_master_static.db'}",
+            False,
+            StaticPool,
+            True,
+        ),
+        (
+            "wal_null_pool",
+            f"sqlite+aiosqlite:///{tmp_path / 'sqlite_master_cleanup.db'}",
+            True,
+            NullPool,
+            False,
+        ),
+    ]
+    for label, url, use_wal, poolclass, is_static in backends:
+        await _assert_sqlite_master_cleanup_for_backend(
+            monkeypatch,
+            label=label,
+            url=url,
+            use_wal=use_wal,
+            poolclass=poolclass,
+            is_static=is_static,
+        )

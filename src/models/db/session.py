@@ -7,6 +7,7 @@ Provides utilities for managing database connections and sessions.
 import asyncio
 import gc
 import traceback
+import types
 import uuid
 import weakref
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
@@ -101,28 +102,71 @@ def _clear_exception_frames(exc: BaseException | None) -> None:
             stack.extend(sub_excs)
 
 
-def _task_holds_any_target(task: asyncio.Task[Any], target_ids: set[int]) -> bool:
+def _coro_frame(coro: Any) -> types.FrameType | None:
+    frame = (
+        getattr(coro, "cr_frame", None)
+        or getattr(coro, "gi_frame", None)
+        or getattr(coro, "ag_frame", None)
+    )
+    return frame if isinstance(frame, types.FrameType) else None
+
+
+def _task_frames(task: asyncio.Task[Any]) -> set[types.FrameType]:
+    frames: set[types.FrameType] = set()
     coro: Any = task.get_coro()
     seen: set[int] = set()
     while coro is not None and id(coro) not in seen:
         seen.add(id(coro))
-        frame = (
-            getattr(coro, "cr_frame", None)
-            or getattr(coro, "gi_frame", None)
-            or getattr(coro, "ag_frame", None)
-        )
+        frame = _coro_frame(coro)
         if frame is not None:
-            for val in frame.f_locals.values():
-                if id(val) in target_ids:
-                    return True
-                sync_session = getattr(val, "sync_session", None)
-                if sync_session is not None and id(sync_session) in target_ids:
-                    return True
+            frames.add(frame)
         coro = (
             getattr(coro, "cr_await", None)
             or getattr(coro, "gi_yieldfrom", None)
             or getattr(coro, "ag_await", None)
         )
+    return frames
+
+
+def _task_holds_any_target(
+    task: asyncio.Task[Any],
+    targets: set[Any],
+    *,
+    ignore_ids: set[int] | None = None,
+) -> bool:
+    task_frames = _task_frames(task)
+    if not task_frames or not targets:
+        return False
+    queue: list[Any] = list(targets)
+    skip_ids: set[int] = {id(targets), id(task_frames), id(queue)} | (
+        ignore_ids or set()
+    )
+    visited: set[int] = {id(obj) for obj in targets}
+    steps = 0
+    while queue and steps < 4096:
+        obj = queue.pop()
+        steps += 1
+        for ref in gc.get_referrers(obj):
+            ref_id = id(ref)
+            if ref_id in visited or ref_id in skip_ids:
+                continue
+            visited.add(ref_id)
+            if isinstance(ref, types.FrameType):
+                if ref in task_frames:
+                    return True
+                continue
+            if isinstance(
+                ref,
+                (types.CoroutineType, types.GeneratorType, types.AsyncGeneratorType),
+            ):
+                if _coro_frame(ref) in task_frames:
+                    return True
+                continue
+            if not isinstance(
+                ref,
+                (weakref.ReferenceType, weakref.ProxyType, types.ModuleType, type),
+            ):
+                queue.append(ref)
     return False
 
 
@@ -158,16 +202,42 @@ class _StaticPoolOwnership:
     physical connection creation and checkouts stay serialized across tasks.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, pool: StaticPool) -> None:
+        self._pool_ref: weakref.ref[StaticPool] = weakref.ref(pool)
         self._owner: _StaticPoolOwner | None = None
         self._checkout_count = 0
         self._pending_checkouts = 0
+        self._needs_driver_rollback = False
         self._checkout_task_ref: weakref.ref[asyncio.Task[Any]] | None = None
         self._pending_session_ref: weakref.ref[Any] | None = None
         self._live_checkouts: list[
             tuple[weakref.ref[Any], weakref.ref[Any] | None]
         ] = []
         self._waiters: list[asyncio.Future[None]] = []
+
+    def mark_needs_driver_rollback(self) -> None:
+        self._needs_driver_rollback = True
+
+    async def _rollback_abandoned_driver_tx(self) -> None:
+        if not self._needs_driver_rollback:
+            return
+        pool = self._pool_ref()
+        if pool is None:
+            self._needs_driver_rollback = False
+            return
+        conn_rec = pool.__dict__.get("connection")
+        driver_conn = (
+            getattr(conn_rec, "driver_connection", None)
+            if conn_rec is not None
+            else None
+        )
+        if (
+            driver_conn is not None
+            and getattr(driver_conn, "_connection", None) is not None
+            and getattr(driver_conn, "in_transaction", False)
+        ):
+            await driver_conn.rollback()
+        self._needs_driver_rollback = False
 
     @property
     def active_checkouts(self) -> int:
@@ -243,10 +313,12 @@ class _StaticPoolOwnership:
             creator_ref = _SESSION_CREATOR_TASKS.get(sess)
             if creator_ref is not None and creator_ref() is task:
                 return True
-        target_ids = {id(obj) for obj in live_fairies} | {
-            id(obj) for obj in live_sessions
-        }
-        return _task_holds_any_target(task, target_ids)
+        targets: set[Any] = set(live_fairies) | set(live_sessions)
+        return _task_holds_any_target(
+            task,
+            targets,
+            ignore_ids={id(live_fairies), id(live_sessions)},
+        )
 
     def _scope_matches_caller(
         self,
@@ -278,10 +350,17 @@ class _StaticPoolOwnership:
         owner = self._owner
         if owner is None:
             return True
-        live_fairies, _ = self._prune_live_checkouts()
+        live_fairies, live_sessions = self._prune_live_checkouts()
         if held_fairies and (held_fairies & live_fairies):
             return True
         if owner.task is task:
+            if live_fairies and (
+                target_session is None or target_session not in live_sessions
+            ):
+                raise RuntimeError(
+                    "Cannot start an isolated SQLite StaticPool scope while this task "
+                    "holds another open checkout on the shared StaticPool connection"
+                )
             return True
         if self._scope_matches_caller(owner, target_session):
             return True
@@ -313,6 +392,14 @@ class _StaticPoolOwnership:
                 return False
             if checkout_task is not task:
                 return False
+            live_fairies, live_sessions = self._prune_live_checkouts()
+            if live_fairies and (
+                checkout_session is None or checkout_session not in live_sessions
+            ):
+                raise RuntimeError(
+                    "Cannot check out another SQLite StaticPool connection while "
+                    "this task holds an open checkout on the shared StaticPool connection"
+                )
         if owner.task is task:
             return True
         if self._scope_matches_caller(owner, checkout_session, allow_raw_checkout=True):
@@ -380,7 +467,8 @@ class _StaticPoolOwnership:
             return
         if (self._checkout_count > 0 or owner.scopes) and not owner.gc_reclaimed:
             owner.gc_reclaimed = True
-            self._clear_done_task_exception_if_holding(done_task)
+            target_task = done_task if done_task is not None else owner.task
+            self._clear_done_task_exception_if_holding(target_task)
             # Break SQLAlchemy Connection/Transaction reference cycles for
             # unreachable sessions whose owning task already exited. Live
             # sessions still referenced by a parent task survive collection.
@@ -475,6 +563,12 @@ class _StaticPoolOwnership:
         ctx_reset = _ACTIVE_STATIC_POOL_SCOPES.set(
             _ACTIVE_STATIC_POOL_SCOPES.get() | {scope_token}
         )
+        if self._needs_driver_rollback:
+            try:
+                await self._rollback_abandoned_driver_tx()
+            except BaseException:
+                self.exit_scope(owner, scope_token, ctx_reset)
+                raise
         return owner, scope_token, ctx_reset
 
     def exit_scope(
@@ -516,6 +610,12 @@ class _StaticPoolOwnership:
         self._pending_session_ref = (
             weakref.ref(checkout_session) if checkout_session is not None else None
         )
+        if self._needs_driver_rollback:
+            try:
+                await_only(self._rollback_abandoned_driver_tx())
+            except BaseException:
+                self.abort_pending_checkout()
+                raise
         return True
 
     def abort_pending_checkout(self) -> None:
@@ -603,9 +703,32 @@ def _is_async_sqlite_static_pool(pool: Any) -> TypeGuard[StaticPool]:
 def _get_or_create_static_pool_ownership(pool: StaticPool) -> _StaticPoolOwnership:
     ownership = _SQLITE_STATIC_POOL_OWNERSHIP.get(pool)
     if ownership is None:
-        ownership = _StaticPoolOwnership()
+        ownership = _StaticPoolOwnership(pool)
         _SQLITE_STATIC_POOL_OWNERSHIP[pool] = ownership
     return ownership
+
+
+def _on_static_pool_fairy_gc(
+    pool_ref: weakref.ref[StaticPool],
+    conn_rec_ref: weakref.ref[Any],
+    ownership_ref: weakref.ref[_StaticPoolOwnership],
+) -> None:
+    pool = pool_ref()
+    conn_rec: Any = conn_rec_ref()
+    ownership = ownership_ref()
+    if pool is None or ownership is None or conn_rec is None:
+        return
+    if pool.__dict__.get("connection") is not conn_rec:
+        return
+    if not getattr(conn_rec, "needs_gc", False):
+        return
+    # Keep the sole StaticPool DBAPI connection alive (avoiding SQLAlchemy's
+    # async GC termination that wipes :memory: databases) and defer driver
+    # transaction rollback to the next async acquisition before reuse.
+    ownership.mark_needs_driver_rollback()
+    checkin = getattr(conn_rec, "checkin", None)
+    if checkin is not None:
+        checkin()
 
 
 def _on_sqlite_static_pool_checkout(
@@ -616,6 +739,16 @@ def _on_sqlite_static_pool_checkout(
         return
     ownership = _SQLITE_STATIC_POOL_OWNERSHIP.get(pool)
     if ownership is not None:
+        orig_finalizer = getattr(fairy, "_finalizer", None)
+        if orig_finalizer is not None:
+            orig_finalizer.detach()
+        fairy._finalizer = weakref.finalize(
+            fairy,
+            _on_static_pool_fairy_gc,
+            weakref.ref(pool),
+            weakref.ref(conn_rec),
+            weakref.ref(ownership),
+        )
         ownership.record_fairy(fairy)
 
 
