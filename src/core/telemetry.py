@@ -2,7 +2,7 @@
 Shared context-compaction telemetry helpers.
 
 Provides a single location for tiktoken availability checks, encoder caching,
-and the telemetry-enabled guard so the four hotspot modules do not each
+and the telemetry-enabled guard so the three hotspot modules do not each
 duplicate those concerns.
 
 Usage:
@@ -37,19 +37,6 @@ _ENCODING_NAME = "cl100k_base"
 
 # Module-level cache so get_encoding() is called at most once per process.
 _encoder: Any | None = None
-
-# ---------------------------------------------------------------------------
-# Event-loop safety: cap on text fed to tiktoken in measurement calls.
-#
-# Serializing + encoding an unbounded payload (e.g. large worker_results blobs
-# or multi-domain outputs) on the async event loop can stall unrelated
-# requests.  Token measurement is telemetry — an approximate count from a
-# capped prefix is preferable to monopolising the loop.
-#
-# Callers that need the exact count on already-bounded strings may pass the
-# text directly to count_tokens(); this cap applies only to the capped helper.
-# ---------------------------------------------------------------------------
-_MAX_MEASURE_CHARS: int = 100_000
 
 
 def _get_encoder() -> Any | None:
@@ -107,33 +94,8 @@ def count_tokens(text: str) -> int:
         return 0
 
 
-def count_tokens_capped(text: str) -> tuple[int, bool]:
-    """Count tokens in *text*, silently capping at ``_MAX_MEASURE_CHARS``.
-
-    Intended for telemetry measurement call sites where the input may be an
-    arbitrarily large serialized blob.  Truncating before encoding keeps
-    tiktoken off hot async-loop paths when the flag is enabled.
-
-    The token count is approximate when truncated — sufficient for sizing
-    telemetry; never use this for billing or hard limits.
-
-    Args:
-        text: The string to encode and count.
-
-    Returns:
-        ``(token_count, truncated)`` where ``truncated`` is True when the input
-        exceeded ``_MAX_MEASURE_CHARS`` and was trimmed before encoding.
-        token_count is 0 if tiktoken is unavailable or encoding fails.
-    """
-    truncated = len(text) > _MAX_MEASURE_CHARS
-    capped = text[:_MAX_MEASURE_CHARS] if truncated else text
-    return count_tokens(capped), truncated
-
-
 __all__ = [
     "TIKTOKEN_AVAILABLE",
-    "_MAX_MEASURE_CHARS",
     "count_tokens",
-    "count_tokens_capped",
     "telemetry_enabled",
 ]

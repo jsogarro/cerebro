@@ -460,7 +460,7 @@ class SupervisorFactory:
                 SupervisorCapability.QUALITY_ASSURANCE,
                 SupervisorCapability.TALKHIER_PROTOCOL,
                 SupervisorCapability.LANGGRAPH_WORKFLOWS,
-                SupervisorCapability.PARALLEL_COORDINATION,
+                SupervisorCapability.SEQUENTIAL_COORDINATION,
                 SupervisorCapability.CONSENSUS_BUILDING,
             },
             average_execution_time_ms=60000,
