@@ -317,15 +317,6 @@ No variable named `GEMINI_TIMEOUT` or `GEMINI_RETRY_*` is read anywhere in `src`
 | `PARALLEL_REPORT_GENERATION` | `true` | `src/services/report_output_generator.py` (`generate_formats`) | formats are generated concurrently when more than one is requested |
 | `ENABLE_TEMPLATE_CACHE` | `true` | `src/services/template_renderer.py` (`_get_template`) | caches loaded templates in the renderer instance |
 | `REQUIRE_CITATIONS` | `true` | `src/services/report_config.py` (`ReportQualityConfig.requires_citations`), `src/services/report_structure_builder.py` | a report without citations logs a warning |
-| `MAX_REPORT_SIZE_MB` | `100` | none | no effect |
-| `DEFAULT_REPORT_FORMAT` | `html` | none | no effect |
-| `DEFAULT_CITATION_STYLE` | `APA` | none | no effect |
-| `CUSTOM_CSS_PATH` | unset | none | no effect |
-| `REPORT_GENERATION_TIMEOUT` | `300` | none | no effect |
-| `MAX_CONCURRENT_GENERATIONS` | `3` | none | no effect |
-| `TEMPLATE_CACHE_TTL` | `3600` | none | no effect |
-| `MIN_REPORT_WORD_COUNT` | `100` | `ReportQualityConfig.get_min_word_count` | fallback for a report type with no entry; every `ReportType` has an entry, so the value is never used |
-| `MIN_REPORT_SOURCES` | `1` | `ReportQualityConfig.get_min_sources` | fallback for a report type with no entry; every `ReportType` has an entry, so the value is never used |
 | `ENABLE_VISUALIZATIONS` | `true` | `_visualization.html.j2` callers in the HTML templates | when false the HTML report omits the chart data tables |
 
 ### CLI

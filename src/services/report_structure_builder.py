@@ -58,6 +58,11 @@ class ReportStructureBuilder:
         }
 
         for section_name in required_sections:
+            if (
+                section_name == "methodology"
+                and not report.configuration.include_methodology
+            ):
+                continue
             if section_name in section_builders:
                 section = await section_builders[section_name](
                     report, aggregated_results

@@ -12,7 +12,7 @@ from pydantic import Field
 from pydantic_settings import BaseSettings
 
 from src.core.environment import load_environment
-from src.models.report import CitationStyle, ReportFormat, ReportType
+from src.models.report import ReportFormat, ReportType
 
 
 class ReportSettings(BaseSettings):
@@ -22,24 +22,6 @@ class ReportSettings(BaseSettings):
         default="./reports",
         description="Base path for storing generated reports",
         validation_alias="REPORT_STORAGE_PATH",
-    )
-
-    max_report_size_mb: int = Field(
-        default=100,
-        description="Maximum report size in MB",
-        validation_alias="MAX_REPORT_SIZE_MB",
-    )
-
-    default_format: ReportFormat = Field(
-        default=ReportFormat.HTML,
-        description="Default report format",
-        validation_alias="DEFAULT_REPORT_FORMAT",
-    )
-
-    default_citation_style: CitationStyle = Field(
-        default=CitationStyle.APA,
-        description="Default citation style",
-        validation_alias="DEFAULT_CITATION_STYLE",
     )
 
     enable_pdf_generation: bool = Field(
@@ -60,28 +42,10 @@ class ReportSettings(BaseSettings):
         validation_alias="REPORT_TEMPLATE_PATH",
     )
 
-    custom_css_path: str | None = Field(
-        default=None,
-        description="Path to custom CSS files",
-        validation_alias="CUSTOM_CSS_PATH",
-    )
-
-    generation_timeout_seconds: int = Field(
-        default=300,
-        description="Timeout for report generation in seconds",
-        validation_alias="REPORT_GENERATION_TIMEOUT",
-    )
-
     parallel_generation: bool = Field(
         default=True,
         description="Enable parallel format generation",
         validation_alias="PARALLEL_REPORT_GENERATION",
-    )
-
-    max_concurrent_generations: int = Field(
-        default=3,
-        description="Maximum concurrent report generations",
-        validation_alias="MAX_CONCURRENT_GENERATIONS",
     )
 
     enable_visualizations: bool = Field(
@@ -94,24 +58,6 @@ class ReportSettings(BaseSettings):
         default=True,
         description="Enable template caching",
         validation_alias="ENABLE_TEMPLATE_CACHE",
-    )
-
-    template_cache_ttl_seconds: int = Field(
-        default=3600,
-        description="Template cache TTL in seconds",
-        validation_alias="TEMPLATE_CACHE_TTL",
-    )
-
-    min_word_count: int = Field(
-        default=100,
-        description="Minimum word count for valid reports",
-        validation_alias="MIN_REPORT_WORD_COUNT",
-    )
-
-    min_sources: int = Field(
-        default=1,
-        description="Minimum number of sources required",
-        validation_alias="MIN_REPORT_SOURCES",
     )
 
     require_citations: bool = Field(
@@ -390,7 +336,7 @@ class ReportQualityConfig:
             ReportType.ACADEMIC_PAPER: 2500,
             ReportType.COMPREHENSIVE: 2000,
         }
-        return minimums.get(report_type, self._settings.min_word_count)
+        return minimums[report_type]
 
     def get_min_sources(self, report_type: ReportType) -> int:
         """Get minimum number of sources for a report type."""
@@ -402,7 +348,7 @@ class ReportQualityConfig:
             ReportType.ACADEMIC_PAPER: 20,
             ReportType.COMPREHENSIVE: 10,
         }
-        return minimums.get(report_type, self._settings.min_sources)
+        return minimums[report_type]
 
     def requires_citations(self, report_type: ReportType) -> bool:
         """Check if citations are required for a report type."""

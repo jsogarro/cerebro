@@ -104,7 +104,6 @@ async def test_report_task_marks_report_failed_and_stores_nothing() -> None:
         configuration=ReportConfiguration(),
         formats=[ReportFormat.PDF],
         save_to_storage=True,
-        notify_completion=False,
     )
     with (
         patch("src.api.routes.reports.get_session_factory", lambda: session_ctx),

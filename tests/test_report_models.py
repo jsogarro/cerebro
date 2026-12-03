@@ -134,10 +134,9 @@ class TestReportConfiguration:
         settings = create_report_settings()
 
         assert settings.report_storage_path
-        assert settings.default_format == ReportFormat.HTML
-        assert settings.default_citation_style == CitationStyle.APA
+        assert settings.template_path
         assert settings.enable_pdf_generation is True
-        assert settings.max_report_size_mb > 0
+        assert settings.require_citations is True
 
     def test_report_configuration_validation(self) -> None:
         config = ReportConfiguration(
