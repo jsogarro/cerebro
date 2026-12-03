@@ -9,6 +9,8 @@ from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import event
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -25,7 +27,7 @@ from src.models.db.generated_report import GeneratedReport, ReportFormat
 from src.models.db.research_project import ResearchProject
 from src.models.db.session import get_session
 from src.models.db.user import User
-from src.repositories.report_repository import ReportRepository
+from src.repositories.report_repository import ReportFormatRepository, ReportRepository
 from src.services.report_config import ReportSettings
 from tests.integration.container_lifecycle import managed_postgres_container
 
@@ -46,6 +48,8 @@ class _JWT:
             jti="jti-report-filter",
             iat=now,
             exp=now + timedelta(minutes=5),
+            device_id=None,
+            mfa=False,
         )
 
 
@@ -65,10 +69,10 @@ async def pg_engine_fixture(
     )
     engine = create_async_engine(url, echo=False)
     tables = [
-        User.__table__,
-        ResearchProject.__table__,
-        GeneratedReport.__table__,
-        ReportFormat.__table__,
+        Base.metadata.tables[User.__tablename__],
+        Base.metadata.tables[ResearchProject.__tablename__],
+        Base.metadata.tables[GeneratedReport.__tablename__],
+        Base.metadata.tables[ReportFormat.__tablename__],
     ]
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.drop_all, tables=tables)
@@ -141,16 +145,65 @@ async def test_list_reports_filters_rows_and_total_count_by_report_type(
     pg_reports_env: tuple[AsyncClient, async_sessionmaker[AsyncSession], UUID, UUID],
 ) -> None:
     client, factory, user_id, org_id = pg_reports_env
+    other_user_id = uuid4()
+    other_org_id = uuid4()
+    base_time = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    newest_json = b'{"report": "exec-newest"}'
+    newest_pdf = b"%PDF-1.4\nexec-newest"
+    oldest_json = b'{"report": "exec-oldest"}'
 
     async with factory() as session:
+        session.add(
+            User(
+                id=other_user_id,
+                email=f"other-user-{other_user_id.hex[:8]}@example.com",
+                username=f"ou_{other_user_id.hex[:8]}",
+                hashed_password="not-used-in-jwt-override",
+                organization_id=org_id,
+                is_active=True,
+                is_verified=True,
+            )
+        )
+        await session.flush()
+
         repo = ReportRepository(session)
-        exec_report = await repo.create_report(
-            title="Executive Brief",
+        format_repo = ReportFormatRepository(session)
+
+        exec_oldest = await repo.create_report(
+            title="Executive Brief 1",
             report_type="executive_summary",
-            query="Summarize key findings",
+            query="Summarize key findings 1",
             user_id=user_id,
             organization_id=org_id,
             generation_status="completed",
+            created_at=base_time,
+        )
+        exec_middle = await repo.create_report(
+            title="Executive Brief 2",
+            report_type="executive_summary",
+            query="Summarize key findings 2",
+            user_id=user_id,
+            organization_id=org_id,
+            generation_status="completed",
+            created_at=base_time + timedelta(minutes=1),
+        )
+        exec_newest = await repo.create_report(
+            title="Executive Brief 3",
+            report_type="executive_summary",
+            query="Summarize key findings 3",
+            user_id=user_id,
+            organization_id=org_id,
+            generation_status="completed",
+            created_at=base_time + timedelta(minutes=2),
+        )
+        exec_failed = await repo.create_report(
+            title="Executive Brief Failed",
+            report_type="executive_summary",
+            query="Failed summary",
+            user_id=user_id,
+            organization_id=org_id,
+            generation_status="failed",
+            created_at=base_time + timedelta(minutes=3),
         )
         comp_report = await repo.create_report(
             title="Comprehensive Study",
@@ -159,18 +212,127 @@ async def test_list_reports_filters_rows_and_total_count_by_report_type(
             user_id=user_id,
             organization_id=org_id,
             generation_status="completed",
+            created_at=base_time + timedelta(minutes=4),
+        )
+        # Same org, different owner: catches dropped user_id predicate.
+        await repo.create_report(
+            title="Other Owner Executive Brief",
+            report_type="executive_summary",
+            query="Another owner's report",
+            user_id=other_user_id,
+            organization_id=org_id,
+            generation_status="completed",
+            created_at=base_time + timedelta(minutes=5),
+        )
+        # Same user_id, different org: catches dropped organization_id predicate.
+        await repo.create_report(
+            title="Other Tenant Executive Brief",
+            report_type="executive_summary",
+            query="Another tenant's report",
+            user_id=user_id,
+            organization_id=other_org_id,
+            generation_status="completed",
+            created_at=base_time + timedelta(minutes=6),
+        )
+
+        await format_repo.create_format(
+            exec_newest.id,
+            "json",
+            "application/json",
+            newest_json,
+            organization_id=org_id,
+            user_id=user_id,
+            file_extension=".json",
+        )
+        await format_repo.create_format(
+            exec_newest.id,
+            "pdf",
+            "application/pdf",
+            newest_pdf,
+            organization_id=org_id,
+            user_id=user_id,
+            file_extension=".pdf",
+            encoding="binary",
+        )
+        await format_repo.create_format(
+            exec_oldest.id,
+            "json",
+            "application/json",
+            oldest_json,
+            organization_id=org_id,
+            user_id=user_id,
+            file_extension=".json",
         )
         await session.commit()
 
-    response = await client.get(
-        "/api/v1/reports", params={"report_type": "executive_summary"}
+    page1 = await client.get(
+        "/api/v1/reports",
+        params={
+            "report_type": "executive_summary",
+            "status_filter": "completed",
+            "page": 1,
+            "page_size": 2,
+        },
     )
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["total_count"] == 1
-    assert body["has_more"] is False
-    assert [r["id"] for r in body["reports"]] == [str(exec_report.id)]
-    assert [r["report_type"] for r in body["reports"]] == ["executive_summary"]
+    assert page1.status_code == 200, page1.text
+    page1_body = page1.json()
+    assert page1_body["total_count"] == 3
+    assert page1_body["page"] == 1
+    assert page1_body["page_size"] == 2
+    assert page1_body["has_more"] is True
+    assert [r["id"] for r in page1_body["reports"]] == [
+        str(exec_newest.id),
+        str(exec_middle.id),
+    ]
+    assert [r["report_type"] for r in page1_body["reports"]] == [
+        "executive_summary",
+        "executive_summary",
+    ]
+    newest_item = page1_body["reports"][0]
+    assert newest_item["formats_generated"] == ["json", "pdf"]
+    assert newest_item["download_urls"] == {
+        "json": f"/api/v1/reports/{exec_newest.id}/download/json",
+        "pdf": f"/api/v1/reports/{exec_newest.id}/download/pdf",
+    }
+
+    json_download = await client.get(newest_item["download_urls"]["json"])
+    assert json_download.status_code == 200, json_download.text
+    assert json_download.content == newest_json
+
+    pdf_download = await client.get(newest_item["download_urls"]["pdf"])
+    assert pdf_download.status_code == 200, pdf_download.text
+    assert pdf_download.content == newest_pdf
+
+    page2 = await client.get(
+        "/api/v1/reports",
+        params={
+            "report_type": "executive_summary",
+            "status_filter": "completed",
+            "page": 2,
+            "page_size": 2,
+        },
+    )
+    assert page2.status_code == 200, page2.text
+    page2_body = page2.json()
+    assert page2_body["total_count"] == 3
+    assert page2_body["page"] == 2
+    assert page2_body["page_size"] == 2
+    assert page2_body["has_more"] is False
+    assert [r["id"] for r in page2_body["reports"]] == [str(exec_oldest.id)]
+    assert page2_body["reports"][0]["formats_generated"] == ["json"]
+    assert page2_body["reports"][0]["download_urls"] == {
+        "json": f"/api/v1/reports/{exec_oldest.id}/download/json",
+    }
+
+    failed_response = await client.get(
+        "/api/v1/reports",
+        params={"report_type": "executive_summary", "status_filter": "failed"},
+    )
+    assert failed_response.status_code == 200, failed_response.text
+    failed_body = failed_response.json()
+    assert failed_body["total_count"] == 1
+    assert failed_body["has_more"] is False
+    assert [r["id"] for r in failed_body["reports"]] == [str(exec_failed.id)]
 
     comp_response = await client.get(
         "/api/v1/reports", params={"report_type": "comprehensive"}
@@ -180,14 +342,112 @@ async def test_list_reports_filters_rows_and_total_count_by_report_type(
     assert comp_body["total_count"] == 1
     assert [r["id"] for r in comp_body["reports"]] == [str(comp_report.id)]
 
+    expected_caller_ids = {
+        str(exec_oldest.id),
+        str(exec_middle.id),
+        str(exec_newest.id),
+        str(exec_failed.id),
+        str(comp_report.id),
+    }
     all_response = await client.get("/api/v1/reports")
     assert all_response.status_code == 200, all_response.text
     all_body = all_response.json()
-    assert all_body["total_count"] == 2
-    assert {r["id"] for r in all_body["reports"]} == {
-        str(exec_report.id),
-        str(comp_report.id),
-    }
+    assert all_body["total_count"] == 5
+    assert {r["id"] for r in all_body["reports"]} == expected_caller_ids
+
+    empty_filter_response = await client.get(
+        "/api/v1/reports", params={"report_type": ""}
+    )
+    assert empty_filter_response.status_code == 200, empty_filter_response.text
+    empty_filter_body = empty_filter_response.json()
+    assert empty_filter_body["total_count"] == 5
+    assert {r["id"] for r in empty_filter_body["reports"]} == expected_caller_ids
+
+
+async def test_list_reports_projects_only_format_metadata_not_export_payloads(
+    pg_engine: AsyncEngine,
+    pg_reports_env: tuple[AsyncClient, async_sessionmaker[AsyncSession], UUID, UUID],
+) -> None:
+    client, factory, user_id, org_id = pg_reports_env
+
+    async with factory() as session:
+        repo = ReportRepository(session)
+        format_repo = ReportFormatRepository(session)
+        report = await repo.create_report(
+            title="Projection Check Report",
+            report_type="comprehensive",
+            query="Verify list query excludes export payloads",
+            user_id=user_id,
+            organization_id=org_id,
+            generation_status="completed",
+        )
+        await format_repo.create_format(
+            report.id,
+            "json",
+            "application/json",
+            b'{"body": "large-text-payload"}',
+            organization_id=org_id,
+            user_id=user_id,
+            file_extension=".json",
+        )
+        await format_repo.create_format(
+            report.id,
+            "pdf",
+            "application/pdf",
+            b"%PDF-1.4\nlarge-binary-payload",
+            organization_id=org_id,
+            user_id=user_id,
+            file_extension=".pdf",
+            encoding="binary",
+        )
+        await session.commit()
+
+    executed_sql: list[str] = []
+
+    def _capture_sql(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(pg_engine.sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        http_response = await client.get("/api/v1/reports")
+        assert http_response.status_code == 200, http_response.text
+        item = http_response.json()["reports"][0]
+        assert item["formats_generated"] == ["json", "pdf"]
+        assert item["download_urls"] == {
+            "json": f"/api/v1/reports/{report.id}/download/json",
+            "pdf": f"/api/v1/reports/{report.id}/download/pdf",
+        }
+
+        async with factory() as session:
+            reports = await ReportRepository(session).get_by_user_id(
+                user_id, organization_id=org_id
+            )
+            assert len(reports) == 1
+            loaded_formats = reports[0].formats
+            assert [fmt.format_type for fmt in loaded_formats] == ["json", "pdf"]
+            for fmt in loaded_formats:
+                unloaded = sa_inspect(fmt).unloaded
+                assert "format_type" not in unloaded
+                assert "content_text" in unloaded
+                assert "content_binary" in unloaded
+    finally:
+        event.remove(pg_engine.sync_engine, "before_cursor_execute", _capture_sql)
+
+    format_queries = [sql for sql in executed_sql if "FROM report_formats" in sql]
+    assert format_queries, (
+        f"Expected selectinload query on report_formats, saw: {executed_sql}"
+    )
+    for sql in format_queries:
+        assert "format_type" in sql
+        assert "content_text" not in sql
+        assert "content_binary" not in sql
 
 
 async def test_list_reports_unknown_report_type_returns_empty_list_not_500(

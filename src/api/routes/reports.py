@@ -132,10 +132,11 @@ class ReportResponse(BaseModel):
         cls, report: GeneratedReport, base_url: str = ""
     ) -> "ReportResponse":
         """Create response from database report."""
+        base = base_url.rstrip("/")
         download_urls = {}
         for format_obj in report.formats:
             download_urls[format_obj.format_type] = (
-                f"{base_url}/reports/{report.id}/download/{format_obj.format_type}"
+                f"{base}/api/v1/reports/{report.id}/download/{format_obj.format_type}"
             )
 
         return cls(

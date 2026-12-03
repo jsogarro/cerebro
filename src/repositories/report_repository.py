@@ -172,7 +172,13 @@ class ReportRepository(BaseRepository[GeneratedReport]):
                 organization_id=organization_id,
                 report_type=report_type,
             )
-            .options(selectinload(formats_attr))
+            .options(
+                selectinload(formats_attr).load_only(
+                    ReportFormat.id,
+                    ReportFormat.report_id,
+                    ReportFormat.format_type,
+                )
+            )
             .order_by(desc(GeneratedReport.created_at))
             .offset(offset)
         )

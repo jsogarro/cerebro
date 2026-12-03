@@ -130,11 +130,11 @@ class TestReportModels:
         assert len(response.download_urls) == 2
         assert (
             response.download_urls["html"]
-            == f"http://localhost:8000/reports/{report_id}/download/html"
+            == f"http://localhost:8000/api/v1/reports/{report_id}/download/html"
         )
         assert (
             response.download_urls["pdf"]
-            == f"http://localhost:8000/reports/{report_id}/download/pdf"
+            == f"http://localhost:8000/api/v1/reports/{report_id}/download/pdf"
         )
 
     def test_report_list_response(self):
