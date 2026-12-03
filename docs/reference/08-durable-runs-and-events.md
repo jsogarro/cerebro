@@ -231,9 +231,8 @@ These endpoints deliver progress updates for a research project. They are separa
 | Group | Values |
 |---|---|
 | Progress | `progress` |
-| Agent activity | `agent.started`, `agent.progress`, `agent.completed`, `agent.failed` |
-| Project lifecycle | `project.started`, `project.completed`, `project.failed`, `project.cancelled` |
-| Workflow | `workflow.phase.started`, `workflow.phase.completed` |
+| Agent activity | `agent.started`, `agent.completed`, `agent.failed` |
+| Project lifecycle | `project.completed`, `project.failed`, `project.cancelled` |
 | System | `error`, `warning`, `info` |
 | Connection | `connected`, `disconnected`, `heartbeat` |
 
