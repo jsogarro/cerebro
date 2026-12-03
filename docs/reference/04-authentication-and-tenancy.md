@@ -18,10 +18,10 @@ Callers authenticate with RS256-signed JWTs issued by the `/api/v1/auth` routes 
 | Repository tenant scoping | Active | repositories | `src/repositories/base.py` (`apply_organization_scope`), `src/repositories/tenant_scope.py` (`scope_to_organization`) |
 | Postgres row-level security policies | Active | `tenant_isolation_<table>` policies, created on Postgres only | `alembic/versions/` (see [Tenancy](#tenancy)) |
 | User data erasure | Active | `DELETE /api/v1/users/{user_id}/gdpr` | `src/api/routes/users.py` (`delete_user_gdpr`) |
-| Memory-tier purge during erasure | Not wired | `app.state.memory_system` | `src/api/routes/users.py` (`get_memory_system`) |
+| Memory-tier purge during erasure | Active | `DELETE /api/v1/users/{user_id}/gdpr` (`app.state.memory_system`) | `src/api/routes/users.py` (`delete_user_gdpr`, `get_memory_system`), `src/api/main.py` (`lifespan`) |
 | Superuser dependency | Active | `require_superuser()` on the `/admin` router | `src/middleware/auth_middleware.py`, `src/api/routes/admin_security.py` |
 | TOTP MFA | Active | `/api/v1/auth/mfa/*`, `POST /api/v1/auth/login` (`totp_code`) | `src/auth/mfa.py`, `src/api/auth/auth_router.py` |
-| Session lifetime and breach-check settings | Not wired | settings only | `src/core/config.py` (`Settings`) |
+| Token lifetime and breach-check settings | Active (no session-age or session-count setting) | `JWTService`, `get_password_service` | `src/auth/jwt_service.py`, `src/api/auth/auth_router.py`, `src/core/config.py` (`Settings`) |
 
 ## Request authentication
 
@@ -109,7 +109,7 @@ Every call to `JWTService.generate_token_pair` is in `register` (a new account h
 
 ## Roles and permissions
 
-`require_superuser()` in `src/middleware/auth_middleware.py` guards the `/admin` router in `src/api/routes/admin_security.py`; it returns `403` unless the user record has `is_superuser`. No other route checks roles or permissions.
+Four live role, permission and superuser checks enforce access: `require_superuser()` in `src/middleware/auth_middleware.py` guards the `/admin` router in `src/api/routes/admin_security.py` (returning `403` unless the user record has `is_superuser`); `delete_user_gdpr` in `src/api/routes/users.py` returns `403` unless the caller is the target user or has `is_superuser`; `TokenPayload.has_role("admin")` in `src/api/auth/tokens_router.py` allows an organization admin to revoke another member's personal access token (the `admin` role is granted to superusers at login and via `user_claims` in `src/auth/pat_service.py`); and `TokenPayload.has_permission(METRICS_PERMISSION)` (`"metrics:read"`) in `src/middleware/auth_middleware.py` guards `/metrics` (returning `403` when absent).
 
 Tokens carry `roles` and `permissions` lists (see [Auth endpoints](#auth-endpoints) for what login and register put in them). Most routes require authentication only. The checks that read the user record are:
 
@@ -158,7 +158,7 @@ The `oauth_accounts` table (migration `5bf6a31d1957`) and its `OAuthAccount` mod
 
 ## Source map
 
-- `src/middleware/auth_middleware.py`: `PUBLIC_ROUTE_ALLOWLIST`, `AuthMiddleware`, `get_jwt_service`, `get_current_token`, `get_current_user`, `get_current_active_user` and the unused role, permission and superuser dependencies.
+- `src/middleware/auth_middleware.py`: `PUBLIC_ROUTE_ALLOWLIST`, `AuthMiddleware`, `get_jwt_service`, `get_current_token`, `get_current_user`, `get_current_active_user`, `require_superuser`.
 - `src/middleware/tenant_context.py`: `TenantContext`, `get_tenant_context`, `get_tenant_identity`, `require_organization_id`, `set_postgres_tenant_context`.
 - `src/api/auth/auth_router.py`: `/api/v1/auth` routes, `provisioned_organization_id`, `get_login_throttle`.
 - `src/auth/jwt_service.py`: token issue, validation, refresh, revocation, key loading.

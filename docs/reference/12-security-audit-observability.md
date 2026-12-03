@@ -64,7 +64,7 @@ After buffering an event, `AuditLogger` checks alert conditions and writes a `se
 
 - `SYSTEM_BREACH`, `DATA_EXFILTRATION`, `SQL_INJECTION_ATTEMPT`, `XSS_ATTEMPT` and `UNAUTHORIZED_ACCESS` events always create a `CRITICAL` alert.
 - `LOGIN_FAILED` events that carry a user id create a `HIGH` alert at 5 failures in 15 minutes (threshold key `failed_login_attempts`).
-- `RATE_LIMIT_EXCEEDED` events create a `MEDIUM` alert at 10 events in 5 minutes (threshold key `rate_limit_exceeded`), counted per user id or client address.
+- `RATE_LIMIT_EXCEEDED` events trigger a `MEDIUM` alert check at 1 sampled event (threshold key `rate_limit_exceeded`, default `1`; rejections are sampled per caller per window, and when configured above `1`, recent events are counted in a 5-minute window per user id or client address). Crossing any alert threshold does not guarantee a new `security_alerts` row: repeat alerts for the same `(alert_type, user_id, ip_address)` are suppressed for 900 seconds in process memory (`_ALERT_SUPPRESSION`).
 
 The other keys in the default threshold map (`suspicious_activity`, `unauthorized_access`, `data_exfiltration`, `sql_injection_attempt`, `xss_attempt`) are never read. `AlertType` has 26 members, `AlertSeverity` has `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` and `AlertStatus` has `NEW`, `ACKNOWLEDGED`, `INVESTIGATING`, `RESOLVED`, `FALSE_POSITIVE`, `ESCALATED`.
 

@@ -74,7 +74,7 @@ Services in `docker-compose.yml` and their host ports:
 | `postgres` | `${POSTGRES_HOST_PORT:-5432}` | `postgres:16-alpine`, database `research_db`, user `research` |
 | `redis` | `${REDIS_HOST_PORT:-6379}` | `redis:7-alpine` with append-only persistence |
 | `web` | `${WEB_HOST_PORT:-3000}` | Static build of `cerebro/web`, served by an unprivileged nginx on container port 8080. It has no `/api` proxy. |
-| `nginx` | `${NGINX_HTTP_HOST_PORT:-80}` and `${NGINX_HTTPS_HOST_PORT:-443}` | Reverse proxy from `docker/nginx/nginx.conf`: `/api/` and `/ws` go to `api:8000`; `/health` is answered by nginx itself and never reaches the API; `/docs` is served from nginx's own static root and returns 404 (FastAPI's `/docs` is not reachable through the proxy); everything else goes to `web:8080` |
+| `nginx` | `${NGINX_HTTP_HOST_PORT:-80}` and `${NGINX_HTTPS_HOST_PORT:-443}` | Reverse proxy from `docker/nginx/nginx.conf`: `/api/`, `/ws`, `/health` and `/ready` go to `api:8000`; `/docs` is served from nginx's own static root and returns 404 (FastAPI's `/docs` is not reachable through the proxy); everything else goes to `web:8080` |
 | `pgadmin` | 5050 | Profile `dev-tools` |
 | `redis-commander` | 8081 | Profile `dev-tools` |
 
@@ -126,7 +126,7 @@ A local user always gets one: `register` creates the user with a fresh `uuid4()`
 
 ## Execution authority
 
-A fresh install has no route, CLI command or script that creates an execution authority. Until a deployment supplies one, query routes return `422` with `EXECUTION_AUTHORITY_REQUIRED` for a request without an `authority_reference` and `EXECUTION_AUTHORITY_UNAVAILABLE` for a reference that no stored authority matches, and `POST /api/v1/research/projects` creates a project that stays `pending`. The model-backed requests in this guide, including the query in the [README](../README.md#submit-a-routed-query), therefore cannot run end to end on a fresh install. [Research execution](reference/05-research-execution.md#execution-authority) describes the mechanism: stored snapshot rows are loaded at startup, or a resolver is placed on `app.state`. A plan-backed route must also name the `deepseek`, `llama` or `openrouter` provider, because the `gemini` provider rejects every request ([LLM providers](reference/10-llm-providers.md)).
+Register an execution authority directly against the database with `research-cli authority register --file <path> --organization-id <uuid>` (add `--template` for a reusable template). Until an authority is registered for the caller's organization, requests that require an `authority_reference` return `422` with `EXECUTION_AUTHORITY_REQUIRED` when absent, and an unknown or cross-tenant reference returns `EXECUTION_AUTHORITY_UNAVAILABLE` with `404` on `/api/v1/query/*` and project launch routes (`launch_errors.py`) or `422` on `/api/v1/agents/*` routes (`agent_api.py`). [Research execution](reference/05-research-execution.md#execution-authority) describes how `PersistedExecutionAuthorityResolver` resolves stored authorities from `agent_execution_authorities` (or how a test resolver can be placed on `app.state`). Plan-backed routes can target any provider registered on `ModelRouter` (`deepseek`, `llama`, `openrouter` or `gemini`; see [LLM providers](reference/10-llm-providers.md)).
 
 ## Use the CLI
 
@@ -247,7 +247,6 @@ src/
   prompts/          Prompt manager, versioning, YAML prompt templates
   qa/               MAST labels and legacy annotation helpers
   repositories/     Database repositories
-  research_platform/ Entry point named by the research-platform script
   security/         Audit logger and middleware, security headers, content sanitizer, login throttle
   services/         Gemini service, report generation, exporters
   templates/        Jinja report templates

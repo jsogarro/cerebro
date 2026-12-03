@@ -51,7 +51,7 @@ The `content` supervisor executes `content_planning` during `plan_content` via t
 
 ### Agent types exposed by the direct API
 
-`AgentType` (`src/models/agent_api_models.py`) has ten values: `literature-review`, `citation`, `methodology`, `comparative-analysis`, `synthesis`, `financial-analysis`, `valuation`, `risk-assessment`, `financial-calculator` and `verification`. `API_AGENT_KEYS` maps each to the underscore key above. Seven workers have no `AgentType` and are reachable only through supervisors: `content_planning`, `drafting`, `editing`, `optimization`, `data_analysis`, `statistical_modeling` and `insight_synthesis`.
+`AgentType` (`src/models/agent_api_models.py`) has ten values: `literature-review`, `citation`, `methodology`, `comparative-analysis`, `synthesis`, `financial-analysis`, `valuation`, `risk-assessment`, `financial-calculator` and `verification`. `API_AGENT_KEYS` maps each to the underscore key above. Seven workers have no `AgentType` and are reachable through supervisors and execution-plan runs (`MASRSupervisorBridge._execute_plan_worker`), not the direct agent API: `content_planning`, `drafting`, `editing`, `optimization`, `data_analysis`, `statistical_modeling` and `insight_synthesis`.
 
 ## Worker base
 
@@ -87,7 +87,7 @@ The data classes are in `src/agents/models.py` and are frozen dataclasses:
 - **Finance workers.** `FinancialAnalysisAgent` calls `finance_math.financial_ratios` when `parameters.values` is a non-empty dict, and `ValuationAgent` calls `finance_math.dcf_gordon_growth` when `parameters` holds `fcf_next`, `growth_rate` and `discount_rate`; the exact values are appended to the prompt and returned in `output["computed"]`. `RiskAssessmentAgent` is prompt-only. None retrieves market data.
 - **`FinancialCalculatorAgent`.** It does not call a model. It reads `parameters.operation` and runs `finance_math.calculate`; confidence is 1.0. Operations are listed in `finance_math.AVAILABLE_OPERATIONS`.
 - **`VerificationAgent`.** It reviews `input_data["content"]` (or `previous_result`, `background` or the query) and answers with `VERDICT: PASS` or `REVISE` and an `ISSUES` list.
-- **Content and analytics workers** build one prompt each (`ContentPlanningAgent`, `DraftingAgent`, `EditingAgent`, `OptimizationAgent`, `DataAnalysisAgent`, `StatisticalModelingAgent`, `InsightSynthesisAgent`) and read prior-stage text from `input_data["previous_result"]` or `input_data["background"]`. On the supervisor path nothing sets `previous_result`, and `CommunicationProtocol._send_message_to_agent` does not copy a message's `background` into `input_data`, so the editing and optimization workers do not receive the prior stage's output there.
+- **Content and analytics workers** build one prompt each (`ContentPlanningAgent`, `DraftingAgent`, `EditingAgent`, `OptimizationAgent`, `DataAnalysisAgent`, `StatisticalModelingAgent`, `InsightSynthesisAgent`). `DraftingAgent`, `EditingAgent`, `OptimizationAgent`, `StatisticalModelingAgent` and `InsightSynthesisAgent` inline prior-stage text from `input_data["previous_result"]` or `input_data["background"]` in `_build_prompt`; `ContentPlanningAgent` and `DataAnalysisAgent` do not. `CommunicationProtocol._send_message_to_agent` copies the message's `background` into `input_data["background"]`, and `LLMWorkerAgentBase.execute` appends `background` as a `Background context:` block to any worker prompt that has not already inlined it, so on the supervisor path all downstream content and analytics workers receive the prior stage's output.
 
 ### Input keys read by each worker
 
@@ -101,7 +101,7 @@ The data classes are in `src/agents/models.py` and are frozen dataclasses:
 | `financial_calculator` | `parameters.operation` (required) |
 | all other `LLMWorkerAgentBase` workers | `query` (required), `previous_result`, `background`, `parameters` (finance), `content` (verification) |
 
-Supervisors send each worker a TalkHier message; `CommunicationProtocol._send_message_to_agent` builds the task input from it: `query`, `research_question` and `text` all carry the message text, and the message's `intermediate_outputs` and `context` are merged on top. The direct agent API builds `input_data` itself (see [Direct agent API](#direct-agent-api)).
+Supervisors send each worker a TalkHier message; `CommunicationProtocol._send_message_to_agent` builds the task input from it: `query`, `research_question` and `text` all carry the message text, `background` copies `msg_content.background`, and the message's `intermediate_outputs` and `context` are merged on top. The direct agent API builds `input_data` itself (see [Direct agent API](#direct-agent-api)).
 
 ## Supervisors
 
@@ -114,7 +114,7 @@ Supervisors send each worker a TalkHier message; `CommunicationProtocol._send_me
 | `finance` | `analyze_financials`, `coordinate_valuation`, `coordinate_risk`, `evaluate_quality` |
 | `research` | `plan_research`, `coordinate_literature`, `validate_sources`, `coordinate_methodology`, `coordinate_analysis`, `coordinate_synthesis`, `coordinate_citation`, `draft_paper`, `graduate_review`, then `revise_paper` (looping back to `graduate_review`) or `evaluate_consensus` |
 
-The research graph accepts the paper when the graduate review `overall_score` is at least 9.0 or the revision count reaches `max_paper_revisions` (default 2). After `evaluate_consensus` the graph has a `continue` edge back to `coordinate_literature`, taken only when consensus is below the threshold and `refinement_round` is below 1. The state starts at 1 and `evaluate_consensus` increments it, so the edge is not taken and the graph ends.
+The research graph accepts the paper when the graduate review `overall_score` is at least 9.0 or the revision count reaches `max_paper_revisions` (default 2). After `evaluate_consensus` the graph has a `continue` edge back to `coordinate_literature`, taken while `consensus_score` is below `quality_threshold` and `refinement_round <= max_refinement_rounds` (default `2`, allowing up to `max_refinement_rounds` total passes).
 
 `SupervisorFactory` (`supervisor_factory.py`) registers the four built-in `SupervisorSpecification` entries, resolving each class from the component registry. `register_supervisor` rejects a replacement for a built-in type. It also provides capability matching and a health monitor.
 
@@ -164,7 +164,7 @@ The router in `src/api/routes/supervisor_api.py` is mounted at `/api/v1/supervis
 
 | Route | Behaviour |
 |---|---|
-| `POST /{supervisor_type}/execute` | `SupervisorCoordinationService.execute_supervisor_task` assigns workers from a static catalogue, runs the supervisor through `RealSupervisorExecutor` and the MASR bridge and returns `SupervisorExecuteResponse`. `service` and `general` fall back to the `research` supervisor class. Sends a `task_completed` event to the caller's organization's WebSocket clients |
+| `POST /{supervisor_type}/execute` | `SupervisorCoordinationService.execute_supervisor_task` assigns workers from a static catalogue, runs the supervisor through `RealSupervisorExecutor` and the MASR bridge and returns `SupervisorExecuteResponse`. `service` and `general` fall back to the `research` supervisor class. Sends a `task_completed` event to the caller's organization's WebSocket clients. In `SupervisorExecuteResponse`, `refinement_rounds` is an estimate derived from the quality score (`1` unless `supervision_strategy` is `iterative`), not a count of rounds run |
 | `GET /`, `GET /{supervisor_type}`, `GET /{supervisor_type}/workers` | Static catalogue entries from `SupervisorRegistry` |
 | `POST /{supervisor_type}/coordinate` | Builds a coordination plan and executes it |
 | `POST /multi/orchestrate` | Runs each listed supervisor in sequence and synthesizes the results when `synthesis_required` is set |
@@ -196,13 +196,13 @@ The router in `src/api/routes/talkhier_api.py` is mounted at `/api/v1/talkhier` 
 | `GET /health` | Active-session count for the caller |
 | `WS /sessions/{session_id}/live`, `WS /interactive`, `WS /coordination` | Live updates |
 
-`TalkHierSessionRequest` carries its own thresholds: `quality_threshold` (default 0.85), `consensus_threshold` (default 0.8, range 0.5 to 1.0), `max_rounds` (default 3, range 1 to 10) and `timeout_seconds` (default 300). The `TALKHIER_*` settings in `src/core/config.py` are exposed through `get_ai_brain_config` and are not read by the session service or the supervisors.
+`TalkHierSessionRequest` carries its own thresholds: `quality_threshold` (default 0.85), `consensus_threshold` (default 0.8, range 0.5 to 1.0), `max_rounds` (default 3, range 1 to 10) and `timeout_seconds` (default 300).
 
 ## Constraint pinning
 
 > **Off by default.** With `ENABLE_CONSTRAINT_PINNING=true`, `BaseSupervisor.execute` extracts routing, QA, format and security constraints from the original query into a request-local `ConstraintRegistry` and logs the count and extraction time. `CONSTRAINT_TYPES` (a JSON array or comma-separated list of `routing`, `qa`, `format` and `security`; default all four) selects the types, and an unknown value stops startup.
 
-When `total_extracted > 0`, `BaseSupervisor.execute` binds that request-local `ConstraintRegistry` in `_ACTIVE_CONSTRAINT_REGISTRY` (`ContextVar`) for the duration of `_execute_supervision_workflow` (resetting it in `finally`) and records `pinned_constraints_count` in `state.supervision_metadata`. `BaseSupervisor.send_message_to_worker` reads `_ACTIVE_CONSTRAINT_REGISTRY` and calls `active_registry.inject(talkhier_content.content)` so extracted constraints are injected into outgoing worker messages.
+When `total_extracted > 0`, `BaseSupervisor.execute` binds that request-local `ConstraintRegistry` in `_ACTIVE_CONSTRAINT_REGISTRY` (`ContextVar`) for the duration of `_execute_supervision_workflow` (resetting it in `finally`) and records `pinned_constraints_count` in `state.supervision_metadata`. `BaseSupervisor.send_talkhier_message` reads `_ACTIVE_CONSTRAINT_REGISTRY` and calls `active_registry.inject(talkhier_content.content)` so extracted constraints are injected into outgoing worker messages.
 
 ## Adding a domain
 

@@ -20,14 +20,14 @@ Each reference page marks features as Active, Off by default or Not wired; the
 | Area | Current state |
 | --- | --- |
 | Multi-agent execution | Plan-based. MASR (the Multi-Agent System Router) proposes a routing, a stored execution authority binds it and workers run per the compiled plan ([research execution](docs/reference/05-research-execution.md)) |
-| Verification | The verification gate runs in supervisor execution (the supervisor API and the TalkHier and coordination services; TalkHier is the structured, multi-round message protocol supervisors use to talk to their workers), not on the query path ([agents and supervisors](docs/reference/07-agents-and-supervisors.md)) |
-| Multi-domain queries | Execution accepts single-domain plans only; a multi-domain query is rejected before any work starts |
-| Provider routing | `GeminiService` is the default client for calls outside a compiled plan. A plan-backed route must name the `deepseek`, `llama` or `openrouter` provider, because the `gemini` provider rejects every request. The multi-provider OpenRouter route is off by default ([LLM providers](docs/reference/10-llm-providers.md)) |
+| Verification | The verification gate runs in supervisor execution (the supervisor API and the TalkHier and coordination services; TalkHier is the structured, multi-round message protocol supervisors use to talk to their workers), and on the query path for a compiled plan whose `evaluator_requirements` declares `verification_loop`; the shipped production catalogue has no such entry ([research execution](docs/reference/05-research-execution.md), [agents and supervisors](docs/reference/07-agents-and-supervisors.md)) |
+| Multi-domain queries | Plan execution runs multi-domain `HIERARCHICAL` and `PARALLEL` topologies (while `DEBATE` is single-domain only) when a compiled plan declares them; the shipped production catalogue contains only the single-domain `research.single-worker` entry ([research execution](docs/reference/05-research-execution.md)) |
+| Provider routing | `GeminiService` is the default client for calls outside a compiled plan. Plan-backed routes dispatch through `ModelRouter` to the provider named by the plan (`deepseek`, `llama`, `openrouter` or `gemini`). The multi-provider OpenRouter route is off by default ([LLM providers](docs/reference/10-llm-providers.md)) |
 | API and CLI | Mounted under `/api/v1`; every route except an explicit public allowlist requires a bearer token ([HTTP API](docs/reference/03-http-api.md)) |
-| Evidence model | Claim-support records are written for each final report, each recorded as unsupported with reason `not_attempted`; search evidence and source snapshots are recorded when the MCP tool path, on by default, returns results ([tool boundary and evidence](docs/reference/09-tool-boundary-and-evidence.md)) |
+| Evidence model | Claim-support records are written per material claim of a final report (questions and short fragments are excluded, so a report can have none), initially recorded as unsupported with reason `not_attempted`; configuring `CLAIM_SUPPORT_FIXTURE_MANIFEST` and its SHA-256 (with `EVALUATION_DISPATCH_ENABLED` at its default `true`) causes `ClaimSupportEvaluationService` to append a second containment pass. Search evidence and source snapshots are recorded when the MCP tool path, on by default, returns records that carry both text and a source URI ([tool boundary and evidence](docs/reference/09-tool-boundary-and-evidence.md)) |
 | Durable runs | Each execution is a database run with an append-only event log, replayable over SSE and WebSocket ([durable runs and events](docs/reference/08-durable-runs-and-events.md)) |
-| Fixture-backed execution | `DirectExecutionService.start_research_execution` accepts a fixture mode, but no route or client passes it |
-| Visual workbench | The research projects page calls mounted routes. The agents page lists agents from a mounted route, but its logs route is not mounted. The workflow, run and memory pages call routes the API does not mount. The dashboard, QA, cost and benchmark pages show fixed values and the settings page has no handlers; none of them calls the API ([CLI and web clients](docs/reference/13-cli-and-web-clients.md)) |
+| Fixture-backed execution | `DirectExecutionService.start_research_execution` exposes a fixture-mode test seam with no HTTP entry point (`WorkflowLaunchService` rejects `fixture_mode` and `fixture_result` in launch-request inputs, while its internal Python API can forward `fixture_result`). The self-contained fixture workbench script is `scripts/run_fixture_workbench.sh` (it unsets provider keys, though registration still checks the password-breach service by default because `CHECK_PASSWORD_BREACHES` defaults to `true`; [research execution](docs/reference/05-research-execution.md#fixture-mode)) |
+| Visual workbench | The workflow, run, run-detail, research projects, agents, memory and cost pages call mounted routes; the agents page has no logs panel. The dashboard, QA and benchmark pages show a not-available notice and the settings page has a switch with no handler; none of those four calls the API ([CLI and web clients](docs/reference/13-cli-and-web-clients.md)) |
 
 ## Why Cerebro
 
@@ -179,16 +179,21 @@ curl -X POST "http://localhost:8000/api/v1/query/research" \
   }'
 ```
 
-The token needs an organization claim, and `authority_reference` must name an
-execution authority stored for that organization. A fresh install has no route,
-CLI command or script that creates an execution authority, so until a
-deployment supplies one this request returns `EXECUTION_AUTHORITY_REQUIRED` or
-`EXECUTION_AUTHORITY_UNAVAILABLE` ([research
-execution](docs/reference/05-research-execution.md#execution-authority)). The
+The token needs an organization claim. When `authority_reference` is omitted,
+`POST /api/v1/query/research` launches from the workflow catalogue and requires
+an `Idempotency-Key` header (omitting the header returns `400`
+`IDEMPOTENCY_KEY_REQUIRED`). When `authority_reference` is supplied as shown
+above, it must name an execution authority stored for that organization:
+register one directly against the database with
+`research-cli authority register --file <path> --organization-id <uuid>`; an
+unknown or cross-tenant reference returns `404` `EXECUTION_AUTHORITY_UNAVAILABLE`
+([research execution](docs/reference/05-research-execution.md#execution-authority)).
+The
 [development setup guide](docs/development-setup-guide.md#get-an-access-token)
-covers obtaining a token. With an authority in place, the endpoint starts
-execution asynchronously and returns execution metadata; several response
-fields are fixed or `null` on this path and are listed in the same page.
+covers obtaining a token. On a new admission, the endpoint starts execution
+asynchronously and returns execution metadata (a matching retry returns the
+existing execution handle without scheduling new work); several response fields
+are fixed or `null` on this path and are listed in the same page.
 
 ## Architecture
 

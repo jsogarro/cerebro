@@ -52,7 +52,7 @@ Every tool call made by an agent goes through one mediator, `ToolBoundary`, whic
 
 **Deadline and cancellation.** The handler runs as a task raced against the deadline and the cancellation token. External cancellation of the calling coroutine abandons the handler task and records `cancelled` in a shielded write before re-raising.
 
-**Prompt identity.** A prompt reaches `invoke` only as a `RenderedPrompt`, which verifies on construction that its digests match its template source and text. `PromptIdentityVerifier` then compares the template digest with the run's pinned digest, or with a `PromptRegistry` entry when no pin exists, and refuses when neither can answer. A boundary with no verifier configured refuses any call that supplies a prompt. The boundaries the application builds (`build_tool_boundary`) configure no verifier, and neither `ToolRegistry.execute` nor `MCPIntegration` supplies a prompt (`SourceAcquisitionService.acquire`, which no code calls, forwards one). The configuration snapshot's `PinnedVersions` carry no component pins, so a prompt pin is never present at run time.
+**Prompt identity.** A prompt reaches `invoke` only as a `RenderedPrompt`, which verifies on construction that its digests match its template source and text. `PromptIdentityVerifier` then compares the template digest with the run's pinned digest, or with a `PromptRegistry` entry when no pin exists, and refuses when neither can answer. A boundary with no verifier configured refuses any call that supplies a prompt. At run admission, `_persist_config_snapshot` collects tracked worker prompt pins via `collect_worker_prompt_pins` and stores them in `PinnedVersions.components` and `configuration["prompt_pins"]`. However, the boundaries the application builds (`build_tool_boundary`) still construct no `PromptIdentityVerifier`, and neither `ToolRegistry.execute` nor `MCPIntegration` supplies a prompt (`SourceAcquisitionService.acquire`, which no code calls, forwards one).
 
 > **Not wired.** `PromptIdentityVerifier`, `PromptRegistry` and `PromptRenderer` have no construction site outside `src/core/tools/`, so no production tool call records a prompt binding.
 
@@ -206,6 +206,6 @@ Execution tool (PAT scope `mcp:start`):
 - `src/agents/integrations/mcp_integration.py`, `mcp_tool_specs.py`: mediated MCP operations
 - `src/ai_brain/integration/masr_supervisor_bridge.py`: MCP path wiring
 - `src/core/acquisition/`: snapshots, sources, SSRF-hardened `source.fetch`, PDF extraction, search evidence, resolution
-- `src/core/claims/`: materiality, resolution, recording, unused citation validators
+- `src/core/claims/`: materiality, resolution, recording, citation validators
 - `src/mcp/`: research tools and academic search filters
 - `src/repositories/capability_repository.py`, `tool_invocation_repository.py`, `artifact_repository.py`, `evidence_repository.py`, `claim_support_repository.py`: persistence
