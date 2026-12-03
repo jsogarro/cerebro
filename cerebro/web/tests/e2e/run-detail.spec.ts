@@ -199,6 +199,308 @@ async function installDualUploadRevalidationRoutes(
   return { getCounts: () => ({ evidence, excerpts: { ...excerpts } }) };
 }
 
+type PlaywrightPage = Parameters<typeof installRunDetailContractApi>[0];
+type PlaywrightRoute = Parameters<Parameters<PlaywrightPage['route']>[1]>[0];
+
+async function installRunApiRouter(
+  page: PlaywrightPage,
+  config: {
+    runId: string;
+    objective: string;
+    onEvidence: (route: PlaywrightRoute) => Promise<void>;
+    onExcerpt?: (route: PlaywrightRoute, evidenceId: string) => Promise<void>;
+  },
+): Promise<void> {
+  const staticResponses = buildUploadRunStaticResponses(config.runId, config.objective);
+  await page.route('**/api/v1/runs**', async (route) => {
+    const path = new URL(route.request().url()).pathname.replace('/api/v1', '');
+    if (path in staticResponses) {
+      await fulfillJson(route, staticResponses[path]);
+      return;
+    }
+    if (path === `/runs/${config.runId}/evidence`) {
+      await config.onEvidence(route);
+      return;
+    }
+    const evidenceId = /^\/runs\/[^/]+\/evidence\/([^/]+)\/excerpt$/.exec(path)?.[1];
+    if (evidenceId !== undefined && config.onExcerpt !== undefined) {
+      await config.onExcerpt(route, evidenceId);
+      return;
+    }
+    await route.fulfill({ status: 404, body: '{}' });
+  });
+}
+
+function buildSearchBlockerItem(id: string, index: number, shaChar: string): Record<string, unknown> {
+  return {
+    evidence_id: id,
+    source_type: 'search_result',
+    source_uri: `https://example.org/blocker/${id}`,
+    locator: 'char:0-20',
+    content_sha256: `${String(index + 10).padStart(2, '0')}${shaChar.repeat(62)}`,
+    trust: 'external',
+    acquired_at: '2026-12-01T10:00:11Z',
+    source_status: 'available',
+  };
+}
+
+async function installStaggeredUploadRoutes(
+  page: PlaywrightPage,
+  config: {
+    runId: string;
+    objective: string;
+    early: DualUploadItemConfig;
+    late: DualUploadItemConfig;
+    staggerOnWaves: readonly number[];
+  },
+): Promise<{
+  waitForEarlyWave: (wave: number) => Promise<void>;
+  releaseEarlyWave: (wave: number) => void;
+  getCounts: () => { evidence: number; excerpts: Record<string, number> };
+}> {
+  const blockerIds = ['ev-stagger-b1', 'ev-stagger-b2', 'ev-stagger-b3'];
+  const staggerWaves = new Set(config.staggerOnWaves);
+  let evidence = 0;
+  const excerpts: Record<string, number> = {
+    [config.early.evidenceId]: 0,
+    [config.late.evidenceId]: 0,
+  };
+  const waveGates = new Map<number, Map<string, () => void>>();
+  const ensureWave = (wave: number) => {
+    let map = waveGates.get(wave);
+    if (map === undefined) {
+      map = new Map<string, () => void>();
+      waveGates.set(wave, map);
+    }
+    return map;
+  };
+  const holdForWave = async (wave: number, id: string) => {
+    const gate = createDeferred();
+    ensureWave(wave).set(id, gate.resolve);
+    await gate.promise;
+  };
+  const fulfillUploadItem = async (
+    route: PlaywrightRoute,
+    upload: DualUploadItemConfig,
+    count: number,
+  ) => {
+    const excerpt = upload.getExcerpt ? await upload.getExcerpt(count) : null;
+    await fulfillJson(route, {
+      evidence_id: upload.evidenceId,
+      run_id: config.runId,
+      locator: upload.locator,
+      content_sha256: upload.contentSha256,
+      availability: excerpt === null ? 'unavailable' : 'available',
+      excerpt,
+    });
+  };
+
+  await installRunApiRouter(page, {
+    runId: config.runId,
+    objective: config.objective,
+    onEvidence: async (route) => {
+      evidence += 1;
+      await fulfillJson(route, {
+        run_id: config.runId,
+        items: [
+          {
+            evidence_id: config.early.evidenceId,
+            source_type: 'uploaded_document',
+            source_uri: config.early.sourceUri,
+            locator: config.early.locator,
+            content_sha256: config.early.contentSha256,
+            trust: 'user_supplied',
+            acquired_at: '2026-12-01T10:00:10Z',
+            source_status: config.early.getSourceStatus?.(evidence) ?? 'available',
+          },
+          ...blockerIds.map((id, idx) => buildSearchBlockerItem(id, idx, 'b')),
+          {
+            evidence_id: config.late.evidenceId,
+            source_type: 'uploaded_document',
+            source_uri: config.late.sourceUri,
+            locator: config.late.locator,
+            content_sha256: config.late.contentSha256,
+            trust: 'user_supplied',
+            acquired_at: '2026-12-01T10:00:15Z',
+            source_status: config.late.getSourceStatus?.(evidence) ?? 'available',
+          },
+        ],
+        next_cursor: null,
+        has_more: false,
+      });
+    },
+    onExcerpt: async (route, evidenceId) => {
+      const count = (excerpts[evidenceId] ?? 0) + 1;
+      excerpts[evidenceId] = count;
+      if (evidenceId === config.early.evidenceId) {
+        if (staggerWaves.has(count)) await holdForWave(count, evidenceId);
+        await fulfillUploadItem(route, config.early, count);
+        return;
+      }
+      if (blockerIds.includes(evidenceId)) {
+        if (staggerWaves.has(count)) await holdForWave(count, evidenceId);
+        await fulfillJson(route, {
+          evidence_id: evidenceId,
+          run_id: config.runId,
+          locator: 'char:0-20',
+          content_sha256: 'b'.repeat(64),
+          availability: 'unavailable',
+          excerpt: null,
+        });
+        return;
+      }
+      if (evidenceId === config.late.evidenceId) {
+        await fulfillUploadItem(route, config.late, count);
+        return;
+      }
+      await route.fulfill({ status: 404, body: '{}' });
+    },
+  });
+
+  return {
+    waitForEarlyWave: async (wave: number) => {
+      await expect.poll(() => ensureWave(wave).size).toBe(4);
+    },
+    releaseEarlyWave: (wave: number) => {
+      for (const resolve of ensureWave(wave).values()) resolve();
+    },
+    getCounts: () => ({ evidence, excerpts: { ...excerpts } }),
+  };
+}
+
+async function installWaveBackedUploadRoutes(
+  page: PlaywrightPage,
+  config: {
+    runId: string;
+    objective: string;
+    first: DualUploadItemConfig;
+    second: DualUploadItemConfig;
+    waveCount: number;
+  },
+): Promise<{
+  advanceWaves: (startWave: number, count: number, stepMs?: number) => Promise<void>;
+  getCounts: () => { evidence: number; excerpts: Record<string, number> };
+}> {
+  const waves = Array.from({ length: config.waveCount }, (unusedWave, waveIdx) => {
+    void unusedWave;
+    return Array.from({ length: 4 }, (unusedSlot, slotIdx) => {
+      void unusedSlot;
+      return `ev-wave-${waveIdx + 1}-s${slotIdx + 1}`;
+    });
+  });
+  const allBlockerIds = waves.flat();
+  let evidence = 0;
+  const excerpts: Record<string, number> = {
+    [config.first.evidenceId]: 0,
+    [config.second.evidenceId]: 0,
+  };
+  const wave2Gates = new Map<string, () => void>();
+  const uploadById = new Map<string, DualUploadItemConfig>([
+    [config.first.evidenceId, config.first],
+    [config.second.evidenceId, config.second],
+  ]);
+
+  const fulfillUpload = async (
+    route: PlaywrightRoute,
+    upload: DualUploadItemConfig,
+    count: number,
+  ) => {
+    if (upload.getExcerptResponse) {
+      const response = await upload.getExcerptResponse(count);
+      await route.fulfill({
+        status: response.status,
+        contentType: 'application/json',
+        body: JSON.stringify(response.body),
+      });
+      return;
+    }
+    const excerpt = upload.getExcerpt ? await upload.getExcerpt(count) : null;
+    await fulfillJson(route, {
+      evidence_id: upload.evidenceId,
+      run_id: config.runId,
+      locator: upload.locator,
+      content_sha256: upload.contentSha256,
+      availability: excerpt === null ? 'unavailable' : 'available',
+      excerpt,
+    });
+  };
+
+  await installRunApiRouter(page, {
+    runId: config.runId,
+    objective: config.objective,
+    onEvidence: async (route) => {
+      evidence += 1;
+      await fulfillJson(route, {
+        run_id: config.runId,
+        items: [
+          {
+            evidence_id: config.first.evidenceId,
+            source_type: 'uploaded_document',
+            source_uri: config.first.sourceUri,
+            locator: config.first.locator,
+            content_sha256: config.first.contentSha256,
+            trust: 'user_supplied',
+            acquired_at: '2026-12-01T10:00:10Z',
+            source_status: config.first.getSourceStatus?.(evidence) ?? 'available',
+          },
+          ...allBlockerIds.map((id, idx) => buildSearchBlockerItem(id, idx, 'c')),
+          {
+            evidence_id: config.second.evidenceId,
+            source_type: 'uploaded_document',
+            source_uri: config.second.sourceUri,
+            locator: config.second.locator,
+            content_sha256: config.second.contentSha256,
+            trust: 'user_supplied',
+            acquired_at: '2026-12-01T10:00:15Z',
+            source_status: config.second.getSourceStatus?.(evidence) ?? 'available',
+          },
+        ],
+        next_cursor: null,
+        has_more: false,
+      });
+    },
+    onExcerpt: async (route, evidenceId) => {
+      const count = (excerpts[evidenceId] ?? 0) + 1;
+      excerpts[evidenceId] = count;
+      const upload = uploadById.get(evidenceId);
+      if (upload !== undefined) {
+        await fulfillUpload(route, upload, count);
+        return;
+      }
+      if (count === 2) {
+        const gate = createDeferred();
+        wave2Gates.set(evidenceId, gate.resolve);
+        await gate.promise;
+      }
+      await fulfillJson(route, {
+        evidence_id: evidenceId,
+        run_id: config.runId,
+        locator: 'char:0-20',
+        content_sha256: 'c'.repeat(64),
+        availability: 'unavailable',
+        excerpt: null,
+      });
+    },
+  });
+
+  return {
+    advanceWaves: async (startWave: number, count: number, stepMs = 10_000) => {
+      for (let offset = 0; offset < count; offset += 1) {
+        const wave = waves[startWave + offset];
+        if (wave === undefined) throw new Error('Missing blocker wave');
+        for (const id of wave) {
+          await expect.poll(() => wave2Gates.has(id)).toBe(true);
+        }
+        await page.clock.runFor(stepMs);
+        for (const id of wave) {
+          wave2Gates.get(id)?.();
+        }
+      }
+    },
+    getCounts: () => ({ evidence, excerpts: { ...excerpts } }),
+  };
+}
+
 test.describe('inspectable run detail', () => {
   test('makes the structured artifact the primary reading surface and keeps fixture context persistent', async ({ page }) => {
     await installRunDetailContractApi(page, 'completed');
@@ -860,51 +1162,37 @@ test.describe('inspectable run detail', () => {
     const slowSha = '2'.repeat(64);
     const fastExcerpt = 'Fast upload excerpt that expires before slow sibling returns.';
     const slowExcerpt = 'Slow sibling upload excerpt arriving after fast deadline.';
-    const slowRequested = createDeferred();
-    const slowGate = createDeferred();
     let fastAvailable = true;
     let slowAvailable = true;
 
-    const tracker = await installDualUploadRevalidationRoutes(page, {
+    const tracker = await installStaggeredUploadRoutes(page, {
       runId,
       objective: 'Verify a slow sibling upload does not publish an already-expired upload excerpt.',
-      uploads: [
-        {
-          evidenceId: fastId,
-          contentSha256: fastSha,
-          sourceUri: 'urn:cerebro:upload:fast-doc',
-          locator: 'char:0-61',
-          getExcerpt: () => (fastAvailable ? fastExcerpt : null),
-        },
-        {
-          evidenceId: slowId,
-          contentSha256: slowSha,
-          sourceUri: 'urn:cerebro:upload:slow-doc',
-          locator: 'char:0-57',
-          getExcerpt: async (count) => {
-            if (count === 1) {
-              slowRequested.resolve();
-              await slowGate.promise;
-            }
-            return slowAvailable ? slowExcerpt : null;
-          },
-        },
-      ],
+      staggerOnWaves: [1],
+      early: {
+        evidenceId: fastId,
+        contentSha256: fastSha,
+        sourceUri: 'urn:cerebro:upload:fast-doc',
+        locator: 'char:0-61',
+        getExcerpt: () => (fastAvailable ? fastExcerpt : null),
+      },
+      late: {
+        evidenceId: slowId,
+        contentSha256: slowSha,
+        sourceUri: 'urn:cerebro:upload:slow-doc',
+        locator: 'char:0-57',
+        getExcerpt: () => (slowAvailable ? slowExcerpt : null),
+      },
     });
 
-    await page.clock.install();
-    const fastFirstResponse = page.waitForResponse((response) =>
-      response.url().includes(`/runs/${runId}/evidence/${fastId}/excerpt`),
-    );
-    const slowFirstResponse = page.waitForResponse((response) =>
-      response.url().includes(`/runs/${runId}/evidence/${slowId}/excerpt`),
-    );
+    await page.clock.install({ time: new Date('2026-12-03T12:00:00Z') });
     await page.goto(`/app/runs/${runId}`);
 
-    await fastFirstResponse;
-    await slowRequested.promise;
-    await page.clock.runFor(100);
-    await page.clock.runFor(60_000);
+    await tracker.waitForEarlyWave(1);
+    const beforeSleep = await page.evaluate(() => Date.now());
+    await page.clock.pauseAt(beforeSleep);
+    await page.clock.setSystemTime(beforeSleep + 65_000);
+    await page.clock.runFor(0);
 
     await page.evaluate((target) => {
       const store = window as unknown as {
@@ -925,8 +1213,12 @@ test.describe('inspectable run detail', () => {
       store.expiredUploadObserver = observer;
     }, fastExcerpt);
 
-    slowGate.resolve();
+    const slowFirstResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${slowId}/excerpt`),
+    );
+    tracker.releaseEarlyWave(1);
     await slowFirstResponse;
+    await page.clock.resume();
 
     await expect(page.getByText(slowExcerpt)).toBeVisible();
     await expect(page.getByText(fastExcerpt)).toHaveCount(0);
@@ -940,7 +1232,8 @@ test.describe('inspectable run detail', () => {
     });
     expect(sawExpiredUpload).toBe(false);
     await expect(page.getByText(fastSha.slice(0, 12))).toBeVisible();
-    expect(tracker.getCounts().excerpts).toEqual({ [fastId]: 1, [slowId]: 1 });
+    expect(tracker.getCounts().excerpts[fastId]).toBe(1);
+    expect(tracker.getCounts().excerpts[slowId]).toBe(1);
 
     slowAvailable = false;
     await page.clock.runFor(30_000);
@@ -964,65 +1257,50 @@ test.describe('inspectable run detail', () => {
     const earlySha = '3'.repeat(64);
     const lateSha = '4'.repeat(64);
     const earlyExcerpt = 'Early upload excerpt with original 60s deadline.';
-    const lateExcerpt = 'Late sibling upload excerpt arriving 40s later.';
-    const lateRequested = createDeferred();
-    const lateGate = createDeferred();
+    const lateExcerpt = 'Late sibling upload excerpt dispatched 10s later.';
 
-    await installDualUploadRevalidationRoutes(page, {
+    const tracker = await installStaggeredUploadRoutes(page, {
       runId,
       objective:
-        'Verify an upload excerpt keeps its own arrival deadline even when a sibling resolves later.',
-      uploads: [
-        {
-          evidenceId: earlyId,
-          contentSha256: earlySha,
-          sourceUri: 'urn:cerebro:upload:early-doc',
-          locator: 'char:0-48',
-          getExcerpt: () => earlyExcerpt,
-        },
-        {
-          evidenceId: lateId,
-          contentSha256: lateSha,
-          sourceUri: 'urn:cerebro:upload:late-doc',
-          locator: 'char:0-47',
-          getExcerpt: async (count) => {
-            if (count === 1) {
-              lateRequested.resolve();
-              await lateGate.promise;
-            }
-            return lateExcerpt;
-          },
-        },
-      ],
+        'Verify an upload excerpt keeps its own dispatch deadline even when a queued sibling dispatches later.',
+      staggerOnWaves: [1],
+      early: {
+        evidenceId: earlyId,
+        contentSha256: earlySha,
+        sourceUri: 'urn:cerebro:upload:early-doc',
+        locator: 'char:0-48',
+        getExcerpt: () => earlyExcerpt,
+      },
+      late: {
+        evidenceId: lateId,
+        contentSha256: lateSha,
+        sourceUri: 'urn:cerebro:upload:late-doc',
+        locator: 'char:0-49',
+        getExcerpt: () => lateExcerpt,
+      },
     });
 
     await page.clock.install();
-    const earlyFirstResponse = page.waitForResponse((response) =>
-      response.url().includes(`/runs/${runId}/evidence/${earlyId}/excerpt`),
-    );
     const lateFirstResponse = page.waitForResponse((response) =>
       response.url().includes(`/runs/${runId}/evidence/${lateId}/excerpt`),
     );
     await page.goto(`/app/runs/${runId}`);
 
-    await earlyFirstResponse;
-    await lateRequested.promise;
-    await page.clock.runFor(100);
-    await page.clock.runFor(40_000);
-
-    lateGate.resolve();
+    await tracker.waitForEarlyWave(1);
+    await page.clock.runFor(10_000);
+    tracker.releaseEarlyWave(1);
     await lateFirstResponse;
 
     await expect(page.getByText(earlyExcerpt)).toBeVisible();
     await expect(page.getByText(lateExcerpt)).toBeVisible();
 
     await page.context().setOffline(true);
-    await page.clock.runFor(20_000);
+    await page.clock.runFor(50_000);
 
     await expect(page.getByText(earlyExcerpt)).toHaveCount(0);
     await expect(page.getByText(lateExcerpt)).toBeVisible();
 
-    await page.clock.runFor(40_000);
+    await page.clock.runFor(10_000);
     await expect(page.getByText(lateExcerpt)).toHaveCount(0);
   });
 
@@ -1086,66 +1364,56 @@ test.describe('inspectable run detail', () => {
     const slowId = 'ev-upload-slow-renew';
     const fastSha = '6'.repeat(64);
     const slowSha = '7'.repeat(64);
-    const fastExcerpt = 'Fast upload excerpt renewed at 30s while slow sibling hangs.';
-    const slowExcerpt = 'Slow sibling upload excerpt whose 30s revalidation stays pending.';
-    const slowSecondRequested = createDeferred();
-    const slowSecondGate = createDeferred();
+    const fastExcerpt = 'Fast upload excerpt renewed at 30s while slow sibling is pending.';
+    const slowExcerpt = 'Slow sibling upload excerpt whose 30s revalidation stays queued.';
 
-    const tracker = await installDualUploadRevalidationRoutes(page, {
+    const tracker = await installWaveBackedUploadRoutes(page, {
       runId,
       objective: 'Verify upload A renews independently while upload B revalidation is pending.',
-      uploads: [
-        {
-          evidenceId: fastId,
-          contentSha256: fastSha,
-          sourceUri: 'urn:cerebro:upload:fast-renew',
-          locator: 'char:0-60',
-          getExcerpt: () => fastExcerpt,
-        },
-        {
-          evidenceId: slowId,
-          contentSha256: slowSha,
-          sourceUri: 'urn:cerebro:upload:slow-renew',
-          locator: 'char:0-65',
-          getExcerpt: async (count) => {
-            if (count === 2) {
-              slowSecondRequested.resolve();
-              await slowSecondGate.promise;
-            }
-            return slowExcerpt;
-          },
-        },
-      ],
+      waveCount: 3,
+      first: {
+        evidenceId: fastId,
+        contentSha256: fastSha,
+        sourceUri: 'urn:cerebro:upload:fast-renew',
+        locator: 'char:0-65',
+        getExcerpt: () => fastExcerpt,
+      },
+      second: {
+        evidenceId: slowId,
+        contentSha256: slowSha,
+        sourceUri: 'urn:cerebro:upload:slow-renew',
+        locator: 'char:0-64',
+        getExcerpt: () => slowExcerpt,
+      },
     });
 
     await page.clock.install();
     await page.goto(`/app/runs/${runId}`);
     await expect(page.getByText(fastExcerpt)).toBeVisible();
     await expect(page.getByText(slowExcerpt)).toBeVisible();
-    expect(tracker.getCounts().excerpts).toEqual({ [fastId]: 1, [slowId]: 1 });
+    expect(tracker.getCounts().excerpts[fastId]).toBe(1);
+    expect(tracker.getCounts().excerpts[slowId]).toBe(1);
 
     const fastSecondResponse = page.waitForResponse((response) =>
       response.url().includes(`/runs/${runId}/evidence/${fastId}/excerpt`),
     );
     await page.clock.runFor(30_000);
     await fastSecondResponse;
-    await slowSecondRequested.promise;
 
-    await page.clock.runFor(30_000);
+    // 3 waves x 10s = +30s (t=60s): slowExcerpt expires at its original 60s deadline while fastExcerpt stays live.
+    await tracker.advanceWaves(0, 2);
+    await page.clock.runFor(10_000);
     await expect(page.getByText(slowExcerpt)).toHaveCount(0);
     await expect(page.getByText(fastExcerpt)).toBeVisible();
-
-    await page.clock.runFor(30_000);
-    await expect(page.getByText(fastExcerpt)).toHaveCount(0);
 
     const slowSecondResponse = page.waitForResponse((response) =>
       response.url().includes(`/runs/${runId}/evidence/${slowId}/excerpt`),
     );
-    slowSecondGate.resolve();
+    await tracker.advanceWaves(2, 1, 0);
     await slowSecondResponse;
 
     await expect(page.getByText(slowExcerpt)).toBeVisible();
-    await expect(page.getByText(fastExcerpt)).toHaveCount(0);
+    await expect(page.getByText(fastExcerpt)).toBeVisible();
   });
 
   test('publishes a confirmed upload excerpt purge immediately while a slow sibling stays pending', async ({
@@ -1387,58 +1655,37 @@ test.describe('inspectable run detail', () => {
     const lateSha = 'f'.repeat(64);
     const earlyExcerpt = 'Early upload excerpt expiring across paused-monotonic sleep.';
     const lateExcerpt = 'Late sibling upload excerpt also failing closed across paused-monotonic sleep.';
-    const lateFirstRequested = createDeferred();
-    const lateFirstGate = createDeferred();
-    const lateSecondRequested = createDeferred();
-    const lateSecondGate = createDeferred();
 
-    await installDualUploadRevalidationRoutes(page, {
+    const tracker = await installStaggeredUploadRoutes(page, {
       runId,
       objective:
         'Verify paused-monotonic sleep fails closed on all pre-suspend uploads while fresh post-wake uploads keep independent awake deadlines.',
-      uploads: [
-        {
-          evidenceId: earlyId,
-          contentSha256: earlySha,
-          sourceUri: 'urn:cerebro:upload:sleep-early',
-          locator: 'char:0-60',
-          getExcerpt: () => earlyExcerpt,
-        },
-        {
-          evidenceId: lateId,
-          contentSha256: lateSha,
-          sourceUri: 'urn:cerebro:upload:sleep-late',
-          locator: 'char:0-78',
-          getExcerpt: async (count) => {
-            if (count === 1) {
-              lateFirstRequested.resolve();
-              await lateFirstGate.promise;
-            }
-            if (count === 2) {
-              lateSecondRequested.resolve();
-              await lateSecondGate.promise;
-            }
-            return lateExcerpt;
-          },
-        },
-      ],
+      staggerOnWaves: [1, 2],
+      early: {
+        evidenceId: earlyId,
+        contentSha256: earlySha,
+        sourceUri: 'urn:cerebro:upload:sleep-early',
+        locator: 'char:0-60',
+        getExcerpt: () => earlyExcerpt,
+      },
+      late: {
+        evidenceId: lateId,
+        contentSha256: lateSha,
+        sourceUri: 'urn:cerebro:upload:sleep-late',
+        locator: 'char:0-78',
+        getExcerpt: () => lateExcerpt,
+      },
     });
 
     await page.clock.install({ time: new Date('2026-12-03T12:00:00Z') });
-    const earlyFirstResponse = page.waitForResponse((response) =>
-      response.url().includes(`/runs/${runId}/evidence/${earlyId}/excerpt`),
-    );
     const lateFirstResponse = page.waitForResponse((response) =>
       response.url().includes(`/runs/${runId}/evidence/${lateId}/excerpt`),
     );
     await page.goto(`/app/runs/${runId}`);
 
-    await earlyFirstResponse;
-    await lateFirstRequested.promise;
-    await page.clock.runFor(100);
-    await page.clock.runFor(40_000);
-
-    lateFirstGate.resolve();
+    await tracker.waitForEarlyWave(1);
+    await page.clock.runFor(10_000);
+    tracker.releaseEarlyWave(1);
     await lateFirstResponse;
 
     await expect(page.getByText(earlyExcerpt)).toBeVisible();
@@ -1455,30 +1702,24 @@ test.describe('inspectable run detail', () => {
     await expect(page.getByText(lateExcerpt)).toHaveCount(0);
 
     // Reconnecting establishes fresh post-wake receipts whose independent awake deadlines hold.
-    const earlySecondResponse = page.waitForResponse((response) =>
-      response.url().includes(`/runs/${runId}/evidence/${earlyId}/excerpt`),
-    );
     const lateSecondResponse = page.waitForResponse((response) =>
       response.url().includes(`/runs/${runId}/evidence/${lateId}/excerpt`),
     );
     await page.context().setOffline(false);
-    await earlySecondResponse;
-    await lateSecondRequested.promise;
-    await page.clock.runFor(100);
-    await page.clock.runFor(40_000);
-
-    lateSecondGate.resolve();
+    await tracker.waitForEarlyWave(2);
+    await page.clock.runFor(10_000);
+    tracker.releaseEarlyWave(2);
     await lateSecondResponse;
 
     await expect(page.getByText(earlyExcerpt)).toBeVisible();
     await expect(page.getByText(lateExcerpt)).toBeVisible();
 
     await page.context().setOffline(true);
-    await page.clock.runFor(20_000);
+    await page.clock.runFor(50_000);
     await expect(page.getByText(earlyExcerpt)).toHaveCount(0);
     await expect(page.getByText(lateExcerpt)).toBeVisible();
 
-    await page.clock.runFor(40_000);
+    await page.clock.runFor(10_000);
     await expect(page.getByText(lateExcerpt)).toHaveCount(0);
   });
 
@@ -1833,58 +2074,37 @@ test.describe('inspectable run detail', () => {
     const lateSha = '6'.repeat(64);
     const earlyExcerpt = 'Early upload excerpt expiring after rollback fail-closed and post-rollback awake TTL.';
     const lateExcerpt = 'Late upload excerpt staying live while awake then failing closed on suspend.';
-    const lateFirstRequested = createDeferred();
-    const lateFirstGate = createDeferred();
-    const lateSecondRequested = createDeferred();
-    const lateSecondGate = createDeferred();
 
-    await installDualUploadRevalidationRoutes(page, {
+    const tracker = await installStaggeredUploadRoutes(page, {
       runId,
       objective:
         'Verify pre-rollback uploads fail closed on rollback and post-rollback awake per-upload deadlines hold until suspend.',
-      uploads: [
-        {
-          evidenceId: earlyId,
-          contentSha256: earlySha,
-          sourceUri: 'urn:cerebro:upload:rollback-early',
-          locator: 'char:0-85',
-          getExcerpt: () => earlyExcerpt,
-        },
-        {
-          evidenceId: lateId,
-          contentSha256: lateSha,
-          sourceUri: 'urn:cerebro:upload:rollback-late',
-          locator: 'char:0-76',
-          getExcerpt: async (count) => {
-            if (count === 1) {
-              lateFirstRequested.resolve();
-              await lateFirstGate.promise;
-            }
-            if (count === 2) {
-              lateSecondRequested.resolve();
-              await lateSecondGate.promise;
-            }
-            return lateExcerpt;
-          },
-        },
-      ],
+      staggerOnWaves: [1, 2],
+      early: {
+        evidenceId: earlyId,
+        contentSha256: earlySha,
+        sourceUri: 'urn:cerebro:upload:rollback-early',
+        locator: 'char:0-85',
+        getExcerpt: () => earlyExcerpt,
+      },
+      late: {
+        evidenceId: lateId,
+        contentSha256: lateSha,
+        sourceUri: 'urn:cerebro:upload:rollback-late',
+        locator: 'char:0-76',
+        getExcerpt: () => lateExcerpt,
+      },
     });
 
     await page.clock.install({ time: new Date('2026-12-03T12:00:00Z') });
-    const earlyFirstResponse = page.waitForResponse((response) =>
-      response.url().includes(`/runs/${runId}/evidence/${earlyId}/excerpt`),
-    );
     const lateFirstResponse = page.waitForResponse((response) =>
       response.url().includes(`/runs/${runId}/evidence/${lateId}/excerpt`),
     );
     await page.goto(`/app/runs/${runId}`);
 
-    await earlyFirstResponse;
-    await lateFirstRequested.promise;
-    await page.clock.runFor(100);
-    await page.clock.runFor(40_000);
-
-    lateFirstGate.resolve();
+    await tracker.waitForEarlyWave(1);
+    await page.clock.runFor(10_000);
+    tracker.releaseEarlyWave(1);
     await lateFirstResponse;
 
     await expect(page.getByText(earlyExcerpt)).toBeVisible();
@@ -1897,28 +2117,22 @@ test.describe('inspectable run detail', () => {
     await expect(page.getByText(earlyExcerpt)).toHaveCount(0);
     await expect(page.getByText(lateExcerpt)).toHaveCount(0);
 
-    // Go back online to establish fresh post-rollback receipts staggered by 40s.
-    const earlySecondResponse = page.waitForResponse((response) =>
-      response.url().includes(`/runs/${runId}/evidence/${earlyId}/excerpt`),
-    );
+    // Go back online to establish fresh post-rollback receipts staggered by 10s.
     const lateSecondResponse = page.waitForResponse((response) =>
       response.url().includes(`/runs/${runId}/evidence/${lateId}/excerpt`),
     );
     await page.context().setOffline(false);
-    await earlySecondResponse;
-    await lateSecondRequested.promise;
-    await page.clock.runFor(100);
-    await page.clock.runFor(40_000);
-
-    lateSecondGate.resolve();
+    await tracker.waitForEarlyWave(2);
+    await page.clock.runFor(10_000);
+    tracker.releaseEarlyWave(2);
     await lateSecondResponse;
 
     await expect(page.getByText(earlyExcerpt)).toBeVisible();
     await expect(page.getByText(lateExcerpt)).toBeVisible();
 
-    // Awake progression expires early at 60s while late remains visible with 40s left.
+    // Awake progression expires early at 60s while late remains visible with 10s left.
     await page.context().setOffline(true);
-    await page.clock.runFor(20_000);
+    await page.clock.runFor(50_000);
     await expect(page.getByText(earlyExcerpt)).toHaveCount(0);
     await expect(page.getByText(lateExcerpt)).toBeVisible();
 
@@ -1944,52 +2158,52 @@ test.describe('inspectable run detail', () => {
     const slowSecondRequested = createDeferred();
     const slowSecondGate = createDeferred();
 
-    const tracker = await installDualUploadRevalidationRoutes(page, {
+    const tracker = await installWaveBackedUploadRoutes(page, {
       runId,
       objective:
-        'Verify a 503 upload excerpt retries independently while a sibling excerpt request hangs.',
-      uploads: [
-        {
-          evidenceId: retryId,
-          contentSha256: retrySha,
-          sourceUri: 'urn:cerebro:upload:retry-503',
-          locator: 'char:0-60',
-          getExcerptResponse: (count) =>
-            count === 2
-              ? { status: 503, body: { detail: 'Temporary upstream outage for upload A' } }
-              : {
-                  status: 200,
-                  body: {
-                    evidence_id: retryId,
-                    run_id: runId,
-                    locator: 'char:0-60',
-                    content_sha256: retrySha,
-                    availability: 'available',
-                    excerpt: count === 1 ? initialRetryExcerpt : recoveredRetryExcerpt,
-                  },
+        'Verify a 503 upload excerpt retries independently while sibling excerpts keep Promise.all pending.',
+      waveCount: 3,
+      first: {
+        evidenceId: retryId,
+        contentSha256: retrySha,
+        sourceUri: 'urn:cerebro:upload:retry-503',
+        locator: 'char:0-60',
+        getExcerptResponse: (count) =>
+          count === 2
+            ? { status: 503, body: { detail: 'Temporary upstream outage for upload A' } }
+            : {
+                status: 200,
+                body: {
+                  evidence_id: retryId,
+                  run_id: runId,
+                  locator: 'char:0-60',
+                  content_sha256: retrySha,
+                  availability: 'available',
+                  excerpt: count === 1 ? initialRetryExcerpt : recoveredRetryExcerpt,
                 },
+              },
+      },
+      second: {
+        evidenceId: slowId,
+        contentSha256: slowSha,
+        sourceUri: 'urn:cerebro:upload:slow-sibling-503',
+        locator: 'char:0-64',
+        getExcerpt: async (count) => {
+          if (count === 2) {
+            slowSecondRequested.resolve();
+            await slowSecondGate.promise;
+          }
+          return slowExcerpt;
         },
-        {
-          evidenceId: slowId,
-          contentSha256: slowSha,
-          sourceUri: 'urn:cerebro:upload:slow-sibling-503',
-          locator: 'char:0-64',
-          getExcerpt: async (count) => {
-            if (count === 2) {
-              slowSecondRequested.resolve();
-              await slowSecondGate.promise;
-            }
-            return slowExcerpt;
-          },
-        },
-      ],
+      },
     });
 
     await page.clock.install();
     await page.goto(`/app/runs/${runId}`);
     await expect(page.getByText(initialRetryExcerpt)).toBeVisible();
     await expect(page.getByText(slowExcerpt)).toBeVisible();
-    expect(tracker.getCounts().excerpts).toEqual({ [retryId]: 1, [slowId]: 1 });
+    expect(tracker.getCounts().excerpts[retryId]).toBe(1);
+    expect(tracker.getCounts().excerpts[slowId]).toBe(1);
 
     const retry503Response = page.waitForResponse(
       (response) =>
@@ -1998,20 +2212,20 @@ test.describe('inspectable run detail', () => {
     );
     await page.clock.runFor(30_000);
     await retry503Response;
-    await slowSecondRequested.promise;
 
     await expect(page.getByText(initialRetryExcerpt)).toHaveCount(0);
     await expect(page.getByText(retrySha.slice(0, 12))).toBeVisible();
     await expect(page.getByText(slowExcerpt)).toBeVisible();
-    expect(tracker.getCounts().excerpts).toEqual({ [retryId]: 2, [slowId]: 2 });
+    expect(tracker.getCounts().excerpts[retryId]).toBe(2);
 
     const retryRecoveredResponse = page.waitForResponse(
       (response) =>
         response.url().includes(`/runs/${runId}/evidence/${retryId}/excerpt`) &&
         response.status() === 200,
     );
-    await page.clock.runFor(30_000);
+    await tracker.advanceWaves(0, 3);
     await retryRecoveredResponse;
+    await slowSecondRequested.promise;
 
     await expect(page.getByText(recoveredRetryExcerpt)).toBeVisible();
     await expect(page.getByText(slowExcerpt)).toHaveCount(0);
@@ -2041,33 +2255,18 @@ test.describe('inspectable run detail', () => {
     const slowSecondRequested = createDeferred();
     const slowSecondGate = createDeferred();
 
-    const tracker = await installDualUploadRevalidationRoutes(page, {
+    const tracker = await installWaveBackedUploadRoutes(page, {
       runId,
       objective:
         'Verify independent retry stops when confirmed unavailable while sibling stays pending.',
-      uploads: [
-        {
-          evidenceId: retryId,
-          contentSha256: retrySha,
-          sourceUri: 'urn:cerebro:upload:retry-confirmed-gone',
-          locator: 'char:0-57',
-          getExcerptResponse: (count) => {
-            if (count === 1) {
-              return {
-                status: 200,
-                body: {
-                  evidence_id: retryId,
-                  run_id: runId,
-                  locator: 'char:0-57',
-                  content_sha256: retrySha,
-                  availability: 'available',
-                  excerpt: initialRetryExcerpt,
-                },
-              };
-            }
-            if (count === 2) {
-              return { status: 503, body: { detail: 'Transient upstream error' } };
-            }
+      waveCount: 6,
+      first: {
+        evidenceId: retryId,
+        contentSha256: retrySha,
+        sourceUri: 'urn:cerebro:upload:retry-confirmed-gone',
+        locator: 'char:0-57',
+        getExcerptResponse: (count) => {
+          if (count === 1) {
             return {
               status: 200,
               body: {
@@ -2075,26 +2274,40 @@ test.describe('inspectable run detail', () => {
                 run_id: runId,
                 locator: 'char:0-57',
                 content_sha256: retrySha,
-                availability: 'unavailable',
-                excerpt: null,
+                availability: 'available',
+                excerpt: initialRetryExcerpt,
               },
             };
-          },
+          }
+          if (count === 2) {
+            return { status: 503, body: { detail: 'Transient upstream error' } };
+          }
+          return {
+            status: 200,
+            body: {
+              evidence_id: retryId,
+              run_id: runId,
+              locator: 'char:0-57',
+              content_sha256: retrySha,
+              availability: 'unavailable',
+              excerpt: null,
+            },
+          };
         },
-        {
-          evidenceId: slowId,
-          contentSha256: slowSha,
-          sourceUri: 'urn:cerebro:upload:slow-confirmed-gone',
-          locator: 'char:0-62',
-          getExcerpt: async (count) => {
-            if (count === 2) {
-              slowSecondRequested.resolve();
-              await slowSecondGate.promise;
-            }
-            return count === 1 ? slowExcerpt : null;
-          },
+      },
+      second: {
+        evidenceId: slowId,
+        contentSha256: slowSha,
+        sourceUri: 'urn:cerebro:upload:slow-confirmed-gone',
+        locator: 'char:0-62',
+        getExcerpt: async (count) => {
+          if (count === 2) {
+            slowSecondRequested.resolve();
+            await slowSecondGate.promise;
+          }
+          return count === 1 ? slowExcerpt : null;
         },
-      ],
+      },
     });
 
     await page.clock.install();
@@ -2109,7 +2322,6 @@ test.describe('inspectable run detail', () => {
     );
     await page.clock.runFor(30_000);
     await retry503Response;
-    await slowSecondRequested.promise;
     await expect(page.getByText(initialRetryExcerpt)).toHaveCount(0);
 
     const confirmedUnavailableResponse = page.waitForResponse(
@@ -2117,13 +2329,12 @@ test.describe('inspectable run detail', () => {
         response.url().includes(`/runs/${runId}/evidence/${retryId}/excerpt`) &&
         response.status() === 200,
     );
-    await page.clock.runFor(30_000);
+    await tracker.advanceWaves(0, 3);
     await confirmedUnavailableResponse;
-    await page.clock.runFor(1_000);
     expect(tracker.getCounts().excerpts[retryId]).toBe(3);
 
-    await page.clock.runFor(30_000);
-    await page.clock.runFor(1_000);
+    await tracker.advanceWaves(3, 3);
+    await slowSecondRequested.promise;
     expect(tracker.getCounts().excerpts[retryId]).toBe(3);
 
     const slowSecondResponse = page.waitForResponse((response) =>
@@ -2145,7 +2356,12 @@ test.describe('inspectable run detail', () => {
     const slowSha = 'c'.repeat(64);
     const slowInitialExcerpt = 'Slow sibling upload initial excerpt before bounded retry wave.';
     const slowRecoveredExcerpt = 'Slow sibling upload excerpt resolved after bounded retries.';
-    const retryItems = Array.from({ length: 12 }, (_, idx) => {
+    const preBlockers = Array.from({ length: 8 }, (unusedBlocker, idx) => {
+      void unusedBlocker;
+      return `ev-search-cap-pre-${idx + 1}`;
+    });
+    const retryItems = Array.from({ length: 12 }, (unusedItem, idx) => {
+      void unusedItem;
       const suffix = String(idx + 1).padStart(2, '0');
       return {
         evidenceId: `ev-upload-503-cap-${suffix}`,
@@ -2164,6 +2380,7 @@ test.describe('inspectable run detail', () => {
 
     const retryById = new Map(retryItems.map((item) => [item.evidenceId, item]));
     const requestCounts = new Map<string, number>();
+    const wave2PreGates = new Map<string, () => void>();
     let inFlight = 0;
     let peakInFlight = 0;
     let retryInFlight = 0;
@@ -2174,22 +2391,8 @@ test.describe('inspectable run detail', () => {
     const slowSecondGate = createDeferred();
     const allSecondWave503Done = createDeferred();
     const waitingRetries: (() => void)[] = [];
-    const staticResponses = buildUploadRunStaticResponses(
-      runId,
-      'Verify 12 transient 503 upload retries share the 4-request concurrency cap with a pending sibling.',
-    );
 
     const buildEvidenceItems = () => [
-      {
-        evidence_id: slowId,
-        source_type: 'uploaded_document',
-        source_uri: 'urn:cerebro:upload:slow-cap',
-        locator: 'char:0-62',
-        content_sha256: slowSha,
-        trust: 'user_supplied',
-        acquired_at: '2026-12-01T10:00:10Z',
-        source_status: 'available',
-      },
       ...retryItems.map((item) => ({
         evidence_id: item.evidenceId,
         source_type: 'uploaded_document',
@@ -2200,10 +2403,21 @@ test.describe('inspectable run detail', () => {
         acquired_at: '2026-12-01T10:00:11Z',
         source_status: 'available',
       })),
+      ...preBlockers.map((id, idx) => buildSearchBlockerItem(id, idx, 'e')),
+      {
+        evidence_id: slowId,
+        source_type: 'uploaded_document',
+        source_uri: 'urn:cerebro:upload:slow-cap',
+        locator: 'char:0-62',
+        content_sha256: slowSha,
+        trust: 'user_supplied',
+        acquired_at: '2026-12-01T10:00:10Z',
+        source_status: 'available',
+      },
     ];
 
     const fulfillRetryExcerpt = async (
-      route: Parameters<Parameters<typeof page.route>[1]>[0],
+      route: PlaywrightRoute,
       item: (typeof retryItems)[number],
       count: number,
     ) => {
@@ -2245,15 +2459,28 @@ test.describe('inspectable run detail', () => {
       });
     };
 
-    const handleExcerptRoute = async (
-      route: Parameters<Parameters<typeof page.route>[1]>[0],
-      evidenceId: string,
-    ) => {
+    const handleExcerptRoute = async (route: PlaywrightRoute, evidenceId: string) => {
       const count = (requestCounts.get(evidenceId) ?? 0) + 1;
       requestCounts.set(evidenceId, count);
       inFlight += 1;
       peakInFlight = Math.max(peakInFlight, inFlight);
       try {
+        if (preBlockers.includes(evidenceId)) {
+          if (count === 2) {
+            const gate = createDeferred();
+            wave2PreGates.set(evidenceId, gate.resolve);
+            await gate.promise;
+          }
+          await fulfillJson(route, {
+            evidence_id: evidenceId,
+            run_id: runId,
+            locator: 'char:0-20',
+            content_sha256: 'e'.repeat(64),
+            availability: 'unavailable',
+            excerpt: null,
+          });
+          return;
+        }
         if (evidenceId === slowId) {
           if (count === 2) {
             slowSecondRequested.resolve();
@@ -2280,27 +2507,19 @@ test.describe('inspectable run detail', () => {
       }
     };
 
-    await page.route('**/api/v1/runs**', async (route) => {
-      const path = new URL(route.request().url()).pathname.replace('/api/v1', '');
-      if (path in staticResponses) {
-        await fulfillJson(route, staticResponses[path]);
-        return;
-      }
-      if (path === `/runs/${runId}/evidence`) {
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify 12 transient 503 upload retries share the 4-request concurrency cap with a pending sibling.',
+      onEvidence: async (route) => {
         await fulfillJson(route, {
           run_id: runId,
           items: buildEvidenceItems(),
           next_cursor: null,
           has_more: false,
         });
-        return;
-      }
-      const evidenceId = /^\/runs\/[^/]+\/evidence\/([^/]+)\/excerpt$/.exec(path)?.[1];
-      if (evidenceId !== undefined) {
-        await handleExcerptRoute(route, evidenceId);
-        return;
-      }
-      await route.fulfill({ status: 404, body: '{}' });
+      },
+      onExcerpt: handleExcerptRoute,
     });
 
     await page.clock.install();
@@ -2310,15 +2529,22 @@ test.describe('inspectable run detail', () => {
     await expect(page.getByText(lastRetry.initialExcerpt)).toBeVisible();
     expect(peakInFlight).toBeLessThanOrEqual(4);
 
-    // Trigger 30s revalidation: slow sibling stays pending while all 12 siblings hit 503.
+    // Trigger 30s revalidation: all 12 siblings hit 503; drain 2 pre-blocker waves (20s) so slowId holds 1 slot at t=50s.
     await page.clock.runFor(30_000);
-    await slowSecondRequested.promise;
     await allSecondWave503Done.promise;
+    for (const startIdx of [0, 4]) {
+      await expect.poll(() => wave2PreGates.size).toBeGreaterThanOrEqual(startIdx + 4);
+      await page.clock.runFor(10_000);
+      for (const id of preBlockers.slice(startIdx, startIdx + 4)) {
+        wave2PreGates.get(id)?.();
+      }
+    }
+    await slowSecondRequested.promise;
     expect(peakInFlight).toBeLessThanOrEqual(4);
     await expect.poll(() => inFlight).toBe(1);
 
-    // Advance 30s so all 12 independent retry timers fire while slow sibling still holds 1 slot.
-    await page.clock.runFor(30_000);
+    // Advance 10s to t=60s so all 12 independent retry timers fire while slow sibling holds 1 slot (10s in flight < 15s timeout).
+    await page.clock.runFor(10_000);
     await expect.poll(() => waitingRetries.length).toBeGreaterThanOrEqual(3);
     await page.clock.runFor(200);
 
@@ -2363,6 +2589,777 @@ test.describe('inspectable run detail', () => {
     await expect(page.getByText(firstRetry.recoveredExcerpt)).toBeVisible();
     await expect(page.getByText(lastRetry.recoveredExcerpt)).toBeVisible();
     expect(peakInFlight).toBe(4);
+  });
+
+  test('rejects a delayed pre-purge upload excerpt response instead of granting a fresh 60s receipt on arrival', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-delayed-prepurge-excerpt';
+    const evidenceId = 'ev-upload-delayed-prepurge';
+    const contentSha256 = 'e'.repeat(64);
+    const prePurgeExcerpt = 'Prepared pre-purge upload excerpt that must expire from dispatch.';
+    const firstRequested = createDeferred();
+    const firstGate = createDeferred();
+    const secondRequested = createDeferred();
+    const secondGate = createDeferred();
+    let excerptCount = 0;
+    let evidenceCount = 0;
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify delayed pre-purge upload excerpt responses date freshness from dispatch and reject stale arrival.',
+      onEvidence: async (route) => {
+        evidenceCount += 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: evidenceId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:delayed-prepurge',
+              locator: 'char:0-65',
+              content_sha256: contentSha256,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        if (id !== evidenceId) {
+          await route.fulfill({ status: 404, body: '{}' });
+          return;
+        }
+        excerptCount += 1;
+        const count = excerptCount;
+        if (count === 1) {
+          firstRequested.resolve();
+          await firstGate.promise;
+        }
+        if (count === 2) {
+          secondRequested.resolve();
+          await secondGate.promise;
+        }
+        await fulfillJson(route, {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'char:0-65',
+          content_sha256: contentSha256,
+          availability: count <= 2 ? 'available' : 'unavailable',
+          excerpt: count <= 2 ? prePurgeExcerpt : null,
+        });
+      },
+    });
+
+    await page.clock.install({ time: new Date('2026-12-03T12:00:00Z') });
+    await page.goto(`/app/runs/${runId}`);
+    await firstRequested.promise;
+
+    // Delay the first prepared response by 10s (under per-request timeout): receipt must reflect t=0 dispatch.
+    await page.clock.runFor(10_000);
+    firstGate.resolve();
+    await expect(page.getByText(prePurgeExcerpt)).toBeVisible();
+
+    // Offline for 50s (60s from dispatch, only 50s from arrival) must already expire the excerpt.
+    await page.context().setOffline(true);
+    await page.clock.runFor(50_000);
+    await expect(page.getByText(prePurgeExcerpt)).toHaveCount(0);
+    await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+
+    // Reconnect: hold a second prepared pre-purge response across a 90s gap and prove it never renders.
+    await page.context().setOffline(false);
+    await secondRequested.promise;
+    const beforeDelay = await page.evaluate(() => Date.now());
+    await page.clock.pauseAt(beforeDelay);
+    await page.clock.setSystemTime(beforeDelay + 90_000);
+    await page.clock.runFor(0);
+
+    await page.evaluate((target) => {
+      const store = window as unknown as {
+        sawDelayedPrePurge?: boolean;
+        delayedPrePurgeObserver?: MutationObserver;
+      };
+      store.sawDelayedPrePurge = (document.body.textContent ?? '').includes(target);
+      const observer = new MutationObserver(() => {
+        if ((document.body.textContent ?? '').includes(target)) {
+          store.sawDelayedPrePurge = true;
+        }
+      });
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+      store.delayedPrePurgeObserver = observer;
+    }, prePurgeExcerpt);
+
+    const secondResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${evidenceId}/excerpt`),
+    );
+    secondGate.resolve();
+    await secondResponse;
+    await page.clock.runFor(0);
+
+    await expect(page.getByText(prePurgeExcerpt)).toHaveCount(0);
+    const sawDelayedPrePurge = await page.evaluate(() => {
+      const store = window as unknown as {
+        sawDelayedPrePurge?: boolean;
+        delayedPrePurgeObserver?: MutationObserver;
+      };
+      store.delayedPrePurgeObserver?.disconnect();
+      return Boolean(store.sawDelayedPrePurge);
+    });
+    expect(sawDelayedPrePurge).toBe(false);
+
+    // Resuming lets retry confirm post-purge unavailability and stop polling.
+    await page.clock.resume();
+    await page.clock.runFor(30_000);
+    await expect(page.getByText(prePurgeExcerpt)).toHaveCount(0);
+    expect(excerptCount).toBe(3);
+    const evidenceAfterPurge = evidenceCount;
+    await page.clock.runFor(60_000);
+    expect(evidenceCount).toBe(evidenceAfterPurge);
+  });
+
+  test('rejects a delayed pre-purge inline upload metadata response before publication', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-delayed-inline-metadata';
+    const evidenceId = 'ev-upload-delayed-inline';
+    const contentSha256 = 'f'.repeat(64);
+    const inlinePrePurgeExcerpt =
+      'Inline pre-purge upload excerpt delayed 90s that must never render.';
+    const firstEvidenceRequested = createDeferred();
+    const firstEvidenceGate = createDeferred();
+    let evidenceCount = 0;
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify delayed pre-purge inline upload metadata responses are rejected before publication.',
+      onEvidence: async (route) => {
+        evidenceCount += 1;
+        const count = evidenceCount;
+        if (count === 1) {
+          firstEvidenceRequested.resolve();
+          await firstEvidenceGate.promise;
+        }
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: evidenceId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:delayed-inline',
+              locator: 'char:0-66',
+              content_sha256: contentSha256,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: count === 1 ? 'available' : 'source_purged',
+              availability: count === 1 ? 'available' : 'unavailable',
+              excerpt: count === 1 ? inlinePrePurgeExcerpt : null,
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+    });
+
+    await page.clock.install({ time: new Date('2026-12-03T12:00:00Z') });
+    await page.goto(`/app/runs/${runId}`);
+    await firstEvidenceRequested.promise;
+    await page.clock.runFor(90_000);
+
+    await page.evaluate((target) => {
+      const store = window as unknown as {
+        sawDelayedInline?: boolean;
+        delayedInlineObserver?: MutationObserver;
+      };
+      store.sawDelayedInline = (document.body.textContent ?? '').includes(target);
+      const observer = new MutationObserver(() => {
+        if ((document.body.textContent ?? '').includes(target)) {
+          store.sawDelayedInline = true;
+        }
+      });
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+      store.delayedInlineObserver = observer;
+    }, inlinePrePurgeExcerpt);
+
+    const firstEvidenceResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence`),
+    );
+    firstEvidenceGate.resolve();
+    await firstEvidenceResponse;
+
+    await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+    await expect(page.getByText(inlinePrePurgeExcerpt)).toHaveCount(0);
+    const sawDelayedInline = await page.evaluate(() => {
+      const store = window as unknown as {
+        sawDelayedInline?: boolean;
+        delayedInlineObserver?: MutationObserver;
+      };
+      store.delayedInlineObserver?.disconnect();
+      return Boolean(store.sawDelayedInline);
+    });
+    expect(sawDelayedInline).toBe(false);
+
+    // Retry confirms source_purged and stops polling.
+    await page.clock.runFor(30_000);
+    await expect.poll(() => evidenceCount).toBe(2);
+    await expect(page.getByText(inlinePrePurgeExcerpt)).toHaveCount(0);
+    await page.clock.runFor(60_000);
+    expect(evidenceCount).toBe(2);
+  });
+
+  test('releases scheduler slots via per-request timeout when four stalled excerpts block an upload 503 retry', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-stalled-slots-timeout';
+    const retryId = 'ev-upload-slot-retry';
+    const stallUploadId = 'ev-upload-stalled-slot';
+    const tailId = 'ev-search-tail-slot';
+    const preBlockers = Array.from({ length: 12 }, (_, idx) => `ev-search-pre-${idx + 1}`);
+    const stalledSearches = ['ev-search-stall-1', 'ev-search-stall-2', 'ev-search-stall-3'];
+    const retrySha = '1'.repeat(64);
+    const stallUploadSha = '2'.repeat(64);
+    const retryInitial = 'Retry upload initial excerpt before 503 and 4-slot stall.';
+    const retryRecovered = 'Retry upload recovered after 4 stalled slots timed out.';
+    const stallUploadInitial = 'Stalled upload initial excerpt before indefinite stall.';
+    const stallUploadRecovered = 'Stalled upload recovered after timeout marked it retryable.';
+    const counts = new Map<string, number>();
+    const wave2PreGates = new Map<string, () => void>();
+    const stalledStarted = new Set<string>();
+    const allFourStalled = createDeferred();
+    const cleanupStalled = createDeferred();
+    const tailRequested = createDeferred();
+    const tailGate = createDeferred();
+
+    const buildItems = () => [
+      {
+        evidence_id: retryId,
+        source_type: 'uploaded_document',
+        source_uri: 'urn:cerebro:upload:slot-retry',
+        locator: 'char:0-55',
+        content_sha256: retrySha,
+        trust: 'user_supplied',
+        acquired_at: '2026-12-01T10:00:10Z',
+        source_status: 'available',
+      },
+      ...preBlockers.map((id, idx) => buildSearchBlockerItem(id, idx, '3')),
+      ...stalledSearches.map((id, idx) => buildSearchBlockerItem(id, idx + 20, '4')),
+      {
+        evidence_id: stallUploadId,
+        source_type: 'uploaded_document',
+        source_uri: 'urn:cerebro:upload:stalled-slot',
+        locator: 'char:0-58',
+        content_sha256: stallUploadSha,
+        trust: 'user_supplied',
+        acquired_at: '2026-12-01T10:00:13Z',
+        source_status: 'available',
+      },
+      buildSearchBlockerItem(tailId, 40, '5'),
+    ];
+
+    const fulfillUpload = async (
+      route: Parameters<Parameters<typeof page.route>[1]>[0],
+      id: string,
+      count: number,
+    ) => {
+      if (id === retryId) {
+        if (count === 2) {
+          await route.fulfill({
+            status: 503,
+            contentType: 'application/json',
+            body: JSON.stringify({ detail: 'Transient 503 while 4 slots later stall' }),
+          });
+          return;
+        }
+        await fulfillJson(route, {
+          evidence_id: retryId,
+          run_id: runId,
+          locator: 'char:0-55',
+          content_sha256: retrySha,
+          availability: 'available',
+          excerpt: count === 1 ? retryInitial : retryRecovered,
+        });
+        return;
+      }
+      if (count === 2) {
+        stalledStarted.add(id);
+        if (stalledStarted.size === 4) allFourStalled.resolve();
+        await cleanupStalled.promise;
+        return;
+      }
+      await fulfillJson(route, {
+        evidence_id: stallUploadId,
+        run_id: runId,
+        locator: 'char:0-58',
+        content_sha256: stallUploadSha,
+        availability: 'available',
+        excerpt: count === 1 ? stallUploadInitial : stallUploadRecovered,
+      });
+    };
+
+    const fulfillSearch = async (
+      route: Parameters<Parameters<typeof page.route>[1]>[0],
+      id: string,
+      count: number,
+    ) => {
+      if (preBlockers.includes(id) && count === 2) {
+        const gate = createDeferred();
+        wave2PreGates.set(id, gate.resolve);
+        await gate.promise;
+      } else if (stalledSearches.includes(id) && count === 2) {
+        stalledStarted.add(id);
+        if (stalledStarted.size === 4) allFourStalled.resolve();
+        await cleanupStalled.promise;
+        return;
+      } else if (id === tailId && count === 2) {
+        tailRequested.resolve();
+        await tailGate.promise;
+      }
+      await fulfillJson(route, {
+        evidence_id: id,
+        run_id: runId,
+        locator: 'char:0-20',
+        content_sha256: '3'.repeat(64),
+        availability: count === 1 ? 'unavailable' : 'available',
+        excerpt: count === 1 ? null : `Search excerpt ${id}`,
+      });
+    };
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify per-request timeout frees four stalled scheduler slots so upload 503 retries recover.',
+      onEvidence: async (route) => {
+        await fulfillJson(route, {
+          run_id: runId,
+          items: buildItems(),
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        const count = (counts.get(id) ?? 0) + 1;
+        counts.set(id, count);
+        if (id === retryId || id === stallUploadId) {
+          await fulfillUpload(route, id, count);
+        } else {
+          await fulfillSearch(route, id, count);
+        }
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect(page.getByText(retryInitial)).toBeVisible();
+      await expect(page.getByText(stallUploadInitial)).toBeVisible();
+
+      // Trigger wave 2 at t=30s: retryId hits 503 (schedules retry for t=60s); drain pre-blockers to t=55s.
+      await page.clock.runFor(30_000);
+      await expect(page.getByText(retryInitial)).toHaveCount(0);
+      expect(counts.get(retryId)).toBe(2);
+
+      // Drain 3 waves of 4 pre-blockers over 25s (10s + 10s + 5s) so all 4 stalled items occupy all 4 slots at t=55s.
+      for (const [startIdx, stepMs] of [
+        [0, 10_000],
+        [4, 10_000],
+        [8, 5_000],
+      ] as const) {
+        await expect.poll(() => wave2PreGates.size).toBeGreaterThanOrEqual(startIdx + 4);
+        await page.clock.runFor(stepMs);
+        for (const id of preBlockers.slice(startIdx, startIdx + 4)) {
+          wave2PreGates.get(id)?.();
+        }
+      }
+
+      await allFourStalled.promise;
+      // Advance 5s to t=60s: retryId's independent retry fires while all 4 slots are occupied by stalled requests.
+      await page.clock.runFor(5_000);
+      expect(counts.get(retryId)).toBe(2);
+
+      // Advance 10s to t=70s (15s after stalled requests started at t=55s): timeout aborts all 4 stalled slots.
+      await page.clock.runFor(10_500);
+      await tailRequested.promise;
+      await expect(page.getByText(retryRecovered)).toBeVisible();
+      expect(counts.get(retryId)).toBeGreaterThanOrEqual(3);
+      await expect(page.getByText(stallUploadInitial)).toHaveCount(0);
+
+      // Release tail sibling so Promise.all finishes, then confirm the timed-out upload retries and recovers.
+      tailGate.resolve();
+      await page.clock.runFor(30_000);
+      await expect(page.getByText(stallUploadRecovered)).toBeVisible();
+      await expect(page.getByText(retryRecovered)).toBeVisible();
+    } finally {
+      cleanupStalled.resolve();
+    }
+  });
+
+  test('revalidates live uploaded-document 200 excerpts every 30s while sibling Promise.all stays pending, including after 503 recovery, and stops on purge or completion', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-live-independent-revalidate';
+    const liveId = 'ev-upload-live-200';
+    const recoverId = 'ev-upload-recover-then-live';
+    const liveSha = '6'.repeat(64);
+    const recoverSha = '7'.repeat(64);
+    const searchWaves = Array.from({ length: 10 }, (unusedWave, wave) => {
+      void unusedWave;
+      return Array.from({ length: 4 }, (unusedSlot, slot) => {
+        void unusedSlot;
+        return `ev-search-w${wave + 1}-s${slot + 1}`;
+      });
+    });
+    const allSearchIds = searchWaves.flat();
+    const counts = new Map<string, number>();
+    const wave2SearchGates = new Map<string, () => void>();
+    let evidenceCount = 0;
+
+    const buildItems = () => [
+      {
+        evidence_id: liveId,
+        source_type: 'uploaded_document',
+        source_uri: 'urn:cerebro:upload:live-200',
+        locator: 'char:0-50',
+        content_sha256: liveSha,
+        trust: 'user_supplied',
+        acquired_at: '2026-12-01T10:00:10Z',
+        source_status: 'available',
+      },
+      {
+        evidence_id: recoverId,
+        source_type: 'uploaded_document',
+        source_uri: 'urn:cerebro:upload:recover-then-live',
+        locator: 'char:0-50',
+        content_sha256: recoverSha,
+        trust: 'user_supplied',
+        acquired_at: '2026-12-01T10:00:11Z',
+        source_status: 'available',
+      },
+      ...allSearchIds.map((id, idx) => ({
+        evidence_id: id,
+        source_type: 'search_result',
+        source_uri: `https://example.org/live-wave/${idx + 1}`,
+        locator: 'char:0-20',
+        content_sha256: `${String(idx + 10).padStart(2, '0')}${'8'.repeat(62)}`,
+        trust: 'external',
+        acquired_at: '2026-12-01T10:00:12Z',
+        source_status: 'available',
+      })),
+    ];
+
+    const fulfillUpload = async (
+      route: Parameters<Parameters<typeof page.route>[1]>[0],
+      id: string,
+      count: number,
+    ) => {
+      if (id === liveId) {
+        const texts: Record<number, string | null> = {
+          1: 'Live upload initial excerpt.',
+          2: 'Live upload wave-2 excerpt.',
+          3: 'Live upload independent 30s refresh excerpt.',
+        };
+        const excerpt = texts[count] ?? null;
+        await fulfillJson(route, {
+          evidence_id: liveId,
+          run_id: runId,
+          locator: 'char:0-50',
+          content_sha256: liveSha,
+          availability: excerpt === null ? 'unavailable' : 'available',
+          excerpt,
+        });
+        return;
+      }
+      if (count === 2) {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ detail: 'Temporary 503 before recovery and live refresh' }),
+        });
+        return;
+      }
+      const texts: Record<number, string | null> = {
+        1: 'Recover upload initial excerpt.',
+        3: 'Recover upload 503-to-200 recovered excerpt.',
+        4: 'Recover upload post-recovery 30s refreshed excerpt.',
+      };
+      const excerpt = texts[count] ?? null;
+      await fulfillJson(route, {
+        evidence_id: recoverId,
+        run_id: runId,
+        locator: 'char:0-50',
+        content_sha256: recoverSha,
+        availability: excerpt === null ? 'unavailable' : 'available',
+        excerpt,
+      });
+    };
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify live upload 200 excerpts independently revalidate every 30s while sibling Promise.all stays pending.',
+      onEvidence: async (route) => {
+        evidenceCount += 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: buildItems(),
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        const count = (counts.get(id) ?? 0) + 1;
+        counts.set(id, count);
+        if (id === liveId || id === recoverId) {
+          await fulfillUpload(route, id, count);
+          return;
+        }
+        if (count === 2) {
+          const gate = createDeferred();
+          wave2SearchGates.set(id, gate.resolve);
+          await gate.promise;
+        }
+        await fulfillJson(route, {
+          evidence_id: id,
+          run_id: runId,
+          locator: 'char:0-20',
+          content_sha256: '8'.repeat(64),
+          availability: count === 1 ? 'unavailable' : 'available',
+          excerpt: count === 1 ? null : `Search wave ${id}`,
+        });
+      },
+    });
+
+    const advanceSearchWaves = async (startWave: number, waveCount: number) => {
+      for (let offset = 0; offset < waveCount; offset += 1) {
+        const wave = searchWaves[startWave + offset];
+        if (wave === undefined) throw new Error('Missing search wave fixture');
+        for (const id of wave) {
+          await expect.poll(() => wave2SearchGates.has(id)).toBe(true);
+        }
+        await page.clock.runFor(10_000);
+        for (const id of wave) {
+          wave2SearchGates.get(id)?.();
+        }
+      }
+    };
+
+    await page.clock.install();
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText('Live upload initial excerpt.')).toBeVisible();
+    await expect(page.getByText('Recover upload initial excerpt.')).toBeVisible();
+    expect(evidenceCount).toBe(1);
+
+    // Wave 2 starts at t=30s: liveId returns 200, recoverId returns 503, search waves hold Promise.all open.
+    await page.clock.runFor(30_000);
+    await expect(page.getByText('Live upload wave-2 excerpt.')).toBeVisible();
+    await expect(page.getByText('Recover upload initial excerpt.')).toHaveCount(0);
+    expect(counts.get(liveId)).toBe(2);
+    expect(counts.get(recoverId)).toBe(2);
+
+    // +30s (3 waves x 10s = t=60s): liveId independently refreshes to count=3; recoverId recovers 503->200 to count=3.
+    await advanceSearchWaves(0, 3);
+    await expect(page.getByText('Live upload independent 30s refresh excerpt.')).toBeVisible();
+    await expect(page.getByText('Recover upload 503-to-200 recovered excerpt.')).toBeVisible();
+    expect(counts.get(liveId)).toBe(3);
+    expect(counts.get(recoverId)).toBe(3);
+
+    // +30s (3 waves x 10s = t=90s): liveId confirms purge (count=4) and stops; recoverId refreshes after 503->200 (count=4).
+    await advanceSearchWaves(3, 3);
+    await expect(page.getByText('Live upload independent 30s refresh excerpt.')).toHaveCount(0);
+    await expect(page.getByText('Recover upload post-recovery 30s refreshed excerpt.')).toBeVisible();
+    expect(counts.get(liveId)).toBe(4);
+    expect(counts.get(recoverId)).toBe(4);
+
+    // +30s (3 waves x 10s = t=120s): liveId stayed stopped at 4; recoverId confirms purge (count=5) and clears.
+    await advanceSearchWaves(6, 3);
+    await expect(page.getByText('Recover upload post-recovery 30s refreshed excerpt.')).toHaveCount(0);
+    expect(counts.get(liveId)).toBe(4);
+    expect(counts.get(recoverId)).toBe(5);
+
+    // Finish the last search wave so Promise.all completes and disposes all timers.
+    await advanceSearchWaves(9, 1);
+    const evidenceAfterCompletion = evidenceCount;
+    await page.clock.runFor(60_000);
+    expect(evidenceCount).toBe(evidenceAfterCompletion);
+    expect(counts.get(liveId)).toBe(4);
+    expect(counts.get(recoverId)).toBe(5);
+  });
+
+  test('cleans up independent live-upload refresh timers when navigating away aborts a pending collection fetch', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-live-abort-cleanup';
+    const liveId = 'ev-upload-live-abort';
+    const liveSha = '9'.repeat(64);
+    const siblingIds = ['ev-search-abort-1', 'ev-search-abort-2'];
+    const counts = new Map<string, number>();
+    const siblingGates = new Map<string, () => void>();
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify navigating away aborts and cleans up independent live-upload refresh timers.',
+      onEvidence: async (route) => {
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: liveId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:live-abort',
+              locator: 'char:0-40',
+              content_sha256: liveSha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: 'available',
+            },
+            ...siblingIds.map((id, idx) => buildSearchBlockerItem(id, idx, 'a')),
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        const count = (counts.get(id) ?? 0) + 1;
+        counts.set(id, count);
+        if (id === liveId) {
+          await fulfillJson(route, {
+            evidence_id: liveId,
+            run_id: runId,
+            locator: 'char:0-40',
+            content_sha256: liveSha,
+            availability: 'available',
+            excerpt: 'Live upload excerpt with pending independent refresh.',
+          });
+          return;
+        }
+        if (count === 2) {
+          const gate = createDeferred();
+          siblingGates.set(id, gate.resolve);
+          await gate.promise;
+        }
+        await fulfillJson(route, {
+          evidence_id: id,
+          run_id: runId,
+          locator: 'char:0-20',
+          content_sha256: 'a'.repeat(64),
+          availability: count === 1 ? 'unavailable' : 'available',
+          excerpt: count === 1 ? null : `Sibling ${id}`,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect(page.getByText('Live upload excerpt with pending independent refresh.')).toBeVisible();
+
+      // Start wave 2: liveId finishes 200 (scheduling 30s independent refresh) while siblings remain pending.
+      await page.clock.runFor(30_000);
+      await expect.poll(() => counts.get(liveId)).toBe(2);
+      await expect.poll(() => siblingGates.size).toBe(siblingIds.length);
+
+      // Navigate away to abort the query and prove no independent live-upload refresh fires later.
+      await page.getByRole('button', { name: 'Back to run ledger' }).click();
+      await expect(page.getByRole('link', { name: /Open run/ }).first()).toBeVisible();
+
+      await page.clock.runFor(90_000);
+      expect(counts.get(liveId)).toBe(2);
+    } finally {
+      for (const resolve of siblingGates.values()) resolve();
+    }
+  });
+
+  test('treats a sole timed-out uploaded-document excerpt as retryable and recovers on the next revalidation', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-sole-timeout-retryable';
+    const evidenceId = 'ev-upload-sole-timeout';
+    const contentSha256 = 'c'.repeat(64);
+    const recoveredExcerpt = 'Sole upload excerpt recovered after initial request timed out.';
+    const firstStallCleanup = createDeferred();
+    let evidenceCount = 0;
+    let excerptCount = 0;
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify a sole timed-out upload excerpt is marked retryable and recovers automatically.',
+      onEvidence: async (route) => {
+        evidenceCount += 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: evidenceId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:sole-timeout',
+              locator: 'char:0-62',
+              content_sha256: contentSha256,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        if (id !== evidenceId) {
+          await route.fulfill({ status: 404, body: '{}' });
+          return;
+        }
+        excerptCount += 1;
+        const count = excerptCount;
+        if (count === 1) {
+          await firstStallCleanup.promise;
+          return;
+        }
+        await fulfillJson(route, {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'char:0-62',
+          content_sha256: contentSha256,
+          availability: count === 2 ? 'available' : 'unavailable',
+          excerpt: count === 2 ? recoveredExcerpt : null,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect.poll(() => excerptCount).toBe(1);
+
+      // Advance past the 15s per-request timeout: request aborts and renders unavailable (retryable).
+      await page.clock.runFor(15_500);
+      await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+      await expect(page.getByText(recoveredExcerpt)).toHaveCount(0);
+
+      // Because timeout marked the upload retryable, 30s revalidation runs and recovers the excerpt.
+      await page.clock.runFor(30_000);
+      await expect(page.getByText(recoveredExcerpt)).toBeVisible();
+      expect(excerptCount).toBe(2);
+
+      // Confirmed unavailable stops further polling.
+      await page.clock.runFor(30_000);
+      await expect(page.getByText(recoveredExcerpt)).toHaveCount(0);
+      const evidenceAfterPurge = evidenceCount;
+      await page.clock.runFor(60_000);
+      expect(evidenceCount).toBe(evidenceAfterPurge);
+    } finally {
+      firstStallCleanup.resolve();
+    }
   });
 
 });

@@ -172,6 +172,7 @@ export const runKeys = {
 const ACTIVE_POLL_INTERVAL_MS = 2_000;
 export const UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS = 30_000;
 export const UPLOAD_EVIDENCE_FRESHNESS_TTL_MS = UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS * 2;
+export const EXCERPT_REQUEST_TIMEOUT_MS = 15_000;
 const UPLOAD_CLOCK_DIVERGENCE_TOLERANCE_MS = 1_000;
 const UPLOAD_EVIDENCE_WAKE_CHECK_INTERVAL_MS = 1_000;
 const MAX_POLL_FAILURES = 3;
@@ -1115,63 +1116,157 @@ export interface UploadEvidenceUpdate {
   evidence: Evidence;
   receivedAt: number | null;
   wallReceivedAt?: number | null;
+  dispatchedAt?: number | null;
   retryable: boolean;
 }
 
+interface RequestTimeoutHandle {
+  signal: AbortSignal;
+  didTimeout: () => boolean;
+  dispose: () => void;
+}
+
+function createRequestTimeout(
+  parentSignal: AbortSignal | undefined,
+  timeoutMs: number,
+): RequestTimeoutHandle {
+  const controller = new AbortController();
+  let timedOut = false;
+  const forwardAbort = () => {
+    controller.abort();
+  };
+  if (parentSignal?.aborted) {
+    controller.abort();
+  } else {
+    parentSignal?.addEventListener('abort', forwardAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    dispose: () => {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', forwardAbort);
+    },
+  };
+}
+
+interface FetchEvidenceExcerptParams {
+  runId: string;
+  evidenceId: string;
+  contentSha256: string | null;
+  signal?: AbortSignal;
+  cacheable?: boolean;
+}
+
+function resolveExcerptPayload(
+  data: unknown,
+  context: {
+    cacheKey: string;
+    cacheable: boolean;
+    dispatchClock: UploadClock;
+    arrivalClock: UploadClock;
+  },
+): ResolvedEvidenceExcerpt | null {
+  if (!isRecord(data)) return null;
+  const availability = readString(data, 'availability') ?? 'unavailable';
+  const excerpt = typeof data.excerpt === 'string' ? data.excerpt : null;
+  const isLive = availability === 'available' || excerpt !== null;
+  if (!context.cacheable && isLive && isExpiredAt(context.dispatchClock, context.arrivalClock)) {
+    return {
+      availability: 'unavailable',
+      excerpt: null,
+      retryable: true,
+      receivedAt: context.dispatchClock.monotonicMs,
+      wallReceivedAt: context.dispatchClock.wallMs,
+    };
+  }
+  const resolved = { availability, excerpt };
+  if (context.cacheable && availability === 'available' && excerpt !== null) {
+    rememberResolvedExcerpt(context.cacheKey, resolved);
+  }
+  return {
+    ...resolved,
+    retryable: false,
+    receivedAt: context.dispatchClock.monotonicMs,
+    wallReceivedAt: context.dispatchClock.wallMs,
+  };
+}
+
+function handleExcerptFetchError(
+  error: unknown,
+  context: { signal?: AbortSignal; didTimeout: boolean; dispatchClock: UploadClock },
+): ResolvedEvidenceExcerpt {
+  if (context.signal?.aborted) throw error;
+  if (context.didTimeout) {
+    return {
+      availability: 'unavailable',
+      excerpt: null,
+      retryable: true,
+      receivedAt: context.dispatchClock.monotonicMs,
+      wallReceivedAt: context.dispatchClock.wallMs,
+    };
+  }
+  if (isAbortLikeError(error, context.signal) || !axios.isAxiosError(error)) throw error;
+  return {
+    availability: 'unavailable',
+    excerpt: null,
+    retryable: isRetryableExcerptError(error),
+    receivedAt: context.dispatchClock.monotonicMs,
+    wallReceivedAt: context.dispatchClock.wallMs,
+  };
+}
+
 async function fetchEvidenceExcerpt(
-  runId: string,
-  evidenceId: string,
-  contentSha256: string | null,
-  signal?: AbortSignal,
-  cacheable = true,
+  params: FetchEvidenceExcerptParams,
 ): Promise<ResolvedEvidenceExcerpt | null> {
+  const { runId, evidenceId, contentSha256, signal, cacheable = true } = params;
+  if (signal?.aborted) throw abortErrorForSignal(signal);
   const cacheKey = `${runId}:${evidenceId}:${contentSha256 ?? ''}`;
   if (cacheable) {
     const cached = resolvedExcerptCache.get(cacheKey);
     if (cached !== undefined) {
       const clock = captureUploadClock();
-      return { ...cached, retryable: false, receivedAt: clock.monotonicMs, wallReceivedAt: clock.wallMs };
-    }
-  }
-
-  try {
-    const { data } = await apiClient.get<unknown>(
-      `/runs/${encodeURIComponent(runId)}/evidence/${encodeURIComponent(evidenceId)}/excerpt`,
-      { handleErrorLocally: true, signal },
-    );
-    const clock = captureUploadClock();
-    if (!isRecord(data)) return null;
-    const availability = readString(data, 'availability') ?? 'unavailable';
-    const excerpt = typeof data.excerpt === 'string' ? data.excerpt : null;
-    const resolved = { availability, excerpt };
-    if (cacheable && availability === 'available' && excerpt !== null) {
-      rememberResolvedExcerpt(cacheKey, resolved);
-    }
-    return {
-      ...resolved,
-      retryable: false,
-      receivedAt: clock.monotonicMs,
-      wallReceivedAt: clock.wallMs,
-    };
-  } catch (error) {
-    if (isAbortLikeError(error, signal)) throw error;
-    if (axios.isAxiosError(error)) {
-      const clock = captureUploadClock();
       return {
-        availability: 'unavailable',
-        excerpt: null,
-        retryable: isRetryableExcerptError(error),
+        ...cached,
+        retryable: false,
         receivedAt: clock.monotonicMs,
         wallReceivedAt: clock.wallMs,
       };
     }
-    throw error;
+  }
+
+  const dispatchClock = captureUploadClock();
+  const timeout = createRequestTimeout(signal, EXCERPT_REQUEST_TIMEOUT_MS);
+  try {
+    const { data } = await apiClient.get<unknown>(
+      `/runs/${encodeURIComponent(runId)}/evidence/${encodeURIComponent(evidenceId)}/excerpt`,
+      { handleErrorLocally: true, signal: timeout.signal },
+    );
+    return resolveExcerptPayload(data, {
+      cacheKey,
+      cacheable,
+      dispatchClock,
+      arrivalClock: captureUploadClock(),
+    });
+  } catch (error) {
+    return handleExcerptFetchError(error, {
+      signal,
+      didTimeout: timeout.didTimeout(),
+      dispatchClock,
+    });
+  } finally {
+    timeout.dispose();
   }
 }
 
 interface PagedEvidenceEntry {
   item: unknown;
   pageClock: UploadClock;
+  pageArrivalClock: UploadClock;
 }
 
 interface UploadReceipt {
@@ -1183,6 +1278,7 @@ interface UploadReceipt {
 interface EnrichedEvidenceEntry {
   item: unknown;
   retryable: boolean;
+  dispatchedAt?: number;
   uploadReceipt?: UploadReceipt;
 }
 
@@ -1194,6 +1290,43 @@ function inlineUploadReceipt(
   return sourceType === 'uploaded_document' && evidenceId !== null
     ? { evidenceId, receivedAt: clock.monotonicMs, wallReceivedAt: clock.wallMs }
     : undefined;
+}
+
+function stripStaleInlineUpload(item: Record<string, unknown>): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...item, availability: 'unavailable', excerpt: null };
+  delete next.availability_status;
+  return next;
+}
+
+function enrichInlineEvidenceEntry(
+  item: Record<string, unknown>,
+  entry: PagedEvidenceEntry,
+): EnrichedEvidenceEntry {
+  const { pageClock, pageArrivalClock } = entry;
+  const evidenceId = readString(item, 'evidence_id') ?? readString(item, 'id');
+  const sourceType = readString(item, 'source_type');
+  const inlineIsLive =
+    parseAvailabilityState(item.availability ?? item.availability_status).state === 'available' ||
+    readString(item, 'excerpt') !== null;
+  if (
+    sourceType === 'uploaded_document' &&
+    inlineIsLive &&
+    isExpiredAt(pageClock, pageArrivalClock)
+  ) {
+    return {
+      item: stripStaleInlineUpload(item),
+      retryable: true,
+      dispatchedAt: pageClock.monotonicMs,
+    };
+  }
+  return {
+    item,
+    retryable: false,
+    dispatchedAt: pageClock.monotonicMs,
+    uploadReceipt: inlineIsLive
+      ? inlineUploadReceipt(sourceType, evidenceId, pageClock)
+      : undefined,
+  };
 }
 
 function enrichSyncEvidenceEntry(
@@ -1208,19 +1341,11 @@ function enrichSyncEvidenceEntry(
     if (evidenceId !== null) {
       resolvedExcerptCache.delete(`${runId}:${evidenceId}:${contentSha256 ?? ''}`);
     }
-    return { item: { ...item, excerpt: null }, retryable: false };
+    return { item: { ...item, excerpt: null }, retryable: false, dispatchedAt: pageClock.monotonicMs };
   }
-  const sourceType = readString(item, 'source_type');
   const hasInline = 'availability' in item || 'availability_status' in item || 'excerpt' in item;
   if (hasInline || evidenceId === null) {
-    const inlineIsLive =
-      parseAvailabilityState(item.availability ?? item.availability_status).state === 'available' ||
-      readString(item, 'excerpt') !== null;
-    return {
-      item,
-      retryable: false,
-      uploadReceipt: inlineIsLive ? inlineUploadReceipt(sourceType, evidenceId, pageClock) : undefined,
-    };
+    return enrichInlineEvidenceEntry(item, entry);
   }
   return null;
 }
@@ -1236,18 +1361,19 @@ async function enrichAsyncEvidenceEntry(
   if (evidenceId === null) return { item, retryable: false };
   const contentSha256 = readString(item, 'content_sha256') ?? readString(item, 'content_hash');
   const sourceType = readString(item, 'source_type');
-  const resolved = await fetchEvidenceExcerpt(
+  const resolved = await fetchEvidenceExcerpt({
     runId,
     evidenceId,
     contentSha256,
     signal,
-    sourceType !== 'uploaded_document',
-  );
+    cacheable: sourceType !== 'uploaded_document',
+  });
   if (resolved === null) return { item, retryable: false };
   const isLive = resolved.availability === 'available' || resolved.excerpt !== null;
   return {
     item: { ...item, availability: resolved.availability, excerpt: resolved.excerpt },
     retryable: sourceType === 'uploaded_document' && resolved.retryable,
+    dispatchedAt: resolved.receivedAt,
     uploadReceipt: isLive
       ? inlineUploadReceipt(sourceType, evidenceId, {
           monotonicMs: resolved.receivedAt,
@@ -1273,6 +1399,7 @@ function publishUploadEntry(
     evidence: adapted.value,
     receivedAt: isLive ? (entry.uploadReceipt?.receivedAt ?? null) : null,
     wallReceivedAt: isLive ? (entry.uploadReceipt?.wallReceivedAt ?? null) : null,
+    dispatchedAt: entry.dispatchedAt ?? null,
     retryable: entry.retryable,
   });
 }
@@ -1321,8 +1448,16 @@ function collectUploadReceipts(results: EnrichedEvidenceEntry[]): {
   };
 }
 
+export interface BoundedSchedulerRunOptions {
+  priority?: 'high' | 'normal';
+}
+
 export interface BoundedScheduler {
-  run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T>;
+  run<T>(
+    task: () => Promise<T>,
+    signal?: AbortSignal,
+    options?: BoundedSchedulerRunOptions,
+  ): Promise<T>;
 }
 
 interface QueuedTask {
@@ -1354,22 +1489,32 @@ function enqueueQueuedTask(queue: QueuedTask[], task: Omit<QueuedTask, 'onAbort'
   queue.push(entry);
 }
 
+function dequeueNextTask(highQueue: QueuedTask[], normalQueue: QueuedTask[]): QueuedTask | null {
+  while (highQueue.length > 0 || normalQueue.length > 0) {
+    const next = highQueue.shift() ?? normalQueue.shift();
+    if (next === undefined) return null;
+    if (next.signal && next.onAbort) {
+      next.signal.removeEventListener('abort', next.onAbort);
+    }
+    if (next.signal?.aborted) {
+      next.cancel();
+      continue;
+    }
+    return next;
+  }
+  return null;
+}
+
 export function createBoundedScheduler(concurrency: number): BoundedScheduler {
   const limit = Math.max(1, concurrency);
   let active = 0;
-  const queue: QueuedTask[] = [];
+  const highQueue: QueuedTask[] = [];
+  const normalQueue: QueuedTask[] = [];
 
   const drain = () => {
     while (active < limit) {
-      const next = queue.shift();
-      if (next === undefined) break;
-      if (next.signal && next.onAbort) {
-        next.signal.removeEventListener('abort', next.onAbort);
-      }
-      if (next.signal?.aborted) {
-        next.cancel();
-        continue;
-      }
+      const next = dequeueNextTask(highQueue, normalQueue);
+      if (next === null) break;
       active += 1;
       next.execute();
     }
@@ -1384,7 +1529,11 @@ export function createBoundedScheduler(concurrency: number): BoundedScheduler {
     };
 
   return {
-    run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    run<T>(
+      task: () => Promise<T>,
+      signal?: AbortSignal,
+      options?: BoundedSchedulerRunOptions,
+    ): Promise<T> {
       if (signal?.aborted) return Promise.reject(abortErrorForSignal(signal));
       return new Promise<T>((resolve, reject) => {
         const execute = () => {
@@ -1398,7 +1547,8 @@ export function createBoundedScheduler(concurrency: number): BoundedScheduler {
         const cancel = () => {
           reject(signal ? abortErrorForSignal(signal) : new Error('The operation was aborted.'));
         };
-        enqueueQueuedTask(queue, { execute, cancel, signal });
+        const targetQueue = options?.priority === 'high' ? highQueue : normalQueue;
+        enqueueQueuedTask(targetQueue, { execute, cancel, signal });
       });
     },
   };
@@ -1427,7 +1577,9 @@ async function retryPendingUploadEntry(
 ): Promise<EnrichedEvidenceEntry | null> {
   const { runId, signal, scheduler } = context;
   try {
-    return await scheduler.run(() => enrichAsyncEvidenceEntry(runId, entry, signal), signal);
+    return await scheduler.run(() => enrichAsyncEvidenceEntry(runId, entry, signal), signal, {
+      priority: 'high',
+    });
   } catch (error) {
     if (isAbortLikeError(error, signal)) return null;
     throw error;
@@ -1466,6 +1618,13 @@ function createAbortLinkedRetryPool(parentSignal?: AbortSignal) {
   };
 }
 
+function nextUploadRevalidateDelayMs(result: EnrichedEvidenceEntry): number | null {
+  if (result.retryable) return UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS;
+  if (result.uploadReceipt === undefined) return null;
+  const elapsed = Math.max(0, captureUploadClock().monotonicMs - result.uploadReceipt.receivedAt);
+  return Math.max(1, UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS - elapsed);
+}
+
 async function resolvePendingEvidenceEntries(
   pendingEntries: readonly PendingEvidenceEntry[],
   options: PendingEvidenceResolutionOptions,
@@ -1482,17 +1641,23 @@ async function resolvePendingEvidenceEntries(
     publishUploadEntry(runId, result, publish);
   };
 
-  const scheduleUploadRetry = (index: number, entry: PagedEvidenceEntry) => {
+  const scheduleUploadRefresh = (
+    index: number,
+    entry: PagedEvidenceEntry,
+    result: EnrichedEvidenceEntry,
+  ) => {
     if (remainingPending <= 0) return;
-    retries.schedule(UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS, async () => {
-      const retryResult = await retryPendingUploadEntry(entry, {
+    const delayMs = nextUploadRevalidateDelayMs(result);
+    if (delayMs === null) return;
+    retries.schedule(delayMs, async () => {
+      const refreshResult = await retryPendingUploadEntry(entry, {
         runId,
         signal: retries.signal,
         scheduler,
       });
-      if (retries.signal.aborted || retryResult === null) return;
-      recordAndPublish(index, retryResult);
-      if (retryResult.retryable) scheduleUploadRetry(index, entry);
+      if (retries.signal.aborted || refreshResult === null) return;
+      recordAndPublish(index, refreshResult);
+      scheduleUploadRefresh(index, entry, refreshResult);
     });
   };
 
@@ -1503,7 +1668,7 @@ async function resolvePendingEvidenceEntries(
           const result = await enrichAsyncEvidenceEntry(runId, entry, signal);
           remainingPending -= 1;
           recordAndPublish(index, result);
-          if (result.retryable && remainingPending > 0) scheduleUploadRetry(index, entry);
+          scheduleUploadRefresh(index, entry, result);
           return result;
         }, signal),
       ),
@@ -1535,6 +1700,7 @@ export async function fetchRunEvidence(
   let cursor: string | undefined;
   let lastData: Record<string, unknown> = {};
   for (let page = 0; page < MAX_COLLECTION_PAGES; page += 1) {
+    const pageClock = captureUploadClock();
     const { data } = await apiClient.get<unknown>(
       `/runs/${encodeURIComponent(runId)}/evidence`,
       {
@@ -1543,13 +1709,16 @@ export async function fetchRunEvidence(
         signal,
       },
     );
-    const pageClock = captureUploadClock();
+    const pageArrivalClock = captureUploadClock();
     if (!isRecord(data) || !Array.isArray(data.items)) {
-      return stampLiveUploadReceipts(adaptEvidenceCollection(data), pageClock);
+      return expireStaleUploadEvidence(
+        stampLiveUploadReceipts(adaptEvidenceCollection(data), pageClock),
+        pageArrivalClock,
+      );
     }
     lastData = data;
     for (const item of data.items) {
-      const entry: PagedEvidenceEntry = { item, pageClock };
+      const entry: PagedEvidenceEntry = { item, pageClock, pageArrivalClock };
       const index = results.length;
       const syncResult = enrichSyncEvidenceEntry(runId, entry);
       if (syncResult === null) {
@@ -1817,7 +1986,12 @@ export function applyUploadEvidenceUpdate(
   const nextReceipt = isLive ? update.receivedAt : null;
   const nextWallReceipt = isLive ? (update.wallReceivedAt ?? null) : null;
   const existingReceipt = contract.uploadExcerptReceivedAt?.[update.evidence.id];
-  if (nextReceipt !== null && existingReceipt !== undefined && nextReceipt < existingReceipt) {
+  const updateTimestamp = update.dispatchedAt ?? nextReceipt;
+  if (
+    updateTimestamp !== null &&
+    existingReceipt !== undefined &&
+    updateTimestamp < existingReceipt
+  ) {
     return contract;
   }
 

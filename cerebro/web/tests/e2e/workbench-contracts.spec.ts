@@ -13,6 +13,7 @@ import {
   applyUploadEvidenceUpdate,
   createBoundedScheduler,
   evidenceRefetchInterval,
+  EXCERPT_REQUEST_TIMEOUT_MS,
   expireStaleUploadEvidence,
   nextUploadEvidenceDeadline,
   nextUploadEvidenceRemainingMs,
@@ -1146,5 +1147,110 @@ test.describe('workbench transport contracts', () => {
     expect(await slowTask).toBe('slow');
     expect(active).toBe(0);
     expect(peak).toBe(4);
+  });
+
+  test('ignores out-of-order older non-live upload updates while applying newer purges and rejecting stale live receipts', () => {
+    const base = adaptEvidenceCollection({
+      items: [
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-order',
+          source_type: 'uploaded_document',
+          excerpt: 'Fresh upload excerpt',
+        },
+      ],
+    });
+    const current = {
+      ...base,
+      uploadExcerptReceivedAt: { 'ev-upload-order': 30_000 },
+      uploadExcerptWallReceivedAt: { 'ev-upload-order': 1_030_000 },
+    };
+    const unavailableEvidence = adaptEvidence({
+      ...unavailableEvidenceFixture,
+      evidence_id: 'ev-upload-order',
+      source_type: 'uploaded_document',
+      excerpt: null,
+    }).value;
+    if (unavailableEvidence === null) throw new Error('Expected valid unavailable upload evidence');
+
+    // A delayed timeout/503 from an earlier dispatch (t=10s) must not clobber a newer receipt (t=30s).
+    const olderFailure = applyUploadEvidenceUpdate(
+      current,
+      {
+        evidence: unavailableEvidence,
+        receivedAt: null,
+        dispatchedAt: 10_000,
+        retryable: true,
+      },
+      { monotonicMs: 35_000, wallMs: 1_035_000 },
+    );
+    expect(olderFailure).toBe(current);
+
+    // A confirmed purge dispatched at or after the current receipt (t=30s) clears the live excerpt.
+    const newerPurge = applyUploadEvidenceUpdate(
+      current,
+      {
+        evidence: unavailableEvidence,
+        receivedAt: null,
+        dispatchedAt: 30_000,
+        retryable: false,
+      },
+      { monotonicMs: 35_000, wallMs: 1_035_000 },
+    );
+    expect(newerPurge.items[0]).toMatchObject({
+      id: 'ev-upload-order',
+      availability: 'unavailable',
+      excerpt: null,
+    });
+    expect(newerPurge.uploadExcerptReceivedAt).toBeUndefined();
+    expect(newerPurge.hasRetryableExcerptErrors).toBeUndefined();
+  });
+
+  test('prioritizes high-priority upload refresh/retry tasks ahead of queued normal tasks without exceeding concurrency cap', async () => {
+    expect(EXCERPT_REQUEST_TIMEOUT_MS).toBeGreaterThan(0);
+    expect(EXCERPT_REQUEST_TIMEOUT_MS).toBeLessThan(UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS);
+
+    const scheduler = createBoundedScheduler(2);
+    const started: string[] = [];
+    const gates: (() => void)[] = [];
+    const enqueue = (label: string, priority: 'high' | 'normal' = 'normal', signal?: AbortSignal) =>
+      scheduler.run(
+        () =>
+          new Promise<string>((resolve) => {
+            started.push(label);
+            gates.push(() => resolve(label));
+          }),
+        signal,
+        { priority },
+      );
+
+    const t1 = enqueue('normal-1');
+    const t2 = enqueue('normal-2');
+    const t3 = enqueue('normal-3');
+    const abortedHighController = new AbortController();
+    const abortedHigh = enqueue('high-aborted', 'high', abortedHighController.signal);
+    const highRefresh = enqueue('high-refresh', 'high');
+    abortedHighController.abort();
+
+    await expect(abortedHigh).rejects.toMatchObject({ name: 'AbortError' });
+    expect(started).toEqual(['normal-1', 'normal-2']);
+
+    gates.shift()?.();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(started).toEqual(['normal-1', 'normal-2', 'high-refresh']);
+
+    gates.shift()?.();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(started).toEqual(['normal-1', 'normal-2', 'high-refresh', 'normal-3']);
+
+    while (gates.length > 0) {
+      gates.shift()?.();
+    }
+    expect(await Promise.all([t1, t2, t3, highRefresh])).toEqual([
+      'normal-1',
+      'normal-2',
+      'normal-3',
+      'high-refresh',
+    ]);
   });
 });
