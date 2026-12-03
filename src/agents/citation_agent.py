@@ -77,10 +77,35 @@ _UNRESOLVED_DOI_STATUSES: Final[dict[str, str]] = {
 }
 
 
+def _crossref_record_matches_doi(record: dict[str, Any], canon: str) -> bool:
+    if "crossref_doi_digest" in record:
+        stored_doi_digest = record.get("crossref_doi_digest")
+        return (
+            isinstance(stored_doi_digest, str)
+            and is_valid_verification_digest(stored_doi_digest)
+            and hmac.compare_digest(stored_doi_digest, doi_verification_digest(canon))
+            and record.get("doi_matched") is not False
+        )
+    doi_matched = record.get("doi_matched")
+    if isinstance(doi_matched, bool):
+        return doi_matched
+    crossref_canon = _doi_lookup_key(record.get("crossref_doi"))
+    return crossref_canon is not None and crossref_canon == canon
+
+
+def _crossref_record_matches_title(
+    record: dict[str, Any], source: dict[str, Any]
+) -> bool:
+    source_title = source.get("title") if isinstance(source.get("title"), str) else ""
+    if "title_fingerprints" in record:
+        return title_fingerprints_match(source_title, record.get("title_fingerprints"))
+    crossref_title = record.get("title") if isinstance(record.get("title"), str) else ""
+    return titles_match(source_title, crossref_title)
+
+
 def _evaluate_crossref_lookup(
     source: dict[str, Any], canon: str, lookup: dict[str, Any]
 ) -> tuple[str, str | None]:
-    evidence_id = lookup.get("evidence_id")
     if not lookup.get("resolved"):
         reason = lookup.get("reason")
         status = (
@@ -90,43 +115,14 @@ def _evaluate_crossref_lookup(
         )
         return status, None
 
+    evidence_id = lookup.get("evidence_id")
     record = lookup.get("record")
     if not isinstance(record, dict):
         return "doi_lookup_failed", evidence_id
-
-    if "crossref_doi_digest" in record:
-        stored_doi_digest = record.get("crossref_doi_digest")
-        if (
-            not isinstance(stored_doi_digest, str)
-            or not is_valid_verification_digest(stored_doi_digest)
-            or not hmac.compare_digest(
-                stored_doi_digest, doi_verification_digest(canon)
-            )
-        ):
-            return "doi_mismatch", evidence_id
-        if record.get("doi_matched") is False:
-            return "doi_mismatch", evidence_id
-    else:
-        doi_matched = record.get("doi_matched")
-        if isinstance(doi_matched, bool):
-            if not doi_matched:
-                return "doi_mismatch", evidence_id
-        else:
-            crossref_canon = _doi_lookup_key(record.get("crossref_doi"))
-            if crossref_canon is None or crossref_canon != canon:
-                return "doi_mismatch", evidence_id
-
-    source_title = source.get("title") if isinstance(source.get("title"), str) else ""
-    if "title_fingerprints" in record:
-        if not title_fingerprints_match(source_title, record.get("title_fingerprints")):
-            return "title_mismatch", evidence_id
-    else:
-        crossref_title = (
-            record.get("title") if isinstance(record.get("title"), str) else ""
-        )
-        if not titles_match(source_title, crossref_title):
-            return "title_mismatch", evidence_id
-
+    if not _crossref_record_matches_doi(record, canon):
+        return "doi_mismatch", evidence_id
+    if not _crossref_record_matches_title(record, source):
+        return "title_mismatch", evidence_id
     return "resolved", evidence_id
 
 

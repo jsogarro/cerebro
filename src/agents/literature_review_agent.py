@@ -99,22 +99,16 @@ def _is_valid_arxiv_id(candidate: str) -> bool:
         return False
     year = int(match.group("year"))
     month = int(match.group("month"))
-    if not 1 <= month <= 12:
-        return False
     seq = match.group("seq")
+    if not 1 <= month <= 12 or int(seq) < 1:
+        return False
     if new_match is not None:
-        if (year, month) < (7, 4):
-            return False
-        if len(seq) != (5 if year >= 15 else 4):
-            return False
+        era_valid = (year, month) >= (7, 4) and len(seq) == (5 if year >= 15 else 4)
     else:
         full_year = 1900 + year if year >= 91 else 2000 + year
-        if not (1991, 8) <= (full_year, month) <= (2007, 3):
-            return False
-    if int(seq) < 1:
-        return False
+        era_valid = (1991, 8) <= (full_year, month) <= (2007, 3)
     version = match.group("version")
-    return version is None or not version.startswith("0")
+    return era_valid and (version is None or not version.startswith("0"))
 
 
 def _extract_arxiv_path_id(path: str) -> str | None:

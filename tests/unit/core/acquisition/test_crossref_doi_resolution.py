@@ -3037,3 +3037,97 @@ class TestCitationAgentCrossrefVerification:
                 },
             )
             assert status == "doi_mismatch", f"expected fail-closed for {bad_digest!r}"
+
+    def test_evaluate_crossref_lookup_preserves_digest_fallback_and_malformed_record_paths(
+        self,
+    ) -> None:
+        """Direct branch parity for _evaluate_crossref_lookup after complexity refactor."""
+        from src.agents.citation_agent import _evaluate_crossref_lookup
+        from src.agents.integrations.mcp_tool_specs import (
+            doi_verification_digest,
+            title_token_fingerprints,
+        )
+
+        source = {"title": "Expected Source Title", "doi": "10.1234/ok"}
+        valid_digest = doi_verification_digest("10.1234/ok")
+        valid_fps = title_token_fingerprints("Expected Source Title")
+
+        assert _evaluate_crossref_lookup(
+            source,
+            "10.1234/ok",
+            {"resolved": False, "reason": "not_found", "evidence_id": "ev-0"},
+        ) == ("doi_not_found", None)
+        assert _evaluate_crossref_lookup(
+            source,
+            "10.1234/ok",
+            {"resolved": False, "reason": 404, "evidence_id": "ev-0"},
+        ) == ("doi_lookup_failed", None)
+        assert _evaluate_crossref_lookup(
+            source,
+            "10.1234/ok",
+            {"resolved": True, "evidence_id": "ev-1", "record": "bad"},
+        ) == ("doi_lookup_failed", "ev-1")
+        assert _evaluate_crossref_lookup(
+            source,
+            "10.1234/ok",
+            {
+                "resolved": True,
+                "evidence_id": "ev-1",
+                "record": {
+                    "crossref_doi_digest": valid_digest,
+                    "doi_matched": False,
+                    "title_fingerprints": valid_fps,
+                },
+            },
+        ) == ("doi_mismatch", "ev-1")
+        assert _evaluate_crossref_lookup(
+            source,
+            "10.1234/ok",
+            {
+                "resolved": True,
+                "evidence_id": "ev-2",
+                "record": {"doi_matched": True, "title": "Expected Source Title"},
+            },
+        ) == ("resolved", "ev-2")
+        assert _evaluate_crossref_lookup(
+            source,
+            "10.1234/ok",
+            {
+                "resolved": True,
+                "evidence_id": "ev-2",
+                "record": {"doi_matched": False, "title": "Expected Source Title"},
+            },
+        ) == ("doi_mismatch", "ev-2")
+        assert _evaluate_crossref_lookup(
+            source,
+            "10.1234/ok",
+            {
+                "resolved": True,
+                "evidence_id": "ev-3",
+                "record": {
+                    "crossref_doi": "10.1234/OK",
+                    "title": "Expected Source Title",
+                },
+            },
+        ) == ("resolved", "ev-3")
+        assert _evaluate_crossref_lookup(
+            source,
+            "10.1234/ok",
+            {
+                "resolved": True,
+                "evidence_id": "ev-3",
+                "record": {
+                    "crossref_doi": "10.1234/other",
+                    "title": "Expected Source Title",
+                },
+            },
+        ) == ("doi_mismatch", "ev-3")
+        assert _evaluate_crossref_lookup(
+            source,
+            "10.1234/ok",
+            {
+                "resolved": True,
+                "evidence_id": "ev-4",
+                "record": {"doi_matched": True, "title": "Unrelated Paper"},
+            },
+        ) == ("title_mismatch", "ev-4")
