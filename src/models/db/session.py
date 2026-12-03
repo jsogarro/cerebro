@@ -6,12 +6,12 @@ Provides utilities for managing database connections and sessions.
 
 import asyncio
 import gc
+import traceback
 import uuid
 import weakref
-from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from typing import Any, TypeGuard
 from weakref import WeakKeyDictionary
@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from sqlalchemy.orm import Session, SessionTransaction
 from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool, StaticPool
 from sqlalchemy.util import await_only
 from structlog import get_logger
@@ -49,6 +50,12 @@ def _current_task() -> asyncio.Task[Any] | None:
 _ACTIVE_STATIC_POOL_SCOPES: ContextVar[frozenset[object]] = ContextVar(
     "_active_static_pool_scopes", default=frozenset()
 )
+_ACTIVE_CHECKOUT_SESSION: ContextVar[weakref.ref[Any] | None] = ContextVar(
+    "_active_checkout_session", default=None
+)
+_SESSION_CREATOR_TASKS: WeakKeyDictionary[Any, weakref.ref[asyncio.Task[Any]]] = (
+    WeakKeyDictionary()
+)
 
 
 def _noop_weakref_callback(_ref: Any) -> None:
@@ -63,10 +70,81 @@ def _is_live_fairy(fairy: Any) -> bool:
     )
 
 
+def _extract_sync_session(target: Any) -> Any | None:
+    sync_session = getattr(target, "sync_session", None)
+    if sync_session is not None:
+        return sync_session
+    if isinstance(target, Session):
+        return target
+    return None
+
+
+def _clear_exception_frames(exc: BaseException | None) -> None:
+    if exc is None:
+        return
+    stack: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if current.__traceback__ is not None:
+            traceback.clear_frames(current.__traceback__)
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
+        if current.__context__ is not None:
+            stack.append(current.__context__)
+        sub_excs = getattr(current, "exceptions", None)
+        if sub_excs:
+            stack.extend(sub_excs)
+
+
+def _task_holds_any_target(task: asyncio.Task[Any], target_ids: set[int]) -> bool:
+    coro: Any = task.get_coro()
+    seen: set[int] = set()
+    while coro is not None and id(coro) not in seen:
+        seen.add(id(coro))
+        frame = (
+            getattr(coro, "cr_frame", None)
+            or getattr(coro, "gi_frame", None)
+            or getattr(coro, "ag_frame", None)
+        )
+        if frame is not None:
+            for val in frame.f_locals.values():
+                if id(val) in target_ids:
+                    return True
+                sync_session = getattr(val, "sync_session", None)
+                if sync_session is not None and id(sync_session) in target_ids:
+                    return True
+        coro = (
+            getattr(coro, "cr_await", None)
+            or getattr(coro, "gi_yieldfrom", None)
+            or getattr(coro, "ag_await", None)
+        )
+    return False
+
+
+@dataclass
+class _ScopeEntry:
+    task_ref: weakref.ref[asyncio.Task[Any]]
+    session_ref: weakref.ref[Any] | None = None
+
+
 @dataclass
 class _StaticPoolOwner:
-    task: asyncio.Task[Any]
-    scope_tasks: dict[object, asyncio.Task[Any]] = field(default_factory=dict)
+    task_ref: weakref.ref[asyncio.Task[Any]]
+    scopes: dict[object, _ScopeEntry] = field(default_factory=dict)
+    gc_reclaimed: bool = False
+
+    @property
+    def task(self) -> asyncio.Task[Any] | None:
+        return self.task_ref()
+
+    def is_task_done(self) -> bool:
+        task = self.task_ref()
+        return task is None or task.done()
 
 
 class _StaticPoolOwnership:
@@ -75,131 +153,290 @@ class _StaticPoolOwnership:
     Serializes explicit session scopes (``sqlite_static_pool_lock``) and raw
     pool checkouts (``StaticPool._do_get`` / ``_do_return_conn``) through one
     lock so concurrent callers never interleave transactions on the single
-    physical SQLite connection. Child and shielded tasks spawned inside an
-    active scope inherit its token via ``ContextVar`` so they never deadlock
-    against their enclosing scope.
+    physical SQLite connection. Child and shielded tasks inherit scope tokens
+    via ``ContextVar`` bound to the exact session or physical checkout, while
+    physical connection creation and checkouts stay serialized across tasks.
     """
 
     def __init__(self) -> None:
         self._owner: _StaticPoolOwner | None = None
-        self._scope_depth = 0
         self._checkout_count = 0
         self._pending_checkouts = 0
-        self._live_fairies: list[weakref.ref[Any]] = []
-        self._waiters: deque[asyncio.Future[None]] = deque()
+        self._checkout_task_ref: weakref.ref[asyncio.Task[Any]] | None = None
+        self._pending_session_ref: weakref.ref[Any] | None = None
+        self._live_checkouts: list[
+            tuple[weakref.ref[Any], weakref.ref[Any] | None]
+        ] = []
+        self._waiters: list[asyncio.Future[None]] = []
 
     @property
     def active_checkouts(self) -> int:
         return self._checkout_count
 
-    def _wake_next(self) -> None:
-        while self._waiters:
-            waiter = self._waiters.popleft()
+    def _wake_all(self) -> None:
+        waiters = self._waiters
+        if not waiters:
+            return
+        self._waiters = []
+        for waiter in waiters:
             if not waiter.done():
                 waiter.set_result(None)
-                return
 
     def _set_owner(self, task: asyncio.Task[Any]) -> _StaticPoolOwner:
         if self._owner is not None:
-            self._owner.task.remove_done_callback(self._on_owner_task_done)
-        owner = _StaticPoolOwner(task=task)
+            prev_task = self._owner.task
+            if prev_task is not None:
+                prev_task.remove_done_callback(self._on_owner_task_done)
+        owner = _StaticPoolOwner(task_ref=weakref.ref(task))
         self._owner = owner
         task.add_done_callback(self._on_owner_task_done)
         return owner
 
     def _clear_owner(self) -> None:
         if self._owner is not None:
-            self._owner.task.remove_done_callback(self._on_owner_task_done)
+            prev_task = self._owner.task
+            if prev_task is not None:
+                prev_task.remove_done_callback(self._on_owner_task_done)
             self._owner = None
 
-    def _live_fairy_set(self) -> set[Any]:
-        live: set[Any] = set()
-        kept: list[weakref.ref[Any]] = []
-        for ref in self._live_fairies:
-            fairy = ref()
-            if _is_live_fairy(fairy):
-                kept.append(ref)
-                live.add(fairy)
-        self._live_fairies = kept
-        return live
+    def _set_checkout_task(self, task: asyncio.Task[Any]) -> None:
+        prev = (
+            self._checkout_task_ref() if self._checkout_task_ref is not None else None
+        )
+        if prev is task:
+            return
+        if prev is not None:
+            prev.remove_done_callback(self._on_checkout_task_done)
+        self._checkout_task_ref = weakref.ref(task)
+        if self._owner is None or self._owner.task is not task:
+            task.add_done_callback(self._on_checkout_task_done)
 
-    def _matches_owner(
-        self, task: asyncio.Task[Any], held_fairies: set[Any] | None = None
+    def _clear_checkout_task(self) -> None:
+        prev = (
+            self._checkout_task_ref() if self._checkout_task_ref is not None else None
+        )
+        if prev is not None:
+            prev.remove_done_callback(self._on_checkout_task_done)
+        self._checkout_task_ref = None
+
+    def _prune_live_checkouts(self) -> tuple[set[Any], set[Any]]:
+        live_fairies: set[Any] = set()
+        live_sessions: set[Any] = set()
+        kept: list[tuple[weakref.ref[Any], weakref.ref[Any] | None]] = []
+        for fairy_ref, session_ref in self._live_checkouts:
+            fairy = fairy_ref()
+            if _is_live_fairy(fairy):
+                kept.append((fairy_ref, session_ref))
+                live_fairies.add(fairy)
+                if session_ref is not None:
+                    sess = session_ref()
+                    if sess is not None:
+                        live_sessions.add(sess)
+        self._live_checkouts = kept
+        return live_fairies, live_sessions
+
+    def _is_same_task_live_conflict(self, task: asyncio.Task[Any]) -> bool:
+        live_fairies, live_sessions = self._prune_live_checkouts()
+        if not live_fairies:
+            return False
+        for sess in live_sessions:
+            creator_ref = _SESSION_CREATOR_TASKS.get(sess)
+            if creator_ref is not None and creator_ref() is task:
+                return True
+        target_ids = {id(obj) for obj in live_fairies} | {
+            id(obj) for obj in live_sessions
+        }
+        return _task_holds_any_target(task, target_ids)
+
+    def _scope_matches_caller(
+        self,
+        owner: _StaticPoolOwner,
+        caller_session: Any | None,
+        *,
+        allow_raw_checkout: bool = False,
+    ) -> bool:
+        matched_tokens = owner.scopes.keys() & _ACTIVE_STATIC_POOL_SCOPES.get()
+        if not matched_tokens:
+            return False
+        for token in matched_tokens:
+            entry = owner.scopes[token]
+            if entry.session_ref is None:
+                return True
+            if caller_session is None:
+                if allow_raw_checkout:
+                    return True
+            elif entry.session_ref() is caller_session:
+                return True
+        return False
+
+    def _can_acquire_scope(
+        self,
+        task: asyncio.Task[Any],
+        target_session: Any | None,
+        held_fairies: set[Any] | None,
     ) -> bool:
         owner = self._owner
         if owner is None:
-            return False
+            return True
+        live_fairies, _ = self._prune_live_checkouts()
+        if held_fairies and (held_fairies & live_fairies):
+            return True
         if owner.task is task:
             return True
-        if owner.scope_tasks and (
-            owner.scope_tasks.keys() & _ACTIVE_STATIC_POOL_SCOPES.get()
-        ):
+        if self._scope_matches_caller(owner, target_session):
             return True
-        return bool(
-            held_fairies
-            and owner.task.done()
-            and (held_fairies & self._live_fairy_set())
-        )
+        if owner.is_task_done() and self._is_same_task_live_conflict(task):
+            raise RuntimeError(
+                "Cannot start an isolated SQLite StaticPool scope while this task "
+                "holds another open checkout on the shared StaticPool connection"
+            )
+        return False
 
-    def _reclaim_abandoned_owner(self) -> None:
+    def _can_acquire_checkout(
+        self, task: asyncio.Task[Any], checkout_session: Any | None
+    ) -> bool:
         owner = self._owner
-        if owner is None or not owner.task.done() or self._pending_checkouts > 0:
+        if owner is None:
+            return True
+        if self._checkout_count > 0:
+            checkout_task = (
+                self._checkout_task_ref()
+                if self._checkout_task_ref is not None
+                else None
+            )
+            if checkout_task is None or checkout_task.done():
+                if self._is_same_task_live_conflict(task):
+                    raise RuntimeError(
+                        "Cannot check out another SQLite StaticPool connection while "
+                        "this task holds an open checkout on the shared StaticPool connection"
+                    )
+                return False
+            if checkout_task is not task:
+                return False
+        if owner.task is task:
+            return True
+        if self._scope_matches_caller(owner, checkout_session, allow_raw_checkout=True):
+            return True
+        if owner.is_task_done() and self._is_same_task_live_conflict(task):
+            raise RuntimeError(
+                "Cannot check out another SQLite StaticPool connection while "
+                "this task holds an open checkout on the shared StaticPool connection"
+            )
+        return False
+
+    def _clear_done_task_exception_if_holding(
+        self, done_task: asyncio.Task[Any] | None
+    ) -> None:
+        if done_task is None or done_task.cancelled():
             return
-        for scope_task in owner.scope_tasks.values():
-            if not scope_task.done():
-                existing_scopes = dict(owner.scope_tasks)
-                transferred = self._set_owner(scope_task)
-                transferred.scope_tasks.update(existing_scopes)
-                return
-        if self._checkout_count > 0 or self._scope_depth > 0:
+        exc = getattr(done_task, "_exception", None)
+        if exc is not None:
+            _clear_exception_frames(exc)
+
+    def _reclaim_dead_checkout_while_owner_alive(
+        self, done_task: asyncio.Task[Any] | None
+    ) -> None:
+        if self._checkout_count == 0:
+            return
+        checkout_task = (
+            self._checkout_task_ref() if self._checkout_task_ref is not None else None
+        )
+        if checkout_task is not None and not checkout_task.done():
+            return
+        if done_task is not None:
+            self._clear_done_task_exception_if_holding(done_task)
+        gc.collect()
+        live_fairies, _ = self._prune_live_checkouts()
+        if not live_fairies:
+            self._checkout_count = 0
+            self._clear_checkout_task()
+            self._wake_all()
+
+    def _transfer_to_live_scope(self, owner: _StaticPoolOwner) -> bool:
+        live_scopes: dict[object, _ScopeEntry] = {}
+        next_live_task: asyncio.Task[Any] | None = None
+        for token, entry in list(owner.scopes.items()):
+            scope_task = entry.task_ref()
+            if scope_task is not None and not scope_task.done():
+                live_scopes[token] = entry
+                if next_live_task is None:
+                    next_live_task = scope_task
+        if next_live_task is None:
+            return False
+        transferred = self._set_owner(next_live_task)
+        transferred.scopes.update(live_scopes)
+        return True
+
+    def _reclaim_abandoned_owner(
+        self, done_task: asyncio.Task[Any] | None = None
+    ) -> None:
+        owner = self._owner
+        if owner is None or self._pending_checkouts > 0:
+            return
+        if not owner.is_task_done():
+            self._reclaim_dead_checkout_while_owner_alive(done_task)
+            return
+        if self._transfer_to_live_scope(owner):
+            return
+        if (self._checkout_count > 0 or owner.scopes) and not owner.gc_reclaimed:
+            owner.gc_reclaimed = True
+            self._clear_done_task_exception_if_holding(done_task)
             # Break SQLAlchemy Connection/Transaction reference cycles for
             # unreachable sessions whose owning task already exited. Live
             # sessions still referenced by a parent task survive collection.
             gc.collect()
         if self._owner is not owner:
             return
-        live_count = len(self._live_fairy_set())
-        if live_count > 0:
-            self._checkout_count = min(self._checkout_count, live_count)
+        live_fairies, _ = self._prune_live_checkouts()
+        if live_fairies:
+            self._checkout_count = min(self._checkout_count, len(live_fairies))
             return
         self._clear_owner()
-        self._scope_depth = 0
+        self._clear_checkout_task()
         self._checkout_count = 0
-        self._live_fairies.clear()
-        self._wake_next()
+        self._live_checkouts.clear()
+        self._wake_all()
 
     def _on_owner_task_done(self, done_task: asyncio.Task[Any]) -> None:
         if self._owner is None or self._owner.task is not done_task:
             return
-        self._reclaim_abandoned_owner()
+        self._reclaim_abandoned_owner(done_task=done_task)
+
+    def _on_checkout_task_done(self, done_task: asyncio.Task[Any]) -> None:
+        checkout_task = (
+            self._checkout_task_ref() if self._checkout_task_ref is not None else None
+        )
+        if checkout_task is not done_task:
+            return
+        self._reclaim_abandoned_owner(done_task=done_task)
 
     def _release_if_idle(self) -> None:
+        has_scopes = self._owner is not None and bool(self._owner.scopes)
         if (
-            self._scope_depth == 0
+            not has_scopes
             and self._checkout_count == 0
             and self._pending_checkouts == 0
         ):
             self._clear_owner()
-            self._live_fairies.clear()
-            self._wake_next()
+            self._clear_checkout_task()
+            self._live_checkouts.clear()
+            self._wake_all()
 
     def _claim_or_adopt(
         self, task: asyncio.Task[Any], held_fairies: set[Any] | None = None
     ) -> _StaticPoolOwner:
         if self._owner is None:
             return self._set_owner(task)
-        if self._owner.task.done() and held_fairies:
-            existing_scopes = dict(self._owner.scope_tasks)
+        if self._owner.is_task_done() and held_fairies:
+            existing_scopes = dict(self._owner.scopes)
             adopted = self._set_owner(task)
-            adopted.scope_tasks.update(existing_scopes)
+            adopted.scopes.update(existing_scopes)
             return adopted
         return self._owner
 
-    async def _wait_for_ownership(
-        self, task: asyncio.Task[Any], held_fairies: set[Any] | None = None
-    ) -> None:
+    async def _wait_until(self, predicate: Callable[[], bool]) -> None:
         self._reclaim_abandoned_owner()
-        while self._owner is not None and not self._matches_owner(task, held_fairies):
+        while not predicate():
             fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             self._waiters.append(fut)
             try:
@@ -208,79 +445,145 @@ class _StaticPoolOwnership:
                 if fut in self._waiters:
                     self._waiters.remove(fut)
                 elif fut.done() and not fut.cancelled():
-                    self._wake_next()
+                    self._wake_all()
                 raise
             self._reclaim_abandoned_owner()
-        self._claim_or_adopt(task, held_fairies)
 
-    @asynccontextmanager
-    async def acquire_scope(
-        self, *, held_fairies: set[Any] | None = None
-    ) -> AsyncIterator[None]:
+    async def enter_scope(
+        self,
+        *,
+        target_session: Any | None = None,
+        held_fairies: set[Any] | None = None,
+    ) -> tuple[_StaticPoolOwner, object, Token[frozenset[object]]] | None:
         task = _current_task()
         if task is None:
-            yield
-            return
+            return None
         self._reclaim_abandoned_owner()
-        if self._owner is not None and not self._matches_owner(task, held_fairies):
-            await self._wait_for_ownership(task, held_fairies)
+        if not self._can_acquire_scope(task, target_session, held_fairies):
+            await self._wait_until(
+                lambda: self._can_acquire_scope(task, target_session, held_fairies)
+            )
         owner = self._claim_or_adopt(task, held_fairies)
         scope_token = object()
-        owner.scope_tasks[scope_token] = task
+        session_ref = (
+            weakref.ref(target_session) if target_session is not None else None
+        )
+        owner.scopes[scope_token] = _ScopeEntry(
+            task_ref=weakref.ref(task),
+            session_ref=session_ref,
+        )
         ctx_reset = _ACTIVE_STATIC_POOL_SCOPES.set(
             _ACTIVE_STATIC_POOL_SCOPES.get() | {scope_token}
         )
-        self._scope_depth += 1
+        return owner, scope_token, ctx_reset
+
+    def exit_scope(
+        self,
+        entered_owner: _StaticPoolOwner,
+        scope_token: object,
+        ctx_reset: Token[frozenset[object]],
+    ) -> None:
         try:
-            yield
-        finally:
-            try:
-                _ACTIVE_STATIC_POOL_SCOPES.reset(ctx_reset)
-            except ValueError:
-                _ACTIVE_STATIC_POOL_SCOPES.set(
-                    _ACTIVE_STATIC_POOL_SCOPES.get() - {scope_token}
-                )
-            if self._owner is not None:
-                self._owner.scope_tasks.pop(scope_token, None)
-            self._scope_depth = max(0, self._scope_depth - 1)
-            self._release_if_idle()
+            _ACTIVE_STATIC_POOL_SCOPES.reset(ctx_reset)
+        except ValueError:
+            _ACTIVE_STATIC_POOL_SCOPES.set(
+                _ACTIVE_STATIC_POOL_SCOPES.get() - {scope_token}
+            )
+        entered_owner.scopes.pop(scope_token, None)
+        if self._owner is not None:
+            self._owner.scopes.pop(scope_token, None)
+        self._release_if_idle()
 
     def acquire_checkout(self) -> bool:
         task = _current_task()
         if task is None:
             return False
+        checkout_session_ref = _ACTIVE_CHECKOUT_SESSION.get()
+        checkout_session = (
+            checkout_session_ref() if checkout_session_ref is not None else None
+        )
         self._reclaim_abandoned_owner()
-        if self._owner is not None and not self._matches_owner(task):
-            await_only(self._wait_for_ownership(task))
-        else:
-            self._claim_or_adopt(task)
+        if not self._can_acquire_checkout(task, checkout_session):
+            await_only(
+                self._wait_until(
+                    lambda: self._can_acquire_checkout(task, checkout_session)
+                )
+            )
+        self._claim_or_adopt(task)
+        self._set_checkout_task(task)
         self._checkout_count += 1
         self._pending_checkouts += 1
+        self._pending_session_ref = (
+            weakref.ref(checkout_session) if checkout_session is not None else None
+        )
         return True
 
     def abort_pending_checkout(self) -> None:
+        self._pending_session_ref = None
         self._pending_checkouts = max(0, self._pending_checkouts - 1)
         self._checkout_count = max(0, self._checkout_count - 1)
+        if self._checkout_count == 0:
+            self._clear_checkout_task()
         self._release_if_idle()
+        if self._checkout_count == 0:
+            self._wake_all()
 
     def record_fairy(self, fairy: Any) -> None:
         self._pending_checkouts = max(0, self._pending_checkouts - 1)
-        self._live_fairies.append(weakref.ref(fairy, _noop_weakref_callback))
+        session_ref = self._pending_session_ref
+        self._pending_session_ref = None
+        self._live_checkouts.append(
+            (weakref.ref(fairy, _noop_weakref_callback), session_ref)
+        )
 
     def release_checkout(self, record: Any | None = None) -> None:
         if self._checkout_count > 0:
             self._checkout_count -= 1
-        prev_live = len(self._live_fairies)
-        new_live = len(self._live_fairy_set())
+        prev_live = len(self._live_checkouts)
+        live_fairies, _ = self._prune_live_checkouts()
+        new_live = len(live_fairies)
         if new_live == prev_live and self._pending_checkouts > 0:
             self._pending_checkouts -= 1
+            self._pending_session_ref = None
         elif self._pending_checkouts == 0:
-            while len(self._live_fairies) > self._checkout_count:
-                self._live_fairies.pop()
-            self._checkout_count = min(self._checkout_count, len(self._live_fairies))
-        if self._checkout_count > 0 and record is not None and self._live_fairies:
-            record.fairy_ref = self._live_fairies[-1]
+            while len(self._live_checkouts) > self._checkout_count:
+                self._live_checkouts.pop()
+            self._checkout_count = min(self._checkout_count, len(self._live_checkouts))
+        if self._checkout_count == 0:
+            self._clear_checkout_task()
+        if self._checkout_count > 0 and record is not None and self._live_checkouts:
+            record.fairy_ref = self._live_checkouts[-1][0]
         self._release_if_idle()
+        if self._checkout_count == 0:
+            self._wake_all()
+
+
+class _StaticPoolScope:
+    def __init__(self, target: Any) -> None:
+        self._target = target
+        self._ownership: _StaticPoolOwnership | None = None
+        self._entered: (
+            tuple[_StaticPoolOwner, object, Token[frozenset[object]]] | None
+        ) = None
+
+    async def __aenter__(self) -> None:
+        pool = _extract_sqlite_static_pool(self._target)
+        if pool is None:
+            return
+        ownership = _get_or_create_static_pool_ownership(pool)
+        self._ownership = ownership
+        target_session = _extract_sync_session(self._target)
+        held_fairies = _session_pool_fairies(self._target, pool)
+        self._entered = await ownership.enter_scope(
+            target_session=target_session,
+            held_fairies=held_fairies,
+        )
+
+    async def __aexit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        if self._ownership is not None and self._entered is not None:
+            entered_owner, scope_token, ctx_reset = self._entered
+            self._entered = None
+            self._ownership.exit_scope(entered_owner, scope_token, ctx_reset)
 
 
 _SQLITE_STATIC_POOL_OWNERSHIP: WeakKeyDictionary[StaticPool, _StaticPoolOwnership] = (
@@ -316,6 +619,32 @@ def _on_sqlite_static_pool_checkout(
         ownership.record_fairy(fairy)
 
 
+def _install_session_tracking_hooks() -> None:
+    orig_connection_for_bind = SessionTransaction._connection_for_bind
+    orig_session_init = Session.__init__
+
+    def _tracked_connection_for_bind(
+        self: SessionTransaction, bind: Any, execution_options: Any = None
+    ) -> Any:
+        if _extract_sqlite_static_pool(bind) is None:
+            return orig_connection_for_bind(self, bind, execution_options)
+        token = _ACTIVE_CHECKOUT_SESSION.set(weakref.ref(self.session))
+        try:
+            return orig_connection_for_bind(self, bind, execution_options)
+        finally:
+            _ACTIVE_CHECKOUT_SESSION.reset(token)
+
+    def _tracked_session_init(self: Session, *args: Any, **kwargs: Any) -> None:
+        orig_session_init(self, *args, **kwargs)
+        if _extract_sqlite_static_pool(self.bind) is not None:
+            task = _current_task()
+            if task is not None:
+                _SESSION_CREATOR_TASKS[self] = weakref.ref(task)
+
+    SessionTransaction._connection_for_bind = _tracked_connection_for_bind  # type: ignore[method-assign]
+    Session.__init__ = _tracked_session_init  # type: ignore[method-assign]
+
+
 def _install_static_pool_class_hooks() -> None:
     if getattr(StaticPool._do_get, "_cerebro_static_pool_hook", False):
         return
@@ -349,6 +678,7 @@ def _install_static_pool_class_hooks() -> None:
     _exclusive_do_get._cerebro_static_pool_hook = True  # type: ignore[attr-defined]
     StaticPool._do_get = _exclusive_do_get  # type: ignore[method-assign]
     StaticPool._do_return_conn = _exclusive_do_return_conn  # type: ignore[method-assign]
+    _install_session_tracking_hooks()
     event.listen(StaticPool, "checkout", _on_sqlite_static_pool_checkout, insert=True)
 
 
@@ -428,8 +758,7 @@ def sqlite_static_pool_session_checkouts(target: Any) -> int:
     return len(_session_pool_fairies(target, pool))
 
 
-@asynccontextmanager
-async def sqlite_static_pool_lock(target: Any) -> AsyncIterator[None]:
+def sqlite_static_pool_lock(target: Any) -> _StaticPoolScope:
     """Serialize sessions sharing one SQLite StaticPool from checkout through teardown.
 
     SQLite StaticPool shares a single DBAPI connection across every session, so
@@ -437,14 +766,7 @@ async def sqlite_static_pool_lock(target: Any) -> AsyncIterator[None]:
     another session's transaction during teardown. No-op for PostgreSQL and
     independent-connection SQLite pools (including file-backed WAL).
     """
-    pool = _extract_sqlite_static_pool(target)
-    if pool is None:
-        yield
-        return
-    ownership = _get_or_create_static_pool_ownership(pool)
-    held_fairies = _session_pool_fairies(target, pool)
-    async with ownership.acquire_scope(held_fairies=held_fairies):
-        yield
+    return _StaticPoolScope(target)
 
 
 def get_database_url() -> str:
@@ -645,7 +967,11 @@ async def tenant_session(
     nothing into its next borrower. ``None`` sets nothing: the row policies then
     admit no rows, which is the fail-closed answer for a missing tenant.
     """
-    async with sqlite_static_pool_lock(factory), factory() as session:
+    session_cm = factory()
+    lock_target = (
+        session_cm if _extract_sqlite_static_pool(session_cm) is not None else factory
+    )
+    async with sqlite_static_pool_lock(lock_target), session_cm as session:
         if organization_id is not None:
             scope_to_organization(session, organization_id)
         yield session
@@ -677,8 +1003,14 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
         Database session
     """
     session_factory = get_session_factory()
+    session_cm = session_factory()
+    lock_target = (
+        session_cm
+        if _extract_sqlite_static_pool(session_cm) is not None
+        else session_factory
+    )
 
-    async with sqlite_static_pool_lock(session_factory), session_factory() as session:
+    async with sqlite_static_pool_lock(lock_target), session_cm as session:
         try:
             yield session
             await session.commit()

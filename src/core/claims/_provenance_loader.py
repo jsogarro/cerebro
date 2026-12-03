@@ -25,7 +25,6 @@ from sqlalchemy import (
     true,
 )
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, defer, load_only
 from sqlalchemy.pool import StaticPool
@@ -156,8 +155,13 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
     raw = await conn.get_raw_connection()
     driver_conn = getattr(raw, "driver_connection", None)
     if driver_conn is None:
-        await _begin_sqlite_deferred_snapshot(conn, driver_conn)
-        yield
+        started_snapshot = await _begin_sqlite_deferred_snapshot(conn, driver_conn)
+        try:
+            yield
+        finally:
+            if started_snapshot and not had_session_tx:
+                session.expunge_all()
+                await session.rollback()
         return
 
     async with _lock_for_sqlite_target(driver_conn):
@@ -165,7 +169,7 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
         try:
             yield
         finally:
-            if isinstance(bind, Connection) and started_snapshot and not had_session_tx:
+            if started_snapshot and not had_session_tx:
                 session.expunge_all()
                 await session.rollback()
 
