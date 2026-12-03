@@ -1,4 +1,4 @@
-"""Subprocess tests for CLI --format, RESEARCH_OUTPUT_FORMAT, and ~/.research-cli.env precedence."""
+"""Subprocess and same-process CliRunner tests for CLI output format precedence and config behavior."""
 
 from __future__ import annotations
 
@@ -16,7 +16,11 @@ from typing import Any
 
 import pytest
 import yaml
+from click.testing import CliRunner
 
+import src.cli.client as cli_client_module
+import src.cli.config as cli_config_module
+import src.cli.main as cli_main
 from src.cli.config import CLIConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -247,5 +251,113 @@ def test_config_save_persists_output_format_for_later_runs(
     with pytest.raises(json.JSONDecodeError):
         json.loads(run_proc.stdout)
     parsed = yaml.safe_load(run_proc.stdout)
+    assert isinstance(parsed, dict)
+    assert parsed["run_id"] == "run-001"
+
+
+def _install_isolated_config(
+    monkeypatch: pytest.MonkeyPatch, fresh_config: CLIConfig
+) -> CLIConfig:
+    monkeypatch.setattr(cli_main, "config", fresh_config)
+    monkeypatch.setattr(cli_config_module, "config", fresh_config)
+    monkeypatch.setattr(cli_client_module, "config", fresh_config)
+    return fresh_config
+
+
+def test_same_process_explicit_format_preserves_config_set_and_show(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fresh_config = _install_isolated_config(monkeypatch, CLIConfig())
+    runner = CliRunner()
+
+    set_timeout = runner.invoke(
+        cli_main.cli, ["--format", "json", "config", "set", "api_timeout", "45"]
+    )
+    assert set_timeout.exit_code == 0, set_timeout.output
+    assert "Set api_timeout = 45" in set_timeout.output
+
+    show_timeout = runner.invoke(cli_main.cli, ["config", "show", "api_timeout"])
+    assert show_timeout.exit_code == 0, show_timeout.output
+    assert show_timeout.output.strip() == "api_timeout: 45"
+    assert fresh_config.api_timeout == 45
+
+    set_format = runner.invoke(
+        cli_main.cli, ["--format", "csv", "config", "set", "output_format", "yaml"]
+    )
+    assert set_format.exit_code == 0, set_format.output
+    assert "Set output_format = yaml" in set_format.output
+
+    show_format = runner.invoke(cli_main.cli, ["config", "show", "output_format"])
+    assert show_format.exit_code == 0, show_format.output
+    assert show_format.output.strip() == "output_format: yaml"
+    assert fresh_config.output_format == "yaml"
+
+    show_under_flag = runner.invoke(
+        cli_main.cli, ["--format", "json", "config", "show", "output_format"]
+    )
+    assert show_under_flag.exit_code == 0, show_under_flag.output
+    assert show_under_flag.output.strip() == "output_format: yaml"
+
+
+def test_same_process_explicit_format_does_not_persist_on_config_save(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    home_dir, _ = _isolated_dirs(tmp_path)
+    monkeypatch.setenv("HOME", str(home_dir))
+    fresh_config = _install_isolated_config(
+        monkeypatch, CLIConfig(output_format="yaml")
+    )
+    runner = CliRunner()
+
+    save_result = runner.invoke(cli_main.cli, ["--format", "json", "config", "save"])
+    assert save_result.exit_code == 0, save_result.output
+
+    env_path = home_dir / ".research-cli.env"
+    saved_text = env_path.read_text(encoding="utf-8")
+    assert "RESEARCH_OUTPUT_FORMAT=yaml\n" in saved_text
+    assert "RESEARCH_OUTPUT_FORMAT=json" not in saved_text
+    assert fresh_config.output_format == "yaml"
+
+    set_result = runner.invoke(
+        cli_main.cli, ["--format", "csv", "config", "set", "output_format", "table"]
+    )
+    assert set_result.exit_code == 0, set_result.output
+
+    resave_result = runner.invoke(cli_main.cli, ["--format", "json", "config", "save"])
+    assert resave_result.exit_code == 0, resave_result.output
+
+    resaved_text = env_path.read_text(encoding="utf-8")
+    assert "RESEARCH_OUTPUT_FORMAT=table\n" in resaved_text
+    assert "RESEARCH_OUTPUT_FORMAT=json" not in resaved_text
+    assert "RESEARCH_OUTPUT_FORMAT=csv" not in resaved_text
+
+
+def test_same_process_explicit_format_overrides_formatter_without_mutating_config(
+    monkeypatch: pytest.MonkeyPatch, stub_api_url: str
+) -> None:
+    fresh_config = _install_isolated_config(
+        monkeypatch,
+        CLIConfig(
+            api_url=stub_api_url,
+            auth_token="test-bearer-token",
+            output_format="yaml",
+        ),
+    )
+    runner = CliRunner()
+
+    flag_result = runner.invoke(
+        cli_main.cli, ["--no-color", "--format", "json", "runs", "get", "run-001"]
+    )
+    assert flag_result.exit_code == 0, flag_result.output
+    assert json.loads(flag_result.output)["run_id"] == "run-001"
+    assert fresh_config.output_format == "yaml"
+
+    default_result = runner.invoke(
+        cli_main.cli, ["--no-color", "runs", "get", "run-001"]
+    )
+    assert default_result.exit_code == 0, default_result.output
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(default_result.output)
+    parsed = yaml.safe_load(default_result.output)
     assert isinstance(parsed, dict)
     assert parsed["run_id"] == "run-001"

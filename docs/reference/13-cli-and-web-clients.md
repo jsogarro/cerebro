@@ -39,7 +39,7 @@ The `api` service publishes host port `${API_HOST_PORT:-8000}`, so a CLI install
 | `RESEARCH_MAX_RETRIES` | `3` | Retry attempts after the initial try for a request that fails at the transport level (`>= 0`). |
 | `RESEARCH_AUTH_TOKEN` | none | Sent as `Authorization: Bearer <token>`. |
 
-`--format` defaults to unset, so `RESEARCH_OUTPUT_FORMAT` and a saved `~/.research-cli.env` value apply unless `--format` is passed. Precedence is `--format`, then `RESEARCH_OUTPUT_FORMAT`, then the saved `~/.research-cli.env` (or `.env.cli`) file, then `table`.
+`--format` defaults to unset, so `RESEARCH_OUTPUT_FORMAT` and a saved `~/.research-cli.env` value apply unless `--format` is passed. Precedence is `--format`, then `RESEARCH_OUTPUT_FORMAT`, then the saved `~/.research-cli.env` (or `.env.cli`) file, then `table`. Passing `--format` overrides output formatting for that invocation only without altering the loaded configuration, `config set`, or what `config save` writes.
 
 `research-cli config` takes an action:
 

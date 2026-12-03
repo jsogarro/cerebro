@@ -117,7 +117,15 @@ def test_route_preserves_structured_400_error(
         side_effect=ValueError("invalid routing request")
     )
 
-    response = client.post("/api/v1/masr/route", json={"query": "test"})
+    response = client.post(
+        "/api/v1/masr/route",
+        json={
+            "query": "test",
+            "max_cost": 1.25,
+            "min_quality": 0.85,
+            "timeout_ms": 5000,
+        },
+    )
 
     assert response.status_code == 400
     assert response.json() == {

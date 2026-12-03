@@ -72,11 +72,7 @@ def cli(
 
     # Store in context for subcommands
     ctx.ensure_object(dict)
-    ctx.obj["config"] = (
-        config.model_copy(update={"output_format": effective_format})
-        if output_format
-        else config
-    )
+    ctx.obj["config"] = config
     ctx.obj["formatter"] = formatter
     ctx.obj["verbose"] = config.verbose
     ctx.obj["console"] = Console(no_color=no_color)

@@ -1,4 +1,4 @@
-"""Unit tests for Q10: /masr/feedback stored as labelled data only, no live learning."""
+"""Unit tests for Q10: /masr/feedback validates and acknowledges without labelled storage or live learning."""
 
 from __future__ import annotations
 
@@ -51,7 +51,9 @@ def _decision_fingerprint(decision: Any) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_submit_feedback_stores_labelled_record_without_live_learning() -> None:
+async def test_submit_feedback_acknowledges_without_labelled_storage_or_live_learning() -> (
+    None
+):
     store = InMemoryAdaptiveStateStore()
     router = MASRouter(
         config={"adaptive_routing_enabled": False, "enable_caching": False},
@@ -106,7 +108,9 @@ async def test_submit_feedback_stores_labelled_record_without_live_learning() ->
     await service.close()
 
 
-def test_masr_feedback_route_stores_tenant_scoped_labelled_data_only() -> None:
+def test_masr_feedback_route_acknowledges_tenant_scoped_request_without_labelled_storage() -> (
+    None
+):
     from src.api.main import app
 
     router = MASRouter(
