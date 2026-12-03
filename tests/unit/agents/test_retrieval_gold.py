@@ -976,6 +976,24 @@ def test_duplicate_case_ids_and_missing_id_are_rejected() -> None:
             r"must have non-empty relevant_keys",
             id="positive_slice_with_empty_relevant_keys",
         ),
+        pytest.param(
+            {
+                "sources": [
+                    {
+                        k: v
+                        for k, v in _FIXTURE_CASES[0]["sources"][0].items()
+                        if k != "key"
+                    }
+                ]
+            },
+            r"source\[0\] missing non-empty 'key'",
+            id="source_missing_key",
+        ),
+        pytest.param(
+            {"sources": [{**_FIXTURE_CASES[0]["sources"][0], "key": "   "}]},
+            r"source\[0\] missing non-empty 'key'",
+            id="source_blank_key",
+        ),
     ],
 )
 def test_human_fixture_enforces_full_per_case_contract(
@@ -1117,6 +1135,18 @@ def test_orphaned_and_partial_per_cohort_floors_are_rejected() -> None:
     }
     with pytest.raises(ValueError, match=r"ratchet_floor_human.*human cohort"):
         evaluate_fixture_report(mixed_only_authored_floor, require_floor=False)
+
+    # Single-cohort fixture combining flat and per-cohort floors must fail loudly.
+    ambiguous_single_cohort_floor = {
+        "version": "1.0.0",
+        "ratchet_floor": exact_floor,
+        "ratchet_floor_authored": exact_floor,
+        "cases": [authored_case],
+    }
+    with pytest.raises(
+        ValueError, match=r"cannot specify both 'ratchet_floor' and per-cohort floors"
+    ):
+        evaluate_fixture_report(ambiguous_single_cohort_floor, require_floor=False)
 
 
 def test_mixed_per_cohort_floor_catches_canceling_cohort_changes_both_directions() -> (

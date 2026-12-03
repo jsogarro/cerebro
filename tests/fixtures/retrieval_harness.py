@@ -521,6 +521,16 @@ def _validate_answer_span(
         )
 
 
+def _collect_pool_keys(cid: str, sources: Sequence[Mapping[str, Any]]) -> set[str]:
+    pool_keys: set[str] = set()
+    for idx, src in enumerate(sources):
+        key = src.get("key") if isinstance(src, Mapping) else None
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"{cid}: source[{idx}] missing non-empty 'key'")
+        pool_keys.add(key)
+    return pool_keys
+
+
 def _validate_case(case: Mapping[str, Any]) -> None:
     for field in _REQUIRED_CASE_FIELDS:
         if field not in case:
@@ -529,7 +539,7 @@ def _validate_case(case: Mapping[str, Any]) -> None:
     _validate_case_fields(cid, case)
 
     sources = case["sources"]
-    pool_keys = {str(src["key"]) for src in sources}
+    pool_keys = _collect_pool_keys(cid, sources)
     relevant_keys = case["relevant_keys"]
     missing_rel = [k for k in relevant_keys if k not in pool_keys]
     if missing_rel:
@@ -576,15 +586,18 @@ def _check_fixture_floors(
             )
 
     is_mixed = len(active_cohorts) > 1
-    if is_mixed and "ratchet_floor" in fixture:
+    has_per_cohort = any(
+        f"ratchet_floor_{name}" in fixture for name, _ in active_cohorts
+    )
+    if "ratchet_floor" in fixture and is_mixed:
         raise ValueError(
             "mixed fixture must pin per-cohort floors ('ratchet_floor_human' and "
             "'ratchet_floor_authored') so cohort regressions cannot cancel"
         )
-
-    has_per_cohort = any(
-        f"ratchet_floor_{name}" in fixture for name, _ in active_cohorts
-    )
+    if "ratchet_floor" in fixture and has_per_cohort:
+        raise ValueError(
+            "fixture cannot specify both 'ratchet_floor' and per-cohort floors"
+        )
     for cohort_name, summary in active_cohorts:
         floor_key = f"ratchet_floor_{cohort_name}"
         floor = fixture.get(floor_key)
