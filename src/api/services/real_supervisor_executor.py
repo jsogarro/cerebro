@@ -65,11 +65,6 @@ class RealSupervisorExecutor:
                     coordination_mode
                 ),
                 max_workers=len(workers),
-                max_parallel_workers=(
-                    len(workers)
-                    if coordination_mode == CoordinationMode.PARALLEL
-                    else 1
-                ),
             )
 
             agent_task = AgentTask(

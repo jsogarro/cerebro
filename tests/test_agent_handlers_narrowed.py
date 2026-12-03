@@ -20,7 +20,6 @@ from src.agents.literature_review_agent import LiteratureReviewAgent
 from src.agents.llm_worker_base import LLMWorkerAgentBase
 from src.agents.methodology_agent import MethodologyAgent
 from src.agents.models import AgentResult, AgentTask
-from src.agents.supervisors.base_supervisor import BaseSupervisor
 from src.agents.synthesis_agent import SynthesisAgent
 
 DEGRADED = {"success": False, "error": "tool down"}
@@ -284,26 +283,6 @@ class TestNarrowedCatches:
         good = _task("financial_analysis", parameters={"values": {"revenue": 1.0}})
         with pytest.raises(RuntimeError):
             agent._precompute(good)
-
-    def test_token_measurement_skips_unserializable_but_not_bugs(self, monkeypatch):
-        from src.agents.communication.talkhier_message import TalkHierMessage
-
-        monkeypatch.setattr(
-            "src.agents.supervisors.base_supervisor.telemetry_enabled", lambda: True
-        )
-        sup = SimpleNamespace(supervisor_type="s")
-        measure = BaseSupervisor._measure_worker_results_tokens
-        assert measure(sup, {"w": {(1, 2): "tuple key"}}) == 0
-
-        class Broken(TalkHierMessage):
-            def __init__(self):
-                pass
-
-            def to_dict(self):
-                raise RuntimeError("bug")
-
-        with pytest.raises(RuntimeError):
-            measure(sup, {"w": Broken()})
 
     def test_schema_instructions_fall_back_only_for_schema_errors(self):
         class Unrenderable(BaseModel):

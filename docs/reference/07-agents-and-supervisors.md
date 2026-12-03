@@ -17,8 +17,6 @@ Cerebro has 17 worker agents, four domain supervisors, a direct agent API and a 
 | Worker tool-call loop | Active | `LLMWorkerAgentBase.execute` | `src/agents/llm_worker_base.py` (`_execute_model_tool_call`) |
 | OpenRouter route for workers | Off by default | `MULTI_PROVIDER_ROUTING_ENABLED=true` | `src/agents/llm_worker_base.py` (`_build_legacy_openrouter_route`) |
 | Constraint pinning | Off by default | `ENABLE_CONSTRAINT_PINNING=true` | `src/agents/supervisors/base_supervisor.py` (`BaseSupervisor.execute`) |
-| Bounded parallel worker execution | Not wired | none (called only via `broadcast_to_workers` from `coordinate_refinement_round`) | `src/agents/supervisors/base_supervisor.py` (`execute_workers_parallel`, `broadcast_to_workers`) |
-| Supervisor refinement rounds | Not wired | none | `src/agents/supervisors/base_supervisor.py` (`coordinate_refinement_round`) |
 | Procedural memory context in worker prompts | Off by default | `MEMORY_INFORMED_ROUTING_ENABLED=true` (`procedural_memory` attached in API `lifespan`) | `src/agents/llm_worker_base.py` (`_get_procedural_context`) |
 
 ## Domains, supervisors and workers
@@ -126,9 +124,7 @@ Every worker call in a supervisor phase goes through `_send_worker_verified`, wh
 
 `src/qa/mast.py` (`MASTLabeler`) labels each verification result with failure modes and returns them in `AgentResult.metadata` (`mast_failures`, `mast_confidence`, `verification_rounds`, `revision_history`). The labels are `FM-1.1` (disobey task specification), `FM-1.3` (step repetition), `FM-1.5` (unaware of termination conditions), `FM-2.6` (reasoning-action mismatch) and `FM-3.2` (no or incomplete verification).
 
-`BaseSupervisor.execute_workers_parallel` runs worker messages through `BoundedTaskRunner` with `max_parallel_workers` (default 5) and isolates worker failures. `BaseSupervisor.broadcast_to_workers` calls `execute_workers_parallel` (and `coordinate_refinement_round` calls `broadcast_to_workers`), while concrete supervisor graph phases call workers one at a time through `_send_worker_verified`.
-
-> **Not wired.** `BaseSupervisor.coordinate_refinement_round` broadcasts a refinement prompt to the workers (via `broadcast_to_workers` and `execute_workers_parallel`) and scores consensus. `coordinate_refinement_round` has no production caller, so this helper chain is unreachable from production entry points.
+Concrete supervisor graph phases call workers one at a time through `_send_worker_verified`. Content, analytics and finance graphs run one pass; the research graph runs its own bounded refinement loop via the `continue` edge after `evaluate_consensus`. On the supervisor API, `coordination_mode` shapes worker assignment on `/execute` and the coordination plan on `/coordinate`, while `supervision_strategy` sets response metadata and the estimated `refinement_rounds`; neither changes execution inside the supervisor graphs.
 
 ### Where supervisors run
 

@@ -1,6 +1,6 @@
 # Security, audit and observability
 
-The API records an audit trail of requests, sets browser security headers on every response except genuine CORS preflights, which `CORSMiddleware` answers itself, redacts personal data from log lines and traces and exports Prometheus metrics. OpenTelemetry tracing, Langfuse tracing and context-compaction telemetry are off by default. Authentication, rate limiting and tenancy are covered in [authentication and tenancy](04-authentication-and-tenancy.md) and the [HTTP API](03-http-api.md).
+The API records an audit trail of requests, sets browser security headers on every response except genuine CORS preflights, which `CORSMiddleware` answers itself, redacts personal data from log lines and traces and exports Prometheus metrics. OpenTelemetry tracing and Langfuse tracing are off by default, and context-compaction telemetry is not wired. Authentication, rate limiting and tenancy are covered in [authentication and tenancy](04-authentication-and-tenancy.md) and the [HTTP API](03-http-api.md).
 
 ## Summary
 
@@ -21,7 +21,7 @@ The API records an audit trail of requests, sets browser security headers on eve
 | LLM cost drift middleware | Active | every request | `src/api/middleware/cost_drift.py` (`LLMCostDriftMiddleware`) |
 | Health probes | Active | `/health`, `/live`, `/ready`, `/ws/health` | `src/api/routes/health.py`, `src/api/routes/websocket.py` |
 | Langfuse tracing | Off by default | `LANGFUSE_ENABLED` | `src/core/tracing.py` |
-| Context-compaction telemetry | Off by default | `ENABLE_CONTEXT_COMPACTION_TELEMETRY` | `src/core/telemetry.py` |
+| Context-compaction telemetry | Not wired | none (`ENABLE_CONTEXT_COMPACTION_TELEMETRY`) | `src/core/telemetry.py` |
 | OpenTelemetry tracing | Off by default | `ENABLE_TRACING`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME` | `src/core/otel.py`, `src/api/main.py` |
 | Tracing verification script | Active | `python scripts/verify_tracing.py` | `scripts/verify_tracing.py` |
 | Sanitizer probe script | Active | `python scripts/red_team_security_probe.py` | `scripts/red_team_security_probe.py` |
@@ -170,7 +170,7 @@ All four probes are in the public-route allowlist.
 
 `python scripts/verify_tracing.py` routes one query through `MASRouter`. With tracing disabled it checks that no client is created and exits non-zero if one is. With tracing enabled, a `None` client only prints a warning and the script still ends with `Verification PASSED` and exit status 0; only an exception raised while routing exits non-zero.
 
-> **Off by default.** Context-compaction telemetry logs token counts: `DirectExecutionService` logs `domain_output_token_measurement` events, and `BaseSupervisor`, `WorkingMemoryManager` and `MultiTierMemorySystem` each measure token counts behind the same flag, `ENABLE_CONTEXT_COMPACTION_TELEMETRY=true`. Counting needs `tiktoken`; without it the count is 0.
+> **Not wired.** `ENABLE_CONTEXT_COMPACTION_TELEMETRY=true` guards token-count measurement helpers on `WorkingMemoryManager`, `MultiTierMemorySystem` and `DirectExecutionService`, none of which has a production caller in `src/`. Counting needs `tiktoken`; without it the count is 0.
 
 > **Off by default.** With `ENABLE_TRACING=true` (and `OTEL_SDK_DISABLED` unset or false), `src/core/otel.py` initializes a single private OpenTelemetry `TracerProvider` in the API `lifespan` without modifying OpenTelemetry's global provider. Setting `OTEL_EXPORTER_OTLP_ENDPOINT` alone does not activate tracing while `ENABLE_TRACING` is false; when disabled, no provider is installed and no instrumentors attach. When enabled, FastAPI requests, SQLAlchemy cursor executions, outbound `httpx` requests, plan workflow runs (`invoke_workflow`), worker executions (`invoke_agent`), governed model calls (`chat`) and mediated tool invocations (`execute_tool`) emit linked spans on that provider. When `OTEL_EXPORTER_OTLP_ENDPOINT` is set, spans export over OTLP/HTTP (supporting standard collectors and Langfuse's OTLP endpoint); otherwise spans remain in-process with no network export. Every exported span passes through `SanitizingSpanProcessor`, which drops prompts, completions, source text, raw tool arguments, SQL statements, query strings, HTTP headers and user IDs, and redacts credential patterns, configured secrets and PII from remaining attributes, events and status descriptions. Exporter failures are isolated so telemetry errors never change request or workload outcomes, and lifespan teardown uninstruments all hooks and flushes with a bounded timeout. See [configuration](02-configuration.md).
 

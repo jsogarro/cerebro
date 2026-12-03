@@ -23,8 +23,7 @@ from langgraph.graph import StateGraph
 from structlog import get_logger
 
 from src.ai_brain.compaction import ConstraintRegistry
-from src.core.kernel import BoundedTaskRunner, TypedRegistry
-from src.core.telemetry import count_tokens_capped, telemetry_enabled
+from src.core.kernel import TypedRegistry
 from src.core.types import SupervisionStatsDict
 from src.qa.mast import MASTLabeler, format_mast_labels_for_metadata
 
@@ -39,7 +38,6 @@ from ..communication.talkhier_message import (
     TalkHierMessage,
 )
 from ..models import AgentResult, AgentTask
-from .refinement_prompts import render_refinement_round_prompt
 from .verification_loop import (
     MAX_VERIFICATION_REVISION_ROUNDS as MAX_VERIFICATION_REVISION_ROUNDS,
 )
@@ -188,9 +186,6 @@ class BaseSupervisor(BaseAgent, ABC):
         self.quality_threshold = (
             config.get("quality_threshold", 0.85) if config else 0.85
         )
-        self.max_parallel_workers = (
-            config.get("max_parallel_workers", 5) if config else 5
-        )
 
         # Performance tracking
         self.supervised_tasks = 0
@@ -199,67 +194,6 @@ class BaseSupervisor(BaseAgent, ABC):
 
         self._register_worker_types()
         self._build_workflow_graph()
-
-    def _measure_worker_results_tokens(
-        self, worker_results: dict[str, Any], round_number: int = 0
-    ) -> int:
-        """Measure token count of worker results using tiktoken.
-
-        Serializes TalkHierMessage values via to_dict() so actual message
-        content is measured rather than the short object repr.
-
-        Args:
-            worker_results: Dict of worker outputs to measure
-            round_number: Refinement round number for logging context
-
-        Returns:
-            Token count (0 if tiktoken unavailable, telemetry off, or on error)
-        """
-        if not telemetry_enabled():
-            return 0
-
-        try:
-            import json
-
-            # Serialize structured worker outputs via their content fields so
-            # token counts reflect actual content, not the short object repr
-            # (fix #7). Finance/research supervisors store TalkHierContent
-            # directly; it has no to_dict(), so extract its text parts.
-            serializable: dict[str, Any] = {}
-            for k, v in worker_results.items():
-                if isinstance(v, TalkHierMessage):
-                    serializable[k] = v.to_dict()
-                elif isinstance(v, TalkHierContent):
-                    serializable[k] = {
-                        "content": v.content,
-                        "background": v.background,
-                        "intermediate_outputs": v.intermediate_outputs,
-                    }
-                else:
-                    serializable[k] = v
-
-            text = json.dumps(serializable, default=str)
-            token_count, truncated = count_tokens_capped(text)
-
-            logger.info(
-                "worker_results_token_measurement",
-                supervisor_type=self.supervisor_type,
-                round_number=round_number,
-                token_count=token_count,
-                content_length_chars=len(text),
-                worker_count=len(worker_results),
-                truncated=truncated,
-            )
-
-            return token_count
-
-        except (TypeError, ValueError) as e:
-            logger.debug(
-                "Failed to measure worker results tokens",
-                supervisor_type=self.supervisor_type,
-                error=str(e),
-            )
-            return 0
 
     @abstractmethod
     def _register_worker_types(self) -> None:
@@ -664,105 +598,6 @@ class BaseSupervisor(BaseAgent, ABC):
             )
             return None
 
-    async def broadcast_to_workers(
-        self,
-        message_type: MessageType,
-        content: TalkHierContent | str,
-        worker_subset: list[str] | None = None,
-        supervision_mode: SupervisionMode = SupervisionMode.PARALLEL,
-    ) -> list[TalkHierMessage]:
-        """Broadcast message to all or subset of workers via execute_workers_parallel."""
-        target_workers = worker_subset or list(self.active_workers.keys())
-        worker_specs: list[
-            tuple[str, MessageType, TalkHierContent | str, dict[str, Any] | None]
-        ] = [
-            (worker_type, message_type, content, None) for worker_type in target_workers
-        ]
-        results = await self.execute_workers_parallel(worker_specs, supervision_mode)
-        return [
-            msg
-            for worker_type in target_workers
-            if (msg := results.get(worker_type)) is not None
-        ]
-
-    async def coordinate_refinement_round(
-        self,
-        state: SupervisionState,
-        round_number: int,
-    ) -> SupervisionState:
-        """Coordinate a single refinement round."""
-        logger.info(
-            "supervisor_refinement_round_started",
-            round_number=round_number,
-            supervisor_type=self.supervisor_type,
-        )
-
-        try:
-            rendered = render_refinement_round_prompt(
-                round_number=round_number,
-                initial_query=state.original_query,
-                domain_context=state.domain,
-                previous_outputs=state.worker_results,
-                consensus_score=state.consensus_score,
-                target_threshold=self.quality_threshold,
-            )
-            refinement_prompt = rendered.text
-
-            refinement_content = TalkHierContent(
-                content=refinement_prompt,
-                background=f"Round {round_number} refinement coordination",
-                intermediate_outputs={
-                    "previous_consensus": state.consensus_score,
-                    "target_quality": self.quality_threshold,
-                    "worker_count": len(state.allocated_workers),
-                },
-            )
-
-            # Broadcast refinement request to workers
-            responses = await self.broadcast_to_workers(
-                MessageType.REFINEMENT_REQUEST,
-                refinement_content,
-                state.allocated_workers,
-            )
-
-            state.refinement_round = round_number
-
-            # Measure the FRESH responses returned by broadcast_to_workers, not
-            # the stale state.worker_results which hasn't been updated yet at
-            # this point in the flow.  Measuring stale data produced identical
-            # counts across refinement rounds, defeating the sizing signal.
-            responses_as_dict = {str(i): msg for i, msg in enumerate(responses)}
-            self._measure_worker_results_tokens(responses_as_dict, round_number)
-
-            # Evaluate consensus for this round
-            if responses:
-                consensus_score = await self.communication_protocol.consensus_builder.evaluate_consensus(
-                    responses,
-                )
-                state.consensus_score = consensus_score.overall_score
-                state.quality_score = consensus_score.evidence_quality
-
-            # Track phase history
-            state.phase_history.append(
-                {
-                    "round": round_number,
-                    "consensus_score": state.consensus_score,
-                    "quality_score": state.quality_score,
-                    "responses_received": len(responses),
-                    "timestamp": datetime.now().isoformat(),
-                },
-            )
-
-        except Exception as e:
-            logger.error(
-                "supervisor_refinement_round_failed",
-                round_number=round_number,
-                supervisor_type=self.supervisor_type,
-                error=str(e),
-            )
-
-        return state
-
     async def get_supervision_stats(self) -> SupervisionStatsDict:
         """Get supervisor performance statistics."""
         success_rate = self.successful_supervisions / max(self.supervised_tasks, 1)
@@ -1069,146 +904,6 @@ class BaseSupervisor(BaseAgent, ABC):
             mast_failures=mast_labels,
             confidence=verification_result.get("mast_confidence", 0.0),
         )
-
-    async def execute_workers_parallel(
-        self,
-        worker_specs: list[
-            tuple[str, MessageType, TalkHierContent | str, dict[str, Any] | None]
-        ],
-        supervision_mode: SupervisionMode,
-    ) -> dict[str, TalkHierMessage | None]:
-        """Execute multiple workers based on supervision mode.
-
-        Args:
-            worker_specs: List of (worker_type, message_type, content, context) tuples
-            supervision_mode: Mode determining execution strategy (PARALLEL vs SEQUENTIAL)
-
-        Returns:
-            Dict mapping worker_type to worker response (or None on failure)
-
-        PARALLEL mode behavior:
-            - Admits workers in input order up to max_parallel_workers at a time
-            - Retains failure isolation and input-order result processing
-            - Failed workers are logged and excluded; successful workers proceed
-            - If ALL workers fail, returns empty dict (graceful degradation)
-
-        SEQUENTIAL mode behavior:
-            - Executes workers one at a time in list order
-            - Preserves existing sequential behavior byte-for-byte
-
-        """
-        if supervision_mode == SupervisionMode.PARALLEL:
-
-            async def execute_worker(
-                worker_spec: tuple[
-                    str,
-                    MessageType,
-                    TalkHierContent | str,
-                    dict[str, Any] | None,
-                ],
-            ) -> tuple[str, TalkHierMessage | Exception | None]:
-                """Execute one admitted worker while preserving failure isolation."""
-                worker_type, message_type, content, context = worker_spec
-                try:
-                    response = await self.send_talkhier_message(
-                        worker_type,
-                        message_type,
-                        content,
-                        context,
-                    )
-                    return (worker_type, response)
-                except Exception as e:
-                    return (worker_type, e)
-
-            results = await BoundedTaskRunner[
-                tuple[
-                    str,
-                    MessageType,
-                    TalkHierContent | str,
-                    dict[str, Any] | None,
-                ],
-                tuple[str, TalkHierMessage | Exception | None],
-            ](self.max_parallel_workers).run(
-                worker_specs,
-                execute_worker,
-                return_exceptions=True,
-            )
-
-            # Process results: separate successes from failures
-            worker_results: dict[str, TalkHierMessage | None] = {}
-            failed_workers = []
-
-            for result in results:
-                if isinstance(result, BaseException):
-                    # gather-level exception (shouldn't happen with our wrapper)
-                    logger.error(
-                        "supervisor_parallel_worker_gather_exception",
-                        error=str(result),
-                    )
-                    continue
-
-                if not isinstance(result, tuple) or len(result) != 2:
-                    logger.error(
-                        "supervisor_parallel_worker_invalid_result",
-                        result_type=type(result).__name__,
-                    )
-                    continue
-
-                worker_type, response_or_error = result
-
-                if isinstance(response_or_error, Exception):
-                    # Worker execution failed
-                    logger.error(
-                        "supervisor_parallel_worker_failed",
-                        worker_type=worker_type,
-                        error=str(response_or_error),
-                    )
-                    failed_workers.append(
-                        {"worker_type": worker_type, "error": str(response_or_error)},
-                    )
-                else:
-                    # Worker succeeded
-                    worker_results[worker_type] = response_or_error
-
-            if failed_workers:
-                logger.warning(
-                    "supervisor_parallel_execution_partial_failure",
-                    total_workers=len(worker_specs),
-                    successful_workers=len(worker_results),
-                    failed_workers=failed_workers,
-                )
-
-            # ALL workers failed → graceful degradation (empty dict)
-            if not worker_results and worker_specs:
-                logger.error(
-                    "supervisor_parallel_execution_all_workers_failed",
-                    total_workers=len(worker_specs),
-                    failed_workers=failed_workers,
-                )
-
-            return worker_results
-
-        # SEQUENTIAL mode: preserve existing byte-for-byte behavior
-        sequential_results: dict[str, TalkHierMessage | None] = {}
-
-        for worker_type, message_type, content, context in worker_specs:
-            try:
-                response = await self.send_talkhier_message(
-                    worker_type,
-                    message_type,
-                    content,
-                    context,
-                )
-                sequential_results[worker_type] = response
-            except Exception as e:
-                logger.error(
-                    "supervisor_sequential_worker_failed",
-                    worker_type=worker_type,
-                    error=str(e),
-                )
-                sequential_results[worker_type] = None
-
-        return sequential_results
 
     async def close(self) -> None:
         """Close supervisor and cleanup resources."""

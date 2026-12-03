@@ -18,7 +18,6 @@ from src.agents.finance_agents import ValuationAgent
 from src.agents.models import AgentTask
 from src.agents.supervisors.base_supervisor import (
     BaseSupervisor,
-    SupervisionMode,
     SupervisionState,
 )
 from src.agents.supervisors.content_supervisor import ContentSupervisor
@@ -178,39 +177,6 @@ async def test_constraint_registry_is_retained_request_locally_and_injected() ->
     sent_text = observed_messages[0].talkhier_content.content
     assert "[PINNED CONSTRAINTS]" in sent_text
     assert "quality_focused" in sent_text
-
-
-@pytest.mark.asyncio
-async def test_broadcast_to_workers_delegates_to_execute_workers_parallel() -> None:
-    supervisor = _MinimalSupervisor(supervisor_type="test", domain="research")
-    supervisor.active_workers = {"w1": MagicMock(), "w2": MagicMock()}
-    reply_1 = TalkHierMessage(
-        from_agent="w1",
-        to_agent="test_supervisor",
-        message_type=MessageType.WORKER_REPORT,
-        content=TalkHierContent(content="r1"),
-    )
-    reply_2 = TalkHierMessage(
-        from_agent="w2",
-        to_agent="test_supervisor",
-        message_type=MessageType.WORKER_REPORT,
-        content=TalkHierContent(content="r2"),
-    )
-
-    with patch.object(
-        supervisor,
-        "execute_workers_parallel",
-        new=AsyncMock(return_value={"w1": reply_1, "w2": reply_2}),
-    ) as spy:
-        responses = await supervisor.broadcast_to_workers(
-            MessageType.REFINEMENT_REQUEST,
-            TalkHierContent(content="refine"),
-            worker_subset=["w1", "w2"],
-            supervision_mode=SupervisionMode.PARALLEL,
-        )
-
-    spy.assert_awaited_once()
-    assert responses == [reply_1, reply_2]
 
 
 def test_research_supervisor_refinement_guard_continues_when_below_threshold_then_stops() -> (
