@@ -5,6 +5,7 @@ This agent specializes in formatting citations and verifying sources.
 """
 
 import asyncio
+import contextvars
 import dataclasses
 import hashlib
 from datetime import UTC, datetime
@@ -13,8 +14,10 @@ from typing import Any, Final
 import orjson
 from structlog import get_logger
 
+from src.agents.integrations.mcp_integration import MCPIntegration
 from src.agents.llm_worker_base import LLMWorkerAgentBase
 from src.agents.models import AgentResult, AgentTask
+from src.agents.tools.mediation import ToolCallIdentity
 from src.core.acquisition.doi import is_valid_doi, titles_match
 from src.core.acquisition.search_result import canonical_doi
 from src.core.budget import BudgetExceededError
@@ -23,6 +26,10 @@ from src.core.constants import LONG_TERM_CACHE_TTL
 logger = get_logger()
 
 MAX_DOI_LOOKUPS_PER_TASK: Final[int] = 5
+
+_CURRENT_CALL_IDENTITY: contextvars.ContextVar[ToolCallIdentity | None] = (
+    contextvars.ContextVar("citation_call_identity", default=None)
+)
 
 _DOI_STATUS_ISSUES: Final[dict[str, str]] = {
     "doi_missing": "DOI is missing",
@@ -115,24 +122,31 @@ class CitationAgent(LLMWorkerAgentBase):
 
             style = task.input_data.get("style", "APA")
 
-            cache_key = self._generate_cache_key(task)
-            cached_result = await self.get_cached_result(cache_key)
-            if cached_result:
-                self.log_info(f"Using cached result for task {task.id}")
-                return cached_result
+            cache_key: str | None = None
+            if self._should_use_result_cache(task):
+                cache_key = self._generate_cache_key(task)
+                cached_result = await self.get_cached_result(cache_key)
+                if cached_result:
+                    self.log_info(f"Using cached result for task {task.id}")
+                    return cached_result
 
-            # Step 1: Format citations using MCP Citation Tool
-            citation_result = await self._format_citations_with_mcp(
-                sources, style, task
-            )
+            call_identity = ToolCallIdentity.from_agent_task(task)
+            identity_token = _CURRENT_CALL_IDENTITY.set(call_identity)
+            try:
+                # Step 1: Format citations using MCP Citation Tool
+                citation_result = await self._format_citations_with_mcp(
+                    sources, style, task
+                )
 
-            # Step 2: Verify source credibility and DOIs
-            verification_result = await self._verify_sources_with_mcp(sources)
+                # Step 2: Verify source credibility and DOIs
+                verification_result = await self._verify_sources_with_mcp(sources)
 
-            # Step 3: Generate bibliography entries
-            bibliography_result = await self._generate_bibliography_with_mcp(
-                sources, style
-            )
+                # Step 3: Generate bibliography entries
+                bibliography_result = await self._generate_bibliography_with_mcp(
+                    sources, style
+                )
+            finally:
+                _CURRENT_CALL_IDENTITY.reset(identity_token)
 
             # Step 4: Export to multiple formats if requested
             export_formats = task.input_data.get("export_formats", ["text"])
@@ -176,8 +190,8 @@ class CitationAgent(LLMWorkerAgentBase):
                 ),
             )
 
-            # Cache the result
-            await self.cache_result(cache_key, result, ttl=LONG_TERM_CACHE_TTL)
+            if cache_key is not None:
+                await self.cache_result(cache_key, result, ttl=LONG_TERM_CACHE_TTL)
 
             return result
 
@@ -240,19 +254,32 @@ class CitationAgent(LLMWorkerAgentBase):
 
         return (formatted_fraction + verified_fraction) / 2
 
-    def _generate_cache_key(self, task: AgentTask) -> str:
-        """Generate a cache key for the task."""
-        sources = task.input_data.get("sources", [])
-        style = task.input_data.get("style", "APA")
+    def _should_use_result_cache(self, task: AgentTask) -> bool:
+        """Disable whole-result caching for mediated or durable evidence scopes."""
+        if not self.cache_client:
+            return False
+        if isinstance(self.mcp_integration, MCPIntegration):
+            return False
+        return not ToolCallIdentity.from_agent_task(task).durable
 
-        source_str = orjson.dumps(sources, option=orjson.OPT_SORT_KEYS).decode()
-        key_parts = [
-            self.get_agent_type(),
-            style,
-            hashlib.md5(source_str.encode()).hexdigest(),
-        ]
-        key_string = "|".join(key_parts)
-        return hashlib.md5(key_string.encode()).hexdigest()
+    def _generate_cache_key(self, task: AgentTask) -> str:
+        """Generate a scope-isolated cache key for the task."""
+        identity = ToolCallIdentity.from_agent_task(task)
+        payload = {
+            "v": 2,
+            "agent_type": self.get_agent_type(),
+            "style": task.input_data.get("style", "APA"),
+            "export_formats": task.input_data.get("export_formats", ["text"]),
+            "sources": task.input_data.get("sources", []),
+            "organization_id": identity.organization_id,
+            "run_id": identity.run_id,
+            "task_id": identity.task_id,
+            "attempt_id": identity.attempt_id,
+            "worker_scope": identity.worker_scope,
+        }
+        return hashlib.sha256(
+            orjson.dumps(payload, option=orjson.OPT_SORT_KEYS, default=str)
+        ).hexdigest()
 
     def _build_prompt(self, sources: list[dict[str, Any]], style: str) -> str:  # type: ignore[override]
         """Build prompt for Gemini."""
@@ -350,8 +377,13 @@ class CitationAgent(LLMWorkerAgentBase):
             self.log_warning("MCP integration not available, using Gemini fallback")
             return await self._format_citations_with_gemini(sources, style, task)
 
+        identity = (
+            ToolCallIdentity.from_agent_task(task)
+            if task is not None
+            else _CURRENT_CALL_IDENTITY.get()
+        )
         result = await self.mcp_integration.format_citations(
-            sources=sources, style=style
+            sources=sources, style=style, identity=identity
         )
 
         if result.get("success"):
@@ -436,11 +468,12 @@ Return formatted citations as structured JSON."""
         quality_scores = {}
         verified_count = 0
         lookup_state = _DoiLookupState()
+        identity = _CURRENT_CALL_IDENTITY.get()
 
         for i, source in enumerate(sources):
             source_id = f"source_{i}"
             verification_result = await self._verify_single_source(
-                source, source_id, lookup_state=lookup_state
+                source, source_id, lookup_state=lookup_state, identity=identity
             )
 
             verification_details.append(verification_result)
@@ -471,6 +504,7 @@ Return formatted citations as structured JSON."""
         source_id: str,
         *,
         lookup_state: _DoiLookupState | None = None,
+        identity: ToolCallIdentity | None = None,
     ) -> dict[str, Any]:
         """
         Verify a single source using various criteria.
@@ -505,7 +539,7 @@ Return formatted citations as structured JSON."""
             quality_score -= 0.2
 
         doi_status, evidence_id = await self._verify_source_doi(
-            source, lookup_state=lookup_state
+            source, lookup_state=lookup_state, identity=identity
         )
         verification_result["doi_status"] = doi_status
         verification_result["evidence_id"] = evidence_id
@@ -551,6 +585,8 @@ Return formatted citations as structured JSON."""
         raw_doi: str,
         canon: str,
         lookup_state: _DoiLookupState | None,
+        *,
+        identity: ToolCallIdentity | None = None,
     ) -> dict[str, Any] | None:
         if lookup_state is not None and canon in lookup_state.cache:
             return lookup_state.cache[canon]
@@ -561,7 +597,7 @@ Return formatted citations as structured JSON."""
             return None
         if lookup_state is not None:
             lookup_state.lookups_used += 1
-        lookup = await self._resolve_doi(raw_doi)
+        lookup = await self._resolve_doi(raw_doi, identity=identity)
         if lookup_state is not None:
             lookup_state.cache[canon] = lookup
         return lookup
@@ -571,6 +607,7 @@ Return formatted citations as structured JSON."""
         source: dict[str, Any],
         *,
         lookup_state: _DoiLookupState | None = None,
+        identity: ToolCallIdentity | None = None,
     ) -> tuple[str, str | None]:
         raw_doi = source.get("doi")
         if raw_doi is None or raw_doi == "":
@@ -584,12 +621,16 @@ Return formatted citations as structured JSON."""
         if canon is None:
             return "doi_malformed", None
 
-        lookup = await self._lookup_doi_cached(raw_doi, canon, lookup_state)
+        lookup = await self._lookup_doi_cached(
+            raw_doi, canon, lookup_state, identity=identity
+        )
         if lookup is None:
             return "doi_lookup_capped", None
         return _evaluate_crossref_lookup(source, canon, lookup)
 
-    async def _resolve_doi(self, doi: str) -> dict[str, Any]:
+    async def _resolve_doi(
+        self, doi: str, *, identity: ToolCallIdentity | None = None
+    ) -> dict[str, Any]:
         """Resolve a DOI through ``mcp_integration`` when configured, else format-check only."""
         if not doi or not is_valid_doi(doi):
             return {
@@ -603,11 +644,19 @@ Return formatted citations as structured JSON."""
                 "checked": "format_only",
                 "reason": "doi_resolution_unavailable",
             }
-        result = await self.mcp_integration.resolve_doi(doi)
+        effective_identity = (
+            identity if identity is not None else _CURRENT_CALL_IDENTITY.get()
+        )
+        result = await self.mcp_integration.resolve_doi(
+            doi, identity=effective_identity
+        )
         return dict(result)
 
     async def _generate_bibliography_with_mcp(
-        self, sources: list[dict[str, Any]], style: str
+        self,
+        sources: list[dict[str, Any]],
+        style: str,
+        task: AgentTask | None = None,
     ) -> dict[str, Any]:
         """
         Generate bibliography using MCP Citation Tool.
@@ -633,8 +682,13 @@ Return formatted citations as structured JSON."""
                 "fallback": True,
             }
 
+        identity = (
+            ToolCallIdentity.from_agent_task(task)
+            if task is not None
+            else _CURRENT_CALL_IDENTITY.get()
+        )
         result = await self.mcp_integration.format_citations(
-            sources=sources, style=style
+            sources=sources, style=style, identity=identity
         )
 
         if result.get("success"):

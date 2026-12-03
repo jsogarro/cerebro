@@ -1330,3 +1330,331 @@ class TestLiteratureWorkerFullTextFetch:
         assert statuses2.count("skipped_cap") == 1
         assert shared_ledger.exceeded is None
         assert shared_ledger.tool_class_counts == {"source_fetch": 3}
+
+    @pytest.mark.asyncio
+    async def test_cache_enabled_literature_worker_never_crosses_evidence_scopes(
+        self, tmp_path: Path
+    ) -> None:
+        """Finding 2: cache-enabled literature worker never reuses Run A's result in Run B within the same tenant or bypasses grants."""
+        import json
+
+        cache_store: dict[str, str] = {}
+
+        class _InMemoryCache:
+            async def get(self, key: str) -> str | None:
+                return cache_store.get(key)
+
+            async def setex(self, key: str, _ttl: int, value: str) -> None:
+                cache_store[key] = value
+
+        shared_cache = _InMemoryCache()
+        pdf_bytes = _make_pdf(["Scoped literature PDF"])
+        store = FilesystemSnapshotStore(root=tmp_path / "snaps-cache")
+
+        async def stub_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            return FetchedSource(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        class _TagRecorder:
+            def __init__(self, tag: str) -> None:
+                self._tag = tag
+
+            async def record_api_response(
+                self, invocation: Any, organization_id: Any, *, source_uri: str
+            ) -> str:
+                return f"ev-api-{self._tag}"
+
+            async def record_fetched(
+                self,
+                invocation: Any,
+                organization_id: Any,
+                *,
+                bibliography: Any = None,
+                search_evidence_id: Any = None,
+            ) -> dict[str, Any]:
+                return {"status": "recorded", "evidence_id": f"ev-ft-{self._tag}"}
+
+        sources = [_make_source(1, url="https://arxiv.org/abs/2401.00901")]
+
+        def _lit_grants(run_id: str, task_id: str) -> tuple[CapabilityGrant, ...]:
+            now = datetime.now(UTC)
+            budget = ExecutionBudget(
+                max_cost_usd=Decimal("1.00"),
+                max_total_tokens=10_000,
+                max_tool_invocations=10,
+                max_parallel_tasks=1,
+                max_attempts_per_task=1,
+                task_timeout_seconds=120,
+            )
+            worker = WorkerAssignment(
+                worker_id="lit-worker",
+                worker_type="literature_review",
+                objective="Review literature",
+                output_schema={"type": "object"},
+                permission_scopes=("research:read",),
+                tool_allowlist=(
+                    "mcp.academic_search",
+                    "mcp.build_knowledge_graph",
+                    "mcp.format_citations",
+                    TOOL_SOURCE_FETCH,
+                ),
+                allowed_outbound_hosts=("export.arxiv.org", ARXIV_PDF_HOST),
+            )
+            authority = type(
+                "_Authority",
+                (),
+                {
+                    "workers": (worker,),
+                    "budget": budget,
+                    "deadline": now + timedelta(minutes=10),
+                },
+            )()
+            return PlanCapabilityIssuer.issue(
+                authority,
+                run_id=run_id,
+                task_id=task_id,
+                issued_at=now,
+            )
+
+        async def _stub_analysis(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "key_findings": ["Finding"],
+                "research_gaps": ["Gap"],
+                "methodologies_used": ["Method"],
+                "quality_assessment": "Solid",
+            }
+
+        task_run_a = AgentTask(
+            id="task-run-a",
+            agent_type="literature_review",
+            input_data={"query": "quantum optimization"},
+            context={
+                "organization_id": "org-shared",
+                "run_id": "run-a",
+                "task_id": "task-run-a",
+                "attempt_id": "attempt-1",
+            },
+        )
+        task_run_b = AgentTask(
+            id="task-run-b",
+            agent_type="literature_review",
+            input_data={"query": "quantum optimization"},
+            context={
+                "organization_id": "org-shared",
+                "run_id": "run-b",
+                "task_id": "task-run-b",
+                "attempt_id": "attempt-1",
+            },
+        )
+
+        # Run A in org-shared succeeds and records ev-ft-run-a.
+        int_a = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            grants=_lit_grants("run-a", "task-run-a"),
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+            source_recorder=_TagRecorder("run-a"),
+        )
+        agent_a = LiteratureReviewAgent(
+            cache_client=shared_cache, config={"mcp_integration": int_a}
+        )
+        agent_a._analyze_literature_with_gemini = _stub_analysis  # type: ignore[method-assign]
+        res_a = await agent_a.execute(task_run_a)
+        assert res_a.status == "success"
+        assert res_a.task_id == "task-run-a"
+        assert res_a.output["full_text"][0]["evidence_id"] == "ev-ft-run-a"
+
+        # Run B in the SAME tenant org-shared with NO grants must NOT get Run A's cached result.
+        int_b_nogrant = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            grants=None,
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+        )
+        agent_b_nogrant = LiteratureReviewAgent(
+            cache_client=shared_cache, config={"mcp_integration": int_b_nogrant}
+        )
+        agent_b_nogrant._analyze_literature_with_gemini = _stub_analysis  # type: ignore[method-assign]
+        res_b_nogrant = await agent_b_nogrant.execute(task_run_b)
+        assert res_b_nogrant.task_id == "task-run-b"
+        assert res_b_nogrant.status == "failed"
+        assert "ev-ft-run-a" not in json.dumps(res_b_nogrant.output, default=str)
+
+        # Run B with its own valid grants gets its own task_id and evidence marker, never Run A's.
+        int_b_ok = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            grants=_lit_grants("run-b", "task-run-b"),
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+            source_recorder=_TagRecorder("run-b"),
+        )
+        agent_b_ok = LiteratureReviewAgent(
+            cache_client=shared_cache, config={"mcp_integration": int_b_ok}
+        )
+        agent_b_ok._analyze_literature_with_gemini = _stub_analysis  # type: ignore[method-assign]
+        res_b_ok = await agent_b_ok.execute(task_run_b)
+        assert res_b_ok.status == "success"
+        assert res_b_ok.task_id == "task-run-b"
+        assert res_b_ok.output["full_text"][0]["evidence_id"] == "ev-ft-run-b"
+
+        # Even re-running Run A's exact scope without grants must not hit a cached success.
+        res_a_nogrant = await agent_b_nogrant.execute(task_run_a)
+        assert res_a_nogrant.status == "failed"
+        assert "ev-ft-run-a" not in json.dumps(res_a_nogrant.output, default=str)
+
+        # Cache key itself varies across tenant, run, task, attempt, and worker_scope.
+        key_agent = LiteratureReviewAgent()
+
+        def _lit_key(**ctx: str) -> str:
+            return key_agent._generate_cache_key(
+                AgentTask(
+                    id=ctx.get("task_id", "t1"),
+                    agent_type="literature_review",
+                    input_data={"query": "quantum optimization"},
+                    context=ctx,
+                )
+            )
+
+        base_ctx = {
+            "organization_id": "org-1",
+            "run_id": "run-1",
+            "task_id": "task-1",
+            "attempt_id": "att-1",
+            "worker_scope": "plan-1:w1",
+        }
+        variants = [
+            _lit_key(**base_ctx),
+            _lit_key(**{**base_ctx, "organization_id": "org-2"}),
+            _lit_key(**{**base_ctx, "run_id": "run-2"}),
+            _lit_key(**{**base_ctx, "task_id": "task-2"}),
+            _lit_key(**{**base_ctx, "attempt_id": "att-2"}),
+            _lit_key(**{**base_ctx, "worker_scope": "plan-1:w2"}),
+        ]
+        assert len(set(variants)) == len(variants)
+
+    @pytest.mark.asyncio
+    async def test_fatal_fetch_outcome_promptly_cancels_blocked_sibling_without_waiting_for_deadline(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Finding 3: CancelledError or BudgetExceededError in one fetch immediately cancels and joins blocked siblings without waiting for the 30s deadline."""
+        import time
+
+        import src.agents.literature_review_agent as lit_module
+        from src.core.budget import BudgetDimension
+
+        monkeypatch.setattr(lit_module, "_FULL_TEXT_FETCH_TIMEOUT_SECONDS", 5.0)
+        store = FilesystemSnapshotStore(root=tmp_path / "snaps-sibling-cancel")
+
+        # Subtest A: One sibling raises CancelledError while the other blocks indefinitely.
+        sibling_started = asyncio.Event()
+        sibling_cancelled = asyncio.Event()
+        never_set = asyncio.Event()
+
+        async def cancel_vs_block_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            if req.source_uri.endswith("/2401.00701"):
+                await sibling_started.wait()
+                raise asyncio.CancelledError
+            sibling_started.set()
+            try:
+                await never_set.wait()
+            except asyncio.CancelledError:
+                sibling_cancelled.set()
+                raise
+            raise AssertionError("unreachable")
+
+        sources_cancel = [
+            _make_source(1, url="https://arxiv.org/abs/2401.00701", provider_id="c1"),
+            _make_source(2, url="https://arxiv.org/abs/2401.00702", provider_id="c2"),
+        ]
+        int_cancel = MCPIntegration(
+            mcp_client=_fake_search_client(sources_cancel),
+            enable_fallback=False,
+            snapshot_store=store,
+            source_fetcher=cancel_vs_block_fetcher,
+        )
+        t0 = time.monotonic()
+        with pytest.raises(asyncio.CancelledError):
+            await _make_lit_agent(int_cancel).execute(
+                AgentTask(
+                    id="lit-sibling-cancel",
+                    agent_type="literature_review",
+                    input_data={"query": "quantum optimization"},
+                )
+            )
+        elapsed_cancel = time.monotonic() - t0
+        assert sibling_cancelled.is_set()
+        assert elapsed_cancel < 1.5
+
+        # Subtest B: One sibling raises BudgetExceededError while the other blocks indefinitely.
+        sibling_started_b = asyncio.Event()
+        sibling_cancelled_b = asyncio.Event()
+        never_set_b = asyncio.Event()
+        fast_pdf = _make_pdf(["Fast paper triggering budget exhaustion"])
+
+        async def fast_vs_block_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            if req.source_uri.endswith("/2401.00711"):
+                await sibling_started_b.wait()
+                return FetchedSource(
+                    content=fast_pdf,
+                    media_type="application/pdf",
+                    final_uri=req.source_uri,
+                )
+            sibling_started_b.set()
+            try:
+                await never_set_b.wait()
+            except asyncio.CancelledError:
+                sibling_cancelled_b.set()
+                raise
+            raise AssertionError("unreachable")
+
+        class _BudgetExceedingRecorder:
+            async def record_api_response(
+                self, invocation: Any, organization_id: Any, *, source_uri: str
+            ) -> str:
+                raise BudgetExceededError(BudgetDimension.COST, limit=1, used=2)
+
+            async def record_fetched(
+                self,
+                invocation: Any,
+                organization_id: Any,
+                *,
+                bibliography: Any = None,
+                search_evidence_id: Any = None,
+            ) -> dict[str, Any]:
+                raise BudgetExceededError(BudgetDimension.COST, limit=1, used=2)
+
+        sources_budget = [
+            _make_source(1, url="https://arxiv.org/abs/2401.00711", provider_id="b1"),
+            _make_source(2, url="https://arxiv.org/abs/2401.00712", provider_id="b2"),
+        ]
+        int_budget = MCPIntegration(
+            mcp_client=_fake_search_client(sources_budget),
+            enable_fallback=False,
+            snapshot_store=store,
+            source_fetcher=fast_vs_block_fetcher,
+            source_recorder=_BudgetExceedingRecorder(),
+        )
+        t1 = time.monotonic()
+        with pytest.raises(BudgetExceededError):
+            await _make_lit_agent(int_budget).execute(
+                AgentTask(
+                    id="lit-sibling-budget",
+                    agent_type="literature_review",
+                    input_data={"query": "quantum optimization"},
+                )
+            )
+        elapsed_budget = time.monotonic() - t1
+        assert sibling_cancelled_b.is_set()
+        assert elapsed_budget < 2.0

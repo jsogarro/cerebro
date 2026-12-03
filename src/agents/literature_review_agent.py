@@ -12,8 +12,10 @@ from collections import defaultdict
 from typing import Any, Final
 from urllib.parse import urlsplit
 
+import orjson
 from structlog import get_logger
 
+from src.agents.integrations.mcp_integration import MCPIntegration
 from src.agents.llm_worker_base import LLMWorkerAgentBase
 from src.agents.models import AgentResult, AgentTask
 from src.agents.tools.mediation import ToolCallIdentity
@@ -148,11 +150,13 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             if not query:
                 return self.handle_error(task, ValueError("Query cannot be empty"))
 
-            cache_key = self._generate_cache_key(task)
-            cached_result = await self.get_cached_result(cache_key)
-            if cached_result:
-                self.log_info(f"Using cached result for task {task.id}")
-                return cached_result
+            cache_key: str | None = None
+            if self._should_use_result_cache(task):
+                cache_key = self._generate_cache_key(task)
+                cached_result = await self.get_cached_result(cache_key)
+                if cached_result:
+                    self.log_info(f"Using cached result for task {task.id}")
+                    return cached_result
 
             academic_sources = await self._search_academic_sources(
                 task.input_data, task
@@ -315,10 +319,10 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 ),
             )
 
-            # Cache the result
-            await self.cache_result(
-                cache_key, result, ttl=LONG_TERM_CACHE_TTL
-            )  # 24 hours
+            if cache_key is not None:
+                await self.cache_result(
+                    cache_key, result, ttl=LONG_TERM_CACHE_TTL
+                )  # 24 hours
 
             return result
 
@@ -549,28 +553,37 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         # Ensure confidence is within bounds
         return min(max(confidence, 0.0), 1.0)
 
+    def _should_use_result_cache(self, task: AgentTask) -> bool:
+        """Disable whole-result caching for mediated or durable evidence scopes."""
+        if not self.cache_client:
+            return False
+        if isinstance(self.mcp_integration, MCPIntegration):
+            return False
+        return not ToolCallIdentity.from_agent_task(task).durable
+
     def _generate_cache_key(self, task: AgentTask) -> str:
-        """
-        Generate a cache key for the task.
-
-        Args:
-            task: The task to generate key for
-
-        Returns:
-            Cache key string
-        """
-        key_parts = [
-            self.get_agent_type(),
-            task.input_data.get("query", ""),
-            str(sorted(task.input_data.get("domains", []))),
-            str(task.input_data.get("max_sources", 50)),
-            str(task.input_data.get("year_start") or ""),
-            str(task.input_data.get("year_end") or ""),
-            # Another tenant's evidence must never answer this tenant's query.
-            ToolCallIdentity.from_agent_task(task).organization_id or "",
-        ]
-        key_string = "|".join(key_parts)
-        return hashlib.md5(key_string.encode()).hexdigest()
+        """Generate a scope-isolated cache key for the task."""
+        identity = ToolCallIdentity.from_agent_task(task)
+        payload = {
+            "v": 2,
+            "agent_type": self.get_agent_type(),
+            "query": task.input_data.get("query", ""),
+            "domains": sorted(task.input_data.get("domains", [])),
+            "max_sources": task.input_data.get("max_sources", 50),
+            "year_start": task.input_data.get("year_start"),
+            "year_end": task.input_data.get("year_end"),
+            "depth_level": task.input_data.get(
+                "depth_level", ResearchDepth.COMPREHENSIVE.value
+            ),
+            "organization_id": identity.organization_id,
+            "run_id": identity.run_id,
+            "task_id": identity.task_id,
+            "attempt_id": identity.attempt_id,
+            "worker_scope": identity.worker_scope,
+        }
+        return hashlib.sha256(
+            orjson.dumps(payload, option=orjson.OPT_SORT_KEYS, default=str)
+        ).hexdigest()
 
     async def _search_academic_sources(
         self, input_data: dict[str, Any], task: AgentTask | None = None
@@ -889,8 +902,8 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         task: AgentTask,
         slot_results: dict[int, tuple[str, str | None]],
     ) -> None:
-        integration = self.mcp_integration
-        if integration is None:
+        mcp_integration = self.mcp_integration
+        if mcp_integration is None:
             for plan in planned.values():
                 for idx in plan["indices"]:
                     slot_results[idx] = ("failed", None)
@@ -899,7 +912,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         call_identity = ToolCallIdentity.from_agent_task(task)
 
         async def _run_fetch(plan: dict[str, Any]) -> dict[str, Any]:
-            result = await integration.fetch_source(
+            result = await mcp_integration.fetch_source(
                 f"https://arxiv.org/pdf/{plan['arxiv_id']}",
                 source_type=SourceType.ACADEMIC_PAPER,
                 identity=call_identity,
@@ -913,21 +926,78 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             cid: asyncio.create_task(_run_fetch(plan)) for cid, plan in planned.items()
         }
         task_to_id = {t: cid for cid, t in tasks.items()}
+        completed, remaining = await self._await_fetch_tasks(set(tasks.values()))
+        await self._cancel_pending_fetches(remaining, task_to_id, planned, slot_results)
+        self._collect_completed_fetches(completed, task_to_id, planned, slot_results)
+
+    @classmethod
+    async def _await_fetch_tasks(
+        cls,
+        pending_tasks: set[asyncio.Task[dict[str, Any]]],
+    ) -> tuple[
+        set[asyncio.Task[dict[str, Any]]],
+        set[asyncio.Task[dict[str, Any]]],
+    ]:
+        remaining = set(pending_tasks)
+        completed: set[asyncio.Task[dict[str, Any]]] = set()
+        fatal: BaseException | None = None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _FULL_TEXT_FETCH_TIMEOUT_SECONDS
         try:
-            done, pending = await asyncio.wait(
-                tasks.values(), timeout=_FULL_TEXT_FETCH_TIMEOUT_SECONDS
-            )
+            while remaining:
+                time_left = deadline - loop.time()
+                if time_left <= 0:
+                    break
+                done, remaining = await asyncio.wait(
+                    remaining,
+                    timeout=time_left,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done:
+                    break
+                completed.update(done)
+                fatal = cls._first_fatal_fetch_error(done)
+                if fatal is not None:
+                    break
         except asyncio.CancelledError:
-            for t in tasks.values():
-                t.cancel()
-            await asyncio.gather(*tasks.values(), return_exceptions=True)
+            await cls._cancel_and_join_tasks(remaining)
             raise
 
-        await self._cancel_pending_fetches(pending, task_to_id, planned, slot_results)
-        self._collect_completed_fetches(done, task_to_id, planned, slot_results)
+        if fatal is not None:
+            await cls._cancel_and_join_tasks(remaining)
+            raise fatal
+        return completed, remaining
 
     @staticmethod
+    async def _cancel_and_join_tasks(
+        tasks: set[asyncio.Task[dict[str, Any]]],
+    ) -> None:
+        if not tasks:
+            return
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    @staticmethod
+    def _first_fatal_fetch_error(
+        done: set[asyncio.Task[dict[str, Any]]],
+    ) -> BaseException | None:
+        fatal: BaseException | None = None
+        for t in done:
+            if t.cancelled():
+                if fatal is None:
+                    fatal = asyncio.CancelledError()
+                continue
+            exc = t.exception()
+            if fatal is None and isinstance(
+                exc, (BudgetExceededError, asyncio.CancelledError)
+            ):
+                fatal = exc
+        return fatal
+
+    @classmethod
     async def _cancel_pending_fetches(
+        cls,
         pending: set[asyncio.Task[dict[str, Any]]],
         task_to_id: dict[asyncio.Task[dict[str, Any]], str],
         planned: dict[str, dict[str, Any]],
@@ -935,9 +1005,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
     ) -> None:
         if not pending:
             return
-        for t in pending:
-            t.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        await cls._cancel_and_join_tasks(pending)
         for t in pending:
             for idx in planned[task_to_id[t]]["indices"]:
                 slot_results[idx] = ("failed", None)
@@ -949,12 +1017,6 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         planned: dict[str, dict[str, Any]],
         slot_results: dict[int, tuple[str, str | None]],
     ) -> None:
-        for t in done:
-            if t.cancelled():
-                raise asyncio.CancelledError
-            exc = t.exception()
-            if isinstance(exc, (BudgetExceededError, asyncio.CancelledError)):
-                raise exc
         for t in done:
             outcome_pair = (
                 ("failed", None)

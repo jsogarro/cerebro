@@ -11,10 +11,12 @@ import httpx
 import pytest
 
 from src.agents.citation_agent import CitationAgent
+from src.agents.factory import AgentFactory
 from src.agents.integrations.mcp_integration import MCPIntegration
 from src.agents.integrations.mcp_tool_specs import (
     MCP_TOOL_OUTBOUND_HOSTS,
     MCP_TOOL_SENSITIVITIES,
+    TOOL_FORMAT_CITATIONS,
     TOOL_RESOLVE_DOI,
     ResearchToolSet,
     build_specs,
@@ -32,6 +34,7 @@ from src.core.budget import BudgetExceededError, BudgetLedger
 from src.core.capabilities.issuer import PlanCapabilityIssuer
 from src.core.contracts import ExecutionBudget, WorkerAssignment
 from src.core.contracts.capabilities import CapabilityGrant, SensitivityClass
+from src.core.contracts.provenance import ToolInvocationStatus
 from src.core.tools.outbound import (
     CROSSREF_HOST,
     OUTBOUND_TOOL_HOSTS,
@@ -337,7 +340,7 @@ class TestCrossrefToolSpecAndBoundary:
 
     @pytest.mark.asyncio
     async def test_oversized_response_over_2_mib_fails_before_decoding(self) -> None:
-        """Item 5: valid JSON body strictly over 2 MiB fails; valid JSON at exact 2 MiB limit succeeds."""
+        """Item 5 / Finding 4: valid JSON at exact 2 MiB decodes once and succeeds; >2 MiB fails with zero JSON decode calls."""
         limit = 2 * 1024 * 1024
         prefix = b'{"message":{"DOI":"10.1234/sized","title":["'
         suffix = b'"]}}'
@@ -351,19 +354,33 @@ class TestCrossrefToolSpecAndBoundary:
         assert len(at_limit) == limit
         assert len(over_limit) == limit + 1
 
+        decode_calls: list[str] = []
+
+        class _InstrumentedResponse(httpx.Response):
+            def __init__(self, *args: Any, tag: str, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self._tag = tag
+
+            def json(self, **kwargs: Any) -> Any:
+                decode_calls.append(self._tag)
+                return super().json(**kwargs)
+
         def handler(req: httpx.Request) -> httpx.Response:
             if req.url.path.endswith("/10.1234/exact-2mib"):
-                return httpx.Response(200, content=at_limit)
-            return httpx.Response(200, content=over_limit)
+                return _InstrumentedResponse(200, content=at_limit, tag="exact")
+            return _InstrumentedResponse(200, content=over_limit, tag="oversized")
 
         integration = _integration(handler)
         ok = await integration.resolve_doi("10.1234/exact-2mib")
         assert ok["resolved"] is True
         assert ok["record"]["crossref_doi"] == "10.1234/sized"
+        assert decode_calls == ["exact"]
 
+        decode_calls.clear()
         too_big = await integration.resolve_doi("10.1234/oversized")
         assert too_big["resolved"] is False
         assert too_big["reason"] != "not_found"
+        assert decode_calls == []
 
     @pytest.mark.asyncio
     async def test_crossref_strings_are_sanitized_in_handler(self) -> None:
@@ -916,3 +933,324 @@ class TestCitationAgentCrossrefVerification:
         assert res["resolved"] is True
         assert res["evidence_id"] == "evidence-redacted-1"
         assert captured_uris == ["https://doi.org/10.1234/[REDACTED]"]
+
+    @pytest.mark.asyncio
+    async def test_execute_propagates_task_identity_and_denies_scoped_task_without_grant(
+        self,
+    ) -> None:
+        """Finding 1: CitationAgent.execute threads task identity to formatting and DOI calls; scoped tasks without grants are denied with zero transport calls."""
+        calls: list[httpx.Request] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            calls.append(req)
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "DOI": "10.1234/scoped-doi",
+                        "title": ["Scoped Paper"],
+                    }
+                },
+            )
+
+        scoped_context = {
+            "organization_id": "org-cite-1",
+            "run_id": "run-cite-1",
+            "task_id": "task-cite-1",
+            "attempt_id": "attempt-cite-1",
+            "worker_scope": "plan-1:citation-worker",
+        }
+        scoped_task = AgentTask(
+            id="task-cite-1",
+            agent_type="citation",
+            input_data={
+                "sources": [
+                    {
+                        "title": "Scoped Paper",
+                        "authors": ["Ada Lovelace"],
+                        "year": 2024,
+                        "doi": "10.1234/scoped-doi",
+                    }
+                ],
+                "style": "APA",
+            },
+            context=scoped_context,
+        )
+
+        # Case A: Integration without bridge identity and with real grants matching the task.
+        audit_store = InMemoryToolAuditStore()
+        grants = _issued_grants(
+            tools=(TOOL_FORMAT_CITATIONS, TOOL_RESOLVE_DOI),
+            hosts=(CROSSREF_HOST,),
+            run_id="run-cite-1",
+            task_id="task-cite-1",
+        )
+        integration_with_grants = MCPIntegration(
+            mcp_client=ResearchToolSet(citation=_crossref_citation_tool(handler)),
+            enable_fallback=False,
+            identity=None,
+            grants=grants,
+            audit_store=audit_store,
+        )
+        captured_identities: list[tuple[str, ToolCallIdentity | None]] = []
+        orig_resolve_doi = integration_with_grants.resolve_doi
+        orig_format = integration_with_grants.format_citations
+
+        async def _spy_resolve_doi(
+            doi: str, *, identity: ToolCallIdentity | None = None
+        ) -> dict[str, Any]:
+            captured_identities.append((TOOL_RESOLVE_DOI, identity))
+            return await orig_resolve_doi(doi, identity=identity)
+
+        async def _spy_format(
+            sources: list[dict[str, Any]],
+            style: str = "APA",
+            *,
+            identity: ToolCallIdentity | None = None,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            captured_identities.append((TOOL_FORMAT_CITATIONS, identity))
+            return await orig_format(sources, style=style, identity=identity, **kwargs)
+
+        integration_with_grants.resolve_doi = _spy_resolve_doi  # type: ignore[method-assign]
+        integration_with_grants.format_citations = _spy_format  # type: ignore[method-assign]
+
+        agent_with_grants = CitationAgent(
+            config={"mcp_integration": integration_with_grants}
+        )
+        ok = await agent_with_grants.execute(scoped_task)
+        assert ok.status == "success"
+        assert ok.output["verification_status"][0]["doi_status"] == "resolved"
+        assert len(calls) == 1
+        assert [name for name, _ in captured_identities] == [
+            TOOL_FORMAT_CITATIONS,
+            TOOL_RESOLVE_DOI,
+            TOOL_FORMAT_CITATIONS,
+        ]
+        for _tool_name, ident in captured_identities:
+            assert ident is not None
+            assert ident.run_id == "run-cite-1"
+            assert ident.task_id == "task-cite-1"
+            assert ident.attempt_id == "attempt-cite-1"
+            assert ident.organization_id == "org-cite-1"
+            assert ident.worker_scope == "plan-1:citation-worker"
+        tool_names = {inv.tool_name for inv in audit_store.invocations}
+        assert TOOL_RESOLVE_DOI in tool_names
+        assert TOOL_FORMAT_CITATIONS in tool_names
+        for inv in audit_store.invocations:
+            assert inv.run_id == "run-cite-1"
+            assert inv.task_id == "task-cite-1"
+            assert inv.attempt_id == "attempt-cite-1"
+            assert (
+                audit_store._organization_by_invocation[inv.tool_invocation_id]
+                == "org-cite-1"
+            )
+
+        # Case B: Factory-constructed integration (identity=None, grants=None) for a scoped task must deny with zero transport calls.
+        calls.clear()
+        factory_agent = AgentFactory.create_agent(
+            "citation",
+            config={"mcp": {"enabled": True, "enable_fallback": False}},
+        )
+        assert isinstance(factory_agent, CitationAgent)
+        assert factory_agent.mcp_integration is not None
+        factory_agent.mcp_integration._client = ResearchToolSet(
+            citation=_crossref_citation_tool(handler)
+        )
+        denied_result = await factory_agent.execute(scoped_task)
+        assert denied_result.status == "success"
+        entry = denied_result.output["verification_status"][0]
+        assert entry["doi_status"] == "doi_lookup_denied"
+        assert entry["doi_resolved"] is False
+        assert entry["verified"] is False
+        assert calls == []
+        factory_audit = factory_agent.mcp_integration.boundary._audit_store
+        assert isinstance(factory_audit, InMemoryToolAuditStore)
+        doi_invs = [
+            inv
+            for inv in factory_audit.invocations
+            if inv.tool_name == TOOL_RESOLVE_DOI
+        ]
+        assert len(doi_invs) == 1
+        assert doi_invs[0].status is ToolInvocationStatus.DENIED
+        assert doi_invs[0].run_id == "run-cite-1"
+        assert doi_invs[0].task_id == "task-cite-1"
+        assert doi_invs[0].attempt_id == "attempt-cite-1"
+        assert (
+            factory_audit._organization_by_invocation[doi_invs[0].tool_invocation_id]
+            == "org-cite-1"
+        )
+
+    @pytest.mark.asyncio
+    async def test_cache_enabled_citation_worker_never_crosses_evidence_scopes(
+        self,
+    ) -> None:
+        """Finding 2: cache-enabled citation worker never reuses results across tenants/runs/tasks/attempts or bypasses grants."""
+        cache_store: dict[str, str] = {}
+
+        class _InMemoryCache:
+            async def get(self, key: str) -> str | None:
+                return cache_store.get(key)
+
+            async def setex(self, key: str, _ttl: int, value: str) -> None:
+                cache_store[key] = value
+
+        shared_cache = _InMemoryCache()
+        calls: list[httpx.Request] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            calls.append(req)
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "DOI": "10.1234/cached-doi",
+                        "title": ["Shared Citation Paper"],
+                    }
+                },
+            )
+
+        class _FixedRecorder:
+            def __init__(self, marker: str) -> None:
+                self._marker = marker
+
+            async def record_api_response(
+                self, invocation: Any, organization_id: Any, *, source_uri: str
+            ) -> str:
+                return self._marker
+
+            async def record_fetched(
+                self,
+                invocation: Any,
+                organization_id: Any,
+                *,
+                bibliography: Any = None,
+                search_evidence_id: Any = None,
+            ) -> dict[str, Any]:
+                return {"status": "no_text", "evidence_id": None}
+
+        shared_input = {
+            "sources": [
+                {
+                    "title": "Shared Citation Paper",
+                    "authors": ["Ada Lovelace"],
+                    "year": 2024,
+                    "doi": "10.1234/cached-doi",
+                }
+            ],
+            "style": "APA",
+        }
+        task_a = AgentTask(
+            id="task-tenant-a",
+            agent_type="citation",
+            input_data=shared_input,
+            context={
+                "organization_id": "org-a",
+                "run_id": "run-a",
+                "task_id": "task-tenant-a",
+                "attempt_id": "attempt-a",
+            },
+        )
+        task_b = AgentTask(
+            id="task-tenant-b",
+            agent_type="citation",
+            input_data=shared_input,
+            context={
+                "organization_id": "org-b",
+                "run_id": "run-b",
+                "task_id": "task-tenant-b",
+                "attempt_id": "attempt-b",
+            },
+        )
+
+        # Tenant A succeeds with real grants and records Tenant A's evidence marker.
+        grants_a = _issued_grants(
+            tools=(TOOL_FORMAT_CITATIONS, TOOL_RESOLVE_DOI),
+            hosts=(CROSSREF_HOST,),
+            run_id="run-a",
+            task_id="task-tenant-a",
+        )
+        agent_a = CitationAgent(
+            cache_client=shared_cache,
+            config={
+                "mcp_integration": MCPIntegration(
+                    mcp_client=ResearchToolSet(
+                        citation=_crossref_citation_tool(handler)
+                    ),
+                    enable_fallback=False,
+                    identity=None,
+                    grants=grants_a,
+                    source_recorder=_FixedRecorder("ev-tenant-a-marker"),
+                )
+            },
+        )
+        res_a = await agent_a.execute(task_a)
+        assert res_a.status == "success"
+        assert res_a.task_id == "task-tenant-a"
+        assert (
+            res_a.output["verification_status"][0]["evidence_id"]
+            == "ev-tenant-a-marker"
+        )
+        assert len(calls) == 1
+
+        # Tenant B on a cache-enabled worker with NO grants must NOT get Tenant A's task ID or evidence marker.
+        calls.clear()
+        agent_b = CitationAgent(
+            cache_client=shared_cache,
+            config={
+                "mcp_integration": MCPIntegration(
+                    mcp_client=ResearchToolSet(
+                        citation=_crossref_citation_tool(handler)
+                    ),
+                    enable_fallback=False,
+                    identity=None,
+                    grants=None,
+                )
+            },
+        )
+        res_b = await agent_b.execute(task_b)
+        assert res_b.task_id == "task-tenant-b"
+        assert "ev-tenant-a-marker" not in json.dumps(res_b.output, default=str)
+        assert (
+            res_b.output["verification_status"][0]["doi_status"] == "doi_lookup_denied"
+        )
+        assert calls == []
+
+        # Even re-running the exact same scope without grants must not bypass grant checks via cache.
+        res_a_nogrant = await agent_b.execute(task_a)
+        assert "ev-tenant-a-marker" not in json.dumps(res_a_nogrant.output, default=str)
+        assert (
+            res_a_nogrant.output["verification_status"][0]["doi_status"]
+            == "doi_lookup_denied"
+        )
+        assert calls == []
+
+        # Cache key itself varies across tenant, run, task, attempt, and worker_scope.
+        key_agent = CitationAgent()
+
+        def _cite_key(**ctx: str) -> str:
+            return key_agent._generate_cache_key(
+                AgentTask(
+                    id=ctx.get("task_id", "t1"),
+                    agent_type="citation",
+                    input_data=shared_input,
+                    context=ctx,
+                )
+            )
+
+        base_ctx = {
+            "organization_id": "org-1",
+            "run_id": "run-1",
+            "task_id": "task-1",
+            "attempt_id": "att-1",
+            "worker_scope": "plan-1:w1",
+        }
+        variants = [
+            _cite_key(**base_ctx),
+            _cite_key(**{**base_ctx, "organization_id": "org-2"}),
+            _cite_key(**{**base_ctx, "run_id": "run-2"}),
+            _cite_key(**{**base_ctx, "task_id": "task-2"}),
+            _cite_key(**{**base_ctx, "attempt_id": "att-2"}),
+            _cite_key(**{**base_ctx, "worker_scope": "plan-1:w2"}),
+        ]
+        assert len(set(variants)) == len(variants)
