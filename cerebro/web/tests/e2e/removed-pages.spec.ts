@@ -11,6 +11,18 @@ const removedRoutes = [
 
 const removedLinkNames = ['Dashboard', 'QA', 'Benchmarks', 'Settings'] as const;
 
+const primaryLinks = [
+    { name: 'Workflows', href: '/app/workflows' },
+    { name: 'Runs', href: '/app/runs' },
+    { name: 'Memory', href: '/app/memory' },
+] as const;
+
+const legacyLinks = [
+    { name: 'Research', href: '/app/research' },
+    { name: 'Agents', href: '/app/agents' },
+    { name: 'Costs', href: '/app/costs' },
+] as const;
+
 test.describe('removed placeholder pages', () => {
     test.beforeEach(async ({ page }) => {
         await mockApi(page);
@@ -35,8 +47,14 @@ test.describe('removed placeholder pages', () => {
 
         const primaryNav = sidebar.getByRole('navigation', { name: 'Primary navigation' });
         await expect(primaryNav.getByRole('link')).toHaveText([/Workflows/, /Runs/, /Memory/]);
+        for (const { name, href } of primaryLinks) {
+            await expect(primaryNav.getByRole('link', { name, exact: true })).toHaveAttribute('href', href);
+        }
 
         const legacyNav = sidebar.getByRole('navigation', { name: 'Legacy and developer navigation' });
         await expect(legacyNav.getByRole('link')).toHaveText([/Research/, /Agents/, /Costs/]);
+        for (const { name, href } of legacyLinks) {
+            await expect(legacyNav.getByRole('link', { name, exact: true })).toHaveAttribute('href', href);
+        }
     });
 });
