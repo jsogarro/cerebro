@@ -173,7 +173,9 @@ class ReportRepository(BaseRepository[GeneratedReport]):
                 report_type=report_type,
             )
             .options(
-                selectinload(formats_attr).load_only(
+                selectinload(
+                    formats_attr.and_(ReportFormat.deleted_at.is_(None))
+                ).load_only(
                     ReportFormat.id,
                     ReportFormat.report_id,
                     ReportFormat.format_type,

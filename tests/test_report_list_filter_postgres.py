@@ -473,3 +473,133 @@ async def test_list_reports_unknown_report_type_returns_empty_list_not_500(
     assert body["reports"] == []
     assert body["total_count"] == 0
     assert body["has_more"] is False
+
+
+async def test_list_reports_excludes_soft_deleted_formats_and_advertises_only_live_downloads(
+    pg_engine: AsyncEngine,
+    pg_reports_env: tuple[AsyncClient, async_sessionmaker[AsyncSession], UUID, UUID],
+) -> None:
+    client, factory, user_id, org_id = pg_reports_env
+    live_markdown = b"# Live Report\n"
+
+    async with factory() as session:
+        repo = ReportRepository(session)
+        format_repo = ReportFormatRepository(session)
+        report = await repo.create_report(
+            title="Live And Soft-Deleted Formats Report",
+            report_type="comprehensive",
+            query="List should advertise only live formats",
+            user_id=user_id,
+            organization_id=org_id,
+            generation_status="completed",
+        )
+        await format_repo.create_format(
+            report.id,
+            "markdown",
+            "text/markdown",
+            live_markdown,
+            organization_id=org_id,
+            user_id=user_id,
+            file_extension=".md",
+        )
+        deleted_json = await format_repo.create_format(
+            report.id,
+            "json",
+            "application/json",
+            b'{"deleted": true}',
+            organization_id=org_id,
+            user_id=user_id,
+            file_extension=".json",
+        )
+        deleted_json.soft_delete()
+        await session.commit()
+
+    executed_sql: list[str] = []
+
+    def _capture_sql(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(pg_engine.sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        list_response = await client.get("/api/v1/reports")
+        assert list_response.status_code == 200, list_response.text
+        list_body = list_response.json()
+        assert list_body["total_count"] == 1
+        item = list_body["reports"][0]
+        assert item["formats_generated"] == ["markdown"]
+        assert item["download_urls"] == {
+            "markdown": f"/api/v1/reports/{report.id}/download/markdown",
+        }
+
+        async with factory() as session:
+            reports = await ReportRepository(session).get_by_user_id(
+                user_id, organization_id=org_id
+            )
+            assert len(reports) == 1
+            loaded_formats = reports[0].formats
+            assert [fmt.format_type for fmt in loaded_formats] == ["markdown"]
+            unloaded = sa_inspect(loaded_formats[0]).unloaded
+            assert "format_type" not in unloaded
+            assert "content_text" in unloaded
+            assert "content_binary" in unloaded
+    finally:
+        event.remove(pg_engine.sync_engine, "before_cursor_execute", _capture_sql)
+
+    format_queries = [sql for sql in executed_sql if "FROM report_formats" in sql]
+    assert format_queries, (
+        f"Expected selectinload query on report_formats, saw: {executed_sql}"
+    )
+    for sql in format_queries:
+        assert "format_type" in sql
+        assert "deleted_at" in sql
+        assert "content_text" not in sql
+        assert "content_binary" not in sql
+
+    live_download = await client.get(item["download_urls"]["markdown"])
+    assert live_download.status_code == 200, live_download.text
+    assert live_download.content == live_markdown
+
+    deleted_download = await client.get(f"/api/v1/reports/{report.id}/download/json")
+    assert deleted_download.status_code == 404, deleted_download.text
+
+
+async def test_list_reports_report_type_filter_uses_exact_case_sensitive_match(
+    pg_reports_env: tuple[AsyncClient, async_sessionmaker[AsyncSession], UUID, UUID],
+) -> None:
+    client, factory, user_id, org_id = pg_reports_env
+
+    async with factory() as session:
+        repo = ReportRepository(session)
+        report = await repo.create_report(
+            title="Lowercase Comprehensive Report",
+            report_type="comprehensive",
+            query="Verify case-sensitive report_type filter",
+            user_id=user_id,
+            organization_id=org_id,
+            generation_status="completed",
+        )
+        await session.commit()
+
+    exact_response = await client.get(
+        "/api/v1/reports", params={"report_type": "comprehensive"}
+    )
+    assert exact_response.status_code == 200, exact_response.text
+    exact_body = exact_response.json()
+    assert exact_body["total_count"] == 1
+    assert [r["id"] for r in exact_body["reports"]] == [str(report.id)]
+
+    uppercase_response = await client.get(
+        "/api/v1/reports", params={"report_type": "COMPREHENSIVE"}
+    )
+    assert uppercase_response.status_code == 200, uppercase_response.text
+    uppercase_body = uppercase_response.json()
+    assert uppercase_body["reports"] == []
+    assert uppercase_body["total_count"] == 0
+    assert uppercase_body["has_more"] is False

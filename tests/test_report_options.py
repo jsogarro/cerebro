@@ -288,6 +288,91 @@ async def test_list_reports_projects_only_format_metadata_not_payloads(
         assert "content_binary" not in sql
 
 
+async def test_list_reports_excludes_soft_deleted_formats_and_keeps_projection(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "soft_deleted_formats.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}")
+    async with engine.begin() as connection:
+        await connection.run_sync(
+            Base.metadata.create_all,
+            tables=[
+                Base.metadata.tables[GeneratedReport.__tablename__],
+                Base.metadata.tables[ReportFormat.__tablename__],
+            ],
+        )
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with factory() as session:
+        repo = ReportRepository(session)
+        format_repo = ReportFormatRepository(session)
+        report = await repo.create_report(
+            title="Live And Deleted Formats Report",
+            report_type="comprehensive",
+            query="Does list exclude soft-deleted formats while keeping projection?",
+            user_id=USER_ID,
+            organization_id=ORG_ID,
+            generation_status="completed",
+        )
+        await format_repo.create_format(
+            report.id,
+            "markdown",
+            "text/markdown",
+            b"# Live Markdown\n",
+            organization_id=ORG_ID,
+            user_id=USER_ID,
+            file_extension=".md",
+        )
+        deleted_json = await format_repo.create_format(
+            report.id,
+            "json",
+            "application/json",
+            b'{"deleted": true}',
+            organization_id=ORG_ID,
+            user_id=USER_ID,
+            file_extension=".json",
+        )
+        deleted_json.soft_delete()
+        await session.commit()
+
+    executed_sql: list[str] = []
+
+    def _capture_sql(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        async with factory() as session:
+            reports = await ReportRepository(session).get_by_user_id(
+                USER_ID, organization_id=ORG_ID
+            )
+            assert len(reports) == 1
+            formats = reports[0].formats
+            assert [fmt.format_type for fmt in formats] == ["markdown"]
+            unloaded = sa_inspect(formats[0]).unloaded
+            assert "format_type" not in unloaded
+            assert "content_text" in unloaded
+            assert "content_binary" in unloaded
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _capture_sql)
+        await engine.dispose()
+
+    format_queries = [sql for sql in executed_sql if "FROM report_formats" in sql]
+    assert format_queries
+    for sql in format_queries:
+        assert "format_type" in sql
+        assert "deleted_at" in sql
+        assert "content_text" not in sql
+        assert "content_binary" not in sql
+
+
 def test_dead_report_settings_are_removed() -> None:
     remaining = set(ReportSettings.model_fields) & set(REMOVED_REPORT_SETTINGS)
     assert remaining == set()
