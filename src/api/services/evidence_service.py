@@ -12,9 +12,11 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from pydantic import BaseModel
+from sqlalchemy.engine.url import make_url
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.acquisition.resolution import resolve_redacted_excerpt
@@ -291,15 +293,46 @@ async def list_run_evidence_with_factory(
         )
 
 
+def _raw_sqlalchemy_password(raw_url: str, decoded_password: str) -> str | None:
+    if "://" not in raw_url:
+        return None
+    after_scheme = raw_url.split("://", 1)[1]
+    userinfo, sep, _ = after_scheme.partition("@")
+    if not sep or ":" not in userinfo:
+        return None
+    candidate = userinfo.split(":", 1)[1]
+    return candidate if unquote(candidate) == decoded_password else None
+
+
 def _url_password_candidates(raw: str) -> tuple[str, ...]:
+    stripped = raw.strip()
+    if not stripped:
+        return ()
+    candidates: dict[str, None] = {}
+
     try:
-        password = urlsplit(raw.strip()).password
+        sa_password = make_url(stripped).password
+    except (ArgumentError, ValueError):
+        sa_password = None
+    if sa_password:
+        for variant in (
+            sa_password,
+            _raw_sqlalchemy_password(stripped, sa_password),
+            quote(sa_password, safe=""),
+            quote(sa_password, safe=" +"),
+        ):
+            if variant:
+                candidates[variant] = None
+
+    try:
+        split_password = urlsplit(stripped).password
     except ValueError:
-        return ()
-    if not password:
-        return ()
-    decoded = unquote(password)
-    return (password,) if decoded == password else (password, decoded)
+        split_password = None
+    if split_password:
+        candidates[split_password] = None
+        candidates[unquote(split_password)] = None
+
+    return tuple(candidates)
 
 
 def _configured_secrets() -> dict[str, str]:

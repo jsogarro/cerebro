@@ -109,6 +109,81 @@ async function installUploadRevalidationRoutes(
   return { getCounts: () => ({ evidence, excerpt }) };
 }
 
+interface DualUploadItemConfig {
+  evidenceId: string;
+  contentSha256: string;
+  sourceUri: string;
+  locator: string;
+  getExcerpt: (fetchCount: number) => Promise<string | null> | string | null;
+}
+
+async function installDualUploadRevalidationRoutes(
+  page: Parameters<typeof installRunDetailContractApi>[0],
+  config: {
+    runId: string;
+    objective: string;
+    uploads: readonly [DualUploadItemConfig, DualUploadItemConfig];
+  },
+): Promise<{ getCounts: () => { evidence: number; excerpts: Record<string, number> } }> {
+  let evidence = 0;
+  const excerpts: Record<string, number> = {
+    [config.uploads[0].evidenceId]: 0,
+    [config.uploads[1].evidenceId]: 0,
+  };
+  const staticResponses = buildUploadRunStaticResponses(config.runId, config.objective);
+  const byPath = new Map(
+    config.uploads.map((upload) => [
+      `/runs/${config.runId}/evidence/${upload.evidenceId}/excerpt`,
+      upload,
+    ]),
+  );
+
+  await page.route('**/api/v1/runs**', async (route) => {
+    const path = new URL(route.request().url()).pathname.replace('/api/v1', '');
+    if (path in staticResponses) {
+      await fulfillJson(route, staticResponses[path]);
+      return;
+    }
+    if (path === `/runs/${config.runId}/evidence`) {
+      evidence += 1;
+      await fulfillJson(route, {
+        run_id: config.runId,
+        items: config.uploads.map((upload, index) => ({
+          evidence_id: upload.evidenceId,
+          source_type: 'uploaded_document',
+          source_uri: upload.sourceUri,
+          locator: upload.locator,
+          content_sha256: upload.contentSha256,
+          trust: 'user_supplied',
+          acquired_at: `2026-12-01T10:00:1${index}Z`,
+          source_status: 'available',
+        })),
+        next_cursor: null,
+        has_more: false,
+      });
+      return;
+    }
+    const upload = byPath.get(path);
+    if (upload) {
+      const count = (excerpts[upload.evidenceId] ?? 0) + 1;
+      excerpts[upload.evidenceId] = count;
+      const excerpt = await upload.getExcerpt(count);
+      await fulfillJson(route, {
+        evidence_id: upload.evidenceId,
+        run_id: config.runId,
+        locator: upload.locator,
+        content_sha256: upload.contentSha256,
+        availability: excerpt === null ? 'unavailable' : 'available',
+        excerpt,
+      });
+      return;
+    }
+    await route.fulfill({ status: 404, body: '{}' });
+  });
+
+  return { getCounts: () => ({ evidence, excerpts: { ...excerpts } }) };
+}
+
 test.describe('inspectable run detail', () => {
   test('makes the structured artifact the primary reading surface and keeps fixture context persistent', async ({ page }) => {
     await installRunDetailContractApi(page, 'completed');
@@ -758,6 +833,182 @@ test.describe('inspectable run detail', () => {
     const fetchesAfterConfirmed = tracker.getCounts().evidence;
     await page.clock.runFor(60_000);
     expect(tracker.getCounts().evidence).toBe(fetchesAfterConfirmed);
+  });
+
+  test('discards an upload excerpt that expires while a slow sibling excerpt is still in flight', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-slow-sibling-expired';
+    const fastId = 'ev-upload-fast';
+    const slowId = 'ev-upload-slow';
+    const fastSha = '1'.repeat(64);
+    const slowSha = '2'.repeat(64);
+    const fastExcerpt = 'Fast upload excerpt that expires before slow sibling returns.';
+    const slowExcerpt = 'Slow sibling upload excerpt arriving after fast deadline.';
+    const slowRequested = createDeferred();
+    const slowGate = createDeferred();
+    let fastAvailable = true;
+    let slowAvailable = true;
+
+    const tracker = await installDualUploadRevalidationRoutes(page, {
+      runId,
+      objective: 'Verify a slow sibling upload does not publish an already-expired upload excerpt.',
+      uploads: [
+        {
+          evidenceId: fastId,
+          contentSha256: fastSha,
+          sourceUri: 'urn:cerebro:upload:fast-doc',
+          locator: 'char:0-61',
+          getExcerpt: () => (fastAvailable ? fastExcerpt : null),
+        },
+        {
+          evidenceId: slowId,
+          contentSha256: slowSha,
+          sourceUri: 'urn:cerebro:upload:slow-doc',
+          locator: 'char:0-57',
+          getExcerpt: async (count) => {
+            if (count === 1) {
+              slowRequested.resolve();
+              await slowGate.promise;
+            }
+            return slowAvailable ? slowExcerpt : null;
+          },
+        },
+      ],
+    });
+
+    await page.clock.install();
+    const fastFirstResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${fastId}/excerpt`),
+    );
+    const slowFirstResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${slowId}/excerpt`),
+    );
+    await page.goto(`/app/runs/${runId}`);
+
+    await fastFirstResponse;
+    await slowRequested.promise;
+    await page.clock.runFor(100);
+    await page.clock.runFor(60_000);
+
+    await page.evaluate((target) => {
+      const store = window as unknown as {
+        sawExpiredUpload?: boolean;
+        expiredUploadObserver?: MutationObserver;
+      };
+      store.sawExpiredUpload = (document.body.textContent ?? '').includes(target);
+      const observer = new MutationObserver(() => {
+        if ((document.body.textContent ?? '').includes(target)) {
+          store.sawExpiredUpload = true;
+        }
+      });
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+      store.expiredUploadObserver = observer;
+    }, fastExcerpt);
+
+    slowGate.resolve();
+    await slowFirstResponse;
+
+    await expect(page.getByText(slowExcerpt)).toBeVisible();
+    await expect(page.getByText(fastExcerpt)).toHaveCount(0);
+    const sawExpiredUpload = await page.evaluate(() => {
+      const store = window as unknown as {
+        sawExpiredUpload?: boolean;
+        expiredUploadObserver?: MutationObserver;
+      };
+      store.expiredUploadObserver?.disconnect();
+      return Boolean(store.sawExpiredUpload);
+    });
+    expect(sawExpiredUpload).toBe(false);
+    await expect(page.getByText(fastSha.slice(0, 12))).toBeVisible();
+    expect(tracker.getCounts().excerpts).toEqual({ [fastId]: 1, [slowId]: 1 });
+
+    slowAvailable = false;
+    await page.clock.runFor(30_000);
+    await expect(page.getByText(fastExcerpt)).toBeVisible();
+    await expect(page.getByText(slowExcerpt)).toHaveCount(0);
+
+    fastAvailable = false;
+    await page.clock.runFor(30_000);
+    await expect(page.getByText(fastExcerpt)).toHaveCount(0);
+    const fetchesAfterConfirmed = tracker.getCounts().evidence;
+    await page.clock.runFor(60_000);
+    expect(tracker.getCounts().evidence).toBe(fetchesAfterConfirmed);
+  });
+
+  test('expires an upload excerpt at its own deadline when a slower sibling resolves before expiry', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-slow-sibling-partial';
+    const earlyId = 'ev-upload-early';
+    const lateId = 'ev-upload-late';
+    const earlySha = '3'.repeat(64);
+    const lateSha = '4'.repeat(64);
+    const earlyExcerpt = 'Early upload excerpt with original 60s deadline.';
+    const lateExcerpt = 'Late sibling upload excerpt arriving 40s later.';
+    const lateRequested = createDeferred();
+    const lateGate = createDeferred();
+
+    await installDualUploadRevalidationRoutes(page, {
+      runId,
+      objective:
+        'Verify an upload excerpt keeps its own arrival deadline even when a sibling resolves later.',
+      uploads: [
+        {
+          evidenceId: earlyId,
+          contentSha256: earlySha,
+          sourceUri: 'urn:cerebro:upload:early-doc',
+          locator: 'char:0-48',
+          getExcerpt: () => earlyExcerpt,
+        },
+        {
+          evidenceId: lateId,
+          contentSha256: lateSha,
+          sourceUri: 'urn:cerebro:upload:late-doc',
+          locator: 'char:0-47',
+          getExcerpt: async (count) => {
+            if (count === 1) {
+              lateRequested.resolve();
+              await lateGate.promise;
+            }
+            return lateExcerpt;
+          },
+        },
+      ],
+    });
+
+    await page.clock.install();
+    const earlyFirstResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${earlyId}/excerpt`),
+    );
+    const lateFirstResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${lateId}/excerpt`),
+    );
+    await page.goto(`/app/runs/${runId}`);
+
+    await earlyFirstResponse;
+    await lateRequested.promise;
+    await page.clock.runFor(100);
+    await page.clock.runFor(40_000);
+
+    lateGate.resolve();
+    await lateFirstResponse;
+
+    await expect(page.getByText(earlyExcerpt)).toBeVisible();
+    await expect(page.getByText(lateExcerpt)).toBeVisible();
+
+    await page.context().setOffline(true);
+    await page.clock.runFor(20_000);
+
+    await expect(page.getByText(earlyExcerpt)).toHaveCount(0);
+    await expect(page.getByText(lateExcerpt)).toBeVisible();
+
+    await page.clock.runFor(40_000);
+    await expect(page.getByText(lateExcerpt)).toHaveCount(0);
   });
 
 });

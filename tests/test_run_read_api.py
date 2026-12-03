@@ -2217,3 +2217,185 @@ async def test_uploaded_document_evidence_excerpt_ignores_short_or_malformed_url
     body = resp.json()
     assert body["availability"] == "available"
     assert body["excerpt"] == text
+
+
+async def test_uploaded_document_evidence_excerpt_redacts_db_url_passwords_with_hash_full_and_clipped(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.core.acquisition.snapshots import FilesystemSnapshotStore
+    from src.core.config import settings
+    from src.core.contracts.redaction import REDACTION_MARKER, snapshot_digest
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    literal_hash_pw = "example#password"
+    literal_hash_encoded = "example%23password"
+    encoded_maint_raw = "maint%23password"
+    encoded_maint_decoded = "maint#password"
+    env_hash_raw = "eval%23pass#word"
+    env_hash_decoded = "eval#pass#word"
+    env_hash_encoded = "eval%23pass%23word"
+
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(
+        settings,
+        "DATABASE_URL",
+        f"postgresql+asyncpg://cerebro:{literal_hash_pw}@db.internal:5432/cerebro",
+    )
+    monkeypatch.setattr(
+        settings,
+        "MAINTENANCE_DATABASE_URL",
+        f"postgresql+asyncpg://maint:{encoded_maint_raw}@db.internal:5432/cerebro",
+    )
+    monkeypatch.setenv(
+        "EVAL_RUN_DATABASE_URL",
+        f"postgresql+asyncpg://eval:{env_hash_raw}@db.internal:5432/cerebro",
+    )
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    full_text = (
+        f"Secrets {literal_hash_pw} {literal_hash_encoded} "
+        f"{encoded_maint_raw} {encoded_maint_decoded} "
+        f"{env_hash_raw} {env_hash_decoded} {env_hash_encoded} end."
+    )
+    clipped_cases = (
+        (
+            "run-upload-hash-pw-clip-end",
+            f"prefix {literal_hash_pw} suffix",
+            f"char:0-{len('prefix example#p')}",
+            f"prefix {REDACTION_MARKER}",
+            "example#p",
+        ),
+        (
+            "run-upload-hash-pw-clip-start",
+            f"prefix {literal_hash_pw} suffix",
+            f"char:{len('prefix example#')}-{len(f'prefix {literal_hash_pw} suffix')}",
+            f"{REDACTION_MARKER} suffix",
+            "password",
+        ),
+        (
+            "run-upload-hash-pw-clip-encoded",
+            f"prefix {literal_hash_encoded} suffix",
+            f"char:0-{len('prefix example%23p')}",
+            f"prefix {REDACTION_MARKER}",
+            "example%23p",
+        ),
+        (
+            "run-upload-hash-pw-clip-decoded",
+            f"prefix {encoded_maint_decoded} suffix",
+            f"char:0-{len('prefix maint#p')}",
+            f"prefix {REDACTION_MARKER}",
+            "maint#p",
+        ),
+    )
+
+    async with factory() as db:
+        _, full_attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-hash-pw-full",
+            text=full_text,
+            key=key,
+        )
+        clipped_attached = []
+        for run_id, text, locator, expected, forbidden in clipped_cases:
+            _, attached = await _seed_uploaded_evidence(
+                db,
+                org=ORG_A,
+                run_id=run_id,
+                text=text,
+                key=key,
+                locator=locator,
+            )
+            clipped_attached.append((run_id, attached.evidence_id, expected, forbidden))
+
+        raw_file = f"prefix {literal_hash_pw} suffix".encode()
+        store = FilesystemSnapshotStore(root=tmp_path)
+        file_uri = store.put(raw_file)
+        file_digest = snapshot_digest(raw_file)
+        await _seed_run(db, ORG_A, "run-file-hash-pw-clip", status="succeeded")
+        org_a = uuid.UUID(ORG_A)
+        db.add(
+            AgentArtifact(
+                artifact_id="snap-file-hash-pw-clip",
+                run_id="run-file-hash-pw-clip",
+                task_id="run-file-hash-pw-clip-task",
+                organization_id=org_a,
+                kind="source_snapshot",
+                media_type="text/plain",
+                storage_uri=file_uri,
+                content_sha256=file_digest,
+                status="final",
+                trust="external_untrusted",
+                producer="web-fetch",
+                producer_kind="system",
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+        db.add(
+            AgentEvidence(
+                evidence_id="ev-file-hash-pw-clip",
+                run_id="run-file-hash-pw-clip",
+                task_id="run-file-hash-pw-clip-task",
+                organization_id=org_a,
+                source_type="search_result",
+                source_uri="https://example.test/hash-pw",
+                snapshot_artifact_id="snap-file-hash-pw-clip",
+                content_sha256=file_digest,
+                locator=f"bytes:0-{len('prefix example#p')}",
+                locator_scheme="bytes",
+                locator_start=0,
+                locator_end=len("prefix example#p"),
+                trust="external_untrusted",
+                producer_kind="system",
+                parent_evidence_ids=[],
+                acquired_at=T0,
+            )
+        )
+        await db.commit()
+
+    full_resp = await client.get(
+        f"/api/v1/runs/run-upload-hash-pw-full/evidence/{full_attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert full_resp.status_code == 200, full_resp.text
+    full_body = full_resp.json()
+    assert full_body["availability"] == "available"
+    assert full_body["excerpt"] == (
+        f"Secrets {REDACTION_MARKER} {REDACTION_MARKER} "
+        f"{REDACTION_MARKER} {REDACTION_MARKER} "
+        f"{REDACTION_MARKER} {REDACTION_MARKER} {REDACTION_MARKER} end."
+    )
+    for secret in (
+        literal_hash_pw,
+        literal_hash_encoded,
+        encoded_maint_raw,
+        encoded_maint_decoded,
+        env_hash_raw,
+        env_hash_decoded,
+        env_hash_encoded,
+    ):
+        assert secret not in full_resp.text
+
+    for run_id, evidence_id, expected, forbidden in clipped_attached:
+        resp = await client.get(
+            f"/api/v1/runs/{run_id}/evidence/{evidence_id}/excerpt",
+            headers=_as(ORG_A),
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["availability"] == "available"
+        assert body["excerpt"] == expected, run_id
+        assert forbidden not in resp.text
+
+    file_resp = await client.get(
+        "/api/v1/runs/run-file-hash-pw-clip/evidence/ev-file-hash-pw-clip/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert file_resp.status_code == 200, file_resp.text
+    assert file_resp.json()["availability"] == "available"
+    assert file_resp.json()["excerpt"] == f"prefix {REDACTION_MARKER}"
+    assert "example#p" not in file_resp.text

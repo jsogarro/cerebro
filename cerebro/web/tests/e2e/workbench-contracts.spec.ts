@@ -11,6 +11,7 @@ import {
   adaptTask,
   evidenceRefetchInterval,
   expireStaleUploadEvidence,
+  nextUploadEvidenceDeadline,
   runRefetchInterval,
   runsRefetchInterval,
   subresourceRefetchInterval,
@@ -250,6 +251,99 @@ test.describe('workbench transport contracts', () => {
     expect(expiredLocally.items[1]?.excerpt).toBe('Persistent web excerpt');
     expect(evidenceRefetchInterval('completed', expiredLocally, 0)).toBe(
       UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS,
+    );
+  });
+
+  test('tracks per-upload arrival deadlines independently so a slow sibling cannot extend expiry', () => {
+    const base = adaptEvidenceCollection({
+      items: [
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-early',
+          source_type: 'uploaded_document',
+          excerpt: 'Early upload excerpt',
+        },
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-late',
+          source_type: 'uploaded_document',
+          excerpt: 'Late upload excerpt',
+        },
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-web-keep',
+          source_type: 'search_result',
+          excerpt: 'Persistent web excerpt',
+        },
+      ],
+    });
+    const batch = {
+      ...base,
+      uploadExcerptReceivedAt: {
+        'ev-upload-early': 1_000,
+        'ev-upload-late': 41_000,
+      },
+    };
+
+    expect(nextUploadEvidenceDeadline(batch, 41_000)).toBe(
+      1_000 + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
+    );
+    expect(
+      expireStaleUploadEvidence(batch, 1_000 + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS - 1, 41_000),
+    ).toBe(batch);
+
+    const afterEarlyDeadline = expireStaleUploadEvidence(
+      batch,
+      1_000 + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
+      41_000,
+    );
+    expect(afterEarlyDeadline.hasRetryableExcerptErrors).toBe(true);
+    expect(afterEarlyDeadline.items[0]).toMatchObject({
+      id: 'ev-upload-early',
+      availability: 'unavailable',
+      excerpt: null,
+    });
+    expect(afterEarlyDeadline.items[1]).toMatchObject({
+      id: 'ev-upload-late',
+      availability: 'available',
+      excerpt: 'Late upload excerpt',
+    });
+    expect(afterEarlyDeadline.items[2]).toMatchObject({
+      id: 'ev-web-keep',
+      availability: 'available',
+      excerpt: 'Persistent web excerpt',
+    });
+    expect(afterEarlyDeadline.uploadExcerptReceivedAt).toEqual({
+      'ev-upload-late': 41_000,
+    });
+    expect(
+      nextUploadEvidenceDeadline(
+        afterEarlyDeadline,
+        1_000 + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
+      ),
+    ).toBe(41_000 + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS);
+
+    const afterLateDeadline = expireStaleUploadEvidence(
+      afterEarlyDeadline,
+      41_000 + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
+      1_000 + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
+    );
+    expect(afterLateDeadline.items[1]).toMatchObject({
+      id: 'ev-upload-late',
+      availability: 'unavailable',
+      excerpt: null,
+    });
+    expect(afterLateDeadline.uploadExcerptReceivedAt).toBeUndefined();
+    expect(
+      nextUploadEvidenceDeadline(afterLateDeadline, 41_000 + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS),
+    ).toBeNull();
+
+    const epochZeroBatch = {
+      ...base,
+      uploadExcerptReceivedAt: { 'ev-upload-early': 0, 'ev-upload-late': 0 },
+    };
+    expect(nextUploadEvidenceDeadline(epochZeroBatch, 0)).toBe(
+      UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
     );
   });
 
