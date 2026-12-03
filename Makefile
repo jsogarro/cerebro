@@ -87,9 +87,6 @@ test-e2e: ## Run end-to-end tests
 test-coverage: ## Run tests with coverage report
 	pytest --cov=src --cov-report=html --cov-report=term
 
-test-docker: ## Run tests in Docker environment
-	docker compose -f tests/integration/docker-compose.test.yml up --build --abort-on-container-exit
-
 ## Code Quality
 lint: ## Run linting (ruff)
 	ruff check src tests
@@ -177,12 +174,12 @@ clean-docker: ## Clean Docker system
 	docker volume prune -f
 	docker network prune -f
 
-backup-all: ## Create full system backup
+backup-all: ## Backup database and Redis only (use scripts/backup_restore.py for snapshots and report exports)
 	@mkdir -p backups/$$(date +%Y%m%d)
 	make db-backup
 	./scripts/compose.sh exec redis redis-cli --rdb /tmp/redis_backup.rdb
 	./scripts/compose.sh cp redis:/tmp/redis_backup.rdb backups/$$(date +%Y%m%d)/redis_backup.rdb
-	@echo "Full system backup created in backups/$$(date +%Y%m%d)/"
+	@echo "Database and Redis backup created in backups/$$(date +%Y%m%d)/ (database and Redis only; use scripts/backup_restore.py for snapshots and report exports)"
 
 ## Performance Testing
 load-test: ## Run load testing with locust
@@ -193,7 +190,7 @@ dev-workflow: ## Complete development workflow (format, lint, test)
 	make format lint type-check test
 
 ci-workflow: ## Simulate CI workflow locally
-	make quality test test-docker
+	make quality test
 
 setup: ## Initial project setup
 	@echo "Setting up Cerebro AI Brain Platform..."
@@ -211,7 +208,6 @@ setup: ## Initial project setup
 	@echo "✅ Setup completed! Available endpoints:"
 	@echo "   - API: http://localhost:8000"
 	@echo "   - API Docs: http://localhost:8000/docs"
-	@echo "   - Temporal UI: http://localhost:8080"
 	@echo "   - pgAdmin: http://localhost:5050 (dev-tools profile)"
 	@echo "   - Redis Commander: http://localhost:8081 (dev-tools profile)"
 

@@ -58,7 +58,7 @@ pytest tests/integration -v
 pytest tests/integration/test_run_lifecycle_repository.py -v
 ```
 
-`tests/integration/docker-compose.test.yml` defines `postgres` (host port 5433, user `test_user`, database `test_research_db`) and `redis` (host port 6380) and no other service. The `docker_compose` fixture in `conftest.py` starts it, but no test requests that fixture. `make test-docker` starts the same file without running tests.
+`tests/integration/docker-compose.test.yml` defines `postgres` (host port 5433, user `test_user`, database `test_research_db`) and `redis` (host port 6380) and no other service.
 
 **End-to-end Python tests** (`tests/e2e/`: `test_auth_e2e.py`, `test_research_project_e2e.py`, `test_tenant_isolation_e2e.py`, `test_websocket_e2e.py`). They use `httpx` (and `httpx_ws` for WebSockets) against the hard-coded `BASE_URL = "http://localhost:8000"`, with no browser. Start the stack, then run:
 

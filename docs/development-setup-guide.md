@@ -199,7 +199,6 @@ Targets whose recipes reference only files and services that exist:
 | `db-backup` | `pg_dump -U research research_db` inside `postgres` into `backups/backup_<timestamp>.sql` |
 | `db-shell` | `psql -U research -d research_db` inside `postgres` |
 | `test`, `test-unit`, `test-integration`, `test-e2e`, `test-coverage` | `pytest`, `pytest tests/unit -v`, `pytest tests/integration -v`, `pytest tests/e2e -v`, `pytest --cov=src --cov-report=html --cov-report=term` |
-| `test-docker` | `docker compose -f tests/integration/docker-compose.test.yml up --build --abort-on-container-exit`; the file defines only `postgres` and `redis`, so no tests run |
 | `lint`, `lint-fix`, `format`, `format-check`, `type-check`, `quality`, `quality-fix` | see [Code quality](#code-quality); `format-check` runs `black --check src tests` |
 | `cli-health`, `cli-projects`, `cli-test` | `research-cli health`, `research-cli projects list`, `research-cli projects create --title "Test Project" --query "Test query" --domains "test"` |
 | `masr-health` | `python -c` that constructs `MASRouter()` from `src/ai_brain/router/masr.py` and prints `health_check()` |
@@ -207,16 +206,10 @@ Targets whose recipes reference only files and services that exist:
 | `k8s-namespace`, `k8s-config`, `k8s-deploy`, `k8s-status`, `k8s-logs`, `k8s-clean` | `kubectl` against `k8s/namespace.yaml`, `k8s/configmap.yaml`, `k8s/` (kustomize) and namespace `research-platform`; `k8s-logs` follows `deployment/research-api` |
 | `logs-api`, `logs-all` | `./scripts/compose.sh logs -f` for `api` and all services |
 | `clean`, `clean-docker` | delete `__pycache__`, `*.pyc` and tool caches; `docker system prune -f`, `docker volume prune -f`, `docker network prune -f` |
-| `dev-workflow`, `ci-workflow`, `quick-test`, `quick-format` | `make format lint type-check test`; `make quality test test-docker`; `pytest tests/unit -x -v`; `black src tests && ruff check --fix src tests` |
+| `dev-workflow`, `ci-workflow`, `quick-test`, `quick-format` | `make format lint type-check test`; `make quality test`; `pytest tests/unit -x -v`; `black src tests && ruff check --fix src tests` |
 | `docker-login`, `docker-push-dev`, `docker-push-prod` | `docker login` with `DOCKER_REGISTRY_TOKEN` and `DOCKER_REGISTRY`; `docker compose build` and `push` for the dev and production files |
 | `version` | prints Python, Docker, `docker compose` and `kubectl` versions |
 | `backup-all` | `make db-backup`, then a Redis RDB dump (`redis-cli --rdb` inside `redis`, copied out with `compose.sh cp`) into `backups/<date>/` |
-
-### Targets that reference missing files
-
-| Target | What is missing |
-|---|---|
-| `setup` | a Temporal service. It prints `Temporal UI: http://localhost:8080`; `docker-compose.yml` defines no Temporal service |
 
 ## Repository layout
 
