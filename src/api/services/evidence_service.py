@@ -12,6 +12,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
+from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -69,6 +70,13 @@ _SECRET_SETTING_NAMES: Final[tuple[str, ...]] = (
 
 _COMMA_DELIMITED_SECRET_SETTINGS: Final[frozenset[str]] = frozenset(
     {"DOCUMENT_ENCRYPTION_KEY", "MEMORY_ENCRYPTION_KEY"}
+)
+
+_URL_PASSWORD_SETTING_NAMES: Final[tuple[str, ...]] = (
+    "DATABASE_URL",
+    "MAINTENANCE_DATABASE_URL",
+    "EVAL_RUN_DATABASE_URL",
+    "REDIS_URL",
 )
 
 
@@ -283,6 +291,17 @@ async def list_run_evidence_with_factory(
         )
 
 
+def _url_password_candidates(raw: str) -> tuple[str, ...]:
+    try:
+        password = urlsplit(raw.strip()).password
+    except ValueError:
+        return ()
+    if not password:
+        return ()
+    decoded = unquote(password)
+    return (password,) if decoded == password else (password, decoded)
+
+
 def _configured_secrets() -> dict[str, str]:
     secrets: dict[str, str] = {}
     for name in _SECRET_SETTING_NAMES:
@@ -298,6 +317,17 @@ def _configured_secrets() -> dict[str, str]:
                 candidate = part.strip()
                 if len(candidate) >= MIN_REDACTABLE_SECRET_LENGTH:
                     key = name if idx == 0 else f"{name}:{idx}"
+                    secrets[key] = candidate
+                    idx += 1
+    for name in _URL_PASSWORD_SETTING_NAMES:
+        raw_sources = (getattr(settings, name, None), os.getenv(name))
+        idx = 0
+        for raw in raw_sources:
+            if not isinstance(raw, str):
+                continue
+            for candidate in _url_password_candidates(raw):
+                if candidate.strip() and len(candidate) >= MIN_REDACTABLE_SECRET_LENGTH:
+                    key = f"{name}:password" if idx == 0 else f"{name}:password:{idx}"
                     secrets[key] = candidate
                     idx += 1
     return secrets

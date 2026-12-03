@@ -10,9 +10,11 @@ import {
   adaptRunCollection,
   adaptTask,
   evidenceRefetchInterval,
+  expireStaleUploadEvidence,
   runRefetchInterval,
   runsRefetchInterval,
   subresourceRefetchInterval,
+  UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
   UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS,
 } from '../../src/api/runs';
 import {
@@ -211,8 +213,44 @@ test.describe('workbench transport contracts', () => {
       UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS,
     );
     expect(evidenceRefetchInterval('completed', purgedUploadEvidence, 0)).toBe(false);
+    expect(
+      evidenceRefetchInterval(
+        'completed',
+        { ...purgedUploadEvidence, hasRetryableExcerptErrors: true },
+        0,
+      ),
+    ).toBe(UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS);
     expect(evidenceRefetchInterval('completed', webEvidence, 0)).toBe(false);
     expect(evidenceRefetchInterval('completed', liveUploadEvidence, 3)).toBe(false);
+
+    expect(UPLOAD_EVIDENCE_FRESHNESS_TTL_MS).toBeGreaterThan(
+      UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS,
+    );
+    const mixedEvidence = adaptEvidenceCollection({
+      items: [
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-stale',
+          source_type: 'uploaded_document',
+          excerpt: 'Stale upload text',
+        },
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-web-keep',
+          source_type: 'search_result',
+          excerpt: 'Persistent web excerpt',
+        },
+      ],
+    });
+    const expiredLocally = expireStaleUploadEvidence(mixedEvidence);
+    expect(expiredLocally.hasRetryableExcerptErrors).toBe(true);
+    expect(expiredLocally.items[0]?.availability).toBe('unavailable');
+    expect(expiredLocally.items[0]?.excerpt).toBeNull();
+    expect(expiredLocally.items[1]?.availability).toBe('available');
+    expect(expiredLocally.items[1]?.excerpt).toBe('Persistent web excerpt');
+    expect(evidenceRefetchInterval('completed', expiredLocally, 0)).toBe(
+      UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS,
+    );
   });
 
   test('adapts evaluation explanation from explanation, rationale, or default text', () => {

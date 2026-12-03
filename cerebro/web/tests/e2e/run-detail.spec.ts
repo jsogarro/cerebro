@@ -52,6 +52,63 @@ function fulfillJson(
   });
 }
 
+async function installUploadRevalidationRoutes(
+  page: Parameters<typeof installRunDetailContractApi>[0],
+  config: {
+    runId: string;
+    evidenceId: string;
+    contentSha256: string;
+    objective: string;
+    sourceUri: string;
+    locator: string;
+    getExcerptResponse: () => { status: number; body: Record<string, unknown> };
+  },
+): Promise<{ getCounts: () => { evidence: number; excerpt: number } }> {
+  let evidence = 0;
+  let excerpt = 0;
+  const staticResponses = buildUploadRunStaticResponses(config.runId, config.objective);
+  await page.route('**/api/v1/runs**', async (route) => {
+    const path = new URL(route.request().url()).pathname.replace('/api/v1', '');
+    if (path in staticResponses) {
+      await fulfillJson(route, staticResponses[path]);
+      return;
+    }
+    if (path === `/runs/${config.runId}/evidence`) {
+      evidence += 1;
+      await fulfillJson(route, {
+        run_id: config.runId,
+        items: [
+          {
+            evidence_id: config.evidenceId,
+            source_type: 'uploaded_document',
+            source_uri: config.sourceUri,
+            locator: config.locator,
+            content_sha256: config.contentSha256,
+            trust: 'user_supplied',
+            acquired_at: '2026-12-01T10:00:10Z',
+            source_status: 'available',
+          },
+        ],
+        next_cursor: null,
+        has_more: false,
+      });
+      return;
+    }
+    if (path === `/runs/${config.runId}/evidence/${config.evidenceId}/excerpt`) {
+      excerpt += 1;
+      const response = config.getExcerptResponse();
+      await route.fulfill({
+        status: response.status,
+        contentType: 'application/json',
+        body: JSON.stringify(response.body),
+      });
+      return;
+    }
+    await route.fulfill({ status: 404, body: '{}' });
+  });
+  return { getCounts: () => ({ evidence, excerpt }) };
+}
+
 test.describe('inspectable run detail', () => {
   test('makes the structured artifact the primary reading surface and keeps fixture context persistent', async ({ page }) => {
     await installRunDetailContractApi(page, 'completed');
@@ -593,6 +650,114 @@ test.describe('inspectable run detail', () => {
     const fetchesAfterExpiry = evidenceFetches;
     await page.clock.runFor(60_000);
     expect(evidenceFetches).toBe(fetchesAfterExpiry);
+  });
+
+  test('hides expired uploaded-document excerpt locally while offline before reconnection', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-offline-expiry';
+    const evidenceId = 'ev-upload-offline';
+    const contentSha256 = 'd'.repeat(64);
+    const secretExcerpt = 'Offline mounted upload excerpt that must expire locally.';
+    let expired = false;
+    const tracker = await installUploadRevalidationRoutes(page, {
+      runId,
+      evidenceId,
+      contentSha256,
+      objective: 'Verify mounted upload excerpts expire locally when offline.',
+      sourceUri: 'urn:cerebro:upload:manuscript-offline',
+      locator: 'char:0-56',
+      getExcerptResponse: () => ({
+        status: 200,
+        body: {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'char:0-56',
+          content_sha256: contentSha256,
+          availability: expired ? 'unavailable' : 'available',
+          excerpt: expired ? null : secretExcerpt,
+        },
+      }),
+    });
+
+    await page.clock.install();
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
+
+    await page.context().setOffline(true);
+    await page.clock.runFor(60_000);
+
+    await expect(page.getByText(secretExcerpt)).toHaveCount(0);
+    await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+    expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
+
+    await page.context().setOffline(false);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(tracker.getCounts().evidence).toBeGreaterThanOrEqual(2);
+    expect(tracker.getCounts().excerpt).toBeGreaterThanOrEqual(2);
+
+    expired = true;
+    await page.clock.runFor(30_000);
+    await expect(page.getByText(secretExcerpt)).toHaveCount(0);
+    const fetchesAfterExpiry = tracker.getCounts().evidence;
+    await page.clock.runFor(60_000);
+    expect(tracker.getCounts().evidence).toBe(fetchesAfterExpiry);
+  });
+
+  test('hides uploaded-document excerpt during transient 503 and recovers on 200 without navigation', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-transient-503';
+    const evidenceId = 'ev-upload-503';
+    const contentSha256 = 'e'.repeat(64);
+    const secretExcerpt = 'Transiently unavailable uploaded excerpt that recovers automatically.';
+    let excerptMode: 'available' | 'transient-503' | 'confirmed-unavailable' = 'available';
+    const tracker = await installUploadRevalidationRoutes(page, {
+      runId,
+      evidenceId,
+      contentSha256,
+      objective: 'Verify upload excerpt revalidation survives transient 503 errors.',
+      sourceUri: 'urn:cerebro:upload:manuscript-503',
+      locator: 'char:0-69',
+      getExcerptResponse: () =>
+        excerptMode === 'transient-503'
+          ? { status: 503, body: { detail: 'Temporary upstream outage' } }
+          : {
+              status: 200,
+              body: {
+                evidence_id: evidenceId,
+                run_id: runId,
+                locator: 'char:0-69',
+                content_sha256: contentSha256,
+                availability: excerptMode === 'available' ? 'available' : 'unavailable',
+                excerpt: excerptMode === 'available' ? secretExcerpt : null,
+              },
+            },
+    });
+
+    await page.clock.install();
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
+
+    excerptMode = 'transient-503';
+    await page.clock.runFor(30_000);
+    await expect(page.getByText(secretExcerpt)).toHaveCount(0);
+    await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+    expect(tracker.getCounts().excerpt).toBeGreaterThanOrEqual(2);
+
+    excerptMode = 'available';
+    await page.clock.runFor(30_000);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(tracker.getCounts().excerpt).toBeGreaterThanOrEqual(3);
+
+    excerptMode = 'confirmed-unavailable';
+    await page.clock.runFor(30_000);
+    await expect(page.getByText(secretExcerpt)).toHaveCount(0);
+    const fetchesAfterConfirmed = tracker.getCounts().evidence;
+    await page.clock.runFor(60_000);
+    expect(tracker.getCounts().evidence).toBe(fetchesAfterConfirmed);
   });
 
 });

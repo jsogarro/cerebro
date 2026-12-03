@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import axios from 'axios';
 import { apiClient } from './client';
@@ -170,6 +171,7 @@ export const runKeys = {
 
 const ACTIVE_POLL_INTERVAL_MS = 2_000;
 export const UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS = 30_000;
+export const UPLOAD_EVIDENCE_FRESHNESS_TTL_MS = UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS * 2;
 const MAX_POLL_FAILURES = 3;
 
 function requiredStrings(
@@ -525,7 +527,11 @@ export function adaptEvidence(value: unknown): ResourceContract<Evidence> {
   };
 }
 
-export function adaptEvidenceCollection(value: unknown): CollectionContract<Evidence> {
+export interface EvidenceCollectionContract extends CollectionContract<Evidence> {
+  hasRetryableExcerptErrors?: boolean;
+}
+
+export function adaptEvidenceCollection(value: unknown): EvidenceCollectionContract {
   if (isRecord(value) && typeof value.run_id === 'string' && Array.isArray(value.items)) {
     const runId = value.run_id;
     return adaptCollection(
@@ -1006,17 +1012,23 @@ function isAbortLikeError(error: unknown, signal?: AbortSignal): boolean {
   return error instanceof Error && (error.name === 'AbortError' || error.name === 'CanceledError');
 }
 
+function isRetryableExcerptError(error: unknown): boolean {
+  if (!axios.isAxiosError(error)) return false;
+  const status = error.response?.status;
+  return status === undefined || status === 408 || status === 429 || status >= 500;
+}
+
 async function fetchEvidenceExcerpt(
   runId: string,
   evidenceId: string,
   contentSha256: string | null,
   signal?: AbortSignal,
   cacheable = true,
-): Promise<{ availability: string; excerpt: string | null } | null> {
+): Promise<{ availability: string; excerpt: string | null; retryable: boolean } | null> {
   const cacheKey = `${runId}:${evidenceId}:${contentSha256 ?? ''}`;
   if (cacheable) {
     const cached = resolvedExcerptCache.get(cacheKey);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) return { ...cached, retryable: false };
   }
 
   try {
@@ -1031,11 +1043,15 @@ async function fetchEvidenceExcerpt(
     if (cacheable && availability === 'available' && excerpt !== null) {
       rememberResolvedExcerpt(cacheKey, resolved);
     }
-    return resolved;
+    return { ...resolved, retryable: false };
   } catch (error) {
     if (isAbortLikeError(error, signal)) throw error;
     if (axios.isAxiosError(error)) {
-      return { availability: 'unavailable', excerpt: null };
+      return {
+        availability: 'unavailable',
+        excerpt: null,
+        retryable: isRetryableExcerptError(error),
+      };
     }
     throw error;
   }
@@ -1069,7 +1085,7 @@ export const fetchRunEvents = (runId: string, signal?: AbortSignal) =>
 export async function fetchRunEvidence(
   runId: string,
   signal?: AbortSignal,
-): Promise<CollectionContract<Evidence>> {
+): Promise<EvidenceCollectionContract> {
   const items: unknown[] = [];
   let cursor: string | undefined;
   let lastData: Record<string, unknown> = {};
@@ -1090,6 +1106,7 @@ export async function fetchRunEvidence(
     if (data.has_more !== true || typeof data.next_cursor !== 'string') break;
     cursor = data.next_cursor;
   }
+  let hasRetryableExcerptErrors = false;
   const enriched = await mapWithConcurrency(
     items,
     EXCERPT_FETCH_CONCURRENCY,
@@ -1122,6 +1139,9 @@ export async function fetchRunEvidence(
         cacheable,
       );
       if (resolved === null) return item;
+      if (resolved.retryable) {
+        hasRetryableExcerptErrors = true;
+      }
       return {
         ...item,
         availability: resolved.availability,
@@ -1129,7 +1149,8 @@ export async function fetchRunEvidence(
       };
     },
   );
-  return adaptEvidenceCollection({ ...lastData, items: enriched });
+  const adapted = adaptEvidenceCollection({ ...lastData, items: enriched });
+  return hasRetryableExcerptErrors ? { ...adapted, hasRetryableExcerptErrors: true } : adapted;
 }
 
 export const fetchRunArtifacts = (runId: string, signal?: AbortSignal) =>
@@ -1159,21 +1180,41 @@ export function subresourceRefetchInterval(
   return lifecycleIsActive(runStatus) ? ACTIVE_POLL_INTERVAL_MS : false;
 }
 
+function hasLiveUploadExcerpt(contract: EvidenceCollectionContract | undefined): boolean {
+  return (
+    contract?.items.some(
+      (item) =>
+        item.sourceType === 'uploaded_document' &&
+        (item.availability === 'available' || item.excerpt !== null),
+    ) ?? false
+  );
+}
+
+export function expireStaleUploadEvidence(
+  contract: EvidenceCollectionContract,
+): EvidenceCollectionContract {
+  if (!hasLiveUploadExcerpt(contract)) return contract;
+  return {
+    ...contract,
+    hasRetryableExcerptErrors: true,
+    items: contract.items.map((item) =>
+      item.sourceType === 'uploaded_document' &&
+      (item.availability === 'available' || item.excerpt !== null)
+        ? { ...item, availability: 'unavailable', excerpt: null }
+        : item,
+    ),
+  };
+}
+
 export function evidenceRefetchInterval(
   runStatus: LifecycleState | undefined,
-  contract: CollectionContract<Evidence> | undefined,
+  contract: EvidenceCollectionContract | undefined,
   failureCount: number,
 ): number | false {
   if (failureCount >= MAX_POLL_FAILURES) return false;
   const activeInterval = subresourceRefetchInterval(runStatus, failureCount);
   if (activeInterval !== false) return activeInterval;
-  if (
-    contract?.items.some(
-      (item) =>
-        item.sourceType === 'uploaded_document' &&
-        (item.availability === 'available' || item.excerpt !== null),
-    )
-  ) {
+  if (contract?.hasRetryableExcerptErrors === true || hasLiveUploadExcerpt(contract)) {
     return UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS;
   }
   return false;
@@ -1304,25 +1345,67 @@ export const useRunTasks = (runId: string, options: RunSubresourceOptions = {}) 
 export const useRunEvents = (runId: string, options: RunSubresourceOptions = {}) =>
   useRunSubresource(runId, runKeys.events(runId), fetchRunEvents, options);
 export function useRunEvidence(runId: string, options: RunSubresourceOptions = {}) {
-  return useQuery({
+  const queryClient = useQueryClient();
+  const query = useQuery<EvidenceCollectionContract>({
     queryKey: runKeys.evidence(runId),
     queryFn: ({ signal }) => fetchRunEvidence(runId, signal),
     enabled: runId.length > 0,
     staleTime: 0,
     gcTime: 0,
     refetchOnMount: 'always',
+    refetchOnReconnect: 'always',
     retry: 2,
-    refetchInterval: (query) => {
-      if (query.state.fetchFailureCount >= MAX_POLL_FAILURES) return false;
+    refetchInterval: (currentQuery) => {
+      if (currentQuery.state.fetchFailureCount >= MAX_POLL_FAILURES) return false;
       if (options.keepPolling) return ACTIVE_POLL_INTERVAL_MS;
       return evidenceRefetchInterval(
         options.runStatus,
-        query.state.data,
-        query.state.fetchFailureCount,
+        currentQuery.state.data,
+        currentQuery.state.fetchFailureCount,
       );
     },
     refetchIntervalInBackground: false,
   });
+
+  const hasLiveUploads = hasLiveUploadExcerpt(query.data);
+  useEffect(() => {
+    if (runId.length === 0 || !hasLiveUploads || query.dataUpdatedAt === 0) {
+      return;
+    }
+    const updatedAt = query.dataUpdatedAt;
+    const deadline = updatedAt + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS;
+    const expireIfStale = () => {
+      if (Date.now() < deadline) return;
+      const state = queryClient.getQueryState<EvidenceCollectionContract>(
+        runKeys.evidence(runId),
+      );
+      if (state && state.dataUpdatedAt > updatedAt) return;
+      queryClient.setQueryData<EvidenceCollectionContract>(
+        runKeys.evidence(runId),
+        (current) => (current ? expireStaleUploadEvidence(current) : current),
+      );
+    };
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      expireIfStale();
+      return;
+    }
+    const timer = window.setTimeout(expireIfStale, remainingMs);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        expireIfStale();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', expireIfStale);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', expireIfStale);
+    };
+  }, [hasLiveUploads, query.dataUpdatedAt, queryClient, runId]);
+
+  return query;
 }
 export const useRunArtifacts = (runId: string, options: RunSubresourceOptions = {}) =>
   useRunSubresource(runId, runKeys.artifacts(runId), fetchRunArtifacts, options);

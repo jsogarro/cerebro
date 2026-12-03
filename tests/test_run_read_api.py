@@ -2090,3 +2090,130 @@ async def test_file_snapshot_evidence_excerpt_masks_locator_slicing_inside_confi
     assert start_resp.status_code == 200, start_resp.text
     assert end_resp.json()["excerpt"] == f"prefix {REDACTION_MARKER}"
     assert start_resp.json()["excerpt"] == f"{REDACTION_MARKER} suffix"
+
+
+async def test_uploaded_document_evidence_excerpt_redacts_configured_db_and_redis_url_passwords(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.core.config import settings
+    from src.core.contracts.redaction import REDACTION_MARKER
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    db_password = "example-db-password"
+    maint_password = "example-maint-password"
+    redis_password = "example-redis-password"
+    encoded_redis_raw = "example-enc%40password"
+    encoded_redis_decoded = "example-enc@password"
+
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(
+        settings,
+        "DATABASE_URL",
+        f"postgresql+asyncpg://cerebro:{db_password}@db.internal:5432/cerebro",
+    )
+    monkeypatch.setattr(
+        settings,
+        "MAINTENANCE_DATABASE_URL",
+        f"postgresql+asyncpg://maint:{maint_password}@db.internal:5432/cerebro",
+    )
+    monkeypatch.setattr(
+        settings,
+        "REDIS_URL",
+        f"redis://:{redis_password}@redis.internal:6379/0",
+    )
+    monkeypatch.setenv(
+        "REDIS_URL",
+        f"rediss://default:{encoded_redis_raw}@redis.internal:6380/0",
+    )
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    full_text = (
+        f"Secrets {db_password} {maint_password} "
+        f"{redis_password} {encoded_redis_raw} {encoded_redis_decoded} end."
+    )
+    slice_text = f"prefix {redis_password} suffix"
+    slice_end = len("prefix ") + 10  # ends inside redis_password
+
+    async with factory() as db:
+        _, full_attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-url-pw-full",
+            text=full_text,
+            key=key,
+        )
+        _, slice_attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-url-pw-slice",
+            text=slice_text,
+            key=key,
+            locator=f"char:0-{slice_end}",
+        )
+
+    full_resp = await client.get(
+        f"/api/v1/runs/run-upload-url-pw-full/evidence/{full_attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert full_resp.status_code == 200, full_resp.text
+    full_body = full_resp.json()
+    assert full_body["availability"] == "available"
+    assert (
+        full_body["excerpt"]
+        == f"Secrets {REDACTION_MARKER} {REDACTION_MARKER} {REDACTION_MARKER} {REDACTION_MARKER} {REDACTION_MARKER} end."
+    )
+    for secret in (
+        db_password,
+        maint_password,
+        redis_password,
+        encoded_redis_raw,
+        encoded_redis_decoded,
+    ):
+        assert secret not in full_resp.text
+
+    slice_resp = await client.get(
+        f"/api/v1/runs/run-upload-url-pw-slice/evidence/{slice_attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert slice_resp.status_code == 200, slice_resp.text
+    slice_body = slice_resp.json()
+    assert slice_body["availability"] == "available"
+    assert slice_body["excerpt"] == f"prefix {REDACTION_MARKER}"
+    assert redis_password[:10] not in slice_resp.text
+
+
+async def test_uploaded_document_evidence_excerpt_ignores_short_or_malformed_url_passwords(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.core.config import settings
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "REDIS_URL", "redis://:short@redis.internal:6379/0")
+    monkeypatch.setattr(settings, "MAINTENANCE_DATABASE_URL", "http://[invalid-ipv6")
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    text = "Clean clinical note with short word inside."
+    async with factory() as db:
+        _, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-url-pw-edge",
+            text=text,
+            key=key,
+        )
+
+    resp = await client.get(
+        f"/api/v1/runs/run-upload-url-pw-edge/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["availability"] == "available"
+    assert body["excerpt"] == text
