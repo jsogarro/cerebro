@@ -232,6 +232,12 @@ class MCPIntegration:
 
         return self._boundary
 
+    @property
+    def identity(self) -> ToolCallIdentity | None:
+        """Default bound identity configured on this integration, if any."""
+
+        return self._identity
+
     async def initialize(self) -> None:
         """Construct and health-check the client, if that has not happened.
 
@@ -730,6 +736,31 @@ class MCPIntegration:
     # mediation
     # ------------------------------------------------------------------
 
+    def _resolve_identity(
+        self,
+        identity: ToolCallIdentity | None,
+        *,
+        tool_name: str,
+    ) -> ToolCallIdentity:
+        """Resolve call identity without letting a per-call override weaken a bound integration."""
+
+        bound = self._identity
+        if bound is None or not bound.bound:
+            return (
+                identity
+                or bound
+                or ToolCallIdentity.unbound(label=tool_name.replace(".", "-"))
+            )
+        if identity is None or not identity.bound:
+            return bound
+        return bound.reconcile(
+            run_id=identity.run_id or None,
+            task_id=identity.task_id or None,
+            attempt_id=identity.attempt_id or None,
+            organization_id=identity.organization_id,
+            worker_scope=identity.worker_scope,
+        )
+
     async def _invoke(
         self,
         tool_name: str,
@@ -752,11 +783,7 @@ class MCPIntegration:
         see that test's docstring.
         """
 
-        call_identity = (
-            identity
-            or self._identity
-            or ToolCallIdentity.unbound(label=tool_name.replace(".", "-"))
-        )
+        call_identity = self._resolve_identity(identity, tool_name=tool_name)
         if self._budget is not None:
             tool_class = budget_module.TOOL_BUDGET_CLASSES.get(tool_name)
             if tool_class is None:

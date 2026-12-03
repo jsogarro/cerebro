@@ -6,6 +6,7 @@ searching academic sources, and identifying research gaps.
 """
 
 import asyncio
+import contextvars
 import hashlib
 import re
 from collections import defaultdict
@@ -44,6 +45,10 @@ from src.services.parsers.json_parser import parse_json_response
 from src.services.prompts.agent_prompts import generate_literature_agent_prompt
 
 logger = get_logger()
+
+_CURRENT_CALL_IDENTITY: contextvars.ContextVar[ToolCallIdentity | None] = (
+    contextvars.ContextVar("literature_call_identity", default=None)
+)
 
 DEFAULT_CONTEXT_WINDOW_TOKENS: Final[int] = 100_000
 DEFAULT_OUTPUT_TOKEN_RESERVE: Final[int] = MIN_WORKER_CALL_TOKENS
@@ -150,107 +155,120 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             if not query:
                 return self.handle_error(task, ValueError("Query cannot be empty"))
 
+            call_identity = self._resolve_call_identity(task)
+
             cache_key: str | None = None
-            if self._should_use_result_cache(task):
-                cache_key = self._generate_cache_key(task)
+            if self._should_use_result_cache(task, identity=call_identity):
+                cache_key = self._generate_cache_key(task, identity=call_identity)
                 cached_result = await self.get_cached_result(cache_key)
                 if cached_result:
                     self.log_info(f"Using cached result for task {task.id}")
                     return cached_result
 
-            academic_sources = await self._search_academic_sources(
-                task.input_data, task
-            )
-            # Only sources the tool boundary retrieved count, and when
-            # evidence is recorded only those that became evidence. Anything
-            # less is a failed run, never model-named or canned findings.
-            if not (
-                academic_sources.get("data_source") == "mcp_tools"
-                and academic_sources.get("sources")
-            ):
-                return self._failed_result(
-                    task,
-                    academic_sources,
-                    "INSUFFICIENT_EVIDENCE",
-                    str(
-                        academic_sources.get("error_code")
-                        or academic_sources.get("tool_outcome")
-                        or "no_sources_retrieved"
+            identity_token = _CURRENT_CALL_IDENTITY.set(call_identity)
+            try:
+                academic_sources = await self._search_academic_sources(
+                    task.input_data, task
+                )
+                # Only sources the tool boundary retrieved count, and when
+                # evidence is recorded only those that became evidence. Anything
+                # less is a failed run, never model-named or canned findings.
+                if not (
+                    academic_sources.get("data_source") == "mcp_tools"
+                    and academic_sources.get("sources")
+                ):
+                    return self._failed_result(
+                        task,
+                        academic_sources,
+                        "INSUFFICIENT_EVIDENCE",
+                        str(
+                            academic_sources.get("error_code")
+                            or academic_sources.get("tool_outcome")
+                            or "no_sources_retrieved"
+                        ),
+                    )
+                selection = self._select_bounded_sources(
+                    task.input_data, academic_sources, task
+                )
+                diagnostics = selection.diagnostics.as_dict()
+                selected = selection.eligible_sources
+                if not selected:
+                    reason = (
+                        "no_source_in_year_range"
+                        if (
+                            diagnostics["reason_counts"].get(
+                                SelectionReason.OUT_OF_YEAR_RANGE.value, 0
+                            )
+                            or diagnostics["reason_counts"].get(
+                                SelectionReason.UNKNOWN_YEAR.value, 0
+                            )
+                        )
+                        and not diagnostics["reason_counts"].get(
+                            SelectionReason.NOT_RECORDED.value, 0
+                        )
+                        else "no_source_became_evidence"
+                    )
+                    return self._failed_result(
+                        task,
+                        academic_sources,
+                        "INSUFFICIENT_EVIDENCE",
+                        reason,
+                        selection_diagnostics=diagnostics,
+                    )
+                if not selection.prompt_entries:
+                    return self._failed_result(
+                        task,
+                        academic_sources,
+                        "INSUFFICIENT_EVIDENCE",
+                        "context_budget_exhausted",
+                        selection_diagnostics=diagnostics,
+                    )
+                # Everything below sees only what the analysis was allowed to use.
+                grounded = {**academic_sources, "sources": selected}
+                full_text = await self._fetch_full_text_sources(selection, task)
+                try:
+                    literature_analysis_dict = (
+                        await self._analyze_literature_with_gemini(
+                            task.input_data,
+                            academic_sources,
+                            task,
+                            selection=selection,
+                        )
+                    )
+                except LiteratureAnalysisError as error:
+                    return self._failed_result(
+                        task,
+                        grounded,
+                        "ANALYSIS_FAILED",
+                        str(error),
+                        selection_diagnostics=diagnostics,
+                        full_text=full_text,
+                    )
+                from src.agents.schemas import LiteratureAnalysisSchema
+
+                literature_analysis = LiteratureAnalysisSchema(
+                    sources=[],
+                    key_findings=literature_analysis_dict.get("key_findings", []),
+                    research_gaps=literature_analysis_dict.get("research_gaps", []),
+                    methodologies_used=literature_analysis_dict.get(
+                        "methodologies_used", []
+                    ),
+                    quality_assessment=literature_analysis_dict.get(
+                        "quality_assessment", ""
                     ),
                 )
-            selection = self._select_bounded_sources(
-                task.input_data, academic_sources, task
-            )
-            diagnostics = selection.diagnostics.as_dict()
-            selected = selection.eligible_sources
-            if not selected:
-                reason = (
-                    "no_source_in_year_range"
-                    if (
-                        diagnostics["reason_counts"].get(
-                            SelectionReason.OUT_OF_YEAR_RANGE.value, 0
-                        )
-                        or diagnostics["reason_counts"].get(
-                            SelectionReason.UNKNOWN_YEAR.value, 0
-                        )
-                    )
-                    and not diagnostics["reason_counts"].get(
-                        SelectionReason.NOT_RECORDED.value, 0
-                    )
-                    else "no_source_became_evidence"
-                )
-                return self._failed_result(
-                    task,
-                    academic_sources,
-                    "INSUFFICIENT_EVIDENCE",
-                    reason,
-                    selection_diagnostics=diagnostics,
-                )
-            if not selection.prompt_entries:
-                return self._failed_result(
-                    task,
-                    academic_sources,
-                    "INSUFFICIENT_EVIDENCE",
-                    "context_budget_exhausted",
-                    selection_diagnostics=diagnostics,
-                )
-            # Everything below sees only what the analysis was allowed to use.
-            grounded = {**academic_sources, "sources": selected}
-            full_text = await self._fetch_full_text_sources(selection, task)
-            try:
-                literature_analysis_dict = await self._analyze_literature_with_gemini(
-                    task.input_data, academic_sources, task, selection=selection
-                )
-            except LiteratureAnalysisError as error:
-                return self._failed_result(
-                    task,
-                    grounded,
-                    "ANALYSIS_FAILED",
-                    str(error),
-                    selection_diagnostics=diagnostics,
-                    full_text=full_text,
-                )
-            from src.agents.schemas import LiteratureAnalysisSchema
 
-            literature_analysis = LiteratureAnalysisSchema(
-                sources=[],
-                key_findings=literature_analysis_dict.get("key_findings", []),
-                research_gaps=literature_analysis_dict.get("research_gaps", []),
-                methodologies_used=literature_analysis_dict.get(
-                    "methodologies_used", []
-                ),
-                quality_assessment=literature_analysis_dict.get(
-                    "quality_assessment", ""
-                ),
-            )
+                # Step 3: Build knowledge graph of relationships
+                knowledge_graph = await self._build_literature_knowledge_graph(
+                    grounded, literature_analysis.model_dump(), task
+                )
 
-            # Step 3: Build knowledge graph of relationships
-            knowledge_graph = await self._build_literature_knowledge_graph(
-                grounded, literature_analysis.model_dump(), task
-            )
-
-            # Step 4: Format citations properly
-            formatted_citations = await self._format_source_citations(grounded, task)
+                # Step 4: Format citations properly
+                formatted_citations = await self._format_source_citations(
+                    grounded, task
+                )
+            finally:
+                _CURRENT_CALL_IDENTITY.reset(identity_token)
 
             ranked_sources = selected
 
@@ -553,20 +571,45 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         # Ensure confidence is within bounds
         return min(max(confidence, 0.0), 1.0)
 
-    def _should_use_result_cache(self, task: AgentTask) -> bool:
+    def _resolve_call_identity(self, task: AgentTask | None) -> ToolCallIdentity:
+        """Resolve task identity once against any bound integration scope."""
+        bound = (
+            self.mcp_integration.identity
+            if isinstance(self.mcp_integration, MCPIntegration)
+            else None
+        )
+        return ToolCallIdentity.from_agent_task(task, bound=bound)
+
+    def _current_or_task_identity(self, task: AgentTask | None) -> ToolCallIdentity:
+        current = _CURRENT_CALL_IDENTITY.get()
+        if current is not None:
+            return current
+        return self._resolve_call_identity(task)
+
+    def _should_use_result_cache(
+        self, task: AgentTask, *, identity: ToolCallIdentity | None = None
+    ) -> bool:
         """Disable whole-result caching for mediated or durable evidence scopes."""
         if not self.cache_client:
             return False
         if isinstance(self.mcp_integration, MCPIntegration):
             return False
-        return not ToolCallIdentity.from_agent_task(task).durable
+        resolved = (
+            identity if identity is not None else self._resolve_call_identity(task)
+        )
+        return not resolved.durable
 
-    def _generate_cache_key(self, task: AgentTask) -> str:
+    def _generate_cache_key(
+        self, task: AgentTask, *, identity: ToolCallIdentity | None = None
+    ) -> str:
         """Generate a scope-isolated cache key for the task."""
-        identity = ToolCallIdentity.from_agent_task(task)
+        resolved = (
+            identity if identity is not None else self._resolve_call_identity(task)
+        )
         payload = {
-            "v": 2,
+            "v": 3,
             "agent_type": self.get_agent_type(),
+            "agent_task_id": task.id,
             "query": task.input_data.get("query", ""),
             "domains": sorted(task.input_data.get("domains", [])),
             "max_sources": task.input_data.get("max_sources", 50),
@@ -575,11 +618,11 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             "depth_level": task.input_data.get(
                 "depth_level", ResearchDepth.COMPREHENSIVE.value
             ),
-            "organization_id": identity.organization_id,
-            "run_id": identity.run_id,
-            "task_id": identity.task_id,
-            "attempt_id": identity.attempt_id,
-            "worker_scope": identity.worker_scope,
+            "organization_id": resolved.organization_id,
+            "run_id": resolved.run_id,
+            "task_id": resolved.task_id,
+            "attempt_id": resolved.attempt_id,
+            "worker_scope": resolved.worker_scope,
         }
         return hashlib.sha256(
             orjson.dumps(payload, option=orjson.OPT_SORT_KEYS, default=str)
@@ -620,7 +663,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 databases=databases,
                 max_results=max_sources,
                 filters=filters,
-                identity=ToolCallIdentity.from_agent_task(task),
+                identity=self._current_or_task_identity(task),
             )
 
         except OSError as e:
@@ -909,7 +952,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                     slot_results[idx] = ("failed", None)
             return
 
-        call_identity = ToolCallIdentity.from_agent_task(task)
+        call_identity = self._current_or_task_identity(task)
 
         async def _run_fetch(plan: dict[str, Any]) -> dict[str, Any]:
             result = await mcp_integration.fetch_source(
@@ -1081,7 +1124,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         text_for_analysis += " ".join(key_findings)
 
         result = await self.mcp_integration.build_knowledge_graph(
-            text=text_for_analysis, identity=ToolCallIdentity.from_agent_task(task)
+            text=text_for_analysis, identity=self._current_or_task_identity(task)
         )
         self.log_info(
             f"Knowledge graph built with {len(result.get('entities', []))} entities"
@@ -1121,7 +1164,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         result = await self.mcp_integration.format_citations(
             sources=citation_sources,
             style="APA",
-            identity=ToolCallIdentity.from_agent_task(task),
+            identity=self._current_or_task_identity(task),
         )
         self.log_info(f"Formatted {len(citation_sources)} citations")
         return dict(result)

@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -1658,3 +1658,214 @@ class TestLiteratureWorkerFullTextFetch:
         elapsed_budget = time.monotonic() - t1
         assert sibling_cancelled_b.is_set()
         assert elapsed_budget < 2.0
+
+    @pytest.mark.asyncio
+    async def test_literature_cache_key_and_offline_cache_distinguish_agent_task_id_under_shared_context_task_id(
+        self,
+    ) -> None:
+        """Re-review Finding 2: literature cache key includes AgentTask.id separately under a shared context.task_id."""
+        cache_store: dict[str, str] = {}
+
+        class _InMemoryCache:
+            async def get(self, key: str) -> str | None:
+                return cache_store.get(key)
+
+            async def setex(self, key: str, _ttl: int, value: str) -> None:
+                cache_store[key] = value
+
+        shared_context = {"task_id": "shared-lit-context-task"}
+        task_1 = AgentTask(
+            id="lit-worker-1",
+            agent_type="literature_review",
+            input_data={"query": "quantum optimization"},
+            context=shared_context,
+        )
+        task_2 = AgentTask(
+            id="lit-worker-2",
+            agent_type="literature_review",
+            input_data={"query": "quantum optimization"},
+            context=shared_context,
+        )
+
+        agent = LiteratureReviewAgent(cache_client=_InMemoryCache())
+        assert agent._generate_cache_key(task_1) != agent._generate_cache_key(task_2)
+
+        search_calls = 0
+
+        async def _stub_search(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            nonlocal search_calls
+            search_calls += 1
+            return {
+                "success": True,
+                "data_source": "mcp_tools",
+                "sources": [_make_source(1, url="https://example.org/non-arxiv-paper")],
+                "total_found": 1,
+                "databases_searched": ["arxiv"],
+                "search_strategy": "Stub",
+            }
+
+        async def _stub_analysis(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "key_findings": ["Finding"],
+                "research_gaps": ["Gap"],
+                "methodologies_used": ["Method"],
+                "quality_assessment": "Solid",
+            }
+
+        agent._search_academic_sources = _stub_search  # type: ignore[method-assign]
+        agent._analyze_literature_with_gemini = _stub_analysis  # type: ignore[method-assign]
+
+        res_1 = await agent.execute(task_1)
+        res_2 = await agent.execute(task_2)
+        assert res_1.status == "success"
+        assert res_2.status == "success"
+        assert res_1.task_id == "lit-worker-1"
+        assert res_2.task_id == "lit-worker-2"
+        assert len(cache_store) == 2
+        assert search_calls == 2
+
+        res_1_cached = await agent.execute(task_1)
+        assert res_1_cached.task_id == "lit-worker-1"
+        assert search_calls == 2
+
+    @pytest.mark.asyncio
+    async def test_literature_bound_integration_preserves_scope_and_rejects_conflicts(
+        self, tmp_path: Path
+    ) -> None:
+        """Re-review Finding 1 parity: LiteratureReviewAgent preserves bound integration scope when task context omits fields and rejects explicit conflicts."""
+        from src.agents.tools.mediation import InMemoryToolAuditStore
+        from src.core.contracts.provenance import ToolInvocationStatus
+
+        fetch_calls: list[str] = []
+
+        async def stub_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            fetch_calls.append(req.source_uri)
+            return FetchedSource(
+                content=_make_pdf(["Bound paper"]),
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        bound_identity = ToolCallIdentity(
+            run_id="run-lit-bound",
+            task_id="task-lit-bound",
+            attempt_id="attempt-lit-bound",
+            organization_id="org-lit-bound",
+            worker_scope="plan-1:lit-worker",
+        )
+        sources = [_make_source(1, url="https://arxiv.org/abs/2401.00801")]
+        store = FilesystemSnapshotStore(root=tmp_path / "snaps-lit-bound")
+
+        # grants=None on a durable bound integration with empty task context must deny (no self-issuance) and preserve bound audit fields.
+        audit_store = InMemoryToolAuditStore()
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            identity=bound_identity,
+            grants=None,
+            audit_store=audit_store,
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+        )
+        integration.boundary.invoke = AsyncMock(  # type: ignore[method-assign]
+            wraps=integration.boundary.invoke
+        )
+        res_denied = await _make_lit_agent(integration).execute(
+            AgentTask(
+                id="task-lit-bound",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+                context={},
+            )
+        )
+        assert res_denied.status == "failed"
+        assert fetch_calls == []
+        assert len(audit_store.invocations) == 1
+        assert integration.boundary.invoke.await_count == 1
+        assert integration.boundary.invoke.await_args is not None
+        assert (
+            integration.boundary.invoke.await_args.kwargs["worker_scope"]
+            == "plan-1:lit-worker"
+        )
+        inv = audit_store.invocations[0]
+        assert inv.status is ToolInvocationStatus.DENIED
+        assert inv.run_id == "run-lit-bound"
+        assert inv.task_id == "task-lit-bound"
+        assert inv.attempt_id == "attempt-lit-bound"
+        assert (
+            audit_store._organization_by_invocation[inv.tool_invocation_id]
+            == "org-lit-bound"
+        )
+
+        # Explicit conflict in task context fails before any boundary/audit call.
+        conflict_audit = InMemoryToolAuditStore()
+        conflict_integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            identity=bound_identity,
+            grants=(),
+            audit_store=conflict_audit,
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+        )
+        res_conflict = await _make_lit_agent(conflict_integration).execute(
+            AgentTask(
+                id="task-lit-bound",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+                context={"organization_id": "org-conflict"},
+            )
+        )
+        assert res_conflict.status == "failed"
+        assert res_conflict.output.get("error_type") == "ValueError"
+        assert fetch_calls == []
+        assert conflict_audit.invocations == []
+
+        # Allowed grants with empty task context preserve bound audit scope across search, fetch, KG, and citation calls.
+        ok_audit = InMemoryToolAuditStore()
+        ok_integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            identity=bound_identity,
+            grants=_issued_research_grants(
+                run_id="run-lit-bound", task_id="task-lit-bound"
+            ),
+            audit_store=ok_audit,
+            snapshot_store=store,
+            source_fetcher=stub_fetcher,
+        )
+        ok_integration.boundary.invoke = AsyncMock(  # type: ignore[method-assign]
+            wraps=ok_integration.boundary.invoke
+        )
+        ok_agent = _make_lit_agent(ok_integration)
+        resolve_spy = Mock(wraps=ok_agent._resolve_call_identity)
+        ok_agent._resolve_call_identity = resolve_spy  # type: ignore[method-assign]
+        res_ok = await ok_agent.execute(
+            AgentTask(
+                id="task-lit-bound",
+                agent_type="literature_review",
+                input_data={"query": "quantum optimization"},
+                context={},
+            )
+        )
+        assert res_ok.status == "success"
+        assert resolve_spy.call_count == 1
+        assert len(fetch_calls) == 1
+        assert {inv.tool_name for inv in ok_audit.invocations} == {
+            "mcp.academic_search",
+            TOOL_SOURCE_FETCH,
+            "mcp.build_knowledge_graph",
+            "mcp.format_citations",
+        }
+        for call in ok_integration.boundary.invoke.await_args_list:
+            assert call.kwargs["worker_scope"] == "plan-1:lit-worker"
+        for inv in ok_audit.invocations:
+            assert inv.run_id == "run-lit-bound"
+            assert inv.task_id == "task-lit-bound"
+            assert inv.attempt_id == "attempt-lit-bound"
+            assert (
+                ok_audit._organization_by_invocation[inv.tool_invocation_id]
+                == "org-lit-bound"
+            )

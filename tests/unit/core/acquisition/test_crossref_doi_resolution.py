@@ -6,6 +6,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -1254,3 +1255,295 @@ class TestCitationAgentCrossrefVerification:
             _cite_key(**{**base_ctx, "worker_scope": "plan-1:w2"}),
         ]
         assert len(set(variants)) == len(variants)
+
+    @pytest.mark.asyncio
+    async def test_bound_integration_preserves_scope_when_task_context_omits_fields_and_rejects_conflicts(
+        self,
+    ) -> None:
+        """Re-review Finding 1: bound durable integration preserves run/task/attempt/org/worker_scope when AgentTask omits context, denies with zero transport calls without grants, and rejects explicit context conflicts."""
+        calls: list[httpx.Request] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            calls.append(req)
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "DOI": "10.1234/bound-doi",
+                        "title": ["Bound Paper"],
+                    }
+                },
+            )
+
+        bound_identity = ToolCallIdentity(
+            run_id="run-bound-1",
+            task_id="task-bound-1",
+            attempt_id="attempt-bound-1",
+            organization_id="org-bound-1",
+            worker_scope="plan-1:citation-worker",
+        )
+        shared_input = {
+            "sources": [
+                {
+                    "title": "Bound Paper",
+                    "authors": ["Ada Lovelace"],
+                    "year": 2024,
+                    "doi": "10.1234/bound-doi",
+                }
+            ],
+            "style": "APA",
+        }
+        task_without_context = AgentTask(
+            id="task-bound-1",
+            agent_type="citation",
+            input_data=shared_input,
+            context={},
+        )
+
+        # Case A: Durable bound integration with explicit empty grants=() and no task context.
+        empty_grants_audit = InMemoryToolAuditStore()
+        empty_grants_integration = MCPIntegration(
+            mcp_client=ResearchToolSet(citation=_crossref_citation_tool(handler)),
+            enable_fallback=False,
+            identity=bound_identity,
+            grants=(),
+            audit_store=empty_grants_audit,
+        )
+        empty_grants_integration.boundary.invoke = AsyncMock(  # type: ignore[method-assign]
+            wraps=empty_grants_integration.boundary.invoke
+        )
+        res_empty = await CitationAgent(
+            config={"mcp_integration": empty_grants_integration}
+        ).execute(task_without_context)
+        assert res_empty.status == "success"
+        assert (
+            res_empty.output["verification_status"][0]["doi_status"]
+            == "doi_lookup_denied"
+        )
+        assert calls == []
+        assert {inv.tool_name for inv in empty_grants_audit.invocations} == {
+            TOOL_FORMAT_CITATIONS,
+            TOOL_RESOLVE_DOI,
+        }
+        assert empty_grants_integration.boundary.invoke.await_count == len(
+            empty_grants_audit.invocations
+        )
+        for call in empty_grants_integration.boundary.invoke.await_args_list:
+            assert call.kwargs["worker_scope"] == "plan-1:citation-worker"
+        for inv in empty_grants_audit.invocations:
+            assert inv.status is ToolInvocationStatus.DENIED
+            assert inv.run_id == "run-bound-1"
+            assert inv.task_id == "task-bound-1"
+            assert inv.attempt_id == "attempt-bound-1"
+            assert (
+                empty_grants_audit._organization_by_invocation[inv.tool_invocation_id]
+                == "org-bound-1"
+            )
+
+        # Case B: Durable bound integration with grants=None and no task context must NOT self-issue.
+        no_grants_audit = InMemoryToolAuditStore()
+        no_grants_integration = MCPIntegration(
+            mcp_client=ResearchToolSet(citation=_crossref_citation_tool(handler)),
+            enable_fallback=False,
+            identity=bound_identity,
+            grants=None,
+            audit_store=no_grants_audit,
+        )
+        no_grants_integration.boundary.invoke = AsyncMock(  # type: ignore[method-assign]
+            wraps=no_grants_integration.boundary.invoke
+        )
+        res_none = await CitationAgent(
+            config={"mcp_integration": no_grants_integration}
+        ).execute(task_without_context)
+        assert res_none.status == "success"
+        assert (
+            res_none.output["verification_status"][0]["doi_status"]
+            == "doi_lookup_denied"
+        )
+        assert calls == []
+        assert {inv.tool_name for inv in no_grants_audit.invocations} == {
+            TOOL_FORMAT_CITATIONS,
+            TOOL_RESOLVE_DOI,
+        }
+        for call in no_grants_integration.boundary.invoke.await_args_list:
+            assert call.kwargs["worker_scope"] == "plan-1:citation-worker"
+        for inv in no_grants_audit.invocations:
+            assert inv.status is ToolInvocationStatus.DENIED
+            assert not inv.capability_scope.startswith("self-issued:")
+            assert inv.run_id == "run-bound-1"
+            assert inv.task_id == "task-bound-1"
+            assert inv.attempt_id == "attempt-bound-1"
+            assert (
+                no_grants_audit._organization_by_invocation[inv.tool_invocation_id]
+                == "org-bound-1"
+            )
+
+        # Case C: Partial matching task context preserves omitted bound fields and succeeds with grants.
+        ok_audit = InMemoryToolAuditStore()
+        ok_grants = _issued_grants(
+            tools=(TOOL_FORMAT_CITATIONS, TOOL_RESOLVE_DOI),
+            hosts=(CROSSREF_HOST,),
+            run_id="run-bound-1",
+            task_id="task-bound-1",
+        )
+        ok_integration = MCPIntegration(
+            mcp_client=ResearchToolSet(citation=_crossref_citation_tool(handler)),
+            enable_fallback=False,
+            identity=bound_identity,
+            grants=ok_grants,
+            audit_store=ok_audit,
+        )
+        ok_integration.boundary.invoke = AsyncMock(  # type: ignore[method-assign]
+            wraps=ok_integration.boundary.invoke
+        )
+        partial_task = AgentTask(
+            id="task-bound-1",
+            agent_type="citation",
+            input_data=shared_input,
+            context={"run_id": "run-bound-1"},
+        )
+        ok_agent = CitationAgent(config={"mcp_integration": ok_integration})
+        resolve_spy = Mock(wraps=ok_agent._resolve_call_identity)
+        ok_agent._resolve_call_identity = resolve_spy  # type: ignore[method-assign]
+        res_ok = await ok_agent.execute(partial_task)
+        assert res_ok.status == "success"
+        assert res_ok.output["verification_status"][0]["doi_status"] == "resolved"
+        assert len(calls) == 1
+        assert resolve_spy.call_count == 1
+        for call in ok_integration.boundary.invoke.await_args_list:
+            assert call.kwargs["worker_scope"] == "plan-1:citation-worker"
+        for inv in ok_audit.invocations:
+            assert inv.run_id == "run-bound-1"
+            assert inv.task_id == "task-bound-1"
+            assert inv.attempt_id == "attempt-bound-1"
+            assert (
+                ok_audit._organization_by_invocation[inv.tool_invocation_id]
+                == "org-bound-1"
+            )
+
+        # Case D: Explicit conflicting context values are rejected with zero transport and audit calls.
+        calls.clear()
+        for conflict_ctx in (
+            {"organization_id": "org-other"},
+            {"run_id": "run-other"},
+            {"task_id": "task-other"},
+            {"attempt_id": "attempt-other"},
+            {"worker_scope": "plan-1:other-worker"},
+        ):
+            conflict_audit = InMemoryToolAuditStore()
+            conflict_integration = MCPIntegration(
+                mcp_client=ResearchToolSet(citation=_crossref_citation_tool(handler)),
+                enable_fallback=False,
+                identity=bound_identity,
+                grants=ok_grants,
+                audit_store=conflict_audit,
+            )
+            conflict_task = AgentTask(
+                id="task-bound-1",
+                agent_type="citation",
+                input_data=shared_input,
+                context=conflict_ctx,
+            )
+            res_conflict = await CitationAgent(
+                config={"mcp_integration": conflict_integration}
+            ).execute(conflict_task)
+            assert res_conflict.status == "failed"
+            assert res_conflict.output.get("error_type") == "ValueError"
+            assert calls == []
+            assert conflict_audit.invocations == []
+
+        # Case E: Direct MCPIntegration call cannot drop bound organization or override bound fields.
+        direct_audit = InMemoryToolAuditStore()
+        direct_integration = MCPIntegration(
+            mcp_client=ResearchToolSet(citation=_crossref_citation_tool(handler)),
+            enable_fallback=False,
+            identity=bound_identity,
+            grants=None,
+            audit_store=direct_audit,
+        )
+        dropped_org_res = await direct_integration.resolve_doi(
+            "10.1234/bound-doi",
+            identity=ToolCallIdentity(
+                "run-bound-1", "task-bound-1", "attempt-bound-1", None
+            ),
+        )
+        assert dropped_org_res["resolved"] is False
+        assert dropped_org_res["reason"] == "denied"
+        assert calls == []
+        assert len(direct_audit.invocations) == 1
+        assert (
+            direct_audit._organization_by_invocation[
+                direct_audit.invocations[0].tool_invocation_id
+            ]
+            == "org-bound-1"
+        )
+        with pytest.raises(ValueError, match="conflicts with bound"):
+            await direct_integration.resolve_doi(
+                "10.1234/bound-doi",
+                identity=ToolCallIdentity(
+                    "run-other", "task-bound-1", "attempt-bound-1", "org-bound-1"
+                ),
+            )
+        with pytest.raises(ValueError, match="conflicts with bound"):
+            ToolCallIdentity.from_agent_task(
+                task_without_context, organization_id="", bound=bound_identity
+            )
+        unscoped_bound = ToolCallIdentity("run-1", "task-1", "attempt-1", None)
+        reconciled_empty = unscoped_bound.reconcile(organization_id="", worker_scope="")
+        assert reconciled_empty.organization_id is None
+        assert reconciled_empty.worker_scope is None
+        assert calls == []
+        assert len(direct_audit.invocations) == 1
+
+    @pytest.mark.asyncio
+    async def test_offline_citation_cache_distinguishes_agent_task_id_under_shared_context_task_id(
+        self,
+    ) -> None:
+        """Re-review Finding 2: two offline citation tasks with different AgentTask.id under shared context.task_id never collide in cache."""
+        cache_store: dict[str, str] = {}
+
+        class _InMemoryCache:
+            async def get(self, key: str) -> str | None:
+                return cache_store.get(key)
+
+            async def setex(self, key: str, _ttl: int, value: str) -> None:
+                cache_store[key] = value
+
+        shared_input = {
+            "sources": [
+                {
+                    "title": "Shared Offline Paper",
+                    "authors": ["Ada Lovelace"],
+                    "year": 2024,
+                }
+            ],
+            "style": "APA",
+        }
+        shared_context = {"task_id": "shared-context-task"}
+        task_1 = AgentTask(
+            id="worker-task-1",
+            agent_type="citation",
+            input_data=shared_input,
+            context=shared_context,
+        )
+        task_2 = AgentTask(
+            id="worker-task-2",
+            agent_type="citation",
+            input_data=shared_input,
+            context=shared_context,
+        )
+
+        agent = CitationAgent(cache_client=_InMemoryCache())
+        assert agent._generate_cache_key(task_1) != agent._generate_cache_key(task_2)
+
+        res_1 = await agent.execute(task_1)
+        res_2 = await agent.execute(task_2)
+        assert res_1.status == "success"
+        assert res_2.status == "success"
+        assert res_1.task_id == "worker-task-1"
+        assert res_2.task_id == "worker-task-2"
+        assert len(cache_store) == 2
+
+        res_1_cached = await agent.execute(task_1)
+        assert res_1_cached.task_id == "worker-task-1"
+        assert len(cache_store) == 2

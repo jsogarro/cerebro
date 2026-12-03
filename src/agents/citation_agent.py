@@ -121,16 +121,16 @@ class CitationAgent(LLMWorkerAgentBase):
                 )
 
             style = task.input_data.get("style", "APA")
+            call_identity = self._resolve_call_identity(task)
 
             cache_key: str | None = None
-            if self._should_use_result_cache(task):
-                cache_key = self._generate_cache_key(task)
+            if self._should_use_result_cache(task, identity=call_identity):
+                cache_key = self._generate_cache_key(task, identity=call_identity)
                 cached_result = await self.get_cached_result(cache_key)
                 if cached_result:
                     self.log_info(f"Using cached result for task {task.id}")
                     return cached_result
 
-            call_identity = ToolCallIdentity.from_agent_task(task)
             identity_token = _CURRENT_CALL_IDENTITY.set(call_identity)
             try:
                 # Step 1: Format citations using MCP Citation Tool
@@ -254,28 +254,47 @@ class CitationAgent(LLMWorkerAgentBase):
 
         return (formatted_fraction + verified_fraction) / 2
 
-    def _should_use_result_cache(self, task: AgentTask) -> bool:
+    def _resolve_call_identity(self, task: AgentTask) -> ToolCallIdentity:
+        """Resolve task identity once against any bound integration scope."""
+        bound = (
+            self.mcp_integration.identity
+            if isinstance(self.mcp_integration, MCPIntegration)
+            else None
+        )
+        return ToolCallIdentity.from_agent_task(task, bound=bound)
+
+    def _should_use_result_cache(
+        self, task: AgentTask, *, identity: ToolCallIdentity | None = None
+    ) -> bool:
         """Disable whole-result caching for mediated or durable evidence scopes."""
         if not self.cache_client:
             return False
         if isinstance(self.mcp_integration, MCPIntegration):
             return False
-        return not ToolCallIdentity.from_agent_task(task).durable
+        resolved = (
+            identity if identity is not None else self._resolve_call_identity(task)
+        )
+        return not resolved.durable
 
-    def _generate_cache_key(self, task: AgentTask) -> str:
+    def _generate_cache_key(
+        self, task: AgentTask, *, identity: ToolCallIdentity | None = None
+    ) -> str:
         """Generate a scope-isolated cache key for the task."""
-        identity = ToolCallIdentity.from_agent_task(task)
+        resolved = (
+            identity if identity is not None else self._resolve_call_identity(task)
+        )
         payload = {
-            "v": 2,
+            "v": 3,
             "agent_type": self.get_agent_type(),
+            "agent_task_id": task.id,
             "style": task.input_data.get("style", "APA"),
             "export_formats": task.input_data.get("export_formats", ["text"]),
             "sources": task.input_data.get("sources", []),
-            "organization_id": identity.organization_id,
-            "run_id": identity.run_id,
-            "task_id": identity.task_id,
-            "attempt_id": identity.attempt_id,
-            "worker_scope": identity.worker_scope,
+            "organization_id": resolved.organization_id,
+            "run_id": resolved.run_id,
+            "task_id": resolved.task_id,
+            "attempt_id": resolved.attempt_id,
+            "worker_scope": resolved.worker_scope,
         }
         return hashlib.sha256(
             orjson.dumps(payload, option=orjson.OPT_SORT_KEYS, default=str)
@@ -377,11 +396,9 @@ class CitationAgent(LLMWorkerAgentBase):
             self.log_warning("MCP integration not available, using Gemini fallback")
             return await self._format_citations_with_gemini(sources, style, task)
 
-        identity = (
-            ToolCallIdentity.from_agent_task(task)
-            if task is not None
-            else _CURRENT_CALL_IDENTITY.get()
-        )
+        identity = _CURRENT_CALL_IDENTITY.get()
+        if identity is None and task is not None:
+            identity = self._resolve_call_identity(task)
         result = await self.mcp_integration.format_citations(
             sources=sources, style=style, identity=identity
         )
@@ -682,11 +699,9 @@ Return formatted citations as structured JSON."""
                 "fallback": True,
             }
 
-        identity = (
-            ToolCallIdentity.from_agent_task(task)
-            if task is not None
-            else _CURRENT_CALL_IDENTITY.get()
-        )
+        identity = _CURRENT_CALL_IDENTITY.get()
+        if identity is None and task is not None:
+            identity = self._resolve_call_identity(task)
         result = await self.mcp_integration.format_citations(
             sources=sources, style=style, identity=identity
         )
