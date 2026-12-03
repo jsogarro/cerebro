@@ -16,7 +16,6 @@ from src.ai_brain.experimentation.core import adaptive_allocation_engine as engi
 from src.ai_brain.experimentation.eval import adaptive_routing_promotion as gate
 from src.services.cache.cache_manager import CacheManager
 from src.services.exporters.docx_exporter import DOCXExporter
-from src.services.gemini_service import GeminiService
 from src.services.report_generator import ReportGenerator
 from src.services.report_storage import ReportStorageService
 from src.services.template_renderer import TemplateRenderer
@@ -55,31 +54,6 @@ class TestCacheManager:
         cache.batch_set = AsyncMock(return_value=True)  # type: ignore[method-assign]
         with pytest.raises(RuntimeError):
             await cache.warm_cache(failing_source(), batch_size=10)
-
-
-def _gemini(cache_client: MagicMock) -> GeminiService:
-    service = GeminiService.__new__(GeminiService)
-    service._cache_enabled = True
-    service.cache_client = cache_client
-    return service
-
-
-class TestGeminiCache:
-    async def test_redis_error_is_a_miss(self) -> None:
-        client = MagicMock(get=AsyncMock(side_effect=RedisError("down")))
-        assert await _gemini(client)._get_cached_response("k") is None
-
-    async def test_unexpected_read_error_propagates(self) -> None:
-        client = MagicMock(get=AsyncMock(side_effect=RuntimeError("bug")))
-        with pytest.raises(RuntimeError):
-            await _gemini(client)._get_cached_response("k")
-
-    async def test_unexpected_write_error_propagates(self) -> None:
-        client = MagicMock(set=AsyncMock(side_effect=RuntimeError("bug")))
-        service = _gemini(client)
-        service.config = SimpleNamespace(cache_ttl=1)
-        with pytest.raises(RuntimeError):
-            await service._set_cached_response("k", {"a": 1})
 
 
 def test_docx_style_setup_failure_propagates() -> None:

@@ -50,10 +50,8 @@ The application builds `GeminiService(api_key=settings.GEMINI_API_KEY)` (in `src
 |---|---|---|
 | `rate_limit` / `rate_period` | 10 per 60 seconds | Token-bucket request budget for Gemini calls (`src/services/gemini_limiter.py`) |
 | `max_concurrent` | 2 | Concurrent Gemini calls per service instance |
-| `max_retries`, `retry_delay` | 3, 1.0 | Config fields that `GeminiService` does not use for retries; `generate_content_result` makes at most one `ainvoke` call (an open circuit raises `GeminiCircuitOpenError` before the SDK call; the LangChain client is built with `max_retries=1`), `generate_structured_content` defaults to `max_retries=0`, and no production caller passes a nonzero retry count |
-| `cache_enabled`, `cache_ttl` | `true`, 3600 seconds | Response caching, active only when a Redis `cache_client` is passed to `GeminiService`; the call sites above pass none, so it is inactive |
 
-With either an `api_key` argument or no arguments, `GeminiConfig.from_env()` reads `GEMINI_MODEL`, `GEMINI_TEMPERATURE`, `GEMINI_TOP_P`, `GEMINI_TOP_K`, `GEMINI_MAX_TOKENS`, `GEMINI_RATE_LIMIT`, `GEMINI_RATE_PERIOD` and `GEMINI_MAX_CONCURRENT` (and replaces only `GEMINI_API_KEY` when `api_key` is supplied). `GEMINI_CACHE_ENABLED` and `GEMINI_CACHE_TTL` also have readers in `from_env()`, though production call sites pass no `cache_client`. Pass an explicit `GeminiConfig` to bypass environment variables. For provider selection, see [LLM providers](reference/10-llm-providers.md).
+With either an `api_key` argument or no arguments, `GeminiConfig.from_env()` reads `GEMINI_MODEL`, `GEMINI_TEMPERATURE`, `GEMINI_TOP_P`, `GEMINI_TOP_K`, `GEMINI_MAX_TOKENS`, `GEMINI_RATE_LIMIT`, `GEMINI_RATE_PERIOD` and `GEMINI_MAX_CONCURRENT` (and replaces only `GEMINI_API_KEY` when `api_key` is supplied). Pass an explicit `GeminiConfig` to bypass environment variables. For provider selection, see [LLM providers](reference/10-llm-providers.md).
 
 ## Routing cache
 

@@ -6,7 +6,6 @@ This service integrates with Google's Gemini API following functional programmin
 
 from __future__ import annotations
 
-import hashlib
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -15,15 +14,12 @@ from typing import Any
 
 import httpx
 from langchain_google_genai import ChatGoogleGenerativeAI
-from redis import asyncio as aioredis
-from redis.exceptions import RedisError
 from structlog import get_logger
 
 from src.core.observability import LLMCallMetrics, record_llm_call
 from src.core.tools.circuit import CircuitBreaker
 from src.services.gemini_config import GeminiConfig
 from src.services.gemini_limiter import RateLimiter
-from src.utils.serialization import deserialize_from_cache, serialize_for_cache
 
 logger = get_logger()
 
@@ -102,7 +98,6 @@ class GeminiService:
         api_key: str | None = None,
         model_name: str | None = None,
         config: GeminiConfig | None = None,
-        cache_client: aioredis.Redis[Any] | None = None,
         **kwargs: Any,
     ):
         """
@@ -112,7 +107,6 @@ class GeminiService:
             api_key: Gemini API key (reads from env if not provided)
             model_name: Gemini model to use
             config: Complete configuration object
-            cache_client: Redis client for caching
             **kwargs: Additional configuration overrides
         """
         # Use provided config or create from environment
@@ -150,9 +144,6 @@ class GeminiService:
         # One breaker per service: a provider that keeps failing is not re-called
         # until its cooldown ends, and the refusal is its own error, not a value.
         self.circuit = CircuitBreaker()
-
-        self.cache_client = cache_client
-        self._cache_enabled = self.config.cache_enabled and cache_client is not None
 
         logger.info("gemini_service_initialized", model=self.config.model_name)
 
@@ -281,217 +272,3 @@ class GeminiService:
 
         # Should never reach here, but for type safety
         raise last_error if last_error else Exception("Unexpected parse failure")
-
-    def _generate_cache_key(self, prefix: str, data: Any) -> str:
-        """
-        Generate cache key for data.
-
-        Pure function that generates deterministic cache keys.
-        """
-        # Create deterministic string representation
-        if isinstance(data, dict):
-            data_str = serialize_for_cache(data).decode("utf-8")
-        else:
-            data_str = str(data)
-
-        # Generate hash
-        hash_obj = hashlib.sha256(data_str.encode())
-        return f"gemini:{prefix}:{hash_obj.hexdigest()}"
-
-    async def _get_cached_response(self, cache_key: str) -> dict[str, Any] | None:
-        """
-        Get cached response if available.
-
-        Side effect: Redis read operation.
-        """
-        if not self._cache_enabled:
-            return None
-
-        try:
-            if self.cache_client:
-                cached = await self.cache_client.get(cache_key)
-                if cached:
-                    logger.debug("gemini_cache_hit", cache_key=cache_key)
-                    result = deserialize_from_cache(cached)
-                    if isinstance(result, dict):
-                        return result
-        except (RedisError, OSError, ValueError) as e:
-            logger.warning("gemini_cache_read_failed", error=str(e))
-
-        return None
-
-    async def _set_cached_response(self, cache_key: str, data: dict[str, Any]) -> None:
-        """
-        Set cached response.
-
-        Side effect: Redis write operation.
-        """
-        if not self._cache_enabled:
-            return
-
-        try:
-            if self.cache_client:
-                await self.cache_client.set(
-                    cache_key,
-                    serialize_for_cache(data).decode("utf-8"),
-                    ex=self.config.cache_ttl,
-                )
-                logger.debug("gemini_cache_write_completed", cache_key=cache_key)
-        except (RedisError, OSError, TypeError) as e:
-            logger.warning("gemini_cache_write_failed", error=str(e))
-
-    def _parse_json_response(self, response: str) -> dict[str, Any]:
-        """
-        Parse JSON from Gemini response using the parsers module.
-
-        Pure function that extracts and parses JSON.
-        """
-        from src.services.parsers.json_parser import parse_json_response
-
-        return parse_json_response(response)
-
-    async def generate_research_plan(self, query: Any) -> dict[str, Any]:
-        """
-        Generate a research plan from a query.
-
-        Transforms query into research plan through Gemini.
-        """
-        # Generate cache key
-        cache_key = self._generate_cache_key("research_plan", query)
-
-        cached = await self._get_cached_response(cache_key)
-        if cached:
-            return cached
-
-        from src.services.prompts.research_prompts import (
-            generate_query_decomposition_prompt,
-        )
-
-        prompt = generate_query_decomposition_prompt(query)
-
-        # Generate response
-        response = await self._generate_content(prompt)
-
-        result = self._parse_json_response(response)
-
-        # Cache result
-        await self._set_cached_response(cache_key, result)
-
-        return result
-
-    async def analyze_literature(self, sources: list[str]) -> dict[str, Any]:
-        """
-        Analyze literature sources.
-
-        Transforms source list into literature analysis.
-        """
-        # Generate cache key
-        cache_key = self._generate_cache_key("literature", sources)
-
-        cached = await self._get_cached_response(cache_key)
-        if cached:
-            return cached
-
-        from src.services.prompts.research_prompts import (
-            generate_literature_review_prompt,
-        )
-
-        prompt = generate_literature_review_prompt(sources)
-
-        # Generate response
-        response = await self._generate_content(prompt)
-
-        result = self._parse_json_response(response)
-
-        # Cache result
-        await self._set_cached_response(cache_key, result)
-
-        return result
-
-    async def synthesize_findings(
-        self, findings: list[dict[str, Any]]
-    ) -> dict[str, Any]:
-        """
-        Synthesize research findings.
-
-        Transforms findings list into synthesis.
-        """
-        # Generate cache key
-        cache_key = self._generate_cache_key("synthesis", findings)
-
-        cached = await self._get_cached_response(cache_key)
-        if cached:
-            return cached
-
-        from src.services.prompts.research_prompts import generate_synthesis_prompt
-
-        prompt = generate_synthesis_prompt(findings)
-
-        # Generate response
-        response = await self._generate_content(prompt)
-
-        result = self._parse_json_response(response)
-
-        # Cache result
-        await self._set_cached_response(cache_key, result)
-
-        return result
-
-    async def generate_citations(self, sources: list[dict[str, Any]]) -> dict[str, Any]:
-        """
-        Generate formatted citations.
-
-        Transforms source data into formatted citations.
-        """
-        # Generate cache key
-        cache_key = self._generate_cache_key("citations", sources)
-
-        cached = await self._get_cached_response(cache_key)
-        if cached:
-            return cached
-
-        from src.services.prompts.agent_prompts import generate_citation_agent_prompt
-
-        prompt = generate_citation_agent_prompt(sources)
-
-        # Generate response
-        response = await self._generate_content(prompt)
-
-        result = self._parse_json_response(response)
-
-        # Cache result
-        await self._set_cached_response(cache_key, result)
-
-        return result
-
-    async def validate_hypothesis(
-        self, hypothesis: str, data: dict[str, Any]
-    ) -> dict[str, Any]:
-        """
-        Validate a research hypothesis.
-
-        Transforms hypothesis and data into validation result.
-        """
-        # Generate cache key
-        cache_data = {"hypothesis": hypothesis, "data": data}
-        cache_key = self._generate_cache_key("validation", cache_data)
-
-        cached = await self._get_cached_response(cache_key)
-        if cached:
-            return cached
-
-        from src.services.prompts.validation_prompts import (
-            generate_hypothesis_validation_prompt,
-        )
-
-        prompt = generate_hypothesis_validation_prompt(hypothesis, data)
-
-        # Generate response
-        response = await self._generate_content(prompt)
-
-        result = self._parse_json_response(response)
-
-        # Cache result
-        await self._set_cached_response(cache_key, result)
-
-        return result

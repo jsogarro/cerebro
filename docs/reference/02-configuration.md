@@ -301,8 +301,6 @@ No remaining declared-only `Settings` fields. Every field declared on `Settings`
 | `GEMINI_RATE_LIMIT` | `10` | requests per period |
 | `GEMINI_RATE_PERIOD` | `60` | period in seconds |
 | `GEMINI_MAX_CONCURRENT` | `2` | concurrent requests |
-| `GEMINI_CACHE_ENABLED` | `true` | response cache switch |
-| `GEMINI_CACHE_TTL` | `3600` | cache TTL in seconds |
 
 No variable named `GEMINI_TIMEOUT` or `GEMINI_RETRY_*` is read anywhere in `src`.
 
