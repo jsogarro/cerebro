@@ -413,7 +413,7 @@ class SourceAcquisitionService:
             )
 
         try:
-            data = self._read_verified_snapshot(
+            data = await self._read_verified_snapshot(
                 handle.storage_uri,
                 handle.content_sha256,
                 description="a digest",
@@ -445,7 +445,7 @@ class SourceAcquisitionService:
             and handle.extracted_text_sha256 is not None
         ):
             try:
-                extracted_bytes = self._read_verified_snapshot(
+                extracted_bytes = await self._read_verified_snapshot(
                     handle.extracted_text_storage_uri,
                     handle.extracted_text_sha256,
                     description="an extracted text digest",
@@ -460,10 +460,12 @@ class SourceAcquisitionService:
                 extracted = _parse_extracted_text(
                     handle, extracted_bytes, handle.extracted_text_locator
                 )
-                extracted_text_artifact = build_extracted_text_artifact(
+                extracted_artifact_id = self._id_factory()
+                extracted_text_artifact = await asyncio.to_thread(
+                    build_extracted_text_artifact,
                     extracted,
                     store=self._store,
-                    artifact_id=self._id_factory(),
+                    artifact_id=extracted_artifact_id,
                     run_id=run_id,
                     task_id=task_id,
                     attempt_id=attempt_id,
@@ -701,7 +703,7 @@ class SourceAcquisitionService:
         handle = SourceFetchOutput.model_validate(raw_output)
 
         # Verify raw bytes exist under the digest the tool claimed.
-        self._read_verified_snapshot(
+        await self._read_verified_snapshot(
             handle.storage_uri,
             handle.content_sha256,
             description="a digest",
@@ -712,7 +714,7 @@ class SourceAcquisitionService:
         ):
             return None
 
-        extracted_bytes = self._read_verified_snapshot(
+        extracted_bytes = await self._read_verified_snapshot(
             handle.extracted_text_storage_uri,
             handle.extracted_text_sha256,
             description="an extracted text digest",
@@ -765,7 +767,8 @@ class SourceAcquisitionService:
 
         extracted_locator = locate("bytes", 0, len(extracted_bytes))
         extracted = _parse_extracted_text(handle, extracted_bytes, extracted_locator)
-        extracted_text_artifact = build_extracted_text_artifact(
+        extracted_text_artifact = await asyncio.to_thread(
+            build_extracted_text_artifact,
             extracted,
             store=self._store,
             artifact_id=f"fulltext-{key}",
@@ -803,11 +806,10 @@ class SourceAcquisitionService:
         await self._evidence.record_evidence(evidence, organization_id=organization_id)
         return evidence
 
-    def _read_verified_snapshot(
+    def _read_and_verify_snapshot_sync(
         self,
         storage_uri: str,
         expected_sha256: str,
-        *,
         description: str,
     ) -> bytes:
         data = self._store.get(storage_uri)
@@ -817,6 +819,20 @@ class SourceAcquisitionService:
                 "does not hold"
             )
         return data
+
+    async def _read_verified_snapshot(
+        self,
+        storage_uri: str,
+        expected_sha256: str,
+        *,
+        description: str,
+    ) -> bytes:
+        return await asyncio.to_thread(
+            self._read_and_verify_snapshot_sync,
+            storage_uri,
+            expected_sha256,
+            description,
+        )
 
     async def read_excerpt(
         self, evidence: Evidence, *, organization_id: str | None = None
@@ -852,7 +868,7 @@ class SourceAcquisitionService:
                 organization_id=organization_id,
             )
         else:
-            data = self._store.get(row.storage_uri)
+            data = await asyncio.to_thread(self._store.get, row.storage_uri)
         if snapshot_digest(data) != evidence.content_sha256:
             raise SnapshotIntegrityError(
                 f"evidence {evidence.evidence_id!r} cites digest "

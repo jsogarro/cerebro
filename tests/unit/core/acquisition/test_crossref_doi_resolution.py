@@ -201,6 +201,30 @@ class TestDoiHelpers:
         assert not is_valid_doi("10.1234/a\x00b")
         assert not is_valid_doi("10.1234/" + "a" * 300)
 
+    def test_rejects_single_and_double_dot_segments_while_allowing_dotted_tokens(
+        self,
+    ) -> None:
+        """Sol/Astra re-review: dot path segments cannot pass validation and collapse in URLs."""
+        for unsafe in (
+            "10.1234/paper/./appendix",
+            "10.1234/./paper",
+            "10.1234/paper/.",
+            "10.1234/.",
+            "10.1234/paper/.\\appendix",
+            "10.1234/paper/../appendix",
+            "10.1234/paper/..",
+        ):
+            assert not is_valid_doi(unsafe), f"expected invalid DOI: {unsafe!r}"
+
+        for valid in (
+            "10.1234/paper/appendix",
+            "10.1234/paper/.appendix",
+            "10.1234/paper/appendix.",
+            "10.1234/paper/v1.2",
+            "10.1234/paper/...",
+        ):
+            assert is_valid_doi(valid), f"expected valid DOI: {valid!r}"
+
     def test_titles_match_jaccard_threshold(self) -> None:
         assert titles_match("Attention Is All You Need!", "attention is all you need")
         assert titles_match(
@@ -451,6 +475,244 @@ class TestCrossrefToolSpecAndBoundary:
         assert too_big["resolved"] is False
         assert too_big["reason"] != "not_found"
         assert decode_calls == []
+
+    @pytest.mark.asyncio
+    async def test_oversized_404_response_fails_size_cap_before_not_found(self) -> None:
+        """Astra re-review: an oversized 404 Crossref body fails the 2 MiB cap before returning not_found."""
+        limit = 2 * 1024 * 1024
+        exact_404_body = b"x" * limit
+        oversized_404_body = b"x" * (limit + 1)
+        decode_calls: list[str] = []
+
+        class _InstrumentedResponse(httpx.Response):
+            def __init__(self, *args: Any, tag: str, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self._tag = tag
+
+            def json(self, **kwargs: Any) -> Any:
+                decode_calls.append(self._tag)
+                return super().json(**kwargs)
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/10.1234/exact-404"):
+                return _InstrumentedResponse(404, content=exact_404_body, tag="exact")
+            if req.url.path.endswith("/10.1234/oversized-404"):
+                return _InstrumentedResponse(
+                    404, content=oversized_404_body, tag="oversized"
+                )
+            return httpx.Response(404)
+
+        # Direct tool call must raise ValueError for >2 MiB 404 and return not_found at exact 2 MiB.
+        direct_tool = _crossref_citation_tool(handler)
+        exact_direct = await direct_tool.resolve_doi_record("10.1234/exact-404")
+        assert exact_direct == {
+            "resolved": False,
+            "reason": "not_found",
+            "record": None,
+        }
+        with pytest.raises(ValueError, match="byte limit"):
+            await direct_tool.resolve_doi_record("10.1234/oversized-404")
+
+        # Through boundary + MCPIntegration: oversized 404 records FAILED, not SUCCEEDED/not_found.
+        audit_store = InMemoryToolAuditStore()
+        integration = _integration(handler, audit_store=audit_store)
+        exact_res = await integration.resolve_doi("10.1234/exact-404")
+        assert exact_res["resolved"] is False
+        assert exact_res["reason"] == "not_found"
+
+        oversized_res = await integration.resolve_doi("10.1234/oversized-404")
+        assert oversized_res["resolved"] is False
+        assert oversized_res["reason"] != "not_found"
+        invs_by_doi = {
+            (inv.input or {}).get("doi"): inv for inv in audit_store.invocations
+        }
+        assert invs_by_doi["10.1234/exact-404"].status is ToolInvocationStatus.SUCCEEDED
+        assert (
+            invs_by_doi["10.1234/oversized-404"].status is ToolInvocationStatus.FAILED
+        )
+
+        # Through CitationAgent: exact 2 MiB 404 -> doi_not_found, >2 MiB 404 -> doi_lookup_failed.
+        agent = CitationAgent(config={"mcp_integration": _integration(handler)})
+        exact_entry = await agent._verify_single_source(
+            {
+                "title": "Exact 404 Paper",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/exact-404",
+            },
+            "s-exact-404",
+        )
+        assert exact_entry["doi_status"] == "doi_not_found"
+        assert exact_entry["verified"] is False
+
+        oversized_entry = await agent._verify_single_source(
+            {
+                "title": "Oversized 404 Paper",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/oversized-404",
+            },
+            "s-oversized-404",
+        )
+        assert oversized_entry["doi_status"] == "doi_lookup_failed"
+        assert oversized_entry["verified"] is False
+        assert decode_calls == []
+
+    @pytest.mark.asyncio
+    async def test_dot_segment_doi_rejected_at_boundary_and_distinct_in_url_builders(
+        self,
+    ) -> None:
+        """Sol/Astra re-review: dot-segment DOIs are rejected at boundary and never collapse in URL builders."""
+        requested_raw_paths: list[str] = []
+        requested_paths: list[str] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            requested_raw_paths.append(req.url.raw_path.decode("ascii"))
+            requested_paths.append(req.url.path)
+            if req.url.path == "/works/10.1234/paper/appendix":
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "DOI": "10.1234/paper/appendix",
+                            "title": ["Appendix Paper"],
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        # Boundary / MCPIntegration rejects dot-segment DOIs before any HTTP request.
+        integration = _integration(handler)
+        for unsafe in (
+            "10.1234/paper/./appendix",
+            "10.1234/./paper",
+            "10.1234/paper/.",
+            "10.1234/.",
+        ):
+            res = await integration.resolve_doi(unsafe)
+            assert res["resolved"] is False
+            assert res["reason"] == "invalid_doi_format"
+        assert requested_paths == []
+
+        # CitationAgent distinguishes valid DOI from dot-segment sibling: only valid DOI is fetched.
+        agent = CitationAgent(config={"mcp_integration": integration})
+        verification = await agent._verify_sources_with_mcp(
+            [
+                {
+                    "title": "Appendix Paper",
+                    "authors": ["Ada"],
+                    "year": 2024,
+                    "doi": "10.1234/paper/appendix",
+                },
+                {
+                    "title": "Appendix Paper",
+                    "authors": ["Ada"],
+                    "year": 2024,
+                    "doi": "10.1234/paper/./appendix",
+                },
+            ]
+        )
+        details = verification["verification_details"]
+        assert requested_paths == ["/works/10.1234/paper/appendix"]
+        assert details[0]["doi_status"] == "resolved"
+        assert details[0]["verified"] is True
+        assert details[1]["doi_status"] == "doi_malformed"
+        assert details[1]["verified"] is False
+
+        # Direct URL builders preserve distinct dot-segment paths without HTTPX normalization collapse.
+        requested_raw_paths.clear()
+        requested_paths.clear()
+        direct_tool = _crossref_citation_tool(handler)
+        direct_clean = await direct_tool.resolve_doi_record("10.1234/paper/appendix")
+        direct_dot = await direct_tool.resolve_doi_record("10.1234/paper/./appendix")
+        assert direct_clean["resolved"] is True
+        assert direct_dot == {"resolved": False, "reason": "not_found", "record": None}
+        assert requested_raw_paths == [
+            "/works/10.1234/paper/appendix",
+            "/works/10.1234/paper/%2E/appendix",
+        ]
+        assert requested_paths == [
+            "/works/10.1234/paper/appendix",
+            "/works/10.1234/paper/./appendix",
+        ]
+        assert requested_paths[0] != requested_paths[1]
+
+        # Evidence URI builder also preserves distinct dot-segment paths if stored_doi ever contains one.
+        captured_uris: list[str] = []
+
+        class _CapturingRecorder:
+            async def record_api_response(
+                self, invocation: Any, organization_id: Any, *, source_uri: str
+            ) -> str:
+                captured_uris.append(source_uri)
+                return f"evidence-dot-{len(captured_uris)}"
+
+            async def record_fetched(
+                self,
+                invocation: Any,
+                organization_id: Any,
+                *,
+                bibliography: Any = None,
+                search_evidence_id: Any = None,
+            ) -> dict[str, Any]:
+                return {"status": "no_text", "evidence_id": None}
+
+        from src.core.contracts.provenance import ToolInvocation
+        from src.core.contracts.trust import TrustClassification
+
+        class _StubOutcome:
+            succeeded = True
+
+            def __init__(self, inv: ToolInvocation) -> None:
+                self.invocation = inv
+
+            def unwrap(self) -> Any:
+                return self.invocation.output
+
+        class _DotBoundaryStub:
+            def specification(self, _name: str) -> Any:
+                return None
+
+            async def invoke(self, *args: Any, **kwargs: Any) -> Any:
+                doi_arg = kwargs["arguments"]["doi"]
+                inv = ToolInvocation(
+                    tool_invocation_id=f"inv-{doi_arg}",
+                    run_id="run-dot",
+                    task_id="task-dot",
+                    attempt_id="attempt-dot",
+                    tool_name=TOOL_RESOLVE_DOI,
+                    tool_version="1.0.0",
+                    capability_scope="test:resolve_doi",
+                    idempotency_key=f"idem-{doi_arg}",
+                    input={"doi": doi_arg},
+                    input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    output={
+                        "resolved": True,
+                        "reason": None,
+                        "record": {"requested_doi": doi_arg},
+                    },
+                    output_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    status=ToolInvocationStatus.SUCCEEDED,
+                    requested_at=NOW,
+                    completed_at=NOW,
+                )
+                return _StubOutcome(inv)
+
+        stub_integration = MCPIntegration(
+            mcp_client=ResearchToolSet(citation=_crossref_citation_tool(handler)),
+            enable_fallback=False,
+            identity=ToolCallIdentity("run-dot", "task-dot", "attempt-dot", None),
+            grants=(),
+            source_recorder=_CapturingRecorder(),
+        )
+        stub_integration._boundary = _DotBoundaryStub()  # type: ignore[assignment]
+        await stub_integration.resolve_doi("10.1234/paper/appendix")
+        await stub_integration.resolve_doi("10.1234/paper/./appendix")
+        assert captured_uris == [
+            "https://doi.org/10.1234/paper/appendix",
+            "https://doi.org/10.1234/paper/%2E/appendix",
+        ]
+        assert httpx.URL(captured_uris[0]).path != httpx.URL(captured_uris[1]).path
 
     @pytest.mark.asyncio
     async def test_crossref_strings_are_sanitized_in_handler(self) -> None:

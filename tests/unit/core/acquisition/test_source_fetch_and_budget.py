@@ -16,6 +16,7 @@ import pytest
 from fpdf import FPDF
 
 import src.core.budget as budget_module
+import src.services.document_ingestion as document_ingestion_module
 from src.agents.integrations.mcp_integration import MCPIntegration
 from src.agents.integrations.mcp_tool_specs import (
     TOOL_SOURCE_FETCH,
@@ -49,6 +50,16 @@ from src.core.tools.outbound import ARXIV_PDF_HOST, SOURCE_FETCH_OUTBOUND_HOSTS
 from src.core.tools.spec import ToolCallContext
 
 PUBLIC_IP = "93.184.216.34"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_extraction_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A contended semaphore binds to one event loop; each test has its own."""
+    monkeypatch.setattr(
+        document_ingestion_module,
+        "_EXTRACT_SLOTS",
+        asyncio.Semaphore(document_ingestion_module._EXTRACT_SLOTS._value),
+    )
 
 
 def _make_pdf(pages: list[str]) -> bytes:
@@ -2176,3 +2187,308 @@ class TestLiteratureWorkerFullTextFetch:
         ]
         assert fetch_invs
         assert fetch_invs[-1].status is ToolInvocationStatus.CANCELLED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("slow_put_call", [1, 2])
+    async def test_blocking_snapshot_write_respects_fetch_deadline_and_records_cancelled_audit(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        slow_put_call: int,
+    ) -> None:
+        """Astra re-review: blocking snapshot put (raw or extracted text) does not stall the event loop past the fetch deadline."""
+        import threading
+        import time
+
+        import src.agents.literature_review_agent as lit_module
+        import src.core.acquisition.fetch_tool as fetch_tool_module
+        from src.agents.tools.mediation import InMemoryToolAuditStore
+        from src.core.acquisition.pdf_text import extract_pdf_text
+        from src.core.contracts.provenance import ToolInvocationStatus
+
+        monkeypatch.setattr(lit_module, "_FULL_TEXT_FETCH_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(
+            lit_module,
+            "_FULL_TEXT_FETCH_CLEANUP_TIMEOUT_SECONDS",
+            0.05,
+            raising=False,
+        )
+
+        async def _fast_pdf_extractor(data: bytes) -> tuple[Any, int]:
+            return extract_pdf_text(data), 0
+
+        monkeypatch.setattr(
+            fetch_tool_module, "_default_pdf_extractor", _fast_pdf_extractor
+        )
+
+        pdf_bytes = _make_pdf(["Blocking snapshot write paper text"])
+        inner_store = FilesystemSnapshotStore(
+            root=tmp_path / f"snaps-put-{slow_put_call}"
+        )
+        write_started = threading.Event()
+        release_write = threading.Event()
+        put_calls = 0
+
+        class _SlowWriteStore:
+            def put(self, data: bytes) -> str:
+                nonlocal put_calls
+                put_calls += 1
+                if put_calls == slow_put_call:
+                    write_started.set()
+                    release_write.wait(timeout=0.45)
+                return inner_store.put(data)
+
+            def get(self, storage_uri: str) -> bytes:
+                return inner_store.get(storage_uri)
+
+        async def fast_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            return FetchedSource(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        audit_store = InMemoryToolAuditStore()
+        sources = [_make_source(1, url="https://arxiv.org/abs/2401.00911")]
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            audit_store=audit_store,
+            snapshot_store=_SlowWriteStore(),  # type: ignore[arg-type]
+            source_fetcher=fast_fetcher,
+        )
+        try:
+            t0 = time.monotonic()
+            result = await _make_lit_agent(integration).execute(
+                AgentTask(
+                    id=f"lit-slow-put-{slow_put_call}",
+                    agent_type="literature_review",
+                    input_data={"query": "quantum optimization"},
+                )
+            )
+            elapsed = time.monotonic() - t0
+            assert write_started.is_set()
+            assert result.status == "success"
+            assert result.output["full_text"][0]["status"] == "failed"
+            assert elapsed < 0.30
+        finally:
+            release_write.set()
+            pending_bg = list(
+                getattr(lit_module, "_BACKGROUND_FETCH_CLEANUP_TASKS", ())
+            )
+            if pending_bg:
+                await asyncio.gather(*pending_bg, return_exceptions=True)
+
+        fetch_invs = [
+            inv for inv in audit_store.invocations if inv.tool_name == TOOL_SOURCE_FETCH
+        ]
+        assert fetch_invs
+        assert fetch_invs[-1].status is ToolInvocationStatus.CANCELLED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("block_stage", ["read", "write"])
+    async def test_blocking_recorder_snapshot_io_respects_fetch_deadline_without_losing_durable_audit(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        block_stage: str,
+    ) -> None:
+        """Astra re-review: blocking recorder snapshot read/write stays responsive to fetch deadline and preserves durable audit without orphan rows."""
+        import threading
+        import time
+        import uuid
+
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        import src.agents.literature_review_agent as lit_module
+        import src.core.acquisition.fetch_tool as fetch_tool_module
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.agents.tools.mediation import build_tool_boundary
+        from src.core.acquisition.pdf_text import extract_pdf_text
+        from src.core.acquisition.search_evidence import SearchEvidenceRecorder
+        from src.models.db.artifact import AgentArtifact
+        from src.models.db.base import Base
+        from src.models.db.evidence import AgentEvidence
+        from src.models.db.tool_invocation import AgentToolInvocation
+        from src.repositories.capability_repository import CapabilityRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
+
+        monkeypatch.setattr(lit_module, "_FULL_TEXT_FETCH_TIMEOUT_SECONDS", 0.10)
+        monkeypatch.setattr(
+            lit_module,
+            "_FULL_TEXT_FETCH_CLEANUP_TIMEOUT_SECONDS",
+            0.05,
+            raising=False,
+        )
+
+        async def _fast_pdf_extractor(data: bytes) -> tuple[Any, int]:
+            return extract_pdf_text(data), 0
+
+        monkeypatch.setattr(
+            fetch_tool_module, "_default_pdf_extractor", _fast_pdf_extractor
+        )
+
+        pdf_bytes = _make_pdf(["Blocking recorder snapshot IO paper text"])
+        inner_store = FilesystemSnapshotStore(
+            root=tmp_path / f"snaps-rec-{block_stage}"
+        )
+        io_started = threading.Event()
+        release_io = threading.Event()
+
+        class _SlowRecorderStore:
+            """Fast for fetch_tool writes, slow during recorder snapshot reads or extracted-text put."""
+
+            def __init__(self) -> None:
+                self._puts = 0
+                self._gets = 0
+
+            def put(self, data: bytes) -> str:
+                self._puts += 1
+                # Delay only the fourth put so search and fetch_tool complete before recorder write stalls.
+                if block_stage == "write" and self._puts == 4:
+                    io_started.set()
+                    release_io.wait(timeout=0.50)
+                return inner_store.put(data)
+
+            def get(self, storage_uri: str) -> bytes:
+                self._gets += 1
+                if block_stage == "read" and self._gets == 1:
+                    io_started.set()
+                    release_io.wait(timeout=0.50)
+                return inner_store.get(storage_uri)
+
+        async def fast_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            return FetchedSource(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                final_uri=req.source_uri,
+            )
+
+        org_id = uuid.UUID("00000000-0000-0000-0000-000000000912")
+        run_id = f"run-rec-block-{block_stage}"
+        task_id = f"task-rec-block-{block_stage}"
+        attempt_id = f"attempt-rec-block-{block_stage}"
+        grants = _issued_research_grants(run_id=run_id, task_id=task_id)
+
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / f'rec_block_{block_stage}.db'}"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=run_id,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                )
+                cap_repo = CapabilityRepository(session)
+                for grant in grants:
+                    await cap_repo.create_grant(grant, organization_id=org_id)
+                await session.commit()
+
+            slow_store = _SlowRecorderStore()
+            audit_store = SessionToolAuditStore(session_factory)
+            recorder = SearchEvidenceRecorder(
+                session_factory=session_factory,
+                store=slow_store,  # type: ignore[arg-type]
+            )
+            sources = [_make_source(1, url="https://arxiv.org/abs/2401.00912")]
+            integration = MCPIntegration(
+                mcp_client=_fake_search_client(sources),
+                enable_fallback=False,
+                identity=ToolCallIdentity(
+                    run_id=run_id,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    organization_id=str(org_id),
+                ),
+                boundary=build_tool_boundary(audit_store=audit_store),
+                grants=grants,
+                evidence_recorder=recorder,
+                source_recorder=recorder,
+                snapshot_store=slow_store,  # type: ignore[arg-type]
+                source_fetcher=fast_fetcher,
+            )
+            try:
+                t0 = time.monotonic()
+                result = await _make_lit_agent(integration).execute(
+                    AgentTask(
+                        id=task_id,
+                        agent_type="literature_review",
+                        input_data={"query": "quantum optimization"},
+                    )
+                )
+                elapsed = time.monotonic() - t0
+                assert io_started.is_set()
+                assert result.status == "success"
+                assert result.output["full_text"][0]["status"] == "failed"
+                assert elapsed < 0.35
+            finally:
+                release_io.set()
+                pending_bg = list(
+                    getattr(lit_module, "_BACKGROUND_FETCH_CLEANUP_TASKS", ())
+                )
+                if pending_bg:
+                    await asyncio.gather(*pending_bg, return_exceptions=True)
+
+            # Durable audit row for source.fetch is preserved as succeeded and no partial fetch evidence/artifact rows were committed.
+            async with session_factory() as session:
+                fetch_invs = (
+                    (
+                        await session.execute(
+                            select(AgentToolInvocation).where(
+                                AgentToolInvocation.run_id == run_id,
+                                AgentToolInvocation.tool_name == TOOL_SOURCE_FETCH,
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert len(fetch_invs) == 1
+                assert fetch_invs[0].status == "succeeded"
+
+                fetch_evidence = (
+                    (
+                        await session.execute(
+                            select(AgentEvidence).where(
+                                AgentEvidence.run_id == run_id,
+                                AgentEvidence.source_type == "academic_paper",
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert fetch_evidence == []
+
+                extracted_artifacts = (
+                    (
+                        await session.execute(
+                            select(AgentArtifact).where(
+                                AgentArtifact.run_id == run_id,
+                                AgentArtifact.kind == "extracted_text",
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert extracted_artifacts == []
+        finally:
+            await engine.dispose()

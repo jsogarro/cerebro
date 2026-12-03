@@ -6,12 +6,11 @@ Provides citation formatting and DOI resolution capabilities.
 
 from collections.abc import Sequence
 from typing import Any, Final
-from urllib.parse import quote
 
 import httpx
 from structlog import get_logger
 
-from src.core.acquisition.doi import is_valid_doi
+from src.core.acquisition.doi import encode_doi_path, is_valid_doi
 from src.core.tools.outbound import (
     CITATION_OUTBOUND_HOSTS,
     CROSSREF_HOST,
@@ -298,7 +297,7 @@ class CitationTool:
             style: Citation style (APA, MLA, Chicago)
             allowed_hosts: Authority-approved outbound hosts, or ``None`` for direct calls
         """
-        url = f"{self.crossref_base}/{quote(doi, safe='/')}"
+        url = f"{self.crossref_base}/{encode_doi_path(doi)}"
         try:
             response = await checked_get(
                 self.client,
@@ -360,22 +359,22 @@ class CitationTool:
         Any other non-200 status, transport error, or response larger than 2 MiB
         raises so the tool boundary records the call as failed.
         """
-        url = f"{self.crossref_base}/{quote(doi, safe='/')}"
+        url = f"{self.crossref_base}/{encode_doi_path(doi)}"
         response = await checked_get(
             self.client,
             url,
             declared_hosts=(CROSSREF_HOST,),
             allowed_hosts=allowed_hosts,
         )
-        if response.status_code == 404:
-            return {"resolved": False, "reason": "not_found", "record": None}
-        if response.status_code != 200:
-            raise RuntimeError(f"Crossref returned HTTP {response.status_code}")
         raw_body = response.content
         if len(raw_body) > MAX_CROSSREF_RESPONSE_BYTES:
             raise ValueError(
                 f"Crossref response exceeded {MAX_CROSSREF_RESPONSE_BYTES} byte limit"
             )
+        if response.status_code == 404:
+            return {"resolved": False, "reason": "not_found", "record": None}
+        if response.status_code != 200:
+            raise RuntimeError(f"Crossref returned HTTP {response.status_code}")
         data = response.json()
         if not isinstance(data, dict) or not isinstance(data.get("message"), dict):
             raise TypeError("Crossref response missing message object")

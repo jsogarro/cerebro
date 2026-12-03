@@ -5,10 +5,12 @@ from __future__ import annotations
 import re
 import unicodedata
 from typing import Final
+from urllib.parse import quote
 
 __all__ = [
     "MAX_DOI_LENGTH",
     "TITLE_MATCH_THRESHOLD",
+    "encode_doi_path",
     "is_valid_doi",
     "titles_match",
 ]
@@ -22,7 +24,8 @@ def is_valid_doi(value: object) -> bool:
     """Return True when ``value`` is a well-formed bare DOI string.
 
     Requires the ``10.<digits>/<suffix>`` form with no whitespace or control
-    characters, no ``..`` path segment, and length at most 256 characters.
+    characters, no ``.`` or ``..`` path segment, and length at most 256
+    characters.
     """
     if not isinstance(value, str) or not value or len(value) > MAX_DOI_LENGTH:
         return False
@@ -33,7 +36,15 @@ def is_valid_doi(value: object) -> bool:
     if match is None:
         return False
     suffix = match.group(1)
-    return not any(seg == ".." for seg in suffix.replace("\\", "/").split("/"))
+    return not any(seg in {".", ".."} for seg in suffix.replace("\\", "/").split("/"))
+
+
+def encode_doi_path(doi: str) -> str:
+    """Percent-encode a DOI path without letting HTTP clients collapse dot segments."""
+    return "/".join(
+        "%2E" if seg == "." else "%2E%2E" if seg == ".." else quote(seg, safe="")
+        for seg in doi.split("/")
+    )
 
 
 def _title_tokens(title: str | None) -> set[str]:

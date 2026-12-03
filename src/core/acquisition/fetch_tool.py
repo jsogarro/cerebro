@@ -501,6 +501,12 @@ def _target_hosts_resolver(
     return resolve_hosts
 
 
+def _store_raw_snapshot(store: SnapshotStore, content: bytes) -> tuple[str, str]:
+    # Stored before anything is returned: the digest the boundary records
+    # is only meaningful if the bytes it names are already durable.
+    return store.put(content), snapshot_digest(content)
+
+
 def snapshot_fetch_tool(
     *,
     store: SnapshotStore,
@@ -523,12 +529,12 @@ def snapshot_fetch_tool(
     async def handler(payload: Any, context: ToolCallContext) -> dict[str, Any]:
         request = cast(SourceFetchInput, payload)
         fetched = await fetcher(request, context)
-        # Stored before anything is returned: the digest the boundary records
-        # is only meaningful if the bytes it names are already durable.
-        storage_uri = store.put(fetched.content)
+        storage_uri, content_sha256 = await asyncio.to_thread(
+            _store_raw_snapshot, store, fetched.content
+        )
         licence = fetched.license
         result: dict[str, Any] = {
-            "content_sha256": snapshot_digest(fetched.content),
+            "content_sha256": content_sha256,
             "storage_uri": storage_uri,
             "media_type": fetched.media_type,
             "byte_length": len(fetched.content),
@@ -541,14 +547,16 @@ def snapshot_fetch_tool(
             extracted, _removed = await extract_pdf(fetched.content)
             text_bytes = extracted.text.encode("utf-8")
             text_locator = locate("bytes", 0, len(text_bytes))
-            artifact = build_extracted_text_artifact(
+            created_at = now_fn()
+            artifact = await asyncio.to_thread(
+                build_extracted_text_artifact,
                 extracted,
                 store=store,
                 artifact_id=f"extracted-{extracted.text_sha256[:40]}",
                 run_id=context.run_id,
                 task_id=context.task_id,
                 attempt_id=context.attempt_id,
-                created_at=now_fn(),
+                created_at=created_at,
                 content_kind="full_text",
                 source_uri=fetched.final_uri,
                 locator=text_locator,

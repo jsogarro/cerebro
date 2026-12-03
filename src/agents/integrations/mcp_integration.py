@@ -43,7 +43,6 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol
-from urllib.parse import quote
 
 from pydantic import JsonValue
 from sqlalchemy.exc import SQLAlchemyError
@@ -71,6 +70,7 @@ from src.agents.tools.mediation import (
     plain,
     self_issued_grant,
 )
+from src.core.acquisition.doi import encode_doi_path
 from src.core.acquisition.fetch_tool import SourceFetcher
 from src.core.acquisition.snapshots import SnapshotStore
 from src.core.acquisition.sources import SourceType
@@ -427,7 +427,7 @@ class MCPIntegration:
                     evidence_id = await self._source_recorder.record_api_response(
                         outcome.invocation,
                         call_identity.organization_id,
-                        source_uri=f"https://doi.org/{quote(stored_doi, safe='/')}",
+                        source_uri=f"https://doi.org/{encode_doi_path(stored_doi)}",
                     )
                 except BudgetExceededError:
                     raise
