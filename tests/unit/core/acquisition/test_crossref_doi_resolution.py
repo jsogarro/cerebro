@@ -22,7 +22,9 @@ from src.agents.integrations.mcp_tool_specs import (
     ResearchToolSet,
     build_specs,
 )
+from src.agents.llm_worker_base import LLMWorkerAgentBase
 from src.agents.models import AgentTask
+from src.agents.schemas.citation import CitationSchema, FormattedCitation
 from src.agents.supervisors.verification_loop import extract_verifiable_text
 from src.agents.tools.mediation import (
     InMemoryToolAuditStore,
@@ -48,6 +50,26 @@ from src.security.content_sanitizer import ContentSanitizer
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 
 
+@pytest.fixture(autouse=True)
+def _forbid_unstubbed_model_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail immediately if any test reaches live OpenRouter/Gemini routing without a local stub."""
+
+    async def _fail_structured(self: Any, *args: Any, **kwargs: Any) -> Any:
+        pytest.fail(
+            f"Unexpected unstubbed _generate_structured_with_routing call on {type(self).__name__}"
+        )
+
+    async def _fail_generate(self: Any, *args: Any, **kwargs: Any) -> Any:
+        pytest.fail(
+            f"Unexpected unstubbed _generate_with_routing call on {type(self).__name__}"
+        )
+
+    monkeypatch.setattr(
+        LLMWorkerAgentBase, "_generate_structured_with_routing", _fail_structured
+    )
+    monkeypatch.setattr(LLMWorkerAgentBase, "_generate_with_routing", _fail_generate)
+
+
 def _crossref_citation_tool(handler: Any) -> CitationTool:
     tool = CitationTool()
     tool.client = httpx.AsyncClient(
@@ -55,6 +77,53 @@ def _crossref_citation_tool(handler: Any) -> CitationTool:
         follow_redirects=False,
     )
     return tool
+
+
+def _stub_structured_citation_routing(agent: CitationAgent) -> list[dict[str, Any]]:
+    """Stub local structured model routing so fallback tests never contact providers."""
+    routing_calls: list[dict[str, Any]] = []
+
+    async def _local_structured(
+        prompt: str,
+        schema: type[Any],
+        task: AgentTask | None = None,
+        max_tokens: int = 4000,
+        tier: str | None = None,
+    ) -> CitationSchema:
+        routing_calls.append(
+            {
+                "prompt": prompt,
+                "schema": schema,
+                "task_id": task.id if task is not None else None,
+                "max_tokens": max_tokens,
+                "tier": tier,
+            }
+        )
+        sources = (
+            task.input_data.get("sources", [])
+            if task is not None and isinstance(task.input_data, dict)
+            else []
+        )
+        style = (
+            str(task.input_data.get("style", "APA"))
+            if task is not None and isinstance(task.input_data, dict)
+            else "APA"
+        )
+        citations = [
+            FormattedCitation(
+                citation_text=agent._format_single_citation(source, style),
+                source_id=f"source_{idx}",
+            )
+            for idx, source in enumerate(sources)
+        ]
+        return CitationSchema(
+            citations=citations,
+            style=style,
+            total_sources=len(citations),
+        )
+
+    agent._generate_structured_with_routing = _local_structured  # type: ignore[method-assign]
+    return routing_calls
 
 
 def _issued_grants(
@@ -1058,6 +1127,7 @@ class TestCitationAgentCrossrefVerification:
         factory_agent.mcp_integration._client = ResearchToolSet(
             citation=_crossref_citation_tool(handler)
         )
+        factory_routing_calls = _stub_structured_citation_routing(factory_agent)
         denied_result = await factory_agent.execute(scoped_task)
         assert denied_result.status == "success"
         entry = denied_result.output["verification_status"][0]
@@ -1065,6 +1135,7 @@ class TestCitationAgentCrossrefVerification:
         assert entry["doi_resolved"] is False
         assert entry["verified"] is False
         assert calls == []
+        assert len(factory_routing_calls) == 1
         factory_audit = factory_agent.mcp_integration.boundary._audit_store
         assert isinstance(factory_audit, InMemoryToolAuditStore)
         doi_invs = [
@@ -1209,6 +1280,7 @@ class TestCitationAgentCrossrefVerification:
                 )
             },
         )
+        agent_b_routing_calls = _stub_structured_citation_routing(agent_b)
         res_b = await agent_b.execute(task_b)
         assert res_b.task_id == "task-tenant-b"
         assert "ev-tenant-a-marker" not in json.dumps(res_b.output, default=str)
@@ -1216,6 +1288,7 @@ class TestCitationAgentCrossrefVerification:
             res_b.output["verification_status"][0]["doi_status"] == "doi_lookup_denied"
         )
         assert calls == []
+        assert len(agent_b_routing_calls) == 1
 
         # Even re-running the exact same scope without grants must not bypass grant checks via cache.
         res_a_nogrant = await agent_b.execute(task_a)
@@ -1225,6 +1298,7 @@ class TestCitationAgentCrossrefVerification:
             == "doi_lookup_denied"
         )
         assert calls == []
+        assert len(agent_b_routing_calls) == 2
 
         # Cache key itself varies across tenant, run, task, attempt, and worker_scope.
         key_agent = CitationAgent()
@@ -1312,15 +1386,18 @@ class TestCitationAgentCrossrefVerification:
         empty_grants_integration.boundary.invoke = AsyncMock(  # type: ignore[method-assign]
             wraps=empty_grants_integration.boundary.invoke
         )
-        res_empty = await CitationAgent(
+        empty_grants_agent = CitationAgent(
             config={"mcp_integration": empty_grants_integration}
-        ).execute(task_without_context)
+        )
+        empty_routing_calls = _stub_structured_citation_routing(empty_grants_agent)
+        res_empty = await empty_grants_agent.execute(task_without_context)
         assert res_empty.status == "success"
         assert (
             res_empty.output["verification_status"][0]["doi_status"]
             == "doi_lookup_denied"
         )
         assert calls == []
+        assert len(empty_routing_calls) == 1
         assert {inv.tool_name for inv in empty_grants_audit.invocations} == {
             TOOL_FORMAT_CITATIONS,
             TOOL_RESOLVE_DOI,
@@ -1352,15 +1429,18 @@ class TestCitationAgentCrossrefVerification:
         no_grants_integration.boundary.invoke = AsyncMock(  # type: ignore[method-assign]
             wraps=no_grants_integration.boundary.invoke
         )
-        res_none = await CitationAgent(
+        no_grants_agent = CitationAgent(
             config={"mcp_integration": no_grants_integration}
-        ).execute(task_without_context)
+        )
+        no_grants_routing_calls = _stub_structured_citation_routing(no_grants_agent)
+        res_none = await no_grants_agent.execute(task_without_context)
         assert res_none.status == "success"
         assert (
             res_none.output["verification_status"][0]["doi_status"]
             == "doi_lookup_denied"
         )
         assert calls == []
+        assert len(no_grants_routing_calls) == 1
         assert {inv.tool_name for inv in no_grants_audit.invocations} == {
             TOOL_FORMAT_CITATIONS,
             TOOL_RESOLVE_DOI,
@@ -1534,6 +1614,9 @@ class TestCitationAgentCrossrefVerification:
         )
 
         agent = CitationAgent(cache_client=_InMemoryCache())
+        routing_calls = _stub_structured_citation_routing(agent)
+        format_spy = AsyncMock(wraps=agent._format_citations_with_mcp)
+        agent._format_citations_with_mcp = format_spy  # type: ignore[method-assign]
         assert agent._generate_cache_key(task_1) != agent._generate_cache_key(task_2)
 
         res_1 = await agent.execute(task_1)
@@ -1543,7 +1626,12 @@ class TestCitationAgentCrossrefVerification:
         assert res_1.task_id == "worker-task-1"
         assert res_2.task_id == "worker-task-2"
         assert len(cache_store) == 2
+        assert format_spy.await_count == 2
+        assert len(routing_calls) == 2
 
         res_1_cached = await agent.execute(task_1)
+        assert res_1_cached.status == "success"
         assert res_1_cached.task_id == "worker-task-1"
         assert len(cache_store) == 2
+        assert format_spy.await_count == 2
+        assert len(routing_calls) == 2
