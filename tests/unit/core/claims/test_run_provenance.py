@@ -2666,3 +2666,54 @@ def test_configured_secret_values_extracts_url_query_and_authority_passwords(
     ):
         assert expected in secrets, f"Missing password variant: {expected}"
     assert "short7" not in secrets
+
+
+def test_configured_secret_values_retains_semicolon_query_and_hash_authority_passwords(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.dialects.postgresql import asyncpg as sa_asyncpg
+    from sqlalchemy.engine.url import make_url
+
+    from src.api.services.run_read_service import _configured_secret_values
+    from src.core.config import settings
+
+    semi_url = (
+        "postgresql+asyncpg://research@localhost:5432/research_db"
+        "?ssl=require&password=DbSemi;Pass%2B8842+end"
+    )
+    hash_url = (
+        "postgresql+asyncpg://research:DbHash#Pass%2B8842@localhost:5432/research_db"
+    )
+    qhash_url = (
+        "postgresql+asyncpg://research@localhost:5432/research_db"
+        "?password=QueryHash#Pass_9911"
+    )
+    multi_url = (
+        "postgresql+asyncpg://research@localhost:5432/research_db"
+        "?password=FirstMulti_1111&password=Second;Multi_2222"
+    )
+
+    _, semi_kw = sa_asyncpg.dialect().create_connect_args(make_url(semi_url))
+    assert semi_kw["password"] == "DbSemi;Pass+8842 end"
+    _, hash_kw = sa_asyncpg.dialect().create_connect_args(make_url(hash_url))
+    assert hash_kw["password"] == "DbHash#Pass+8842"
+    _, qhash_kw = sa_asyncpg.dialect().create_connect_args(make_url(qhash_url))
+    assert qhash_kw["password"] == "QueryHash#Pass_9911"
+
+    monkeypatch.setattr(settings, "DATABASE_URL", semi_url)
+    monkeypatch.setenv("MAINTENANCE_DATABASE_URL", hash_url)
+    monkeypatch.setenv("EVAL_RUN_DATABASE_URL", qhash_url)
+    monkeypatch.setattr(settings, "REDIS_URL", multi_url)
+
+    secrets = _configured_secret_values()
+    for expected in (
+        "DbSemi;Pass+8842 end",
+        "DbSemi;Pass%2B8842+end",
+        "DbSemi;Pass+8842+end",
+        "DbHash#Pass+8842",
+        "DbHash#Pass%2B8842",
+        "QueryHash#Pass_9911",
+        "FirstMulti_1111",
+        "Second;Multi_2222",
+    ):
+        assert expected in secrets, f"Missing password variant: {expected}"

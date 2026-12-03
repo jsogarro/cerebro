@@ -4723,6 +4723,134 @@ async def test_run_provenance_redacts_database_url_query_password_in_ordinary_so
     assert "cerebro:source_uri" not in ev_by_id["prov-db-qpw-ev-1"]
 
 
+async def test_run_provenance_redacts_semicolon_in_asyncpg_query_password(
+    seeded, monkeypatch
+) -> None:
+    from sqlalchemy.dialects.postgresql import asyncpg as sa_asyncpg
+    from sqlalchemy.engine.url import make_url
+
+    from src.core.config import settings
+
+    db_url = (
+        "postgresql+asyncpg://research@localhost:5432/research_db"
+        "?password=DbSemi;Pass%2B8842+end"
+    )
+    _, connect_kwargs = sa_asyncpg.dialect().create_connect_args(make_url(db_url))
+    assert connect_kwargs["password"] == "DbSemi;Pass+8842 end"
+    monkeypatch.setattr(settings, "DATABASE_URL", db_url)
+
+    client, factory = seeded
+    org_id = uuid.UUID(ORG_A)
+    async with factory() as db:
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-db-semi",
+            external_uri=(
+                "https://papers.example.org/archive/DbSemi%3BPass%2B8842%20end/summary"
+            ),
+        )
+        db.add(
+            AgentEvidence(
+                evidence_id="prov-db-semi-ev-raw",
+                run_id="prov-db-semi",
+                task_id="prov-db-semi-task",
+                organization_id=org_id,
+                source_type="web_page",
+                source_uri=(
+                    "https://papers.example.org/archive/DbSemi;Pass%2B8842+end/raw"
+                ),
+                snapshot_artifact_id="prov-db-semi-snap-2",
+                content_sha256="22" * 32,
+                locator="bytes:0-10",
+                locator_scheme="bytes",
+                locator_start=0,
+                locator_end=10,
+                trust="external_untrusted",
+                producer_kind="system",
+                parent_evidence_ids=[],
+                acquired_at=T0 + timedelta(seconds=30),
+            )
+        )
+        await db.commit()
+
+    resp = await client.get("/api/v1/runs/prov-db-semi/provenance", headers=_as(ORG_A))
+    assert resp.status_code == 200, resp.text
+    body = resp.text
+    for forbidden in (
+        "DbSemi%3BPass%2B8842%20end",
+        "DbSemi;Pass%2B8842+end",
+        "DbSemi;Pass+8842+end",
+        "DbSemi;Pass+8842 end",
+        "Pass%2B8842",
+        "8842",
+    ):
+        assert forbidden not in body, f"Leaked semicolon query password: {forbidden}"
+
+
+async def test_run_provenance_redacts_hash_in_asyncpg_authority_password(
+    seeded, monkeypatch
+) -> None:
+    from sqlalchemy.dialects.postgresql import asyncpg as sa_asyncpg
+    from sqlalchemy.engine.url import make_url
+
+    from src.core.config import settings
+
+    db_url = (
+        "postgresql+asyncpg://research:DbHash#Pass%2B8842@localhost:5432/research_db"
+    )
+    _, connect_kwargs = sa_asyncpg.dialect().create_connect_args(make_url(db_url))
+    assert connect_kwargs["password"] == "DbHash#Pass+8842"
+    monkeypatch.setattr(settings, "DATABASE_URL", db_url)
+
+    client, factory = seeded
+    org_id = uuid.UUID(ORG_A)
+    async with factory() as db:
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-db-hash",
+            external_uri=(
+                "https://papers.example.org/archive/DbHash%23Pass%2B8842/summary"
+            ),
+        )
+        db.add(
+            AgentEvidence(
+                evidence_id="prov-db-hash-ev-raw",
+                run_id="prov-db-hash",
+                task_id="prov-db-hash-task",
+                organization_id=org_id,
+                source_type="web_page",
+                source_uri=(
+                    "https://papers.example.org/archive/DbHash#Pass%2B8842/raw"
+                ),
+                snapshot_artifact_id="prov-db-hash-snap-2",
+                content_sha256="22" * 32,
+                locator="bytes:0-10",
+                locator_scheme="bytes",
+                locator_start=0,
+                locator_end=10,
+                trust="external_untrusted",
+                producer_kind="system",
+                parent_evidence_ids=[],
+                acquired_at=T0 + timedelta(seconds=30),
+            )
+        )
+        await db.commit()
+
+    resp = await client.get("/api/v1/runs/prov-db-hash/provenance", headers=_as(ORG_A))
+    assert resp.status_code == 200, resp.text
+    body = resp.text
+    for forbidden in (
+        "DbHash%23Pass%2B8842",
+        "DbHash#Pass%2B8842",
+        "DbHash#Pass+8842",
+        "Pass%2B8842",
+        "8842",
+    ):
+        assert forbidden not in body, f"Leaked hash authority password: {forbidden}"
+
+
 async def _create_provenance_sqlite_factory(
     url: str, *, wal: bool = False, **engine_kwargs: Any
 ) -> tuple[Any, async_sessionmaker[AsyncSession]]:
@@ -4755,7 +4883,7 @@ async def test_run_provenance_two_session_static_pool_isolation_and_writer_rollb
     from sqlalchemy import select, update
 
     from src.api.main import app
-    from src.core.claims import _provenance_loader, run_provenance
+    from src.core.claims import run_provenance
     from src.models.db import session as db_session_mod
     from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 
@@ -4913,9 +5041,6 @@ async def test_run_provenance_two_session_static_pool_isolation_and_writer_rollb
 
             # 3. Same-task nested two-session conflict on StaticPool fails closed
             # without reading uncommitted state or committing the writer's transaction.
-            monkeypatch.setattr(
-                _provenance_loader, "_SQLITE_STATIC_POOL_IDLE_TIMEOUT_SECONDS", 0.05
-            )
             async with factory() as writer_db:
                 await writer_db.execute(
                     update(AgentRun)
@@ -4941,6 +5066,279 @@ async def test_run_provenance_two_session_static_pool_isolation_and_writer_rollb
     finally:
         app.dependency_overrides.pop(get_jwt_service, None)
         await engine.dispose()
+
+
+async def _persisted_run_and_workers(
+    factory: async_sessionmaker[AsyncSession], run_id: str
+) -> tuple[str, set[str]]:
+    from sqlalchemy import select
+
+    async with factory() as verify_db:
+        status = str(
+            (
+                await verify_db.execute(
+                    select(AgentRun.status).where(AgentRun.run_id == run_id)
+                )
+            ).scalar_one()
+        )
+        workers = {
+            str(w)
+            for w in (
+                await verify_db.execute(
+                    select(AgentRunTask.assigned_worker_type).where(
+                        AgentRunTask.run_id == run_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        }
+        return status, workers
+
+
+async def test_run_provenance_raw_static_pool_writer_after_snapshot_preserves_commit(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    from sqlalchemy import update
+
+    from src.core.claims import run_provenance
+    from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+
+    # Ordering 1: raw writer enters AFTER export opens its snapshot and then commits.
+    # Export must see only the pre-write committed snapshot and must NOT roll back
+    # the writer's committed update.
+    engine_a, factory_a = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    try:
+        async with factory_a() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-raw-a")
+
+        original_get_run = RunLifecycleRepository.get_run
+        export_in_snapshot = asyncio.Event()
+
+        async def _paused_get_run(
+            self: RunLifecycleRepository, run_id: str, **kwargs: Any
+        ) -> Any:
+            run = await original_get_run(self, run_id, **kwargs)
+            if run_id == "prov-raw-a":
+                export_in_snapshot.set()
+                await asyncio.sleep(0.05)
+            return run
+
+        monkeypatch.setattr(RunLifecycleRepository, "get_run", _paused_get_run)
+
+        async def _export_a() -> tuple[str, set[str]]:
+            async with factory_a() as export_db:
+                records = await run_provenance.load_run_provenance_records(
+                    export_db, run_id="prov-raw-a", organization_id=ORG_A
+                )
+                assert records is not None
+                return records.run.status, {
+                    str(t.assigned_worker_type) for t in records.tasks
+                }
+
+        async def _raw_writer_commit_after_snapshot() -> None:
+            await export_in_snapshot.wait()
+            async with factory_a() as writer_db:
+                await writer_db.execute(
+                    update(AgentRun)
+                    .where(AgentRun.run_id == "prov-raw-a")
+                    .values(status="failed")
+                )
+                await writer_db.execute(
+                    update(AgentRunTask)
+                    .where(AgentRunTask.run_id == "prov-raw-a")
+                    .values(assigned_worker_type="post_writer")
+                )
+                await writer_db.commit()
+
+        (seen_status_a, seen_workers_a), _ = await asyncio.gather(
+            _export_a(), _raw_writer_commit_after_snapshot()
+        )
+        monkeypatch.setattr(RunLifecycleRepository, "get_run", original_get_run)
+
+        assert seen_status_a == "succeeded"
+        assert seen_workers_a == {"literature_review"}
+        persisted_status_a, persisted_workers_a = await _persisted_run_and_workers(
+            factory_a, "prov-raw-a"
+        )
+        assert persisted_status_a == "failed"
+        assert persisted_workers_a == {"post_writer"}
+    finally:
+        await engine_a.dispose()
+
+
+async def test_run_provenance_raw_static_pool_prior_select_reader_isolates_writer() -> (
+    None
+):
+    import asyncio
+
+    import pytest
+    from sqlalchemy import select, update
+
+    from src.core.claims import run_provenance
+
+    # Ordering 2a (cold engine): reader runs prior SELECT making session.in_transaction()
+    # true before a raw writer updates and rolls back; reader commits on teardown.
+    # Reader must see only the committed value and must NOT commit writer's update.
+    engine_b1, factory_b1 = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    try:
+        async with factory_b1() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-raw-b1")
+
+        reader_selected = asyncio.Event()
+
+        async def _reader_prior_select_then_export() -> str:
+            async with factory_b1() as reader_db:
+                await reader_db.execute(select(1))
+                assert reader_db.in_transaction()
+                reader_selected.set()
+                await asyncio.sleep(0.05)
+                records = await run_provenance.load_run_provenance_records(
+                    reader_db, run_id="prov-raw-b1", organization_id=ORG_A
+                )
+                await reader_db.commit()
+                assert records is not None
+                return records.run.status
+
+        async def _raw_writer_after_select_then_rollback() -> None:
+            await reader_selected.wait()
+            async with factory_b1() as writer_db:
+                await writer_db.execute(
+                    update(AgentRun)
+                    .where(AgentRun.run_id == "prov-raw-b1")
+                    .values(status="failed")
+                )
+                await asyncio.sleep(0.05)
+                await writer_db.rollback()
+
+        seen_status_b1, _ = await asyncio.gather(
+            _reader_prior_select_then_export(),
+            _raw_writer_after_select_then_rollback(),
+        )
+        assert seen_status_b1 == "succeeded"
+        persisted_status_b1, _ = await _persisted_run_and_workers(
+            factory_b1, "prov-raw-b1"
+        )
+        assert persisted_status_b1 == "succeeded"
+    finally:
+        await engine_b1.dispose()
+
+    # Ordering 2b (cold engine): raw writer updates FIRST, then reader runs prior
+    # SELECT + export + commit while writer rolls back (and then again with commit).
+    engine_b2, factory_b2 = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    try:
+        async with factory_b2() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-raw-b2")
+
+        writer_started = asyncio.Event()
+
+        async def _raw_writer_first_then_rollback() -> None:
+            async with factory_b2() as writer_db:
+                await writer_db.execute(
+                    update(AgentRun)
+                    .where(AgentRun.run_id == "prov-raw-b2")
+                    .values(status="failed")
+                )
+                writer_started.set()
+                await asyncio.sleep(0.05)
+                await writer_db.rollback()
+
+        async def _reader_after_writer_with_prior_select() -> str:
+            await writer_started.wait()
+            async with factory_b2() as reader_db:
+                await reader_db.execute(select(1))
+                assert reader_db.in_transaction()
+                records = await run_provenance.load_run_provenance_records(
+                    reader_db, run_id="prov-raw-b2", organization_id=ORG_A
+                )
+                await reader_db.commit()
+                assert records is not None
+                return records.run.status
+
+        _, seen_status_b2 = await asyncio.gather(
+            _raw_writer_first_then_rollback(),
+            _reader_after_writer_with_prior_select(),
+        )
+        assert seen_status_b2 == "succeeded"
+        persisted_status_b2, _ = await _persisted_run_and_workers(
+            factory_b2, "prov-raw-b2"
+        )
+        assert persisted_status_b2 == "succeeded"
+
+        # Same-task nested conflict with prior SELECT on reader must also fail closed
+        # without reading or committing the writer's pending update.
+        async with factory_b2() as reader_db:
+            await reader_db.execute(select(1))
+            async with factory_b2() as writer_db:
+                await writer_db.execute(
+                    update(AgentRun)
+                    .where(AgentRun.run_id == "prov-raw-b2")
+                    .values(status="failed")
+                )
+                with pytest.raises(RuntimeError, match="StaticPool"):
+                    await run_provenance.load_run_provenance_records(
+                        reader_db, run_id="prov-raw-b2", organization_id=ORG_A
+                    )
+                pending = (
+                    await writer_db.execute(
+                        select(AgentRun.status).where(AgentRun.run_id == "prov-raw-b2")
+                    )
+                ).scalar_one()
+                assert pending == "failed"
+                await writer_db.rollback()
+            await reader_db.rollback()
+
+        persisted_after_nested, _ = await _persisted_run_and_workers(
+            factory_b2, "prov-raw-b2"
+        )
+        assert persisted_after_nested == "succeeded"
+
+        # Writer-first with commit: prior-SELECT reader must wait and observe the
+        # committed value without disturbing persistence.
+        writer_commit_started = asyncio.Event()
+
+        async def _raw_writer_first_then_commit() -> None:
+            async with factory_b2() as writer_db:
+                await writer_db.execute(
+                    update(AgentRun)
+                    .where(AgentRun.run_id == "prov-raw-b2")
+                    .values(status="failed")
+                )
+                writer_commit_started.set()
+                await asyncio.sleep(0.05)
+                await writer_db.commit()
+
+        async def _reader_after_committed_writer_with_prior_select() -> str:
+            await writer_commit_started.wait()
+            async with factory_b2() as reader_db:
+                await reader_db.execute(select(1))
+                assert reader_db.in_transaction()
+                records = await run_provenance.load_run_provenance_records(
+                    reader_db, run_id="prov-raw-b2", organization_id=ORG_A
+                )
+                await reader_db.commit()
+                assert records is not None
+                return records.run.status
+
+        _, seen_status_b2_committed = await asyncio.gather(
+            _raw_writer_first_then_commit(),
+            _reader_after_committed_writer_with_prior_select(),
+        )
+        assert seen_status_b2_committed == "failed"
+        persisted_b2_committed, _ = await _persisted_run_and_workers(
+            factory_b2, "prov-raw-b2"
+        )
+        assert persisted_b2_committed == "failed"
+    finally:
+        await engine_b2.dispose()
 
 
 async def test_run_provenance_two_session_sqlite_wal_isolation_and_writer_rollback(
