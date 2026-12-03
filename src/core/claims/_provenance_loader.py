@@ -16,6 +16,7 @@ from sqlalchemy import (
     and_,
     case,
     cast,
+    event,
     exists,
     func,
     literal,
@@ -37,12 +38,50 @@ from src.models.db.claim_support import AgentClaimSupport
 from src.models.db.evidence import AgentEvidence
 from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
 from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
+from src.models.db.session import sqlite_static_pool_lock
 from src.models.db.tool_invocation import AgentToolInvocation
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 from src.repositories.tenant_scope import normalize_organization_id
 
 _ASCII_WHITESPACE: Final[str] = " \t\n\r"
+_SQLITE_STATIC_POOL_IDLE_TIMEOUT_SECONDS: float = 5.0
 _SQLITE_CONNECTION_LOCKS: WeakKeyDictionary[Any, asyncio.Lock] = WeakKeyDictionary()
+
+
+class _StaticPoolTxWaiters:
+    """Wakes waiters when another session's SQLite StaticPool transaction ends."""
+
+    def __init__(self) -> None:
+        self._waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+
+    def notify(self, *, defer: bool = False) -> None:
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        for loop, evt in list(self._waiters):
+            if loop.is_closed():
+                self._waiters.discard((loop, evt))
+                continue
+            if not defer and running is loop:
+                evt.set()
+            else:
+                loop.call_soon_threadsafe(evt.set)
+
+    def register(self) -> tuple[asyncio.AbstractEventLoop, asyncio.Event]:
+        entry = (asyncio.get_running_loop(), asyncio.Event())
+        self._waiters.add(entry)
+        return entry
+
+    def unregister(
+        self, entry: tuple[asyncio.AbstractEventLoop, asyncio.Event]
+    ) -> None:
+        self._waiters.discard(entry)
+
+
+_STATIC_POOL_TX_WAITERS: WeakKeyDictionary[StaticPool, _StaticPoolTxWaiters] = (
+    WeakKeyDictionary()
+)
 
 
 class ProvenanceTooLargeError(ValueError):
@@ -91,6 +130,66 @@ def _lock_for_sqlite_target(target: Any) -> asyncio.Lock:
     return lock
 
 
+def _static_pool_in_transaction(pool: StaticPool) -> bool:
+    conn_rec = pool.__dict__.get("connection")
+    if conn_rec is None:
+        return False
+    driver_conn = getattr(conn_rec, "driver_connection", None)
+    return bool(getattr(driver_conn, "in_transaction", False))
+
+
+def _ensure_static_pool_tx_waiters(bind: Any, pool: StaticPool) -> _StaticPoolTxWaiters:
+    waiters = _STATIC_POOL_TX_WAITERS.get(pool)
+    if waiters is not None:
+        return waiters
+    waiters = _StaticPoolTxWaiters()
+    _STATIC_POOL_TX_WAITERS[pool] = waiters
+
+    def _on_checkin(_dbapi_conn: Any, _conn_rec: Any) -> None:
+        waiters.notify(defer=False)
+
+    def _on_reset(_dbapi_conn: Any, _conn_rec: Any, _reset_state: Any) -> None:
+        waiters.notify(defer=False)
+
+    event.listen(pool, "checkin", _on_checkin)
+    event.listen(pool, "reset", _on_reset)
+    sync_engine = getattr(bind, "engine", None)
+    if sync_engine is not None:
+
+        def _on_tx_end(_conn: Any) -> None:
+            waiters.notify(defer=True)
+
+        event.listen(sync_engine, "commit", _on_tx_end)
+        event.listen(sync_engine, "rollback", _on_tx_end)
+    return waiters
+
+
+async def _wait_for_static_pool_idle(bind: Any, pool: StaticPool) -> None:
+    waiters = _ensure_static_pool_tx_waiters(bind, pool)
+    deadline = (
+        asyncio.get_running_loop().time() + _SQLITE_STATIC_POOL_IDLE_TIMEOUT_SECONDS
+    )
+    while _static_pool_in_transaction(pool):
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise RuntimeError(
+                "Cannot start an isolated SQLite provenance read snapshot while "
+                "another session holds an open transaction on the shared StaticPool connection"
+            )
+        entry = waiters.register()
+        try:
+            if not _static_pool_in_transaction(pool):
+                return
+            await asyncio.wait_for(entry[1].wait(), timeout=remaining)
+        except TimeoutError as exc:
+            raise RuntimeError(
+                "Cannot start an isolated SQLite provenance read snapshot while "
+                "another session holds an open transaction on the shared StaticPool connection"
+            ) from exc
+        finally:
+            waiters.unregister(entry)
+
+
 async def _begin_sqlite_deferred_snapshot(conn: Any, driver_conn: Any) -> bool:
     if getattr(driver_conn, "in_transaction", False):
         return False
@@ -103,10 +202,13 @@ async def _begin_sqlite_deferred_snapshot(conn: Any, driver_conn: Any) -> bool:
 async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
     """Pin one SQLite read snapshot across the full provenance load scope.
 
-    Sessions backed by a shared StaticPool connection serialize before checkout
-    and close the read transaction before releasing the lock so session teardown
-    cannot reset a sibling export's snapshot. File-backed pooled connections
-    stay independent and concurrent.
+    Sessions backed by a shared StaticPool connection coordinate via the shared
+    per-pool lock (also held across request checkout and teardown in
+    ``get_session``), wait before checkout if an external session still holds an
+    open transaction on the shared driver connection, and close the read
+    transaction before releasing the lock so request teardown cannot commit
+    another session's pending writes. File-backed pooled connections stay
+    independent and concurrent.
     """
     bind = session.get_bind()
     if bind is None or bind.dialect.name != "sqlite":
@@ -116,7 +218,9 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
     pool = getattr(getattr(bind, "engine", None), "pool", None)
     had_session_tx = session.in_transaction()
     if isinstance(pool, StaticPool):
-        async with _lock_for_sqlite_target(pool):
+        async with sqlite_static_pool_lock(pool):
+            if not had_session_tx and _static_pool_in_transaction(pool):
+                await _wait_for_static_pool_idle(bind, pool)
             conn = await session.connection()
             raw = await conn.get_raw_connection()
             driver_conn = getattr(raw, "driver_connection", None)

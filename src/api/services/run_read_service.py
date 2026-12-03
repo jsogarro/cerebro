@@ -12,10 +12,11 @@ import binascii
 import hashlib
 import json
 import os
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any, Final, Generic, TypeVar
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -68,12 +69,40 @@ _PROVENANCE_SECRET_URL_NAMES: Final[tuple[str, ...]] = (
     "EVAL_RUN_DATABASE_URL",
     "REDIS_URL",
 )
+_URL_PASSWORD_QUERY_KEYS: Final[frozenset[str]] = frozenset(
+    {"password", "passwd", "pwd", "sslpassword"}
+)
+_URL_QUERY_DELIM_RE: Final[re.Pattern[str]] = re.compile(r"[&;]")
 
 
 def _add_secret_candidate(values: set[str], raw: str) -> None:
     cleaned = raw.strip()
     if len(cleaned) >= MIN_REDACTABLE_SECRET_LENGTH:
         values.add(cleaned)
+
+
+def _add_url_password_candidates(values: set[str], raw_url: str) -> None:
+    cleaned_url = raw_url.strip()
+    if "://" not in cleaned_url:
+        return
+    try:
+        parsed = urlsplit(cleaned_url)
+    except ValueError:
+        return
+    if parsed.password:
+        _add_secret_candidate(values, parsed.password)
+        _add_secret_candidate(values, unquote(parsed.password))
+    if parsed.query:
+        for item in _URL_QUERY_DELIM_RE.split(parsed.query):
+            if "=" not in item:
+                continue
+            raw_key, raw_value = item.split("=", 1)
+            if not raw_value:
+                continue
+            if unquote_plus(raw_key).strip().lower() in _URL_PASSWORD_QUERY_KEYS:
+                _add_secret_candidate(values, raw_value)
+                _add_secret_candidate(values, unquote(raw_value))
+                _add_secret_candidate(values, unquote_plus(raw_value))
 
 
 def _configured_secret_values() -> frozenset[str]:
@@ -87,15 +116,8 @@ def _configured_secret_values() -> frozenset[str]:
                 _add_secret_candidate(values, part)
     for url_name in _PROVENANCE_SECRET_URL_NAMES:
         for raw_url in (getattr(settings, url_name, None), os.getenv(url_name)):
-            if not isinstance(raw_url, str) or "://" not in raw_url:
-                continue
-            try:
-                password = urlsplit(raw_url).password
-            except ValueError:
-                continue
-            if password:
-                _add_secret_candidate(values, password)
-                _add_secret_candidate(values, unquote(password))
+            if isinstance(raw_url, str):
+                _add_url_password_candidates(values, raw_url)
     return frozenset(values)
 
 

@@ -2615,3 +2615,54 @@ def test_build_run_provenance_normalizes_malformed_json_edge_arrays_like_sql() -
     with pytest.raises(ProvenanceTooLargeError) as exc_info:
         build_run_provenance(records, max_edges=23)
     assert exc_info.value.counts["edges"] == 24
+
+
+def test_configured_secret_values_extracts_url_query_and_authority_passwords(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.dialects.postgresql import asyncpg as sa_asyncpg
+    from sqlalchemy.engine.url import make_url
+
+    from src.api.services.run_read_service import _configured_secret_values
+    from src.core.config import settings
+
+    db_url = (
+        "postgresql+asyncpg://research@localhost:5432/research_db"
+        "?ssl=require&password=Query%2BDb+Pass_111"
+    )
+    # Prove SQLAlchemy's asyncpg dialect accepts and uses the query password.
+    _, connect_kwargs = sa_asyncpg.dialect().create_connect_args(make_url(db_url))
+    assert connect_kwargs["password"] == "Query+Db Pass_111"
+
+    monkeypatch.setattr(settings, "DATABASE_URL", db_url)
+    monkeypatch.setenv(
+        "MAINTENANCE_DATABASE_URL",
+        "postgresql+asyncpg://maint:Auth%20Pass_222@localhost:5432/research_db"
+        "?password=Maint%2BPass_333",
+    )
+    monkeypatch.setenv(
+        "EVAL_RUN_DATABASE_URL",
+        "postgresql+asyncpg://eval@localhost:5432/eval_db?foo=1;PASSWORD=Eval%20Pass_444",
+    )
+    monkeypatch.setattr(
+        settings,
+        "REDIS_URL",
+        "redis://localhost:6379/0?password=Redis_Query_555&passwd=short7",
+    )
+    monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://[::1/bad")
+
+    secrets = _configured_secret_values()
+    for expected in (
+        "Query%2BDb+Pass_111",
+        "Query+Db+Pass_111",
+        "Query+Db Pass_111",
+        "Auth%20Pass_222",
+        "Auth Pass_222",
+        "Maint%2BPass_333",
+        "Maint+Pass_333",
+        "Eval%20Pass_444",
+        "Eval Pass_444",
+        "Redis_Query_555",
+    ):
+        assert expected in secrets, f"Missing password variant: {expected}"
+    assert "short7" not in secrets

@@ -4600,3 +4600,386 @@ async def test_run_provenance_concurrent_exports_on_shared_sqlite_static_pool(
         assert len(seen_driver_conns) == 2
     finally:
         await wal_engine.dispose()
+
+
+async def test_run_provenance_redacts_database_url_query_password_in_ordinary_source_path(
+    seeded, monkeypatch
+) -> None:
+    from sqlalchemy.dialects.postgresql import asyncpg as sa_asyncpg
+    from sqlalchemy.engine.url import make_url
+
+    from src.core.config import settings
+
+    db_url = (
+        "postgresql+asyncpg://research@localhost:5432/research_db"
+        "?password=DbQuery%2BPass+8842"
+    )
+    _, connect_kwargs = sa_asyncpg.dialect().create_connect_args(make_url(db_url))
+    assert connect_kwargs["password"] == "DbQuery+Pass 8842"
+
+    monkeypatch.setattr(settings, "DATABASE_URL", db_url)
+    monkeypatch.setenv(
+        "MAINTENANCE_DATABASE_URL",
+        "postgresql+asyncpg://maint@localhost:5432/research_db?password=EnvQuerySecret_9917",
+    )
+
+    client, factory = seeded
+    org_id = uuid.UUID(ORG_A)
+    async with factory() as db:
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-db-qpw",
+            external_uri="https://papers.example.org/archive/DbQuery+Pass%208842/summary",
+        )
+        db.add_all(
+            [
+                AgentEvidence(
+                    evidence_id="prov-db-qpw-ev-raw",
+                    run_id="prov-db-qpw",
+                    task_id="prov-db-qpw-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri="https://papers.example.org/archive/DbQuery%2BPass+8842/raw",
+                    snapshot_artifact_id="prov-db-qpw-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:0-10",
+                    locator_scheme="bytes",
+                    locator_start=0,
+                    locator_end=10,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=30),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-db-qpw-ev-env",
+                    run_id="prov-db-qpw",
+                    task_id="prov-db-qpw-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri="https://papers.example.org/archive/EnvQuerySecret_9917/report.pdf",
+                    snapshot_artifact_id="prov-db-qpw-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:11-20",
+                    locator_scheme="bytes",
+                    locator_start=11,
+                    locator_end=20,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=31),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-db-qpw-ev-decoded-plain",
+                    run_id="prov-db-qpw",
+                    task_id="prov-db-qpw-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri="https://papers.example.org/archive/DbQuery+Pass+8842/plain",
+                    snapshot_artifact_id="prov-db-qpw-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:21-30",
+                    locator_scheme="bytes",
+                    locator_start=21,
+                    locator_end=30,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=32),
+                ),
+            ]
+        )
+        await db.commit()
+
+    resp = await client.get("/api/v1/runs/prov-db-qpw/provenance", headers=_as(ORG_A))
+    assert resp.status_code == 200, resp.text
+    body = resp.text
+    for forbidden in (
+        "DbQuery%2BPass+8842",
+        "DbQuery+Pass+8842",
+        "DbQuery+Pass 8842",
+        "DbQuery+Pass%208842",
+        "EnvQuerySecret_9917",
+    ):
+        assert forbidden not in body, f"Leaked database query password: {forbidden}"
+
+    doc = resp.json()
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert ev_by_id["prov-db-qpw-ev-env"]["cerebro:source_uri"] == (
+        "https://papers.example.org/archive/[REDACTED]/report.pdf"
+    )
+    assert ev_by_id["prov-db-qpw-ev-raw"]["cerebro:source_uri"] == (
+        "https://papers.example.org/archive/[REDACTED]/raw"
+    )
+    assert ev_by_id["prov-db-qpw-ev-decoded-plain"]["cerebro:source_uri"] == (
+        "https://papers.example.org/archive/[REDACTED]/plain"
+    )
+    # Partially percent-encoded form of the asyncpg decoded password fails closed.
+    assert "cerebro:source_uri" not in ev_by_id["prov-db-qpw-ev-1"]
+
+
+async def _create_provenance_sqlite_factory(
+    url: str, *, wal: bool = False, **engine_kwargs: Any
+) -> tuple[Any, async_sessionmaker[AsyncSession]]:
+    from sqlalchemy import text
+
+    engine = create_async_engine(url, **engine_kwargs)
+    async with engine.begin() as conn:
+        if wal:
+            await conn.execute(text("PRAGMA journal_mode=WAL"))
+        for model in (
+            AgentRun,
+            AgentRunTask,
+            AgentTaskAttempt,
+            AgentRunConfigSnapshot,
+            AgentToolInvocation,
+            AgentArtifact,
+            AgentEvidence,
+            AgentClaimSupport,
+        ):
+            await conn.run_sync(model.__table__.create)
+    return engine, async_sessionmaker(engine, expire_on_commit=False)
+
+
+async def test_run_provenance_two_session_static_pool_isolation_and_writer_rollback(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    import pytest
+    from sqlalchemy import select, update
+
+    from src.api.main import app
+    from src.core.claims import _provenance_loader, run_provenance
+    from src.models.db import session as db_session_mod
+    from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+
+    engine, factory = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    async with factory() as seed_db:
+        await _seed_provenance_run(seed_db, ORG_A, "prov-iso-1")
+
+    monkeypatch.setattr(db_session_mod, "_async_session_factory", factory)
+    app.dependency_overrides[get_jwt_service] = _JWT
+    app.dependency_overrides.pop(get_session, None)
+
+    async def _persisted_status() -> str:
+        async with factory() as verify_db:
+            return str(
+                (
+                    await verify_db.execute(
+                        select(AgentRun.status).where(AgentRun.run_id == "prov-iso-1")
+                    )
+                ).scalar_one()
+            )
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://t"
+        ) as client:
+            # Warm ASGI app/middleware once so concurrent requests overlap deterministically.
+            warm = await client.get(
+                "/api/v1/runs/prov-iso-1/provenance", headers=_as(ORG_A)
+            )
+            assert warm.status_code == 200, warm.text
+
+            # 1. Two concurrent sessions via real get_session() (with teardown commit):
+            # writer opens an uncommitted update and rolls back; export must see the
+            # committed version and must not commit the writer's pending update.
+            writer_updated = asyncio.Event()
+            export_dispatched = asyncio.Event()
+
+            async def _get_session_writer_then_rollback() -> None:
+                gen = db_session_mod.get_session()
+                writer_db = await gen.__anext__()
+                try:
+                    await writer_db.execute(
+                        update(AgentRun)
+                        .where(AgentRun.run_id == "prov-iso-1")
+                        .values(status="failed")
+                    )
+                    writer_updated.set()
+                    await export_dispatched.wait()
+                    await asyncio.sleep(0.05)
+                    await gen.athrow(RuntimeError("abort writer"))
+                except RuntimeError as exc:
+                    assert str(exc) == "abort writer"
+                finally:
+                    await gen.aclose()
+
+            async def _http_export() -> httpx.Response:
+                await writer_updated.wait()
+                export_dispatched.set()
+                return await client.get(
+                    "/api/v1/runs/prov-iso-1/provenance", headers=_as(ORG_A)
+                )
+
+            _, resp = await asyncio.gather(
+                _get_session_writer_then_rollback(), _http_export()
+            )
+            assert resp.status_code == 200, resp.text
+            run_activities = [
+                attrs
+                for attrs in resp.json()["activity"].values()
+                if attrs.get("cerebro:run_id") == "prov-iso-1"
+                and attrs.get("prov:type") == {"$": "cerebro:Run", "type": "xsd:QName"}
+            ]
+            assert len(run_activities) == 1
+            assert run_activities[0]["cerebro:status"] == "succeeded"
+            assert await _persisted_status() == "succeeded"
+
+            # 1b. Reverse order via real get_session(): export pauses mid-read while
+            # a get_session() writer arrives; writer must wait until export finishes
+            # teardown rather than writing into the export's open transaction.
+            original_get_run = RunLifecycleRepository.get_run
+            export_in_flight = asyncio.Event()
+            events: list[str] = []
+
+            async def _paused_get_run(
+                self: RunLifecycleRepository, run_id: str, **kwargs: Any
+            ) -> Any:
+                run = await original_get_run(self, run_id, **kwargs)
+                events.append("export_mid_read")
+                export_in_flight.set()
+                await asyncio.sleep(0.05)
+                events.append("export_resumed")
+                return run
+
+            monkeypatch.setattr(RunLifecycleRepository, "get_run", _paused_get_run)
+
+            async def _delayed_writer() -> None:
+                await export_in_flight.wait()
+                gen = db_session_mod.get_session()
+                writer_db = await gen.__anext__()
+                try:
+                    events.append("writer_entered")
+                    await writer_db.execute(
+                        update(AgentRun)
+                        .where(AgentRun.run_id == "prov-iso-1")
+                        .values(status="failed")
+                    )
+                    await gen.athrow(RuntimeError("abort delayed writer"))
+                except RuntimeError as exc:
+                    assert str(exc) == "abort delayed writer"
+                finally:
+                    await gen.aclose()
+
+            resp_rev, _ = await asyncio.gather(
+                client.get("/api/v1/runs/prov-iso-1/provenance", headers=_as(ORG_A)),
+                _delayed_writer(),
+            )
+            monkeypatch.setattr(RunLifecycleRepository, "get_run", original_get_run)
+            assert resp_rev.status_code == 200, resp_rev.text
+            assert events == ["export_mid_read", "export_resumed", "writer_entered"]
+            assert await _persisted_status() == "succeeded"
+
+            # 2. Raw factory() writer (outside get_session()) + concurrent export
+            # followed by request-teardown commit on the same StaticPool.
+            raw_writer_open = asyncio.Event()
+
+            async def _raw_writer_then_rollback() -> None:
+                async with factory() as writer_db:
+                    await writer_db.execute(
+                        update(AgentRun)
+                        .where(AgentRun.run_id == "prov-iso-1")
+                        .values(status="failed")
+                    )
+                    raw_writer_open.set()
+                    await asyncio.sleep(0.05)
+                    await writer_db.rollback()
+
+            async def _export_with_teardown_commit() -> str:
+                await raw_writer_open.wait()
+                async with factory() as export_db:
+                    records = await run_provenance.load_run_provenance_records(
+                        export_db, run_id="prov-iso-1", organization_id=ORG_A
+                    )
+                    assert not export_db.in_transaction()
+                    await export_db.commit()
+                    assert records is not None
+                    return records.run.status
+
+            _, exported_status = await asyncio.gather(
+                _raw_writer_then_rollback(), _export_with_teardown_commit()
+            )
+            assert exported_status == "succeeded"
+            assert await _persisted_status() == "succeeded"
+
+            # 3. Same-task nested two-session conflict on StaticPool fails closed
+            # without reading uncommitted state or committing the writer's transaction.
+            monkeypatch.setattr(
+                _provenance_loader, "_SQLITE_STATIC_POOL_IDLE_TIMEOUT_SECONDS", 0.05
+            )
+            async with factory() as writer_db:
+                await writer_db.execute(
+                    update(AgentRun)
+                    .where(AgentRun.run_id == "prov-iso-1")
+                    .values(status="failed")
+                )
+                async with factory() as export_db:
+                    with pytest.raises(RuntimeError, match="StaticPool"):
+                        await run_provenance.load_run_provenance_records(
+                            export_db, run_id="prov-iso-1", organization_id=ORG_A
+                        )
+                    assert not export_db.in_transaction()
+                    await export_db.commit()
+                pending = (
+                    await writer_db.execute(
+                        select(AgentRun.status).where(AgentRun.run_id == "prov-iso-1")
+                    )
+                ).scalar_one()
+                assert pending == "failed"
+                await writer_db.rollback()
+
+            assert await _persisted_status() == "succeeded"
+    finally:
+        app.dependency_overrides.pop(get_jwt_service, None)
+        await engine.dispose()
+
+
+async def test_run_provenance_two_session_sqlite_wal_isolation_and_writer_rollback(
+    tmp_path,
+) -> None:
+    from sqlalchemy import select, update
+    from sqlalchemy.pool import NullPool
+
+    from src.core.claims import run_provenance
+
+    wal_path = tmp_path / "provenance_two_session_wal.db"
+    wal_engine, wal_factory = await _create_provenance_sqlite_factory(
+        f"sqlite+aiosqlite:///{wal_path}", wal=True, poolclass=NullPool
+    )
+    try:
+        async with wal_factory() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-wal-iso")
+
+        async with wal_factory() as writer_db:
+            await writer_db.execute(
+                update(AgentRun)
+                .where(AgentRun.run_id == "prov-wal-iso")
+                .values(status="failed")
+            )
+            async with wal_factory() as export_db:
+                records = await run_provenance.load_run_provenance_records(
+                    export_db, run_id="prov-wal-iso", organization_id=ORG_A
+                )
+                await export_db.commit()
+                assert records is not None
+                assert records.run.status == "succeeded"
+            await writer_db.rollback()
+
+        async with wal_factory() as verify_db:
+            wal_status = (
+                await verify_db.execute(
+                    select(AgentRun.status).where(AgentRun.run_id == "prov-wal-iso")
+                )
+            ).scalar_one()
+            assert wal_status == "succeeded"
+    finally:
+        await wal_engine.dispose()

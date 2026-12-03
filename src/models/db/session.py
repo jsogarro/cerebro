@@ -4,20 +4,23 @@ Database session management.
 Provides utilities for managing database connections and sessions.
 """
 
+import asyncio
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from fastapi import Depends
 from sqlalchemy import event, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
+from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool, StaticPool
 from structlog import get_logger
 
 from src.core.config import settings
@@ -28,6 +31,92 @@ _engine: AsyncEngine | None = None
 _async_session_factory: async_sessionmaker[AsyncSession] | None = None
 _maintenance_engine: AsyncEngine | None = None
 _maintenance_session_factory: async_sessionmaker[AsyncSession] | None = None
+
+
+class _ReentrantAsyncLock:
+    """Async lock reentrant within the same asyncio task."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._owner: asyncio.Task[Any] | None = None
+        self._depth = 0
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[None]:
+        task = asyncio.current_task()
+        if task is not None and self._owner is task:
+            self._depth += 1
+            try:
+                yield
+            finally:
+                self._depth -= 1
+            return
+        await self._lock.acquire()
+        self._owner = task
+        self._depth = 1
+        try:
+            yield
+        finally:
+            self._depth = 0
+            self._owner = None
+            self._lock.release()
+
+
+_SQLITE_STATIC_POOL_LOCKS: WeakKeyDictionary[StaticPool, _ReentrantAsyncLock] = (
+    WeakKeyDictionary()
+)
+
+
+def _resolve_bind(target: Any) -> Any:
+    if hasattr(target, "kw") and isinstance(target.kw, dict):
+        return target.kw.get("bind")
+    if hasattr(target, "get_bind"):
+        try:
+            return target.get_bind()
+        except SQLAlchemyError:
+            return None
+    return target
+
+
+def _extract_sqlite_static_pool(target: Any) -> StaticPool | None:
+    if isinstance(target, StaticPool):
+        dialect = getattr(target, "_dialect", None)
+        return (
+            target
+            if dialect is None or getattr(dialect, "name", None) == "sqlite"
+            else None
+        )
+    bind = _resolve_bind(target)
+    sync_engine = getattr(bind, "sync_engine", None)
+    if sync_engine is None and bind is not None:
+        engine = getattr(bind, "engine", None)
+        sync_engine = getattr(engine, "sync_engine", None) or engine
+    dialect = getattr(sync_engine, "dialect", None)
+    pool = getattr(sync_engine, "pool", None)
+    if getattr(dialect, "name", None) == "sqlite" and isinstance(pool, StaticPool):
+        return pool
+    return None
+
+
+@asynccontextmanager
+async def sqlite_static_pool_lock(target: Any) -> AsyncIterator[None]:
+    """Serialize sessions sharing one SQLite StaticPool from checkout through teardown.
+
+    SQLite StaticPool shares a single DBAPI connection across every session, so
+    uncoordinated sessions can read each other's uncommitted writes or commit
+    another session's transaction during teardown. No-op for PostgreSQL and
+    independent-connection SQLite pools (including file-backed WAL).
+    """
+    pool = _extract_sqlite_static_pool(target)
+    if pool is None:
+        yield
+        return
+    lock = _SQLITE_STATIC_POOL_LOCKS.get(pool)
+    if lock is None:
+        lock = _ReentrantAsyncLock()
+        _SQLITE_STATIC_POOL_LOCKS[pool] = lock
+    async with lock.acquire():
+        yield
 
 
 def get_database_url() -> str:
@@ -228,7 +317,7 @@ async def tenant_session(
     nothing into its next borrower. ``None`` sets nothing: the row policies then
     admit no rows, which is the fail-closed answer for a missing tenant.
     """
-    async with factory() as session:
+    async with sqlite_static_pool_lock(factory), factory() as session:
         if organization_id is not None:
             scope_to_organization(session, organization_id)
         yield session
@@ -261,7 +350,7 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
     """
     session_factory = get_session_factory()
 
-    async with session_factory() as session:
+    async with sqlite_static_pool_lock(session_factory), session_factory() as session:
         try:
             yield session
             await session.commit()
@@ -286,5 +375,6 @@ __all__ = [
     "get_session_factory",
     "init_db",
     "scope_to_organization",
+    "sqlite_static_pool_lock",
     "tenant_session",
 ]
