@@ -3453,3 +3453,128 @@ async def test_run_provenance_sql_precount_short_circuits_and_handles_whitespace
     )
     assert exact_edge.status_code == 200, exact_edge.text
     assert len(exact_edge.json()["wasDerivedFrom"]) == 1
+
+
+async def test_run_provenance_api_sanitizes_swift_semicolon_fragment_matrix_bearer_and_doi_secrets(
+    seeded, monkeypatch
+) -> None:
+    from urllib.parse import quote
+
+    from src.core.config import settings
+
+    mixed_secret = "Cerebro_MixedCase_Sentinel_Value"
+    monkeypatch.setattr(settings, "OPENALEX_API_KEY", mixed_secret)
+
+    client, factory = seeded
+    bearer_tok = "eyJhbGciOiJIUzI1NiJ9.api_bearer_payload_99.sig_part"
+    nonconv = "https://s3.example.org/obj?temp_url_sig=API_NONCONV_SIG"
+    for _ in range(4):
+        nonconv = quote(nonconv, safe="")
+
+    async with factory() as db:
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-uri-hardening",
+            external_uri=(
+                "https://swift.example.org/v1/acc/c/obj"
+                "?temp_url_sig=API_SWIFT_SIG_111;access_token=API_SEMI_TOK_222"
+                "#/cb?cookie=API_FRAG_COOKIE_333"
+            ),
+        )
+        org_id = uuid.UUID(ORG_A)
+        db.add(
+            AgentArtifact(
+                artifact_id="prov-uri-hardening-snap-doi",
+                run_id="prov-uri-hardening",
+                task_id="prov-uri-hardening-task",
+                organization_id=org_id,
+                kind="source_snapshot",
+                media_type="text/plain",
+                storage_uri="file:///tmp/snap-doi-mixed",
+                content_sha256="66" * 32,
+                status="final",
+                trust="external_untrusted",
+                producer="fetcher",
+                producer_kind="system",
+                metadata_={"doi": f"10.1000/{mixed_secret}"},
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+        db.add_all(
+            [
+                AgentEvidence(
+                    evidence_id="prov-uri-hardening-ev-doi",
+                    run_id="prov-uri-hardening",
+                    task_id="prov-uri-hardening-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri=f"doi:10.1000/{mixed_secret}",
+                    snapshot_artifact_id="prov-uri-hardening-snap-doi",
+                    content_sha256="66" * 32,
+                    locator="bytes:0-10",
+                    locator_scheme="bytes",
+                    locator_start=0,
+                    locator_end=10,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=20),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-uri-hardening-ev-matrix",
+                    run_id="prov-uri-hardening",
+                    task_id="prov-uri-hardening-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri=f"https://app.example.org/api;jsessionid=API_MATRIX_444/doc?h=Bearer%20{bearer_tok}",
+                    snapshot_artifact_id="prov-uri-hardening-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:0-10",
+                    locator_scheme="bytes",
+                    locator_start=0,
+                    locator_end=10,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=21),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-uri-hardening-ev-nonconv",
+                    run_id="prov-uri-hardening",
+                    task_id="prov-uri-hardening-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri=f"https://app.example.org/r?next={nonconv}",
+                    snapshot_artifact_id="prov-uri-hardening-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:11-20",
+                    locator_scheme="bytes",
+                    locator_start=11,
+                    locator_end=20,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=22),
+                ),
+            ]
+        )
+        await db.commit()
+
+    resp = await client.get(
+        "/api/v1/runs/prov-uri-hardening/provenance", headers=_as(ORG_A)
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.text
+    for forbidden in (
+        "API_SWIFT_SIG_111",
+        "API_SEMI_TOK_222",
+        "API_FRAG_COOKIE_333",
+        "API_MATRIX_444",
+        "API_NONCONV_SIG",
+        bearer_tok,
+        mixed_secret,
+        mixed_secret.lower(),
+    ):
+        assert forbidden not in body, f"Leaked: {forbidden}"

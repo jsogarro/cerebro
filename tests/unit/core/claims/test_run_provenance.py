@@ -1493,3 +1493,381 @@ async def test_run_read_service_provenance_postgres_repeatable_read_order(
         f"execute:{{'organization_id': '{ORG_A}'}}",
         "load",
     ]
+
+
+def test_build_run_provenance_redacts_swift_temp_url_sig_direct_and_nested() -> None:
+    base = _make_fixture_records()
+    cases = [
+        (
+            "ev-swift-direct",
+            "https://swift.example.org/v1/AUTH_acc/c/obj?temp_url_sig=SWIFT_DIRECT_SIG_111&temp_url_expires=1900000000",
+        ),
+        (
+            "ev-swift-nested",
+            "https://proxy.example.org/r?ref=7&next=https%3A%2F%2Fswift.example.org%2Fv1%2FAUTH_acc%2Fc%2Fobj%3Ftemp_url_sig%3DSWIFT_NESTED_SIG_222%26temp_url_expires%3D1900000000",
+        ),
+    ]
+    extra_ev = [
+        AgentEvidence(
+            evidence_id=ev_id,
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri=uri,
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        )
+        for ev_id, uri in cases
+    ]
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=(*base.evidence, *extra_ev),
+        claim_supports=base.claim_supports,
+    )
+    doc = build_run_provenance(records)
+    serialized = json.dumps(doc)
+    assert "SWIFT_DIRECT_SIG_111" not in serialized
+    assert "SWIFT_NESTED_SIG_222" not in serialized
+
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert (
+        "temp_url_expires=1900000000"
+        in ev_by_id["ev-swift-direct"]["cerebro:source_uri"]
+    )
+    assert "ref=7" in ev_by_id["ev-swift-nested"]["cerebro:source_uri"]
+
+
+def test_build_run_provenance_doi_secret_case_and_semicolon_query_credentials() -> None:
+    mixed_secret = "MiXeD_CaSe_SeCrEt_98765"
+    base = _make_fixture_records()
+    snap_mixed_doi = AgentArtifact(
+        artifact_id="snap-mixed-doi",
+        run_id="run-1",
+        task_id="task-1",
+        organization_id=ORG_A,
+        kind="source_snapshot",
+        media_type="text/plain",
+        storage_uri="file:///tmp/snap-mixed-doi",
+        content_sha256=DIGEST_A,
+        status="final",
+        trust="external_untrusted",
+        producer="fetcher",
+        producer_kind="system",
+        metadata_={"doi": f"https://doi.org/10.1000/{mixed_secret}"},
+        created_at=T0,
+        updated_at=T0,
+    )
+    snap_lower_doi = AgentArtifact(
+        artifact_id="snap-lower-doi",
+        run_id="run-1",
+        task_id="task-1",
+        organization_id=ORG_A,
+        kind="source_snapshot",
+        media_type="text/plain",
+        storage_uri="file:///tmp/snap-lower-doi",
+        content_sha256=DIGEST_B,
+        status="final",
+        trust="external_untrusted",
+        producer="fetcher",
+        producer_kind="system",
+        metadata_={"bibliography": {"doi": f"10.1000/{mixed_secret.lower()}"}},
+        created_at=T0,
+        updated_at=T0,
+    )
+    cases = [
+        ("ev-doi-mixed", f"doi:10.1000/{mixed_secret}", "snap-mixed-doi"),
+        ("ev-doi-lower", f"doi:10.1000/{mixed_secret.lower()}", "snap-lower-doi"),
+        (
+            "ev-doi-semicolon-cred",
+            "doi:10.1000/paper;access_token=DOI_SEMI_TOK_111",
+            "snap-2",
+        ),
+        (
+            "ev-semi-query",
+            "https://papers.example.org/p?ref=1;access_token=SEMI_ACCESS_222;temp_url_sig=SEMI_SIG_333",
+            "snap-2",
+        ),
+        (
+            "ev-semi-frag",
+            "https://papers.example.org/p#ref=1;api_key=SEMI_FRAG_KEY_444",
+            "snap-2",
+        ),
+    ]
+    extra_ev = [
+        AgentEvidence(
+            evidence_id=ev_id,
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri=uri,
+            snapshot_artifact_id=snap_id,
+            content_sha256=DIGEST_A,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        )
+        for ev_id, uri, snap_id in cases
+    ]
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=(*base.artifacts, snap_mixed_doi, snap_lower_doi),
+        evidence=(*base.evidence, *extra_ev),
+        claim_supports=base.claim_supports,
+    )
+    doc = build_run_provenance(records, known_secret_values=frozenset({mixed_secret}))
+    serialized = json.dumps(doc)
+    for forbidden in (
+        mixed_secret,
+        mixed_secret.lower(),
+        "DOI_SEMI_TOK_111",
+        "SEMI_ACCESS_222",
+        "SEMI_SIG_333",
+        "SEMI_FRAG_KEY_444",
+    ):
+        assert forbidden not in serialized, f"Leaked: {forbidden}"
+
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert "cerebro:doi" not in ev_by_id["ev-doi-mixed"]
+    assert "cerebro:source_uri" not in ev_by_id["ev-doi-mixed"]
+    assert "cerebro:doi" not in ev_by_id["ev-doi-lower"]
+    assert "cerebro:source_uri" not in ev_by_id["ev-doi-lower"]
+    assert "ref=1" in ev_by_id["ev-semi-query"]["cerebro:source_uri"]
+
+
+def test_build_run_provenance_uri_bypass_cluster_and_fail_closed_decoding() -> None:
+    from urllib.parse import quote
+
+    base = _make_fixture_records()
+    bearer_tok = "eyJhbGciOiJIUzI1NiJ9.payload_token_123456.signature_part"
+
+    # 2-hop chained signed URL (a -> b -> s3)
+    inner_signed = "https://s3.example.org/obj?X-Amz-Signature=CHAINED_AMZ_SIG_111"
+    mid_redirect = f"https://b.example.org/r?next={quote(inner_signed, safe='')}"
+    chained_uri = f"https://a.example.org/r?ref=1&next={quote(mid_redirect, safe='')}"
+
+    # 3-layer encoded nested signed URL (converges in 3 rounds)
+    triple_nested = "https://swift.example.org/obj?temp_url_sig=TRIPLE_SWIFT_SIG_222"
+    for _ in range(3):
+        triple_nested = quote(triple_nested, safe="")
+    triple_uri = f"https://a.example.org/r?ref=2&next={triple_nested}"
+
+    # 4-layer encoded URI (non-converging -> must fail closed even with no known secrets)
+    quad_nested = "https://s3.example.org/obj?temp_url_sig=QUAD_NONCONV_SIG_333"
+    for _ in range(4):
+        quad_nested = quote(quad_nested, safe="")
+    nonconv_uri = f"https://a.example.org/r?next={quad_nested}"
+    nonconv_path_uri = f"https://a.example.org/p/{quad_nested}"
+    nonconv_doi_uri = f"doi:10.1000/{quad_nested}"
+
+    cases = [
+        (
+            "ev-frag-path-cookie",
+            "https://app.example.org/#/cb?cookie=FRAG_COOKIE_111&page=2",
+        ),
+        (
+            "ev-frag-path-sig",
+            "https://app.example.org/#/oauth/cb?sig=FRAG_SIG_222&state=ok",
+        ),
+        (
+            "ev-frag-path-enc",
+            "https://app.example.org/#/cb%3Fcookie%3DFRAG_ENC_COOKIE_333",
+        ),
+        ("ev-chained-signed", chained_uri),
+        ("ev-triple-signed", triple_uri),
+        ("ev-nonconv-query", nonconv_uri),
+        ("ev-nonconv-path", nonconv_path_uri),
+        ("ev-nonconv-doi", nonconv_doi_uri),
+        (
+            "ev-enc-kv-val",
+            "https://app.example.org/p?ref=3&params=access_token%3DENC_KV_TOK_444",
+        ),
+        (
+            "ev-enc-kv-amp",
+            "https://app.example.org/p?ref=4%26api_key%3DENC_AMP_KEY_555",
+        ),
+        (
+            "ev-enc-kv-noeq",
+            "https://app.example.org/p?access_token%3DENC_NOEQ_TOK_666",
+        ),
+        (
+            "ev-enc-kv-path",
+            "https://app.example.org/p/access_token%3DENC_PATH_TOK_777",
+        ),
+        (
+            "ev-matrix-path",
+            "https://app.example.org/api;jsessionid=MATRIX_JSESS_888;v=2/doc",
+        ),
+        (
+            "ev-matrix-enc",
+            "https://app.example.org/api%3Btoken%3DMATRIX_ENC_TOK_999/doc",
+        ),
+        (
+            "ev-bearer-pct20",
+            f"https://app.example.org/p?ref=5&h=Bearer%20{bearer_tok}",
+        ),
+        (
+            "ev-bearer-plus",
+            f"https://app.example.org/p?ref=6&h=Bearer+{bearer_tok}",
+        ),
+        (
+            "ev-bearer-dbl",
+            f"https://app.example.org/p?h=Bearer%2520{bearer_tok}",
+        ),
+        (
+            "ev-bearer-path",
+            f"https://app.example.org/Bearer%20{bearer_tok}",
+        ),
+        (
+            "ev-bearer-frag",
+            f"https://app.example.org/#Bearer%20{bearer_tok}",
+        ),
+    ]
+    extra_ev = [
+        AgentEvidence(
+            evidence_id=ev_id,
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri=uri,
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        )
+        for ev_id, uri in cases
+    ]
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=(*base.evidence, *extra_ev),
+        claim_supports=base.claim_supports,
+    )
+    # No known_secret_values: all protections must still hold and fail closed.
+    doc = build_run_provenance(records)
+    serialized = json.dumps(doc)
+
+    for forbidden in (
+        "FRAG_COOKIE_111",
+        "FRAG_SIG_222",
+        "FRAG_ENC_COOKIE_333",
+        "CHAINED_AMZ_SIG_111",
+        "TRIPLE_SWIFT_SIG_222",
+        "QUAD_NONCONV_SIG_333",
+        "ENC_KV_TOK_444",
+        "ENC_AMP_KEY_555",
+        "ENC_NOEQ_TOK_666",
+        "ENC_PATH_TOK_777",
+        "MATRIX_JSESS_888",
+        "MATRIX_ENC_TOK_999",
+        bearer_tok,
+        "payload_token_123456",
+    ):
+        assert forbidden not in serialized, f"Leaked: {forbidden}"
+
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    # Non-converging URIs fail closed (omitted completely).
+    assert "cerebro:source_uri" not in ev_by_id["ev-nonconv-query"]
+    assert "cerebro:source_uri" not in ev_by_id["ev-nonconv-path"]
+    assert "cerebro:source_uri" not in ev_by_id["ev-nonconv-doi"]
+    assert "cerebro:source_uri" not in ev_by_id["ev-frag-path-enc"]
+    assert "cerebro:source_uri" not in ev_by_id["ev-enc-kv-noeq"]
+    assert "cerebro:source_uri" not in ev_by_id["ev-enc-kv-path"]
+    assert "cerebro:source_uri" not in ev_by_id["ev-matrix-enc"]
+    assert "cerebro:source_uri" not in ev_by_id["ev-bearer-path"]
+    assert "cerebro:source_uri" not in ev_by_id["ev-bearer-frag"]
+    # Benign parts of cleanly redacted URIs survive.
+    assert "page=2" in ev_by_id["ev-frag-path-cookie"]["cerebro:source_uri"]
+    assert "v=2/doc" in ev_by_id["ev-matrix-path"]["cerebro:source_uri"]
+    assert "ref=5" in ev_by_id["ev-bearer-pct20"]["cerebro:source_uri"]
+
+
+def test_secret_matcher_equal_length_overlapping_secrets_are_hash_seed_deterministic() -> (
+    None
+):
+    import os
+    import subprocess
+    import sys
+
+    s_a = "AAAA1111BBBB"
+    s_b = "1111BBBBCCCC"
+    assert len(s_a) == len(s_b)
+
+    matcher = run_provenance._SecretMatcher.build(frozenset({s_a, s_b}))
+    assert matcher.raw_longest_first == (s_b, s_a)
+
+    script = (
+        "from src.core.claims.run_provenance import _SecretMatcher\n"
+        "m = _SecretMatcher.build(frozenset({'AAAA1111BBBB', '1111BBBBCCCC'}))\n"
+        "print(m.raw_longest_first, m.redact_text('pre-AAAA1111BBBBCCCC-post'))\n"
+    )
+    outputs = set()
+    for seed in ("1", "2", "42", "99999"):
+        env = {**os.environ, "PYTHONHASHSEED": seed, "CEREBRO_DISABLE_DOTENV": "1"}
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        )
+        outputs.add(proc.stdout.strip())
+    assert len(outputs) == 1
+    assert "pre-AAAA[REDACTED]-post" in next(iter(outputs))
+
+
+def test_build_run_provenance_rejects_too_short_known_secrets() -> None:
+    records = _make_fixture_records()
+    for bad in (frozenset({""}), frozenset({"a"}), frozenset({"1234567"})):
+        with pytest.raises(ValueError, match="too short"):
+            build_run_provenance(records, known_secret_values=bad)
+
+    # Exactly 8 characters (MIN_REDACTABLE_SECRET_LENGTH) is accepted.
+    doc = build_run_provenance(records, known_secret_values=frozenset({"12345678"}))
+    assert "prefix" in doc

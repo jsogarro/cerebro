@@ -10,12 +10,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final
 from urllib.parse import (
-    parse_qsl,
     quote,
     quote_plus,
     unquote,
     unquote_plus,
-    urlencode,
     urlsplit,
     urlunsplit,
 )
@@ -33,7 +31,12 @@ from src.core.claims._provenance_loader import (
     load_run_provenance_records_with_limit,
 )
 from src.core.claims.materiality import DELIVERABLE_ARTIFACT_KINDS
-from src.core.contracts.redaction import REDACTION_MARKER, is_credential_key, redact
+from src.core.contracts.redaction import (
+    MIN_REDACTABLE_SECRET_LENGTH,
+    REDACTION_MARKER,
+    is_credential_key,
+    redact,
+)
 from src.models.db.artifact import AgentArtifact
 from src.models.db.claim_support import AgentClaimSupport
 from src.models.db.evidence import AgentEvidence
@@ -69,28 +72,45 @@ PROV_JSON_TOP_LEVEL_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 _EPOCH: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
-_AUTHORITY_DELIMITERS: Final[str] = "/?#& \t\r\n"
+_AUTHORITY_DELIMITERS: Final[str] = "/?#&; \t\r\n"
 _MAX_PERCENT_DECODE_ROUNDS: Final[int] = 3
 _ASCII_WHITESPACE: Final[str] = " \t\n\r"
 _NESTED_USERINFO_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)(?:https?:[\\/]*|[\\/]{2,})[^\\/?#\s]*@"
 )
 _QUERY_CREDENTIAL_EXACT: Final[frozenset[str]] = frozenset(
-    {"sig", "jwt", "session", "key"}
+    {"sig", "jwt", "session", "key", "tempurlsig"}
 )
 _QUERY_CREDENTIAL_SUFFIXES: Final[tuple[str, ...]] = (
     "signature",
+    "urlsig",
     "credential",
+    "credentials",
     "securitytoken",
     "accesstoken",
     "refreshtoken",
     "idtoken",
     "apikey",
+    "accesskey",
+    "secretkey",
+    "signingkey",
+    "authkey",
     "token",
     "secret",
     "password",
+    "passwd",
+    "cookie",
+    "sessionid",
+    "sessid",
+    "auth",
+)
+_QUERY_CREDENTIAL_TAIL_TOKENS: Final[frozenset[str]] = frozenset(
+    {"sig", "jwt", "pwd", "bearer"}
 )
 _KEY_SEP_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]")
+_PARAM_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"[?&#;/]")
+_QUERY_DELIM_RE: Final[re.Pattern[str]] = re.compile(r"([&;])")
+_KEY_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"[\s,]+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,11 +118,20 @@ class _SecretMatcher:
     """Pre-sorted, pre-compiled secret matcher built once per provenance export."""
 
     raw_longest_first: tuple[str, ...]
+    lowered_secrets: tuple[str, ...]
     encoded_patterns: tuple[re.Pattern[str], ...]
 
     @classmethod
     def build(cls, secrets: frozenset[str]) -> _SecretMatcher:
-        ordered = tuple(sorted(secrets, key=len, reverse=True))
+        short = [
+            secret for secret in secrets if len(secret) < MIN_REDACTABLE_SECRET_LENGTH
+        ]
+        if short:
+            raise ValueError(
+                f"{len(short)} known secret value(s) are too short to redact by "
+                f"value; minimum is {MIN_REDACTABLE_SECRET_LENGTH} characters"
+            )
+        ordered = tuple(sorted(secrets, key=lambda secret: (-len(secret), secret)))
         encoded_seen: set[str] = set()
         patterns: list[re.Pattern[str]] = []
         for secret in ordered:
@@ -111,7 +140,11 @@ class _SecretMatcher:
                 if encoded and encoded != secret and lowered not in encoded_seen:
                     encoded_seen.add(lowered)
                     patterns.append(re.compile(re.escape(encoded), re.IGNORECASE))
-        return cls(raw_longest_first=ordered, encoded_patterns=tuple(patterns))
+        return cls(
+            raw_longest_first=ordered,
+            lowered_secrets=tuple(secret.lower() for secret in ordered),
+            encoded_patterns=tuple(patterns),
+        )
 
     def redact_text(self, value: str) -> str:
         cleaned = value
@@ -122,19 +155,26 @@ class _SecretMatcher:
         redacted = redact(cleaned, known_secret_values=frozenset())
         return redacted if isinstance(redacted, str) else cleaned
 
+    def has_known_secret(self, text: str, *, case_insensitive: bool = False) -> bool:
+        if not self.raw_longest_first:
+            return False
+        if case_insensitive:
+            lowered = text.lower()
+            return any(secret in lowered for secret in self.lowered_secrets)
+        return any(secret in text for secret in self.raw_longest_first)
+
     def redact_uri(self, uri: str) -> str | None:
         cleaned = self.redact_text(uri)
-        if not self.raw_longest_first:
-            return cleaned
         variants, converged = _decode_variants(cleaned)
         if not converged:
             return None
-        if any(
-            secret in variant
-            for variant in variants
-            for secret in self.raw_longest_first
-        ):
-            return None
+        for variant in (cleaned, *variants):
+            if (
+                self.has_known_secret(variant)
+                or _has_credential_value_pattern(variant)
+                or _text_has_unredacted_credential_param(variant)
+            ):
+                return None
         return cleaned
 
 
@@ -193,52 +233,136 @@ def _decode_variants(text: str) -> tuple[list[str], bool]:
     return results, converged
 
 
-def _is_credential_query_param(name: str) -> bool:
+def _has_credential_value_pattern(text: str) -> bool:
+    redacted = redact(text, known_secret_values=frozenset())
+    return isinstance(redacted, str) and redacted != text
+
+
+def _is_credential_key_name(name: str) -> bool:
     if is_credential_key(name):
         return True
-    normalized = _KEY_SEP_RE.sub("", name.lower())
-    return normalized in _QUERY_CREDENTIAL_EXACT or normalized.endswith(
+    lowered = name.lower()
+    normalized = _KEY_SEP_RE.sub("", lowered)
+    if normalized in _QUERY_CREDENTIAL_EXACT or normalized.endswith(
         _QUERY_CREDENTIAL_SUFFIXES
-    )
-
-
-def _value_has_nested_credential_param(value: str) -> bool:
-    if not value:
-        return False
-    variants, converged = _decode_variants(value)
-    if not converged:
+    ):
         return True
-    for candidate in (value, *variants):
-        if "=" not in candidate:
-            continue
-        for sep in ("?", "#"):
-            if sep in candidate:
-                _, _, tail = candidate.partition(sep)
-                if any(
-                    _is_credential_query_param(inner_key)
-                    for inner_key, _ in parse_qsl(tail, keep_blank_values=True)
-                ):
-                    return True
+    tokens = [tok for tok in _KEY_SEP_RE.split(lowered) if tok]
+    return bool(tokens) and tokens[-1] in _QUERY_CREDENTIAL_TAIL_TOKENS
+
+
+def _is_credential_query_param(name: str) -> bool:
+    if _is_credential_key_name(name):
+        return True
+    variants, converged = _decode_variants(name)
+    return not converged or any(_is_credential_key_name(v) for v in variants)
+
+
+def _segment_has_credential_param(segment: str) -> bool:
+    cur = segment
+    while "=" in cur:
+        key, _, val = cur.partition("=")
+        if val and val != REDACTION_MARKER:
+            stripped = key.strip()
+            parts = _KEY_SPACE_RE.split(stripped) if stripped else []
+            candidates = (stripped, parts[-1]) if len(parts) > 1 else (stripped,)
+            if any(cand and _is_credential_query_param(cand) for cand in candidates):
+                return True
+        cur = val
     return False
 
 
-def _redact_query_params(raw: str) -> str:
-    if not raw or "=" not in raw:
+def _text_has_unredacted_credential_param(text: str) -> bool:
+    if "=" not in text:
+        return False
+    return any(
+        _segment_has_credential_param(seg)
+        for seg in _PARAM_SPLIT_RE.split(text)
+        if "=" in seg
+    )
+
+
+def _value_needs_redaction(raw_val: str) -> bool | None:
+    if not raw_val:
+        return False
+    variants, converged = _decode_variants(raw_val)
+    if not converged:
+        return None
+    return any(
+        _has_credential_value_pattern(candidate)
+        or _text_has_unredacted_credential_param(candidate)
+        for candidate in (raw_val, *variants)
+    )
+
+
+def _sanitize_query_token(token: str) -> str | None:
+    if not token:
+        return token
+    if "=" not in token:
+        needs = _value_needs_redaction(token)
+        return None if needs is None or needs else token
+    raw_key, _, raw_val = token.partition("=")
+    key_needs = _value_needs_redaction(raw_key)
+    if key_needs is None or key_needs:
+        return None
+    val_needs = _value_needs_redaction(raw_val)
+    if val_needs is None:
+        return None
+    if _is_credential_query_param(raw_key) or val_needs:
+        return f"{raw_key}={REDACTION_MARKER}"
+    return token
+
+
+def _sanitize_query_string(raw: str) -> str | None:
+    if not raw:
         return raw
-    pairs = parse_qsl(raw, keep_blank_values=True)
-    if not pairs:
-        return raw
-    changed = False
-    cleaned_pairs: list[tuple[str, str]] = []
-    for key, val in pairs:
-        if _is_credential_query_param(key) or _value_has_nested_credential_param(val):
-            cleaned_pairs.append((key, REDACTION_MARKER))
-            changed = True
-        else:
-            cleaned_pairs.append((key, val))
-    if not changed:
-        return raw
-    return urlencode(cleaned_pairs, safe=":/[]")
+    parts = _QUERY_DELIM_RE.split(raw)
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(part)
+            continue
+        cleaned = _sanitize_query_token(part)
+        if cleaned is None:
+            return None
+        out.append(cleaned)
+    return "".join(out)
+
+
+def _sanitize_path_matrix_params(path: str) -> str | None:
+    if not path or ";" not in path:
+        return path
+    out: list[str] = []
+    for segment in path.split("/"):
+        if ";" not in segment:
+            out.append(segment)
+            continue
+        head, _, tail = segment.partition(";")
+        cleaned_tail = _sanitize_query_string(tail)
+        if cleaned_tail is None:
+            return None
+        out.append(f"{head};{cleaned_tail}")
+    return "/".join(out)
+
+
+def _sanitize_fragment(fragment: str) -> str | None:
+    if not fragment:
+        return fragment
+    if "?" not in fragment:
+        path_cleaned = _sanitize_path_matrix_params(fragment)
+        return None if path_cleaned is None else _sanitize_query_string(path_cleaned)
+    before_q, _, after_q = fragment.partition("?")
+    cleaned_before = _sanitize_path_matrix_params(before_q)
+    if cleaned_before is None:
+        return None
+    if "=" in cleaned_before and "/" not in cleaned_before:
+        cleaned_before = _sanitize_query_string(cleaned_before)
+        if cleaned_before is None:
+            return None
+    cleaned_after = _sanitize_query_string(after_q)
+    if cleaned_after is None:
+        return None
+    return f"{cleaned_before}?{cleaned_after}"
 
 
 def _strip_nested_url_userinfo(text: str) -> str | None:
@@ -312,6 +436,9 @@ def _strip_http_authority_userinfo(scheme: str, netloc: str) -> str | None:
 
 
 def _sanitize_http_uri(cleaned: str, *, matcher: _SecretMatcher) -> str | None:
+    _, raw_converged = _decode_variants(cleaned)
+    if not raw_converged:
+        return None
     try:
         parsed = urlsplit(cleaned)
     except ValueError:
@@ -322,12 +449,48 @@ def _sanitize_http_uri(cleaned: str, *, matcher: _SecretMatcher) -> str | None:
     if hostport is None:
         return None
     path = _strip_nested_url_userinfo(parsed.path)
-    query = _strip_nested_url_userinfo(_redact_query_params(parsed.query))
-    fragment = _strip_nested_url_userinfo(_redact_query_params(parsed.fragment))
+    query = _strip_nested_url_userinfo(parsed.query)
+    fragment = _strip_nested_url_userinfo(parsed.fragment)
+    if path is None or query is None or fragment is None:
+        return None
+    path = _sanitize_path_matrix_params(path)
+    query = _sanitize_query_string(query)
+    fragment = _sanitize_fragment(fragment)
     if path is None or query is None or fragment is None:
         return None
     rebuilt = urlunsplit((parsed.scheme, hostport, path, query, fragment))
     return matcher.redact_uri(rebuilt)
+
+
+def _has_unsafe_doi_content(text: str, *, matcher: _SecretMatcher) -> bool:
+    variants, converged = _decode_variants(text)
+    if not converged:
+        return True
+    return any(
+        matcher.has_known_secret(candidate, case_insensitive=True)
+        or _has_credential_value_pattern(candidate)
+        or _NESTED_USERINFO_RE.search(candidate) is not None
+        or _text_has_unredacted_credential_param(candidate)
+        for candidate in (text, *variants)
+    )
+
+
+def _sanitize_doi(raw: str, *, matcher: _SecretMatcher) -> str | None:
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or "\\" in cleaned
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+    ):
+        return None
+    if _has_unsafe_doi_content(cleaned, matcher=matcher):
+        return None
+    doi = canonical_doi(cleaned)
+    if doi is None or not _is_safe_doi(doi):
+        return None
+    if _has_unsafe_doi_content(doi, matcher=matcher):
+        return None
+    return doi
 
 
 def _sanitize_external_source_uri(uri: str, *, matcher: _SecretMatcher) -> str | None:
@@ -340,10 +503,8 @@ def _sanitize_external_source_uri(uri: str, *, matcher: _SecretMatcher) -> str |
         return None
     lowered = cleaned.lower()
     if lowered.startswith("doi:"):
-        doi = canonical_doi(cleaned)
-        if doi is None or not _is_safe_doi(doi):
-            return None
-        return matcher.redact_uri(f"doi:{doi}")
+        doi = _sanitize_doi(cleaned, matcher=matcher)
+        return f"doi:{doi}" if doi is not None else None
     if not lowered.startswith(("http://", "https://")):
         return None
     return _sanitize_http_uri(cleaned, matcher=matcher)
@@ -362,13 +523,7 @@ def _snapshot_doi(
             raw_doi = bib.get("doi")
     if not isinstance(raw_doi, str):
         return None
-    doi = canonical_doi(raw_doi)
-    if doi is None or not _is_safe_doi(doi):
-        return None
-    redacted = matcher.redact_uri(doi)
-    if redacted is None or REDACTION_MARKER in redacted:
-        return None
-    return redacted
+    return _sanitize_doi(raw_doi, matcher=matcher)
 
 
 def _dedupe_by(rows: Sequence[Any], key_attr: str) -> list[Any]:
