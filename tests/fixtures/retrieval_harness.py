@@ -133,10 +133,18 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant in fixture: {token!r}")
 
 
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float in fixture: {token!r}")
+    return value
+
+
 def load_fixture(path: Path = GOLD_FIXTURE_PATH) -> dict[str, Any]:
     raw = json.loads(
         path.read_text(encoding="utf-8"),
         parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_float,
     )
     if not _is_mapping(raw):
         raise ValueError("retrieval fixture must be a JSON object")
@@ -447,11 +455,12 @@ _FLOOR_METRICS: dict[str, tuple[str, bool]] = {
 
 
 def _is_finite_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def _check_pin(
@@ -541,8 +550,9 @@ def _is_int(value: Any) -> bool:
 
 
 def _validate_case_fields(cid: str, case: Mapping[str, Any]) -> None:
-    if case["label_source"] not in {"authored", "human"}:
-        raise ValueError(f"{cid}: invalid label_source {case['label_source']!r}")
+    label_source = case["label_source"]
+    if not isinstance(label_source, str) or label_source not in {"authored", "human"}:
+        raise ValueError(f"{cid}: invalid label_source {label_source!r}")
     if not isinstance(case["query"], str) or not case["query"].strip():
         raise ValueError(f"{cid}: query must be a non-empty string")
     year_start, year_end = case["year_start"], case["year_end"]

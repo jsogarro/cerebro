@@ -7,7 +7,7 @@ import json
 import os
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -576,47 +576,104 @@ def _metadata_sort_key_id_len_desc(src: Mapping[str, Any]) -> tuple[int, str]:
     return (-len(str(src.get("id") or "")), str(src["key"]))
 
 
+def _metadata_sort_key_abstract_len_desc(src: Mapping[str, Any]) -> tuple[int, str]:
+    return (-len(str(src.get("abstract") or "")), str(src["key"]))
+
+
+def _metadata_sort_key_abstract_len_asc(src: Mapping[str, Any]) -> tuple[int, str]:
+    return (len(str(src.get("abstract") or "")), str(src["key"]))
+
+
+def _author_tuple(src: Mapping[str, Any]) -> tuple[str, ...]:
+    return tuple(str(author) for author in (src.get("authors") or ()))
+
+
+def _author_freq_sort_key_factory(
+    *,
+    reverse: bool = False,
+) -> Callable[[Sequence[Mapping[str, Any]]], Callable[[Mapping[str, Any]], Any]]:
+    def _build(
+        cases: Sequence[Mapping[str, Any]],
+    ) -> Callable[[Mapping[str, Any]], Any]:
+        counts = Counter(
+            _author_tuple(src) for case in cases for src in case["sources"]
+        )
+        sign = -1 if reverse else 1
+        return lambda src: (sign * counts[_author_tuple(src)], str(src["key"]))
+
+    return _build
+
+
+def _static_sort_key(
+    key_fn: Callable[[Mapping[str, Any]], Any],
+) -> Callable[[Sequence[Mapping[str, Any]]], Callable[[Mapping[str, Any]], Any]]:
+    return lambda _cases: key_fn
+
+
 @pytest.mark.parametrize(
-    ("arm_name", "key_fn"),
+    ("arm_name", "key_factory"),
     [
         pytest.param(
             "id_suffix_or_non_example",
-            _metadata_sort_key_id_suffix_or_non_example,
+            _static_sort_key(_metadata_sort_key_id_suffix_or_non_example),
             id="id_suffix_or_non_example",
         ),
         pytest.param(
             "non_example_or_non_1000_doi",
-            _metadata_sort_key_non_example_or_non_1000_doi,
+            _static_sort_key(_metadata_sort_key_non_example_or_non_1000_doi),
             id="non_example_or_non_1000_doi",
         ),
         pytest.param(
             "no_synthetic_id_tag",
-            _metadata_sort_key_no_synthetic_tag,
+            _static_sort_key(_metadata_sort_key_no_synthetic_tag),
             id="no_synthetic_id_tag",
         ),
         pytest.param(
             "example_org_first",
-            _metadata_sort_key_example_org_first,
+            _static_sort_key(_metadata_sort_key_example_org_first),
             id="example_org_first",
         ),
         pytest.param(
             "no_doi_first",
-            _metadata_sort_key_no_doi_first,
+            _static_sort_key(_metadata_sort_key_no_doi_first),
             id="no_doi_first",
         ),
         pytest.param(
             "id_len_desc",
-            _metadata_sort_key_id_len_desc,
+            _static_sort_key(_metadata_sort_key_id_len_desc),
             id="id_len_desc",
+        ),
+        pytest.param(
+            "author_freq_asc",
+            _author_freq_sort_key_factory(reverse=False),
+            id="author_freq_asc",
+        ),
+        pytest.param(
+            "author_freq_desc",
+            _author_freq_sort_key_factory(reverse=True),
+            id="author_freq_desc",
+        ),
+        pytest.param(
+            "abstract_len_desc",
+            _static_sort_key(_metadata_sort_key_abstract_len_desc),
+            id="abstract_len_desc",
+        ),
+        pytest.param(
+            "abstract_len_asc",
+            _static_sort_key(_metadata_sort_key_abstract_len_asc),
+            id="abstract_len_asc",
         ),
     ],
 )
 def test_query_blind_metadata_arms_fall_below_floor(
     arm_name: str,
-    key_fn: Callable[[Mapping[str, Any]], Any],
+    key_factory: Callable[
+        [Sequence[Mapping[str, Any]]], Callable[[Mapping[str, Any]], Any]
+    ],
 ) -> None:
     fixture = load_fixture()
     floor = fixture["ratchet_floor"]
+    key_fn = key_factory(fixture["cases"])
 
     def metadata_arm(case: Mapping[str, Any]) -> list[ShownEntry]:
         ranked = sorted(case["sources"], key=key_fn)[: case["max_prompt_sources"]]
@@ -1249,6 +1306,21 @@ def test_duplicate_case_ids_and_missing_id_are_rejected() -> None:
             r"human-bad-1: slice must be a non-empty string",
             id="null_slice",
         ),
+        pytest.param(
+            {"label_source": []},
+            r"human-bad-1: invalid label_source \[\]",
+            id="list_label_source",
+        ),
+        pytest.param(
+            {"label_source": {}},
+            r"human-bad-1: invalid label_source \{\}",
+            id="dict_label_source",
+        ),
+        pytest.param(
+            {"label_source": 123},
+            r"human-bad-1: invalid label_source 123",
+            id="int_label_source",
+        ),
     ],
 )
 def test_human_fixture_enforces_full_per_case_contract(
@@ -1641,9 +1713,34 @@ def test_load_fixture_rejects_non_finite_json_constants(
         load_fixture(bad_json)
 
 
+@pytest.mark.parametrize("token", ["1e400", "-1e400"])
+def test_load_fixture_rejects_overflowing_json_floats(
+    tmp_path: Path,
+    token: str,
+) -> None:
+    bad_json = tmp_path / f"overflow_{token}.json"
+    bad_json.write_text(
+        '{"version": "1.0.0", "ratchet_floor": {"exact_id": {"recall_at_10": '
+        + token
+        + '}}, "cases": []}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"non-finite JSON float"):
+        load_fixture(bad_json)
+
+
 @pytest.mark.parametrize(
     "bad_pin",
-    [float("nan"), float("inf"), float("-inf"), True, None, "1.0"],
+    [
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        pytest.param(10**400, id="huge_int"),
+        pytest.param(-(10**400), id="neg_huge_int"),
+        True,
+        None,
+        "1.0",
+    ],
 )
 def test_assert_ratchet_floor_rejects_non_finite_or_non_numeric_pins(
     bad_pin: Any,
