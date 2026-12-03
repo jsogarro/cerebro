@@ -115,7 +115,7 @@ make load-test     # locust -f tests/load/locustfile.py --host=http://localhost:
 
 ## Web end-to-end tests
 
-The specs are TypeScript files in `cerebro/web/tests/e2e/` (`a11y-axe`, `a11y-keyboard`, `api-contract`, `dark-mode-axe`, `golden-run`, `landing`, `responsive-walkthrough`, `run-detail`, `runs`, `theme-tokens`, `user-journey`, `wave6-accessibility`, `workbench-contracts`, `workbench-ui`, `workflows`), with API stubs in `helpers/` and `fixtures/`. Most specs stub `/api/v1/**` through `page.route`. `golden-run.spec.ts` runs against a real backend only when `PLAYWRIGHT_REAL_BACKEND=1` and is skipped otherwise.
+The specs are TypeScript files in `cerebro/web/tests/e2e/` (`a11y-axe`, `a11y-keyboard`, `api-contract`, `dark-mode-axe`, `golden-run`, `landing`, `removed-pages`, `responsive-walkthrough`, `run-detail`, `runs`, `sign-in`, `theme-tokens`, `user-journey`, `wave6-accessibility`, `workbench-contracts`, `workbench-ui`, `workflows`), with API stubs in `helpers/` and `fixtures/`. Most specs stub `/api/v1/**` through `page.route`. `golden-run.spec.ts` runs against a real backend only when `PLAYWRIGHT_REAL_BACKEND=1` and is skipped otherwise.
 
 ```bash
 cd cerebro/web

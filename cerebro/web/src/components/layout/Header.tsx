@@ -15,14 +15,10 @@ const routeContexts: Array<{ path: string; context: PageContext }> = [
     { path: "/app/runs", context: { eyebrow: "Research workbench", title: "Runs" } },
     { path: "/app/runs/:id", context: { eyebrow: "Research workbench", title: "Run detail" } },
     { path: "/app/research/:id", context: { eyebrow: "Legacy research", title: "Research project" } },
-    { path: "/app/dashboard", context: { eyebrow: "Legacy overview", title: "Dashboard" } },
     { path: "/app/research", context: { eyebrow: "Legacy research", title: "Research" } },
     { path: "/app/agents", context: { eyebrow: "Developer tool", title: "Agents" } },
     { path: "/app/memory", context: { eyebrow: "Developer tool", title: "Memory" } },
-    { path: "/app/qa", context: { eyebrow: "Developer tool", title: "Quality assurance" } },
     { path: "/app/costs", context: { eyebrow: "Developer tool", title: "Costs" } },
-    { path: "/app/benchmarks", context: { eyebrow: "Developer tool", title: "Benchmarks" } },
-    { path: "/app/settings", context: { eyebrow: "Workspace", title: "Settings" } },
 ];
 
 function contextForPath(pathname: string): PageContext {

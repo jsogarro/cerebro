@@ -1,5 +1,20 @@
 import type { Page } from '@playwright/test';
 
+import { completedRunFixture } from '../fixtures/workbench-contract-fixtures';
+import { canonicalWorkflowFixture } from '../fixtures/workflows-contract-fixtures';
+
+export const workflows = [canonicalWorkflowFixture];
+
+export const runs = [completedRunFixture];
+
+export const agents = [
+    {
+        agent_type: 'A-01',
+        name: 'Researcher Alpha',
+        description: 'Research',
+    },
+];
+
 export const projects = [
     {
         id: 'RES-101',
@@ -34,6 +49,16 @@ export async function mockApi(page: Page) {
         const path = url.pathname;
         const method = request.method();
 
+        if (path === '/api/v1/workflows' && method === 'GET') {
+            await route.fulfill({ json: { items: workflows } });
+            return;
+        }
+
+        if (path === '/api/v1/runs' && method === 'GET') {
+            await route.fulfill({ json: { items: runs } });
+            return;
+        }
+
         if (path.endsWith('/research/projects/RES-101')) {
             await route.fulfill({ json: projects[0] });
             return;
@@ -47,14 +72,8 @@ export async function mockApi(page: Page) {
         if (path.endsWith('/agents')) {
             await route.fulfill({
                 json: {
-                    agents: [
-                        {
-                            agent_type: 'A-01',
-                            name: 'Researcher Alpha',
-                            description: 'Research',
-                        },
-                    ],
-                    total_agents: 1,
+                    agents,
+                    total_agents: agents.length,
                 },
             });
             return;
