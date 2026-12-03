@@ -26,7 +26,6 @@ The FastAPI application in `src/api/main.py` serves the HTTP and WebSocket API u
 | WebSockets | Active | `/ws`, `/ws/projects/{project_id}`, `/ws/cli/{project_id}`, `/ws/runs/{run_id}` | `src/api/routes/websocket.py` (`router`) |
 | Idempotency keys | Active | `Idempotency-Key` header on `POST /api/v1/query/*` | `src/api/middleware/idempotency.py` (`IdempotencyMiddleware`) |
 | Rate limiting | Active | every HTTP request outside the exempt paths | `src/api/middleware/rate_limiter.py` (`RateLimitMiddleware`) |
-| MASR WebSocket | Not wired | none | `src/api/routes/masr_api.py` (commented-out `@router.websocket("/ws")`) |
 | Scope refinement | Active | `POST /api/v1/research/projects/{project_id}/refine` | `src/api/routes/research.py` (`refine_research_scope`) |
 
 ## Conventions
@@ -310,8 +309,6 @@ Mounted at `/api/v1/masr`; `get_current_token` is a router-level dependency and 
 | `GET` | `/models` | Available models and tiers. | 200 | 500 `MODEL_LIST_ERROR` |
 | `POST` | `/feedback` | Acknowledge feedback on a routing decision; see [Fixed responses](#fixed-responses). | 200 | 400 `INVALID_FEEDBACK`, 500 `FEEDBACK_ERROR` |
 | `GET` | `/status` | Router health and metrics. | 200 | 500 `STATUS_ERROR` |
-
-There is no MASR WebSocket route; the handler in `masr_api.py` is commented out.
 
 ## Supervisors
 

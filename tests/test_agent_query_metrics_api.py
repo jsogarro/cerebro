@@ -494,10 +494,18 @@ class TestPerformanceAndMetrics:
         assert data["overall_health"] in ["healthy", "degraded", "unhealthy"]
 
     def test_performance_comparison(self, client: TestClient) -> None:
-        """Test agent performance comparison."""
+        import inspect
+
+        from src.api.routes.agent_api import compare_agent_performance
+
+        assert (
+            "time_period_hours"
+            not in inspect.signature(compare_agent_performance).parameters
+        )
+
         response = client.get(
             "/api/v1/agents/performance/comparison",
-            params={"metric": "quality_score", "time_period_hours": 24},
+            params={"metric": "quality_score"},
         )
 
         assert response.status_code == 200
@@ -505,6 +513,7 @@ class TestPerformanceAndMetrics:
 
         assert "comparison_data" in data
         assert "rankings" in data
+        assert "time_period_hours" not in data
         assert data["metric"] == "quality_score"
 
 

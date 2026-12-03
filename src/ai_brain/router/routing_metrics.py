@@ -118,21 +118,6 @@ class RoutingMetricsCollector:
 
         return RoutingStrategy(best_strategy)
 
-    async def adapt_from_decision(self, decision: RoutingDecision) -> None:
-        """
-        Adapt routing parameters based on decision outcomes.
-
-        This is a placeholder for future ML-based adaptation that would
-        learn from execution feedback and continuously improve routing
-        decisions.
-
-        Args:
-            decision: The routing decision to learn from
-        """
-        # This would implement learning from execution feedback
-        # For now, it's a placeholder for future ML-based adaptation
-        pass
-
     def get_history_size(self) -> int:
         """Get current routing history size."""
         return len(self.routing_history)

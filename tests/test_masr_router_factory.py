@@ -83,7 +83,8 @@ def test_mapper_carries_cache_memory_budget_and_version_settings() -> None:
 
     assert config["cache"] == {"max_size": 123, "eviction_batch_size": 7}
     assert config["memory_informed_routing_enabled"] is True
-    assert config["max_cost"] == 0.25
+    assert "max_cost" not in config
+    assert config["cost_optimizer"]["max_cost_per_request"] == 0.25
     assert config["adaptive_routing_schema_version"] == "1"
     assert config["adaptive_routing_policy_version"] == "masr-adaptive-v1"
 
@@ -93,10 +94,41 @@ def test_per_request_cost_ceiling_reaches_the_cost_optimizer() -> None:
 
     config = settings_to_router_config(_settings(COST_MAX_PER_REQUEST=0.25))
 
+    assert "max_cost" not in config
     assert config["cost_optimizer"]["max_cost_per_request"] == 0.25
     router = MASRouter(config=config)
     assert router.cost_optimizer.max_cost_per_request == 0.25
-    assert router.cost_threshold == 0.25
+    assert not hasattr(router, "cost_threshold")
+
+
+@pytest.mark.asyncio
+async def test_cost_max_per_request_filters_out_expensive_candidates() -> None:
+    from src.ai_brain.router.masr import MASRouter
+    from src.ai_brain.router.query_analyzer import (
+        ComplexityAnalysis,
+        ComplexityFactors,
+        ComplexityLevel,
+        QueryDomain,
+    )
+
+    config = settings_to_router_config(_settings(COST_MAX_PER_REQUEST=0.002))
+    router = MASRouter(config=config)
+    analysis = ComplexityAnalysis(
+        score=0.35,
+        level=ComplexityLevel.COMPLEX,
+        factors=ComplexityFactors(),
+        domains=[QueryDomain.RESEARCH],
+        estimated_tokens=1500,
+    )
+
+    candidates = await router.cost_optimizer._filter_candidates(analysis, {})
+    candidate_names = {model.name for model in candidates}
+    assert "deepseek-v3" not in candidate_names
+    assert "llama3.3:70b" in candidate_names
+
+    optimization = await router.cost_optimizer.optimize(analysis)
+    assert optimization.primary_model.name != "deepseek-v3"
+    assert optimization.primary_model.name in candidate_names
 
 
 def test_explicit_fixture_policy_disables_memory_and_thompson() -> None:

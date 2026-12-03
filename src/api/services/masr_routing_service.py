@@ -7,8 +7,7 @@ Based on "MasRouter: Learning to Route LLMs" research patterns.
 """
 
 import uuid
-from collections import OrderedDict, deque
-from dataclasses import dataclass
+from collections import OrderedDict
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -52,28 +51,7 @@ from src.utils.type_coercion import coerce_float
 
 logger = get_logger()
 
-_MAX_LABELLED_FEEDBACK = 1000
 _MAX_ROUTING_HISTORY = 1000
-
-
-@dataclass(frozen=True)
-class LabelledRoutingFeedback:
-    """Manual routing feedback retained as labelled offline evaluation data only."""
-
-    routing_id: str
-    organization_id: str | None
-    collaboration_mode: str
-    routing_strategy: str | None
-    worker_count: int
-    actual_cost: float
-    actual_latency_ms: int
-    quality_score: float
-    user_satisfaction: float | None
-    error_occurred: bool
-    error_message: str | None
-    recorded_at: datetime
-    label_source: str = "manual"
-    eligible_for_live_learning: bool = False
 
 
 class MASRRoutingService:
@@ -85,7 +63,7 @@ class MASRRoutingService:
     - Cost estimation and optimization
     - Strategy evaluation and selection
     - Query complexity analysis
-    - Labelled routing feedback capture
+    - Manual routing feedback validation and acknowledgment
     """
 
     def __init__(
@@ -127,9 +105,6 @@ class MASRRoutingService:
         # Tracking and metrics
         self.routing_history: OrderedDict[str, RoutingDecision] = OrderedDict()
         self._routing_owners: dict[str, str | None] = {}
-        self.labelled_feedback: deque[LabelledRoutingFeedback] = deque(
-            maxlen=_MAX_LABELLED_FEEDBACK
-        )
         self.performance_metrics: dict[str, dict[str, float]] = {
             strategy.value: {
                 "total_requests": 0,
@@ -153,7 +128,6 @@ class MASRRoutingService:
         self.closed = True
         self.routing_history.clear()
         self._routing_owners.clear()
-        self.labelled_feedback.clear()
         if self._owns_bridge:
             try:
                 await self.bridge.cleanup()
@@ -546,53 +520,18 @@ class MASRRoutingService:
             routing_recommendations=routing_recommendations,
         )
 
-    def get_labelled_feedback(self) -> list[LabelledRoutingFeedback]:
-        """Return retained labelled feedback records for offline evaluation."""
-        return list(self.labelled_feedback)
-
     async def submit_feedback(
         self,
         feedback: RoutingFeedback,
         *,
         organization_id: str | None = None,
     ) -> dict[str, Any]:
-        """Store manual feedback as labelled evaluation data only (no live learning)."""
+        """Validate and acknowledge manual feedback without storing it or updating live learning."""
         if (
             feedback.routing_id not in self.routing_history
             or self._routing_owners.get(feedback.routing_id) != organization_id
         ):
             raise ValueError(f"Unknown routing ID: {feedback.routing_id}")
-
-        original_decision = self.routing_history[feedback.routing_id]
-        raw_mode = getattr(original_decision, "collaboration_mode", None)
-        mode_value = str(getattr(raw_mode, "value", raw_mode))
-        raw_strategy = getattr(original_decision, "routing_strategy", None)
-        strategy_value = (
-            None
-            if raw_strategy is None
-            else str(getattr(raw_strategy, "value", raw_strategy))
-        )
-        allocation = getattr(original_decision, "agent_allocation", None)
-        worker_count = getattr(allocation, "worker_count", 1)
-
-        # Manual submissions carry no proof of executed allocation or evaluator
-        # verdict, so retain them as labelled data only and never feed live learning.
-        self.labelled_feedback.append(
-            LabelledRoutingFeedback(
-                routing_id=feedback.routing_id,
-                organization_id=organization_id,
-                collaboration_mode=mode_value,
-                routing_strategy=strategy_value,
-                worker_count=int(worker_count),
-                actual_cost=feedback.actual_cost,
-                actual_latency_ms=feedback.actual_latency_ms,
-                quality_score=feedback.quality_score,
-                user_satisfaction=feedback.user_satisfaction,
-                error_occurred=feedback.error_occurred,
-                error_message=feedback.error_message,
-                recorded_at=datetime.now(UTC),
-            )
-        )
 
         return {
             "status": "accepted",
@@ -819,24 +758,6 @@ class MASRRoutingService:
             )
         else:
             metrics["success_rate"] = 0.1 * 0.0 + 0.9 * metrics["success_rate"]
-
-    def _update_performance_from_feedback(
-        self, strategy: RoutingStrategy, feedback: RoutingFeedback
-    ) -> None:
-        """Update performance metrics from feedback"""
-        metrics = self.performance_metrics[strategy.value]
-
-        alpha = 0.1
-        metrics["average_cost"] = (
-            alpha * feedback.actual_cost + (1 - alpha) * metrics["average_cost"]
-        )
-        metrics["average_latency_ms"] = (
-            alpha * feedback.actual_latency_ms
-            + (1 - alpha) * metrics["average_latency_ms"]
-        )
-        metrics["average_quality"] = (
-            alpha * feedback.quality_score + (1 - alpha) * metrics["average_quality"]
-        )
 
     def _get_model_configurations(self) -> list[dict[str, Any]]:
         get_snapshot = getattr(self.router, "get_catalog_snapshot", None)

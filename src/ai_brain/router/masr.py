@@ -226,7 +226,6 @@ class MASRouter:
 
         # Performance thresholds
         self.quality_threshold = self.config.get("min_quality", 0.8)
-        self.cost_threshold = self.config.get("max_cost", 0.05)
         self.latency_threshold_ms = self.config.get("max_latency_ms", 5000)
 
         # Agent allocation limits

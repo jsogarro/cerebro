@@ -30,11 +30,6 @@ class RoutingRequest(BaseModel):
     strategy: RoutingStrategy | None = Field(
         default=None, description="Override routing strategy"
     )
-    max_cost: float | None = Field(default=None, description="Maximum cost constraint")
-    min_quality: float | None = Field(
-        default=None, description="Minimum quality requirement"
-    )
-    timeout_ms: int | None = Field(default=None, description="Timeout in milliseconds")
 
 
 class CostEstimationRequest(BaseModel):

@@ -918,7 +918,6 @@ async def compare_agent_performance(
         "quality_score",
         pattern="^(quality_score|execution_time|success_rate|cost_efficiency)$",
     ),
-    time_period_hours: int = Query(24, ge=1, le=168),  # 1 hour to 1 week
     execution_service: ApplicationResearchKernel | AgentExecutionBackend = (
         _AGENT_KERNEL_DEPENDENCY
     ),
@@ -969,7 +968,6 @@ async def compare_agent_performance(
 
         return {
             "metric": metric,
-            "time_period_hours": time_period_hours,
             "comparison_data": comparison_data,
             "rankings": rankings,
             "best_performing": sorted_agents[0][0] if sorted_agents else None,

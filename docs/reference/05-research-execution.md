@@ -191,7 +191,7 @@ These fields are always the following on this path: `quality_scores` is `{}` (no
 
 `ExecutionPlanTopologyExecutor.admit` accepts multi-domain plans (`len(domains) > 1`) when the collaboration mode is `HIERARCHICAL` or `PARALLEL`, the plan's total worker count is at least the domain count (`len(workers) >= len(domains)`), and `resolve_multi_domain_merge_config()` (`src/ai_brain/integration/multi_domain_merge.py`) validates `MULTI_DOMAIN_MERGE_STRATEGY` (`concat` or `llm`) and `MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT`. Single-worker modes (`DIRECT`, `FAST_PATH`) and `DEBATE` reject multi-domain plans with `multi-domain plans require hierarchical or parallel mode`. Multi-domain `synthesis` merge nodes clip each upstream worker's text output (keyed by upstream `worker_id`) to `MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT` characters and merge using the configured strategy.
 
-`QueryComplexityAnalyzer` (`src/ai_brain/router/query_analyzer.py`) attaches a `QueryDecomposition` to `ComplexityAnalysis.decomposition` when it identifies more than one domain and `general` is not among them; no code in `src/api` reads that decomposition. When a binding lists a different domain set than MASR proposes, `ExecutionPlanCompiler.compile` rejects the drift with `MASR proposal domains do not match authority`.
+When a binding lists a different domain set than MASR proposes, `ExecutionPlanCompiler.compile` rejects the drift with `MASR proposal domains do not match authority`.
 
 ## Source map
 

@@ -29,8 +29,9 @@ from src.cli.formatters import OutputFormatter
 @click.option(
     "--format",
     "-f",
+    "output_format",
     type=click.Choice(["table", "json", "yaml", "csv"]),
-    default="table",
+    default=None,
     help="Output format",
 )
 @click.option(
@@ -46,14 +47,17 @@ from src.cli.formatters import OutputFormatter
 )
 @click.pass_context
 def cli(
-    ctx: Context, api_url: str | None, format: str, verbose: bool, no_color: bool
+    ctx: Context,
+    api_url: str | None,
+    output_format: str | None,
+    verbose: bool,
+    no_color: bool,
 ) -> None:
     """Research Platform CLI - Manage research projects from the command line."""
     if api_url:
         config.api_url = api_url
 
-    if format:
-        config.output_format = format
+    effective_format = output_format or config.output_format
 
     if verbose:
         config.verbose = True
@@ -62,7 +66,7 @@ def cli(
         config.color = False
 
     formatter = OutputFormatter(
-        format_type=config.output_format,
+        format_type=effective_format,
         color=config.color,
     )
 

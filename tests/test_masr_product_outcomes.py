@@ -23,7 +23,6 @@ from src.ai_brain.router.outcome_recorder import (
     RoutingOutcomeRecorder,
     derive_opaque_identifier,
 )
-from src.ai_brain.router.query_decomposer import QueryDecomposition
 from src.ai_brain.router.routing_observability import (
     masr_adaptive_effective_state,
 )
@@ -64,7 +63,7 @@ class _Allocation:
 
 @dataclass
 class _Analysis:
-    decomposition: QueryDecomposition | None = None
+    pass
 
 
 @dataclass
