@@ -39,13 +39,13 @@ The `api` service publishes host port `${API_HOST_PORT:-8000}`, so a CLI install
 | `RESEARCH_MAX_RETRIES` | `3` | Retry attempts after the initial try for a request that fails at the transport level (`>= 0`). |
 | `RESEARCH_AUTH_TOKEN` | none | Sent as `Authorization: Bearer <token>`. |
 
-The `--format` option always has a value (its default is `table`) and is applied after the configuration loads, so it overrides `RESEARCH_OUTPUT_FORMAT` and a saved `output_format` on every run. Pass `--format` to choose another format.
+`--format` defaults to unset, so `RESEARCH_OUTPUT_FORMAT` and a saved `~/.research-cli.env` value apply unless `--format` is passed. Precedence is `--format`, then `RESEARCH_OUTPUT_FORMAT`, then the saved `~/.research-cli.env` (or `.env.cli`) file, then `table`.
 
 `research-cli config` takes an action:
 
 - `show [KEY]` prints the whole configuration or one key.
 - `set KEY VALUE` changes a value for the current process only. `verbose` and `color` accept `true`, `1`, `yes`; `api_timeout` and `max_retries` (`>= 0`) are integers and take effect on subsequent requests. Setting `api_key` is rejected with a deprecation message.
-- `save` writes the configuration to `~/.research-cli.env`.
+- `save` writes the configuration to `~/.research-cli.env`, where saved values such as `RESEARCH_OUTPUT_FORMAT` apply on later runs unless overridden by an environment variable or `--format`.
 
 Because `set` does not persist, use `--api-url`, an exported `RESEARCH_*` variable or `config save` after exporting the variable to keep a setting.
 
@@ -64,7 +64,7 @@ Every command except `health` needs a token; `/health` and `/ready` are public. 
 | Option | Default | Meaning |
 |---|---|---|
 | `--api-url TEXT` | `RESEARCH_API_URL` | API base URL |
-| `--format`, `-f` `[table\|json\|yaml\|csv]` | `table` | Output format |
+| `--format`, `-f` `[table\|json\|yaml\|csv]` | `RESEARCH_OUTPUT_FORMAT` (fallback `table`) | Output format |
 | `--verbose`, `-v` | off | Enable verbose output |
 | `--no-color` | off | Disable colored output |
 | `--version` | | Print `research-cli, version 0.1.0` |
