@@ -20,6 +20,7 @@ from urllib.parse import unquote, urlsplit
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.claims._provenance_loader import begin_sqlite_read_snapshot
 from src.core.claims.run_provenance import (
     build_run_provenance,
     load_run_provenance_records,
@@ -692,6 +693,8 @@ class RunReadService:
                 execution_options={"isolation_level": "REPEATABLE READ"}
             )
             await set_postgres_tenant_context(self._session, str(self._org))
+        elif bind is not None and bind.dialect.name == "sqlite":
+            await begin_sqlite_read_snapshot(self._session)
         records = await load_run_provenance_records(
             self._session,
             run_id=run_id,

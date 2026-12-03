@@ -3578,3 +3578,262 @@ async def test_run_provenance_api_sanitizes_swift_semicolon_fragment_matrix_bear
         mixed_secret.lower(),
     ):
         assert forbidden not in body, f"Leaked: {forbidden}"
+
+
+async def test_run_provenance_sqlite_uses_single_consistent_read_snapshot(
+    tmp_path, monkeypatch
+) -> None:
+    from sqlalchemy import text, update
+
+    from src.api.main import app
+    from src.core.claims import run_provenance
+    from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+
+    db_path = tmp_path / "provenance_snapshot.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
+    async with engine.begin() as connection:
+        await connection.execute(text("PRAGMA journal_mode=WAL"))
+        for model in (
+            AgentRun,
+            AgentRunTask,
+            AgentTaskAttempt,
+            AgentRunConfigSnapshot,
+            AgentToolInvocation,
+            AgentArtifact,
+            AgentEvidence,
+            AgentClaimSupport,
+            AgentEvaluationResult,
+            AgentRunEvent,
+        ):
+            await connection.run_sync(model.__table__.create)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+
+    async with factory() as seed_db:
+        await _seed_provenance_run(seed_db, ORG_A, "prov-snap")
+        await seed_db.execute(
+            update(AgentRun)
+            .where(AgentRun.run_id == "prov-snap")
+            .values(status="running")
+        )
+        await seed_db.commit()
+
+    async def session_override() -> AsyncIterator[AsyncSession]:
+        async with factory() as db:
+            yield db
+
+    original_get_run = RunLifecycleRepository.get_run
+    writer_committed = False
+
+    async def _commit_concurrent_update() -> None:
+        nonlocal writer_committed
+        async with factory() as writer:
+            await writer.execute(
+                update(AgentRun)
+                .where(AgentRun.run_id == "prov-snap")
+                .values(status="succeeded")
+            )
+            await writer.execute(
+                update(AgentRunTask)
+                .where(AgentRunTask.run_id == "prov-snap")
+                .values(assigned_worker_type="post_commit_worker")
+            )
+            await writer.commit()
+        writer_committed = True
+
+    async def _get_run_then_concurrent_commit(
+        self: RunLifecycleRepository, run_id: str, **kwargs: Any
+    ) -> Any:
+        run = await original_get_run(self, run_id, **kwargs)
+        if run_id == "prov-snap" and not writer_committed:
+            await _commit_concurrent_update()
+        return run
+
+    app.dependency_overrides[get_jwt_service] = _JWT
+    app.dependency_overrides[get_session] = session_override
+    try:
+        monkeypatch.setattr(
+            RunLifecycleRepository, "get_run", _get_run_then_concurrent_commit
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://t"
+        ) as client:
+            resp = await client.get(
+                "/api/v1/runs/prov-snap/provenance", headers=_as(ORG_A)
+            )
+            assert resp.status_code == 200, resp.text
+            assert writer_committed
+
+            doc = resp.json()
+            run_attrs = next(
+                attrs
+                for attrs in doc["activity"].values()
+                if attrs.get("cerebro:run_id") == "prov-snap"
+            )
+            worker_types = {
+                attrs["cerebro:worker_type"] for attrs in doc["agent"].values()
+            }
+            # Must reflect one consistent snapshot (pre-commit), never mixed.
+            assert run_attrs["cerebro:status"] == "running"
+            assert worker_types == {"literature_review"}
+
+            # A subsequent export sees the committed post-update state consistently.
+            after = await client.get(
+                "/api/v1/runs/prov-snap/provenance", headers=_as(ORG_A)
+            )
+            assert after.status_code == 200, after.text
+            after_doc = after.json()
+            after_run = next(
+                attrs
+                for attrs in after_doc["activity"].values()
+                if attrs.get("cerebro:run_id") == "prov-snap"
+            )
+            after_workers = {
+                attrs["cerebro:worker_type"] for attrs in after_doc["agent"].values()
+            }
+            assert after_run["cerebro:status"] == "succeeded"
+            assert after_workers == {"post_commit_worker"}
+
+        # Also verify direct load_run_provenance_records establishes its own snapshot.
+        writer_committed = False
+        async with factory() as reset_db:
+            await reset_db.execute(
+                update(AgentRun)
+                .where(AgentRun.run_id == "prov-snap")
+                .values(status="running")
+            )
+            await reset_db.execute(
+                update(AgentRunTask)
+                .where(AgentRunTask.run_id == "prov-snap")
+                .values(assigned_worker_type="literature_review")
+            )
+            await reset_db.commit()
+
+        async with factory() as direct_db:
+            records = await run_provenance.load_run_provenance_records(
+                direct_db,
+                run_id="prov-snap",
+                organization_id=ORG_A,
+            )
+            assert records is not None
+            assert writer_committed
+            assert records.run.status == "running"
+            assert {t.assigned_worker_type for t in records.tasks} == {
+                "literature_review"
+            }
+    finally:
+        app.dependency_overrides.pop(get_jwt_service, None)
+        app.dependency_overrides.pop(get_session, None)
+        await engine.dispose()
+
+
+async def test_run_provenance_sql_edge_precount_matches_emitted_edges_with_unresolved_parents(
+    seeded, monkeypatch
+) -> None:
+    from sqlalchemy import update
+
+    from src.core.claims import _provenance_loader, run_provenance
+
+    client, factory = seeded
+    async with factory() as db:
+        await _seed_provenance_run(db, ORG_A, "prov-edge-exact")
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-edge-other-run",
+            upload_uri="uploaded-document://44444444-4444-4444-4444-444444444444",
+        )
+        await _seed_provenance_run(
+            db,
+            ORG_B,
+            "prov-edge-other-org",
+            upload_uri="uploaded-document://55555555-5555-5555-5555-555555555555",
+        )
+        # Add unresolved, cross-run, cross-tenant, self-loop, and duplicate IDs.
+        # Emitted edge count stays exactly 12.
+        await db.execute(
+            update(AgentEvidence)
+            .where(AgentEvidence.evidence_id == "prov-edge-exact-ev-2")
+            .values(
+                parent_evidence_ids=[
+                    "prov-edge-exact-ev-1",
+                    "prov-edge-exact-ev-1",
+                    "prov-edge-exact-ev-2",
+                    "unresolved-parent-id",
+                    "prov-edge-other-run-ev-1",
+                    "prov-edge-other-org-ev-1",
+                ]
+            )
+        )
+        await db.execute(
+            update(AgentClaimSupport)
+            .where(AgentClaimSupport.claim_support_id == "prov-edge-exact-cs-1")
+            .values(
+                evidence_ids=[
+                    "prov-edge-exact-ev-1",
+                    "prov-edge-exact-ev-1",
+                    "prov-edge-exact-ev-2",
+                    "unresolved-claim-ev-id",
+                    "prov-edge-other-run-ev-1",
+                    "prov-edge-other-org-ev-1",
+                ],
+                evidence_count=6,
+            )
+        )
+        # Add an evidence row whose snapshot and producer belong to another run:
+        # adds 0 resolvable edges (neither snapshot nor producer resolves in this run).
+        db.add(
+            AgentEvidence(
+                evidence_id="prov-edge-exact-ev-unscoped-refs",
+                run_id="prov-edge-exact",
+                task_id="prov-edge-exact-task",
+                organization_id=uuid.UUID(ORG_A),
+                source_type="search_result",
+                source_uri="https://papers.example.org/unscoped",
+                snapshot_artifact_id="prov-edge-other-run-snap-1",
+                content_sha256="11" * 32,
+                locator="bytes:0-10",
+                locator_scheme="bytes",
+                locator_start=0,
+                locator_end=10,
+                trust="external_untrusted",
+                producer_kind="system",
+                producer_tool_invocation_id="prov-edge-other-run-inv-1",
+                parent_evidence_ids=["missing-only-parent"],
+                acquired_at=T0 + timedelta(seconds=25),
+            )
+        )
+        await db.commit()
+
+    # Exact emitted edge count is 12: limit == 12 must succeed (no false 413).
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_EDGES", 12)
+    ok = await client.get("/api/v1/runs/prov-edge-exact/provenance", headers=_as(ORG_A))
+    assert ok.status_code == 200, ok.text
+    doc = ok.json()
+    emitted_edges = sum(
+        len(doc.get(section, {}))
+        for section in (
+            "wasGeneratedBy",
+            "wasDerivedFrom",
+            "hadMember",
+            "wasInfluencedBy",
+            "wasAssociatedWith",
+        )
+    )
+    assert emitted_edges == 12
+
+    # One below emitted count must still reject 413 in SQL BEFORE hydration.
+    called = False
+
+    async def _fail_if_loaded(*args: Any, **kwargs: Any) -> list[Any]:
+        nonlocal called
+        called = True
+        raise AssertionError("SQL edge pre-count failed to short-circuit hydration")
+
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_EDGES", 11)
+    monkeypatch.setattr(_provenance_loader, "_load_latest_claims_sql", _fail_if_loaded)
+    rejected = await client.get(
+        "/api/v1/runs/prov-edge-exact/provenance", headers=_as(ORG_A)
+    )
+    assert rejected.status_code == 413, rejected.text
+    assert rejected.json()["error"]["details"]["counts"]["edges"] == 12
+    assert not called

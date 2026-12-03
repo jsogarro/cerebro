@@ -7,9 +7,22 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
-from sqlalchemy import and_, func, not_, or_, select
+from sqlalchemy import (
+    JSON,
+    Text,
+    and_,
+    case,
+    cast,
+    func,
+    literal,
+    not_,
+    or_,
+    select,
+    true,
+)
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import defer, load_only
+from sqlalchemy.orm import aliased, defer, load_only
 
 from src.core.acquisition.service import SNAPSHOT_ARTIFACT_KIND
 from src.core.claims.materiality import DELIVERABLE_ARTIFACT_KINDS
@@ -63,11 +76,50 @@ async def _scalar_count(session: AsyncSession, stmt: Any) -> int:
     return int((await session.execute(stmt)).scalar_one() or 0)
 
 
-def _trimmed_worker_expr(session: AsyncSession) -> Any:
+async def begin_sqlite_read_snapshot(session: AsyncSession) -> None:
+    """Pin one SQLite read snapshot before provenance queries run."""
     bind = session.get_bind()
-    is_pg = bind is not None and bind.dialect.name == "postgresql"
-    trim_fn = func.btrim if is_pg else func.trim
+    if bind is None or bind.dialect.name != "sqlite":
+        return
+    conn = await session.connection()
+    raw = await conn.get_raw_connection()
+    driver_conn = getattr(raw, "driver_connection", None)
+    if not getattr(driver_conn, "in_transaction", False):
+        await conn.exec_driver_sql("BEGIN DEFERRED")
+        (await conn.exec_driver_sql("SELECT 1 FROM sqlite_master LIMIT 1")).first()
+
+
+def _is_postgres(session: AsyncSession) -> bool:
+    bind = session.get_bind()
+    return bind is not None and bind.dialect.name == "postgresql"
+
+
+def _trimmed_worker_expr(session: AsyncSession) -> Any:
+    trim_fn = func.btrim if _is_postgres(session) else func.trim
     return trim_fn(AgentRunTask.assigned_worker_type, _ASCII_WHITESPACE)
+
+
+def _json_string_array_elements(
+    col: Any, *, is_pg: bool, alias_name: str
+) -> tuple[Any, Any, Any]:
+    if is_pg:
+        safe_array = case(
+            (func.json_typeof(col) == "array", col),
+            else_=cast(literal("[]"), JSON),
+        )
+        elem = (
+            func.json_array_elements(safe_array)
+            .table_valued("value")
+            .lateral(alias_name)
+        )
+        elem_text = elem.c.value.op("#>>")(postgresql.array([], type_=Text))
+        return elem, elem_text, func.json_typeof(elem.c.value) == "string"
+    safe_array = case(
+        (func.json_type(col) == "array", col),
+        else_=literal("[]"),
+    )
+    elem = func.json_each(safe_array).table_valued("value", "type").alias(alias_name)
+    return elem, elem.c.value, elem.c.type == "text"
 
 
 def _artifact_filters(
@@ -113,9 +165,7 @@ def _latest_claims_ranked_subq(
     return (
         select(
             AgentClaimSupport.id.label("pk"),
-            func.coalesce(
-                func.json_array_length(AgentClaimSupport.evidence_ids), 0
-            ).label("evidence_array_len"),
+            AgentClaimSupport.evidence_ids.label("evidence_ids"),
             func.row_number()
             .over(
                 partition_by=(
@@ -229,6 +279,7 @@ async def _count_run_provenance_edges_sql(
     organization_id: uuid.UUID,
     counts: Mapping[str, int],
 ) -> int:
+    is_pg = _is_postgres(session)
     scoped_report_candidates, _, _ = _artifact_filters(
         run_id=run_id, organization_id=organization_id
     )
@@ -237,31 +288,97 @@ async def _count_run_provenance_edges_sql(
         organization_id=organization_id,
         scoped_report_candidates=scoped_report_candidates,
     )
+    claim_elem, claim_ev_id, claim_is_str = _json_string_array_elements(
+        ranked.c.evidence_ids, is_pg=is_pg, alias_name="claim_ev_elem"
+    )
+    claim_ev_target = aliased(AgentEvidence)
+    resolved_claim_edges = (
+        select(ranked.c.pk, claim_ev_id.label("ev_id"))
+        .select_from(ranked)
+        .join(claim_elem, true())
+        .join(
+            claim_ev_target,
+            and_(
+                claim_ev_target.evidence_id == claim_ev_id,
+                claim_ev_target.run_id == run_id,
+                claim_ev_target.organization_id == organization_id,
+            ),
+        )
+        .where(
+            ranked.c.rn == 1,
+            ranked.c.evidence_ids.is_not(None),
+            claim_is_str,
+        )
+        .distinct()
+        .subquery()
+    )
     claim_evidence_edges = await _scalar_count(
-        session,
-        select(func.coalesce(func.sum(ranked.c.evidence_array_len), 0)).where(
-            ranked.c.rn == 1
-        ),
+        session, select(func.count()).select_from(resolved_claim_edges)
+    )
+
+    child_ev = aliased(AgentEvidence)
+    parent_ev = aliased(AgentEvidence)
+    parent_elem, parent_id, parent_is_str = _json_string_array_elements(
+        child_ev.parent_evidence_ids, is_pg=is_pg, alias_name="parent_ev_elem"
+    )
+    resolved_parent_edges = (
+        select(child_ev.evidence_id, parent_id.label("parent_id"))
+        .select_from(child_ev)
+        .join(parent_elem, true())
+        .join(
+            parent_ev,
+            and_(
+                parent_ev.evidence_id == parent_id,
+                parent_ev.run_id == run_id,
+                parent_ev.organization_id == organization_id,
+            ),
+        )
+        .where(
+            child_ev.run_id == run_id,
+            child_ev.organization_id == organization_id,
+            child_ev.parent_evidence_ids.is_not(None),
+            parent_is_str,
+            parent_id != child_ev.evidence_id,
+        )
+        .distinct()
+        .subquery()
     )
     parent_evidence_edges = await _scalar_count(
-        session,
-        select(
-            func.coalesce(
-                func.sum(func.json_array_length(AgentEvidence.parent_evidence_ids)),
-                0,
-            )
-        ).where(
-            AgentEvidence.run_id == run_id,
-            AgentEvidence.organization_id == organization_id,
-            AgentEvidence.parent_evidence_ids.is_not(None),
-        ),
+        session, select(func.count()).select_from(resolved_parent_edges)
     )
+
     ev_producer_edges = await _scalar_count(
         session,
-        select(func.count(AgentEvidence.id)).where(
+        select(func.count(AgentEvidence.id))
+        .join(
+            AgentToolInvocation,
+            and_(
+                AgentToolInvocation.tool_invocation_id
+                == AgentEvidence.producer_tool_invocation_id,
+                AgentToolInvocation.run_id == run_id,
+                AgentToolInvocation.organization_id == organization_id,
+            ),
+        )
+        .where(
             AgentEvidence.run_id == run_id,
             AgentEvidence.organization_id == organization_id,
             AgentEvidence.producer_tool_invocation_id.is_not(None),
+        ),
+    )
+    ev_snapshot_edges = await _scalar_count(
+        session,
+        select(func.count(AgentEvidence.id))
+        .join(
+            AgentArtifact,
+            and_(
+                AgentArtifact.artifact_id == AgentEvidence.snapshot_artifact_id,
+                AgentArtifact.run_id == run_id,
+                AgentArtifact.organization_id == organization_id,
+            ),
+        )
+        .where(
+            AgentEvidence.run_id == run_id,
+            AgentEvidence.organization_id == organization_id,
         ),
     )
     trimmed_worker = _trimmed_worker_expr(session)
@@ -287,7 +404,7 @@ async def _count_run_provenance_edges_sql(
         claim_evidence_edges
         + parent_evidence_edges
         + ev_producer_edges
-        + counts["evidence"]
+        + ev_snapshot_edges
         + counts["reports"]
         + counts["claims"]
         + attempt_agent_edges
@@ -588,14 +705,13 @@ async def load_run_provenance_records_with_limit(
     """Load one tenant-scoped run's rows, enforcing node and edge caps before hydrating."""
     org_id = normalize_organization_id(organization_id)
     bind = session.get_bind()
-    if (
-        bind is not None
-        and bind.dialect.name == "postgresql"
-        and not session.in_transaction()
-    ):
-        await session.connection(
-            execution_options={"isolation_level": "REPEATABLE READ"}
-        )
+    if bind is not None and bind.dialect.name == "postgresql":
+        if not session.in_transaction():
+            await session.connection(
+                execution_options={"isolation_level": "REPEATABLE READ"}
+            )
+    elif bind is not None and bind.dialect.name == "sqlite":
+        await begin_sqlite_read_snapshot(session)
 
     run = await RunLifecycleRepository(session).get_run(run_id, organization_id=org_id)
     if run is None:

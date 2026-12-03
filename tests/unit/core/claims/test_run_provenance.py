@@ -1871,3 +1871,73 @@ def test_build_run_provenance_rejects_too_short_known_secrets() -> None:
     # Exactly 8 characters (MIN_REDACTABLE_SECRET_LENGTH) is accepted.
     doc = build_run_provenance(records, known_secret_values=frozenset({"12345678"}))
     assert "prefix" in doc
+
+
+def test_build_run_provenance_edge_limit_counts_only_emitted_edges() -> None:
+    base = _make_fixture_records()
+    ev_2 = base.evidence[1]
+    ev_2_unresolved = AgentEvidence(
+        evidence_id=ev_2.evidence_id,
+        run_id=ev_2.run_id,
+        task_id=ev_2.task_id,
+        organization_id=ev_2.organization_id,
+        source_type=ev_2.source_type,
+        source_uri=ev_2.source_uri,
+        snapshot_artifact_id=ev_2.snapshot_artifact_id,
+        content_sha256=ev_2.content_sha256,
+        locator=ev_2.locator,
+        locator_scheme=ev_2.locator_scheme,
+        locator_start=ev_2.locator_start,
+        locator_end=ev_2.locator_end,
+        trust=ev_2.trust,
+        producer_kind=ev_2.producer_kind,
+        producer_tool_invocation_id=ev_2.producer_tool_invocation_id,
+        parent_evidence_ids=["ev-1", "ev-1", "ev-2", "missing-parent-id"],
+        acquired_at=ev_2.acquired_at,
+    )
+    claim_1 = base.claim_supports[0]
+    claim_1_unresolved = AgentClaimSupport(
+        claim_support_id=claim_1.claim_support_id,
+        run_id=claim_1.run_id,
+        artifact_id=claim_1.artifact_id,
+        claim_id=claim_1.claim_id,
+        organization_id=claim_1.organization_id,
+        claim_text=claim_1.claim_text,
+        status=claim_1.status,
+        evidence_ids=["ev-1", "ev-1", "ev-2", "missing-evidence-id"],
+        evidence_count=4,
+        absent_evidence_reason=claim_1.absent_evidence_reason,
+        evaluator_id=claim_1.evaluator_id,
+        evaluator_version=claim_1.evaluator_version,
+        producer_kind=claim_1.producer_kind,
+        explanation=claim_1.explanation,
+        evaluated_at=claim_1.evaluated_at,
+        recorded_at=claim_1.recorded_at,
+    )
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=(base.evidence[0], ev_2_unresolved, base.evidence[2]),
+        claim_supports=(claim_1_unresolved, base.claim_supports[1]),
+    )
+    doc = build_run_provenance(records, max_edges=12)
+    emitted = sum(
+        len(doc.get(section, {}))
+        for section in (
+            "wasGeneratedBy",
+            "wasDerivedFrom",
+            "hadMember",
+            "wasInfluencedBy",
+            "wasAssociatedWith",
+        )
+    )
+    assert emitted == 12
+    _assert_no_dangling_references(doc)
+
+    with pytest.raises(ProvenanceTooLargeError) as exc_info:
+        build_run_provenance(records, max_edges=11)
+    assert exc_info.value.counts["edges"] == 12

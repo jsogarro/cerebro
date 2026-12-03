@@ -23,7 +23,15 @@ from src.middleware.auth_middleware import get_jwt_service
 from src.models.db.evaluation_result import AgentEvaluationResult
 from src.models.db.session import get_session
 from tests.integration.test_rls_roles import ALEMBIC, _apply_roles, _role_url, _run
-from tests.test_run_read_api import _JWT, CHILD_ROUTES, ORG_A, ORG_B, _as, _seed_run
+from tests.test_run_read_api import (
+    _JWT,
+    CHILD_ROUTES,
+    ORG_A,
+    ORG_B,
+    _as,
+    _seed_provenance_run,
+    _seed_run,
+)
 
 pytestmark = [
     pytest.mark.integration,
@@ -144,3 +152,93 @@ async def test_evaluator_state_ignores_the_page_size(
         await client.get("/api/v1/runs/run-a/evaluations?limit=1", headers=_as(ORG_A))
     ).json()
     assert [s["status"] for s in one["evaluator_states"]] == ["failed"]
+
+
+async def test_provenance_edge_precount_exact_under_postgres_rls(
+    admin_url: str,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy import update
+
+    from src.core.claims import _provenance_loader, run_provenance
+    from src.models.db.claim_support import AgentClaimSupport
+    from src.models.db.evidence import AgentEvidence
+
+    admin = create_async_engine(
+        admin_url.replace("postgresql://", "postgresql+asyncpg://")
+    )
+    try:
+        async with async_sessionmaker(admin, expire_on_commit=False)() as seed:
+            await seed.execute(text("SET session_replication_role = replica"))
+            await _seed_provenance_run(seed, ORG_A, "prov-rls-a")
+            await _seed_provenance_run(
+                seed,
+                ORG_B,
+                "prov-rls-b",
+                upload_uri="uploaded-document://66666666-6666-6666-6666-666666666666",
+            )
+            # Bypass append-only triggers only for seeding unresolved JSON references.
+            await seed.execute(
+                update(AgentEvidence)
+                .where(AgentEvidence.evidence_id == "prov-rls-a-ev-2")
+                .values(
+                    parent_evidence_ids=[
+                        "prov-rls-a-ev-1",
+                        "prov-rls-a-ev-1",
+                        "prov-rls-a-ev-2",
+                        "missing-parent-rls",
+                        "prov-rls-b-ev-1",
+                    ]
+                )
+            )
+            await seed.execute(
+                update(AgentClaimSupport)
+                .where(AgentClaimSupport.claim_support_id == "prov-rls-a-cs-1")
+                .values(
+                    evidence_ids=[
+                        "prov-rls-a-ev-1",
+                        "prov-rls-a-ev-1",
+                        "prov-rls-a-ev-2",
+                        "missing-claim-ev-rls",
+                        "prov-rls-b-ev-1",
+                    ],
+                    evidence_count=5,
+                )
+            )
+            await seed.commit()
+    finally:
+        await admin.dispose()
+
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_EDGES", 12)
+    ok = await client.get("/api/v1/runs/prov-rls-a/provenance", headers=_as(ORG_A))
+    assert ok.status_code == 200, ok.text
+    assert "prov-rls-b" not in ok.text
+    doc = ok.json()
+    emitted = sum(
+        len(doc.get(section, {}))
+        for section in (
+            "wasGeneratedBy",
+            "wasDerivedFrom",
+            "hadMember",
+            "wasInfluencedBy",
+            "wasAssociatedWith",
+        )
+    )
+    assert emitted == 12
+
+    called = False
+
+    async def _fail_if_loaded(*args: object, **kwargs: object) -> list[object]:
+        nonlocal called
+        called = True
+        raise AssertionError("SQL edge pre-count failed to short-circuit on Postgres")
+
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_EDGES", 11)
+    monkeypatch.setattr(_provenance_loader, "_load_latest_claims_sql", _fail_if_loaded)
+    rejected = await client.get(
+        "/api/v1/runs/prov-rls-a/provenance", headers=_as(ORG_A)
+    )
+    assert rejected.status_code == 413, rejected.text
+    assert rejected.json()["error"]["details"]["counts"]["edges"] == 12
+    assert not called
