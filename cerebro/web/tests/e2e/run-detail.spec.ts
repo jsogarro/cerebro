@@ -12,6 +12,12 @@ function createDeferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
+function releaseGateBatch(gates: Map<string, () => void>): void {
+  const batch = Array.from(gates.entries());
+  for (const [key] of batch) gates.delete(key);
+  for (const [, release] of batch) release();
+}
+
 function buildUploadRunStaticResponses(runId: string, objective: string): Record<string, unknown> {
   const runPayload = {
     run_id: runId,
@@ -2795,7 +2801,10 @@ test.describe('inspectable run detail', () => {
     await page.clock.install({ time: new Date('2026-12-03T12:00:00Z') });
     await page.goto(`/app/runs/${runId}`);
     await firstEvidenceRequested.promise;
-    await page.clock.runFor(90_000);
+    const beforeDelay = await page.evaluate(() => Date.now());
+    await page.clock.pauseAt(beforeDelay + 1_000);
+    await page.clock.setSystemTime(beforeDelay + 90_000);
+    await page.clock.runFor(0);
 
     await page.evaluate((target) => {
       const store = window as unknown as {
@@ -2821,6 +2830,7 @@ test.describe('inspectable run detail', () => {
     );
     firstEvidenceGate.resolve();
     await firstEvidenceResponse;
+    await page.clock.runFor(0);
 
     await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
     await expect(page.getByText(inlinePrePurgeExcerpt)).toHaveCount(0);
@@ -2835,6 +2845,7 @@ test.describe('inspectable run detail', () => {
     expect(sawDelayedInline).toBe(false);
 
     // Retry confirms source_purged and stops polling.
+    await page.clock.resume();
     await page.clock.runFor(30_000);
     await expect.poll(() => evidenceCount).toBe(2);
     await expect(page.getByText(inlinePrePurgeExcerpt)).toHaveCount(0);
@@ -3894,10 +3905,14 @@ test.describe('inspectable run detail', () => {
       await page.goto(`/app/runs/${runId}`);
       await page1Requested.promise;
 
-      // Delay page 1 by 65s so inlineStaleId arrives stale-retryable; page 2 then arrives fresh with inlineLiveId.
-      await page.clock.runFor(65_000);
+      // Delay page 1 across a 65s wall-clock gap so inlineStaleId arrives stale-retryable; page 2 then arrives fresh with inlineLiveId.
+      const beforePage1Gap = await page.evaluate(() => Date.now());
+      await page.clock.pauseAt(beforePage1Gap + 1_000);
+      await page.clock.setSystemTime(beforePage1Gap + 65_000);
+      await page.clock.runFor(0);
       page1Gate.resolve();
       await expect.poll(() => evidencePageCalls).toBe(2);
+      await page.clock.resume();
       expect(counts.get(inlineLiveId) ?? 0).toBe(0);
       expect(counts.get(inlineStaleId) ?? 0).toBe(0);
 
@@ -4047,6 +4062,1012 @@ test.describe('inspectable run detail', () => {
       await expect(page.getByText(earlyExcerpt)).toHaveCount(0);
       expect(evidenceCount).toBe(2);
     } finally {
+      for (const resolve of wave1SearchGates.values()) resolve();
+    }
+  });
+
+  test('completes all 24 live upload initial excerpts under four-slot concurrency without starvation from repeated 30s refreshes', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-24-anti-starvation';
+    const uploadIds = Array.from({ length: 24 }, (_, idx) => `ev-upload-starve-${idx + 1}`);
+    const counts = new Map<string, number>();
+    const activeGates = new Map<string, () => void>();
+    let inFlight = 0;
+    let peakInFlight = 0;
+    let evidenceCount = 0;
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify 24 live uploads under 4-slot concurrency all resolve despite repeated 30s high-priority refreshes.',
+      onEvidence: async (route) => {
+        evidenceCount += 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: uploadIds.map((id, idx) => ({
+            evidence_id: id,
+            source_type: 'uploaded_document',
+            source_uri: `urn:cerebro:upload:starve-${idx + 1}`,
+            locator: 'char:0-48',
+            content_sha256: `${String(idx + 1).padStart(2, '0')}${'b'.repeat(62)}`,
+            trust: 'user_supplied',
+            acquired_at: '2026-12-01T10:00:10Z',
+            source_status: 'available',
+          })),
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        const count = (counts.get(id) ?? 0) + 1;
+        counts.set(id, count);
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        const gate = createDeferred();
+        const key = `${id}#${count}`;
+        activeGates.set(key, gate.resolve);
+        await gate.promise;
+        inFlight -= 1;
+        await fulfillJson(route, {
+          evidence_id: id,
+          run_id: runId,
+          locator: 'char:0-48',
+          content_sha256: 'b'.repeat(64),
+          availability: 'available',
+          excerpt: `Upload ${id} wave ${count}`,
+        });
+      },
+    });
+
+    const advanceUploadWave = async () => {
+      await expect.poll(() => activeGates.size).toBe(4);
+      expect(peakInFlight).toBeLessThanOrEqual(4);
+      const batch = Array.from(activeGates.entries());
+      for (const [key] of batch) activeGates.delete(key);
+      await page.clock.runFor(12_000);
+      for (const [, release] of batch) release();
+    };
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+
+      // Simulate 12-second successful excerpt responses in waves of 4 (20 waves = 4 simulated minutes).
+      // Previously, high-priority refreshes starved uploads 13..24 indefinitely (stuck at 12 distinct uploads).
+      for (let waves = 0; counts.size < uploadIds.length && waves < 25; waves += 1) {
+        await advanceUploadWave();
+      }
+
+      // Finish any remaining in-flight requests from the final wave so fetchRunEvidence settles.
+      for (let drain = 0; drain < 12; drain += 1) {
+        releaseGateBatch(activeGates);
+        await page.clock.runFor(200);
+        if (inFlight === 0 && activeGates.size === 0) break;
+      }
+
+      const firstUploadId = uploadIds[0];
+      const lastUploadId = uploadIds[23];
+      if (!firstUploadId || !lastUploadId) throw new Error('Expected 24 upload IDs');
+      expect(counts.size).toBe(24);
+      expect(peakInFlight).toBe(4);
+      expect(evidenceCount).toBe(1);
+      expect(counts.get(firstUploadId)).toBeGreaterThanOrEqual(2);
+      await expect(page.getByText(`Upload ${lastUploadId} wave 1`)).toBeVisible();
+    } finally {
+      releaseGateBatch(activeGates);
+    }
+  });
+
+  test('starts bounded upload refresh scheduling as each evidence page arrives while page 2 hangs even with no pending excerpts', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-page1-inline-while-page2-hangs';
+    const page1UploadId = 'ev-upload-page1-inline';
+    const page2UploadId = 'ev-upload-page2-inline';
+    const page1Sha = '6'.repeat(64);
+    const page2Sha = '7'.repeat(64);
+    const page1Initial = 'Page 1 inline live upload excerpt before 30s revalidation.';
+    const page1Refreshed = 'Page 1 inline live upload excerpt revalidated at 30s while page 2 hung.';
+    const page2Initial = 'Page 2 inline upload excerpt arriving after page 1 already refreshed.';
+    const page2Requested = createDeferred();
+    const page2Gate = createDeferred();
+    let evidenceCalls = 0;
+    let page1ExcerptCalls = 0;
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify first-page inline live upload revalidates at 30s while page 2 hangs even when no page has pending excerpts.',
+      onEvidence: async (route) => {
+        const cursor = new URL(route.request().url()).searchParams.get('cursor');
+        evidenceCalls += 1;
+        if (cursor === null) {
+          const isPostRefreshPoll = page1ExcerptCalls > 0;
+          await fulfillJson(route, {
+            run_id: runId,
+            items: [
+              {
+                evidence_id: page1UploadId,
+                source_type: 'uploaded_document',
+                source_uri: 'urn:cerebro:upload:page1-inline',
+                locator: 'char:0-58',
+                content_sha256: page1Sha,
+                trust: 'user_supplied',
+                acquired_at: '2026-12-01T10:00:10Z',
+                source_status: 'available',
+                availability: 'available',
+                excerpt: isPostRefreshPoll ? page1Refreshed : page1Initial,
+              },
+            ],
+            next_cursor: 'page-2',
+            has_more: true,
+          });
+          return;
+        }
+        page2Requested.resolve();
+        await page2Gate.promise;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: page2UploadId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:page2-inline',
+              locator: 'char:0-68',
+              content_sha256: page2Sha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:12Z',
+              source_status: 'available',
+              availability: 'available',
+              excerpt: page2Initial,
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        if (id === page1UploadId) {
+          page1ExcerptCalls += 1;
+          await fulfillJson(route, {
+            evidence_id: page1UploadId,
+            run_id: runId,
+            locator: 'char:0-58',
+            content_sha256: page1Sha,
+            availability: page1ExcerptCalls === 1 ? 'available' : 'unavailable',
+            excerpt: page1ExcerptCalls === 1 ? page1Refreshed : null,
+          });
+          return;
+        }
+        await fulfillJson(route, {
+          evidence_id: id,
+          run_id: runId,
+          locator: 'char:0-68',
+          content_sha256: page2Sha,
+          availability: 'unavailable',
+          excerpt: null,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await page2Requested.promise;
+      expect(evidenceCalls).toBe(2);
+      expect(page1ExcerptCalls).toBe(0);
+
+      // At t=30.5s while page 2 is still hanging (with zero pending excerpts anywhere),
+      // page 1's inline live upload MUST revalidate via /excerpt.
+      await page.clock.runFor(30_500);
+      await expect.poll(() => page1ExcerptCalls).toBe(1);
+
+      // Release page 2 at t=31s: final collection must reflect page 1's refreshed excerpt, not stale initial text.
+      await page.clock.runFor(500);
+      page2Gate.resolve();
+      await expect(page.getByText(page1Refreshed)).toBeVisible();
+      await expect(page.getByText(page2Initial)).toBeVisible();
+      await expect(page.getByText(page1Initial)).toHaveCount(0);
+    } finally {
+      page2Gate.resolve();
+    }
+  });
+
+  test('polls at remaining 503 retry deadline on collection completion for sole and mixed 503/live uploads', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-503-remaining-deadline';
+    const retryId = 'ev-upload-sole-503-rem';
+    const retrySha = 'a'.repeat(64);
+    const recoveredExcerpt = 'Sole 503 upload recovered at t=30s instead of drifting to t=58s.';
+    const searchWaves = Array.from({ length: 3 }, (unusedWave, wave) => {
+      void unusedWave;
+      return Array.from({ length: 4 }, (unusedSlot, slot) => {
+        void unusedSlot;
+        return `ev-search-503-w${wave + 1}-s${slot + 1}`;
+      });
+    });
+    const allSearchIds = searchWaves.flat();
+    const counts = new Map<string, number>();
+    const wave1SearchGates = new Map<string, () => void>();
+    let evidenceCount = 0;
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify sole retryable 503 upload polls at remaining 30s retry deadline when siblings finish at t=28s.',
+      onEvidence: async (route) => {
+        evidenceCount += 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: retryId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:sole-503-rem',
+              locator: 'char:0-64',
+              content_sha256: retrySha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: 'available',
+            },
+            ...allSearchIds.map((id, idx) => buildSearchBlockerItem(id, idx, '8')),
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        const count = (counts.get(id) ?? 0) + 1;
+        counts.set(id, count);
+        if (id === retryId) {
+          if (count === 1) {
+            await route.fulfill({
+              status: 503,
+              contentType: 'application/json',
+              body: JSON.stringify({ detail: 'Transient 503 at t=0' }),
+            });
+            return;
+          }
+          await fulfillJson(route, {
+            evidence_id: retryId,
+            run_id: runId,
+            locator: 'char:0-64',
+            content_sha256: retrySha,
+            availability: count === 2 ? 'available' : 'unavailable',
+            excerpt: count === 2 ? recoveredExcerpt : null,
+          });
+          return;
+        }
+        if (count === 1) {
+          const gate = createDeferred();
+          wave1SearchGates.set(id, gate.resolve);
+          await gate.promise;
+        }
+        await fulfillJson(route, {
+          evidence_id: id,
+          run_id: runId,
+          locator: 'char:0-20',
+          content_sha256: '8'.repeat(64),
+          availability: 'available',
+          excerpt: `Search ${id}`,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect.poll(() => counts.get(retryId)).toBe(1);
+
+      // Hold search siblings for 28s total (10s + 10s + 8s) so collection finishes at t=28s, 2s before retry deadline.
+      for (const [waveIdx, holdMs] of [
+        [0, 10_000],
+        [1, 10_000],
+        [2, 8_000],
+      ] as const) {
+        const wave = searchWaves[waveIdx];
+        if (!wave) throw new Error('Expected search wave');
+        for (const id of wave) await expect.poll(() => wave1SearchGates.has(id)).toBe(true);
+        await page.clock.runFor(holdMs);
+        for (const id of wave) wave1SearchGates.get(id)?.();
+      }
+
+      await expect(page.getByText(retrySha.slice(0, 12))).toBeVisible();
+      expect(evidenceCount).toBe(1);
+      expect(counts.get(retryId)).toBe(1);
+
+      // Only 2.5s later (t=30.5s, NOT flat +30s at t=58s), TanStack Query MUST poll and recover retryId.
+      await page.clock.runFor(2_500);
+      await expect(page.getByText(recoveredExcerpt)).toBeVisible();
+      expect(evidenceCount).toBe(2);
+      expect(counts.get(retryId)).toBe(2);
+    } finally {
+      for (const resolve of wave1SearchGates.values()) resolve();
+    }
+  });
+
+  test('polls at earliest deadline across mixed 503 retryable and newer live upload siblings', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-mixed-503-live-deadline';
+    const retryId = 'ev-upload-mixed-503';
+    const liveId = 'ev-upload-mixed-live';
+    const retrySha = 'c'.repeat(64);
+    const liveSha = 'd'.repeat(64);
+    const liveInitial = 'Mixed live sibling fetched at t=20s (next refresh at t=50s).';
+    const retryRecovered = 'Mixed 503 sibling recovered at t=30s (10s after t=20s completion).';
+    const searchWaves = Array.from({ length: 2 }, (unusedWave, wave) => {
+      void unusedWave;
+      return Array.from({ length: 4 }, (unusedSlot, slot) => {
+        void unusedSlot;
+        return `ev-search-m503-w${wave + 1}-s${slot + 1}`;
+      });
+    });
+    const allSearchIds = searchWaves.flat();
+    const counts = new Map<string, number>();
+    const wave1SearchGates = new Map<string, () => void>();
+    let evidenceCount = 0;
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify mixed 503 and newer live upload siblings poll at the earlier 503 retry deadline.',
+      onEvidence: async (route) => {
+        evidenceCount += 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: retryId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:mixed-503',
+              locator: 'char:0-66',
+              content_sha256: retrySha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: 'available',
+            },
+            ...allSearchIds.map((id, idx) => buildSearchBlockerItem(id, idx, '9')),
+            {
+              evidence_id: liveId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:mixed-live',
+              locator: 'char:0-60',
+              content_sha256: liveSha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:15Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        const count = (counts.get(id) ?? 0) + 1;
+        counts.set(id, count);
+        if (id === retryId) {
+          if (count === 1) {
+            await route.fulfill({
+              status: 503,
+              contentType: 'application/json',
+              body: JSON.stringify({ detail: 'Transient 503 at t=0 before live sibling resolves at t=20s' }),
+            });
+            return;
+          }
+          await fulfillJson(route, {
+            evidence_id: retryId,
+            run_id: runId,
+            locator: 'char:0-66',
+            content_sha256: retrySha,
+            availability: count === 2 ? 'available' : 'unavailable',
+            excerpt: count === 2 ? retryRecovered : null,
+          });
+          return;
+        }
+        if (id === liveId) {
+          await fulfillJson(route, {
+            evidence_id: liveId,
+            run_id: runId,
+            locator: 'char:0-60',
+            content_sha256: liveSha,
+            availability: 'available',
+            excerpt: liveInitial,
+          });
+          return;
+        }
+        if (count === 1) {
+          const gate = createDeferred();
+          wave1SearchGates.set(id, gate.resolve);
+          await gate.promise;
+        }
+        await fulfillJson(route, {
+          evidence_id: id,
+          run_id: runId,
+          locator: 'char:0-20',
+          content_sha256: '9'.repeat(64),
+          availability: 'available',
+          excerpt: `Search ${id}`,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect.poll(() => counts.get(retryId)).toBe(1);
+
+      // Hold 2 search waves (20s total) so retryId failed at t=0 and liveId resolves fresh at t=20s.
+      for (const wave of searchWaves) {
+        for (const id of wave) await expect.poll(() => wave1SearchGates.has(id)).toBe(true);
+        await page.clock.runFor(10_000);
+        for (const id of wave) wave1SearchGates.get(id)?.();
+      }
+
+      await expect(page.getByText(liveInitial)).toBeVisible();
+      expect(evidenceCount).toBe(1);
+      expect(counts.get(retryId)).toBe(1);
+      expect(counts.get(liveId)).toBe(1);
+
+      // 10.5s after t=20s completion (t=30.5s, NOT t=50s when liveId would refresh), retryId recovers!
+      await page.clock.runFor(10_500);
+      await expect(page.getByText(retryRecovered)).toBeVisible();
+      expect(evidenceCount).toBe(2);
+      expect(counts.get(retryId)).toBe(2);
+    } finally {
+      for (const resolve of wave1SearchGates.values()) resolve();
+    }
+  });
+
+  test('times out a stalled evidence metadata poll, releases fetching state, and recovers on later revalidation', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-evidence-metadata-timeout';
+    const uploadId = 'ev-upload-meta-timeout';
+    const uploadSha = '9'.repeat(64);
+    const initialExcerpt = 'Upload excerpt active before stalled metadata poll.';
+    const refreshedExcerpt = 'Upload excerpt recovered after stalled metadata poll timed out.';
+    const stalledPollCleanup = createDeferred();
+    let evidenceCalls = 0;
+    let abortedEvidenceCalls = 0;
+    let excerptCalls = 0;
+
+    page.on('requestfailed', (request) => {
+      if (new URL(request.url()).pathname.endsWith(`/runs/${runId}/evidence`)) {
+        abortedEvidenceCalls += 1;
+      }
+    });
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify stalled /runs/{runId}/evidence metadata polls fail via bounded timeout and later revalidate.',
+      onEvidence: async (route) => {
+        evidenceCalls += 1;
+        const call = evidenceCalls;
+        if (call === 2) {
+          // Stall the second poll indefinitely: without a bounded metadata timeout this wedges forever.
+          await stalledPollCleanup.promise;
+          return;
+        }
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: uploadId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:meta-timeout',
+              locator: 'char:0-62',
+              content_sha256: uploadSha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        if (id !== uploadId) {
+          await route.fulfill({ status: 404, body: '{}' });
+          return;
+        }
+        excerptCalls += 1;
+        const excerpt = [initialExcerpt, refreshedExcerpt][excerptCalls - 1] ?? null;
+        await fulfillJson(route, {
+          evidence_id: uploadId,
+          run_id: runId,
+          locator: 'char:0-62',
+          content_sha256: uploadSha,
+          availability: excerpt === null ? 'unavailable' : 'available',
+          excerpt,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect(page.getByText(initialExcerpt)).toBeVisible();
+      expect(evidenceCalls).toBe(1);
+
+      // t=30s: background poll #2 fires and stalls indefinitely on /runs/{runId}/evidence.
+      await page.clock.runFor(30_500);
+      await expect.poll(() => evidenceCalls).toBe(2);
+
+      // Advance past the bounded metadata page timeout (45s) + retry delay: stalled poll aborts,
+      // releases fetching state, and subsequent retry recovers the excerpt instead of wedging forever.
+      await page.clock.runFor(50_000);
+      await expect.poll(() => abortedEvidenceCalls).toBe(1);
+      await expect.poll(() => evidenceCalls).toBeGreaterThanOrEqual(3);
+      await expect(page.getByText(refreshedExcerpt)).toBeVisible();
+    } finally {
+      stalledPollCleanup.resolve();
+    }
+  });
+
+  test('lets an already-dispatched upload purge refresh settle when a metadata page times out while navigation still cancels it', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-meta-timeout-keeps-purge-refresh';
+    const uploadId = 'ev-upload-meta-timeout-purge';
+    const uploadSha = '1'.repeat(64);
+    const liveExcerpt =
+      'Cached live upload excerpt whose in-flight purge refresh settles after page 2 times out.';
+    const wave2Blockers = ['ev-meta-b1', 'ev-meta-b2', 'ev-meta-b3', 'ev-meta-b4'];
+    const blockerGates = new Map<string, () => void>();
+    const page2Requested = createDeferred();
+    const page2Stall = createDeferred();
+    const refreshDispatched = createDeferred();
+    const refreshGate = createDeferred();
+    let evidenceWave = 0;
+    let uploadExcerptCalls = 0;
+    let abortedRefreshCalls = 0;
+    let abortedPage2Calls = 0;
+
+    page.on('requestfailed', (request) => {
+      const url = request.url();
+      if (url.includes(`/runs/${runId}/evidence/${uploadId}/excerpt`)) {
+        abortedRefreshCalls += 1;
+      }
+      if (url.includes(`/runs/${runId}/evidence`) && url.includes('cursor=page-2')) {
+        abortedPage2Calls += 1;
+      }
+    });
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify metadata page timeout lets an already-dispatched upload purge refresh finish instead of aborting it.',
+      onEvidence: async (route) => {
+        const cursor = new URL(route.request().url()).searchParams.get('cursor');
+        if (cursor === null) {
+          evidenceWave += 1;
+          if (evidenceWave === 1) {
+            await fulfillJson(route, {
+              run_id: runId,
+              items: [
+                {
+                  evidence_id: uploadId,
+                  source_type: 'uploaded_document',
+                  source_uri: 'urn:cerebro:upload:meta-timeout-purge',
+                  locator: 'char:0-88',
+                  content_sha256: uploadSha,
+                  trust: 'user_supplied',
+                  acquired_at: '2026-12-01T10:00:10Z',
+                  source_status: 'available',
+                  availability: 'available',
+                  excerpt: liveExcerpt,
+                },
+              ],
+              next_cursor: null,
+              has_more: false,
+            });
+            return;
+          }
+          await fulfillJson(route, {
+            run_id: runId,
+            items: [
+              ...wave2Blockers.map((id, idx) => buildSearchBlockerItem(id, idx, '1')),
+              {
+                evidence_id: uploadId,
+                source_type: 'uploaded_document',
+                source_uri: 'urn:cerebro:upload:meta-timeout-purge',
+                locator: 'char:0-88',
+                content_sha256: uploadSha,
+                trust: 'user_supplied',
+                acquired_at: '2026-12-01T10:00:10Z',
+                source_status: 'available',
+              },
+            ],
+            next_cursor: 'page-2',
+            has_more: true,
+          });
+          return;
+        }
+        if (evidenceWave === 2) {
+          page2Requested.resolve();
+        }
+        await page2Stall.promise;
+      },
+      onExcerpt: async (route, id) => {
+        if (wave2Blockers.includes(id)) {
+          if (evidenceWave === 2) {
+            const gate = createDeferred();
+            blockerGates.set(id, gate.resolve);
+            await gate.promise;
+          }
+          await fulfillJson(route, {
+            evidence_id: id,
+            run_id: runId,
+            locator: 'char:0-20',
+            content_sha256: '1'.repeat(64),
+            availability: 'available',
+            excerpt: `Blocker ${id}`,
+          });
+          return;
+        }
+        if (id !== uploadId) {
+          await route.fulfill({ status: 404, body: '{}' });
+          return;
+        }
+        uploadExcerptCalls += 1;
+        const call = uploadExcerptCalls;
+        if (call === 2) {
+          refreshDispatched.resolve();
+          await refreshGate.promise;
+        }
+        await fulfillJson(route, {
+          evidence_id: uploadId,
+          run_id: runId,
+          locator: 'char:0-88',
+          content_sha256: uploadSha,
+          availability: call === 1 ? 'available' : 'unavailable',
+          excerpt: call === 1 ? liveExcerpt : null,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect(page.getByText(liveExcerpt)).toBeVisible();
+
+      // Wave 2 starts at t=30s: 4 blockers hold slots until t=35s, page 2 starts at t=30s and hangs (times out at t=75s).
+      await page.clock.runFor(30_000);
+      await page2Requested.promise;
+      for (const id of wave2Blockers) {
+        await expect.poll(() => blockerGates.has(id)).toBe(true);
+      }
+
+      // Release blockers at t=35s: uploadId dispatches at t=35s (call=1, live) and schedules refresh at t=65s.
+      await page.clock.runFor(5_000);
+      for (const id of wave2Blockers) blockerGates.get(id)?.();
+      await expect.poll(() => uploadExcerptCalls).toBe(1);
+
+      // Advance 30s to t=65s: uploadId's refresh (call=2) dispatches while page 2 is still hanging.
+      await page.clock.runFor(30_000);
+      await refreshDispatched.promise;
+      expect(uploadExcerptCalls).toBe(2);
+
+      // Advance 10.5s to t=75.5s (past page 2's 45s timeout at t=75s, still within call=2's 15s timeout until t=80s):
+      // page 2 times out, but the already-dispatched purge refresh MUST NOT be aborted.
+      await page.clock.runFor(10_500);
+      await expect.poll(() => abortedPage2Calls).toBeGreaterThanOrEqual(1);
+      expect(abortedRefreshCalls).toBe(0);
+
+      // At t=76s, the in-flight purge refresh resolves with unavailable and clears cached plaintext immediately!
+      await page.clock.runFor(500);
+      const purgeResponse = page.waitForResponse((response) =>
+        response.url().includes(`/runs/${runId}/evidence/${uploadId}/excerpt`),
+      );
+      refreshGate.resolve();
+      await purgeResponse;
+      await expect(page.getByText(liveExcerpt)).toHaveCount(0);
+      expect(abortedRefreshCalls).toBe(0);
+    } finally {
+      refreshGate.resolve();
+      page2Stall.resolve();
+      for (const resolve of blockerGates.values()) resolve();
+    }
+  });
+
+  test('cancels an already-dispatched upload refresh immediately on navigation even after a metadata page times out', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-meta-timeout-nav-abort';
+    const uploadId = 'ev-upload-meta-timeout-nav';
+    const uploadSha = '5'.repeat(64);
+    const liveExcerpt =
+      'Cached live upload excerpt whose post-timeout in-flight refresh cancels on navigation.';
+    const wave2Blockers = ['ev-mnav-b1', 'ev-mnav-b2', 'ev-mnav-b3', 'ev-mnav-b4'];
+    const blockerGates = new Map<string, () => void>();
+    const page2Requested = createDeferred();
+    const page2Stall = createDeferred();
+    const refreshDispatched = createDeferred();
+    const refreshGate = createDeferred();
+    let evidenceWave = 0;
+    let uploadExcerptCalls = 0;
+    let abortedRefreshCalls = 0;
+    let abortedPage2Calls = 0;
+
+    page.on('requestfailed', (request) => {
+      const url = request.url();
+      if (url.includes(`/runs/${runId}/evidence/${uploadId}/excerpt`)) {
+        abortedRefreshCalls += 1;
+      }
+      if (url.includes(`/runs/${runId}/evidence`) && url.includes('cursor=page-2')) {
+        abortedPage2Calls += 1;
+      }
+    });
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify navigation abort cancels an already-dispatched upload refresh immediately after a metadata page timeout.',
+      onEvidence: async (route) => {
+        const cursor = new URL(route.request().url()).searchParams.get('cursor');
+        if (cursor === null) {
+          evidenceWave += 1;
+          const isWave1 = evidenceWave === 1;
+          await fulfillJson(route, {
+            run_id: runId,
+            items: isWave1
+              ? [
+                  {
+                    evidence_id: uploadId,
+                    source_type: 'uploaded_document',
+                    source_uri: 'urn:cerebro:upload:meta-timeout-nav',
+                    locator: 'char:0-84',
+                    content_sha256: uploadSha,
+                    trust: 'user_supplied',
+                    acquired_at: '2026-12-01T10:00:10Z',
+                    source_status: 'available',
+                    availability: 'available',
+                    excerpt: liveExcerpt,
+                  },
+                ]
+              : [
+                  ...wave2Blockers.map((id, idx) => buildSearchBlockerItem(id, idx, '5')),
+                  {
+                    evidence_id: uploadId,
+                    source_type: 'uploaded_document',
+                    source_uri: 'urn:cerebro:upload:meta-timeout-nav',
+                    locator: 'char:0-84',
+                    content_sha256: uploadSha,
+                    trust: 'user_supplied',
+                    acquired_at: '2026-12-01T10:00:10Z',
+                    source_status: 'available',
+                  },
+                ],
+            next_cursor: isWave1 ? null : 'page-2',
+            has_more: !isWave1,
+          });
+          return;
+        }
+        if (evidenceWave === 2) page2Requested.resolve();
+        await page2Stall.promise;
+      },
+      onExcerpt: async (route, id) => {
+        if (wave2Blockers.includes(id)) {
+          if (evidenceWave === 2) {
+            const gate = createDeferred();
+            blockerGates.set(id, gate.resolve);
+            await gate.promise;
+          }
+          await fulfillJson(route, {
+            evidence_id: id,
+            run_id: runId,
+            locator: 'char:0-20',
+            content_sha256: '5'.repeat(64),
+            availability: 'available',
+            excerpt: `Blocker ${id}`,
+          });
+          return;
+        }
+        uploadExcerptCalls += 1;
+        if (uploadExcerptCalls === 2) {
+          refreshDispatched.resolve();
+          await refreshGate.promise;
+          return;
+        }
+        await fulfillJson(route, {
+          evidence_id: uploadId,
+          run_id: runId,
+          locator: 'char:0-84',
+          content_sha256: uploadSha,
+          availability: 'available',
+          excerpt: liveExcerpt,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect(page.getByText(liveExcerpt)).toBeVisible();
+
+      await page.clock.runFor(30_000);
+      await page2Requested.promise;
+      for (const id of wave2Blockers) await expect.poll(() => blockerGates.has(id)).toBe(true);
+
+      await page.clock.runFor(5_000);
+      for (const id of wave2Blockers) blockerGates.get(id)?.();
+      await expect.poll(() => uploadExcerptCalls).toBe(1);
+
+      await page.clock.runFor(30_000);
+      await refreshDispatched.promise;
+
+      // Page 2 times out at t=75s, leaving call=2 refresh in flight; pause timers so only navigation abort can cancel it.
+      await page.clock.runFor(10_500);
+      await expect.poll(() => abortedPage2Calls).toBeGreaterThanOrEqual(1);
+      expect(abortedRefreshCalls).toBe(0);
+
+      const beforeNav = await page.evaluate(() => Date.now());
+      await page.clock.pauseAt(beforeNav + 100);
+      await page.getByRole('button', { name: 'Back to run ledger' }).click();
+      await page.clock.runFor(0);
+      await expect.poll(() => abortedRefreshCalls, { timeout: 2_000 }).toBe(1);
+      await page.clock.resume();
+      await expect(page.getByRole('link', { name: /Open run/ }).first()).toBeVisible();
+    } finally {
+      refreshGate.resolve();
+      page2Stall.resolve();
+      for (const resolve of blockerGates.values()) resolve();
+    }
+  });
+
+  test('seeds shared scheduler from cached upload 503 retry deadlines during a slow metadata page and deduplicates when metadata arrives', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-seed-cached-503-retry';
+    const liveId = 'ev-upload-seed-live';
+    const retryId = 'ev-upload-seed-503';
+    const liveSha = '2'.repeat(64);
+    const retrySha = '3'.repeat(64);
+    const liveExcerpt = 'Live sibling triggering poll at t=30s while metadata page is slow.';
+    const retryRecovered = 'Cached 503 upload recovered at t=50s while slow metadata page finishes at t=70s.';
+    const searchWaves = Array.from({ length: 2 }, (unusedWave, wave) => {
+      void unusedWave;
+      return Array.from({ length: 4 }, (unusedSlot, slot) => {
+        void unusedSlot;
+        return `ev-search-seed-w${wave + 1}-s${slot + 1}`;
+      });
+    });
+    const allSearchIds = searchWaves.flat();
+    const counts = new Map<string, number>();
+    const wave1SearchGates = new Map<string, () => void>();
+    const poll2MetaRequested = createDeferred();
+    const poll2MetaGate = createDeferred();
+    let evidenceCalls = 0;
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify cached upload 503 retry due at t=50s runs on free scheduler during a slow metadata page (t=30s..t=70s) and deduplicates on metadata arrival.',
+      onEvidence: async (route) => {
+        evidenceCalls += 1;
+        if (evidenceCalls === 2) {
+          poll2MetaRequested.resolve();
+          await poll2MetaGate.promise;
+        }
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: liveId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:seed-live',
+              locator: 'char:0-65',
+              content_sha256: liveSha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: 'available',
+            },
+            ...allSearchIds.map((id, idx) => buildSearchBlockerItem(id, idx, '4')),
+            {
+              evidence_id: retryId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:seed-503',
+              locator: 'char:0-79',
+              content_sha256: retrySha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:15Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        const count = (counts.get(id) ?? 0) + 1;
+        counts.set(id, count);
+        if (id === liveId) {
+          await fulfillJson(route, {
+            evidence_id: liveId,
+            run_id: runId,
+            locator: 'char:0-65',
+            content_sha256: liveSha,
+            availability: 'available',
+            excerpt: liveExcerpt,
+          });
+          return;
+        }
+        if (id === retryId) {
+          if (count === 1) {
+            await route.fulfill({
+              status: 503,
+              contentType: 'application/json',
+              body: JSON.stringify({ detail: 'Transient 503 at t=20s; retry due at t=50s' }),
+            });
+            return;
+          }
+          await fulfillJson(route, {
+            evidence_id: retryId,
+            run_id: runId,
+            locator: 'char:0-79',
+            content_sha256: retrySha,
+            availability: 'available',
+            excerpt: retryRecovered,
+          });
+          return;
+        }
+        if (count === 1) {
+          const gate = createDeferred();
+          wave1SearchGates.set(id, gate.resolve);
+          await gate.promise;
+        }
+        await fulfillJson(route, {
+          evidence_id: id,
+          run_id: runId,
+          locator: 'char:0-20',
+          content_sha256: '4'.repeat(64),
+          availability: 'available',
+          excerpt: `Search ${id}`,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect.poll(() => counts.get(liveId)).toBe(1);
+
+      // Hold 2 search waves (20s total) so liveId resolved at t=0 (poll due at t=30s)
+      // and retryId hits 503 at t=20s (retry due at t=50s).
+      for (const wave of searchWaves) {
+        for (const id of wave) await expect.poll(() => wave1SearchGates.has(id)).toBe(true);
+        await page.clock.runFor(10_000);
+        for (const id of wave) wave1SearchGates.get(id)?.();
+      }
+
+      await expect(page.getByText(liveExcerpt)).toBeVisible();
+      expect(counts.get(retryId)).toBe(1);
+
+      // At t=30s, poll #2 starts for liveId, and its /evidence metadata page is slow (held until t=70s).
+      await page.clock.runFor(10_500);
+      await poll2MetaRequested.promise;
+      expect(counts.get(retryId)).toBe(1);
+
+      // Advance 20s to t=50.5s while metadata page is STILL pending (20.5s < 45s timeout):
+      // seeded retry for retryId MUST run on the free scheduler and render recovered text NOW!
+      await page.clock.runFor(20_000);
+      await expect.poll(() => counts.get(retryId)).toBe(2);
+      await expect(page.getByText(retryRecovered)).toBeVisible();
+
+      // Advance another 19.5s to t=70s (40s metadata duration, under 45s timeout) and release metadata page:
+      // retryId MUST deduplicate (no duplicate 3rd /excerpt call on arrival) and remain visible!
+      await page.clock.runFor(19_500);
+      poll2MetaGate.resolve();
+      await expect.poll(() => counts.get(liveId)).toBe(2);
+      expect(counts.get(retryId)).toBe(2);
+      await expect(page.getByText(retryRecovered)).toBeVisible();
+    } finally {
+      poll2MetaGate.resolve();
       for (const resolve of wave1SearchGates.values()) resolve();
     }
   });

@@ -13,6 +13,7 @@ import {
   advanceUploadClock,
   applyUploadEvidenceUpdate,
   createBoundedScheduler,
+  EVIDENCE_PAGE_REQUEST_TIMEOUT_MS,
   evidenceRefetchInterval,
   EXCERPT_REQUEST_TIMEOUT_MS,
   expireStaleUploadEvidence,
@@ -33,6 +34,74 @@ import {
   unavailableEvidenceFixture,
   workbenchContractFixtures,
 } from './fixtures/workbench-contract-fixtures';
+
+async function runAntiStarvationTrial(
+  totalUploads: number,
+): Promise<{ normalCompleted: number; highCompleted: number; peak: number }> {
+  const scheduler = createBoundedScheduler(4);
+  let active = 0;
+  let peak = 0;
+  let normalCompleted = 0;
+  let highCompleted = 0;
+  let stopped = false;
+  const inFlightGates: (() => void)[] = [];
+
+  const runTask = (kind: 'normal' | 'high') =>
+    scheduler.run(
+      () =>
+        new Promise<void>((resolve) => {
+          active += 1;
+          peak = Math.max(peak, active);
+          inFlightGates.push(() => {
+            active -= 1;
+            if (kind === 'normal') normalCompleted += 1;
+            else highCompleted += 1;
+            resolve();
+          });
+        }),
+      undefined,
+      { priority: kind },
+    );
+
+  const refreshTasks: Promise<void>[] = [];
+  const enqueueRefreshLoop = () => {
+    if (stopped) return;
+    const p = runTask('high').then(() => {
+      if (!stopped && normalCompleted < totalUploads) enqueueRefreshLoop();
+    });
+    refreshTasks.push(p);
+  };
+
+  const initialTasks = Array.from({ length: totalUploads }, () =>
+    runTask('normal').then(() => {
+      if (normalCompleted <= 12) enqueueRefreshLoop();
+    }),
+  );
+
+  const flushBatch = async () => {
+    const batch = inFlightGates.splice(0, inFlightGates.length);
+    for (const release of batch) release();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    return batch.length;
+  };
+
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  const maxWaves = totalUploads * 4 + 20;
+  for (let waves = 0; waves < maxWaves; waves += 1) {
+    if (normalCompleted >= totalUploads) break;
+    expect(active).toBeLessThanOrEqual(4);
+    const released = await flushBatch();
+    expect(released).toBeGreaterThan(0);
+  }
+
+  stopped = true;
+  expect(normalCompleted).toBe(totalUploads);
+  while (inFlightGates.length > 0) await flushBatch();
+
+  await Promise.all(initialTasks);
+  await Promise.all(refreshTasks);
+  return { normalCompleted, highCompleted, peak };
+}
 
 test.describe('workbench transport contracts', () => {
   test('keeps every documented lifecycle state distinct', () => {
@@ -1211,6 +1280,10 @@ test.describe('workbench transport contracts', () => {
   test('prioritizes high-priority upload refresh/retry tasks ahead of queued normal tasks without exceeding concurrency cap', async () => {
     expect(EXCERPT_REQUEST_TIMEOUT_MS).toBeGreaterThan(0);
     expect(EXCERPT_REQUEST_TIMEOUT_MS).toBeLessThan(UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS);
+    expect(EVIDENCE_PAGE_REQUEST_TIMEOUT_MS).toBeGreaterThan(
+      UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS,
+    );
+    expect(EVIDENCE_PAGE_REQUEST_TIMEOUT_MS).toBeLessThan(UPLOAD_EVIDENCE_FRESHNESS_TTL_MS);
 
     const scheduler = createBoundedScheduler(2);
     const started: string[] = [];
@@ -1708,6 +1781,199 @@ test.describe('workbench transport contracts', () => {
         excerpt: null,
       });
       expect(finalData?.uploadExcerptReceivedAt?.['ev-upload-a']).toBeUndefined();
+    } finally {
+      unsubscribe();
+      queryClient.clear();
+    }
+  });
+
+  test('prevents repeated high-priority refreshes from starving queued normal tasks across 24 and 200 uploads', async () => {
+    const small = await runAntiStarvationTrial(24);
+    expect(small.normalCompleted).toBe(24);
+    expect(small.highCompleted).toBeGreaterThan(0);
+    expect(small.peak).toBe(4);
+
+    const large = await runAntiStarvationTrial(200);
+    expect(large.normalCompleted).toBe(200);
+    expect(large.highCompleted).toBeGreaterThan(0);
+    expect(large.peak).toBe(4);
+  });
+
+  test('retains per-upload retryable 503 deadline across completion, setQueryData restarts, and mixed 503/live siblings', () => {
+    const base = adaptEvidenceCollection({
+      items: [
+        {
+          ...unavailableEvidenceFixture,
+          evidence_id: 'ev-upload-503',
+          source_type: 'uploaded_document',
+          excerpt: null,
+        },
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-live',
+          source_type: 'uploaded_document',
+          excerpt: 'Live sibling upload excerpt',
+        },
+      ],
+    });
+    const unavailable503 = adaptEvidence({
+      ...unavailableEvidenceFixture,
+      evidence_id: 'ev-upload-503',
+      source_type: 'uploaded_document',
+      excerpt: null,
+    }).value;
+    const liveSibling = adaptEvidence({
+      ...availableEvidenceFixture,
+      evidence_id: 'ev-upload-live',
+      source_type: 'uploaded_document',
+      excerpt: 'Live sibling refreshed at t=20s',
+    }).value;
+    const purged503 = adaptEvidence({
+      ...unavailableEvidenceFixture,
+      evidence_id: 'ev-upload-503',
+      source_type: 'uploaded_document',
+      source_status: 'source_purged',
+      excerpt: null,
+    }).value;
+    if (!unavailable503 || !liveSibling || !purged503) {
+      throw new Error('Expected upload evidence fixtures');
+    }
+
+    // Sole 503 upload failed at t=1_000: collection completes at t=29_000 -> 2s remaining, not flat 30s.
+    const soleBase = adaptEvidenceCollection({
+      items: [
+        {
+          ...unavailableEvidenceFixture,
+          evidence_id: 'ev-upload-503',
+          source_type: 'uploaded_document',
+          excerpt: null,
+        },
+      ],
+    });
+    const soleWith503 = applyUploadEvidenceUpdate(
+      soleBase,
+      {
+        evidence: unavailable503,
+        receivedAt: null,
+        dispatchedAt: 1_000,
+        wallReceivedAt: 1_000_000,
+        dispatchSequence: 1,
+        retryable: true,
+      },
+      { monotonicMs: 1_000, wallMs: 1_000_000 },
+    );
+    expect(
+      evidenceRefetchInterval('completed', soleWith503, {
+        failureCount: 0,
+        now: { monotonicMs: 29_000, wallMs: 1_028_000 },
+      }),
+    ).toBe(2_000);
+
+    // At or past 30s since 503, clamp to 1ms.
+    expect(
+      evidenceRefetchInterval('completed', soleWith503, {
+        failureCount: 0,
+        now: { monotonicMs: 32_000, wallMs: 1_031_000 },
+      }),
+    ).toBe(1);
+
+    // Mixed 503 (t=1_000) + live sibling (t=20_000): at t=21_000 minimum deadline is 10s (from 503), not 29s (from live).
+    const mixedInitial = applyUploadEvidenceUpdate(
+      {
+        ...base,
+        uploadExcerptReceivedAt: { 'ev-upload-live': 20_000 },
+        uploadExcerptWallReceivedAt: { 'ev-upload-live': 1_019_000 },
+        uploadExcerptWatermarks: { 'ev-upload-live': { dispatchedAt: 20_000, sequence: 2 } },
+      },
+      {
+        evidence: unavailable503,
+        receivedAt: null,
+        dispatchedAt: 1_000,
+        wallReceivedAt: 1_000_000,
+        dispatchSequence: 1,
+        retryable: true,
+      },
+      { monotonicMs: 20_000, wallMs: 1_019_000 },
+    );
+    expect(
+      evidenceRefetchInterval('completed', mixedInitial, {
+        failureCount: 0,
+        now: { monotonicMs: 21_000, wallMs: 1_020_000 },
+      }),
+    ).toBe(10_000);
+
+    // Mid-interval setQueryData updating live sibling at t=25_000 must still preserve 503's 6s remaining deadline.
+    const afterSiblingUpdate = applyUploadEvidenceUpdate(
+      mixedInitial,
+      {
+        evidence: liveSibling,
+        receivedAt: 25_000,
+        wallReceivedAt: 1_024_000,
+        dispatchedAt: 25_000,
+        dispatchSequence: 3,
+        retryable: false,
+      },
+      { monotonicMs: 25_000, wallMs: 1_024_000 },
+    );
+    expect(
+      evidenceRefetchInterval('completed', afterSiblingUpdate, {
+        failureCount: 0,
+        now: { monotonicMs: 25_000, wallMs: 1_024_000 },
+      }),
+    ).toBe(6_000);
+
+    // Real TanStack QueryClient + QueryObserver restarts timer with 6s remaining, not flat 30s.
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const observedIntervals: (number | false)[] = [];
+    let currentMono = 21_000;
+    let currentWall = 1_020_000;
+    const queryKey = ['runs', 'detail', 'run-503-deadline-observer', 'evidence'] as const;
+    queryClient.setQueryData(queryKey, mixedInitial);
+    const observer = new QueryObserver(queryClient, {
+      queryKey,
+      queryFn: async () => mixedInitial,
+      enabled: true,
+      staleTime: Infinity,
+      refetchInterval: (query) => {
+        const interval = evidenceRefetchInterval('completed', query.state.data, {
+          failureCount: query.state.fetchFailureCount,
+          now: { monotonicMs: currentMono, wallMs: currentWall },
+        });
+        observedIntervals.push(interval);
+        return interval;
+      },
+      structuralSharing: (previous, next) =>
+        reconcileEvidenceCollection(
+          previous as typeof mixedInitial | undefined,
+          next as typeof mixedInitial,
+        ),
+    });
+    let notifications = 0;
+    const unsubscribe = observer.subscribe(() => {
+      notifications += 1;
+    });
+    try {
+      expect(observedIntervals.at(-1)).toBe(10_000);
+      currentMono = 25_000;
+      currentWall = 1_024_000;
+      queryClient.setQueryData(queryKey, afterSiblingUpdate);
+      expect(observedIntervals.at(-1)).toBe(6_000);
+      expect(notifications).toBeGreaterThanOrEqual(1);
+
+      // Confirming purge on 503 upload clears its retry deadline so live sibling (t=25_000) governs (30s).
+      const afterPurge = applyUploadEvidenceUpdate(
+        afterSiblingUpdate,
+        {
+          evidence: purged503,
+          receivedAt: null,
+          dispatchedAt: 25_000,
+          dispatchSequence: 4,
+          retryable: false,
+        },
+        { monotonicMs: 25_000, wallMs: 1_024_000 },
+      );
+      queryClient.setQueryData(queryKey, afterPurge);
+      expect(observedIntervals.at(-1)).toBe(30_000);
     } finally {
       unsubscribe();
       queryClient.clear();

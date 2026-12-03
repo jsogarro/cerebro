@@ -173,6 +173,7 @@ const ACTIVE_POLL_INTERVAL_MS = 2_000;
 export const UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS = 30_000;
 export const UPLOAD_EVIDENCE_FRESHNESS_TTL_MS = UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS * 2;
 export const EXCERPT_REQUEST_TIMEOUT_MS = 15_000;
+export const EVIDENCE_PAGE_REQUEST_TIMEOUT_MS = 45_000;
 const UPLOAD_CLOCK_DIVERGENCE_TOLERANCE_MS = 1_000;
 const UPLOAD_EVIDENCE_WAKE_CHECK_INTERVAL_MS = 1_000;
 const MAX_POLL_FAILURES = 3;
@@ -541,6 +542,8 @@ export interface EvidenceCollectionContract extends CollectionContract<Evidence>
   retryableUploadEvidenceIds?: readonly string[];
   uploadExcerptReceivedAt?: Readonly<Record<string, number>>;
   uploadExcerptWallReceivedAt?: Readonly<Record<string, number>>;
+  uploadExcerptRetryAt?: Readonly<Record<string, number>>;
+  uploadExcerptWallRetryAt?: Readonly<Record<string, number>>;
   uploadExcerptWatermarks?: Readonly<Record<string, UploadEvidenceWatermark>>;
 }
 
@@ -1123,6 +1126,8 @@ interface ResolvedEvidenceExcerpt {
   retryable: boolean;
   receivedAt: number;
   wallReceivedAt: number;
+  retryAt?: number;
+  wallRetryAt?: number;
   dispatchSequence: number;
 }
 
@@ -1130,6 +1135,8 @@ export interface UploadEvidenceUpdate {
   evidence: Evidence;
   receivedAt: number | null;
   wallReceivedAt?: number | null;
+  retryAt?: number | null;
+  wallRetryAt?: number | null;
   dispatchedAt?: number | null;
   dispatchSequence?: number;
   retryable: boolean;
@@ -1198,6 +1205,8 @@ function resolveExcerptPayload(
       retryable: true,
       receivedAt: context.dispatchClock.monotonicMs,
       wallReceivedAt: context.dispatchClock.wallMs,
+      retryAt: context.arrivalClock.monotonicMs,
+      wallRetryAt: context.arrivalClock.wallMs,
       dispatchSequence: context.dispatchSequence,
     };
   }
@@ -1225,22 +1234,28 @@ function handleExcerptFetchError(
 ): ResolvedEvidenceExcerpt {
   if (context.signal?.aborted) throw error;
   if (context.didTimeout) {
+    const errorClock = captureUploadClock();
     return {
       availability: 'unavailable',
       excerpt: null,
       retryable: true,
       receivedAt: context.dispatchClock.monotonicMs,
       wallReceivedAt: context.dispatchClock.wallMs,
+      retryAt: errorClock.monotonicMs,
+      wallRetryAt: errorClock.wallMs,
       dispatchSequence: context.dispatchSequence,
     };
   }
   if (isAbortLikeError(error, context.signal) || !axios.isAxiosError(error)) throw error;
+  const retryable = isRetryableExcerptError(error);
+  const errorClock = retryable ? captureUploadClock() : context.dispatchClock;
   return {
     availability: 'unavailable',
     excerpt: null,
-    retryable: isRetryableExcerptError(error),
+    retryable,
     receivedAt: context.dispatchClock.monotonicMs,
     wallReceivedAt: context.dispatchClock.wallMs,
+    ...(retryable ? { retryAt: errorClock.monotonicMs, wallRetryAt: errorClock.wallMs } : {}),
     dispatchSequence: context.dispatchSequence,
   };
 }
@@ -1311,6 +1326,7 @@ interface EnrichedEvidenceEntry {
   dispatchedAt?: number;
   dispatchSequence?: number;
   uploadReceipt?: UploadReceipt;
+  retryReceipt?: UploadReceipt;
 }
 
 function inlineUploadReceipt(
@@ -1349,6 +1365,7 @@ function enrichInlineEvidenceEntry(
       retryable: true,
       dispatchedAt: pageClock.monotonicMs,
       dispatchSequence: pageDispatchSequence,
+      retryReceipt: inlineUploadReceipt(sourceType, evidenceId, pageArrivalClock),
     };
   }
   return {
@@ -1388,6 +1405,38 @@ function enrichSyncEvidenceEntry(
   return null;
 }
 
+function buildResolvedAsyncEntry(
+  item: Record<string, unknown>,
+  meta: { evidenceId: string; sourceType: string | null },
+  resolved: ResolvedEvidenceExcerpt,
+): EnrichedEvidenceEntry {
+  const isLive = resolved.availability === 'available' || resolved.excerpt !== null;
+  const updatedItem: Record<string, unknown> = {
+    ...item,
+    availability: resolved.availability,
+    excerpt: resolved.excerpt,
+  };
+  delete updatedItem.availability_status;
+  const retryableUpload = meta.sourceType === 'uploaded_document' && resolved.retryable;
+  const receiptClock = { monotonicMs: resolved.receivedAt, wallMs: resolved.wallReceivedAt };
+  const retryClock = {
+    monotonicMs: resolved.retryAt ?? resolved.receivedAt,
+    wallMs: resolved.wallRetryAt ?? resolved.wallReceivedAt,
+  };
+  return {
+    item: updatedItem,
+    retryable: retryableUpload,
+    dispatchedAt: resolved.receivedAt,
+    dispatchSequence: resolved.dispatchSequence,
+    uploadReceipt: isLive
+      ? inlineUploadReceipt(meta.sourceType, meta.evidenceId, receiptClock)
+      : undefined,
+    retryReceipt: retryableUpload
+      ? inlineUploadReceipt(meta.sourceType, meta.evidenceId, retryClock)
+      : undefined,
+  };
+}
+
 async function enrichAsyncEvidenceEntry(
   runId: string,
   entry: PagedEvidenceEntry,
@@ -1417,25 +1466,7 @@ async function enrichAsyncEvidenceEntry(
     }
     return { item, retryable: false };
   }
-  const isLive = resolved.availability === 'available' || resolved.excerpt !== null;
-  const updatedItem: Record<string, unknown> = {
-    ...item,
-    availability: resolved.availability,
-    excerpt: resolved.excerpt,
-  };
-  delete updatedItem.availability_status;
-  return {
-    item: updatedItem,
-    retryable: sourceType === 'uploaded_document' && resolved.retryable,
-    dispatchedAt: resolved.receivedAt,
-    dispatchSequence: resolved.dispatchSequence,
-    uploadReceipt: isLive
-      ? inlineUploadReceipt(sourceType, evidenceId, {
-          monotonicMs: resolved.receivedAt,
-          wallMs: resolved.wallReceivedAt,
-        })
-      : undefined,
-  };
+  return buildResolvedAsyncEntry(item, { evidenceId, sourceType }, resolved);
 }
 
 function publishUploadEntry(
@@ -1454,6 +1485,8 @@ function publishUploadEntry(
     evidence: adapted.value,
     receivedAt: isLive ? (entry.uploadReceipt?.receivedAt ?? null) : null,
     wallReceivedAt: isLive ? (entry.uploadReceipt?.wallReceivedAt ?? null) : null,
+    retryAt: entry.retryable ? (entry.retryReceipt?.receivedAt ?? entry.dispatchedAt ?? null) : null,
+    wallRetryAt: entry.retryable ? (entry.retryReceipt?.wallReceivedAt ?? null) : null,
     dispatchedAt: entry.dispatchedAt ?? null,
     dispatchSequence: entry.dispatchSequence,
     retryable: entry.retryable,
@@ -1527,18 +1560,25 @@ function readUploadEvidenceId(item: unknown): string | null {
 function collectUploadMetadata(results: EnrichedEvidenceEntry[]): {
   monotonic: Record<string, number>;
   wall: Record<string, number>;
+  retryMonotonic: Record<string, number>;
+  retryWall: Record<string, number>;
   watermarks: Record<string, UploadEvidenceWatermark>;
   retryableIds: string[];
 } {
   const monotonic = new Map<string, number>();
   const wall = new Map<string, number>();
+  const retryMonotonic = new Map<string, number>();
+  const retryWall = new Map<string, number>();
   const watermarks = new Map<string, UploadEvidenceWatermark>();
   const retryableIds = new Set<string>();
   for (const result of results) {
     recordEarliestReceipt(monotonic, wall, result.uploadReceipt);
     const evidenceId = readUploadEvidenceId(result.item);
     if (evidenceId === null) continue;
-    if (result.retryable) retryableIds.add(evidenceId);
+    if (result.retryable) {
+      retryableIds.add(evidenceId);
+      recordEarliestReceipt(retryMonotonic, retryWall, result.retryReceipt);
+    }
     if (result.dispatchedAt === undefined) continue;
     const candidate = buildWatermark(result.dispatchedAt, result.dispatchSequence);
     if (isWatermarkNewer(watermarks.get(evidenceId), candidate)) {
@@ -1548,6 +1588,8 @@ function collectUploadMetadata(results: EnrichedEvidenceEntry[]): {
   return {
     monotonic: Object.fromEntries(monotonic),
     wall: Object.fromEntries(wall),
+    retryMonotonic: Object.fromEntries(retryMonotonic),
+    retryWall: Object.fromEntries(retryWall),
     watermarks: Object.fromEntries(watermarks),
     retryableIds: Array.from(retryableIds),
   };
@@ -1594,9 +1636,9 @@ function enqueueQueuedTask(queue: QueuedTask[], task: Omit<QueuedTask, 'onAbort'
   queue.push(entry);
 }
 
-function dequeueNextTask(highQueue: QueuedTask[], normalQueue: QueuedTask[]): QueuedTask | null {
-  while (highQueue.length > 0 || normalQueue.length > 0) {
-    const next = highQueue.shift() ?? normalQueue.shift();
+function shiftLiveTask(queue: QueuedTask[]): QueuedTask | null {
+  while (queue.length > 0) {
+    const next = queue.shift();
     if (next === undefined) return null;
     if (next.signal && next.onAbort) {
       next.signal.removeEventListener('abort', next.onAbort);
@@ -1610,18 +1652,49 @@ function dequeueNextTask(highQueue: QueuedTask[], normalQueue: QueuedTask[]): Qu
   return null;
 }
 
+interface SchedulerQueues {
+  high: QueuedTask[];
+  normal: QueuedTask[];
+}
+
+interface FairnessConfig {
+  consecutiveHigh: number;
+  highBurstLimit: number;
+}
+
+function dequeueFairTask(
+  queues: SchedulerQueues,
+  config: FairnessConfig,
+): { task: QueuedTask | null; nextConsecutiveHigh: number } {
+  const { consecutiveHigh, highBurstLimit } = config;
+  if (consecutiveHigh >= highBurstLimit) {
+    const normal = shiftLiveTask(queues.normal);
+    if (normal !== null) return { task: normal, nextConsecutiveHigh: 0 };
+    return { task: shiftLiveTask(queues.high), nextConsecutiveHigh: consecutiveHigh };
+  }
+  const high = shiftLiveTask(queues.high);
+  if (high !== null) {
+    const nextCount = queues.normal.length > 0 ? consecutiveHigh + 1 : consecutiveHigh;
+    return { task: high, nextConsecutiveHigh: nextCount };
+  }
+  const normal = shiftLiveTask(queues.normal);
+  return { task: normal, nextConsecutiveHigh: normal === null ? consecutiveHigh : 0 };
+}
+
 export function createBoundedScheduler(concurrency: number): BoundedScheduler {
   const limit = Math.max(1, concurrency);
+  const highBurstLimit = Math.max(1, Math.floor(limit / 2));
   let active = 0;
-  const highQueue: QueuedTask[] = [];
-  const normalQueue: QueuedTask[] = [];
+  let consecutiveHigh = 0;
+  const queues: SchedulerQueues = { high: [], normal: [] };
 
   const drain = () => {
     while (active < limit) {
-      const next = dequeueNextTask(highQueue, normalQueue);
-      if (next === null) break;
+      const result = dequeueFairTask(queues, { consecutiveHigh, highBurstLimit });
+      consecutiveHigh = result.nextConsecutiveHigh;
+      if (result.task === null) break;
       active += 1;
-      next.execute();
+      result.task.execute();
     }
   };
 
@@ -1652,34 +1725,18 @@ export function createBoundedScheduler(concurrency: number): BoundedScheduler {
         const cancel = () => {
           reject(signal ? abortErrorForSignal(signal) : new Error('The operation was aborted.'));
         };
-        const targetQueue = options?.priority === 'high' ? highQueue : normalQueue;
-        enqueueQueuedTask(targetQueue, { execute, cancel, signal });
+        const target = options?.priority === 'high' ? queues.high : queues.normal;
+        enqueueQueuedTask(target, { execute, cancel, signal });
       });
     },
   };
 }
 
-interface PendingEvidenceEntry {
-  index: number;
-  entry: PagedEvidenceEntry;
-}
-
-interface InitialUploadRefreshEntry {
-  index: number;
-  entry: PagedEvidenceEntry;
-  result: EnrichedEvidenceEntry;
-}
-
-interface PendingEvidenceResolutionOptions {
-  runId: string;
-  signal?: AbortSignal;
-  publish?: (update: UploadEvidenceUpdate) => void;
-  initialUploadEntries?: readonly InitialUploadRefreshEntry[];
-}
-
 interface RetryEntryContext {
   runId: string;
   signal: AbortSignal;
+  queueSignal: AbortSignal;
+  isStopped: () => boolean;
   scheduler: BoundedScheduler;
 }
 
@@ -1687,69 +1744,99 @@ async function retryPendingUploadEntry(
   entry: PagedEvidenceEntry,
   context: RetryEntryContext,
 ): Promise<EnrichedEvidenceEntry | null> {
-  const { runId, signal, scheduler } = context;
+  const { runId, signal, queueSignal, isStopped, scheduler } = context;
   try {
-    return await scheduler.run(() => enrichAsyncEvidenceEntry(runId, entry, signal), signal, {
-      priority: 'high',
-    });
+    return await scheduler.run(
+      () => {
+        if (isStopped()) return Promise.resolve(null);
+        return enrichAsyncEvidenceEntry(runId, entry, signal);
+      },
+      queueSignal,
+      { priority: 'high' },
+    );
   } catch (error) {
-    if (isAbortLikeError(error, signal)) return null;
+    if (isAbortLikeError(error, signal) || isAbortLikeError(error, queueSignal)) return null;
     throw error;
   }
 }
 
-function createAbortLinkedRetryPool(parentSignal?: AbortSignal) {
-  const controller = new AbortController();
+function createTimerBag() {
   const timers = new Set<ReturnType<typeof setTimeout>>();
-  let stopped = false;
-  const clearTimers = () => {
-    for (const timer of timers) {
-      clearTimeout(timer);
-    }
-    timers.clear();
-  };
-  const forwardAbort = () => {
-    stopped = true;
-    clearTimers();
-    controller.abort();
-  };
-  if (parentSignal?.aborted) {
-    forwardAbort();
-  } else {
-    parentSignal?.addEventListener('abort', forwardAbort, { once: true });
-  }
   return {
-    signal: controller.signal,
-    isStopped: () => stopped || controller.signal.aborted,
-    schedule(delayMs: number, task: () => Promise<void> | void) {
-      if (stopped || controller.signal.aborted) return;
+    add(delayMs: number, run: () => void): () => void {
       const timer = setTimeout(() => {
         timers.delete(timer);
-        if (!stopped && !controller.signal.aborted) void task();
+        run();
       }, delayMs);
       timers.add(timer);
+      return () => {
+        clearTimeout(timer);
+        timers.delete(timer);
+      };
     },
-    stopScheduling() {
-      stopped = true;
-      clearTimers();
-    },
-    abort() {
-      stopped = true;
-      clearTimers();
-      controller.abort();
-    },
-    cleanup() {
-      clearTimers();
-      parentSignal?.removeEventListener('abort', forwardAbort);
+    clear() {
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
     },
   };
 }
 
+function createAbortLinkedRetryPool(parentSignal?: AbortSignal) {
+  const controller = new AbortController();
+  const queueController = new AbortController();
+  const pendingController = new AbortController();
+  const timers = createTimerBag();
+  let stopped = false;
+  const stopScheduling = () => {
+    stopped = true;
+    timers.clear();
+    queueController.abort();
+  };
+  const stopAndAbort = () => {
+    stopScheduling();
+    pendingController.abort();
+    controller.abort();
+  };
+  const cleanup = () => {
+    timers.clear();
+    parentSignal?.removeEventListener('abort', stopAndAbort);
+  };
+  if (parentSignal?.aborted) stopAndAbort();
+  else parentSignal?.addEventListener('abort', stopAndAbort, { once: true });
+  return {
+    signal: controller.signal,
+    queueSignal: queueController.signal,
+    pendingSignal: pendingController.signal,
+    isStopped: () => stopped || controller.signal.aborted,
+    schedule(delayMs: number, task: () => Promise<void> | void): (() => void) | null {
+      if (stopped || controller.signal.aborted) return null;
+      return timers.add(delayMs, () => {
+        if (!stopped && !controller.signal.aborted) void task();
+      });
+    },
+    stopScheduling,
+    stopForError: (inFlight: ReadonlySet<Promise<void>>) => {
+      stopScheduling();
+      pendingController.abort();
+      if (parentSignal?.aborted || inFlight.size === 0) {
+        controller.abort();
+        cleanup();
+      } else {
+        void Promise.allSettled(Array.from(inFlight)).finally(cleanup);
+      }
+    },
+    abort: stopAndAbort,
+    cleanup,
+  };
+}
+
 function nextUploadRevalidateDelayMs(result: EnrichedEvidenceEntry): number | null {
-  if (result.retryable) return UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS;
-  if (result.uploadReceipt === undefined) return null;
-  const elapsed = Math.max(0, captureUploadClock().monotonicMs - result.uploadReceipt.receivedAt);
-  return Math.max(1, UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS - elapsed);
+  const receipt = result.retryable ? result.retryReceipt : result.uploadReceipt;
+  if (receipt !== undefined) {
+    const elapsed = Math.max(0, captureUploadClock().monotonicMs - receipt.receivedAt);
+    return Math.max(1, UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS - elapsed);
+  }
+  return result.retryable ? UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS : null;
 }
 
 function enrichedEntryVersion(entry: EnrichedEvidenceEntry): UploadVersion {
@@ -1774,6 +1861,18 @@ interface UploadRefreshCoordinator {
   inFlightRefreshes: Set<Promise<void>>;
 }
 
+function shouldSkipUploadResult(
+  existing: EnrichedEvidenceEntry | undefined,
+  result: EnrichedEvidenceEntry,
+): boolean {
+  return (
+    existing !== undefined &&
+    isRecord(result.item) &&
+    readString(result.item, 'source_type') === 'uploaded_document' &&
+    shouldRejectUploadUpdate(enrichedEntryVersion(existing), enrichedEntryVersion(result))
+  );
+}
+
 function createUploadRefreshCoordinator(context: {
   runId: string;
   scheduler: BoundedScheduler;
@@ -1784,17 +1883,16 @@ function createUploadRefreshCoordinator(context: {
 }): UploadRefreshCoordinator {
   const { runId, scheduler, retries, resolvedByIndex, hasRemainingPending, publish } = context;
   const inFlightRefreshes = new Set<Promise<void>>();
+  const retryContext: RetryEntryContext = {
+    runId,
+    signal: retries.signal,
+    queueSignal: retries.queueSignal,
+    isStopped: retries.isStopped,
+    scheduler,
+  };
 
   const recordAndPublish = (index: number, result: EnrichedEvidenceEntry) => {
-    const existing = resolvedByIndex.get(index);
-    if (
-      existing !== undefined &&
-      isRecord(result.item) &&
-      readString(result.item, 'source_type') === 'uploaded_document' &&
-      shouldRejectUploadUpdate(enrichedEntryVersion(existing), enrichedEntryVersion(result))
-    ) {
-      return;
-    }
+    if (shouldSkipUploadResult(resolvedByIndex.get(index), result)) return;
     resolvedByIndex.set(index, result);
     publishUploadEntry(runId, result, publish);
   };
@@ -1808,18 +1906,15 @@ function createUploadRefreshCoordinator(context: {
     const delayMs = nextUploadRevalidateDelayMs(result);
     if (delayMs === null) return;
     retries.schedule(delayMs, () => {
-      const refreshPromise = (async () => {
-        const refreshResult = await retryPendingUploadEntry(entry, {
-          runId,
-          signal: retries.signal,
-          scheduler,
+      const refreshPromise = retryPendingUploadEntry(entry, retryContext)
+        .then((refreshResult) => {
+          if (retries.signal.aborted || refreshResult === null) return;
+          recordAndPublish(index, refreshResult);
+          scheduleRefresh(index, entry, refreshResult);
+        })
+        .finally(() => {
+          inFlightRefreshes.delete(refreshPromise);
         });
-        if (retries.signal.aborted || refreshResult === null) return;
-        recordAndPublish(index, refreshResult);
-        scheduleRefresh(index, entry, refreshResult);
-      })().finally(() => {
-        inFlightRefreshes.delete(refreshPromise);
-      });
       inFlightRefreshes.add(refreshPromise);
     });
   };
@@ -1827,54 +1922,34 @@ function createUploadRefreshCoordinator(context: {
   return { recordAndPublish, scheduleRefresh, inFlightRefreshes };
 }
 
-async function resolvePendingEvidenceEntries(
-  pendingEntries: readonly PendingEvidenceEntry[],
-  options: PendingEvidenceResolutionOptions,
-): Promise<Map<number, EnrichedEvidenceEntry>> {
-  const resolvedByIndex = new Map<number, EnrichedEvidenceEntry>();
-  if (pendingEntries.length === 0) return resolvedByIndex;
-  const { runId, signal, publish, initialUploadEntries = [] } = options;
-  let remainingPending = pendingEntries.length;
-  const scheduler = createBoundedScheduler(EXCERPT_FETCH_CONCURRENCY);
-  const retries = createAbortLinkedRetryPool(signal);
-  const coordinator = createUploadRefreshCoordinator({
-    runId,
-    scheduler,
-    retries,
-    resolvedByIndex,
-    hasRemainingPending: () => remainingPending > 0,
-    publish,
-  });
-
-  for (const initial of initialUploadEntries) {
-    resolvedByIndex.set(initial.index, initial.result);
-    coordinator.scheduleRefresh(initial.index, initial.entry, initial.result);
-  }
-
+async function fetchEvidencePage(
+  runId: string,
+  cursor: string | undefined,
+  signal: AbortSignal | undefined,
+): Promise<unknown> {
+  if (signal?.aborted) throw abortErrorForSignal(signal);
+  const timeout = createRequestTimeout(signal, EVIDENCE_PAGE_REQUEST_TIMEOUT_MS);
   try {
-    await Promise.all(
-      pendingEntries.map(({ index, entry }) =>
-        scheduler.run(async () => {
-          const result = await enrichAsyncEvidenceEntry(runId, entry, signal);
-          remainingPending -= 1;
-          coordinator.recordAndPublish(index, result);
-          coordinator.scheduleRefresh(index, entry, result);
-          return result;
-        }, signal),
-      ),
+    const { data } = await apiClient.get<unknown>(
+      `/runs/${encodeURIComponent(runId)}/evidence`,
+      {
+        params: { limit: COLLECTION_PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
+        handleErrorLocally: true,
+        signal: timeout.signal,
+      },
     );
-    retries.stopScheduling();
-    if (!signal?.aborted && coordinator.inFlightRefreshes.size > 0) {
-      await Promise.allSettled(Array.from(coordinator.inFlightRefreshes));
-    }
-    if (signal?.aborted) throw abortErrorForSignal(signal);
+    return data;
   } catch (error) {
-    retries.abort();
+    if (signal?.aborted) throw error;
+    if (timeout.didTimeout()) {
+      const timeoutError = new Error('Evidence metadata request timed out.');
+      timeoutError.name = 'TimeoutError';
+      throw timeoutError;
+    }
     throw error;
   } finally {
-    retries.cleanup();
+    timeout.dispose();
   }
-  return resolvedByIndex;
 }
 
 export const fetchRunTasks = (runId: string, signal?: AbortSignal) =>
@@ -1889,29 +1964,286 @@ function isSchedulableInlineUpload(entry: EnrichedEvidenceEntry): boolean {
   return evidenceId !== null && (entry.uploadReceipt !== undefined || entry.retryable);
 }
 
+interface SeededRetryEntryState {
+  cachedItem: Evidence;
+  cancelTimer: (() => void) | null;
+  inFlight: Promise<EnrichedEvidenceEntry | null> | null;
+  resolved: EnrichedEvidenceEntry | null;
+  claimed: { index: number; entry: PagedEvidenceEntry } | null;
+}
+
+type SeededClaimResult =
+  | { kind: 'none' }
+  | { kind: 'resolved'; result: EnrichedEvidenceEntry }
+  | { kind: 'in-flight'; promise: Promise<EnrichedEvidenceEntry | null> };
+
+interface SeededRetryTracker {
+  seed: (cachedEvidence: EvidenceCollectionContract | undefined) => void;
+  claim: (evidenceId: string, index: number, entry: PagedEvidenceEntry) => SeededClaimResult;
+  cancel: (evidenceId: string) => void;
+}
+
+function buildSeededRawItem(item: Evidence): Record<string, unknown> {
+  return {
+    evidence_id: item.id,
+    run_id: item.runId,
+    source_type: item.sourceType,
+    locator: item.locator,
+    content_sha256: item.contentHash,
+  };
+}
+
+function mergeSeededResultWithItem(
+  item: unknown,
+  seeded: EnrichedEvidenceEntry,
+): EnrichedEvidenceEntry {
+  if (!isRecord(item) || !isRecord(seeded.item)) return seeded;
+  const merged: Record<string, unknown> = {
+    ...item,
+    availability: seeded.item.availability,
+    excerpt: seeded.item.excerpt,
+  };
+  delete merged.availability_status;
+  return { ...seeded, item: merged };
+}
+
+function publishSeededUploadResult(
+  cachedItem: Evidence,
+  result: EnrichedEvidenceEntry,
+  publish: ((update: UploadEvidenceUpdate) => void) | undefined,
+): void {
+  if (publish === undefined || !isRecord(result.item)) return;
+  const availability = parseAvailabilityState(result.item.availability);
+  const excerpt = typeof result.item.excerpt === 'string' ? result.item.excerpt : null;
+  const evidence: Evidence = {
+    ...cachedItem,
+    availability: availability.state,
+    rawAvailability: availability.raw,
+    excerpt,
+  };
+  const isLive = isLiveUploadExcerpt(evidence);
+  publish({
+    evidence,
+    receivedAt: isLive ? (result.uploadReceipt?.receivedAt ?? null) : null,
+    wallReceivedAt: isLive ? (result.uploadReceipt?.wallReceivedAt ?? null) : null,
+    retryAt: result.retryable ? (result.retryReceipt?.receivedAt ?? result.dispatchedAt ?? null) : null,
+    wallRetryAt: result.retryable ? (result.retryReceipt?.wallReceivedAt ?? null) : null,
+    dispatchedAt: result.dispatchedAt ?? null,
+    dispatchSequence: result.dispatchSequence,
+    retryable: result.retryable,
+  });
+}
+
+function seededRetryDelayMs(
+  contract: EvidenceCollectionContract,
+  evidenceId: string,
+  now: UploadClock,
+): number {
+  const remaining = remainingFromReceiptPair(
+    contract.uploadExcerptRetryAt?.[evidenceId],
+    contract.uploadExcerptWallRetryAt?.[evidenceId],
+    now,
+  );
+  if (remaining === null) return UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS;
+  return Math.max(1, Math.min(UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS, Math.ceil(remaining)));
+}
+
+interface SeededRetryContext {
+  runId: string;
+  scheduler: BoundedScheduler;
+  retries: ReturnType<typeof createAbortLinkedRetryPool>;
+  coordinator: UploadRefreshCoordinator;
+  publish?: (update: UploadEvidenceUpdate) => void;
+}
+
+function handleSeededResolution(
+  params: {
+    evidenceId: string;
+    refreshResult: EnrichedEvidenceEntry;
+    states: Map<string, SeededRetryEntryState>;
+    scheduleNext: (evidenceId: string, delayMs: number) => void;
+  },
+  context: SeededRetryContext,
+): void {
+  const { evidenceId, refreshResult, states, scheduleNext } = params;
+  const latest = states.get(evidenceId);
+  if (latest === undefined || context.retries.signal.aborted) return;
+  if (latest.claimed !== null) {
+    const merged = mergeSeededResultWithItem(latest.claimed.entry.item, refreshResult);
+    context.coordinator.recordAndPublish(latest.claimed.index, merged);
+    context.coordinator.scheduleRefresh(latest.claimed.index, latest.claimed.entry, merged);
+    states.delete(evidenceId);
+    return;
+  }
+  states.set(evidenceId, { ...latest, inFlight: null, resolved: refreshResult });
+  publishSeededUploadResult(latest.cachedItem, refreshResult, context.publish);
+  const nextDelay = nextUploadRevalidateDelayMs(refreshResult);
+  if (nextDelay !== null && !context.retries.isStopped()) scheduleNext(evidenceId, nextDelay);
+}
+
+function createSeededAttemptLauncher(
+  states: Map<string, SeededRetryEntryState>,
+  context: SeededRetryContext,
+): (evidenceId: string, delayMs: number) => void {
+  const { runId, scheduler, retries, coordinator } = context;
+  const retryContext: RetryEntryContext = {
+    runId,
+    signal: retries.signal,
+    queueSignal: retries.queueSignal,
+    isStopped: retries.isStopped,
+    scheduler,
+  };
+
+  const scheduleAttempt = (evidenceId: string, delayMs: number) => {
+    const entryState = states.get(evidenceId);
+    if (entryState === undefined) return;
+    const rawItem = buildSeededRawItem(entryState.cachedItem);
+    const cancel = retries.schedule(delayMs, () => {
+      const current = states.get(evidenceId);
+      if (current === undefined || current.claimed !== null || retries.isStopped()) return;
+      const clock = captureUploadClock();
+      const attempt = retryPendingUploadEntry(
+        {
+          item: rawItem,
+          pageClock: clock,
+          pageArrivalClock: clock,
+          pageDispatchSequence: nextUploadDispatchSequence(),
+        },
+        retryContext,
+      );
+      states.set(evidenceId, { ...current, cancelTimer: null, inFlight: attempt });
+      const tracked = attempt
+        .then((refreshResult) => {
+          if (refreshResult !== null) {
+            handleSeededResolution(
+              { evidenceId, refreshResult, states, scheduleNext: scheduleAttempt },
+              context,
+            );
+          }
+        })
+        .finally(() => {
+          coordinator.inFlightRefreshes.delete(tracked);
+        });
+      coordinator.inFlightRefreshes.add(tracked);
+    });
+    states.set(evidenceId, { ...entryState, cancelTimer: cancel });
+  };
+  return scheduleAttempt;
+}
+
+function claimSeededEntry(
+  states: Map<string, SeededRetryEntryState>,
+  target: { evidenceId: string; index: number; entry: PagedEvidenceEntry },
+): SeededClaimResult {
+  const { evidenceId, index, entry } = target;
+  const state = states.get(evidenceId);
+  if (state === undefined) return { kind: 'none' };
+  state.cancelTimer?.();
+  if (state.resolved !== null) {
+    states.delete(evidenceId);
+    return { kind: 'resolved', result: mergeSeededResultWithItem(entry.item, state.resolved) };
+  }
+  if (state.inFlight !== null) {
+    states.set(evidenceId, { ...state, cancelTimer: null, claimed: { index, entry } });
+    return {
+      kind: 'in-flight',
+      promise: state.inFlight.then((res) =>
+        res === null ? null : mergeSeededResultWithItem(entry.item, res),
+      ),
+    };
+  }
+  states.delete(evidenceId);
+  return { kind: 'none' };
+}
+
+function createSeededRetryTracker(context: SeededRetryContext): SeededRetryTracker {
+  const states = new Map<string, SeededRetryEntryState>();
+  const scheduleAttempt = createSeededAttemptLauncher(states, context);
+
+  return {
+    seed(cachedEvidence) {
+      if (cachedEvidence === undefined) return;
+      const now = captureUploadClock();
+      for (const item of cachedEvidence.items) {
+        if (
+          item.sourceType !== 'uploaded_document' ||
+          item.runId !== context.runId ||
+          !isEvidenceIdRetryable(cachedEvidence, item.id)
+        ) {
+          continue;
+        }
+        states.set(item.id, {
+          cachedItem: item,
+          cancelTimer: null,
+          inFlight: null,
+          resolved: null,
+          claimed: null,
+        });
+        scheduleAttempt(item.id, seededRetryDelayMs(cachedEvidence, item.id, now));
+      }
+    },
+    claim: (evidenceId, index, entry) => claimSeededEntry(states, { evidenceId, index, entry }),
+    cancel(evidenceId) {
+      states.get(evidenceId)?.cancelTimer?.();
+      states.delete(evidenceId);
+    },
+  };
+}
+
+interface EvidencePageProcessingContext {
+  runId: string;
+  pageClock: UploadClock;
+  pageArrivalClock: UploadClock;
+  pageDispatchSequence: number;
+  results: (EnrichedEvidenceEntry | undefined)[];
+  resolvedByIndex: Map<number, EnrichedEvidenceEntry>;
+  pendingPromises: Promise<EnrichedEvidenceEntry | null>[];
+  scheduler: BoundedScheduler;
+  retries: ReturnType<typeof createAbortLinkedRetryPool>;
+  coordinator: UploadRefreshCoordinator;
+  seeded: SeededRetryTracker;
+  incrementPending: () => void;
+  decrementPending: () => void;
+  publish?: (update: UploadEvidenceUpdate) => void;
+}
+
+function tryClaimSeededItem(
+  target: { item: unknown; index: number; entry: PagedEvidenceEntry },
+  context: EvidencePageProcessingContext,
+): boolean {
+  const { item, index, entry } = target;
+  if (!isRecord(item)) return false;
+  const evidenceId = readString(item, 'evidence_id') ?? readString(item, 'id');
+  if (evidenceId === null) return false;
+  if (readString(item, 'source_status') === 'source_purged') {
+    context.seeded.cancel(evidenceId);
+    return false;
+  }
+  const claimed = context.seeded.claim(evidenceId, index, entry);
+  if (claimed.kind === 'none') return false;
+  if (claimed.kind === 'resolved') {
+    context.results.push(claimed.result);
+    context.resolvedByIndex.set(index, claimed.result);
+    context.coordinator.scheduleRefresh(index, entry, claimed.result);
+    return true;
+  }
+  context.results.push(undefined);
+  context.incrementPending();
+  context.pendingPromises.push(
+    claimed.promise.then((result) => {
+      context.decrementPending();
+      return result;
+    }),
+  );
+  return true;
+}
+
 function processEvidencePageItems(
   items: readonly unknown[],
-  context: {
-    runId: string;
-    pageClock: UploadClock;
-    pageArrivalClock: UploadClock;
-    pageDispatchSequence: number;
-    results: (EnrichedEvidenceEntry | undefined)[];
-    pendingEntries: PendingEvidenceEntry[];
-    initialUploadEntries: InitialUploadRefreshEntry[];
-    publish?: (update: UploadEvidenceUpdate) => void;
-  },
+  context: EvidencePageProcessingContext,
 ): void {
-  const {
-    runId,
-    pageClock,
-    pageArrivalClock,
-    pageDispatchSequence,
-    results,
-    pendingEntries,
-    initialUploadEntries,
-    publish,
-  } = context;
+  const { runId, pageClock, pageArrivalClock, pageDispatchSequence, results, resolvedByIndex } =
+    context;
   for (const item of items) {
     const entry: PagedEvidenceEntry = {
       item,
@@ -1920,77 +2252,35 @@ function processEvidencePageItems(
       pageDispatchSequence,
     };
     const index = results.length;
+    if (tryClaimSeededItem({ item, index, entry }, context)) continue;
     const syncResult = enrichSyncEvidenceEntry(runId, entry);
     if (syncResult === null) {
       results.push(undefined);
-      pendingEntries.push({ index, entry });
+      context.incrementPending();
+      context.pendingPromises.push(
+        context.scheduler.run(async () => {
+          const result = await enrichAsyncEvidenceEntry(runId, entry, context.retries.pendingSignal);
+          context.decrementPending();
+          context.coordinator.recordAndPublish(index, result);
+          context.coordinator.scheduleRefresh(index, entry, result);
+          return result;
+        }, context.retries.pendingSignal),
+      );
       continue;
     }
     results.push(syncResult);
-    publishUploadEntry(runId, syncResult, publish);
+    resolvedByIndex.set(index, syncResult);
+    publishUploadEntry(runId, syncResult, context.publish);
     if (isSchedulableInlineUpload(syncResult)) {
-      initialUploadEntries.push({ index, entry, result: syncResult });
+      context.coordinator.scheduleRefresh(index, entry, syncResult);
     }
   }
 }
 
-export async function fetchRunEvidence(
-  runId: string,
-  signal?: AbortSignal,
-  onUploadUpdate?: (update: UploadEvidenceUpdate) => void,
-): Promise<EvidenceCollectionContract> {
-  const publish =
-    onUploadUpdate === undefined
-      ? undefined
-      : (update: UploadEvidenceUpdate) => {
-          if (!signal?.aborted) onUploadUpdate(update);
-        };
-  const results: (EnrichedEvidenceEntry | undefined)[] = [];
-  const pendingEntries: PendingEvidenceEntry[] = [];
-  const initialUploadEntries: InitialUploadRefreshEntry[] = [];
-  let cursor: string | undefined;
-  let lastData: Record<string, unknown> = {};
-  for (let page = 0; page < MAX_COLLECTION_PAGES; page += 1) {
-    const pageClock = captureUploadClock();
-    const pageDispatchSequence = nextUploadDispatchSequence();
-    const { data } = await apiClient.get<unknown>(
-      `/runs/${encodeURIComponent(runId)}/evidence`,
-      {
-        params: { limit: COLLECTION_PAGE_LIMIT, ...(cursor ? { cursor } : {}) },
-        handleErrorLocally: true,
-        signal,
-      },
-    );
-    const pageArrivalClock = captureUploadClock();
-    if (!isRecord(data) || !Array.isArray(data.items)) {
-      return expireStaleUploadEvidence(
-        stampLiveUploadReceipts(adaptEvidenceCollection(data), pageClock, pageDispatchSequence),
-        pageArrivalClock,
-      );
-    }
-    lastData = data;
-    processEvidencePageItems(data.items, {
-      runId,
-      pageClock,
-      pageArrivalClock,
-      pageDispatchSequence,
-      results,
-      pendingEntries,
-      initialUploadEntries,
-      publish,
-    });
-    if (data.has_more !== true || typeof data.next_cursor !== 'string') break;
-    cursor = data.next_cursor;
-  }
-  const resolvedPending = await resolvePendingEvidenceEntries(pendingEntries, {
-    runId,
-    signal,
-    publish,
-    initialUploadEntries,
-  });
-  for (const [index, result] of resolvedPending) {
-    results[index] = result;
-  }
+function buildEvidenceCollectionResult(
+  lastData: Record<string, unknown>,
+  results: readonly (EnrichedEvidenceEntry | undefined)[],
+): EvidenceCollectionContract {
   const resolvedResults = results.filter(
     (result): result is EnrichedEvidenceEntry => result !== undefined,
   );
@@ -2013,11 +2303,154 @@ export async function fetchRunEvidence(
     ...(Object.keys(uploadMeta.wall).length > 0
       ? { uploadExcerptWallReceivedAt: uploadMeta.wall }
       : {}),
+    ...(Object.keys(uploadMeta.retryMonotonic).length > 0
+      ? { uploadExcerptRetryAt: uploadMeta.retryMonotonic }
+      : {}),
+    ...(Object.keys(uploadMeta.retryWall).length > 0
+      ? { uploadExcerptWallRetryAt: uploadMeta.retryWall }
+      : {}),
     ...(Object.keys(uploadMeta.watermarks).length > 0
       ? { uploadExcerptWatermarks: uploadMeta.watermarks }
       : {}),
   };
   return expireStaleUploadEvidence(withMetadata, captureUploadClock());
+}
+
+type EvidencePaginationState = Omit<
+  EvidencePageProcessingContext,
+  'pageClock' | 'pageArrivalClock' | 'pageDispatchSequence'
+> & { signal?: AbortSignal };
+
+type PaginationOutcome =
+  | { kind: 'paged'; lastData: Record<string, unknown> }
+  | { kind: 'non-paged'; contract: EvidenceCollectionContract };
+
+async function collectEvidencePages(state: EvidencePaginationState): Promise<PaginationOutcome> {
+  let cursor: string | undefined;
+  let lastData: Record<string, unknown> = {};
+  for (let page = 0; page < MAX_COLLECTION_PAGES; page += 1) {
+    const pageClock = captureUploadClock();
+    const pageDispatchSequence = nextUploadDispatchSequence();
+    const data = await fetchEvidencePage(state.runId, cursor, state.signal);
+    const pageArrivalClock = captureUploadClock();
+    if (!isRecord(data) || !Array.isArray(data.items)) {
+      return {
+        kind: 'non-paged',
+        contract: expireStaleUploadEvidence(
+          stampLiveUploadReceipts(adaptEvidenceCollection(data), pageClock, pageDispatchSequence),
+          pageArrivalClock,
+        ),
+      };
+    }
+    lastData = data;
+    processEvidencePageItems(data.items, {
+      ...state,
+      pageClock,
+      pageArrivalClock,
+      pageDispatchSequence,
+    });
+    if (data.has_more !== true || typeof data.next_cursor !== 'string') break;
+    cursor = data.next_cursor;
+  }
+  return { kind: 'paged', lastData };
+}
+
+export interface FetchRunEvidenceOptions {
+  onUploadUpdate?: (update: UploadEvidenceUpdate) => void;
+  cachedEvidence?: EvidenceCollectionContract;
+}
+
+function normalizeEvidenceFetchOptions(
+  value: ((update: UploadEvidenceUpdate) => void) | FetchRunEvidenceOptions | undefined,
+): FetchRunEvidenceOptions {
+  if (value === undefined) return {};
+  return typeof value === 'function' ? { onUploadUpdate: value } : value;
+}
+
+async function settleCompletedEvidenceRun(
+  state: EvidencePaginationState,
+  outcome: PaginationOutcome,
+): Promise<EvidenceCollectionContract> {
+  if (outcome.kind === 'non-paged') {
+    state.retries.abort();
+    state.retries.cleanup();
+    void Promise.allSettled(state.pendingPromises);
+    return outcome.contract;
+  }
+  if (state.pendingPromises.length > 0) await Promise.all(state.pendingPromises);
+  state.retries.stopScheduling();
+  if (!state.signal?.aborted && state.coordinator.inFlightRefreshes.size > 0) {
+    await Promise.allSettled(Array.from(state.coordinator.inFlightRefreshes));
+  }
+  state.retries.cleanup();
+  if (state.signal?.aborted) throw abortErrorForSignal(state.signal);
+  const merged = state.results.map((result, index) => state.resolvedByIndex.get(index) ?? result);
+  return buildEvidenceCollectionResult(outcome.lastData, merged);
+}
+
+function createEvidenceFetchSession(
+  runId: string,
+  signal: AbortSignal | undefined,
+  options: FetchRunEvidenceOptions,
+): { pageState: EvidencePaginationState; markPaginationDone: () => void } {
+  const publish =
+    options.onUploadUpdate === undefined
+      ? undefined
+      : (update: UploadEvidenceUpdate) => {
+          if (!signal?.aborted) options.onUploadUpdate?.(update);
+        };
+  const resolvedByIndex = new Map<number, EnrichedEvidenceEntry>();
+  const scheduler = createBoundedScheduler(EXCERPT_FETCH_CONCURRENCY);
+  const retries = createAbortLinkedRetryPool(signal);
+  let paginationActive = true;
+  let remainingPending = 0;
+  const coordinator = createUploadRefreshCoordinator({
+    runId,
+    scheduler,
+    retries,
+    resolvedByIndex,
+    hasRemainingPending: () => paginationActive || remainingPending > 0,
+    publish,
+  });
+  const seeded = createSeededRetryTracker({ runId, scheduler, retries, coordinator, publish });
+  seeded.seed(options.cachedEvidence);
+  const pageState: EvidencePaginationState = {
+    runId,
+    signal,
+    results: [],
+    resolvedByIndex,
+    pendingPromises: [],
+    scheduler,
+    retries,
+    coordinator,
+    seeded,
+    incrementPending: () => { remainingPending += 1; },
+    decrementPending: () => { remainingPending -= 1; },
+    publish,
+  };
+  return { pageState, markPaginationDone: () => { paginationActive = false; } };
+}
+
+export async function fetchRunEvidence(
+  runId: string,
+  signal?: AbortSignal,
+  onUploadUpdateOrOptions?: ((update: UploadEvidenceUpdate) => void) | FetchRunEvidenceOptions,
+): Promise<EvidenceCollectionContract> {
+  const session = createEvidenceFetchSession(
+    runId,
+    signal,
+    normalizeEvidenceFetchOptions(onUploadUpdateOrOptions),
+  );
+  const { pageState, markPaginationDone } = session;
+  try {
+    const outcome = await collectEvidencePages(pageState);
+    markPaginationDone();
+    return await settleCompletedEvidenceRun(pageState, outcome);
+  } catch (error) {
+    pageState.retries.stopForError(pageState.coordinator.inFlightRefreshes);
+    void Promise.allSettled(pageState.pendingPromises);
+    throw error;
+  }
 }
 
 export const fetchRunArtifacts = (runId: string, signal?: AbortSignal) =>
@@ -2182,16 +2615,27 @@ function evaluateUploadItemExpiry(
   return { item, expired: false, monotonicMs, wallMs };
 }
 
-export function expireStaleUploadEvidence(
+function mergeExpiredRetryTimestamps(
+  existing: Readonly<Record<string, number>> | undefined,
+  expiredIds: readonly string[],
+  stamp: number | undefined,
+): Record<string, number> | undefined {
+  const merged: Record<string, number> = { ...existing };
+  if (stamp !== undefined) {
+    for (const id of expiredIds) merged[id] = stamp;
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+function evaluateExpiryBatch(
   contract: EvidenceCollectionContract,
-  now?: number | UploadClockReading,
-  fallback?: number | UploadReceiptFallback,
-): EvidenceCollectionContract {
-  if (!hasLiveUploadExcerpt(contract)) return contract;
-  const timing = {
-    clock: normalizeClockReading(now),
-    fallback: normalizeReceiptFallback(fallback),
-  };
+  timing: { clock: { monotonicMs?: number; wallMs?: number }; fallback: UploadReceiptFallback },
+): {
+  expiredIds: string[];
+  nextReceipts: Record<string, number>;
+  nextWallReceipts: Record<string, number>;
+  nextItems: Evidence[];
+} {
   const expiredIds: string[] = [];
   const nextReceipts: Record<string, number> = {};
   const nextWallReceipts: Record<string, number> = {};
@@ -2206,15 +2650,43 @@ export function expireStaleUploadEvidence(
     if (evaluated.monotonicMs !== undefined) nextReceipts[item.id] = evaluated.monotonicMs;
     if (evaluated.wallMs !== undefined) nextWallReceipts[item.id] = evaluated.wallMs;
   }
+  return { expiredIds, nextReceipts, nextWallReceipts, nextItems };
+}
+
+export function expireStaleUploadEvidence(
+  contract: EvidenceCollectionContract,
+  now?: number | UploadClockReading,
+  fallback?: number | UploadReceiptFallback,
+): EvidenceCollectionContract {
+  if (!hasLiveUploadExcerpt(contract)) return contract;
+  const timing = {
+    clock: normalizeClockReading(now),
+    fallback: normalizeReceiptFallback(fallback),
+  };
+  const { expiredIds, nextReceipts, nextWallReceipts, nextItems } = evaluateExpiryBatch(
+    contract,
+    timing,
+  );
   if (expiredIds.length === 0) return contract;
-  const nextRetryableIds = Array.from(
-    new Set([...(contract.retryableUploadEvidenceIds ?? []), ...expiredIds]),
+  const nextRetryAt = mergeExpiredRetryTimestamps(
+    contract.uploadExcerptRetryAt,
+    expiredIds,
+    timing.clock.monotonicMs,
+  );
+  const nextWallRetryAt = mergeExpiredRetryTimestamps(
+    contract.uploadExcerptWallRetryAt,
+    expiredIds,
+    timing.clock.wallMs,
   );
   return withUploadReceipts(
     {
       ...contract,
       hasRetryableExcerptErrors: true,
-      retryableUploadEvidenceIds: nextRetryableIds,
+      retryableUploadEvidenceIds: Array.from(
+        new Set([...(contract.retryableUploadEvidenceIds ?? []), ...expiredIds]),
+      ),
+      ...(nextRetryAt ? { uploadExcerptRetryAt: nextRetryAt } : {}),
+      ...(nextWallRetryAt ? { uploadExcerptWallRetryAt: nextWallRetryAt } : {}),
       items: nextItems,
     },
     nextReceipts,
@@ -2342,29 +2814,28 @@ function buildUpdatedEvidenceContract(
     items: Evidence[];
     receipts: Record<string, number> | undefined;
     wallReceipts: Record<string, number> | undefined;
+    retryReceipts: Record<string, number> | undefined;
+    wallRetryReceipts: Record<string, number> | undefined;
     watermarks: Record<string, UploadEvidenceWatermark> | undefined;
     retryableState: RetryableStatePatch;
   },
 ): EvidenceCollectionContract {
-  const next: EvidenceCollectionContract = {
-    ...contract,
+  const base: EvidenceCollectionContract = {
     items: parts.items,
+    presentation: contract.presentation,
   };
-  delete next.hasRetryableExcerptErrors;
-  delete next.retryableUploadEvidenceIds;
-  if (parts.retryableState.hasRetryableExcerptErrors) {
-    next.hasRetryableExcerptErrors = true;
-  }
-  if (parts.retryableState.retryableUploadEvidenceIds !== undefined) {
-    next.retryableUploadEvidenceIds = parts.retryableState.retryableUploadEvidenceIds;
-  }
-  if (parts.receipts === undefined) delete next.uploadExcerptReceivedAt;
-  else next.uploadExcerptReceivedAt = parts.receipts;
-  if (parts.wallReceipts === undefined) delete next.uploadExcerptWallReceivedAt;
-  else next.uploadExcerptWallReceivedAt = parts.wallReceipts;
-  if (parts.watermarks === undefined) delete next.uploadExcerptWatermarks;
-  else next.uploadExcerptWatermarks = parts.watermarks;
-  return next;
+  return {
+    ...base,
+    ...(parts.retryableState.hasRetryableExcerptErrors ? { hasRetryableExcerptErrors: true } : {}),
+    ...(parts.retryableState.retryableUploadEvidenceIds
+      ? { retryableUploadEvidenceIds: parts.retryableState.retryableUploadEvidenceIds }
+      : {}),
+    ...(parts.receipts ? { uploadExcerptReceivedAt: parts.receipts } : {}),
+    ...(parts.wallReceipts ? { uploadExcerptWallReceivedAt: parts.wallReceipts } : {}),
+    ...(parts.retryReceipts ? { uploadExcerptRetryAt: parts.retryReceipts } : {}),
+    ...(parts.wallRetryReceipts ? { uploadExcerptWallRetryAt: parts.wallRetryReceipts } : {}),
+    ...(parts.watermarks ? { uploadExcerptWatermarks: parts.watermarks } : {}),
+  };
 }
 
 export function applyUploadEvidenceUpdate(
@@ -2391,21 +2862,25 @@ export function applyUploadEvidenceUpdate(
 
   const nextItems = contract.items.slice();
   nextItems[itemIndex] = update.evidence;
+  const id = update.evidence.id;
+  const nextWall = isLive ? (update.wallReceivedAt ?? null) : null;
+  const nextRetry = update.retryable ? (update.retryAt ?? update.dispatchedAt ?? null) : null;
+  const nextWallRetry = update.retryable
+    ? (update.wallRetryAt ?? update.wallReceivedAt ?? null)
+    : null;
   const next = buildUpdatedEvidenceContract(contract, {
     items: nextItems,
-    receipts: updateUploadReceipts(contract.uploadExcerptReceivedAt, update.evidence.id, nextReceipt),
-    wallReceipts: updateUploadReceipts(
-      contract.uploadExcerptWallReceivedAt,
-      update.evidence.id,
-      isLive ? (update.wallReceivedAt ?? null) : null,
-    ),
+    receipts: updateUploadReceipts(contract.uploadExcerptReceivedAt, id, nextReceipt),
+    wallReceipts: updateUploadReceipts(contract.uploadExcerptWallReceivedAt, id, nextWall),
+    retryReceipts: updateUploadReceipts(contract.uploadExcerptRetryAt, id, nextRetry),
+    wallRetryReceipts: updateUploadReceipts(contract.uploadExcerptWallRetryAt, id, nextWallRetry),
     watermarks: updateUploadWatermarks(contract.uploadExcerptWatermarks, {
-      evidenceId: update.evidence.id,
+      evidenceId: id,
       dispatchedAt: updateTimestamp,
       sequence: update.dispatchSequence,
     }),
     retryableState: resolveRetryableState(contract, {
-      evidenceId: update.evidence.id,
+      evidenceId: id,
       retryable: update.retryable,
       nextItems,
     }),
@@ -2443,8 +2918,15 @@ function shouldKeepPriorUploadItem(
 interface ReconcileAccumulator {
   receipts: Map<string, number>;
   wallReceipts: Map<string, number>;
+  retryReceipts: Map<string, number>;
+  wallRetryReceipts: Map<string, number>;
   watermarks: Map<string, UploadEvidenceWatermark>;
   retryableIds: Set<string>;
+}
+
+function syncMapEntry<V>(map: Map<string, V>, key: string, value: V | undefined): void {
+  if (value === undefined) map.delete(key);
+  else map.set(key, value);
 }
 
 function copyPriorUploadMetadata(
@@ -2452,19 +2934,24 @@ function copyPriorUploadMetadata(
   prior: Evidence,
   acc: ReconcileAccumulator,
 ): boolean {
-  const priorMono = previous.uploadExcerptReceivedAt?.[prior.id];
-  if (isLiveUploadExcerpt(prior) && priorMono !== undefined) acc.receipts.set(prior.id, priorMono);
-  else acc.receipts.delete(prior.id);
-  const priorWall = previous.uploadExcerptWallReceivedAt?.[prior.id];
-  if (isLiveUploadExcerpt(prior) && priorWall !== undefined) acc.wallReceipts.set(prior.id, priorWall);
-  else acc.wallReceipts.delete(prior.id);
+  const isLive = isLiveUploadExcerpt(prior);
+  syncMapEntry(acc.receipts, prior.id, isLive ? previous.uploadExcerptReceivedAt?.[prior.id] : undefined);
+  syncMapEntry(
+    acc.wallReceipts,
+    prior.id,
+    isLive ? previous.uploadExcerptWallReceivedAt?.[prior.id] : undefined,
+  );
   const priorWatermark = previous.uploadExcerptWatermarks?.[prior.id];
   if (priorWatermark !== undefined) acc.watermarks.set(prior.id, priorWatermark);
   if (isEvidenceIdRetryable(previous, prior.id)) {
     acc.retryableIds.add(prior.id);
+    syncMapEntry(acc.retryReceipts, prior.id, previous.uploadExcerptRetryAt?.[prior.id]);
+    syncMapEntry(acc.wallRetryReceipts, prior.id, previous.uploadExcerptWallRetryAt?.[prior.id]);
     return false;
   }
   acc.retryableIds.delete(prior.id);
+  acc.retryReceipts.delete(prior.id);
+  acc.wallRetryReceipts.delete(prior.id);
   return true;
 }
 
@@ -2494,6 +2981,8 @@ export function reconcileEvidenceCollection(
   const acc: ReconcileAccumulator = {
     receipts: new Map(Object.entries(next.uploadExcerptReceivedAt ?? {})),
     wallReceipts: new Map(Object.entries(next.uploadExcerptWallReceivedAt ?? {})),
+    retryReceipts: new Map(Object.entries(next.uploadExcerptRetryAt ?? {})),
+    wallRetryReceipts: new Map(Object.entries(next.uploadExcerptWallRetryAt ?? {})),
     watermarks: new Map(Object.entries(next.uploadExcerptWatermarks ?? {})),
     retryableIds: new Set(next.retryableUploadEvidenceIds ?? []),
   };
@@ -2513,19 +3002,25 @@ export function reconcileEvidenceCollection(
     items,
     receipts: acc.receipts.size > 0 ? Object.fromEntries(acc.receipts) : undefined,
     wallReceipts: acc.wallReceipts.size > 0 ? Object.fromEntries(acc.wallReceipts) : undefined,
+    retryReceipts: acc.retryReceipts.size > 0 ? Object.fromEntries(acc.retryReceipts) : undefined,
+    wallRetryReceipts:
+      acc.wallRetryReceipts.size > 0 ? Object.fromEntries(acc.wallRetryReceipts) : undefined,
     watermarks: acc.watermarks.size > 0 ? Object.fromEntries(acc.watermarks) : undefined,
     retryableState: finalizeReconciledRetryableState(acc.retryableIds, hasRetryableTracking, next),
   });
 }
 
-function itemRevalidationRemainingMs(
-  item: Evidence,
-  contract: EvidenceCollectionContract,
+function minNullable(a: number | null, b: number | null): number | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return Math.min(a, b);
+}
+
+function remainingFromReceiptPair(
+  monoReceipt: number | undefined,
+  wallReceipt: number | undefined,
   clock: { monotonicMs?: number; wallMs?: number },
 ): number | null {
-  if (!isLiveUploadExcerpt(item)) return null;
-  const monoReceipt = contract.uploadExcerptReceivedAt?.[item.id];
-  const wallReceipt = contract.uploadExcerptWallReceivedAt?.[item.id];
   const monoRemaining =
     monoReceipt === undefined || clock.monotonicMs === undefined
       ? null
@@ -2534,9 +3029,30 @@ function itemRevalidationRemainingMs(
     wallReceipt === undefined || clock.wallMs === undefined
       ? null
       : wallReceipt + UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS - clock.wallMs;
-  if (monoRemaining === null) return wallRemaining;
-  if (wallRemaining === null) return monoRemaining;
-  return Math.min(monoRemaining, wallRemaining);
+  return minNullable(monoRemaining, wallRemaining);
+}
+
+function itemRevalidationRemainingMs(
+  item: Evidence,
+  contract: EvidenceCollectionContract,
+  clock: { monotonicMs?: number; wallMs?: number },
+): number | null {
+  if (item.sourceType !== 'uploaded_document') return null;
+  const liveRemaining = isLiveUploadExcerpt(item)
+    ? remainingFromReceiptPair(
+        contract.uploadExcerptReceivedAt?.[item.id],
+        contract.uploadExcerptWallReceivedAt?.[item.id],
+        clock,
+      )
+    : null;
+  const retryRemaining = isEvidenceIdRetryable(contract, item.id)
+    ? remainingFromReceiptPair(
+        contract.uploadExcerptRetryAt?.[item.id],
+        contract.uploadExcerptWallRetryAt?.[item.id],
+        clock,
+      )
+    : null;
+  return minNullable(liveRemaining, retryRemaining);
 }
 
 function earliestRevalidationRemainingMs(
@@ -2558,13 +3074,15 @@ export interface EvidenceRefetchOptions {
   now?: number | UploadClockReading;
 }
 
-function liveUploadRefetchDelayMs(
+function uploadRefetchDelayMs(
   contract: EvidenceCollectionContract,
   now: number | UploadClockReading | undefined,
 ): number {
   const hasReceipts =
     contract.uploadExcerptReceivedAt !== undefined ||
-    contract.uploadExcerptWallReceivedAt !== undefined;
+    contract.uploadExcerptWallReceivedAt !== undefined ||
+    contract.uploadExcerptRetryAt !== undefined ||
+    contract.uploadExcerptWallRetryAt !== undefined;
   if (!hasReceipts) return UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS;
   const clock = now === undefined ? captureUploadClock() : normalizeClockReading(now);
   const remaining = earliestRevalidationRemainingMs(contract, clock);
@@ -2585,11 +3103,12 @@ export function evidenceRefetchInterval(
   if (failureCount >= MAX_POLL_FAILURES) return false;
   const activeInterval = subresourceRefetchInterval(runStatus, failureCount);
   if (activeInterval !== false) return activeInterval;
-  if (contract !== undefined && hasLiveUploadExcerpt(contract)) {
-    return liveUploadRefetchDelayMs(contract, now);
-  }
-  if (contract?.hasRetryableExcerptErrors === true && hasUploadEvidence(contract)) {
-    return UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS;
+  if (
+    contract !== undefined &&
+    (hasLiveUploadExcerpt(contract) ||
+      (contract.hasRetryableExcerptErrors === true && hasUploadEvidence(contract)))
+  ) {
+    return uploadRefetchDelayMs(contract, now);
   }
   return false;
 }
@@ -2673,7 +3192,8 @@ export function useCancelRun() {
   return useMutation({
     mutationFn: cancelRun,
     onSuccess: (contract, runId) => {
-      if (contract.value) {
+      const cancelledRun = contract.value;
+      if (cancelledRun) {
         queryClient.setQueryData(runKeys.detail(runId), contract);
         queryClient.setQueriesData<CollectionContract<Run>>(
           { queryKey: runKeys.lists() },
@@ -2681,9 +3201,7 @@ export function useCancelRun() {
             current
               ? {
                   ...current,
-                  items: current.items.map((run) =>
-                    run.id === runId ? contract.value! : run,
-                  ),
+                  items: current.items.map((run) => (run.id === runId ? cancelledRun : run)),
                 }
               : current,
         );
@@ -2694,10 +3212,13 @@ export function useCancelRun() {
 
 function useRunSubresource<T, C extends CollectionContract<T> = CollectionContract<T>>(
   runId: string,
-  queryKey: readonly unknown[],
-  queryFn: (id: string, signal?: AbortSignal) => Promise<C>,
-  options: RunSubresourceOptions,
+  config: {
+    queryKey: readonly unknown[];
+    queryFn: (id: string, signal?: AbortSignal) => Promise<C>;
+    options: RunSubresourceOptions;
+  },
 ) {
+  const { queryKey, queryFn, options } = config;
   return useQuery({
     queryKey,
     queryFn: ({ signal }) => queryFn(runId, signal),
@@ -2715,9 +3236,9 @@ function useRunSubresource<T, C extends CollectionContract<T> = CollectionContra
 }
 
 export const useRunTasks = (runId: string, options: RunSubresourceOptions = {}) =>
-  useRunSubresource(runId, runKeys.tasks(runId), fetchRunTasks, options);
+  useRunSubresource(runId, { queryKey: runKeys.tasks(runId), queryFn: fetchRunTasks, options });
 export const useRunEvents = (runId: string, options: RunSubresourceOptions = {}) =>
-  useRunSubresource(runId, runKeys.events(runId), fetchRunEvents, options);
+  useRunSubresource(runId, { queryKey: runKeys.events(runId), queryFn: fetchRunEvents, options });
 function buildUploadReceiptFallback(
   effectData: EvidenceCollectionContract,
   initialClock: UploadClock,
@@ -2812,17 +3333,41 @@ function subscribeUploadExpiry(
   };
 }
 
+function computeEvidenceQueryRefetchInterval(
+  options: RunSubresourceOptions,
+  state: {
+    fetchFailureCount: number;
+    fetchStatus: string;
+    data: EvidenceCollectionContract | undefined;
+  },
+): number | false {
+  if (state.fetchFailureCount >= MAX_POLL_FAILURES) return false;
+  if (options.keepPolling) return ACTIVE_POLL_INTERVAL_MS;
+  const activeInterval = subresourceRefetchInterval(options.runStatus, state.fetchFailureCount);
+  if (activeInterval !== false) return activeInterval;
+  if (state.fetchStatus !== 'idle') return false;
+  return evidenceRefetchInterval(options.runStatus, state.data, {
+    failureCount: state.fetchFailureCount,
+    now: captureUploadClock(),
+  });
+}
+
 export function useRunEvidence(runId: string, options: RunSubresourceOptions = {}) {
   const queryClient = useQueryClient();
   const query = useQuery<EvidenceCollectionContract>({
     queryKey: runKeys.evidence(runId),
     queryFn: ({ signal }) =>
-      fetchRunEvidence(runId, signal, (update) => {
-        if (signal.aborted) return;
-        queryClient.setQueryData<EvidenceCollectionContract>(
+      fetchRunEvidence(runId, signal, {
+        cachedEvidence: queryClient.getQueryData<EvidenceCollectionContract>(
           runKeys.evidence(runId),
-          (current) => (current ? applyUploadEvidenceUpdate(current, update) : current),
-        );
+        ),
+        onUploadUpdate: (update) => {
+          if (signal.aborted) return;
+          queryClient.setQueryData<EvidenceCollectionContract>(
+            runKeys.evidence(runId),
+            (current) => (current ? applyUploadEvidenceUpdate(current, update) : current),
+          );
+        },
       }),
     enabled: runId.length > 0,
     staleTime: 0,
@@ -2830,20 +3375,8 @@ export function useRunEvidence(runId: string, options: RunSubresourceOptions = {
     refetchOnMount: 'always',
     refetchOnReconnect: 'always',
     retry: 2,
-    refetchInterval: (currentQuery) => {
-      if (currentQuery.state.fetchFailureCount >= MAX_POLL_FAILURES) return false;
-      if (options.keepPolling) return ACTIVE_POLL_INTERVAL_MS;
-      const activeInterval = subresourceRefetchInterval(
-        options.runStatus,
-        currentQuery.state.fetchFailureCount,
-      );
-      if (activeInterval !== false) return activeInterval;
-      if (currentQuery.state.fetchStatus !== 'idle') return false;
-      return evidenceRefetchInterval(options.runStatus, currentQuery.state.data, {
-        failureCount: currentQuery.state.fetchFailureCount,
-        now: captureUploadClock(),
-      });
-    },
+    refetchInterval: (currentQuery) =>
+      computeEvidenceQueryRefetchInterval(options, currentQuery.state),
     refetchIntervalInBackground: false,
     structuralSharing: (previous, next) =>
       reconcileEvidenceCollection(
@@ -2863,7 +3396,11 @@ export function useRunEvidence(runId: string, options: RunSubresourceOptions = {
   return query;
 }
 export const useRunArtifacts = (runId: string, options: RunSubresourceOptions = {}) =>
-  useRunSubresource(runId, runKeys.artifacts(runId), fetchRunArtifacts, options);
+  useRunSubresource(runId, {
+    queryKey: runKeys.artifacts(runId),
+    queryFn: fetchRunArtifacts,
+    options,
+  });
 export function useRunEvaluations(runId: string, options: RunSubresourceOptions = {}) {
   return useQuery({
     queryKey: runKeys.evaluations(runId),
