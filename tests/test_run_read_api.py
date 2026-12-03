@@ -7027,3 +7027,398 @@ async def test_run_provenance_sqlite_snapshot_cleans_up_on_sqlite_master_failure
             poolclass=poolclass,
             is_static=is_static,
         )
+
+
+async def test_run_provenance_fresh_session_bound_to_caller_connection_preserves_outer_transaction(
+    tmp_path, monkeypatch
+) -> None:
+    import pytest
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.pool import NullPool, StaticPool
+
+    from src.core.claims import run_provenance
+    from src.core.claims._provenance_loader import ProvenanceTooLargeError
+
+    backends: list[tuple[str, str, bool, Any]] = [
+        ("static_pool_memory", "sqlite+aiosqlite:///:memory:", False, None),
+        (
+            "static_pool_file",
+            f"sqlite+aiosqlite:///{tmp_path / 'caller_conn_static.db'}",
+            False,
+            StaticPool,
+        ),
+        (
+            "wal_null_pool",
+            f"sqlite+aiosqlite:///{tmp_path / 'caller_conn_wal.db'}",
+            True,
+            NullPool,
+        ),
+    ]
+
+    for label, url, use_wal, poolclass in backends:
+        engine, factory = await _create_provenance_sqlite_factory(
+            url, wal=use_wal, poolclass=poolclass
+        )
+        try:
+            async with engine.begin() as setup_conn:
+                await setup_conn.execute(
+                    text(
+                        "CREATE TABLE caller_outer_tx_rows "
+                        "(id TEXT PRIMARY KEY, note TEXT NOT NULL)"
+                    )
+                )
+            async with factory() as seed_db:
+                await _seed_provenance_run(seed_db, ORG_A, f"prov-outer-{label}")
+
+            # Case 1a: Caller writes via engine.begin() connection, then opens a fresh
+            # AsyncSession(bind=conn) (no session tx on entry) and loads provenance.
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO caller_outer_tx_rows (id, note) "
+                        "VALUES (:id, :note)"
+                    ),
+                    {"id": "before-load", "note": "must-commit"},
+                )
+                async with AsyncSession(bind=conn, expire_on_commit=False) as sess:
+                    assert not sess.in_transaction()
+                    assert conn.in_transaction()
+                    records = await run_provenance.load_run_provenance_records(
+                        sess, run_id=f"prov-outer-{label}", organization_id=ORG_A
+                    )
+                    assert records is not None
+                    assert conn.in_transaction(), (
+                        f"{label}: snapshot cleanup ended caller outer transaction"
+                    )
+                assert conn.in_transaction(), (
+                    f"{label}: caller outer transaction lost after session exit"
+                )
+
+            # Fresh checkout must see the committed row.
+            async with engine.connect() as verify_conn:
+                rows = (
+                    await verify_conn.execute(
+                        text(
+                            "SELECT id, note FROM caller_outer_tx_rows "
+                            "WHERE id = 'before-load'"
+                        )
+                    )
+                ).all()
+                assert rows == [("before-load", "must-commit")], (
+                    f"{label}: caller row lost after provenance load: {rows!r}"
+                )
+
+            # Case 1b: engine.begin() has NOT executed SQL yet (driver in_transaction=False,
+            # conn.in_transaction()=True); fresh AsyncSession(bind=conn) loads provenance,
+            # then caller inserts a row and commits.
+            async with engine.begin() as conn:
+                async with AsyncSession(bind=conn, expire_on_commit=False) as sess:
+                    assert not sess.in_transaction()
+                    assert conn.in_transaction()
+                    records = await run_provenance.load_run_provenance_records(
+                        sess, run_id=f"prov-outer-{label}", organization_id=ORG_A
+                    )
+                    assert records is not None
+                    assert conn.in_transaction(), (
+                        f"{label}: outer tx closed when no prior DML had run"
+                    )
+                await conn.execute(
+                    text(
+                        "INSERT INTO caller_outer_tx_rows (id, note) "
+                        "VALUES (:id, :note)"
+                    ),
+                    {"id": "after-load", "note": "must-also-commit"},
+                )
+
+            async with engine.connect() as verify_conn:
+                rows_after = (
+                    await verify_conn.execute(
+                        text(
+                            "SELECT id, note FROM caller_outer_tx_rows "
+                            "WHERE id = 'after-load'"
+                        )
+                    )
+                ).all()
+                assert rows_after == [("after-load", "must-also-commit")], (
+                    f"{label}: post-load caller row lost: {rows_after!r}"
+                )
+
+            # Case 1c: Loader raises ProvenanceTooLargeError inside engine.begin();
+            # caller catches it and outer transaction still commits cleanly.
+            monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_NODES", 1)
+            try:
+                async with engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "INSERT INTO caller_outer_tx_rows (id, note) "
+                            "VALUES (:id, :note)"
+                        ),
+                        {"id": "after-error", "note": "survives-caught-error"},
+                    )
+                    async with AsyncSession(bind=conn, expire_on_commit=False) as sess:
+                        assert not sess.in_transaction()
+                        with pytest.raises(ProvenanceTooLargeError):
+                            await run_provenance.load_run_provenance_records(
+                                sess,
+                                run_id=f"prov-outer-{label}",
+                                organization_id=ORG_A,
+                            )
+                        assert conn.in_transaction(), (
+                            f"{label}: outer tx rolled back on caught loader error"
+                        )
+            finally:
+                monkeypatch.undo()
+
+            async with engine.connect() as verify_conn:
+                rows_err = (
+                    await verify_conn.execute(
+                        text(
+                            "SELECT id, note FROM caller_outer_tx_rows "
+                            "WHERE id = 'after-error'"
+                        )
+                    )
+                ).all()
+                assert rows_err == [("after-error", "survives-caught-error")], (
+                    f"{label}: caller row lost after caught loader error: {rows_err!r}"
+                )
+
+            # Case 1d (control): engine.connect() WITHOUT an outer transaction;
+            # loader starts the snapshot and MUST clean it up on exit.
+            async with engine.connect() as conn:
+                assert not conn.in_transaction()
+                async with AsyncSession(bind=conn, expire_on_commit=False) as sess:
+                    records = await run_provenance.load_run_provenance_records(
+                        sess, run_id=f"prov-outer-{label}", organization_id=ORG_A
+                    )
+                    assert records is not None
+                    assert not sess.in_transaction(), (
+                        f"{label}: loader leaked session tx on non-transactional conn"
+                    )
+                assert not conn.in_transaction(), (
+                    f"{label}: loader leaked conn tx on non-transactional conn"
+                )
+                raw = await conn.get_raw_connection()
+                assert not raw.driver_connection.in_transaction, (
+                    f"{label}: loader leaked driver tx on non-transactional conn"
+                )
+        finally:
+            await engine.dispose()
+
+
+def _install_blocking_aiosqlite_execute(
+    monkeypatch: Any,
+    orig_cursor_execute: Any,
+    *,
+    sql_fragment: str,
+) -> tuple[Any, Any, list[bool]]:
+    import asyncio
+
+    import aiosqlite
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    finished = [False]
+    armed = [True]
+
+    async def _blocking_execute(
+        self: aiosqlite.Cursor, sql: str, parameters: Any = None
+    ) -> aiosqlite.Cursor:
+        if armed[0] and sql_fragment in sql:
+            armed[0] = False
+            entered.set()
+            await asyncio.wait_for(release.wait(), timeout=2.0)
+            try:
+                return await orig_cursor_execute(self, sql, parameters)
+            finally:
+                finished[0] = True
+        return await orig_cursor_execute(self, sql, parameters)
+
+    monkeypatch.setattr(aiosqlite.Cursor, "execute", _blocking_execute)
+    return entered, release, finished
+
+
+async def test_run_provenance_static_pool_cancel_during_inflight_aiosqlite_sqlite_master_preserves_memory_db(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    import aiosqlite
+    import pytest
+    from sqlalchemy import event, text
+
+    from src.core.claims import run_provenance
+    from src.models.db.session import sqlite_static_pool_active_checkouts
+
+    engine, factory = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    connect_count = 0
+
+    def _on_connect(_dbapi_conn: Any, _conn_rec: Any) -> None:
+        nonlocal connect_count
+        connect_count += 1
+
+    event.listen(engine.sync_engine, "connect", _on_connect)
+    orig_cursor_execute = aiosqlite.Cursor.execute
+    try:
+        async with engine.begin() as setup_conn:
+            await setup_conn.execute(
+                text(
+                    "CREATE TABLE committed_sentinel "
+                    "(k TEXT PRIMARY KEY, v TEXT NOT NULL)"
+                )
+            )
+            await setup_conn.execute(
+                text(
+                    "INSERT INTO committed_sentinel (k, v) "
+                    "VALUES ('anchor', 'sentinel-alive')"
+                )
+            )
+        async with factory() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-inflight-cancel")
+        assert connect_count == 0
+
+        execute_entered, release_execute, execute_finished = (
+            _install_blocking_aiosqlite_execute(
+                monkeypatch, orig_cursor_execute, sql_fragment="sqlite_master"
+            )
+        )
+
+        loader_session_ref: list[Any] = []
+
+        async def _run_loader() -> Any:
+            async with factory() as sess:
+                loader_session_ref.append(sess)
+                return await run_provenance.load_run_provenance_records(
+                    sess, run_id="prov-inflight-cancel", organization_id=ORG_A
+                )
+
+        async def _waiter_read_sentinel() -> str:
+            async with factory() as other_db:
+                return str(
+                    (
+                        await other_db.execute(
+                            text("SELECT v FROM committed_sentinel WHERE k = 'anchor'")
+                        )
+                    ).scalar_one()
+                )
+
+        loader_task = asyncio.create_task(_run_loader())
+        await asyncio.wait_for(execute_entered.wait(), timeout=2.0)
+        assert sqlite_static_pool_active_checkouts(engine) == 1
+
+        # Start a sibling waiter while sqlite_master cursor.execute is in flight.
+        waiter_task = asyncio.create_task(_waiter_read_sentinel())
+        await asyncio.sleep(0.01)
+        assert not waiter_task.done()
+
+        # Cancel the loader task twice while aiosqlite.Cursor.execute is in flight.
+        loader_task.cancel()
+        await asyncio.sleep(0.01)
+        loader_task.cancel()
+        await asyncio.sleep(0.01)
+
+        # In-flight driver work must be shielded/joined and the physical checkout
+        # retained until it finishes — never abandoning or invalidating the sole :memory: conn.
+        assert not loader_task.done(), (
+            "Loader exited before in-flight aiosqlite.Cursor.execute completed"
+        )
+        assert not execute_finished[0]
+        assert sqlite_static_pool_active_checkouts(engine) == 1
+        assert not waiter_task.done(), (
+            "Sibling waiter acquired connection while in-flight driver work was still running"
+        )
+
+        # Allow the in-flight sqlite_master execution to finish.
+        release_execute.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(loader_task, timeout=2.0)
+
+        assert execute_finished[0]
+        assert len(loader_session_ref) == 1
+        assert not loader_session_ref[0].in_transaction()
+
+        # Sibling waiter must now complete and observe the committed sentinel intact.
+        sentinel_val = await asyncio.wait_for(waiter_task, timeout=2.0)
+        assert sentinel_val == "sentinel-alive"
+        assert connect_count == 0, (
+            "Sole :memory: StaticPool connection was invalidated during in-flight cancellation"
+        )
+        assert sqlite_static_pool_active_checkouts(engine) == 0
+        rec = engine.sync_engine.pool.__dict__.get("connection")
+        assert rec is not None and rec.driver_connection is not None
+        assert not rec.driver_connection.in_transaction
+
+        # Also verify cancellation while BEGIN DEFERRED is in flight inside aiosqlite.Cursor.execute.
+        begin_entered, release_begin, begin_finished = (
+            _install_blocking_aiosqlite_execute(
+                monkeypatch, orig_cursor_execute, sql_fragment="BEGIN DEFERRED"
+            )
+        )
+        begin_loader_task = asyncio.create_task(_run_loader())
+        await asyncio.wait_for(begin_entered.wait(), timeout=2.0)
+        begin_loader_task.cancel()
+        await asyncio.sleep(0.02)
+        assert not begin_loader_task.done()
+        assert not begin_finished[0]
+        assert sqlite_static_pool_active_checkouts(engine) == 1
+        release_begin.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(begin_loader_task, timeout=2.0)
+        assert begin_finished[0]
+        assert connect_count == 0
+        assert sqlite_static_pool_active_checkouts(engine) == 0
+        assert not rec.driver_connection.in_transaction
+
+        # Also verify repeated cancellation with a caller-owned lazy transaction
+        # (where cleanup does not wait on session.rollback) still joins in-flight driver work.
+        lazy_entered, release_lazy, lazy_finished = _install_blocking_aiosqlite_execute(
+            monkeypatch, orig_cursor_execute, sql_fragment="sqlite_master"
+        )
+
+        async def _run_lazy_tx_loader() -> Any:
+            async with factory() as lazy_sess:
+                await lazy_sess.begin()
+                return await run_provenance.load_run_provenance_records(
+                    lazy_sess, run_id="prov-inflight-cancel", organization_id=ORG_A
+                )
+
+        lazy_task = asyncio.create_task(_run_lazy_tx_loader())
+        await asyncio.wait_for(lazy_entered.wait(), timeout=2.0)
+        lazy_task.cancel()
+        await asyncio.sleep(0.01)
+        lazy_task.cancel()
+        await asyncio.sleep(0.01)
+        assert not lazy_task.done(), (
+            "Repeated cancellation exited before in-flight sqlite_master completed"
+        )
+        assert not lazy_finished[0]
+        assert sqlite_static_pool_active_checkouts(engine) == 1
+        release_lazy.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(lazy_task, timeout=2.0)
+        assert lazy_finished[0]
+        assert connect_count == 0
+        assert sqlite_static_pool_active_checkouts(engine) == 0
+        assert not rec.driver_connection.in_transaction
+
+        # Subsequent provenance load on the same engine succeeds cleanly and sentinel survives.
+        monkeypatch.setattr(aiosqlite.Cursor, "execute", orig_cursor_execute)
+        async with factory() as verify_db:
+            loaded = await run_provenance.load_run_provenance_records(
+                verify_db, run_id="prov-inflight-cancel", organization_id=ORG_A
+            )
+            assert loaded is not None
+            assert loaded.run.status == "succeeded"
+            assert not verify_db.in_transaction()
+            sentinel_again = (
+                await verify_db.execute(
+                    text("SELECT v FROM committed_sentinel WHERE k = 'anchor'")
+                )
+            ).scalar_one()
+            assert sentinel_again == "sentinel-alive"
+    finally:
+        monkeypatch.setattr(aiosqlite.Cursor, "execute", orig_cursor_execute)
+        event.remove(engine.sync_engine, "connect", _on_connect)
+        await engine.dispose()

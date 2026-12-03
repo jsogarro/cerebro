@@ -103,31 +103,83 @@ def _static_pool_in_transaction(pool: StaticPool) -> bool:
     return bool(getattr(driver_conn, "in_transaction", False))
 
 
+def _bind_in_transaction(bind: Any) -> bool:
+    in_tx = getattr(bind, "in_transaction", None)
+    return bool(in_tx()) if callable(in_tx) else False
+
+
+async def _await_uninterruptible(coro: Any) -> Any:
+    """Shield and join an in-flight async driver call across cancellation.
+
+    Cancelling an awaited SQLAlchemy/aiosqlite cursor call unwinds
+    ``CancelledError`` through SQLAlchemy's DBAPI exception handler, which
+    invalidates and closes the underlying connection (destroying ``:memory:``
+    SQLite ``StaticPool`` databases). Running the driver call in a child task and
+    joining it before propagating ``CancelledError`` keeps the physical checkout
+    held until driver work completes and avoids connection invalidation.
+    """
+    task: asyncio.Task[Any] = asyncio.create_task(coro)
+    cancelled: asyncio.CancelledError | None = None
+    while True:
+        try:
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if task.done():
+                if not task.cancelled():
+                    task.exception()
+                raise
+            cancelled = exc
+        except BaseException:
+            if cancelled is not None:
+                raise cancelled from None
+            raise
+        else:
+            if cancelled is not None:
+                raise cancelled
+            return result
+
+
 async def _begin_sqlite_deferred_snapshot(conn: Any, driver_conn: Any) -> bool:
     if getattr(driver_conn, "in_transaction", False):
         return False
-    await conn.exec_driver_sql("BEGIN DEFERRED")
-    (await conn.exec_driver_sql("SELECT 1 FROM sqlite_master LIMIT 1")).first()
+    await _await_uninterruptible(conn.exec_driver_sql("BEGIN DEFERRED"))
+
+    async def _pin_snapshot() -> None:
+        (await conn.exec_driver_sql("SELECT 1 FROM sqlite_master LIMIT 1")).first()
+
+    await _await_uninterruptible(_pin_snapshot())
     return True
 
 
 async def _cleanup_loader_snapshot(
     session: AsyncSession,
     *,
-    had_session_tx: bool,
+    caller_owns_tx: bool,
     driver_conn: Any,
 ) -> None:
-    if had_session_tx:
+    if caller_owns_tx:
         return
-    if session.in_transaction():
-        session.expunge_all()
-        await session.rollback()
-    if (
+    needs_session_rollback = session.in_transaction()
+    needs_driver_rollback = (
         driver_conn is not None
         and getattr(driver_conn, "_connection", None) is not None
         and getattr(driver_conn, "in_transaction", False)
-    ):
-        await driver_conn.rollback()
+    )
+    if not needs_session_rollback and not needs_driver_rollback:
+        return
+
+    async def _rollback() -> None:
+        if session.in_transaction():
+            session.expunge_all()
+            await session.rollback()
+        if (
+            driver_conn is not None
+            and getattr(driver_conn, "_connection", None) is not None
+            and getattr(driver_conn, "in_transaction", False)
+        ):
+            await driver_conn.rollback()
+
+    await _await_uninterruptible(_rollback())
 
 
 @asynccontextmanager
@@ -146,7 +198,7 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
         return
 
     pool = getattr(getattr(bind, "engine", None), "pool", None)
-    had_session_tx = session.in_transaction()
+    caller_owns_tx = session.in_transaction() or _bind_in_transaction(bind)
     if isinstance(pool, StaticPool):
         async with sqlite_static_pool_lock(session):
             active_checkouts = sqlite_static_pool_active_checkouts(pool)
@@ -163,12 +215,14 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
                 conn = await session.connection()
                 raw = await conn.get_raw_connection()
                 driver_conn = getattr(raw, "driver_connection", None)
+                if not caller_owns_tx and getattr(driver_conn, "in_transaction", False):
+                    caller_owns_tx = True
                 await _begin_sqlite_deferred_snapshot(conn, driver_conn)
                 yield
             finally:
                 await _cleanup_loader_snapshot(
                     session,
-                    had_session_tx=had_session_tx,
+                    caller_owns_tx=caller_owns_tx,
                     driver_conn=driver_conn,
                 )
         return
@@ -178,6 +232,8 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
         conn = await session.connection()
         raw = await conn.get_raw_connection()
         driver_conn = getattr(raw, "driver_connection", None)
+        if not caller_owns_tx and getattr(driver_conn, "in_transaction", False):
+            caller_owns_tx = True
         if driver_conn is None:
             try:
                 await _begin_sqlite_deferred_snapshot(conn, driver_conn)
@@ -185,7 +241,7 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
             finally:
                 await _cleanup_loader_snapshot(
                     session,
-                    had_session_tx=had_session_tx,
+                    caller_owns_tx=caller_owns_tx,
                     driver_conn=driver_conn,
                 )
             return
@@ -197,13 +253,13 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
             finally:
                 await _cleanup_loader_snapshot(
                     session,
-                    had_session_tx=had_session_tx,
+                    caller_owns_tx=caller_owns_tx,
                     driver_conn=driver_conn,
                 )
     except BaseException:
         await _cleanup_loader_snapshot(
             session,
-            had_session_tx=had_session_tx,
+            caller_owns_tx=caller_owns_tx,
             driver_conn=driver_conn,
         )
         raise
@@ -828,6 +884,7 @@ async def load_run_provenance_records_with_limit(
         bind is not None
         and bind.dialect.name == "postgresql"
         and not session.in_transaction()
+        and not _bind_in_transaction(bind)
     ):
         await session.connection(
             execution_options={"isolation_level": "REPEATABLE READ"}
