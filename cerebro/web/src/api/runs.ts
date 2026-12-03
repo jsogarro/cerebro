@@ -490,7 +490,10 @@ export function adaptEvidence(value: unknown): ResourceContract<Evidence> {
   if (required.issues.length > 0) {
     return { value: null, presentation: presentation.malformed(required.issues) };
   }
-  const availability = parseAvailabilityState(value.availability ?? value.availability_status);
+  const isPurged = readString(value, 'source_status') === 'source_purged';
+  const availability = isPurged
+    ? { state: 'unavailable' as const, raw: 'unavailable' }
+    : parseAvailabilityState(value.availability ?? value.availability_status);
   const issues =
     availability.state === 'unknown'
       ? [unknownStateIssue('availability', availability.raw)]
@@ -507,7 +510,7 @@ export function adaptEvidence(value: unknown): ResourceContract<Evidence> {
         optionalTimestamp(value, 'retrieved_at') ?? optionalTimestamp(value, 'acquired_at'),
       contentHash: readString(value, 'content_hash') ?? readString(value, 'content_sha256'),
       fixtureReference: readString(value, 'fixture_reference'),
-      excerpt: readString(value, 'excerpt'),
+      excerpt: isPurged ? null : readString(value, 'excerpt'),
       structuredValue: value.structured_value ?? null,
       sourceTimestamp: optionalTimestamp(value, 'source_timestamp'),
       sourceVersion: readString(value, 'source_version'),
@@ -1007,10 +1010,13 @@ async function fetchEvidenceExcerpt(
   evidenceId: string,
   contentSha256: string | null,
   signal?: AbortSignal,
+  cacheable = true,
 ): Promise<{ availability: string; excerpt: string | null } | null> {
   const cacheKey = `${runId}:${evidenceId}:${contentSha256 ?? ''}`;
-  const cached = resolvedExcerptCache.get(cacheKey);
-  if (cached !== undefined) return cached;
+  if (cacheable) {
+    const cached = resolvedExcerptCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+  }
 
   try {
     const { data } = await apiClient.get<unknown>(
@@ -1021,7 +1027,7 @@ async function fetchEvidenceExcerpt(
     const availability = readString(data, 'availability') ?? 'unavailable';
     const excerpt = typeof data.excerpt === 'string' ? data.excerpt : null;
     const resolved = { availability, excerpt };
-    if (availability === 'available' && excerpt !== null) {
+    if (cacheable && availability === 'available' && excerpt !== null) {
       rememberResolvedExcerpt(cacheKey, resolved);
     }
     return resolved;
@@ -1088,13 +1094,32 @@ export async function fetchRunEvidence(
     EXCERPT_FETCH_CONCURRENCY,
     async (item) => {
       if (!isRecord(item)) return item;
-      const hasAvailability = 'availability' in item || 'availability_status' in item;
-      const hasExcerpt = 'excerpt' in item;
       const evidenceId = readString(item, 'evidence_id') ?? readString(item, 'id');
-      if (hasAvailability || hasExcerpt || evidenceId === null) return item;
       const contentSha256 =
         readString(item, 'content_sha256') ?? readString(item, 'content_hash');
-      const resolved = await fetchEvidenceExcerpt(runId, evidenceId, contentSha256, signal);
+      const sourceStatus = readString(item, 'source_status');
+      if (sourceStatus === 'source_purged') {
+        if (evidenceId !== null) {
+          resolvedExcerptCache.delete(`${runId}:${evidenceId}:${contentSha256 ?? ''}`);
+        }
+        return {
+          ...item,
+          availability: 'unavailable',
+          excerpt: null,
+        };
+      }
+      const hasAvailability = 'availability' in item || 'availability_status' in item;
+      const hasExcerpt = 'excerpt' in item;
+      if (hasAvailability || hasExcerpt || evidenceId === null) return item;
+      const sourceType = readString(item, 'source_type');
+      const cacheable = sourceType !== 'uploaded_document';
+      const resolved = await fetchEvidenceExcerpt(
+        runId,
+        evidenceId,
+        contentSha256,
+        signal,
+        cacheable,
+      );
       if (resolved === null) return item;
       return {
         ...item,
@@ -1236,12 +1261,21 @@ function useRunSubresource<T, C extends CollectionContract<T> = CollectionContra
   queryKey: readonly unknown[],
   queryFn: (id: string, signal?: AbortSignal) => Promise<C>,
   options: RunSubresourceOptions,
+  cachePolicy: {
+    staleTime?: number;
+    gcTime?: number;
+    refetchOnMount?: boolean | 'always';
+  } = {},
 ) {
   return useQuery({
     queryKey,
     queryFn: ({ signal }) => queryFn(runId, signal),
     enabled: runId.length > 0,
-    staleTime: 2_000,
+    staleTime: cachePolicy.staleTime ?? 2_000,
+    ...(cachePolicy.gcTime === undefined ? {} : { gcTime: cachePolicy.gcTime }),
+    ...(cachePolicy.refetchOnMount === undefined
+      ? {}
+      : { refetchOnMount: cachePolicy.refetchOnMount }),
     retry: 2,
     refetchInterval: (query) =>
       query.state.fetchFailureCount >= MAX_POLL_FAILURES
@@ -1258,7 +1292,11 @@ export const useRunTasks = (runId: string, options: RunSubresourceOptions = {}) 
 export const useRunEvents = (runId: string, options: RunSubresourceOptions = {}) =>
   useRunSubresource(runId, runKeys.events(runId), fetchRunEvents, options);
 export const useRunEvidence = (runId: string, options: RunSubresourceOptions = {}) =>
-  useRunSubresource(runId, runKeys.evidence(runId), fetchRunEvidence, options);
+  useRunSubresource(runId, runKeys.evidence(runId), fetchRunEvidence, options, {
+    staleTime: 0,
+    gcTime: 0,
+    refetchOnMount: 'always',
+  });
 export const useRunArtifacts = (runId: string, options: RunSubresourceOptions = {}) =>
   useRunSubresource(runId, runKeys.artifacts(runId), fetchRunArtifacts, options);
 export function useRunEvaluations(runId: string, options: RunSubresourceOptions = {}) {

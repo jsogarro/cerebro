@@ -121,8 +121,17 @@ _CREDENTIAL_VALUE_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"AIza[0-9A-Za-z_-]{35}"),
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{16,}=*"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*KEY-----"),
-    re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"),
+)
+
+_PEM_BEGIN_RE: Final[re.Pattern[str]] = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
+)
+_PEM_END_RE: Final[re.Pattern[str]] = re.compile(r"-----END [A-Z ]*KEY-----")
+_URL_SCHEME_CHARS: Final[frozenset[str]] = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-"
+)
+_URL_CREDENTIAL_AUTHORITY_RE: Final[re.Pattern[str]] = re.compile(
+    r"[^\s/:@]++:[^\s/@]++@"
 )
 
 _KEY_SEPARATORS: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]")
@@ -178,6 +187,70 @@ configuration error and is rejected rather than applied.
 """
 
 
+def _redact_pem_private_keys(text: str) -> str:
+    if "PRIVATE KEY-----" not in text or "-----END " not in text:
+        return text
+    ends = list(_PEM_END_RE.finditer(text))
+    if not ends:
+        return text
+    out: list[str] = []
+    cursor = 0
+    end_idx = 0
+    for begin in _PEM_BEGIN_RE.finditer(text):
+        if begin.start() < cursor:
+            continue
+        while end_idx < len(ends) and ends[end_idx].start() < begin.end():
+            end_idx += 1
+        if end_idx >= len(ends):
+            break
+        end = ends[end_idx]
+        out.append(text[cursor : begin.start()])
+        out.append(REDACTION_MARKER)
+        cursor = end.end()
+        end_idx += 1
+    if cursor == 0:
+        return text
+    out.append(text[cursor:])
+    return "".join(out)
+
+
+def _redact_url_credentials(text: str) -> str:
+    if "://" not in text:
+        return text
+    out: list[str] = []
+    cursor = 0
+    pos = 0
+    while (sep := text.find("://", pos)) != -1:
+        creds = _URL_CREDENTIAL_AUTHORITY_RE.match(text, sep + 3)
+        if creds is None:
+            pos = sep + 3
+            continue
+        walk = sep
+        scheme_start = -1
+        while walk > cursor and text[walk - 1] in _URL_SCHEME_CHARS:
+            walk -= 1
+            ch = text[walk]
+            if (
+                ch.isascii()
+                and ch.isalpha()
+                and (
+                    walk == 0 or not (text[walk - 1].isalnum() or text[walk - 1] == "_")
+                )
+            ):
+                scheme_start = walk
+        if scheme_start == -1:
+            pos = sep + 3
+            continue
+        out.append(text[cursor:scheme_start])
+        out.append(REDACTION_MARKER)
+        cursor = creds.end()
+        pos = cursor
+    if cursor == 0:
+        return text
+    out.append(text[cursor:])
+    return "".join(out)
+
+
 def _redact_text(value: str, known_secret_values: frozenset[str]) -> str:
     if value == REDACTION_MARKER:
         return value
@@ -189,7 +262,8 @@ def _redact_text(value: str, known_secret_values: frozenset[str]) -> str:
         redacted = redacted.replace(secret, REDACTION_MARKER)
     for pattern in _CREDENTIAL_VALUE_PATTERNS:
         redacted = pattern.sub(REDACTION_MARKER, redacted)
-    return redacted
+    redacted = _redact_pem_private_keys(redacted)
+    return _redact_url_credentials(redacted)
 
 
 def _is_secret_ref(value: Mapping[str, object]) -> bool:

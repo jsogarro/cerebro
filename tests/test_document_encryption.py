@@ -47,3 +47,12 @@ def test_document_cipher_encrypts_with_the_document_key(
     token = document_cipher().encrypt_text("page text")
     assert token != "page text"
     assert MemoryEncryption(KEY_A).decrypt_text(token) == "page text"
+
+
+@pytest.mark.parametrize("bad_key", ["not-a-valid-fernet-key", f"{KEY_A},", None])
+def test_document_cipher_fails_closed_on_malformed_or_none_key(
+    monkeypatch: pytest.MonkeyPatch, bad_key: str | None
+) -> None:
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", bad_key)
+    with pytest.raises(DocumentEncryptionUnavailable):
+        document_cipher()

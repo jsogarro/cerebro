@@ -270,3 +270,56 @@ def test_credential_key_detection_is_public_so_callers_need_not_restate_it() -> 
     assert is_credential_key("api_key")
     assert is_credential_key("X-API-Key")
     assert not is_credential_key("query")
+
+
+def test_redact_url_pattern_stays_linear_on_dot_separated_tokens() -> None:
+    import time
+
+    hostile = "a." * 20_000
+    t0 = time.perf_counter()
+    assert redact(hostile) == hostile
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.15, f"URL redaction took {elapsed:.3f}s on 40k chars"
+
+    cases = (
+        (
+            "see https://alice:s3cr3t@example.test/data",
+            f"see {REDACTION_MARKER}example.test/data",
+        ),
+        ("1.https://alice:s3cr3t@db.internal/x", f"1.{REDACTION_MARKER}db.internal/x"),
+        ("-https://alice:s3cr3t@host/p", f"-{REDACTION_MARKER}host/p"),
+        ("+https://alice:s3cr3t@host/p", f"+{REDACTION_MARKER}host/p"),
+        ("...https://alice:s3cr3t@host/p", f"...{REDACTION_MARKER}host/p"),
+        (
+            "2026-12-01-postgres://alice:s3cr3t@host/db",
+            f"2026-12-01-{REDACTION_MARKER}host/db",
+        ),
+        (
+            f"{'a' * 40}://alice:s3cr3t@host/db",
+            f"{REDACTION_MARKER}host/db",
+        ),
+    )
+    for raw, expected in cases:
+        assert redact(raw) == expected, f"failed on {raw!r}"
+
+
+def test_redact_pem_pattern_stays_linear_on_unclosed_private_key_headers() -> None:
+    import time
+
+    begin_rsa = "-----BEGIN " + "RSA PRIVATE KEY-----"
+    begin_plain = "-----BEGIN " + "PRIVATE KEY-----"
+    for hostile in (
+        (f"{begin_rsa}\n" + "A" * 10_000 + "\n") * 80,
+        begin_plain * 1500,
+    ):
+        t0 = time.perf_counter()
+        assert redact(hostile) == hostile
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.15, f"PEM redaction took {elapsed:.3f}s on unclosed headers"
+
+    end_pem = "-----END " + "PRIVATE KEY-----"
+    closed = f"before {begin_plain}\nSYNTHETIC_PEM_BODY_FOR_TEST\n{end_pem} after"
+    assert redact(closed) == f"before {REDACTION_MARKER} after"
+
+    large_closed = f"before {begin_plain}\n{'A' * 18_000}\n{end_pem} after"
+    assert redact(large_closed) == f"before {REDACTION_MARKER} after"

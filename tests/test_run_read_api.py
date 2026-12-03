@@ -28,6 +28,7 @@ from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
 from src.models.db.run_event import AgentRunEvent
 from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
 from src.models.db.session import get_session
+from src.models.db.uploaded_document import UploadedDocument
 
 ORG_A = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
 ORG_B = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
@@ -205,6 +206,7 @@ async def seeded() -> AsyncIterator[tuple[httpx.AsyncClient, async_sessionmaker[
             AgentClaimSupport,
             AgentEvaluationResult,
             AgentRunEvent,
+            UploadedDocument,
         ):
             await connection.run_sync(model.__table__.create)
     factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -1291,3 +1293,616 @@ async def test_run_read_bounds_inline_report_content_and_caches_registry(
     first = eval_registry.cached_default_registry()
     second = eval_registry.cached_default_registry()
     assert first is second
+
+
+async def _seed_uploaded_evidence(
+    db: AsyncSession,
+    *,
+    org: str,
+    run_id: str,
+    text: str,
+    key: str,
+    locator: str | None = None,
+) -> tuple[UploadedDocument, Any]:
+    import hashlib
+
+    from src.core.acquisition.pdf_text import ExtractedText
+    from src.core.memory_encryption import MemoryEncryption
+    from src.repositories.uploaded_document_repository import UploadedDocumentRepository
+    from src.services.document_evidence_service import attach_document_as_evidence
+
+    await _seed_run(db, org, run_id, status="running")
+
+    org_id = uuid.UUID(org)
+    user_id = uuid.UUID("00000000-0000-0000-0000-000000000001")
+    cipher = MemoryEncryption(key, env_fallback=False)
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    extracted = ExtractedText(
+        text=text,
+        pages=(),
+        text_sha256=digest,
+        source_sha256=digest,
+    )
+    doc = await UploadedDocumentRepository(db, cipher).create(
+        organization_id=org_id,
+        user_id=user_id,
+        filename="manuscript.txt",
+        media_type="plain",
+        extracted=extracted,
+        extractor_version="test-1",
+        invisible_chars_removed=0,
+        declared_authors=[],
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    attached = await attach_document_as_evidence(
+        db,
+        cipher=cipher,
+        organization_id=org_id,
+        user_id=user_id,
+        document_id=doc.id,
+        run_id=run_id,
+        locator=locator,
+    )
+    await db.commit()
+    return doc, attached
+
+
+async def test_uploaded_document_evidence_excerpt_honours_locator_and_hides_uri(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.core.config import settings
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    full_text = (
+        "PREFIX_OUTSIDE_SPAN|Cited clinical outcome is 18 percent.|SUFFIX_OUTSIDE_SPAN"
+    )
+    span_start = len("PREFIX_OUTSIDE_SPAN|")
+    span_end = span_start + len("Cited clinical outcome is 18 percent.")
+    locator = f"char:{span_start}-{span_end}"
+
+    async with factory() as db:
+        _, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-loc",
+            text=full_text,
+            key=key,
+            locator=locator,
+        )
+
+    resp = await client.get(
+        f"/api/v1/runs/run-upload-loc/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["evidence_id"] == attached.evidence_id
+    assert body["run_id"] == "run-upload-loc"
+    assert body["locator"] == locator
+    assert body["content_sha256"] == attached.content_sha256
+    assert body["availability"] == "available"
+    assert body["excerpt"] == "Cited clinical outcome is 18 percent."
+    assert "PREFIX_OUTSIDE_SPAN" not in body["excerpt"]
+    assert "SUFFIX_OUTSIDE_SPAN" not in body["excerpt"]
+    assert "storage_uri" not in body
+    assert "source_uri" not in body
+    assert "uploaded-document://" not in resp.text
+    assert resp.headers.get("cache-control") == "no-store"
+
+
+async def test_uploaded_document_evidence_excerpt_redacts_configured_secrets(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.core.config import settings
+    from src.core.contracts.redaction import REDACTION_MARKER
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    configured_secret = "configured-upload-secret-99887766"
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "OPENALEX_API_KEY", configured_secret)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    text = (
+        f"Uploaded note containing {configured_secret} and "
+        "sk-live-secret999999 in prose."
+    )
+    async with factory() as db:
+        _, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-secret",
+            text=text,
+            key=key,
+        )
+
+    resp = await client.get(
+        f"/api/v1/runs/run-upload-secret/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["availability"] == "available"
+    assert REDACTION_MARKER in body["excerpt"]
+    assert configured_secret not in resp.text
+    assert "sk-live-secret999999" not in resp.text
+
+
+async def test_uploaded_document_evidence_excerpt_truncates_to_max_chars(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.api.services.evidence_service import MAX_EXCERPT_CHARS
+    from src.core.config import settings
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    long_text = "x" * (MAX_EXCERPT_CHARS + 500)
+    async with factory() as db:
+        _, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-cap",
+            text=long_text,
+            key=key,
+        )
+
+    resp = await client.get(
+        f"/api/v1/runs/run-upload-cap/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["availability"] == "available"
+    assert len(body["excerpt"]) == MAX_EXCERPT_CHARS
+    assert body["excerpt"] == long_text[:MAX_EXCERPT_CHARS]
+
+
+async def test_uploaded_document_evidence_excerpt_returns_unavailable_when_invalidated(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.core.config import settings
+    from src.repositories.artifact_repository import ArtifactRepository
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    async with factory() as db:
+        doc, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-invalidate",
+            text="Temporary uploaded text scheduled for invalidation.",
+            key=key,
+        )
+
+    before = await client.get(
+        f"/api/v1/runs/run-upload-invalidate/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert before.status_code == 200, before.text
+    assert before.json()["availability"] == "available"
+
+    async with factory() as db:
+        await ArtifactRepository(db).invalidate_upload_artifacts(
+            uuid.UUID(ORG_A), [doc.id], trigger="user_delete"
+        )
+        await db.commit()
+
+    invalidated = await client.get(
+        f"/api/v1/runs/run-upload-invalidate/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert invalidated.status_code == 200, invalidated.text
+    assert invalidated.json()["availability"] == "unavailable"
+    assert invalidated.json()["excerpt"] is None
+
+
+async def test_uploaded_document_evidence_excerpt_returns_unavailable_when_deleted_with_final_artifact(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+    from sqlalchemy import delete
+
+    from src.core.config import settings
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    async with factory() as db:
+        doc, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-deleted",
+            text="Uploaded text removed while artifact remains final.",
+            key=key,
+        )
+
+    async with factory() as db:
+        await db.execute(delete(UploadedDocument).where(UploadedDocument.id == doc.id))
+        await db.commit()
+
+    purged = await client.get(
+        f"/api/v1/runs/run-upload-deleted/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert purged.status_code == 200, purged.text
+    assert purged.json()["availability"] == "unavailable"
+    assert purged.json()["excerpt"] is None
+
+
+async def test_uploaded_document_evidence_excerpt_returns_unavailable_when_expired_with_final_artifact(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+    from sqlalchemy import update
+
+    from src.core.config import settings
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    async with factory() as db:
+        doc, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-expired",
+            text="Uploaded text past retention expiry before sweep.",
+            key=key,
+        )
+
+    async with factory() as db:
+        await db.execute(
+            update(UploadedDocument)
+            .where(UploadedDocument.id == doc.id)
+            .values(expires_at=datetime.now(UTC) - timedelta(minutes=5))
+        )
+        await db.commit()
+
+    expired = await client.get(
+        f"/api/v1/runs/run-upload-expired/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert expired.status_code == 200, expired.text
+    assert expired.json()["availability"] == "unavailable"
+    assert expired.json()["excerpt"] is None
+
+
+async def test_uploaded_document_evidence_excerpt_returns_unavailable_on_digest_mismatch(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+    from sqlalchemy import update
+
+    from src.core.config import settings
+    from src.core.memory_encryption import MemoryEncryption
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    async with factory() as db:
+        doc, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-tamper",
+            text="Original uploaded manuscript text.",
+            key=key,
+        )
+
+    before = await client.get(
+        f"/api/v1/runs/run-upload-tamper/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert before.status_code == 200, before.text
+    assert before.json()["availability"] == "available"
+
+    async with factory() as db:
+        tampered_enc = MemoryEncryption(key, env_fallback=False).encrypt_text(
+            "Tampered uploaded manuscript text."
+        )
+        await db.execute(
+            update(UploadedDocument)
+            .where(UploadedDocument.id == doc.id)
+            .values(text_enc=tampered_enc)
+        )
+        await db.commit()
+
+    resp = await client.get(
+        f"/api/v1/runs/run-upload-tamper/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["availability"] == "unavailable"
+    assert resp.json()["excerpt"] is None
+
+
+async def test_uploaded_document_evidence_excerpt_returns_404_for_wrong_run_or_org(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.core.config import settings
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    async with factory() as db:
+        await _seed_run(db, ORG_A, "run-upload-other", status="running")
+        _, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-owner",
+            text="Tenant-scoped uploaded manuscript.",
+            key=key,
+        )
+
+    wrong_org = await client.get(
+        f"/api/v1/runs/run-upload-owner/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_B),
+    )
+    wrong_run = await client.get(
+        f"/api/v1/runs/run-upload-other/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert wrong_org.status_code == 404
+    assert wrong_org.headers.get("cache-control") == "no-store"
+    assert wrong_run.status_code == 404
+    assert wrong_run.headers.get("cache-control") == "no-store"
+
+    ev_list = await client.get(
+        "/api/v1/runs/run-upload-owner/evidence",
+        headers=_as(ORG_A),
+    )
+    assert ev_list.status_code == 200
+    assert ev_list.headers.get("cache-control") == "no-store"
+
+
+async def test_uploaded_document_evidence_excerpt_returns_unavailable_when_encryption_key_missing(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.core.config import settings
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    async with factory() as db:
+        _, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-nokey",
+            text="Encrypted manuscript needing key.",
+            key=key,
+        )
+
+    before = await client.get(
+        f"/api/v1/runs/run-upload-nokey/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert before.status_code == 200, before.text
+    assert before.json()["availability"] == "available"
+
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", "")
+    resp = await client.get(
+        f"/api/v1/runs/run-upload-nokey/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["availability"] == "unavailable"
+    assert resp.json()["excerpt"] is None
+
+
+async def test_uploaded_document_evidence_excerpt_redacts_rotated_keys_and_configured_provider_keys(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.core.config import settings
+
+    client, factory = seeded
+    old_key = Fernet.generate_key().decode()
+    new_key = Fernet.generate_key().decode()
+    mem_old = Fernet.generate_key().decode()
+    mem_new = Fernet.generate_key().decode()
+    gemini_secret = "gemini-configured-secret-11223344"
+    tavily_secret = "tvly-env-only-secret-55667788"
+
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", f" {new_key} , {old_key} ")
+    monkeypatch.setattr(settings, "MEMORY_ENCRYPTION_KEY", f"{mem_new},{mem_old}")
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", gemini_secret)
+    monkeypatch.setenv("TAVILY_API_KEY", tavily_secret)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    text = (
+        f"Keys {old_key} {new_key} {mem_old} {gemini_secret} {tavily_secret} in upload."
+    )
+    async with factory() as db:
+        _, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-rotated",
+            text=text,
+            key=old_key,
+        )
+
+    resp = await client.get(
+        f"/api/v1/runs/run-upload-rotated/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["availability"] == "available"
+    for secret in (old_key, new_key, mem_old, gemini_secret, tavily_secret):
+        assert secret not in resp.text
+
+
+async def test_uploaded_document_evidence_excerpt_redacts_before_truncating_boundary_secret(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.api.services.evidence_service import MAX_EXCERPT_CHARS
+    from src.core.config import settings
+    from src.core.contracts.redaction import REDACTION_MARKER
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    boundary_secret = "opaque-boundary-secret-token-778899"
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "OPENALEX_API_KEY", boundary_secret)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    prefix = "p" * (MAX_EXCERPT_CHARS - 6)
+    text = f"{prefix}{boundary_secret}tail"
+    async with factory() as db:
+        _, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-boundary",
+            text=text,
+            key=key,
+        )
+
+    resp = await client.get(
+        f"/api/v1/runs/run-upload-boundary/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["availability"] == "available"
+    assert len(body["excerpt"]) == MAX_EXCERPT_CHARS
+    assert body["excerpt"] == f"{prefix}{REDACTION_MARKER}"[:MAX_EXCERPT_CHARS]
+    assert "opaque" not in body["excerpt"]
+
+
+async def test_uploaded_document_evidence_excerpt_returns_unavailable_on_malformed_or_wrong_key(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.core.config import settings
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    unrelated_key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    async with factory() as db:
+        _, attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_A,
+            run_id="run-upload-badkey",
+            text="Encrypted manuscript text.",
+            key=key,
+        )
+
+    for bad_key in ("not-a-valid-fernet-key", unrelated_key):
+        monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", bad_key)
+        resp = await client.get(
+            f"/api/v1/runs/run-upload-badkey/evidence/{attached.evidence_id}/excerpt",
+            headers=_as(ORG_A),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["availability"] == "unavailable"
+        assert resp.json()["excerpt"] is None
+
+
+async def test_uploaded_document_evidence_excerpt_blocks_cross_org_upload_uri(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    from cryptography.fernet import Fernet
+
+    from src.core.acquisition.snapshots import UPLOADED_DOCUMENT_URI_PREFIX
+    from src.core.config import settings
+
+    client, factory = seeded
+    key = Fernet.generate_key().decode()
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    async with factory() as db:
+        org_b_doc, org_b_attached = await _seed_uploaded_evidence(
+            db,
+            org=ORG_B,
+            run_id="run-org-b-source",
+            text="Private org B uploaded manuscript.",
+            key=key,
+        )
+        await _seed_run(db, ORG_A, "run-org-a-forged", status="running")
+        org_a = uuid.UUID(ORG_A)
+        db.add(
+            AgentArtifact(
+                artifact_id="snap-cross-org-upload",
+                run_id="run-org-a-forged",
+                task_id="run-org-a-forged-task",
+                organization_id=org_a,
+                kind="source_snapshot",
+                media_type="text/plain",
+                storage_uri=f"{UPLOADED_DOCUMENT_URI_PREFIX}{org_b_doc.id}",
+                content_sha256=org_b_attached.content_sha256,
+                status="final",
+                trust="user_supplied",
+                producer="document-evidence-service",
+                producer_kind="system",
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+        db.add(
+            AgentEvidence(
+                evidence_id="ev-cross-org-upload",
+                run_id="run-org-a-forged",
+                task_id="run-org-a-forged-task",
+                organization_id=org_a,
+                source_type="uploaded_document",
+                source_uri=org_b_attached.source_uri,
+                snapshot_artifact_id="snap-cross-org-upload",
+                content_sha256=org_b_attached.content_sha256,
+                locator=org_b_attached.locator,
+                locator_scheme="char",
+                locator_start=0,
+                locator_end=len("Private org B uploaded manuscript."),
+                trust="user_supplied",
+                producer_kind="system",
+                parent_evidence_ids=[],
+                acquired_at=T0,
+            )
+        )
+        await db.commit()
+
+    resp = await client.get(
+        "/api/v1/runs/run-org-a-forged/evidence/ev-cross-org-upload/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["availability"] == "unavailable"
+    assert resp.json()["excerpt"] is None
+    assert "Private org B" not in resp.text

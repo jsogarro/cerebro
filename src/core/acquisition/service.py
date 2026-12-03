@@ -213,6 +213,24 @@ class AcquisitionOutcome:
             )
 
 
+def _finalize_excerpt(
+    data: bytes, evidence: Evidence, known_secret_values: frozenset[str]
+) -> str:
+    if snapshot_digest(data) != evidence.content_sha256:
+        raise SnapshotIntegrityError(
+            f"evidence {evidence.evidence_id!r} cites digest "
+            f"{evidence.content_sha256} but its snapshot holds "
+            f"{snapshot_digest(data)}"
+        )
+    excerpt = resolve(evidence.locator, data)
+    # `errors="replace"` rather than a raise: a span of a binary snapshot
+    # is legitimately not text, and a reader is better served by a visibly
+    # lossy rendering than by an exception that hides the citation.
+    text = excerpt.decode("utf-8", errors="replace")
+    redacted = redact(text, known_secret_values=known_secret_values)
+    return redacted if isinstance(redacted, str) else text
+
+
 @final
 class SourceAcquisitionService:
     """Acquires sources through the tool boundary and records them durably."""
@@ -738,22 +756,9 @@ class SourceAcquisitionService:
                 organization_id=organization_id,
             )
         else:
-            data = self._store.get(row.storage_uri)
-        if snapshot_digest(data) != evidence.content_sha256:
-            raise SnapshotIntegrityError(
-                f"evidence {evidence.evidence_id!r} cites digest "
-                f"{evidence.content_sha256} but its snapshot holds "
-                f"{snapshot_digest(data)}"
-            )
-        excerpt = resolve(evidence.locator, data)
-        # `errors="replace"` rather than a raise: a span of a binary snapshot
-        # is legitimately not text, and a reader is better served by a visibly
-        # lossy rendering than by an exception that hides the citation.
-        text = excerpt.decode("utf-8", errors="replace")
-        redacted = redact(
-            text, known_secret_values=self._secret_provider.secret_values()
-        )
-        return redacted if isinstance(redacted, str) else text
+            data = await asyncio.to_thread(self._store.get, row.storage_uri)
+        secret_values = self._secret_provider.secret_values()
+        return await asyncio.to_thread(_finalize_excerpt, data, evidence, secret_values)
 
     async def _read_uploaded_document_bytes(
         self,

@@ -4,6 +4,14 @@ import { installRunDetailContractApi, type RunDetailScenario } from './helpers/r
 
 const routeFor = (scenario: RunDetailScenario) => `/app/runs/run-detail-${scenario}`;
 
+function createDeferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 test.describe('inspectable run detail', () => {
   test('makes the structured artifact the primary reading surface and keeps fixture context persistent', async ({ page }) => {
     await installRunDetailContractApi(page, 'completed');
@@ -321,5 +329,116 @@ test.describe('inspectable run detail', () => {
       await expect(page.getByText('Fixture reference').first()).toBeVisible();
     });
   }
+
+  test('does not serve cached uploaded-document excerpt plaintext after source purge in the same SPA session', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-cache';
+    const evidenceId = 'ev-upload-1';
+    const contentSha256 = 'a'.repeat(64);
+    const secretExcerpt = 'Confidential uploaded clinical manuscript span.';
+    let purged = false;
+    let excerptFetchesAfterPurge = 0;
+    const purgedEvidenceGate = createDeferred();
+    const purgedEvidenceRequested = createDeferred();
+
+    const runPayload = {
+      run_id: runId,
+      status: 'completed',
+      dry_run: true,
+      objective: 'Verify upload excerpt cache invalidation after deletion.',
+      workflow_id: 'literature-review',
+      workflow_version: '1.0.0',
+      routing_policy_version: '1.0.0',
+      created_at: '2026-12-01T10:00:00Z',
+      updated_at: '2026-12-01T10:01:00Z',
+      started_at: '2026-12-01T10:00:01Z',
+      completed_at: '2026-12-01T10:01:00Z',
+    };
+    const staticResponses: Record<string, unknown> = {
+      '/runs': { items: [runPayload] },
+      [`/runs/${runId}`]: runPayload,
+      [`/runs/${runId}/tasks`]: { run_id: runId, items: [], has_more: false, next_cursor: null },
+      [`/runs/${runId}/event-history`]: { run_id: runId, items: [], has_more: false, next_cursor: null },
+      [`/runs/${runId}/artifacts`]: { run_id: runId, items: [], has_more: false, next_cursor: null },
+      [`/runs/${runId}/evaluations`]: {
+        run_id: runId,
+        items: [],
+        evaluator_states: [],
+        claim_supports: [],
+      },
+    };
+
+    const buildEvidenceBody = () => ({
+      run_id: runId,
+      items: [
+        {
+          evidence_id: evidenceId,
+          source_type: 'uploaded_document',
+          source_uri: 'urn:cerebro:upload:manuscript',
+          locator: 'char:0-46',
+          content_sha256: contentSha256,
+          trust: 'user_supplied',
+          acquired_at: '2026-12-01T10:00:10Z',
+          source_status: purged ? 'source_purged' : 'available',
+        },
+      ],
+      next_cursor: null,
+      has_more: false,
+    });
+    const buildExcerptBody = () => ({
+      evidence_id: evidenceId,
+      run_id: runId,
+      locator: 'char:0-46',
+      content_sha256: contentSha256,
+      availability: purged ? 'unavailable' : 'available',
+      excerpt: purged ? null : secretExcerpt,
+    });
+
+    await page.route('**/api/v1/runs**', async (route) => {
+      const path = new URL(route.request().url()).pathname.replace('/api/v1', '');
+      const fulfill = (body: unknown) =>
+        route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(body),
+        });
+
+      if (path in staticResponses) {
+        await fulfill(staticResponses[path]);
+        return;
+      }
+      if (path === `/runs/${runId}/evidence`) {
+        if (purged) {
+          purgedEvidenceRequested.resolve();
+          await purgedEvidenceGate.promise;
+        }
+        await fulfill(buildEvidenceBody());
+        return;
+      }
+      if (path === `/runs/${runId}/evidence/${evidenceId}/excerpt`) {
+        if (purged) excerptFetchesAfterPurge += 1;
+        await fulfill(buildExcerptBody());
+        return;
+      }
+      await route.fulfill({ status: 404, body: '{}' });
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+
+    purged = true;
+    await page.getByRole('button', { name: 'Back to run ledger' }).click();
+    await expect(page.getByRole('link', { name: /Open run/ }).first()).toBeVisible();
+    await page.getByRole('link', { name: /Open run/ }).first().click();
+
+    await purgedEvidenceRequested.promise;
+    expect(await page.getByText(secretExcerpt).count()).toBe(0);
+    purgedEvidenceGate.resolve();
+
+    await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+    await expect(page.getByText(secretExcerpt)).toHaveCount(0);
+    expect(excerptFetchesAfterPurge).toBe(0);
+  });
 
 });
