@@ -1,0 +1,844 @@
+"""Reusable evaluation harness, cohort reporting, and ratchet-floor checks for retrieval fixtures."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal, TypeGuard, get_args
+
+from src.core.acquisition.search_result import (
+    PromptSourceEntry,
+    _deduplicate_candidates,
+    select_bounded_sources,
+    source_text,
+)
+from tests.fixtures.retrieval_metrics import (
+    Origin,
+    ShownEntry,
+    mrr,
+    negative_control_clean,
+    recall_at_k,
+    span_survived,
+)
+
+__all__ = [
+    "DEFAULT_MIN_HUMAN_CASES",
+    "GOLD_FIXTURE_PATH",
+    "PRIVATE_FIXTURE_ENV",
+    "REQUIRED_SLICES",
+    "ArmFn",
+    "ArmSummary",
+    "CaseEvaluation",
+    "Cohort",
+    "FixtureReport",
+    "ShownEntry",
+    "SliceSummary",
+    "assert_ratchet_floor",
+    "evaluate_arms",
+    "evaluate_case",
+    "evaluate_fixture_report",
+    "format_slice_table",
+    "load_fixture",
+    "resolve_private_fixture_path",
+    "select_bounded_arm",
+    "summarize_case_evaluations",
+]
+
+GOLD_FIXTURE_PATH = Path(__file__).resolve().parent / "retrieval_gold_v1.json"
+PRIVATE_FIXTURE_ENV = "CEREBRO_RETRIEVAL_GOLD_PRIVATE_PATH"
+REQUIRED_SLICES = (
+    "exact_id",
+    "paraphrase",
+    "late_answer_span",
+    "duplicate_across_providers",
+    "year_filtered",
+    "negative_control",
+)
+DEFAULT_MIN_HUMAN_CASES = 50
+Cohort = Literal["human", "authored"]
+ArmFn = Callable[[Mapping[str, Any]], Sequence[ShownEntry]]
+_VALID_ORIGINS: frozenset[str] = frozenset(get_args(Origin))
+_REQUIRED_CASE_FIELDS = (
+    "id",
+    "slice",
+    "label_source",
+    "query",
+    "year_start",
+    "year_end",
+    "evidence_budget_tokens",
+    "max_prompt_sources",
+    "sources",
+    "relevant_keys",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CaseEvaluation:
+    case_id: str
+    slice_name: str
+    shown_items: tuple[tuple[str, str], ...]
+    recall_at_10: float | None
+    mrr: float | None
+    span_survived: bool | None
+    has_answer_span: bool
+    neg_shown_count: int | None
+    neg_shown_by_origin: tuple[tuple[str, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SliceSummary:
+    slice_name: str
+    count: int
+    recall_at_10: float | None
+    mrr: float | None
+    span_survival: float | None
+    span_defined_count: int
+    span_total_count: int
+    avg_neg_shown: float | None
+    avg_neg_shown_by_origin: tuple[tuple[str, float], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ArmSummary:
+    name: str
+    by_slice: dict[str, SliceSummary]
+    case_results: tuple[CaseEvaluation, ...]
+    mean_recall_at_10: float | None
+    mean_mrr: float | None
+    mean_span_survival: float | None
+    mean_span_defined_count: int
+    mean_span_total_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class FixtureReport:
+    table: str
+    cohorts: dict[Cohort, dict[str, ArmSummary]]
+
+
+def _is_mapping(value: Any) -> TypeGuard[Mapping[str, Any]]:
+    return isinstance(value, Mapping)
+
+
+def _is_sequence(value: Any) -> TypeGuard[Sequence[Any]]:
+    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant in fixture: {token!r}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float in fixture: {token!r}")
+    return value
+
+
+def load_fixture(path: Path = GOLD_FIXTURE_PATH) -> dict[str, Any]:
+    raw = json.loads(
+        path.read_text(encoding="utf-8"),
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_float,
+    )
+    if not _is_mapping(raw):
+        raise ValueError("retrieval fixture must be a JSON object")
+    return dict(raw)
+
+
+def resolve_private_fixture_path(env: Mapping[str, str] | None = None) -> Path | None:
+    raw_path = (os.environ if env is None else env).get(PRIVATE_FIXTURE_ENV, "").strip()
+    return Path(raw_path) if raw_path else None
+
+
+def _as_float(value: bool | float | None) -> float | None:
+    return None if value is None else float(value)
+
+
+def _mean_defined(values: Sequence[float | None]) -> float | None:
+    defined = [v for v in values if v is not None]
+    return sum(defined) / len(defined) if defined else None
+
+
+def _prompt_entry_source(
+    eligible_sources: Sequence[Mapping[str, Any]],
+    entry: PromptSourceEntry,
+) -> Mapping[str, Any]:
+    idx = entry.relevance_rank - 1
+    if not (0 <= idx < len(eligible_sources)):
+        raise ValueError(
+            f"prompt entry ref {entry.ref!r} has out-of-range relevance_rank "
+            f"{entry.relevance_rank} (eligible_sources={len(eligible_sources)})"
+        )
+    src = eligible_sources[idx]
+    if src.get("ref") != entry.ref:
+        raise ValueError(
+            f"prompt entry ref mismatch at rank {entry.relevance_rank}: "
+            f"entry.ref={entry.ref!r} != eligible_sources[{idx}]['ref']={src.get('ref')!r}"
+        )
+    return src
+
+
+def select_bounded_arm(
+    case: Mapping[str, Any],
+    *,
+    source_evidence: Mapping[str, Any] | None = None,
+) -> list[ShownEntry]:
+    """Default arm wrapping ``select_bounded_sources`` over ``prompt_entries``."""
+    result = select_bounded_sources(
+        case["sources"],
+        query=case["query"],
+        evidence_budget_tokens=case["evidence_budget_tokens"],
+        source_evidence=source_evidence,
+        max_prompt_sources=case["max_prompt_sources"],
+        year_start=case["year_start"],
+        year_end=case["year_end"],
+    )
+    return [
+        ShownEntry(
+            key=str(src["key"]),
+            origin="live",
+            text=entry.excerpt,
+            locator=entry.locator,
+            snapshot_bytes=source_text(src).encode("utf-8"),
+        )
+        for entry in result.prompt_entries
+        for src in (_prompt_entry_source(result.eligible_sources, entry),)
+    ]
+
+
+def evaluate_case(case: Mapping[str, Any], arm: ArmFn) -> CaseEvaluation:
+    shown = arm(case)
+    for entry in shown:
+        if entry.origin not in _VALID_ORIGINS:
+            raise ValueError(
+                f"{case['id']}: invalid ShownEntry.origin {entry.origin!r}; "
+                f"expected one of {sorted(_VALID_ORIGINS)}"
+            )
+    shown_items = tuple((entry.key, entry.origin) for entry in shown)
+    keys = [key for key, _ in shown_items]
+    relevant_keys = case["relevant_keys"]
+    answer_span = case.get("answer_span")
+    neg_shown = negative_control_clean(shown) if not relevant_keys else None
+    neg_by_origin = (
+        tuple(sorted(Counter(origin for _, origin in shown_items).items()))
+        if neg_shown is not None
+        else ()
+    )
+    return CaseEvaluation(
+        case_id=str(case["id"]),
+        slice_name=str(case["slice"]),
+        shown_items=shown_items,
+        recall_at_10=recall_at_k(keys, relevant_keys, k=10),
+        mrr=mrr(keys, relevant_keys),
+        span_survived=span_survived(shown, answer_span),
+        has_answer_span=bool(answer_span),
+        neg_shown_count=neg_shown,
+        neg_shown_by_origin=neg_by_origin,
+    )
+
+
+def _mean_origin_counts(
+    items: Sequence[CaseEvaluation],
+) -> tuple[tuple[str, float], ...]:
+    neg_items = [c for c in items if c.neg_shown_count is not None]
+    if not neg_items:
+        return ()
+    totals: Counter[str] = Counter()
+    for item in neg_items:
+        for origin, count in item.neg_shown_by_origin:
+            totals[origin] += count
+    n = len(neg_items)
+    return tuple((orig, totals[orig] / n) for orig in sorted(totals))
+
+
+def summarize_case_evaluations(
+    arm_name: str,
+    results: Sequence[CaseEvaluation],
+) -> ArmSummary:
+    grouped: dict[str, list[CaseEvaluation]] = {}
+    for item in results:
+        grouped.setdefault(item.slice_name, []).append(item)
+
+    by_slice: dict[str, SliceSummary] = {}
+    for slice_name, items in grouped.items():
+        by_slice[slice_name] = SliceSummary(
+            slice_name=slice_name,
+            count=len(items),
+            recall_at_10=_mean_defined([c.recall_at_10 for c in items]),
+            mrr=_mean_defined([c.mrr for c in items]),
+            span_survival=_mean_defined([_as_float(c.span_survived) for c in items]),
+            span_defined_count=sum(1 for c in items if c.span_survived is not None),
+            span_total_count=sum(1 for c in items if c.has_answer_span),
+            avg_neg_shown=_mean_defined([_as_float(c.neg_shown_count) for c in items]),
+            avg_neg_shown_by_origin=_mean_origin_counts(items),
+        )
+
+    return ArmSummary(
+        name=arm_name,
+        by_slice=by_slice,
+        case_results=tuple(results),
+        mean_recall_at_10=_mean_defined([c.recall_at_10 for c in results]),
+        mean_mrr=_mean_defined([c.mrr for c in results]),
+        mean_span_survival=_mean_defined([_as_float(c.span_survived) for c in results]),
+        mean_span_defined_count=sum(1 for c in results if c.span_survived is not None),
+        mean_span_total_count=sum(1 for c in results if c.has_answer_span),
+    )
+
+
+def evaluate_arms(
+    cases: Sequence[Mapping[str, Any]],
+    arms: Mapping[str, ArmFn],
+) -> dict[str, ArmSummary]:
+    """Run one or more named arms over ``cases`` and aggregate per-slice metrics."""
+    if not arms:
+        raise ValueError("arms must not be empty")
+    return {
+        arm_name: summarize_case_evaluations(
+            arm_name, tuple(evaluate_case(case, arm_fn) for case in cases)
+        )
+        for arm_name, arm_fn in arms.items()
+    }
+
+
+def _fmt_metric(value: float | None) -> str:
+    return "n/a" if value is None else f"{value:.4f}"
+
+
+def _fmt_span(value: float | None, defined: int, total: int) -> str:
+    return "n/a" if value is None else f"{value:.4f} ({defined}/{total})"
+
+
+def _fmt_neg_shown(
+    avg_total: float | None,
+    by_origin: Sequence[tuple[str, float]],
+) -> str:
+    if avg_total is None:
+        return "n/a"
+    if not by_origin:
+        return f"{avg_total:.2f}"
+    return f"{avg_total:.2f} ({','.join(f'{o}:{v:.1f}' for o, v in by_origin)})"
+
+
+def _table_banner(
+    human_count: int,
+    *,
+    cohort: Cohort,
+    min_human_cases: int = DEFAULT_MIN_HUMAN_CASES,
+) -> str:
+    if cohort == "authored":
+        return (
+            "Retrieval Gold Set — authored regression anchors "
+            f"(0 human-labelled recall-defined cases; >={min_human_cases} required before quoting recall)"
+        )
+    if human_count < min_human_cases:
+        return (
+            f"Retrieval Gold Set — {human_count}/{min_human_cases} "
+            f"human-labelled recall-defined cases (below {min_human_cases}-case minimum; "
+            "example: at 40/50 the 95% Wilson interval is 0.670 to 0.888, too wide for small differences)"
+        )
+    return (
+        f"Retrieval Gold Set — {human_count} human-labelled recall-defined cases "
+        "(minimum reached; quote the interval with any figure — "
+        "example: at 40/50 the 95% Wilson interval is 0.670 to 0.888)"
+    )
+
+
+def _validate_min_human_cases(value: Any) -> int:
+    if (
+        not isinstance(value, int)
+        or isinstance(value, bool)
+        or value < DEFAULT_MIN_HUMAN_CASES
+    ):
+        raise ValueError(
+            f"min_human_cases must be an integer >= {DEFAULT_MIN_HUMAN_CASES}, got {value!r}"
+        )
+    return value
+
+
+def format_slice_table(
+    summaries: Mapping[str, ArmSummary],
+    *,
+    human_count: int,
+    cohort: Cohort,
+    min_human_cases: int = DEFAULT_MIN_HUMAN_CASES,
+) -> str:
+    """Format a single- or multi-arm per-slice comparison table for ``pytest -s`` output."""
+    if not summaries:
+        raise ValueError("summaries must not be empty")
+    min_human = _validate_min_human_cases(min_human_cases)
+    arm_names = list(summaries)
+    first = summaries[arm_names[0]]
+    slice_names = list(first.by_slice)
+    single = len(arm_names) == 1
+
+    def _label(arm: str, col: str) -> str:
+        return col if single else f"{arm}:{col}"
+
+    headers = ["slice", "n"]
+    for a in arm_names:
+        headers.extend(
+            [
+                _label(a, "recall@10" if single else "R@10"),
+                _label(a, "MRR"),
+                _label(a, "span"),
+                _label(a, "neg_shown" if single else "neg"),
+            ]
+        )
+
+    rows: list[list[str]] = []
+    for sl in slice_names:
+        row = [sl, str(first.by_slice[sl].count)]
+        for a in arm_names:
+            s = summaries[a].by_slice[sl]
+            row.extend(
+                [
+                    _fmt_metric(s.recall_at_10),
+                    _fmt_metric(s.mrr),
+                    _fmt_span(
+                        s.span_survival, s.span_defined_count, s.span_total_count
+                    ),
+                    _fmt_neg_shown(s.avg_neg_shown, s.avg_neg_shown_by_origin),
+                ]
+            )
+        rows.append(row)
+
+    non_neg_count = sum(1 for c in first.case_results if c.recall_at_10 is not None)
+    mean_row = ["MEAN (non-negative)", str(non_neg_count)]
+    for a in arm_names:
+        s_arm = summaries[a]
+        mean_row.extend(
+            [
+                _fmt_metric(s_arm.mean_recall_at_10),
+                _fmt_metric(s_arm.mean_mrr),
+                _fmt_span(
+                    s_arm.mean_span_survival,
+                    s_arm.mean_span_defined_count,
+                    s_arm.mean_span_total_count,
+                ),
+                "n/a",
+            ]
+        )
+
+    all_rows = [headers, *rows, mean_row]
+    widths = [max(len(r[i]) for r in all_rows) for i in range(len(headers))]
+    widths[0] = max(widths[0], 28)
+
+    def _fmt_row(r: list[str]) -> str:
+        return f"{r[0]:<{widths[0]}s} " + " ".join(
+            f"{r[i]:>{widths[i]}s}" for i in range(1, len(r))
+        )
+
+    sep = "-" * len(_fmt_row(headers))
+    lines = [
+        _table_banner(human_count, cohort=cohort, min_human_cases=min_human),
+        _fmt_row(headers),
+        sep,
+        *(_fmt_row(r) for r in rows),
+        sep,
+        _fmt_row(mean_row),
+    ]
+    return "\n".join(lines)
+
+
+_FLOOR_METRICS: dict[str, tuple[str, bool]] = {
+    "recall_at_10": ("recall_at_10", True),
+    "mrr": ("mrr", True),
+    "span_survival": ("span_survival", True),
+    "avg_shown": ("avg_neg_shown", False),
+}
+
+
+def _is_finite_number(value: Any) -> bool:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _check_pin(
+    slice_name: str,
+    metric_name: str,
+    actual: float | None,
+    pinned: float,
+    *,
+    higher_is_better: bool = True,
+) -> None:
+    if not _is_finite_number(pinned):
+        raise ValueError(
+            f"ratchet floor pin for {slice_name}.{metric_name} must be a finite number, got {pinned!r}"
+        )
+    if actual is None:
+        raise AssertionError(
+            f"ratchet floor failed on {slice_name}.{metric_name}: actual is None, floor is {pinned:.4f}"
+        )
+    if not _is_finite_number(actual):
+        raise ValueError(
+            f"measured value for {slice_name}.{metric_name} must be a finite number, got {actual!r}"
+        )
+    actual_r, pinned_r = round(float(actual), 4), round(float(pinned), 4)
+    delta = (actual_r - pinned_r) if higher_is_better else (pinned_r - actual_r)
+    if delta < 0:
+        op, bound = ("<", "floor") if higher_is_better else (">", "ceiling")
+        raise AssertionError(
+            f"ratchet floor regression on {slice_name}.{metric_name}: "
+            f"{actual_r:.4f} {op} {bound} {pinned_r:.4f}"
+        )
+    if delta > 0:
+        kind, op = ("rise", ">") if higher_is_better else ("improvement", "<")
+        raise AssertionError(
+            f"ratchet floor {kind} on {slice_name}.{metric_name}: "
+            f"{actual_r:.4f} {op} {pinned_r:.4f}; update ratchet_floor in retrieval_gold_v1.json in the same PR"
+        )
+
+
+def _assert_slice_floor(
+    slice_name: str,
+    summary: SliceSummary,
+    pinned_metrics: Any,
+) -> None:
+    if not _is_mapping(pinned_metrics):
+        raise ValueError(
+            f"ratchet floor for slice {slice_name!r} must be a mapping, "
+            f"got {type(pinned_metrics).__name__}"
+        )
+    for key, (attr, _) in _FLOOR_METRICS.items():
+        if getattr(summary, attr) is not None and key not in pinned_metrics:
+            raise AssertionError(f"missing ratchet floor pin for {slice_name}.{key}")
+    for metric_key, pinned in pinned_metrics.items():
+        if metric_key not in _FLOOR_METRICS:
+            raise AssertionError(
+                f"unknown ratchet floor metric {slice_name}.{metric_key}"
+            )
+        attr, higher_is_better = _FLOOR_METRICS[metric_key]
+        _check_pin(
+            slice_name,
+            metric_key,
+            getattr(summary, attr),
+            pinned,
+            higher_is_better=higher_is_better,
+        )
+
+
+def assert_ratchet_floor(
+    by_slice: Mapping[str, SliceSummary],
+    floor: Mapping[str, Mapping[str, float]],
+) -> None:
+    """Enforce exact per-slice ratchet floor: missing pins, drops, and unpinned rises fail."""
+    if not _is_mapping(floor):
+        raise ValueError(f"ratchet floor must be a mapping, got {type(floor).__name__}")
+    for slice_name in by_slice:
+        if slice_name not in floor:
+            raise AssertionError(
+                f"missing ratchet floor for evaluated slice {slice_name!r}"
+            )
+    for slice_name, pinned_metrics in floor.items():
+        if slice_name not in by_slice:
+            raise AssertionError(f"missing slice {slice_name!r} in evaluation")
+        _assert_slice_floor(slice_name, by_slice[slice_name], pinned_metrics)
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_case_fields(cid: str, case: Mapping[str, Any]) -> None:
+    label_source = case["label_source"]
+    if not isinstance(label_source, str) or label_source not in {"authored", "human"}:
+        raise ValueError(f"{cid}: invalid label_source {label_source!r}")
+    if not isinstance(case["query"], str) or not case["query"].strip():
+        raise ValueError(f"{cid}: query must be a non-empty string")
+    year_start, year_end = case["year_start"], case["year_end"]
+    if year_start is not None and not _is_int(year_start):
+        raise ValueError(f"{cid}: year_start must be an integer or None")
+    if year_end is not None and not _is_int(year_end):
+        raise ValueError(f"{cid}: year_end must be an integer or None")
+    if year_start is not None and year_end is not None and year_start > year_end:
+        raise ValueError(f"{cid}: year_start ({year_start}) > year_end ({year_end})")
+    for pos_field in ("evidence_budget_tokens", "max_prompt_sources"):
+        val = case[pos_field]
+        if not _is_int(val) or val <= 0:
+            raise ValueError(f"{cid}: {pos_field} must be a positive integer")
+
+
+def _validate_answer_span(
+    cid: str,
+    span: Any,
+    relevant_keys: Sequence[str],
+    sources: Sequence[Mapping[str, Any]],
+) -> None:
+    if not isinstance(span, Mapping) or "key" not in span or "sentence" not in span:
+        raise ValueError(f"{cid}: answer_span must contain 'key' and 'sentence'")
+    span_key = span["key"]
+    if not isinstance(span_key, str) or not span_key.strip():
+        raise ValueError(f"{cid}: answer_span.key must be a non-empty string")
+    sentence = span["sentence"]
+    if not isinstance(sentence, str) or not sentence.strip():
+        raise ValueError(f"{cid}: answer_span.sentence must be a non-empty string")
+    if span_key not in relevant_keys:
+        raise ValueError(f"{cid}: answer_span.key {span_key!r} not in relevant_keys")
+    matching_abstracts = [
+        abstract
+        for src in sources
+        if src["key"] == span_key and isinstance(abstract := src.get("abstract"), str)
+    ]
+    if not any(sentence in abstract for abstract in matching_abstracts):
+        raise ValueError(
+            f"{cid}: answer_span.sentence not found in source abstract for {span_key!r}"
+        )
+
+
+def _validate_source_authors(cid: str, idx: int, src: Mapping[str, Any]) -> None:
+    if "authors" not in src or src["authors"] is None:
+        return
+    authors = src["authors"]
+    if not _is_sequence(authors) or any(
+        not isinstance(author, str) or not author.strip() for author in authors
+    ):
+        raise ValueError(
+            f"{cid}: source[{idx}] 'authors' must be a sequence of non-empty strings"
+        )
+
+
+def _collect_pool_keys(cid: str, sources: Sequence[Mapping[str, Any]]) -> set[str]:
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    pool_keys: set[str] = set()
+    for idx, src in enumerate(sources):
+        if (
+            not isinstance(src, Mapping)
+            or not isinstance(key := src.get("key"), str)
+            or not key.strip()
+        ):
+            raise ValueError(f"{cid}: source[{idx}] missing non-empty 'key'")
+        _validate_source_authors(cid, idx, src)
+        pool_keys.add(key)
+        grouped.setdefault(key.strip().lower(), []).append(src)
+
+    for norm_key, entries in grouped.items():
+        if len(entries) <= 1:
+            continue
+        if len({str(entry["key"]) for entry in entries}) > 1:
+            raise ValueError(f"{cid}: duplicate source key {norm_key!r}")
+        provider_ids = [
+            (
+                str(entry.get("id") or "").strip().lower(),
+                str(entry.get("source") or "").strip().lower(),
+            )
+            for entry in entries
+        ]
+        if any(
+            not norm_id or not norm_source for norm_id, norm_source in provider_ids
+        ) or len(set(provider_ids)) != len(provider_ids):
+            raise ValueError(f"{cid}: duplicate source key {norm_key!r}")
+        deduped = _deduplicate_candidates(
+            [{**entry, "ref": f"dup-{i}"} for i, entry in enumerate(entries)],
+            reason_counts=Counter(),
+            omitted_sources=[],
+        )
+        if len(deduped) != 1:
+            raise ValueError(
+                f"{cid}: duplicate source key {norm_key!r} across distinct sources"
+            )
+    return pool_keys
+
+
+def _validate_relevant_keys(
+    cid: str,
+    slice_name: str,
+    raw_relevant: Any,
+    pool_keys: set[str],
+    span: Any,
+) -> list[str]:
+    if not _is_sequence(raw_relevant) or any(
+        not isinstance(k, str) or not k.strip() for k in raw_relevant
+    ):
+        raise ValueError(
+            f"{cid}: relevant_keys must be a sequence of non-empty strings"
+        )
+    relevant_keys = list(raw_relevant)
+    missing_rel = [k for k in relevant_keys if k not in pool_keys]
+    if missing_rel:
+        raise ValueError(f"{cid}: relevant_keys not in pool: {', '.join(missing_rel)}")
+    if slice_name == "negative_control":
+        if relevant_keys:
+            raise ValueError(f"{cid}: negative_control must have empty relevant_keys")
+        if span is not None:
+            raise ValueError(f"{cid}: negative_control must have answer_span=None")
+    elif not relevant_keys:
+        raise ValueError(
+            f"{cid}: slice {slice_name!r} must have non-empty relevant_keys"
+        )
+    return relevant_keys
+
+
+def _validate_case(case: Any) -> None:
+    if not _is_mapping(case):
+        raise ValueError("case must be a mapping")
+    for field in _REQUIRED_CASE_FIELDS:
+        if field not in case:
+            raise ValueError(f"case missing required field {field!r}")
+    cid = case["id"]
+    if not isinstance(cid, str) or not cid.strip():
+        raise ValueError("case id must be a non-empty string")
+    slice_name = case["slice"]
+    if not isinstance(slice_name, str) or not slice_name.strip():
+        raise ValueError(f"{cid}: slice must be a non-empty string")
+    _validate_case_fields(cid, case)
+
+    sources = case["sources"]
+    if not _is_sequence(sources) or not sources:
+        raise ValueError(f"{cid}: sources must be a non-empty sequence")
+    pool_keys = _collect_pool_keys(cid, sources)
+    span = case.get("answer_span")
+    relevant_keys = _validate_relevant_keys(
+        cid, slice_name, case["relevant_keys"], pool_keys, span
+    )
+    if span is not None:
+        _validate_answer_span(cid, span, relevant_keys, sources)
+
+
+def _validate_fixture_cases(cases: Any) -> None:
+    if not _is_sequence(cases):
+        raise ValueError("retrieval fixture 'cases' must be a sequence")
+    if not cases:
+        raise ValueError("retrieval fixture contains no cases")
+    for case in cases:
+        _validate_case(case)
+    counts = Counter(case["id"] for case in cases)
+    duplicates = sorted(cid for cid, n in counts.items() if n > 1)
+    if duplicates:
+        raise ValueError(f"duplicate case ids in fixture: {', '.join(duplicates)}")
+
+
+def _validate_floor_mappings(
+    fixture: Mapping[str, Any],
+    active_names: set[Cohort],
+    *,
+    is_mixed: bool,
+    has_per_cohort: bool,
+) -> None:
+    for key in ("ratchet_floor", "ratchet_floor_human", "ratchet_floor_authored"):
+        if key in fixture and not _is_mapping(fixture[key]):
+            raise ValueError(
+                f"{key!r} must be a mapping, got {type(fixture[key]).__name__}"
+            )
+    for cohort_name in ("human", "authored"):
+        floor_key = f"ratchet_floor_{cohort_name}"
+        if floor_key in fixture and cohort_name not in active_names:
+            raise ValueError(
+                f"{floor_key!r} is pinned for {cohort_name} cohort with no cases"
+            )
+    if "ratchet_floor" in fixture and is_mixed:
+        raise ValueError(
+            "mixed fixture must pin per-cohort floors ('ratchet_floor_human' and "
+            "'ratchet_floor_authored') so cohort regressions cannot cancel"
+        )
+    if "ratchet_floor" in fixture and has_per_cohort:
+        raise ValueError(
+            "fixture cannot specify both 'ratchet_floor' and per-cohort floors"
+        )
+
+
+def _check_fixture_floors(
+    fixture: Mapping[str, Any],
+    active_cohorts: Sequence[tuple[Cohort, ArmSummary]],
+    *,
+    require_floor: bool,
+) -> None:
+    active_names = {name for name, _ in active_cohorts}
+    is_mixed = len(active_cohorts) > 1
+    has_per_cohort = any(
+        f"ratchet_floor_{name}" in fixture for name, _ in active_cohorts
+    )
+    _validate_floor_mappings(
+        fixture, active_names, is_mixed=is_mixed, has_per_cohort=has_per_cohort
+    )
+    for cohort_name, summary in active_cohorts:
+        floor_key = f"ratchet_floor_{cohort_name}"
+        floor = fixture.get(floor_key)
+        if floor is None and not is_mixed and not has_per_cohort:
+            floor = fixture.get("ratchet_floor")
+        if floor is not None:
+            assert_ratchet_floor(summary.by_slice, floor)
+        elif require_floor or has_per_cohort:
+            expected_key = (
+                floor_key if (is_mixed or has_per_cohort) else "ratchet_floor"
+            )
+            raise ValueError(
+                f"missing required floor {expected_key!r} for {cohort_name} cohort"
+            )
+
+
+def evaluate_fixture_report(
+    fixture: Mapping[str, Any] | None = None,
+    *,
+    arms: Mapping[str, ArmFn] | None = None,
+    require_floor: bool = False,
+    emit_table: bool = False,
+) -> FixtureReport:
+    """Validate, evaluate each case once per arm, format cohort tables, and enforce floors on ``base``."""
+    resolved_fixture = load_fixture() if fixture is None else fixture
+    cases = resolved_fixture.get("cases", [])
+    _validate_fixture_cases(cases)
+    min_human = _validate_min_human_cases(
+        resolved_fixture.get("min_human_cases_for_claims", DEFAULT_MIN_HUMAN_CASES)
+    )
+    resolved_arms: Mapping[str, ArmFn] = (
+        {"base": select_bounded_arm} if arms is None else arms
+    )
+    if not resolved_arms:
+        raise ValueError("arms must not be empty")
+
+    cohort_groups: list[tuple[Cohort, list[Mapping[str, Any]]]] = [
+        ("human", [c for c in cases if c["label_source"] == "human"]),
+        ("authored", [c for c in cases if c["label_source"] != "human"]),
+    ]
+
+    sections: list[str] = []
+    cohorts: dict[Cohort, dict[str, ArmSummary]] = {}
+    base_cohorts: list[tuple[Cohort, ArmSummary]] = []
+    for cohort_name, cohort_cases in cohort_groups:
+        if not cohort_cases:
+            continue
+        cohort_summaries = evaluate_arms(cohort_cases, resolved_arms)
+        cohorts[cohort_name] = cohort_summaries
+        first_summary = next(iter(cohort_summaries.values()))
+        recall_count = (
+            sum(1 for r in first_summary.case_results if r.recall_at_10 is not None)
+            if cohort_name == "human"
+            else 0
+        )
+        sections.append(
+            format_slice_table(
+                cohort_summaries,
+                human_count=recall_count,
+                cohort=cohort_name,
+                min_human_cases=min_human,
+            )
+        )
+        if "base" in cohort_summaries:
+            base_cohorts.append((cohort_name, cohort_summaries["base"]))
+
+    table = "\n\n".join(sections)
+    if emit_table:
+        sys.stdout.write("\n" + table + "\n")
+
+    has_any_floor = require_floor or any(
+        k in resolved_fixture
+        for k in ("ratchet_floor", "ratchet_floor_human", "ratchet_floor_authored")
+    )
+    if has_any_floor and "base" not in resolved_arms:
+        raise ValueError("ratchet floor enforcement requires an arm named 'base'")
+    if base_cohorts:
+        _check_fixture_floors(
+            resolved_fixture, base_cohorts, require_floor=require_floor
+        )
+    return FixtureReport(table=table, cohorts=cohorts)
