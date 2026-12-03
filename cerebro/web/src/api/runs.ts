@@ -531,10 +531,17 @@ export function adaptEvidence(value: unknown): ResourceContract<Evidence> {
   };
 }
 
+export interface UploadEvidenceWatermark {
+  dispatchedAt: number;
+  sequence?: number;
+}
+
 export interface EvidenceCollectionContract extends CollectionContract<Evidence> {
   hasRetryableExcerptErrors?: boolean;
+  retryableUploadEvidenceIds?: readonly string[];
   uploadExcerptReceivedAt?: Readonly<Record<string, number>>;
   uploadExcerptWallReceivedAt?: Readonly<Record<string, number>>;
+  uploadExcerptWatermarks?: Readonly<Record<string, UploadEvidenceWatermark>>;
 }
 
 export function adaptEvidenceCollection(value: unknown): EvidenceCollectionContract {
@@ -1083,6 +1090,12 @@ export function advanceUploadClock(
 }
 
 let uploadClockState: UploadClockState | null = null;
+let uploadDispatchSequenceCounter = 0;
+
+function nextUploadDispatchSequence(): number {
+  uploadDispatchSequenceCounter += 1;
+  return uploadDispatchSequenceCounter;
+}
 
 function captureUploadClock(): UploadClock {
   const raw: UploadClock = { monotonicMs: monotonicNow(), wallMs: Date.now() };
@@ -1110,6 +1123,7 @@ interface ResolvedEvidenceExcerpt {
   retryable: boolean;
   receivedAt: number;
   wallReceivedAt: number;
+  dispatchSequence: number;
 }
 
 export interface UploadEvidenceUpdate {
@@ -1117,6 +1131,7 @@ export interface UploadEvidenceUpdate {
   receivedAt: number | null;
   wallReceivedAt?: number | null;
   dispatchedAt?: number | null;
+  dispatchSequence?: number;
   retryable: boolean;
 }
 
@@ -1169,6 +1184,7 @@ function resolveExcerptPayload(
     cacheable: boolean;
     dispatchClock: UploadClock;
     arrivalClock: UploadClock;
+    dispatchSequence: number;
   },
 ): ResolvedEvidenceExcerpt | null {
   if (!isRecord(data)) return null;
@@ -1182,6 +1198,7 @@ function resolveExcerptPayload(
       retryable: true,
       receivedAt: context.dispatchClock.monotonicMs,
       wallReceivedAt: context.dispatchClock.wallMs,
+      dispatchSequence: context.dispatchSequence,
     };
   }
   const resolved = { availability, excerpt };
@@ -1193,12 +1210,18 @@ function resolveExcerptPayload(
     retryable: false,
     receivedAt: context.dispatchClock.monotonicMs,
     wallReceivedAt: context.dispatchClock.wallMs,
+    dispatchSequence: context.dispatchSequence,
   };
 }
 
 function handleExcerptFetchError(
   error: unknown,
-  context: { signal?: AbortSignal; didTimeout: boolean; dispatchClock: UploadClock },
+  context: {
+    signal?: AbortSignal;
+    didTimeout: boolean;
+    dispatchClock: UploadClock;
+    dispatchSequence: number;
+  },
 ): ResolvedEvidenceExcerpt {
   if (context.signal?.aborted) throw error;
   if (context.didTimeout) {
@@ -1208,6 +1231,7 @@ function handleExcerptFetchError(
       retryable: true,
       receivedAt: context.dispatchClock.monotonicMs,
       wallReceivedAt: context.dispatchClock.wallMs,
+      dispatchSequence: context.dispatchSequence,
     };
   }
   if (isAbortLikeError(error, context.signal) || !axios.isAxiosError(error)) throw error;
@@ -1217,6 +1241,7 @@ function handleExcerptFetchError(
     retryable: isRetryableExcerptError(error),
     receivedAt: context.dispatchClock.monotonicMs,
     wallReceivedAt: context.dispatchClock.wallMs,
+    dispatchSequence: context.dispatchSequence,
   };
 }
 
@@ -1235,11 +1260,13 @@ async function fetchEvidenceExcerpt(
         retryable: false,
         receivedAt: clock.monotonicMs,
         wallReceivedAt: clock.wallMs,
+        dispatchSequence: nextUploadDispatchSequence(),
       };
     }
   }
 
   const dispatchClock = captureUploadClock();
+  const dispatchSequence = nextUploadDispatchSequence();
   const timeout = createRequestTimeout(signal, EXCERPT_REQUEST_TIMEOUT_MS);
   try {
     const { data } = await apiClient.get<unknown>(
@@ -1251,12 +1278,14 @@ async function fetchEvidenceExcerpt(
       cacheable,
       dispatchClock,
       arrivalClock: captureUploadClock(),
+      dispatchSequence,
     });
   } catch (error) {
     return handleExcerptFetchError(error, {
       signal,
       didTimeout: timeout.didTimeout(),
       dispatchClock,
+      dispatchSequence,
     });
   } finally {
     timeout.dispose();
@@ -1267,6 +1296,7 @@ interface PagedEvidenceEntry {
   item: unknown;
   pageClock: UploadClock;
   pageArrivalClock: UploadClock;
+  pageDispatchSequence: number;
 }
 
 interface UploadReceipt {
@@ -1279,6 +1309,7 @@ interface EnrichedEvidenceEntry {
   item: unknown;
   retryable: boolean;
   dispatchedAt?: number;
+  dispatchSequence?: number;
   uploadReceipt?: UploadReceipt;
 }
 
@@ -1302,7 +1333,7 @@ function enrichInlineEvidenceEntry(
   item: Record<string, unknown>,
   entry: PagedEvidenceEntry,
 ): EnrichedEvidenceEntry {
-  const { pageClock, pageArrivalClock } = entry;
+  const { pageClock, pageArrivalClock, pageDispatchSequence } = entry;
   const evidenceId = readString(item, 'evidence_id') ?? readString(item, 'id');
   const sourceType = readString(item, 'source_type');
   const inlineIsLive =
@@ -1317,12 +1348,14 @@ function enrichInlineEvidenceEntry(
       item: stripStaleInlineUpload(item),
       retryable: true,
       dispatchedAt: pageClock.monotonicMs,
+      dispatchSequence: pageDispatchSequence,
     };
   }
   return {
     item,
     retryable: false,
     dispatchedAt: pageClock.monotonicMs,
+    dispatchSequence: pageDispatchSequence,
     uploadReceipt: inlineIsLive
       ? inlineUploadReceipt(sourceType, evidenceId, pageClock)
       : undefined,
@@ -1333,7 +1366,7 @@ function enrichSyncEvidenceEntry(
   runId: string,
   entry: PagedEvidenceEntry,
 ): EnrichedEvidenceEntry | null {
-  const { item, pageClock } = entry;
+  const { item, pageClock, pageDispatchSequence } = entry;
   if (!isRecord(item)) return { item, retryable: false };
   const evidenceId = readString(item, 'evidence_id') ?? readString(item, 'id');
   const contentSha256 = readString(item, 'content_sha256') ?? readString(item, 'content_hash');
@@ -1341,7 +1374,12 @@ function enrichSyncEvidenceEntry(
     if (evidenceId !== null) {
       resolvedExcerptCache.delete(`${runId}:${evidenceId}:${contentSha256 ?? ''}`);
     }
-    return { item: { ...item, excerpt: null }, retryable: false, dispatchedAt: pageClock.monotonicMs };
+    return {
+      item: { ...item, excerpt: null },
+      retryable: false,
+      dispatchedAt: pageClock.monotonicMs,
+      dispatchSequence: pageDispatchSequence,
+    };
   }
   const hasInline = 'availability' in item || 'availability_status' in item || 'excerpt' in item;
   if (hasInline || evidenceId === null) {
@@ -1368,12 +1406,29 @@ async function enrichAsyncEvidenceEntry(
     signal,
     cacheable: sourceType !== 'uploaded_document',
   });
-  if (resolved === null) return { item, retryable: false };
+  if (resolved === null) {
+    if (sourceType === 'uploaded_document') {
+      return {
+        item: stripStaleInlineUpload(item),
+        retryable: false,
+        dispatchedAt: captureUploadClock().monotonicMs,
+        dispatchSequence: nextUploadDispatchSequence(),
+      };
+    }
+    return { item, retryable: false };
+  }
   const isLive = resolved.availability === 'available' || resolved.excerpt !== null;
+  const updatedItem: Record<string, unknown> = {
+    ...item,
+    availability: resolved.availability,
+    excerpt: resolved.excerpt,
+  };
+  delete updatedItem.availability_status;
   return {
-    item: { ...item, availability: resolved.availability, excerpt: resolved.excerpt },
+    item: updatedItem,
     retryable: sourceType === 'uploaded_document' && resolved.retryable,
     dispatchedAt: resolved.receivedAt,
+    dispatchSequence: resolved.dispatchSequence,
     uploadReceipt: isLive
       ? inlineUploadReceipt(sourceType, evidenceId, {
           monotonicMs: resolved.receivedAt,
@@ -1400,6 +1455,7 @@ function publishUploadEntry(
     receivedAt: isLive ? (entry.uploadReceipt?.receivedAt ?? null) : null,
     wallReceivedAt: isLive ? (entry.uploadReceipt?.wallReceivedAt ?? null) : null,
     dispatchedAt: entry.dispatchedAt ?? null,
+    dispatchSequence: entry.dispatchSequence,
     retryable: entry.retryable,
   });
 }
@@ -1407,10 +1463,17 @@ function publishUploadEntry(
 function stampLiveUploadReceipts(
   adapted: EvidenceCollectionContract,
   clock: UploadClock,
+  dispatchSequence: number,
 ): EvidenceCollectionContract {
   const uploadExcerptReceivedAt: Record<string, number> = {};
   const uploadExcerptWallReceivedAt: Record<string, number> = {};
+  const uploadExcerptWatermarks: Record<string, UploadEvidenceWatermark> = {};
   for (const item of adapted.items) {
+    if (item.sourceType !== 'uploaded_document') continue;
+    uploadExcerptWatermarks[item.id] = {
+      dispatchedAt: clock.monotonicMs,
+      sequence: dispatchSequence,
+    };
     if (isLiveUploadExcerpt(item)) {
       uploadExcerptReceivedAt[item.id] = clock.monotonicMs;
       uploadExcerptWallReceivedAt[item.id] = clock.wallMs;
@@ -1421,30 +1484,72 @@ function stampLiveUploadReceipts(
     ...(Object.keys(uploadExcerptReceivedAt).length > 0
       ? { uploadExcerptReceivedAt, uploadExcerptWallReceivedAt }
       : {}),
+    ...(Object.keys(uploadExcerptWatermarks).length > 0 ? { uploadExcerptWatermarks } : {}),
   };
 }
 
-function collectUploadReceipts(results: EnrichedEvidenceEntry[]): {
+function recordEarliestReceipt(
+  monotonic: Map<string, number>,
+  wall: Map<string, number>,
+  receipt: UploadReceipt | undefined,
+): void {
+  if (receipt === undefined) return;
+  const existingMono = monotonic.get(receipt.evidenceId);
+  if (existingMono === undefined || receipt.receivedAt < existingMono) {
+    monotonic.set(receipt.evidenceId, receipt.receivedAt);
+  }
+  const existingWall = wall.get(receipt.evidenceId);
+  if (existingWall === undefined || receipt.wallReceivedAt < existingWall) {
+    wall.set(receipt.evidenceId, receipt.wallReceivedAt);
+  }
+}
+
+function isWatermarkNewer(
+  existing: UploadEvidenceWatermark | undefined,
+  candidate: UploadEvidenceWatermark,
+): boolean {
+  if (existing === undefined) return true;
+  if (candidate.sequence === undefined || existing.sequence === undefined) {
+    return candidate.dispatchedAt >= existing.dispatchedAt;
+  }
+  return candidate.sequence >= existing.sequence;
+}
+
+function buildWatermark(dispatchedAt: number, sequence?: number): UploadEvidenceWatermark {
+  return sequence === undefined ? { dispatchedAt } : { dispatchedAt, sequence };
+}
+
+function readUploadEvidenceId(item: unknown): string | null {
+  if (!isRecord(item) || readString(item, 'source_type') !== 'uploaded_document') return null;
+  return readString(item, 'evidence_id') ?? readString(item, 'id');
+}
+
+function collectUploadMetadata(results: EnrichedEvidenceEntry[]): {
   monotonic: Record<string, number>;
   wall: Record<string, number>;
+  watermarks: Record<string, UploadEvidenceWatermark>;
+  retryableIds: string[];
 } {
   const monotonic = new Map<string, number>();
   const wall = new Map<string, number>();
+  const watermarks = new Map<string, UploadEvidenceWatermark>();
+  const retryableIds = new Set<string>();
   for (const result of results) {
-    const receipt = result.uploadReceipt;
-    if (receipt === undefined) continue;
-    const existingMono = monotonic.get(receipt.evidenceId);
-    if (existingMono === undefined || receipt.receivedAt < existingMono) {
-      monotonic.set(receipt.evidenceId, receipt.receivedAt);
-    }
-    const existingWall = wall.get(receipt.evidenceId);
-    if (existingWall === undefined || receipt.wallReceivedAt < existingWall) {
-      wall.set(receipt.evidenceId, receipt.wallReceivedAt);
+    recordEarliestReceipt(monotonic, wall, result.uploadReceipt);
+    const evidenceId = readUploadEvidenceId(result.item);
+    if (evidenceId === null) continue;
+    if (result.retryable) retryableIds.add(evidenceId);
+    if (result.dispatchedAt === undefined) continue;
+    const candidate = buildWatermark(result.dispatchedAt, result.dispatchSequence);
+    if (isWatermarkNewer(watermarks.get(evidenceId), candidate)) {
+      watermarks.set(evidenceId, candidate);
     }
   }
   return {
     monotonic: Object.fromEntries(monotonic),
     wall: Object.fromEntries(wall),
+    watermarks: Object.fromEntries(watermarks),
+    retryableIds: Array.from(retryableIds),
   };
 }
 
@@ -1559,10 +1664,17 @@ interface PendingEvidenceEntry {
   entry: PagedEvidenceEntry;
 }
 
+interface InitialUploadRefreshEntry {
+  index: number;
+  entry: PagedEvidenceEntry;
+  result: EnrichedEvidenceEntry;
+}
+
 interface PendingEvidenceResolutionOptions {
   runId: string;
   signal?: AbortSignal;
   publish?: (update: UploadEvidenceUpdate) => void;
+  initialUploadEntries?: readonly InitialUploadRefreshEntry[];
 }
 
 interface RetryEntryContext {
@@ -1589,30 +1701,45 @@ async function retryPendingUploadEntry(
 function createAbortLinkedRetryPool(parentSignal?: AbortSignal) {
   const controller = new AbortController();
   const timers = new Set<ReturnType<typeof setTimeout>>();
+  let stopped = false;
+  const clearTimers = () => {
+    for (const timer of timers) {
+      clearTimeout(timer);
+    }
+    timers.clear();
+  };
   const forwardAbort = () => {
+    stopped = true;
+    clearTimers();
     controller.abort();
   };
   if (parentSignal?.aborted) {
-    controller.abort();
+    forwardAbort();
   } else {
     parentSignal?.addEventListener('abort', forwardAbort, { once: true });
   }
   return {
     signal: controller.signal,
+    isStopped: () => stopped || controller.signal.aborted,
     schedule(delayMs: number, task: () => Promise<void> | void) {
-      if (controller.signal.aborted) return;
+      if (stopped || controller.signal.aborted) return;
       const timer = setTimeout(() => {
         timers.delete(timer);
-        if (!controller.signal.aborted) void task();
+        if (!stopped && !controller.signal.aborted) void task();
       }, delayMs);
       timers.add(timer);
     },
-    dispose() {
-      for (const timer of timers) {
-        clearTimeout(timer);
-      }
-      timers.clear();
+    stopScheduling() {
+      stopped = true;
+      clearTimers();
+    },
+    abort() {
+      stopped = true;
+      clearTimers();
       controller.abort();
+    },
+    cleanup() {
+      clearTimers();
       parentSignal?.removeEventListener('abort', forwardAbort);
     },
   };
@@ -1625,41 +1752,104 @@ function nextUploadRevalidateDelayMs(result: EnrichedEvidenceEntry): number | nu
   return Math.max(1, UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS - elapsed);
 }
 
+function enrichedEntryVersion(entry: EnrichedEvidenceEntry): UploadVersion {
+  const isLive =
+    entry.uploadReceipt !== undefined ||
+    (isRecord(entry.item) &&
+      readString(entry.item, 'source_type') === 'uploaded_document' &&
+      readString(entry.item, 'source_status') !== 'source_purged' &&
+      (parseAvailabilityState(entry.item.availability ?? entry.item.availability_status).state ===
+        'available' ||
+        readString(entry.item, 'excerpt') !== null));
+  return {
+    isLive,
+    dispatchedAt: entry.dispatchedAt ?? entry.uploadReceipt?.receivedAt ?? null,
+    sequence: entry.dispatchSequence,
+  };
+}
+
+interface UploadRefreshCoordinator {
+  recordAndPublish: (index: number, result: EnrichedEvidenceEntry) => void;
+  scheduleRefresh: (index: number, entry: PagedEvidenceEntry, result: EnrichedEvidenceEntry) => void;
+  inFlightRefreshes: Set<Promise<void>>;
+}
+
+function createUploadRefreshCoordinator(context: {
+  runId: string;
+  scheduler: BoundedScheduler;
+  retries: ReturnType<typeof createAbortLinkedRetryPool>;
+  resolvedByIndex: Map<number, EnrichedEvidenceEntry>;
+  hasRemainingPending: () => boolean;
+  publish?: (update: UploadEvidenceUpdate) => void;
+}): UploadRefreshCoordinator {
+  const { runId, scheduler, retries, resolvedByIndex, hasRemainingPending, publish } = context;
+  const inFlightRefreshes = new Set<Promise<void>>();
+
+  const recordAndPublish = (index: number, result: EnrichedEvidenceEntry) => {
+    const existing = resolvedByIndex.get(index);
+    if (
+      existing !== undefined &&
+      isRecord(result.item) &&
+      readString(result.item, 'source_type') === 'uploaded_document' &&
+      shouldRejectUploadUpdate(enrichedEntryVersion(existing), enrichedEntryVersion(result))
+    ) {
+      return;
+    }
+    resolvedByIndex.set(index, result);
+    publishUploadEntry(runId, result, publish);
+  };
+
+  const scheduleRefresh = (
+    index: number,
+    entry: PagedEvidenceEntry,
+    result: EnrichedEvidenceEntry,
+  ) => {
+    if (!hasRemainingPending() || retries.isStopped()) return;
+    const delayMs = nextUploadRevalidateDelayMs(result);
+    if (delayMs === null) return;
+    retries.schedule(delayMs, () => {
+      const refreshPromise = (async () => {
+        const refreshResult = await retryPendingUploadEntry(entry, {
+          runId,
+          signal: retries.signal,
+          scheduler,
+        });
+        if (retries.signal.aborted || refreshResult === null) return;
+        recordAndPublish(index, refreshResult);
+        scheduleRefresh(index, entry, refreshResult);
+      })().finally(() => {
+        inFlightRefreshes.delete(refreshPromise);
+      });
+      inFlightRefreshes.add(refreshPromise);
+    });
+  };
+
+  return { recordAndPublish, scheduleRefresh, inFlightRefreshes };
+}
+
 async function resolvePendingEvidenceEntries(
   pendingEntries: readonly PendingEvidenceEntry[],
   options: PendingEvidenceResolutionOptions,
 ): Promise<Map<number, EnrichedEvidenceEntry>> {
   const resolvedByIndex = new Map<number, EnrichedEvidenceEntry>();
   if (pendingEntries.length === 0) return resolvedByIndex;
-  const { runId, signal, publish } = options;
+  const { runId, signal, publish, initialUploadEntries = [] } = options;
   let remainingPending = pendingEntries.length;
   const scheduler = createBoundedScheduler(EXCERPT_FETCH_CONCURRENCY);
   const retries = createAbortLinkedRetryPool(signal);
+  const coordinator = createUploadRefreshCoordinator({
+    runId,
+    scheduler,
+    retries,
+    resolvedByIndex,
+    hasRemainingPending: () => remainingPending > 0,
+    publish,
+  });
 
-  const recordAndPublish = (index: number, result: EnrichedEvidenceEntry) => {
-    resolvedByIndex.set(index, result);
-    publishUploadEntry(runId, result, publish);
-  };
-
-  const scheduleUploadRefresh = (
-    index: number,
-    entry: PagedEvidenceEntry,
-    result: EnrichedEvidenceEntry,
-  ) => {
-    if (remainingPending <= 0) return;
-    const delayMs = nextUploadRevalidateDelayMs(result);
-    if (delayMs === null) return;
-    retries.schedule(delayMs, async () => {
-      const refreshResult = await retryPendingUploadEntry(entry, {
-        runId,
-        signal: retries.signal,
-        scheduler,
-      });
-      if (retries.signal.aborted || refreshResult === null) return;
-      recordAndPublish(index, refreshResult);
-      scheduleUploadRefresh(index, entry, refreshResult);
-    });
-  };
+  for (const initial of initialUploadEntries) {
+    resolvedByIndex.set(initial.index, initial.result);
+    coordinator.scheduleRefresh(initial.index, initial.entry, initial.result);
+  }
 
   try {
     await Promise.all(
@@ -1667,14 +1857,22 @@ async function resolvePendingEvidenceEntries(
         scheduler.run(async () => {
           const result = await enrichAsyncEvidenceEntry(runId, entry, signal);
           remainingPending -= 1;
-          recordAndPublish(index, result);
-          scheduleUploadRefresh(index, entry, result);
+          coordinator.recordAndPublish(index, result);
+          coordinator.scheduleRefresh(index, entry, result);
           return result;
         }, signal),
       ),
     );
+    retries.stopScheduling();
+    if (!signal?.aborted && coordinator.inFlightRefreshes.size > 0) {
+      await Promise.allSettled(Array.from(coordinator.inFlightRefreshes));
+    }
+    if (signal?.aborted) throw abortErrorForSignal(signal);
+  } catch (error) {
+    retries.abort();
+    throw error;
   } finally {
-    retries.dispose();
+    retries.cleanup();
   }
   return resolvedByIndex;
 }
@@ -1683,6 +1881,58 @@ export const fetchRunTasks = (runId: string, signal?: AbortSignal) =>
   fetchRunCollection(runId, 'tasks', adaptTaskCollection, signal);
 export const fetchRunEvents = (runId: string, signal?: AbortSignal) =>
   fetchRunCollection(runId, 'event-history', adaptEventCollection, signal);
+
+function isSchedulableInlineUpload(entry: EnrichedEvidenceEntry): boolean {
+  if (!isRecord(entry.item)) return false;
+  if (readString(entry.item, 'source_type') !== 'uploaded_document') return false;
+  const evidenceId = readString(entry.item, 'evidence_id') ?? readString(entry.item, 'id');
+  return evidenceId !== null && (entry.uploadReceipt !== undefined || entry.retryable);
+}
+
+function processEvidencePageItems(
+  items: readonly unknown[],
+  context: {
+    runId: string;
+    pageClock: UploadClock;
+    pageArrivalClock: UploadClock;
+    pageDispatchSequence: number;
+    results: (EnrichedEvidenceEntry | undefined)[];
+    pendingEntries: PendingEvidenceEntry[];
+    initialUploadEntries: InitialUploadRefreshEntry[];
+    publish?: (update: UploadEvidenceUpdate) => void;
+  },
+): void {
+  const {
+    runId,
+    pageClock,
+    pageArrivalClock,
+    pageDispatchSequence,
+    results,
+    pendingEntries,
+    initialUploadEntries,
+    publish,
+  } = context;
+  for (const item of items) {
+    const entry: PagedEvidenceEntry = {
+      item,
+      pageClock,
+      pageArrivalClock,
+      pageDispatchSequence,
+    };
+    const index = results.length;
+    const syncResult = enrichSyncEvidenceEntry(runId, entry);
+    if (syncResult === null) {
+      results.push(undefined);
+      pendingEntries.push({ index, entry });
+      continue;
+    }
+    results.push(syncResult);
+    publishUploadEntry(runId, syncResult, publish);
+    if (isSchedulableInlineUpload(syncResult)) {
+      initialUploadEntries.push({ index, entry, result: syncResult });
+    }
+  }
+}
 
 export async function fetchRunEvidence(
   runId: string,
@@ -1696,11 +1946,13 @@ export async function fetchRunEvidence(
           if (!signal?.aborted) onUploadUpdate(update);
         };
   const results: (EnrichedEvidenceEntry | undefined)[] = [];
-  const pendingEntries: { index: number; entry: PagedEvidenceEntry }[] = [];
+  const pendingEntries: PendingEvidenceEntry[] = [];
+  const initialUploadEntries: InitialUploadRefreshEntry[] = [];
   let cursor: string | undefined;
   let lastData: Record<string, unknown> = {};
   for (let page = 0; page < MAX_COLLECTION_PAGES; page += 1) {
     const pageClock = captureUploadClock();
+    const pageDispatchSequence = nextUploadDispatchSequence();
     const { data } = await apiClient.get<unknown>(
       `/runs/${encodeURIComponent(runId)}/evidence`,
       {
@@ -1712,23 +1964,21 @@ export async function fetchRunEvidence(
     const pageArrivalClock = captureUploadClock();
     if (!isRecord(data) || !Array.isArray(data.items)) {
       return expireStaleUploadEvidence(
-        stampLiveUploadReceipts(adaptEvidenceCollection(data), pageClock),
+        stampLiveUploadReceipts(adaptEvidenceCollection(data), pageClock, pageDispatchSequence),
         pageArrivalClock,
       );
     }
     lastData = data;
-    for (const item of data.items) {
-      const entry: PagedEvidenceEntry = { item, pageClock, pageArrivalClock };
-      const index = results.length;
-      const syncResult = enrichSyncEvidenceEntry(runId, entry);
-      if (syncResult === null) {
-        results.push(undefined);
-        pendingEntries.push({ index, entry });
-      } else {
-        results.push(syncResult);
-        publishUploadEntry(runId, syncResult, publish);
-      }
-    }
+    processEvidencePageItems(data.items, {
+      runId,
+      pageClock,
+      pageArrivalClock,
+      pageDispatchSequence,
+      results,
+      pendingEntries,
+      initialUploadEntries,
+      publish,
+    });
     if (data.has_more !== true || typeof data.next_cursor !== 'string') break;
     cursor = data.next_cursor;
   }
@@ -1736,6 +1986,7 @@ export async function fetchRunEvidence(
     runId,
     signal,
     publish,
+    initialUploadEntries,
   });
   for (const [index, result] of resolvedPending) {
     results[index] = result;
@@ -1747,17 +1998,23 @@ export async function fetchRunEvidence(
     ...lastData,
     items: resolvedResults.map((result) => result.item),
   });
-  const uploadReceipts = collectUploadReceipts(resolvedResults);
+  const uploadMeta = collectUploadMetadata(resolvedResults);
   const withMetadata: EvidenceCollectionContract = {
     ...adapted,
-    ...(resolvedResults.some((result) => result.retryable)
-      ? { hasRetryableExcerptErrors: true }
+    ...(uploadMeta.retryableIds.length > 0
+      ? {
+          hasRetryableExcerptErrors: true,
+          retryableUploadEvidenceIds: uploadMeta.retryableIds,
+        }
       : {}),
-    ...(Object.keys(uploadReceipts.monotonic).length > 0
-      ? { uploadExcerptReceivedAt: uploadReceipts.monotonic }
+    ...(Object.keys(uploadMeta.monotonic).length > 0
+      ? { uploadExcerptReceivedAt: uploadMeta.monotonic }
       : {}),
-    ...(Object.keys(uploadReceipts.wall).length > 0
-      ? { uploadExcerptWallReceivedAt: uploadReceipts.wall }
+    ...(Object.keys(uploadMeta.wall).length > 0
+      ? { uploadExcerptWallReceivedAt: uploadMeta.wall }
+      : {}),
+    ...(Object.keys(uploadMeta.watermarks).length > 0
+      ? { uploadExcerptWatermarks: uploadMeta.watermarks }
       : {}),
   };
   return expireStaleUploadEvidence(withMetadata, captureUploadClock());
@@ -1935,7 +2192,7 @@ export function expireStaleUploadEvidence(
     clock: normalizeClockReading(now),
     fallback: normalizeReceiptFallback(fallback),
   };
-  let expiredAny = false;
+  const expiredIds: string[] = [];
   const nextReceipts: Record<string, number> = {};
   const nextWallReceipts: Record<string, number> = {};
   const nextItems: Evidence[] = [];
@@ -1943,18 +2200,73 @@ export function expireStaleUploadEvidence(
     const evaluated = evaluateUploadItemExpiry(item, contract, timing);
     nextItems.push(evaluated.item);
     if (evaluated.expired) {
-      expiredAny = true;
+      expiredIds.push(item.id);
       continue;
     }
     if (evaluated.monotonicMs !== undefined) nextReceipts[item.id] = evaluated.monotonicMs;
     if (evaluated.wallMs !== undefined) nextWallReceipts[item.id] = evaluated.wallMs;
   }
-  if (!expiredAny) return contract;
+  if (expiredIds.length === 0) return contract;
+  const nextRetryableIds = Array.from(
+    new Set([...(contract.retryableUploadEvidenceIds ?? []), ...expiredIds]),
+  );
   return withUploadReceipts(
-    { ...contract, hasRetryableExcerptErrors: true, items: nextItems },
+    {
+      ...contract,
+      hasRetryableExcerptErrors: true,
+      retryableUploadEvidenceIds: nextRetryableIds,
+      items: nextItems,
+    },
     nextReceipts,
     nextWallReceipts,
   );
+}
+
+interface UploadVersion {
+  isLive: boolean;
+  dispatchedAt: number | null;
+  sequence?: number;
+}
+
+function isOlderDispatchedAt(existing: UploadVersion, incoming: UploadVersion): boolean {
+  return (
+    existing.dispatchedAt !== null &&
+    incoming.dispatchedAt !== null &&
+    incoming.dispatchedAt < existing.dispatchedAt
+  );
+}
+
+function rejectBySequence(existing: UploadVersion, incoming: UploadVersion): boolean | null {
+  if (existing.sequence === undefined || incoming.sequence === undefined) return null;
+  if (incoming.sequence < existing.sequence) return true;
+  if (incoming.sequence > existing.sequence) return isOlderDispatchedAt(existing, incoming);
+  return !existing.isLive && incoming.isLive;
+}
+
+function shouldRejectUploadUpdate(existing: UploadVersion, incoming: UploadVersion): boolean {
+  if (existing.dispatchedAt === null && existing.sequence === undefined) return false;
+  if (incoming.dispatchedAt === null && incoming.sequence === undefined) {
+    return !existing.isLive && incoming.isLive;
+  }
+  const sequenceDecision = rejectBySequence(existing, incoming);
+  if (sequenceDecision !== null) return sequenceDecision;
+  if (isOlderDispatchedAt(existing, incoming)) return true;
+  if (existing.dispatchedAt !== null && incoming.dispatchedAt === existing.dispatchedAt) {
+    return !existing.isLive && incoming.isLive;
+  }
+  return false;
+}
+
+function readExistingUploadVersion(
+  contract: EvidenceCollectionContract,
+  item: Evidence,
+): UploadVersion {
+  const watermark = contract.uploadExcerptWatermarks?.[item.id];
+  return {
+    isLive: isLiveUploadExcerpt(item),
+    dispatchedAt: watermark?.dispatchedAt ?? contract.uploadExcerptReceivedAt?.[item.id] ?? null,
+    sequence: watermark?.sequence,
+  };
 }
 
 function updateUploadReceipts(
@@ -1974,69 +2286,309 @@ function updateUploadReceipts(
   return Object.keys(nextReceipts).length > 0 ? nextReceipts : undefined;
 }
 
+function updateUploadWatermarks(
+  existing: Readonly<Record<string, UploadEvidenceWatermark>> | undefined,
+  entry: { evidenceId: string; dispatchedAt: number | null; sequence?: number },
+): Record<string, UploadEvidenceWatermark> | undefined {
+  const nextWatermarks: Record<string, UploadEvidenceWatermark> = existing ? { ...existing } : {};
+  if (entry.dispatchedAt !== null) {
+    nextWatermarks[entry.evidenceId] = buildWatermark(entry.dispatchedAt, entry.sequence);
+  }
+  return Object.keys(nextWatermarks).length > 0 ? nextWatermarks : undefined;
+}
+
+interface RetryableStatePatch {
+  hasRetryableExcerptErrors?: boolean;
+  retryableUploadEvidenceIds?: readonly string[];
+}
+
+function resolveTrackedRetryableState(
+  previousIds: readonly string[],
+  evidenceId: string,
+  retryable: boolean,
+): RetryableStatePatch {
+  const ids = new Set(previousIds);
+  if (retryable) ids.add(evidenceId);
+  else ids.delete(evidenceId);
+  return ids.size > 0
+    ? { hasRetryableExcerptErrors: true, retryableUploadEvidenceIds: Array.from(ids) }
+    : {};
+}
+
+function resolveRetryableState(
+  previous: EvidenceCollectionContract,
+  update: { evidenceId: string; retryable: boolean; nextItems: readonly Evidence[] },
+): RetryableStatePatch {
+  const { evidenceId, retryable, nextItems } = update;
+  if (previous.retryableUploadEvidenceIds !== undefined) {
+    return resolveTrackedRetryableState(previous.retryableUploadEvidenceIds, evidenceId, retryable);
+  }
+  if (retryable) {
+    return { hasRetryableExcerptErrors: true, retryableUploadEvidenceIds: [evidenceId] };
+  }
+  if (previous.hasRetryableExcerptErrors !== true) return {};
+  const hasOtherNonLiveUpload = nextItems.some(
+    (item) =>
+      item.id !== evidenceId &&
+      item.sourceType === 'uploaded_document' &&
+      !isLiveUploadExcerpt(item),
+  );
+  return hasOtherNonLiveUpload ? { hasRetryableExcerptErrors: true } : {};
+}
+
+function buildUpdatedEvidenceContract(
+  contract: EvidenceCollectionContract,
+  parts: {
+    items: Evidence[];
+    receipts: Record<string, number> | undefined;
+    wallReceipts: Record<string, number> | undefined;
+    watermarks: Record<string, UploadEvidenceWatermark> | undefined;
+    retryableState: RetryableStatePatch;
+  },
+): EvidenceCollectionContract {
+  const next: EvidenceCollectionContract = {
+    ...contract,
+    items: parts.items,
+  };
+  delete next.hasRetryableExcerptErrors;
+  delete next.retryableUploadEvidenceIds;
+  if (parts.retryableState.hasRetryableExcerptErrors) {
+    next.hasRetryableExcerptErrors = true;
+  }
+  if (parts.retryableState.retryableUploadEvidenceIds !== undefined) {
+    next.retryableUploadEvidenceIds = parts.retryableState.retryableUploadEvidenceIds;
+  }
+  if (parts.receipts === undefined) delete next.uploadExcerptReceivedAt;
+  else next.uploadExcerptReceivedAt = parts.receipts;
+  if (parts.wallReceipts === undefined) delete next.uploadExcerptWallReceivedAt;
+  else next.uploadExcerptWallReceivedAt = parts.wallReceipts;
+  if (parts.watermarks === undefined) delete next.uploadExcerptWatermarks;
+  else next.uploadExcerptWatermarks = parts.watermarks;
+  return next;
+}
+
 export function applyUploadEvidenceUpdate(
   contract: EvidenceCollectionContract,
   update: UploadEvidenceUpdate,
   now: number | UploadClockReading = captureUploadClock(),
 ): EvidenceCollectionContract {
   const itemIndex = contract.items.findIndex((item) => item.id === update.evidence.id);
-  if (itemIndex === -1) return contract;
+  const existingItem = itemIndex === -1 ? undefined : contract.items[itemIndex];
+  if (existingItem === undefined) return contract;
 
   const isLive = isLiveUploadExcerpt(update.evidence);
   const nextReceipt = isLive ? update.receivedAt : null;
-  const nextWallReceipt = isLive ? (update.wallReceivedAt ?? null) : null;
-  const existingReceipt = contract.uploadExcerptReceivedAt?.[update.evidence.id];
   const updateTimestamp = update.dispatchedAt ?? nextReceipt;
   if (
-    updateTimestamp !== null &&
-    existingReceipt !== undefined &&
-    updateTimestamp < existingReceipt
+    shouldRejectUploadUpdate(readExistingUploadVersion(contract, existingItem), {
+      isLive,
+      dispatchedAt: updateTimestamp,
+      sequence: update.dispatchSequence,
+    })
   ) {
     return contract;
   }
 
   const nextItems = contract.items.slice();
   nextItems[itemIndex] = update.evidence;
-  const nextReceipts = updateUploadReceipts(
-    contract.uploadExcerptReceivedAt,
-    update.evidence.id,
-    nextReceipt,
-  );
-  const nextWallReceipts = updateUploadReceipts(
-    contract.uploadExcerptWallReceivedAt,
-    update.evidence.id,
-    nextWallReceipt,
-  );
-  const next: EvidenceCollectionContract = {
-    ...contract,
+  const next = buildUpdatedEvidenceContract(contract, {
     items: nextItems,
-    ...(update.retryable ? { hasRetryableExcerptErrors: true } : {}),
-  };
-  if (nextReceipts === undefined) {
-    delete next.uploadExcerptReceivedAt;
-  } else {
-    next.uploadExcerptReceivedAt = nextReceipts;
-  }
-  if (nextWallReceipts === undefined) {
-    delete next.uploadExcerptWallReceivedAt;
-  } else {
-    next.uploadExcerptWallReceivedAt = nextWallReceipts;
-  }
+    receipts: updateUploadReceipts(contract.uploadExcerptReceivedAt, update.evidence.id, nextReceipt),
+    wallReceipts: updateUploadReceipts(
+      contract.uploadExcerptWallReceivedAt,
+      update.evidence.id,
+      isLive ? (update.wallReceivedAt ?? null) : null,
+    ),
+    watermarks: updateUploadWatermarks(contract.uploadExcerptWatermarks, {
+      evidenceId: update.evidence.id,
+      dispatchedAt: updateTimestamp,
+      sequence: update.dispatchSequence,
+    }),
+    retryableState: resolveRetryableState(contract, {
+      evidenceId: update.evidence.id,
+      retryable: update.retryable,
+      nextItems,
+    }),
+  });
   return expireStaleUploadEvidence(next, now);
+}
+
+function isEvidenceIdRetryable(contract: EvidenceCollectionContract, evidenceId: string): boolean {
+  if (contract.retryableUploadEvidenceIds !== undefined) {
+    return contract.retryableUploadEvidenceIds.includes(evidenceId);
+  }
+  return contract.hasRetryableExcerptErrors === true;
+}
+
+function shouldKeepPriorUploadItem(
+  previous: EvidenceCollectionContract,
+  next: EvidenceCollectionContract,
+  pair: { prior: Evidence | undefined; item: Evidence },
+): pair is { prior: Evidence; item: Evidence } {
+  const { prior, item } = pair;
+  if (
+    item.sourceType !== 'uploaded_document' ||
+    prior === undefined ||
+    prior.runId !== item.runId ||
+    prior.sourceType !== 'uploaded_document'
+  ) {
+    return false;
+  }
+  return shouldRejectUploadUpdate(
+    readExistingUploadVersion(previous, prior),
+    readExistingUploadVersion(next, item),
+  );
+}
+
+interface ReconcileAccumulator {
+  receipts: Map<string, number>;
+  wallReceipts: Map<string, number>;
+  watermarks: Map<string, UploadEvidenceWatermark>;
+  retryableIds: Set<string>;
+}
+
+function copyPriorUploadMetadata(
+  previous: EvidenceCollectionContract,
+  prior: Evidence,
+  acc: ReconcileAccumulator,
+): boolean {
+  const priorMono = previous.uploadExcerptReceivedAt?.[prior.id];
+  if (isLiveUploadExcerpt(prior) && priorMono !== undefined) acc.receipts.set(prior.id, priorMono);
+  else acc.receipts.delete(prior.id);
+  const priorWall = previous.uploadExcerptWallReceivedAt?.[prior.id];
+  if (isLiveUploadExcerpt(prior) && priorWall !== undefined) acc.wallReceipts.set(prior.id, priorWall);
+  else acc.wallReceipts.delete(prior.id);
+  const priorWatermark = previous.uploadExcerptWatermarks?.[prior.id];
+  if (priorWatermark !== undefined) acc.watermarks.set(prior.id, priorWatermark);
+  if (isEvidenceIdRetryable(previous, prior.id)) {
+    acc.retryableIds.add(prior.id);
+    return false;
+  }
+  acc.retryableIds.delete(prior.id);
+  return true;
+}
+
+function finalizeReconciledRetryableState(
+  retryableIds: ReadonlySet<string>,
+  hasRetryableTracking: boolean,
+  next: EvidenceCollectionContract,
+): RetryableStatePatch {
+  if (retryableIds.size > 0) {
+    return {
+      hasRetryableExcerptErrors: true,
+      retryableUploadEvidenceIds: Array.from(retryableIds),
+    };
+  }
+  if (!hasRetryableTracking && next.hasRetryableExcerptErrors === true) {
+    return { hasRetryableExcerptErrors: true };
+  }
+  return {};
+}
+
+export function reconcileEvidenceCollection(
+  previous: EvidenceCollectionContract | undefined,
+  next: EvidenceCollectionContract,
+): EvidenceCollectionContract {
+  if (previous === undefined || previous === next) return next;
+  const previousById = new Map(previous.items.map((item) => [item.id, item]));
+  const acc: ReconcileAccumulator = {
+    receipts: new Map(Object.entries(next.uploadExcerptReceivedAt ?? {})),
+    wallReceipts: new Map(Object.entries(next.uploadExcerptWallReceivedAt ?? {})),
+    watermarks: new Map(Object.entries(next.uploadExcerptWatermarks ?? {})),
+    retryableIds: new Set(next.retryableUploadEvidenceIds ?? []),
+  };
+  let hasRetryableTracking =
+    next.retryableUploadEvidenceIds !== undefined ||
+    previous.retryableUploadEvidenceIds !== undefined;
+  let keptAnyPrior = false;
+  const items = next.items.map((item) => {
+    const pair = { prior: previousById.get(item.id), item };
+    if (!shouldKeepPriorUploadItem(previous, next, pair)) return item;
+    keptAnyPrior = true;
+    if (copyPriorUploadMetadata(previous, pair.prior, acc)) hasRetryableTracking = true;
+    return pair.prior;
+  });
+  if (!keptAnyPrior) return next;
+  return buildUpdatedEvidenceContract(next, {
+    items,
+    receipts: acc.receipts.size > 0 ? Object.fromEntries(acc.receipts) : undefined,
+    wallReceipts: acc.wallReceipts.size > 0 ? Object.fromEntries(acc.wallReceipts) : undefined,
+    watermarks: acc.watermarks.size > 0 ? Object.fromEntries(acc.watermarks) : undefined,
+    retryableState: finalizeReconciledRetryableState(acc.retryableIds, hasRetryableTracking, next),
+  });
+}
+
+function itemRevalidationRemainingMs(
+  item: Evidence,
+  contract: EvidenceCollectionContract,
+  clock: { monotonicMs?: number; wallMs?: number },
+): number | null {
+  if (!isLiveUploadExcerpt(item)) return null;
+  const monoReceipt = contract.uploadExcerptReceivedAt?.[item.id];
+  const wallReceipt = contract.uploadExcerptWallReceivedAt?.[item.id];
+  const monoRemaining =
+    monoReceipt === undefined || clock.monotonicMs === undefined
+      ? null
+      : monoReceipt + UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS - clock.monotonicMs;
+  const wallRemaining =
+    wallReceipt === undefined || clock.wallMs === undefined
+      ? null
+      : wallReceipt + UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS - clock.wallMs;
+  if (monoRemaining === null) return wallRemaining;
+  if (wallRemaining === null) return monoRemaining;
+  return Math.min(monoRemaining, wallRemaining);
+}
+
+function earliestRevalidationRemainingMs(
+  contract: EvidenceCollectionContract,
+  clock: { monotonicMs?: number; wallMs?: number },
+): number | null {
+  let earliest: number | null = null;
+  for (const item of contract.items) {
+    const remaining = itemRevalidationRemainingMs(item, contract, clock);
+    if (remaining !== null && (earliest === null || remaining < earliest)) {
+      earliest = remaining;
+    }
+  }
+  return earliest;
+}
+
+export interface EvidenceRefetchOptions {
+  failureCount: number;
+  now?: number | UploadClockReading;
+}
+
+function liveUploadRefetchDelayMs(
+  contract: EvidenceCollectionContract,
+  now: number | UploadClockReading | undefined,
+): number {
+  const hasReceipts =
+    contract.uploadExcerptReceivedAt !== undefined ||
+    contract.uploadExcerptWallReceivedAt !== undefined;
+  if (!hasReceipts) return UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS;
+  const clock = now === undefined ? captureUploadClock() : normalizeClockReading(now);
+  const remaining = earliestRevalidationRemainingMs(contract, clock);
+  if (remaining === null) return UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS;
+  return Math.max(1, Math.min(UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS, Math.ceil(remaining)));
 }
 
 export function evidenceRefetchInterval(
   runStatus: LifecycleState | undefined,
   contract: EvidenceCollectionContract | undefined,
-  failureCount: number,
+  failureCountOrOptions: number | EvidenceRefetchOptions,
 ): number | false {
+  const failureCount =
+    typeof failureCountOrOptions === 'number'
+      ? failureCountOrOptions
+      : failureCountOrOptions.failureCount;
+  const now = typeof failureCountOrOptions === 'number' ? undefined : failureCountOrOptions.now;
   if (failureCount >= MAX_POLL_FAILURES) return false;
   const activeInterval = subresourceRefetchInterval(runStatus, failureCount);
   if (activeInterval !== false) return activeInterval;
-  if (
-    hasLiveUploadExcerpt(contract) ||
-    (contract?.hasRetryableExcerptErrors === true && hasUploadEvidence(contract))
-  ) {
+  if (contract !== undefined && hasLiveUploadExcerpt(contract)) {
+    return liveUploadRefetchDelayMs(contract, now);
+  }
+  if (contract?.hasRetryableExcerptErrors === true && hasUploadEvidence(contract)) {
     return UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS;
   }
   return false;
@@ -2281,13 +2833,23 @@ export function useRunEvidence(runId: string, options: RunSubresourceOptions = {
     refetchInterval: (currentQuery) => {
       if (currentQuery.state.fetchFailureCount >= MAX_POLL_FAILURES) return false;
       if (options.keepPolling) return ACTIVE_POLL_INTERVAL_MS;
-      return evidenceRefetchInterval(
+      const activeInterval = subresourceRefetchInterval(
         options.runStatus,
-        currentQuery.state.data,
         currentQuery.state.fetchFailureCount,
       );
+      if (activeInterval !== false) return activeInterval;
+      if (currentQuery.state.fetchStatus !== 'idle') return false;
+      return evidenceRefetchInterval(options.runStatus, currentQuery.state.data, {
+        failureCount: currentQuery.state.fetchFailureCount,
+        now: captureUploadClock(),
+      });
     },
     refetchIntervalInBackground: false,
+    structuralSharing: (previous, next) =>
+      reconcileEvidenceCollection(
+        previous as EvidenceCollectionContract | undefined,
+        next as EvidenceCollectionContract,
+      ),
   });
 
   const effectData = query.data;

@@ -1364,19 +1364,25 @@ test.describe('inspectable run detail', () => {
     const slowId = 'ev-upload-slow-renew';
     const fastSha = '6'.repeat(64);
     const slowSha = '7'.repeat(64);
-    const fastExcerpt = 'Fast upload excerpt renewed at 30s while slow sibling is pending.';
+    const fastInitialExcerpt = 'Fast upload initial excerpt before 30s and 60s renewals.';
+    const fastAt30Excerpt = 'Fast upload excerpt renewed at 30s while slow sibling is pending.';
+    const fastAt60Excerpt = 'Fast upload excerpt renewed again at 60s while slow sibling stays queued.';
     const slowExcerpt = 'Slow sibling upload excerpt whose 30s revalidation stays queued.';
 
     const tracker = await installWaveBackedUploadRoutes(page, {
       runId,
-      objective: 'Verify upload A renews independently while upload B revalidation is pending.',
-      waveCount: 3,
+      objective: 'Verify upload A renews independently at 30s and 60s while upload B revalidation is pending.',
+      waveCount: 4,
       first: {
         evidenceId: fastId,
         contentSha256: fastSha,
         sourceUri: 'urn:cerebro:upload:fast-renew',
-        locator: 'char:0-65',
-        getExcerpt: () => fastExcerpt,
+        locator: 'char:0-73',
+        getExcerpt: (count) => {
+          if (count === 1) return fastInitialExcerpt;
+          if (count === 2) return fastAt30Excerpt;
+          return fastAt60Excerpt;
+        },
       },
       second: {
         evidenceId: slowId,
@@ -1389,7 +1395,7 @@ test.describe('inspectable run detail', () => {
 
     await page.clock.install();
     await page.goto(`/app/runs/${runId}`);
-    await expect(page.getByText(fastExcerpt)).toBeVisible();
+    await expect(page.getByText(fastInitialExcerpt)).toBeVisible();
     await expect(page.getByText(slowExcerpt)).toBeVisible();
     expect(tracker.getCounts().excerpts[fastId]).toBe(1);
     expect(tracker.getCounts().excerpts[slowId]).toBe(1);
@@ -1399,21 +1405,39 @@ test.describe('inspectable run detail', () => {
     );
     await page.clock.runFor(30_000);
     await fastSecondResponse;
+    await expect(page.getByText(fastAt30Excerpt)).toBeVisible();
+    expect(tracker.getCounts().excerpts[fastId]).toBe(2);
 
-    // 3 waves x 10s = +30s (t=60s): slowExcerpt expires at its original 60s deadline while fastExcerpt stays live.
-    await tracker.advanceWaves(0, 2);
-    await page.clock.runFor(10_000);
+    // 3 waves x 10s = +30s (t=60s): releasing wave 2 frees a slot for high-priority fastId (count=3)
+    // while wave 3 keeps slowId queued so slowExcerpt expires at its original 60s deadline.
+    const fastThirdResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${fastId}/excerpt`),
+    );
+    await tracker.advanceWaves(0, 3);
+    await fastThirdResponse;
     await expect(page.getByText(slowExcerpt)).toHaveCount(0);
-    await expect(page.getByText(fastExcerpt)).toBeVisible();
+    await expect(page.getByText(fastAt60Excerpt)).toBeVisible();
+    expect(tracker.getCounts().excerpts[fastId]).toBe(3);
 
     const slowSecondResponse = page.waitForResponse((response) =>
       response.url().includes(`/runs/${runId}/evidence/${slowId}/excerpt`),
     );
-    await tracker.advanceWaves(2, 1, 0);
+    await tracker.advanceWaves(3, 1, 0);
     await slowSecondResponse;
 
     await expect(page.getByText(slowExcerpt)).toBeVisible();
-    await expect(page.getByText(fastExcerpt)).toBeVisible();
+    await expect(page.getByText(fastAt60Excerpt)).toBeVisible();
+
+    // Go offline at t=60s: a t=30s receipt would expire at t=90s, so staying visible at t=95s
+    // and expiring at t=120s proves the t=60s renewal receipt persisted through final publication.
+    await page.context().setOffline(true);
+    await page.clock.runFor(35_000);
+    await expect(page.getByText(fastAt60Excerpt)).toBeVisible();
+    await expect(page.getByText(slowExcerpt)).toBeVisible();
+
+    await page.clock.runFor(25_000);
+    await expect(page.getByText(fastAt60Excerpt)).toHaveCount(0);
+    await expect(page.getByText(slowExcerpt)).toHaveCount(0);
   });
 
   test('publishes a confirmed upload excerpt purge immediately while a slow sibling stays pending', async ({
@@ -3359,6 +3383,671 @@ test.describe('inspectable run detail', () => {
       expect(evidenceCount).toBe(evidenceAfterPurge);
     } finally {
       firstStallCleanup.resolve();
+    }
+  });
+
+  test('does not abort an already-dispatched 30s upload refresh on ordinary sibling completion while navigation abort still cancels it', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-completion-keeps-dispatched-refresh';
+    const uploadId = 'ev-upload-in-flight-refresh';
+    const uploadSha = 'd'.repeat(64);
+    const wave2Excerpt = 'Upload excerpt active at t=30s whose t=60s refresh confirms purge after sibling finishes.';
+    const searchWaves = Array.from({ length: 3 }, (unusedWave, wave) => {
+      void unusedWave;
+      return Array.from({ length: 4 }, (unusedSlot, slot) => {
+        void unusedSlot;
+        return `ev-search-comp-w${wave + 1}-s${slot + 1}`;
+      });
+    });
+    const allSearchIds = searchWaves.flat();
+    const counts = new Map<string, number>();
+    const wave2SearchGates = new Map<string, () => void>();
+    const refreshDispatched = createDeferred();
+    const refreshGate = createDeferred();
+    let evidenceCount = 0;
+    let abortedRefreshRequests = 0;
+
+    page.on('requestfailed', (request) => {
+      if (request.url().includes(`/runs/${runId}/evidence/${uploadId}/excerpt`)) {
+        abortedRefreshRequests += 1;
+      }
+    });
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify ordinary sibling completion lets an already-dispatched 30s upload refresh settle within its 15s timeout.',
+      onEvidence: async (route) => {
+        evidenceCount += 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: uploadId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:in-flight-refresh',
+              locator: 'char:0-88',
+              content_sha256: uploadSha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: 'available',
+            },
+            ...allSearchIds.map((id, idx) => buildSearchBlockerItem(id, idx, 'd')),
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        const count = (counts.get(id) ?? 0) + 1;
+        counts.set(id, count);
+        if (id === uploadId) {
+          if (count === 3) {
+            refreshDispatched.resolve();
+            await refreshGate.promise;
+          }
+          await fulfillJson(route, {
+            evidence_id: uploadId,
+            run_id: runId,
+            locator: 'char:0-88',
+            content_sha256: uploadSha,
+            availability: count <= 2 ? 'available' : 'unavailable',
+            excerpt: count <= 2 ? wave2Excerpt : null,
+          });
+          return;
+        }
+        if (count === 2) {
+          const gate = createDeferred();
+          wave2SearchGates.set(id, gate.resolve);
+          await gate.promise;
+        }
+        await fulfillJson(route, {
+          evidence_id: id,
+          run_id: runId,
+          locator: 'char:0-20',
+          content_sha256: 'd'.repeat(64),
+          availability: count === 1 ? 'unavailable' : 'available',
+          excerpt: count === 1 ? null : `Search ${id}`,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect(page.getByText(wave2Excerpt)).toBeVisible();
+      expect(counts.get(uploadId)).toBe(1);
+
+      // Start wave 2 at t=30s: upload resolves live (count=2) and schedules t=60s refresh.
+      await page.clock.runFor(30_000);
+      await expect.poll(() => counts.get(uploadId)).toBe(2);
+
+      // Advance search waves to t=60s so upload's independent refresh (count=3) dispatches while last wave is still open.
+      for (const wave of searchWaves.slice(0, 2)) {
+        for (const id of wave) await expect.poll(() => wave2SearchGates.has(id)).toBe(true);
+        await page.clock.runFor(10_000);
+        for (const id of wave) wave2SearchGates.get(id)?.();
+      }
+      const lastWave = searchWaves[2];
+      if (!lastWave) throw new Error('Expected final search wave');
+      for (const id of lastWave) await expect.poll(() => wave2SearchGates.has(id)).toBe(true);
+      await page.clock.runFor(10_000);
+      // Release one slot so the high-priority refresh dispatches while other siblings finish right after.
+      const [firstLastId, ...restLastIds] = lastWave;
+      if (firstLastId === undefined) throw new Error('Expected wave slot');
+      wave2SearchGates.get(firstLastId)?.();
+      await refreshDispatched.promise;
+      expect(counts.get(uploadId)).toBe(3);
+
+      // Complete all remaining siblings at t=60.5s while count=3 refresh is in flight.
+      await page.clock.runFor(500);
+      for (const id of restLastIds) wave2SearchGates.get(id)?.();
+
+      // Advance 4s (well under 15s timeout): refresh must NOT have been aborted by sibling completion.
+      await page.clock.runFor(4_000);
+      expect(abortedRefreshRequests).toBe(0);
+
+      // Refresh resolves with confirmed unavailable: plaintext clears immediately and polling stops.
+      const purgeResponse = page.waitForResponse((response) =>
+        response.url().includes(`/runs/${runId}/evidence/${uploadId}/excerpt`),
+      );
+      refreshGate.resolve();
+      await purgeResponse;
+
+      await expect(page.getByText(wave2Excerpt)).toHaveCount(0);
+      expect(abortedRefreshRequests).toBe(0);
+      const evidenceAfterPurge = evidenceCount;
+      await page.clock.runFor(60_000);
+      expect(evidenceCount).toBe(evidenceAfterPurge);
+    } finally {
+      refreshGate.resolve();
+      for (const resolve of wave2SearchGates.values()) resolve();
+    }
+  });
+
+  test('cancels an already-dispatched 30s upload refresh immediately on navigation abort after sibling completion', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-nav-abort-dispatched-refresh';
+    const uploadId = 'ev-upload-nav-abort-refresh';
+    const uploadSha = 'e'.repeat(64);
+    const liveExcerpt = 'Upload excerpt whose post-sibling in-flight refresh cancels on navigation.';
+    const searchWaves = Array.from({ length: 3 }, (unusedWave, wave) => {
+      void unusedWave;
+      return Array.from({ length: 4 }, (unusedSlot, slot) => {
+        void unusedSlot;
+        return `ev-search-nav-w${wave + 1}-s${slot + 1}`;
+      });
+    });
+    const allSearchIds = searchWaves.flat();
+    const counts = new Map<string, number>();
+    const wave2SearchGates = new Map<string, () => void>();
+    const refreshDispatched = createDeferred();
+    const refreshGate = createDeferred();
+    const refreshAborted = createDeferred();
+    let abortedRefreshRequests = 0;
+
+    page.on('requestfailed', (request) => {
+      if (request.url().includes(`/runs/${runId}/evidence/${uploadId}/excerpt`)) {
+        abortedRefreshRequests += 1;
+        refreshAborted.resolve();
+      }
+    });
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify navigation abort cancels an already-dispatched 30s upload refresh even after siblings complete.',
+      onEvidence: async (route) => {
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: uploadId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:nav-abort-refresh',
+              locator: 'char:0-74',
+              content_sha256: uploadSha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: 'available',
+            },
+            ...allSearchIds.map((id, idx) => buildSearchBlockerItem(id, idx, 'e')),
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        const count = (counts.get(id) ?? 0) + 1;
+        counts.set(id, count);
+        if (id === uploadId) {
+          if (count === 3) {
+            refreshDispatched.resolve();
+            await refreshGate.promise;
+            return;
+          }
+          await fulfillJson(route, {
+            evidence_id: uploadId,
+            run_id: runId,
+            locator: 'char:0-74',
+            content_sha256: uploadSha,
+            availability: 'available',
+            excerpt: liveExcerpt,
+          });
+          return;
+        }
+        if (count === 2) {
+          const gate = createDeferred();
+          wave2SearchGates.set(id, gate.resolve);
+          await gate.promise;
+        }
+        await fulfillJson(route, {
+          evidence_id: id,
+          run_id: runId,
+          locator: 'char:0-20',
+          content_sha256: 'e'.repeat(64),
+          availability: count === 1 ? 'unavailable' : 'available',
+          excerpt: count === 1 ? null : `Search ${id}`,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect(page.getByText(liveExcerpt)).toBeVisible();
+
+      await page.clock.runFor(30_000);
+      await expect.poll(() => counts.get(uploadId)).toBe(2);
+
+      for (const wave of searchWaves.slice(0, 2)) {
+        for (const id of wave) await expect.poll(() => wave2SearchGates.has(id)).toBe(true);
+        await page.clock.runFor(10_000);
+        for (const id of wave) wave2SearchGates.get(id)?.();
+      }
+      const lastWave = searchWaves[2];
+      if (!lastWave) throw new Error('Expected final search wave');
+      for (const id of lastWave) await expect.poll(() => wave2SearchGates.has(id)).toBe(true);
+      await page.clock.runFor(10_000);
+      const [firstLastId, ...restLastIds] = lastWave;
+      if (firstLastId === undefined) throw new Error('Expected wave slot');
+      wave2SearchGates.get(firstLastId)?.();
+      await refreshDispatched.promise;
+
+      // Finish remaining siblings: ordinary completion must NOT abort the in-flight refresh;
+      // navigating away before the 15s timeout MUST abort it immediately.
+      for (const id of restLastIds) wave2SearchGates.get(id)?.();
+      await page.clock.runFor(1_000);
+      expect(abortedRefreshRequests).toBe(0);
+      await page.getByRole('button', { name: 'Back to run ledger' }).click();
+      await expect(page.getByRole('link', { name: /Open run/ }).first()).toBeVisible();
+      await refreshAborted.promise;
+      expect(abortedRefreshRequests).toBe(1);
+
+      await page.clock.runFor(60_000);
+      expect(counts.get(uploadId)).toBe(3);
+    } finally {
+      refreshGate.resolve();
+      for (const resolve of wave2SearchGates.values()) resolve();
+    }
+  });
+
+  test('polls at remaining upload receipt time when collection finishes just before the 30s refresh', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-remaining-poll-interval';
+    const uploadId = 'ev-upload-remaining-poll';
+    const uploadSha = 'f'.repeat(64);
+    const wave1Excerpt = 'Upload excerpt fetched at t=0 whose sibling finishes at t=28s.';
+    const wave2Excerpt = 'Upload excerpt refreshed on time at t=30s instead of drifting to t=58s.';
+    const searchWaves = Array.from({ length: 3 }, (unusedWave, wave) => {
+      void unusedWave;
+      return Array.from({ length: 4 }, (unusedSlot, slot) => {
+        void unusedSlot;
+        return `ev-search-rem-w${wave + 1}-s${slot + 1}`;
+      });
+    });
+    const allSearchIds = searchWaves.flat();
+    const counts = new Map<string, number>();
+    const wave1SearchGates = new Map<string, () => void>();
+    let evidenceCount = 0;
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify next query poll uses remaining time from each upload receipt when collection finishes just before 30s.',
+      onEvidence: async (route) => {
+        evidenceCount += 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: uploadId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:remaining-poll',
+              locator: 'char:0-71',
+              content_sha256: uploadSha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: 'available',
+            },
+            ...allSearchIds.map((id, idx) => buildSearchBlockerItem(id, idx, 'f')),
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        const count = (counts.get(id) ?? 0) + 1;
+        counts.set(id, count);
+        if (id === uploadId) {
+          const excerpt = [wave1Excerpt, wave2Excerpt][count - 1] ?? null;
+          await fulfillJson(route, {
+            evidence_id: uploadId,
+            run_id: runId,
+            locator: 'char:0-71',
+            content_sha256: uploadSha,
+            availability: excerpt === null ? 'unavailable' : 'available',
+            excerpt,
+          });
+          return;
+        }
+        if (count === 1) {
+          const gate = createDeferred();
+          wave1SearchGates.set(id, gate.resolve);
+          await gate.promise;
+        }
+        await fulfillJson(route, {
+          evidence_id: id,
+          run_id: runId,
+          locator: 'char:0-20',
+          content_sha256: 'f'.repeat(64),
+          availability: 'available',
+          excerpt: `Search ${id}`,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect.poll(() => counts.get(uploadId)).toBe(1);
+
+      // Hold siblings for 28s total (10s + 10s + 8s) so collection finishes 2s before the 30s refresh.
+      for (const [waveIdx, holdMs] of [
+        [0, 10_000],
+        [1, 10_000],
+        [2, 8_000],
+      ] as const) {
+        const wave = searchWaves[waveIdx];
+        if (!wave) throw new Error('Expected search wave');
+        for (const id of wave) await expect.poll(() => wave1SearchGates.has(id)).toBe(true);
+        await page.clock.runFor(holdMs);
+        for (const id of wave) wave1SearchGates.get(id)?.();
+      }
+
+      await expect(page.getByText(wave1Excerpt)).toBeVisible();
+      expect(evidenceCount).toBe(1);
+      expect(counts.get(uploadId)).toBe(1);
+
+      // Only 2.5s later (t=30.5s, NOT flat +30s at t=58s), TanStack Query MUST poll and refresh uploadId.
+      await page.clock.runFor(2_500);
+      await expect(page.getByText(wave2Excerpt)).toBeVisible();
+      expect(evidenceCount).toBe(2);
+      expect(counts.get(uploadId)).toBe(2);
+    } finally {
+      for (const resolve of wave1SearchGates.values()) resolve();
+    }
+  });
+
+  test('revalidates inline live and retries stale inline uploaded_document entries via the bounded scheduler while siblings stay pending', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-inline-independent-scheduler';
+    const inlineLiveId = 'ev-upload-inline-live';
+    const inlineStaleId = 'ev-upload-inline-stale';
+    const inlineLiveSha = '4'.repeat(64);
+    const inlineStaleSha = '5'.repeat(64);
+    const liveInitialText = 'Inline live upload excerpt from page 2 before 30s refresh.';
+    const liveRefreshedText = 'Inline live upload excerpt refreshed at 30s while siblings pending.';
+    const staleInlineText = 'Stale inline upload plaintext from delayed page 1 that must never render.';
+    const staleRecoveredText = 'Stale inline upload excerpt recovered via 30s retry while siblings pending.';
+    const searchWaves = Array.from({ length: 7 }, (unusedWave, wave) => {
+      void unusedWave;
+      return Array.from({ length: 4 }, (unusedSlot, slot) => {
+        void unusedSlot;
+        return `ev-search-inl-w${wave + 1}-s${slot + 1}`;
+      });
+    });
+    const allSearchIds = searchWaves.flat();
+    const counts = new Map<string, number>();
+    const searchGates = new Map<string, () => void>();
+    const page1Requested = createDeferred();
+    const page1Gate = createDeferred();
+    let evidencePageCalls = 0;
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify inline live and stale-retryable uploaded_document entries join the independent bounded refresh/retry scheduler while siblings remain pending.',
+      onEvidence: async (route) => {
+        const cursor = new URL(route.request().url()).searchParams.get('cursor');
+        evidencePageCalls += 1;
+        if (cursor === null) {
+          page1Requested.resolve();
+          await page1Gate.promise;
+          await fulfillJson(route, {
+            run_id: runId,
+            items: [
+              {
+                evidence_id: inlineStaleId,
+                source_type: 'uploaded_document',
+                source_uri: 'urn:cerebro:upload:inline-stale',
+                locator: 'char:0-73',
+                content_sha256: inlineStaleSha,
+                trust: 'user_supplied',
+                acquired_at: '2026-12-01T10:00:10Z',
+                source_status: 'available',
+                availability: 'available',
+                excerpt: staleInlineText,
+              },
+            ],
+            next_cursor: 'page-2',
+            has_more: true,
+          });
+          return;
+        }
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: inlineLiveId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:inline-live',
+              locator: 'char:0-67',
+              content_sha256: inlineLiveSha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:11Z',
+              source_status: 'available',
+              availability: 'available',
+              excerpt: liveInitialText,
+            },
+            ...allSearchIds.map((id, idx) => buildSearchBlockerItem(id, idx, '4')),
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        const count = (counts.get(id) ?? 0) + 1;
+        counts.set(id, count);
+        if (id === inlineLiveId) {
+          await fulfillJson(route, {
+            evidence_id: inlineLiveId,
+            run_id: runId,
+            locator: 'char:0-67',
+            content_sha256: inlineLiveSha,
+            availability: count === 1 ? 'available' : 'unavailable',
+            excerpt: count === 1 ? liveRefreshedText : null,
+          });
+          return;
+        }
+        if (id === inlineStaleId) {
+          await fulfillJson(route, {
+            evidence_id: inlineStaleId,
+            run_id: runId,
+            locator: 'char:0-73',
+            content_sha256: inlineStaleSha,
+            availability: count === 1 ? 'available' : 'unavailable',
+            excerpt: count === 1 ? staleRecoveredText : null,
+          });
+          return;
+        }
+        const gate = createDeferred();
+        searchGates.set(id, gate.resolve);
+        await gate.promise;
+        await fulfillJson(route, {
+          evidence_id: id,
+          run_id: runId,
+          locator: 'char:0-20',
+          content_sha256: '4'.repeat(64),
+          availability: 'available',
+          excerpt: `Search ${id}`,
+        });
+      },
+    });
+
+    const advanceWaves = async (startWave: number, waveCount: number) => {
+      for (let offset = 0; offset < waveCount; offset += 1) {
+        const wave = searchWaves[startWave + offset];
+        if (!wave) throw new Error('Expected search wave');
+        for (const id of wave) await expect.poll(() => searchGates.has(id)).toBe(true);
+        await page.clock.runFor(10_000);
+        for (const id of wave) searchGates.get(id)?.();
+      }
+    };
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await page1Requested.promise;
+
+      // Delay page 1 by 65s so inlineStaleId arrives stale-retryable; page 2 then arrives fresh with inlineLiveId.
+      await page.clock.runFor(65_000);
+      page1Gate.resolve();
+      await expect.poll(() => evidencePageCalls).toBe(2);
+      expect(counts.get(inlineLiveId) ?? 0).toBe(0);
+      expect(counts.get(inlineStaleId) ?? 0).toBe(0);
+
+      // +30s (3 waves x 10s) while siblings stay pending: both inline live and inline stale-retryable hit /excerpt!
+      await advanceWaves(0, 3);
+      await expect.poll(() => counts.get(inlineLiveId)).toBe(1);
+      await expect.poll(() => counts.get(inlineStaleId)).toBe(1);
+
+      // +30s (3 waves x 10s) while siblings still pending: both refresh again and confirm unavailable, then stop.
+      await advanceWaves(3, 3);
+      await expect.poll(() => counts.get(inlineLiveId)).toBe(2);
+      await expect.poll(() => counts.get(inlineStaleId)).toBe(2);
+
+      // Finish final search wave: final collection preserves confirmed unavailable and stops polling.
+      await advanceWaves(6, 1);
+      await expect(page.getByText(staleInlineText)).toHaveCount(0);
+      await expect(page.getByText(liveInitialText)).toHaveCount(0);
+      await expect(page.getByText(liveRefreshedText)).toHaveCount(0);
+      await expect(page.getByText(staleRecoveredText)).toHaveCount(0);
+
+      const pageCallsAfterDone = evidencePageCalls;
+      await page.clock.runFor(60_000);
+      expect(evidencePageCalls).toBe(pageCallsAfterDone);
+      expect(counts.get(inlineLiveId)).toBe(2);
+      expect(counts.get(inlineStaleId)).toBe(2);
+    } finally {
+      page1Gate.resolve();
+      for (const resolve of searchGates.values()) resolve();
+    }
+  });
+
+  test('polls at the earliest remaining upload receipt time across mixed-age uploads when collection completes', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-mixed-age-remaining-poll';
+    const earlyId = 'ev-upload-mixed-early';
+    const lateId = 'ev-upload-mixed-late';
+    const earlySha = '2'.repeat(64);
+    const lateSha = '3'.repeat(64);
+    const earlyExcerpt = 'Early upload excerpt refreshed at t=30s while late sibling is queued.';
+    const lateWave1Excerpt = 'Late upload excerpt dispatched at t=40s when collection completes.';
+    const lateWave2Excerpt = 'Late upload excerpt refreshed at t=60s (20s after t=40s completion).';
+    const searchWaves = Array.from({ length: 4 }, (unusedWave, wave) => {
+      void unusedWave;
+      return Array.from({ length: 4 }, (unusedSlot, slot) => {
+        void unusedSlot;
+        return `ev-search-sqd-w${wave + 1}-s${slot + 1}`;
+      });
+    });
+    const allSearchIds = searchWaves.flat();
+    const counts = new Map<string, number>();
+    const wave1SearchGates = new Map<string, () => void>();
+    let evidenceCount = 0;
+
+    const fulfillMixedUpload = async (route: PlaywrightRoute, id: string, count: number) => {
+      const isEarly = id === earlyId;
+      const excerpts = isEarly ? [earlyExcerpt, earlyExcerpt] : [lateWave1Excerpt, lateWave2Excerpt];
+      const excerpt = excerpts[count - 1] ?? null;
+      await fulfillJson(route, {
+        evidence_id: id,
+        run_id: runId,
+        locator: isEarly ? 'char:0-69' : 'char:0-68',
+        content_sha256: isEarly ? earlySha : lateSha,
+        availability: excerpt === null ? 'unavailable' : 'available',
+        excerpt,
+      });
+    };
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify collection completion with mixed-age upload receipts polls on the earliest remaining receipt deadline.',
+      onEvidence: async (route) => {
+        evidenceCount += 1;
+        const wave = evidenceCount;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: earlyId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:mixed-early',
+              locator: 'char:0-69',
+              content_sha256: earlySha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: wave === 1 ? 'available' : 'source_purged',
+            },
+            ...allSearchIds.map((id, idx) => buildSearchBlockerItem(id, idx, '2')),
+            {
+              evidence_id: lateId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:mixed-late',
+              locator: 'char:0-68',
+              content_sha256: lateSha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:15Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        const count = (counts.get(id) ?? 0) + 1;
+        counts.set(id, count);
+        if (id === earlyId || id === lateId) {
+          await fulfillMixedUpload(route, id, count);
+          return;
+        }
+        if (count === 1) {
+          const gate = createDeferred();
+          wave1SearchGates.set(id, gate.resolve);
+          await gate.promise;
+        }
+        await fulfillJson(route, {
+          evidence_id: id,
+          run_id: runId,
+          locator: 'char:0-20',
+          content_sha256: '2'.repeat(64),
+          availability: 'available',
+          excerpt: `Search ${id}`,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect.poll(() => counts.get(earlyId)).toBe(1);
+
+      // 4 waves x 10s = 40s: earlyId refreshes at t=30s (next poll at t=60s); lateId resolves at t=40s.
+      for (const wave of searchWaves) {
+        for (const id of wave) await expect.poll(() => wave1SearchGates.has(id)).toBe(true);
+        await page.clock.runFor(10_000);
+        for (const id of wave) wave1SearchGates.get(id)?.();
+      }
+      await expect(page.getByText(lateWave1Excerpt)).toBeVisible();
+      expect(evidenceCount).toBe(1);
+      expect(counts.get(earlyId)).toBe(2);
+      expect(counts.get(lateId)).toBe(1);
+
+      // Only 20.5s after t=40s completion (t=60.5s, NOT t=70s), next poll fires for earlyId.
+      await page.clock.runFor(20_500);
+      await expect(page.getByText(lateWave2Excerpt)).toBeVisible();
+      await expect(page.getByText(earlyExcerpt)).toHaveCount(0);
+      expect(evidenceCount).toBe(2);
+    } finally {
+      for (const resolve of wave1SearchGates.values()) resolve();
     }
   });
 

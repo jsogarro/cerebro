@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import {
   adaptArtifact,
   adaptClaimSupport,
@@ -17,6 +18,7 @@ import {
   expireStaleUploadEvidence,
   nextUploadEvidenceDeadline,
   nextUploadEvidenceRemainingMs,
+  reconcileEvidenceCollection,
   runRefetchInterval,
   runsRefetchInterval,
   subresourceRefetchInterval,
@@ -1252,5 +1254,463 @@ test.describe('workbench transport contracts', () => {
       'normal-3',
       'high-refresh',
     ]);
+  });
+
+  test('retains per-evidence watermark through confirmed purge so older or tied live updates cannot restore plaintext and clears stale retryable flag', () => {
+    const base = adaptEvidenceCollection({
+      items: [
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-wm',
+          source_type: 'uploaded_document',
+          excerpt: 'Initial live upload excerpt',
+        },
+        {
+          ...unavailableEvidenceFixture,
+          evidence_id: 'ev-upload-other',
+          source_type: 'uploaded_document',
+          excerpt: null,
+        },
+      ],
+    });
+    const current = {
+      ...base,
+      hasRetryableExcerptErrors: true,
+      uploadExcerptReceivedAt: { 'ev-upload-wm': 30_000 },
+      uploadExcerptWallReceivedAt: { 'ev-upload-wm': 1_030_000 },
+    };
+    const purgedEvidence = adaptEvidence({
+      ...unavailableEvidenceFixture,
+      evidence_id: 'ev-upload-wm',
+      source_type: 'uploaded_document',
+      source_status: 'source_purged',
+      excerpt: null,
+    }).value;
+    const delayedLiveEvidence = adaptEvidence({
+      ...availableEvidenceFixture,
+      evidence_id: 'ev-upload-wm',
+      source_type: 'uploaded_document',
+      excerpt: 'Delayed pre-purge plaintext that must never be restored',
+    }).value;
+    const newerLiveEvidence = adaptEvidence({
+      ...availableEvidenceFixture,
+      evidence_id: 'ev-upload-wm',
+      source_type: 'uploaded_document',
+      excerpt: 'Genuinely newer live upload excerpt',
+    }).value;
+    if (!purgedEvidence || !delayedLiveEvidence || !newerLiveEvidence) {
+      throw new Error('Expected valid upload evidence fixtures');
+    }
+
+    // Confirmed purge at t=30s clears plaintext receipt, retains watermark, and clears stale retryable flag
+    // when no other upload is tracked as retryable.
+    const singleUploadCurrent = {
+      ...adaptEvidenceCollection({
+        items: [
+          {
+            ...availableEvidenceFixture,
+            evidence_id: 'ev-upload-wm',
+            source_type: 'uploaded_document',
+            excerpt: 'Initial live upload excerpt',
+          },
+        ],
+      }),
+      hasRetryableExcerptErrors: true,
+      uploadExcerptReceivedAt: { 'ev-upload-wm': 30_000 },
+      uploadExcerptWallReceivedAt: { 'ev-upload-wm': 1_030_000 },
+    };
+    const afterPurge = applyUploadEvidenceUpdate(
+      singleUploadCurrent,
+      {
+        evidence: purgedEvidence,
+        receivedAt: null,
+        dispatchedAt: 30_000,
+        retryable: false,
+      },
+      { monotonicMs: 35_000, wallMs: 1_035_000 },
+    );
+    expect(afterPurge.items[0]).toMatchObject({
+      id: 'ev-upload-wm',
+      availability: 'unavailable',
+      excerpt: null,
+    });
+    expect(afterPurge.uploadExcerptReceivedAt).toBeUndefined();
+    expect(afterPurge.hasRetryableExcerptErrors).toBeUndefined();
+
+    // Delayed earlier live response (dispatchedAt=10s < 30s) MUST NOT restore plaintext after purge.
+    const afterOlderLive = applyUploadEvidenceUpdate(
+      afterPurge,
+      {
+        evidence: delayedLiveEvidence,
+        receivedAt: 10_000,
+        wallReceivedAt: 1_010_000,
+        dispatchedAt: 10_000,
+        retryable: false,
+      },
+      { monotonicMs: 36_000, wallMs: 1_036_000 },
+    );
+    expect(afterOlderLive).toBe(afterPurge);
+    expect(afterOlderLive.items[0]?.excerpt).toBeNull();
+
+    // Same-timestamp tie live response (dispatchedAt=30s === 30s) MUST NOT restore plaintext after purge.
+    const afterTieLive = applyUploadEvidenceUpdate(
+      afterPurge,
+      {
+        evidence: delayedLiveEvidence,
+        receivedAt: 30_000,
+        wallReceivedAt: 1_030_000,
+        dispatchedAt: 30_000,
+        retryable: false,
+      },
+      { monotonicMs: 36_000, wallMs: 1_036_000 },
+    );
+    expect(afterTieLive).toBe(afterPurge);
+    expect(afterTieLive.items[0]?.excerpt).toBeNull();
+
+    // Genuinely newer live response (dispatchedAt=60s > 30s) IS accepted.
+    const afterNewerLive = applyUploadEvidenceUpdate(
+      afterPurge,
+      {
+        evidence: newerLiveEvidence,
+        receivedAt: 60_000,
+        wallReceivedAt: 1_060_000,
+        dispatchedAt: 60_000,
+        retryable: false,
+      },
+      { monotonicMs: 61_000, wallMs: 1_061_000 },
+    );
+    expect(afterNewerLive.items[0]).toMatchObject({
+      id: 'ev-upload-wm',
+      availability: 'available',
+      excerpt: 'Genuinely newer live upload excerpt',
+    });
+
+    // When a second upload is still retryable, confirming purge on the first preserves hasRetryableExcerptErrors.
+    const afterPartialPurge = applyUploadEvidenceUpdate(
+      current,
+      {
+        evidence: purgedEvidence,
+        receivedAt: null,
+        dispatchedAt: 30_000,
+        retryable: false,
+      },
+      { monotonicMs: 35_000, wallMs: 1_035_000 },
+    );
+    expect(afterPartialPurge.hasRetryableExcerptErrors).toBe(true);
+  });
+
+  test('computes evidenceRefetchInterval from remaining time on each upload receipt instead of resetting a flat 30s interval', () => {
+    const base = adaptEvidenceCollection({
+      items: [
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-early-poll',
+          source_type: 'uploaded_document',
+          excerpt: 'Early upload excerpt',
+        },
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-late-poll',
+          source_type: 'uploaded_document',
+          excerpt: 'Late upload excerpt',
+        },
+      ],
+    });
+    const batch = {
+      ...base,
+      uploadExcerptReceivedAt: {
+        'ev-upload-early-poll': 1_000,
+        'ev-upload-late-poll': 20_000,
+      },
+      uploadExcerptWallReceivedAt: {
+        'ev-upload-early-poll': 1_000_000,
+        'ev-upload-late-poll': 1_019_000,
+      },
+    };
+    // Collection finishes 28.1s after early receipt: next poll must fire in 1.9s, not flat 30s.
+    expect(
+      evidenceRefetchInterval('completed', batch, {
+        failureCount: 0,
+        now: { monotonicMs: 29_100, wallMs: 1_028_100 },
+      }),
+    ).toBe(1_900);
+
+    // At or past 30s elapsed, clamp to 1ms (never 0, which disables TanStack Query refetchInterval).
+    expect(
+      evidenceRefetchInterval('completed', batch, {
+        failureCount: 0,
+        now: { monotonicMs: 31_000, wallMs: 1_030_000 },
+      }),
+    ).toBe(1);
+
+    // After early upload is renewed at 31_000, late upload (receipt 20_000) governs: 19s remaining.
+    const renewedEarly = {
+      ...batch,
+      uploadExcerptReceivedAt: {
+        'ev-upload-early-poll': 31_000,
+        'ev-upload-late-poll': 20_000,
+      },
+      uploadExcerptWallReceivedAt: {
+        'ev-upload-early-poll': 1_030_000,
+        'ev-upload-late-poll': 1_019_000,
+      },
+    };
+    expect(
+      evidenceRefetchInterval('completed', renewedEarly, {
+        failureCount: 0,
+        now: { monotonicMs: 31_000, wallMs: 1_030_000 },
+      }),
+    ).toBe(19_000);
+  });
+
+  test('reconciles final collection publication against per-evidence watermarks so older or tied live payloads cannot restore purged plaintext', () => {
+    const liveInitial = adaptEvidenceCollection({
+      items: [
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-reconcile',
+          run_id: 'run-reconcile',
+          source_type: 'uploaded_document',
+          excerpt: 'Older live plaintext from initial fetch',
+        },
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-search-keep',
+          run_id: 'run-reconcile',
+          source_type: 'search_result',
+          excerpt: 'Search result excerpt',
+        },
+      ],
+    });
+    const purgedEvidence = adaptEvidence({
+      ...unavailableEvidenceFixture,
+      evidence_id: 'ev-upload-reconcile',
+      run_id: 'run-reconcile',
+      source_type: 'uploaded_document',
+      source_status: 'source_purged',
+      excerpt: null,
+    }).value;
+    if (!purgedEvidence) throw new Error('Expected purged evidence fixture');
+
+    const cachedPurged = applyUploadEvidenceUpdate(
+      {
+        ...liveInitial,
+        hasRetryableExcerptErrors: true,
+        retryableUploadEvidenceIds: ['ev-upload-reconcile'],
+        uploadExcerptReceivedAt: { 'ev-upload-reconcile': 30_000 },
+        uploadExcerptWallReceivedAt: { 'ev-upload-reconcile': 1_030_000 },
+        uploadExcerptWatermarks: { 'ev-upload-reconcile': { dispatchedAt: 30_000, sequence: 2 } },
+      },
+      {
+        evidence: purgedEvidence,
+        receivedAt: null,
+        dispatchedAt: 30_000,
+        dispatchSequence: 5,
+        retryable: false,
+      },
+      { monotonicMs: 31_000, wallMs: 1_031_000 },
+    );
+    expect(cachedPurged.hasRetryableExcerptErrors).toBeUndefined();
+    expect(cachedPurged.uploadExcerptWatermarks).toEqual({
+      'ev-upload-reconcile': { dispatchedAt: 30_000, sequence: 5 },
+    });
+
+    // Older live collection publication (seq 2 < seq 5, same timestamp) must not restore plaintext.
+    const olderCollection = {
+      ...liveInitial,
+      hasRetryableExcerptErrors: true,
+      retryableUploadEvidenceIds: ['ev-upload-reconcile'],
+      uploadExcerptReceivedAt: { 'ev-upload-reconcile': 30_000 },
+      uploadExcerptWallReceivedAt: { 'ev-upload-reconcile': 1_030_000 },
+      uploadExcerptWatermarks: { 'ev-upload-reconcile': { dispatchedAt: 30_000, sequence: 2 } },
+    };
+    const reconciledOlder = reconcileEvidenceCollection(cachedPurged, olderCollection);
+    expect(reconciledOlder.items[0]).toMatchObject({
+      id: 'ev-upload-reconcile',
+      availability: 'unavailable',
+      rawAvailability: 'source_purged',
+      excerpt: null,
+    });
+    expect(reconciledOlder.uploadExcerptReceivedAt).toBeUndefined();
+    expect(reconciledOlder.uploadExcerptWallReceivedAt).toBeUndefined();
+    expect(reconciledOlder.uploadExcerptWatermarks).toEqual({
+      'ev-upload-reconcile': { dispatchedAt: 30_000, sequence: 5 },
+    });
+    expect(reconciledOlder.hasRetryableExcerptErrors).toBeUndefined();
+
+    // Same-timestamp, same-sequence tie on final collection publication also fails closed.
+    const tiedCollection = {
+      ...liveInitial,
+      uploadExcerptReceivedAt: { 'ev-upload-reconcile': 30_000 },
+      uploadExcerptWallReceivedAt: { 'ev-upload-reconcile': 1_030_000 },
+      uploadExcerptWatermarks: { 'ev-upload-reconcile': { dispatchedAt: 30_000, sequence: 5 } },
+    };
+    const reconciledTie = reconcileEvidenceCollection(cachedPurged, tiedCollection);
+    expect(reconciledTie.items[0]?.excerpt).toBeNull();
+    expect(reconciledTie.uploadExcerptReceivedAt).toBeUndefined();
+
+    // Strictly newer live collection publication (seq 6 > seq 5) is accepted.
+    const newerCollection = {
+      ...liveInitial,
+      uploadExcerptReceivedAt: { 'ev-upload-reconcile': 60_000 },
+      uploadExcerptWallReceivedAt: { 'ev-upload-reconcile': 1_060_000 },
+      uploadExcerptWatermarks: { 'ev-upload-reconcile': { dispatchedAt: 60_000, sequence: 6 } },
+    };
+    const reconciledNewer = reconcileEvidenceCollection(cachedPurged, newerCollection);
+    expect(reconciledNewer.items[0]).toMatchObject({
+      id: 'ev-upload-reconcile',
+      availability: 'available',
+      excerpt: 'Older live plaintext from initial fetch',
+    });
+
+    // Cross-run isolation: a watermark from another run never suppresses a different run's item.
+    const differentRunCollection = adaptEvidenceCollection({
+      items: [
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-reconcile',
+          run_id: 'run-other-tenant',
+          source_type: 'uploaded_document',
+          excerpt: 'Other run live excerpt',
+        },
+      ],
+    });
+    const reconciledOtherRun = reconcileEvidenceCollection(cachedPurged, {
+      ...differentRunCollection,
+      uploadExcerptReceivedAt: { 'ev-upload-reconcile': 10_000 },
+      uploadExcerptWatermarks: { 'ev-upload-reconcile': { dispatchedAt: 10_000, sequence: 1 } },
+    });
+    expect(reconciledOtherRun.items[0]?.excerpt).toBe('Other run live excerpt');
+  });
+
+  test('preserves remaining upload revalidation time across mid-interval setQueryData timer restarts', () => {
+    const base = adaptEvidenceCollection({
+      items: [
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-a',
+          source_type: 'uploaded_document',
+          excerpt: 'Upload A live excerpt',
+        },
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-b',
+          source_type: 'uploaded_document',
+          excerpt: 'Upload B live excerpt',
+        },
+      ],
+    });
+    const initial = {
+      ...base,
+      uploadExcerptReceivedAt: { 'ev-upload-a': 1_000, 'ev-upload-b': 1_000 },
+      uploadExcerptWallReceivedAt: { 'ev-upload-a': 1_000_000, 'ev-upload-b': 1_000_000 },
+      uploadExcerptWatermarks: {
+        'ev-upload-a': { dispatchedAt: 1_000, sequence: 1 },
+        'ev-upload-b': { dispatchedAt: 1_000, sequence: 2 },
+      },
+    };
+    // At t=20s, an unrelated setQueryData update touches Upload B (re-triggering refetchInterval).
+    // Upload A's original receipt (t=1s) still has only 10s left until its 30s revalidation.
+    const updatedB = adaptEvidence({
+      ...availableEvidenceFixture,
+      evidence_id: 'ev-upload-b',
+      source_type: 'uploaded_document',
+      excerpt: 'Upload B refreshed mid-interval',
+    }).value;
+    if (!updatedB) throw new Error('Expected upload B fixture');
+    const afterSetQueryData = applyUploadEvidenceUpdate(
+      initial,
+      {
+        evidence: updatedB,
+        receivedAt: 21_000,
+        wallReceivedAt: 1_020_000,
+        dispatchedAt: 21_000,
+        dispatchSequence: 3,
+        retryable: false,
+      },
+      { monotonicMs: 21_000, wallMs: 1_020_000 },
+    );
+    expect(
+      evidenceRefetchInterval('completed', afterSetQueryData, {
+        failureCount: 0,
+        now: { monotonicMs: 21_000, wallMs: 1_020_000 },
+      }),
+    ).toBe(10_000);
+
+    // Verify with a real TanStack QueryClient + QueryObserver that setQueryData recomputes
+    // remaining interval rather than resetting flat 30s, and structuralSharing keeps purged watermarks.
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const observedIntervals: (number | false)[] = [];
+    let currentMono = 1_000;
+    let currentWall = 1_000_000;
+    const queryKey = ['runs', 'detail', 'run-sqd-observer', 'evidence'] as const;
+    queryClient.setQueryData(queryKey, initial);
+    const observer = new QueryObserver(queryClient, {
+      queryKey,
+      queryFn: async () => initial,
+      enabled: true,
+      staleTime: Infinity,
+      refetchInterval: (query) => {
+        const interval = evidenceRefetchInterval('completed', query.state.data, {
+          failureCount: query.state.fetchFailureCount,
+          now: { monotonicMs: currentMono, wallMs: currentWall },
+        });
+        observedIntervals.push(interval);
+        return interval;
+      },
+      structuralSharing: (previous, next) =>
+        reconcileEvidenceCollection(
+          previous as typeof initial | undefined,
+          next as typeof initial,
+        ),
+    });
+    let observerNotifications = 0;
+    const unsubscribe = observer.subscribe(() => {
+      observerNotifications += 1;
+    });
+    try {
+      expect(observedIntervals.at(-1)).toBe(UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS);
+
+      // Mid-interval setQueryData at t=21s restarts the observer timer with 10s remaining (NOT 30s).
+      currentMono = 21_000;
+      currentWall = 1_020_000;
+      queryClient.setQueryData(queryKey, afterSetQueryData);
+      expect(observedIntervals.at(-1)).toBe(10_000);
+      expect(observerNotifications).toBeGreaterThanOrEqual(1);
+
+      // Confirmed purge followed by older final collection publication via setQueryData keeps purge.
+      const purgedA = adaptEvidence({
+        ...unavailableEvidenceFixture,
+        evidence_id: 'ev-upload-a',
+        run_id: availableEvidenceFixture.run_id,
+        source_type: 'uploaded_document',
+        source_status: 'source_purged',
+        excerpt: null,
+      }).value;
+      if (!purgedA) throw new Error('Expected purged A fixture');
+      const withPurgedA = applyUploadEvidenceUpdate(
+        afterSetQueryData,
+        {
+          evidence: purgedA,
+          receivedAt: null,
+          dispatchedAt: 22_000,
+          dispatchSequence: 4,
+          retryable: false,
+        },
+        { monotonicMs: 22_000, wallMs: 1_021_000 },
+      );
+      queryClient.setQueryData(queryKey, withPurgedA);
+      queryClient.setQueryData(queryKey, initial);
+      const finalData = queryClient.getQueryData<typeof initial>(queryKey);
+      expect(finalData?.items[0]).toMatchObject({
+        id: 'ev-upload-a',
+        availability: 'unavailable',
+        excerpt: null,
+      });
+      expect(finalData?.uploadExcerptReceivedAt?.['ev-upload-a']).toBeUndefined();
+    } finally {
+      unsubscribe();
+      queryClient.clear();
+    }
   });
 });
