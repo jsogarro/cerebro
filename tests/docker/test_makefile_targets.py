@@ -60,21 +60,47 @@ def test_makefile_has_no_temporal_reference() -> None:
     assert not temporal_lines
 
 
+def _operational_recipe_lines(recipe_lines: list[str]) -> list[str]:
+    return [
+        line
+        for line in recipe_lines
+        if line.strip()
+        and not line.startswith("@echo")
+        and not line.lstrip("@-+ \t").startswith("#")
+    ]
+
+
 def test_backup_all_runs_db_and_redis_host_copy_commands_in_order() -> None:
     _, db_recipe_lines = _target_block(_makefile_text(), "db-backup")
-    db_operational = [line for line in db_recipe_lines if not line.startswith("@echo")]
-    assert any(
-        "pg_dump" in line and "> backups/backup_$$(date +%Y%m%d_%H%M%S).sql" in line
-        for line in db_operational
-    )
+    db_operational = _operational_recipe_lines(db_recipe_lines)
+    assert db_operational == [
+        "@mkdir -p backups",
+        "./scripts/compose.sh exec postgres pg_dump -U research research_db > backups/backup_$$(date +%Y%m%d_%H%M%S).sql",
+    ]
 
     _, recipe_lines = _target_block(_makefile_text(), "backup-all")
-    operational_lines = [line for line in recipe_lines if not line.startswith("@echo")]
+    operational_lines = _operational_recipe_lines(recipe_lines)
     assert operational_lines == [
         "@mkdir -p backups/$$(date +%Y%m%d)",
         "make db-backup",
         "./scripts/compose.sh exec redis redis-cli --rdb /tmp/redis_backup.rdb",
         "./scripts/compose.sh cp redis:/tmp/redis_backup.rdb backups/$$(date +%Y%m%d)/redis_backup.rdb",
+    ]
+
+
+def test_db_backup_passes_make_dry_run() -> None:
+    result = subprocess.run(
+        ["make", "-n", "-f", str(MAKEFILE_PATH), "db-backup"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "mkdir -p backups",
+        "./scripts/compose.sh exec postgres pg_dump -U research research_db > backups/backup_$(date +%Y%m%d_%H%M%S).sql",
+        'echo "Database backup created in backups/ directory"',
     ]
 
 
@@ -85,22 +111,12 @@ def test_backup_all_names_database_redis_and_backup_restore() -> None:
     message = echo_lines[0]
 
     assert "full system backup" not in header.lower()
-    assert "Full system backup" not in message
-    assert "full system backup" not in message.lower()
     assert "scripts/backup_restore.py" in header
-    assert "scripts/backup_restore.py" in message
     assert "database" in header.lower() and "redis" in header.lower()
-    assert "database" in message.lower() and "redis" in message.lower()
-    assert "database and redis backup created in backups/" not in message.lower()
-    assert re.search(
-        r"""database\b(?:(?!redis)[^;\n])*(?<![/\w.-])backups/(?=$|[\s,;:)"']|\.(?=$|[\s)"']))""",
-        message,
-        re.IGNORECASE,
-    )
-    assert re.search(
-        r"""redis\b(?:(?!database)[^;\n])*(?<![/\w.-])backups/\$\$\(date \+%Y%m%d\)/redis_backup\.rdb(?=$|[\s,;:)"']|\.(?=$|[\s)"']))""",
-        message,
-        re.IGNORECASE,
+    assert message == (
+        '@echo "Database backup created in backups/ and '
+        "Redis backup created in backups/$$(date +%Y%m%d)/redis_backup.rdb "
+        '(database and Redis only; use scripts/backup_restore.py for snapshots and report exports)"'
     )
 
 
