@@ -242,6 +242,7 @@ async def test_each_live_alert_threshold_triggers_on_nth_event(
     ],
 )
 async def test_threshold_window_counts_recent_and_ignores_expired_rows_in_sqlite(
+    *,
     threshold_key: str,
     event_type: AuditEventType,
     expected_alert_type: AlertType,
