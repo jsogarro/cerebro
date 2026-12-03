@@ -380,3 +380,44 @@ def test_redact_text_span_masks_bearer_and_url_when_slice_creates_boundary() -> 
         )
         == f"{REDACTION_MARKER} {REDACTION_MARKER}"
     )
+
+
+def test_redact_text_span_masks_bearer_and_url_when_full_source_secret_overlaps() -> (
+    None
+):
+    overlapping_prefix = "fixtureBearer"
+    bearer_source = f"{overlapping_prefix} ABCDEFGHIJKLMNOP"
+    bearer_start = len("fixture")
+    assert (
+        redact_text_span(
+            bearer_source,
+            bearer_start,
+            len(bearer_source),
+            known_secret_values=frozenset({overlapping_prefix}),
+        )
+        == REDACTION_MARKER
+    )
+
+    inner_secret = "fixtureToken"
+    inner_source = f"prefixBearer {inner_secret}.ABCDEFGHIJKLMNOP tail"
+    assert (
+        redact_text_span(
+            inner_source,
+            len("prefix"),
+            len(inner_source),
+            known_secret_values=frozenset({inner_secret}),
+        )
+        == f"{REDACTION_MARKER} tail"
+    )
+
+    url_prefix_secret = "foo_https"
+    url_source = f"{url_prefix_secret}://alice:s3cr3t@example.test/data"
+    assert (
+        redact_text_span(
+            url_source,
+            len("foo_"),
+            len(url_source),
+            known_secret_values=frozenset({url_prefix_secret}),
+        )
+        == f"{REDACTION_MARKER}example.test/data"
+    )

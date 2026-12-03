@@ -1631,8 +1631,19 @@ test.describe('inspectable run detail', () => {
     const beforeRollback = await page.evaluate(() => Date.now());
     await page.clock.setSystemTime(beforeRollback - 300_000);
     await page.clock.runFor(1_000);
-    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    // Unexplained backward wall-clock jump fails closed on pre-rollback receipt.
+    await expect(page.getByText(secretExcerpt)).toHaveCount(0);
+    await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+    expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
 
+    // Reconnecting re-fetches a fresh receipt under the rolled-back clock, which still
+    // expires across a subsequent 65s sleep while offline.
+    await page.context().setOffline(false);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(tracker.getCounts().evidence).toBeGreaterThanOrEqual(2);
+    expect(tracker.getCounts().excerpt).toBeGreaterThanOrEqual(2);
+
+    await page.context().setOffline(true);
     const beforeSleep = await page.evaluate(() => ({
       wall: Date.now(),
       mono: performance.now(),
@@ -1648,15 +1659,72 @@ test.describe('inspectable run detail', () => {
     await page.clock.runFor(2_000);
     await expect(page.getByText(secretExcerpt)).toHaveCount(0);
     await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+
+    await page.context().setOffline(false);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+  });
+
+  test('expires offline uploaded-document excerpt immediately on wake after rollback during sleep with no intervening tick', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-rollback-during-sleep-wake';
+    const evidenceId = 'ev-upload-rollback-during-sleep';
+    const contentSha256 = 'b'.repeat(64);
+    const secretExcerpt =
+      'Offline upload excerpt that must fail closed immediately on wake after rollback during sleep.';
+    const tracker = await installUploadRevalidationRoutes(page, {
+      runId,
+      evidenceId,
+      contentSha256,
+      objective:
+        'Verify rollback during sleep with no intervening sample fails closed before another timer fires.',
+      sourceUri: 'urn:cerebro:upload:rollback-during-sleep',
+      locator: 'char:0-93',
+      getExcerptResponse: () => ({
+        status: 200,
+        body: {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'char:0-93',
+          content_sha256: contentSha256,
+          availability: 'available',
+          excerpt: secretExcerpt,
+        },
+      }),
+    });
+
+    await page.clock.install({ time: new Date('2026-12-03T12:00:00Z') });
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
     expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
 
+    await page.context().setOffline(true);
+    await page.clock.runFor(5_000);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+
+    const beforeSleep = await page.evaluate(() => Date.now());
+    await page.clock.pauseAt(beforeSleep);
+    // 5m backward wall-clock rollback + 65s sleep with NO intervening timer tick.
+    await page.clock.setSystemTime(beforeSleep - 300_000 + 65_000);
+    await page.clock.runFor(0);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+
+    // Wake before any timer fires: focus handler must fail closed immediately.
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.clock.runFor(0);
+
+    await expect(page.getByText(secretExcerpt)).toHaveCount(0);
+    await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+    expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
+
+    await page.clock.resume();
     await page.context().setOffline(false);
     await expect(page.getByText(secretExcerpt)).toBeVisible();
     expect(tracker.getCounts().evidence).toBeGreaterThanOrEqual(2);
     expect(tracker.getCounts().excerpt).toBeGreaterThanOrEqual(2);
   });
 
-  test('preserves pre-rollback elapsed age and per-upload deadlines across a wall-clock rollback and sleep', async ({
+  test('fails closed on pre-rollback uploads across a wall-clock rollback and preserves post-rollback per-upload sleep deadlines', async ({
     page,
   }) => {
     const runId = 'run-upload-rollback-sleep-per-upload';
@@ -1664,32 +1732,38 @@ test.describe('inspectable run detail', () => {
     const lateId = 'ev-upload-rollback-late';
     const earlySha = '5'.repeat(64);
     const lateSha = '6'.repeat(64);
-    const earlyExcerpt = 'Early upload excerpt expiring after 41s awake, 5m rollback, and 25s sleep.';
-    const lateExcerpt = 'Late upload excerpt staying live across 25s sleep after 5m rollback.';
-    const lateRequested = createDeferred();
-    const lateGate = createDeferred();
+    const earlyExcerpt = 'Early upload excerpt expiring after rollback fail-closed and post-rollback sleep.';
+    const lateExcerpt = 'Late upload excerpt staying live across 25s post-rollback sleep.';
+    const lateFirstRequested = createDeferred();
+    const lateFirstGate = createDeferred();
+    const lateSecondRequested = createDeferred();
+    const lateSecondGate = createDeferred();
 
     await installDualUploadRevalidationRoutes(page, {
       runId,
       objective:
-        'Verify pre-rollback elapsed age and per-upload deadlines hold across rollback and sleep.',
+        'Verify pre-rollback uploads fail closed on rollback and post-rollback per-upload sleep deadlines hold.',
       uploads: [
         {
           evidenceId: earlyId,
           contentSha256: earlySha,
           sourceUri: 'urn:cerebro:upload:rollback-early',
-          locator: 'char:0-74',
+          locator: 'char:0-81',
           getExcerpt: () => earlyExcerpt,
         },
         {
           evidenceId: lateId,
           contentSha256: lateSha,
           sourceUri: 'urn:cerebro:upload:rollback-late',
-          locator: 'char:0-68',
+          locator: 'char:0-64',
           getExcerpt: async (count) => {
             if (count === 1) {
-              lateRequested.resolve();
-              await lateGate.promise;
+              lateFirstRequested.resolve();
+              await lateFirstGate.promise;
+            }
+            if (count === 2) {
+              lateSecondRequested.resolve();
+              await lateSecondGate.promise;
             }
             return lateExcerpt;
           },
@@ -1707,11 +1781,11 @@ test.describe('inspectable run detail', () => {
     await page.goto(`/app/runs/${runId}`);
 
     await earlyFirstResponse;
-    await lateRequested.promise;
+    await lateFirstRequested.promise;
     await page.clock.runFor(100);
     await page.clock.runFor(40_000);
 
-    lateGate.resolve();
+    lateFirstGate.resolve();
     await lateFirstResponse;
 
     await expect(page.getByText(earlyExcerpt)).toBeVisible();
@@ -1721,9 +1795,29 @@ test.describe('inspectable run detail', () => {
     const beforeRollback = await page.evaluate(() => Date.now());
     await page.clock.setSystemTime(beforeRollback - 300_000);
     await page.clock.runFor(1_000);
+    await expect(page.getByText(earlyExcerpt)).toHaveCount(0);
+    await expect(page.getByText(lateExcerpt)).toHaveCount(0);
+
+    // Go back online to establish fresh post-rollback receipts staggered by 40s.
+    const earlySecondResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${earlyId}/excerpt`),
+    );
+    const lateSecondResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${lateId}/excerpt`),
+    );
+    await page.context().setOffline(false);
+    await earlySecondResponse;
+    await lateSecondRequested.promise;
+    await page.clock.runFor(100);
+    await page.clock.runFor(40_000);
+
+    lateSecondGate.resolve();
+    await lateSecondResponse;
+
     await expect(page.getByText(earlyExcerpt)).toBeVisible();
     await expect(page.getByText(lateExcerpt)).toBeVisible();
 
+    await page.context().setOffline(true);
     const beforeFirstSleep = await page.evaluate(() => Date.now());
     await page.clock.setSystemTime(beforeFirstSleep + 25_000);
     await page.clock.runFor(2_000);
@@ -1943,6 +2037,234 @@ test.describe('inspectable run detail', () => {
     const evidenceAfterBothUnavailable = tracker.getCounts().evidence;
     await page.clock.runFor(60_000);
     expect(tracker.getCounts().evidence).toBe(evidenceAfterBothUnavailable);
+  });
+
+  test('bounds 12 transient 503 upload retries to the 4-request concurrency cap while a sibling stays pending', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-503-bounded-retries';
+    const slowId = 'ev-upload-503-slow-cap';
+    const slowSha = 'c'.repeat(64);
+    const slowInitialExcerpt = 'Slow sibling upload initial excerpt before bounded retry wave.';
+    const slowRecoveredExcerpt = 'Slow sibling upload excerpt resolved after bounded retries.';
+    const retryItems = Array.from({ length: 12 }, (_, idx) => {
+      const suffix = String(idx + 1).padStart(2, '0');
+      return {
+        evidenceId: `ev-upload-503-cap-${suffix}`,
+        contentSha256: `${suffix}${'d'.repeat(62)}`,
+        sourceUri: `urn:cerebro:upload:retry-cap-${suffix}`,
+        initialExcerpt: `Upload ${suffix} initial excerpt before transient 503.`,
+        recoveredExcerpt: `Upload ${suffix} recovered via bounded retry while sibling pending.`,
+      };
+    });
+    const firstRetry = retryItems[0];
+    const middleRetry = retryItems[5];
+    const lastRetry = retryItems[11];
+    if (!firstRetry || !middleRetry || !lastRetry) {
+      throw new Error('Expected 12 retry upload fixtures');
+    }
+
+    const retryById = new Map(retryItems.map((item) => [item.evidenceId, item]));
+    const requestCounts = new Map<string, number>();
+    let inFlight = 0;
+    let peakInFlight = 0;
+    let retryInFlight = 0;
+    let peakRetryInFlight = 0;
+    let secondWave503Done = 0;
+    let retryArrivals = 0;
+    const slowSecondRequested = createDeferred();
+    const slowSecondGate = createDeferred();
+    const allSecondWave503Done = createDeferred();
+    const waitingRetries: (() => void)[] = [];
+    const staticResponses = buildUploadRunStaticResponses(
+      runId,
+      'Verify 12 transient 503 upload retries share the 4-request concurrency cap with a pending sibling.',
+    );
+
+    const buildEvidenceItems = () => [
+      {
+        evidence_id: slowId,
+        source_type: 'uploaded_document',
+        source_uri: 'urn:cerebro:upload:slow-cap',
+        locator: 'char:0-62',
+        content_sha256: slowSha,
+        trust: 'user_supplied',
+        acquired_at: '2026-12-01T10:00:10Z',
+        source_status: 'available',
+      },
+      ...retryItems.map((item) => ({
+        evidence_id: item.evidenceId,
+        source_type: 'uploaded_document',
+        source_uri: item.sourceUri,
+        locator: 'char:0-66',
+        content_sha256: item.contentSha256,
+        trust: 'user_supplied',
+        acquired_at: '2026-12-01T10:00:11Z',
+        source_status: 'available',
+      })),
+    ];
+
+    const fulfillRetryExcerpt = async (
+      route: Parameters<Parameters<typeof page.route>[1]>[0],
+      item: (typeof retryItems)[number],
+      count: number,
+    ) => {
+      if (count === 1) {
+        await fulfillJson(route, {
+          evidence_id: item.evidenceId,
+          run_id: runId,
+          locator: 'char:0-66',
+          content_sha256: item.contentSha256,
+          availability: 'available',
+          excerpt: item.initialExcerpt,
+        });
+        return;
+      }
+      if (count === 2) {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ detail: 'Transient 503 during revalidation' }),
+        });
+        secondWave503Done += 1;
+        if (secondWave503Done === retryItems.length) allSecondWave503Done.resolve();
+        return;
+      }
+      retryInFlight += 1;
+      peakRetryInFlight = Math.max(peakRetryInFlight, retryInFlight);
+      retryArrivals += 1;
+      const gate = createDeferred();
+      waitingRetries.push(gate.resolve);
+      await gate.promise;
+      retryInFlight -= 1;
+      await fulfillJson(route, {
+        evidence_id: item.evidenceId,
+        run_id: runId,
+        locator: 'char:0-66',
+        content_sha256: item.contentSha256,
+        availability: 'available',
+        excerpt: item.recoveredExcerpt,
+      });
+    };
+
+    const handleExcerptRoute = async (
+      route: Parameters<Parameters<typeof page.route>[1]>[0],
+      evidenceId: string,
+    ) => {
+      const count = (requestCounts.get(evidenceId) ?? 0) + 1;
+      requestCounts.set(evidenceId, count);
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      try {
+        if (evidenceId === slowId) {
+          if (count === 2) {
+            slowSecondRequested.resolve();
+            await slowSecondGate.promise;
+          }
+          await fulfillJson(route, {
+            evidence_id: slowId,
+            run_id: runId,
+            locator: 'char:0-62',
+            content_sha256: slowSha,
+            availability: 'available',
+            excerpt: count === 1 ? slowInitialExcerpt : slowRecoveredExcerpt,
+          });
+          return;
+        }
+        const item = retryById.get(evidenceId);
+        if (item === undefined) {
+          await route.fulfill({ status: 404, body: '{}' });
+          return;
+        }
+        await fulfillRetryExcerpt(route, item, count);
+      } finally {
+        inFlight -= 1;
+      }
+    };
+
+    await page.route('**/api/v1/runs**', async (route) => {
+      const path = new URL(route.request().url()).pathname.replace('/api/v1', '');
+      if (path in staticResponses) {
+        await fulfillJson(route, staticResponses[path]);
+        return;
+      }
+      if (path === `/runs/${runId}/evidence`) {
+        await fulfillJson(route, {
+          run_id: runId,
+          items: buildEvidenceItems(),
+          next_cursor: null,
+          has_more: false,
+        });
+        return;
+      }
+      const evidenceId = /^\/runs\/[^/]+\/evidence\/([^/]+)\/excerpt$/.exec(path)?.[1];
+      if (evidenceId !== undefined) {
+        await handleExcerptRoute(route, evidenceId);
+        return;
+      }
+      await route.fulfill({ status: 404, body: '{}' });
+    });
+
+    await page.clock.install();
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(slowInitialExcerpt)).toBeVisible();
+    await expect(page.getByText(firstRetry.initialExcerpt)).toBeVisible();
+    await expect(page.getByText(lastRetry.initialExcerpt)).toBeVisible();
+    expect(peakInFlight).toBeLessThanOrEqual(4);
+
+    // Trigger 30s revalidation: slow sibling stays pending while all 12 siblings hit 503.
+    await page.clock.runFor(30_000);
+    await slowSecondRequested.promise;
+    await allSecondWave503Done.promise;
+    expect(peakInFlight).toBeLessThanOrEqual(4);
+    await expect.poll(() => inFlight).toBe(1);
+
+    // Advance 30s so all 12 independent retry timers fire while slow sibling still holds 1 slot.
+    await page.clock.runFor(30_000);
+    await expect.poll(() => waitingRetries.length).toBeGreaterThanOrEqual(3);
+    await page.clock.runFor(200);
+
+    // At most 3 retries may run concurrently alongside the 1 pending sibling (total cap = 4).
+    expect(peakInFlight).toBeLessThanOrEqual(4);
+    expect(peakRetryInFlight).toBeLessThanOrEqual(3);
+    expect(inFlight).toBe(4);
+    expect(waitingRetries).toHaveLength(3);
+    expect(retryArrivals).toBe(3);
+
+    // Release retries wave by wave and confirm all 12 make progress without exceeding the cap.
+    let released = 0;
+    while (released < retryItems.length) {
+      expect(peakInFlight).toBeLessThanOrEqual(4);
+      expect(peakRetryInFlight).toBeLessThanOrEqual(3);
+      const batch = waitingRetries.splice(0);
+      released += batch.length;
+      for (const resolve of batch) resolve();
+      if (released < retryItems.length) {
+        const expectedNext = Math.min(3, retryItems.length - released);
+        await expect.poll(() => waitingRetries.length).toBe(expectedNext);
+        await page.clock.runFor(50);
+      }
+    }
+
+    expect(retryArrivals).toBe(12);
+    expect(peakInFlight).toBe(4);
+    expect(peakRetryInFlight).toBe(3);
+    await expect.poll(() => inFlight).toBe(1);
+    await expect(page.getByText(firstRetry.recoveredExcerpt)).toBeVisible();
+    await expect(page.getByText(middleRetry.recoveredExcerpt)).toBeVisible();
+    await expect(page.getByText(lastRetry.recoveredExcerpt)).toBeVisible();
+    await expect(page.getByText(slowInitialExcerpt)).toHaveCount(0);
+
+    // Release the slow sibling and confirm all excerpts remain visible.
+    const slowSecondResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${slowId}/excerpt`),
+    );
+    slowSecondGate.resolve();
+    await slowSecondResponse;
+    await expect(page.getByText(slowRecoveredExcerpt)).toBeVisible();
+    await expect(page.getByText(firstRetry.recoveredExcerpt)).toBeVisible();
+    await expect(page.getByText(lastRetry.recoveredExcerpt)).toBeVisible();
+    expect(peakInFlight).toBe(4);
   });
 
 });

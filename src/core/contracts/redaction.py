@@ -256,12 +256,15 @@ def _url_credential_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _merge_overlapping_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+def merge_sensitive_spans(
+    spans: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Return sorted, non-overlapping spans merged from ``spans``."""
     if len(spans) <= 1:
-        return spans
-    spans.sort()
-    merged = [spans[0]]
-    for start, end in spans[1:]:
+        return list(spans)
+    ordered = sorted(spans)
+    merged = [ordered[0]]
+    for start, end in ordered[1:]:
         prev_start, prev_end = merged[-1]
         if start < prev_end:
             if end > prev_end:
@@ -291,7 +294,7 @@ def _find_sensitive_spans(
         spans.extend((match.start(), match.end()) for match in pattern.finditer(text))
     spans.extend(_pem_private_key_spans(text))
     spans.extend(_url_credential_spans(text))
-    return _merge_overlapping_spans(spans)
+    return merge_sensitive_spans(spans)
 
 
 def sensitive_spans(
@@ -334,17 +337,29 @@ def redact_text_span(
 ) -> str:
     """Return ``text[start:end]`` with any overlapping sensitive ranges masked.
 
-    Detecting sensitive ranges against the full ``text`` before slicing prevents
-    a locator boundary that lands inside a secret from leaking a prefix, suffix,
-    or interior fragment while leaving all locator offsets untouched. Redacting
-    the sliced excerpt a second time catches boundary-sensitive patterns (such
-    as ``Bearer`` or URL schemes) that only become recognizable once sliced.
+    Sensitive ranges are detected on both the full ``text`` and the raw slice
+    and merged in full-text coordinates before replacements are applied.
+    Full-text detection prevents a locator boundary inside a secret from
+    leaking a fragment, while raw-slice detection catches boundary-sensitive
+    patterns (such as ``Bearer`` or URL schemes) before full-text masking can
+    erase their prefix.
     """
-    spans = sensitive_spans(text, known_secret_values=known_secret_values)
-    excerpt = (
-        _apply_redaction_spans(text, start, end, spans) if spans else text[start:end]
-    )
-    return _redact_text(excerpt, known_secret_values)
+    start, end, _ = slice(start, end).indices(len(text))
+    full_spans = sensitive_spans(text, known_secret_values=known_secret_values)
+    if start >= end:
+        return ""
+    if start == 0 and end == len(text):
+        spans = full_spans
+    else:
+        slice_spans = _find_sensitive_spans(text[start:end], known_secret_values)
+        spans = (
+            merge_sensitive_spans(
+                [*full_spans, *((start + s, start + e) for s, e in slice_spans)]
+            )
+            if slice_spans
+            else full_spans
+        )
+    return _apply_redaction_spans(text, start, end, spans) if spans else text[start:end]
 
 
 def _redact_text(value: str, known_secret_values: frozenset[str]) -> str:
@@ -511,6 +526,7 @@ __all__ = [
     "SecretRef",
     "boundary_digest",
     "is_credential_key",
+    "merge_sensitive_spans",
     "redact",
     "redact_text_span",
     "sensitive_spans",

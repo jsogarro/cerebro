@@ -1060,10 +1060,17 @@ export function advanceUploadClock(
       lastWallMs: sample.wallMs,
     };
   }
-  const monotonicDelta = Math.max(0, sample.monotonicMs - previous.lastMonotonicMs);
-  const wallDelta = Math.max(0, sample.wallMs - previous.lastWallMs);
+  const rawMonotonicDelta = sample.monotonicMs - previous.lastMonotonicMs;
+  const rawWallDelta = sample.wallMs - previous.lastWallMs;
+  const monotonicDelta = Math.max(0, rawMonotonicDelta);
+  // A backward clock jump can mask arbitrary suspension time while performance.now is paused;
+  // advance elapsed time by a full TTL so receipts predating the jump fail closed.
+  const elapsedDelta =
+    rawWallDelta < 0 || rawMonotonicDelta < 0
+      ? Math.max(monotonicDelta, UPLOAD_EVIDENCE_FRESHNESS_TTL_MS)
+      : Math.max(monotonicDelta, rawWallDelta);
   return {
-    elapsedMs: previous.elapsedMs + Math.max(monotonicDelta, wallDelta),
+    elapsedMs: previous.elapsedMs + elapsedDelta,
     lastMonotonicMs: sample.monotonicMs,
     lastWallMs: sample.wallMs,
   };
@@ -1309,24 +1316,87 @@ function collectUploadReceipts(results: EnrichedEvidenceEntry[]): {
   };
 }
 
-async function mapWithConcurrency<T, R>(
-  values: readonly T[],
-  concurrency: number,
-  worker: (value: T) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(values.length);
-  let nextIndex = 0;
-  const workerCount = Math.min(Math.max(concurrency, 1), values.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIndex < values.length) {
-        const index = nextIndex;
-        nextIndex += 1;
-        results[index] = await worker(values[index]!);
+export interface BoundedScheduler {
+  run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T>;
+}
+
+interface QueuedTask {
+  execute: () => void;
+  cancel: () => void;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+}
+
+function abortErrorForSignal(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  const error = new Error('The operation was aborted.');
+  error.name = 'AbortError';
+  return error;
+}
+
+function enqueueQueuedTask(queue: QueuedTask[], task: Omit<QueuedTask, 'onAbort'>): void {
+  const entry: QueuedTask = { ...task };
+  const { signal } = entry;
+  if (signal !== undefined) {
+    const onAbort = () => {
+      const idx = queue.indexOf(entry);
+      if (idx !== -1) queue.splice(idx, 1);
+      entry.cancel();
+    };
+    entry.onAbort = onAbort;
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+  queue.push(entry);
+}
+
+export function createBoundedScheduler(concurrency: number): BoundedScheduler {
+  const limit = Math.max(1, concurrency);
+  let active = 0;
+  const queue: QueuedTask[] = [];
+
+  const drain = () => {
+    while (active < limit) {
+      const next = queue.shift();
+      if (next === undefined) break;
+      if (next.signal && next.onAbort) {
+        next.signal.removeEventListener('abort', next.onAbort);
       }
-    }),
-  );
-  return results;
+      if (next.signal?.aborted) {
+        next.cancel();
+        continue;
+      }
+      active += 1;
+      next.execute();
+    }
+  };
+
+  const settle =
+    <R>(done: (value: R) => void) =>
+    (value: R) => {
+      active -= 1;
+      drain();
+      done(value);
+    };
+
+  return {
+    run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+      if (signal?.aborted) return Promise.reject(abortErrorForSignal(signal));
+      return new Promise<T>((resolve, reject) => {
+        const execute = () => {
+          Promise.resolve().then(task).then(settle(resolve), settle(reject));
+        };
+        if (active < limit) {
+          active += 1;
+          execute();
+          return;
+        }
+        const cancel = () => {
+          reject(signal ? abortErrorForSignal(signal) : new Error('The operation was aborted.'));
+        };
+        enqueueQueuedTask(queue, { execute, cancel, signal });
+      });
+    },
+  };
 }
 
 interface PendingEvidenceEntry {
@@ -1340,13 +1410,19 @@ interface PendingEvidenceResolutionOptions {
   publish?: (update: UploadEvidenceUpdate) => void;
 }
 
+interface RetryEntryContext {
+  runId: string;
+  signal: AbortSignal;
+  scheduler: BoundedScheduler;
+}
+
 async function retryPendingUploadEntry(
-  runId: string,
   entry: PagedEvidenceEntry,
-  signal: AbortSignal,
+  context: RetryEntryContext,
 ): Promise<EnrichedEvidenceEntry | null> {
+  const { runId, signal, scheduler } = context;
   try {
-    return await enrichAsyncEvidenceEntry(runId, entry, signal);
+    return await scheduler.run(() => enrichAsyncEvidenceEntry(runId, entry, signal), signal);
   } catch (error) {
     if (isAbortLikeError(error, signal)) return null;
     throw error;
@@ -1393,6 +1469,7 @@ async function resolvePendingEvidenceEntries(
   if (pendingEntries.length === 0) return resolvedByIndex;
   const { runId, signal, publish } = options;
   let remainingPending = pendingEntries.length;
+  const scheduler = createBoundedScheduler(EXCERPT_FETCH_CONCURRENCY);
   const retries = createAbortLinkedRetryPool(signal);
 
   const recordAndPublish = (index: number, result: EnrichedEvidenceEntry) => {
@@ -1403,7 +1480,11 @@ async function resolvePendingEvidenceEntries(
   const scheduleUploadRetry = (index: number, entry: PagedEvidenceEntry) => {
     if (remainingPending <= 0) return;
     retries.schedule(UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS, async () => {
-      const retryResult = await retryPendingUploadEntry(runId, entry, retries.signal);
+      const retryResult = await retryPendingUploadEntry(entry, {
+        runId,
+        signal: retries.signal,
+        scheduler,
+      });
       if (retries.signal.aborted || retryResult === null) return;
       recordAndPublish(index, retryResult);
       if (retryResult.retryable) scheduleUploadRetry(index, entry);
@@ -1411,16 +1492,16 @@ async function resolvePendingEvidenceEntries(
   };
 
   try {
-    await mapWithConcurrency(
-      pendingEntries,
-      EXCERPT_FETCH_CONCURRENCY,
-      async ({ index, entry }) => {
-        const result = await enrichAsyncEvidenceEntry(runId, entry, signal);
-        remainingPending -= 1;
-        recordAndPublish(index, result);
-        if (result.retryable && remainingPending > 0) scheduleUploadRetry(index, entry);
-        return result;
-      },
+    await Promise.all(
+      pendingEntries.map(({ index, entry }) =>
+        scheduler.run(async () => {
+          const result = await enrichAsyncEvidenceEntry(runId, entry, signal);
+          remainingPending -= 1;
+          recordAndPublish(index, result);
+          if (result.retryable && remainingPending > 0) scheduleUploadRetry(index, entry);
+          return result;
+        }, signal),
+      ),
     );
   } finally {
     retries.dispose();

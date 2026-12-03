@@ -236,3 +236,74 @@ class TestResolveRedactedExcerpt:
             resolve_redacted_excerpt(f"bytes:4-{len(url_raw)}", url_raw)
             == f"{REDACTION_MARKER}example.test/data"
         )
+
+    def test_masks_bearer_credential_when_full_source_secret_overlaps_for_char_and_byte_locators(
+        self,
+    ) -> None:
+        secret = "fixtureBearer"
+        raw = f"{secret} ABCDEFGHIJKLMNOP".encode()
+        start = len("fixture")
+        secrets = frozenset({secret})
+
+        for locator in (f"char:{start}-{len(raw)}", f"bytes:{start}-{len(raw)}"):
+            assert (
+                resolve_redacted_excerpt(locator, raw, known_secret_values=secrets)
+                == REDACTION_MARKER
+            )
+
+        multibyte_text = f"café {secret} ABCDEFGHIJKLMNOP tail"
+        multibyte_raw = multibyte_text.encode()
+        char_start = len("café fixture")
+        byte_start = len("café fixture".encode())
+        assert (
+            resolve_redacted_excerpt(
+                f"char:{char_start}-{len(multibyte_text)}",
+                multibyte_raw,
+                known_secret_values=secrets,
+            )
+            == f"{REDACTION_MARKER} tail"
+        )
+        assert (
+            resolve_redacted_excerpt(
+                f"bytes:{byte_start}-{len(multibyte_raw)}",
+                multibyte_raw,
+                known_secret_values=secrets,
+            )
+            == f"{REDACTION_MARKER} tail"
+        )
+
+        inner_secret = "fixtureToken"
+        inner_raw = f"prefixBearer {inner_secret}.ABCDEFGHIJKLMNOP".encode()
+        inner_start = len("prefix")
+        for locator in (
+            f"char:{inner_start}-{len(inner_raw)}",
+            f"bytes:{inner_start}-{len(inner_raw)}",
+        ):
+            assert (
+                resolve_redacted_excerpt(
+                    locator, inner_raw, known_secret_values=frozenset({inner_secret})
+                )
+                == REDACTION_MARKER
+            )
+
+        split_secret = "caféBearer"
+        split_raw = f"{split_secret} ABCDEFGHIJKLMNOP".encode()
+        assert (
+            resolve_redacted_excerpt(
+                f"bytes:4-{len(split_raw)}",
+                split_raw,
+                known_secret_values=frozenset({split_secret}),
+            )
+            == REDACTION_MARKER
+        )
+
+        multiline_secret = "foo\nBearer"
+        multiline_raw = f"{multiline_secret} ABCDEFGHIJKLMNOP\n".encode()
+        assert (
+            resolve_redacted_excerpt(
+                "line:2-3",
+                multiline_raw,
+                known_secret_values=frozenset({multiline_secret}),
+            )
+            == f"{REDACTION_MARKER}\n"
+        )
