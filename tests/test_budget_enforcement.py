@@ -17,7 +17,6 @@ import pytest
 
 from src.agents.llm_worker_base import LLMWorkerAgentBase
 from src.agents.models import AgentResult, AgentTask
-from src.agents.tools.registry import create_default_registry
 from src.ai_brain.integration.execution_plan_topology import (
     ExecutionPlanTopologyExecutor,
 )
@@ -40,6 +39,7 @@ from src.core.contracts import (
     WorkerAssignment,
 )
 from src.core.contracts.trust import TrustClassification
+from tests.helpers.tool_registry import create_default_registry
 from tests.test_direct_execution_no_retry_loop import (
     _AllocStub,
     _ComplexityAnalysisStub,

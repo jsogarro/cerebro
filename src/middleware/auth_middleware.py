@@ -181,16 +181,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
     Validates JWT tokens and adds user context to requests.
     """
 
-    def __init__(self, app: Any, exclude_paths: list[str] | None = None) -> None:
+    def __init__(self, app: Any) -> None:
         """
         Initialize authentication middleware.
 
-        ``exclude_paths`` is retained only for constructor compatibility. The
-        boundary intentionally ignores it: public access is defined by the
-        exact :data:`PUBLIC_ROUTE_ALLOWLIST` above.
+        Public access is defined by the exact :data:`PUBLIC_ROUTE_ALLOWLIST`
+        above.
         """
         super().__init__(app)
-        self.exclude_paths = exclude_paths
 
     async def dispatch(
         self, request: Request, call_next: Callable[[Request], Awaitable[Response]]

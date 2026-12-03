@@ -177,8 +177,6 @@ Authentication, token claims and the HTTP dependencies that supply the organizat
 | `get_many(filters=None, limit=None, offset=None, order_by=None, order_desc=False, include_deleted=False, load_relationships=None, organization_id=None)` | list values become `IN`, `None` becomes `IS NULL`; default order is `created_at` descending |
 | `update(id, data, updated_by=None, organization_id=None)` | ignores `id` and `created_at` keys |
 | `delete(id, soft=True, deleted_by=None, organization_id=None)` | soft delete sets `deleted_at`; `soft=False` removes the row |
-| `hard_delete(id)` | calls `delete(id, soft=False)` with no organization |
-| `restore(id, restored_by=None)` | clears `deleted_at`; takes no organization |
 | `exists(id=None, filters=None, include_deleted=False, organization_id=None)` | |
 | `count(filters=None, include_deleted=False, organization_id=None)` | |
 | `bulk_create(entities)` | one flush for the batch |
@@ -187,8 +185,6 @@ Authentication, token claims and the HTTP dependencies that supply the organizat
 | `search(search_term, search_fields, filters=None, limit=None, offset=None, organization_id=None)` | case-insensitive `contains` across the fields |
 | `build_query()` | `select(model)` excluding soft-deleted rows |
 | `apply_organization_scope(query, organization_id)` | described above |
-
-`hard_delete` and `restore` pass no organization, so on a repository whose model has `organization_id` and which does not set `allows_unscoped_access`, they raise the `ValueError` from `apply_organization_scope`.
 
 Repository modules:
 

@@ -84,10 +84,10 @@ A `CapabilityGrant` (`src/core/contracts/capabilities.py`) authorizes one tool f
 | Tool | Name | Registered by | Status |
 |---|---|---|---|
 | `ArithmeticTool` | `arithmetic` | `DataAnalysisAgent._register_tools` | Active |
-| `DatetimeTool` | `datetime_info` | `build_specs` (`MCPIntegration`) and `create_default_registry` | Active |
-| `UnitConversionTool` | `unit_conversion` | `build_specs` (`MCPIntegration`) and `create_default_registry` | Active |
+| `DatetimeTool` | `datetime_info` | `build_specs` (`MCPIntegration`) | Active |
+| `UnitConversionTool` | `unit_conversion` | `build_specs` (`MCPIntegration`) | Active |
 
-`create_default_registry` has no caller under `src/`. `src/agents/tools/finance_math.py` holds pure functions (`dcf_gordon_growth`, `npv`, `financial_ratios`, `compound_interest`, `loan_amortization`, `descriptive_stats`, `calculate`). `FinancialAnalysisAgent` and `ValuationAgent` call them in `_precompute`, and `FinancialCalculatorAgent` (agent type `financial_calculator`) dispatches on `parameters.operation`; none of these calls goes through the boundary.
+`src/agents/tools/finance_math.py` holds pure functions (`dcf_gordon_growth`, `npv`, `financial_ratios`, `compound_interest`, `loan_amortization`, `descriptive_stats`, `calculate`). `FinancialAnalysisAgent` and `ValuationAgent` call them in `_precompute`, and `FinancialCalculatorAgent` (agent type `financial_calculator`) dispatches on `parameters.operation`; none of these calls goes through the boundary.
 
 ## Durable tool audit
 

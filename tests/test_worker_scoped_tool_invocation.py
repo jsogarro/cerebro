@@ -19,7 +19,7 @@ from src.agents.tools.mediation import (
     InMemoryToolAuditStore,
     ToolCallIdentity,
 )
-from src.agents.tools.registry import create_default_registry
+from tests.helpers.tool_registry import create_default_registry
 
 PARAMS = {"expression": "2 + 3"}
 
