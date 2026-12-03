@@ -219,6 +219,7 @@ async def test_each_live_alert_threshold_triggers_on_nth_event(
         "event_type",
         "expected_alert_type",
         "expected_severity",
+        "recent_ages_minutes",
         "expired_minutes",
     ),
     [
@@ -227,6 +228,7 @@ async def test_each_live_alert_threshold_triggers_on_nth_event(
             AuditEventType.LOGIN_FAILED,
             AlertType.FAILED_LOGIN_ATTEMPTS,
             AlertSeverity.HIGH,
+            (1, 10),
             30,
         ),
         (
@@ -234,6 +236,7 @@ async def test_each_live_alert_threshold_triggers_on_nth_event(
             AuditEventType.RATE_LIMIT_EXCEEDED,
             AlertType.API_RATE_LIMIT,
             AlertSeverity.MEDIUM,
+            (1, 3),
             10,
         ),
     ],
@@ -243,6 +246,7 @@ async def test_threshold_window_counts_recent_and_ignores_expired_rows_in_sqlite
     event_type: AuditEventType,
     expected_alert_type: AlertType,
     expected_severity: AlertSeverity,
+    recent_ages_minutes: tuple[int, ...],
     expired_minutes: int,
 ) -> None:
     """Real SQLite time-window query counts recent rows and ignores expired rows."""
@@ -266,6 +270,13 @@ async def test_threshold_window_counts_recent_and_ignores_expired_rows_in_sqlite
                 [
                     AuditLog(
                         event_type=event_type,
+                        action="recent_probe",
+                        ip_address=expired_ip,
+                        result="failure",
+                        created_at=now - timedelta(minutes=recent_ages_minutes[0]),
+                    ),
+                    AuditLog(
+                        event_type=event_type,
                         action="expired_probe",
                         ip_address=expired_ip,
                         result="failure",
@@ -278,12 +289,15 @@ async def test_threshold_window_counts_recent_and_ignores_expired_rows_in_sqlite
                         result="failure",
                         created_at=now - timedelta(minutes=expired_minutes + 5),
                     ),
-                    AuditLog(
-                        event_type=event_type,
-                        action="recent_probe",
-                        ip_address=recent_ip,
-                        result="failure",
-                        created_at=now - timedelta(minutes=1),
+                    *(
+                        AuditLog(
+                            event_type=event_type,
+                            action="recent_probe",
+                            ip_address=recent_ip,
+                            result="failure",
+                            created_at=now - timedelta(minutes=age),
+                        )
+                        for age in recent_ages_minutes
                     ),
                 ]
             )
@@ -291,10 +305,10 @@ async def test_threshold_window_counts_recent_and_ignores_expired_rows_in_sqlite
 
         logger = AuditLogger(
             session_factory=factory,
-            alert_threshold={threshold_key: 2},
+            alert_threshold={threshold_key: len(recent_ages_minutes) + 1},
         )
 
-        # Only expired rows exist for expired_ip, so the first new event stays below 2.
+        # expired_ip has 1 recent + 2 expired rows, so 1 new event stays below 3.
         await logger.log_event(
             event_type=event_type,
             action="window_probe",
@@ -307,7 +321,7 @@ async def test_threshold_window_counts_recent_and_ignores_expired_rows_in_sqlite
             alerts = list((await session.execute(select(SecurityAlert))).scalars())
         assert alerts == []
 
-        # One recent row already exists for recent_ip, so one new event reaches 2.
+        # recent_ip needs every in-window row (including 10m login / 3m rate-limit) to hit 3.
         await logger.log_event(
             event_type=event_type,
             action="window_probe",

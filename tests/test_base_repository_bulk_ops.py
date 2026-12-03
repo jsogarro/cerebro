@@ -186,6 +186,38 @@ async def test_bulk_update_skips_soft_deleted_and_ignores_protected_fields(
 
 
 @pytest.mark.asyncio
+async def test_single_row_default_soft_delete_hides_row_and_respects_tenant_boundary(
+    session: AsyncSession,
+) -> None:
+    mine, theirs = uuid4(), uuid4()
+    (owned,) = await _seed(session, mine, 1)
+    (foreign,) = await _seed(session, theirs, 1)
+    owned_id, foreign_id = owned.id, foreign.id
+    repo = _repo(session)
+
+    assert await repo.delete(owned_id, organization_id=theirs) is False
+    assert await repo.get(owned_id, organization_id=mine) is not None
+    assert (await _row(session, owned_id)).deleted_at is None
+
+    with pytest.raises(ValueError, match="requires an organization_id"):
+        await repo.delete(owned_id)
+
+    assert await repo.delete(owned_id, deleted_by="u1", organization_id=mine) is True
+    await session.commit()
+    session.expire_all()
+
+    assert await repo.get(owned_id, organization_id=mine) is None
+    assert (
+        await repo.get(owned_id, include_deleted=True, organization_id=mine) is not None
+    )
+    deleted = await _row(session, owned_id)
+    assert deleted.deleted_at is not None
+    assert deleted.updated_by == "u1"
+    assert await repo.delete(owned_id, organization_id=mine) is False
+    assert (await _row(session, foreign_id)).deleted_at is None
+
+
+@pytest.mark.asyncio
 async def test_single_row_hard_delete_respects_tenant_boundary_and_removes_row(
     session: AsyncSession,
 ) -> None:
