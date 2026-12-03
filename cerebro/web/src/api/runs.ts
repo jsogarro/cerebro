@@ -1019,11 +1019,23 @@ function isRetryableExcerptError(error: unknown): boolean {
   return status === undefined || status === 408 || status === 429 || status >= 500;
 }
 
+function monotonicNow(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
 interface ResolvedEvidenceExcerpt {
   availability: string;
   excerpt: string | null;
   retryable: boolean;
   receivedAt: number;
+}
+
+export interface UploadEvidenceUpdate {
+  evidence: Evidence;
+  receivedAt: number | null;
+  retryable: boolean;
 }
 
 async function fetchEvidenceExcerpt(
@@ -1036,7 +1048,7 @@ async function fetchEvidenceExcerpt(
   const cacheKey = `${runId}:${evidenceId}:${contentSha256 ?? ''}`;
   if (cacheable) {
     const cached = resolvedExcerptCache.get(cacheKey);
-    if (cached !== undefined) return { ...cached, retryable: false, receivedAt: Date.now() };
+    if (cached !== undefined) return { ...cached, retryable: false, receivedAt: monotonicNow() };
   }
 
   try {
@@ -1044,7 +1056,7 @@ async function fetchEvidenceExcerpt(
       `/runs/${encodeURIComponent(runId)}/evidence/${encodeURIComponent(evidenceId)}/excerpt`,
       { handleErrorLocally: true, signal },
     );
-    const receivedAt = Date.now();
+    const receivedAt = monotonicNow();
     if (!isRecord(data)) return null;
     const availability = readString(data, 'availability') ?? 'unavailable';
     const excerpt = typeof data.excerpt === 'string' ? data.excerpt : null;
@@ -1060,7 +1072,7 @@ async function fetchEvidenceExcerpt(
         availability: 'unavailable',
         excerpt: null,
         retryable: isRetryableExcerptError(error),
-        receivedAt: Date.now(),
+        receivedAt: monotonicNow(),
       };
     }
     throw error;
@@ -1088,11 +1100,10 @@ function inlineUploadReceipt(
     : undefined;
 }
 
-async function enrichEvidenceEntry(
+function enrichSyncEvidenceEntry(
   runId: string,
   entry: PagedEvidenceEntry,
-  signal?: AbortSignal,
-): Promise<EnrichedEvidenceEntry> {
+): EnrichedEvidenceEntry | null {
   const { item, pageReceivedAt } = entry;
   if (!isRecord(item)) return { item, retryable: false };
   const evidenceId = readString(item, 'evidence_id') ?? readString(item, 'id');
@@ -1106,12 +1117,31 @@ async function enrichEvidenceEntry(
   const sourceType = readString(item, 'source_type');
   const hasInline = 'availability' in item || 'availability_status' in item || 'excerpt' in item;
   if (hasInline || evidenceId === null) {
+    const inlineIsLive =
+      parseAvailabilityState(item.availability ?? item.availability_status).state === 'available' ||
+      readString(item, 'excerpt') !== null;
     return {
       item,
       retryable: false,
-      uploadReceipt: inlineUploadReceipt(sourceType, evidenceId, pageReceivedAt),
+      uploadReceipt: inlineIsLive
+        ? inlineUploadReceipt(sourceType, evidenceId, pageReceivedAt)
+        : undefined,
     };
   }
+  return null;
+}
+
+async function enrichAsyncEvidenceEntry(
+  runId: string,
+  entry: PagedEvidenceEntry,
+  signal?: AbortSignal,
+): Promise<EnrichedEvidenceEntry> {
+  const { item } = entry;
+  if (!isRecord(item)) return { item, retryable: false };
+  const evidenceId = readString(item, 'evidence_id') ?? readString(item, 'id');
+  if (evidenceId === null) return { item, retryable: false };
+  const contentSha256 = readString(item, 'content_sha256') ?? readString(item, 'content_hash');
+  const sourceType = readString(item, 'source_type');
   const resolved = await fetchEvidenceExcerpt(
     runId,
     evidenceId,
@@ -1127,6 +1157,42 @@ async function enrichEvidenceEntry(
     uploadReceipt: isLive
       ? inlineUploadReceipt(sourceType, evidenceId, resolved.receivedAt)
       : undefined,
+  };
+}
+
+function publishUploadEntry(
+  runId: string,
+  entry: EnrichedEvidenceEntry,
+  onUploadUpdate: ((update: UploadEvidenceUpdate) => void) | undefined,
+): void {
+  if (onUploadUpdate === undefined || !isRecord(entry.item)) return;
+  if (readString(entry.item, 'source_type') !== 'uploaded_document') return;
+  const itemWithRunId =
+    entry.item.run_id === undefined ? { run_id: runId, ...entry.item } : entry.item;
+  const adapted = adaptEvidence(itemWithRunId);
+  if (adapted.value === null) return;
+  onUploadUpdate({
+    evidence: adapted.value,
+    receivedAt: isLiveUploadExcerpt(adapted.value)
+      ? (entry.uploadReceipt?.receivedAt ?? null)
+      : null,
+    retryable: entry.retryable,
+  });
+}
+
+function stampLiveUploadReceipts(
+  adapted: EvidenceCollectionContract,
+  receivedAt: number,
+): EvidenceCollectionContract {
+  const uploadExcerptReceivedAt: Record<string, number> = {};
+  for (const item of adapted.items) {
+    if (isLiveUploadExcerpt(item)) {
+      uploadExcerptReceivedAt[item.id] = receivedAt;
+    }
+  }
+  return {
+    ...adapted,
+    ...(Object.keys(uploadExcerptReceivedAt).length > 0 ? { uploadExcerptReceivedAt } : {}),
   };
 }
 
@@ -1171,8 +1237,16 @@ export const fetchRunEvents = (runId: string, signal?: AbortSignal) =>
 export async function fetchRunEvidence(
   runId: string,
   signal?: AbortSignal,
+  onUploadUpdate?: (update: UploadEvidenceUpdate) => void,
 ): Promise<EvidenceCollectionContract> {
-  const entries: PagedEvidenceEntry[] = [];
+  const publish =
+    onUploadUpdate === undefined
+      ? undefined
+      : (update: UploadEvidenceUpdate) => {
+          if (!signal?.aborted) onUploadUpdate(update);
+        };
+  const results: (EnrichedEvidenceEntry | undefined)[] = [];
+  const pendingEntries: { index: number; entry: PagedEvidenceEntry }[] = [];
   let cursor: string | undefined;
   let lastData: Record<string, unknown> = {};
   for (let page = 0; page < MAX_COLLECTION_PAGES; page += 1) {
@@ -1184,33 +1258,48 @@ export async function fetchRunEvidence(
         signal,
       },
     );
-    const pageReceivedAt = Date.now();
+    const pageReceivedAt = monotonicNow();
     if (!isRecord(data) || !Array.isArray(data.items)) {
-      return adaptEvidenceCollection(data);
+      return stampLiveUploadReceipts(adaptEvidenceCollection(data), pageReceivedAt);
     }
     lastData = data;
     for (const item of data.items) {
-      entries.push({ item, pageReceivedAt });
+      const entry: PagedEvidenceEntry = { item, pageReceivedAt };
+      const index = results.length;
+      const syncResult = enrichSyncEvidenceEntry(runId, entry);
+      if (syncResult === null) {
+        results.push(undefined);
+        pendingEntries.push({ index, entry });
+      } else {
+        results.push(syncResult);
+        publishUploadEntry(runId, syncResult, publish);
+      }
     }
     if (data.has_more !== true || typeof data.next_cursor !== 'string') break;
     cursor = data.next_cursor;
   }
-  const results = await mapWithConcurrency(
-    entries,
-    EXCERPT_FETCH_CONCURRENCY,
-    (entry) => enrichEvidenceEntry(runId, entry, signal),
+  await mapWithConcurrency(pendingEntries, EXCERPT_FETCH_CONCURRENCY, async ({ index, entry }) => {
+    const result = await enrichAsyncEvidenceEntry(runId, entry, signal);
+    results[index] = result;
+    publishUploadEntry(runId, result, publish);
+    return result;
+  });
+  const resolvedResults = results.filter(
+    (result): result is EnrichedEvidenceEntry => result !== undefined,
   );
   const adapted = adaptEvidenceCollection({
     ...lastData,
-    items: results.map((result) => result.item),
+    items: resolvedResults.map((result) => result.item),
   });
-  const uploadExcerptReceivedAt = collectUploadReceipts(results);
+  const uploadExcerptReceivedAt = collectUploadReceipts(resolvedResults);
   const withMetadata: EvidenceCollectionContract = {
     ...adapted,
-    ...(results.some((result) => result.retryable) ? { hasRetryableExcerptErrors: true } : {}),
+    ...(resolvedResults.some((result) => result.retryable)
+      ? { hasRetryableExcerptErrors: true }
+      : {}),
     ...(Object.keys(uploadExcerptReceivedAt).length > 0 ? { uploadExcerptReceivedAt } : {}),
   };
-  return expireStaleUploadEvidence(withMetadata, Date.now());
+  return expireStaleUploadEvidence(withMetadata, monotonicNow());
 }
 
 export const fetchRunArtifacts = (runId: string, signal?: AbortSignal) =>
@@ -1254,24 +1343,26 @@ function hasLiveUploadExcerpt(contract: EvidenceCollectionContract | undefined):
 function resolveUploadReceipt(
   contract: EvidenceCollectionContract,
   evidenceId: string,
-  fallbackUpdatedAt?: number,
+  fallbackReceivedAt?: number,
 ): number | undefined {
   const recorded = contract.uploadExcerptReceivedAt?.[evidenceId];
   if (recorded !== undefined) return recorded;
-  return fallbackUpdatedAt !== undefined && fallbackUpdatedAt > 0
-    ? fallbackUpdatedAt
+  return fallbackReceivedAt !== undefined &&
+    Number.isFinite(fallbackReceivedAt) &&
+    fallbackReceivedAt >= 0
+    ? fallbackReceivedAt
     : undefined;
 }
 
 export function nextUploadEvidenceDeadline(
   contract: EvidenceCollectionContract | undefined,
-  fallbackUpdatedAt: number,
+  fallbackReceivedAt?: number,
 ): number | null {
   if (contract === undefined) return null;
   let earliest: number | null = null;
   for (const item of contract.items) {
     if (!isLiveUploadExcerpt(item)) continue;
-    const receivedAt = resolveUploadReceipt(contract, item.id, fallbackUpdatedAt);
+    const receivedAt = resolveUploadReceipt(contract, item.id, fallbackReceivedAt);
     if (receivedAt === undefined) continue;
     const deadline = receivedAt + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS;
     if (earliest === null || deadline < earliest) earliest = deadline;
@@ -1287,14 +1378,14 @@ function isExpiredAt(receivedAt: number | undefined, nowMs: number | undefined):
 export function expireStaleUploadEvidence(
   contract: EvidenceCollectionContract,
   nowMs?: number,
-  fallbackUpdatedAt?: number,
+  fallbackReceivedAt?: number,
 ): EvidenceCollectionContract {
   if (!hasLiveUploadExcerpt(contract)) return contract;
   let expiredAny = false;
   const nextReceipts: Record<string, number> = {};
   const nextItems = contract.items.map((item) => {
     if (!isLiveUploadExcerpt(item)) return item;
-    const receivedAt = resolveUploadReceipt(contract, item.id, fallbackUpdatedAt);
+    const receivedAt = resolveUploadReceipt(contract, item.id, fallbackReceivedAt);
     if (isExpiredAt(receivedAt, nowMs)) {
       expiredAny = true;
       return { ...item, availability: 'unavailable' as const, excerpt: null };
@@ -1314,6 +1405,57 @@ export function expireStaleUploadEvidence(
     delete next.uploadExcerptReceivedAt;
   }
   return next;
+}
+
+function updateUploadReceipts(
+  existing: Readonly<Record<string, number>> | undefined,
+  evidenceId: string,
+  nextReceipt: number | null,
+): Record<string, number> | undefined {
+  const nextReceipts: Record<string, number> = {};
+  if (existing !== undefined) {
+    for (const [id, timestamp] of Object.entries(existing)) {
+      if (id !== evidenceId) nextReceipts[id] = timestamp;
+    }
+  }
+  if (nextReceipt !== null) {
+    nextReceipts[evidenceId] = nextReceipt;
+  }
+  return Object.keys(nextReceipts).length > 0 ? nextReceipts : undefined;
+}
+
+export function applyUploadEvidenceUpdate(
+  contract: EvidenceCollectionContract,
+  update: UploadEvidenceUpdate,
+  nowMs: number = monotonicNow(),
+): EvidenceCollectionContract {
+  const itemIndex = contract.items.findIndex((item) => item.id === update.evidence.id);
+  if (itemIndex === -1) return contract;
+
+  const nextReceipt = isLiveUploadExcerpt(update.evidence) ? update.receivedAt : null;
+  const existingReceipt = contract.uploadExcerptReceivedAt?.[update.evidence.id];
+  if (nextReceipt !== null && existingReceipt !== undefined && nextReceipt < existingReceipt) {
+    return contract;
+  }
+
+  const nextItems = contract.items.slice();
+  nextItems[itemIndex] = update.evidence;
+  const nextReceipts = updateUploadReceipts(
+    contract.uploadExcerptReceivedAt,
+    update.evidence.id,
+    nextReceipt,
+  );
+  const next: EvidenceCollectionContract = {
+    ...contract,
+    items: nextItems,
+    ...(update.retryable ? { hasRetryableExcerptErrors: true } : {}),
+  };
+  if (nextReceipts === undefined) {
+    delete next.uploadExcerptReceivedAt;
+  } else {
+    next.uploadExcerptReceivedAt = nextReceipts;
+  }
+  return expireStaleUploadEvidence(next, nowMs);
 }
 
 export function evidenceRefetchInterval(
@@ -1458,7 +1600,14 @@ export function useRunEvidence(runId: string, options: RunSubresourceOptions = {
   const queryClient = useQueryClient();
   const query = useQuery<EvidenceCollectionContract>({
     queryKey: runKeys.evidence(runId),
-    queryFn: ({ signal }) => fetchRunEvidence(runId, signal),
+    queryFn: ({ signal }) =>
+      fetchRunEvidence(runId, signal, (update) => {
+        if (signal?.aborted) return;
+        queryClient.setQueryData<EvidenceCollectionContract>(
+          runKeys.evidence(runId),
+          (current) => (current ? applyUploadEvidenceUpdate(current, update) : current),
+        );
+      }),
     enabled: runId.length > 0,
     staleTime: 0,
     gcTime: 0,
@@ -1477,30 +1626,53 @@ export function useRunEvidence(runId: string, options: RunSubresourceOptions = {
     refetchIntervalInBackground: false,
   });
 
-  const nextDeadline = nextUploadEvidenceDeadline(query.data, query.dataUpdatedAt);
+  const effectData = query.data;
   useEffect(() => {
-    if (runId.length === 0 || nextDeadline === null) {
+    if (runId.length === 0 || effectData === undefined || !hasLiveUploadExcerpt(effectData)) {
       return;
     }
-    const updatedAt = query.dataUpdatedAt;
-    const expireIfStale = () => {
-      const now = Date.now();
-      if (now < nextDeadline) return;
-      const state = queryClient.getQueryState<EvidenceCollectionContract>(
-        runKeys.evidence(runId),
-      );
-      if (state && state.dataUpdatedAt > updatedAt) return;
+    const hasMissingReceipt = effectData.items.some(
+      (item) =>
+        isLiveUploadExcerpt(item) &&
+        effectData.uploadExcerptReceivedAt?.[item.id] === undefined,
+    );
+    const fallbackReceivedAt = hasMissingReceipt ? monotonicNow() : undefined;
+    const nextDeadline = nextUploadEvidenceDeadline(effectData, fallbackReceivedAt);
+    if (nextDeadline === null) {
+      return;
+    }
+    let timer: number | undefined;
+    const expireIfStale = (): boolean => {
+      const now = monotonicNow();
+      if (now < nextDeadline) return false;
       queryClient.setQueryData<EvidenceCollectionContract>(
         runKeys.evidence(runId),
-        (current) => (current ? expireStaleUploadEvidence(current, now, updatedAt) : current),
+        (current) => {
+          if (!current) return current;
+          if (current !== effectData && current.uploadExcerptReceivedAt === undefined) {
+            return current;
+          }
+          return expireStaleUploadEvidence(
+            current,
+            now,
+            current === effectData ? fallbackReceivedAt : undefined,
+          );
+        },
       );
+      return true;
     };
-    const remainingMs = nextDeadline - Date.now();
+    const onTimer = () => {
+      timer = undefined;
+      if (!expireIfStale()) {
+        timer = window.setTimeout(onTimer, Math.max(1, Math.ceil(nextDeadline - monotonicNow())));
+      }
+    };
+    const remainingMs = nextDeadline - monotonicNow();
     if (remainingMs <= 0) {
       expireIfStale();
       return;
     }
-    const timer = window.setTimeout(expireIfStale, remainingMs);
+    timer = window.setTimeout(onTimer, Math.max(1, Math.ceil(remainingMs)));
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         expireIfStale();
@@ -1509,11 +1681,11 @@ export function useRunEvidence(runId: string, options: RunSubresourceOptions = {
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('focus', expireIfStale);
     return () => {
-      window.clearTimeout(timer);
+      if (timer !== undefined) window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('focus', expireIfStale);
     };
-  }, [nextDeadline, query.dataUpdatedAt, queryClient, runId]);
+  }, [effectData, queryClient, runId]);
 
   return query;
 }

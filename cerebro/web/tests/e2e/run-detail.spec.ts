@@ -114,6 +114,7 @@ interface DualUploadItemConfig {
   contentSha256: string;
   sourceUri: string;
   locator: string;
+  getSourceStatus?: (evidenceFetchCount: number) => 'available' | 'source_purged';
   getExcerpt: (fetchCount: number) => Promise<string | null> | string | null;
 }
 
@@ -156,7 +157,7 @@ async function installDualUploadRevalidationRoutes(
           content_sha256: upload.contentSha256,
           trust: 'user_supplied',
           acquired_at: `2026-12-01T10:00:1${index}Z`,
-          source_status: 'available',
+          source_status: upload.getSourceStatus?.(evidence) ?? 'available',
         })),
         next_cursor: null,
         has_more: false,
@@ -1009,6 +1010,249 @@ test.describe('inspectable run detail', () => {
 
     await page.clock.runFor(40_000);
     await expect(page.getByText(lateExcerpt)).toHaveCount(0);
+  });
+
+  test('expires mounted uploaded-document excerpt on monotonic elapsed time when Date.now moves backward while offline', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-backward-clock';
+    const evidenceId = 'ev-upload-backward-clock';
+    const contentSha256 = '5'.repeat(64);
+    const secretExcerpt = 'Offline upload excerpt that must still expire if Date.now moves backward.';
+    const tracker = await installUploadRevalidationRoutes(page, {
+      runId,
+      evidenceId,
+      contentSha256,
+      objective: 'Verify offline upload expiry survives backward wall-clock jumps.',
+      sourceUri: 'urn:cerebro:upload:backward-clock',
+      locator: 'char:0-73',
+      getExcerptResponse: () => ({
+        status: 200,
+        body: {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'char:0-73',
+          content_sha256: contentSha256,
+          availability: 'available',
+          excerpt: secretExcerpt,
+        },
+      }),
+    });
+
+    await page.clock.install({ time: new Date('2026-12-03T12:00:00Z') });
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
+
+    await page.context().setOffline(true);
+    await page.clock.runFor(20_000);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+
+    const beforeJump = await page.evaluate(() => Date.now());
+    await page.clock.setSystemTime(beforeJump - 300_000);
+    const afterJump = await page.evaluate(() => Date.now());
+    expect(afterJump).toBeLessThan(beforeJump);
+
+    await page.clock.runFor(40_000);
+    await expect(page.getByText(secretExcerpt)).toHaveCount(0);
+    await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+    expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
+
+    await page.context().setOffline(false);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(tracker.getCounts().evidence).toBeGreaterThanOrEqual(2);
+    expect(tracker.getCounts().excerpt).toBeGreaterThanOrEqual(2);
+  });
+
+  test('renews a fast upload excerpt independently while a slow sibling revalidation stays pending', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-independent-renew';
+    const fastId = 'ev-upload-fast-renew';
+    const slowId = 'ev-upload-slow-renew';
+    const fastSha = '6'.repeat(64);
+    const slowSha = '7'.repeat(64);
+    const fastExcerpt = 'Fast upload excerpt renewed at 30s while slow sibling hangs.';
+    const slowExcerpt = 'Slow sibling upload excerpt whose 30s revalidation stays pending.';
+    const slowSecondRequested = createDeferred();
+    const slowSecondGate = createDeferred();
+
+    const tracker = await installDualUploadRevalidationRoutes(page, {
+      runId,
+      objective: 'Verify upload A renews independently while upload B revalidation is pending.',
+      uploads: [
+        {
+          evidenceId: fastId,
+          contentSha256: fastSha,
+          sourceUri: 'urn:cerebro:upload:fast-renew',
+          locator: 'char:0-60',
+          getExcerpt: () => fastExcerpt,
+        },
+        {
+          evidenceId: slowId,
+          contentSha256: slowSha,
+          sourceUri: 'urn:cerebro:upload:slow-renew',
+          locator: 'char:0-65',
+          getExcerpt: async (count) => {
+            if (count === 2) {
+              slowSecondRequested.resolve();
+              await slowSecondGate.promise;
+            }
+            return slowExcerpt;
+          },
+        },
+      ],
+    });
+
+    await page.clock.install();
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(fastExcerpt)).toBeVisible();
+    await expect(page.getByText(slowExcerpt)).toBeVisible();
+    expect(tracker.getCounts().excerpts).toEqual({ [fastId]: 1, [slowId]: 1 });
+
+    const fastSecondResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${fastId}/excerpt`),
+    );
+    await page.clock.runFor(30_000);
+    await fastSecondResponse;
+    await slowSecondRequested.promise;
+
+    await page.clock.runFor(30_000);
+    await expect(page.getByText(slowExcerpt)).toHaveCount(0);
+    await expect(page.getByText(fastExcerpt)).toBeVisible();
+
+    await page.clock.runFor(30_000);
+    await expect(page.getByText(fastExcerpt)).toHaveCount(0);
+
+    const slowSecondResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${slowId}/excerpt`),
+    );
+    slowSecondGate.resolve();
+    await slowSecondResponse;
+
+    await expect(page.getByText(slowExcerpt)).toBeVisible();
+    await expect(page.getByText(fastExcerpt)).toHaveCount(0);
+  });
+
+  test('publishes a confirmed upload excerpt purge immediately while a slow sibling stays pending', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-independent-excerpt-purge';
+    const purgedId = 'ev-upload-purged-excerpt';
+    const slowId = 'ev-upload-slow-excerpt-purge';
+    const purgedSha = '8'.repeat(64);
+    const slowSha = '9'.repeat(64);
+    const purgedExcerpt = 'Upload excerpt confirmed unavailable at 30s while sibling hangs.';
+    const slowExcerpt = 'Slow sibling upload still pending after confirmed purge.';
+    const slowSecondRequested = createDeferred();
+    const slowSecondGate = createDeferred();
+    let purgedAvailable = true;
+
+    await installDualUploadRevalidationRoutes(page, {
+      runId,
+      objective: 'Verify confirmed excerpt purge publishes without waiting on slow sibling.',
+      uploads: [
+        {
+          evidenceId: purgedId,
+          contentSha256: purgedSha,
+          sourceUri: 'urn:cerebro:upload:purged-excerpt',
+          locator: 'char:0-64',
+          getExcerpt: () => (purgedAvailable ? purgedExcerpt : null),
+        },
+        {
+          evidenceId: slowId,
+          contentSha256: slowSha,
+          sourceUri: 'urn:cerebro:upload:slow-excerpt-purge',
+          locator: 'char:0-56',
+          getExcerpt: async (count) => {
+            if (count === 2) {
+              slowSecondRequested.resolve();
+              await slowSecondGate.promise;
+            }
+            return slowExcerpt;
+          },
+        },
+      ],
+    });
+
+    await page.clock.install();
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(purgedExcerpt)).toBeVisible();
+    await expect(page.getByText(slowExcerpt)).toBeVisible();
+
+    purgedAvailable = false;
+    const purgedSecondResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${purgedId}/excerpt`),
+    );
+    await page.clock.runFor(30_000);
+    await purgedSecondResponse;
+    await slowSecondRequested.promise;
+
+    await expect(page.getByText(purgedExcerpt)).toHaveCount(0);
+    await expect(page.getByText(slowExcerpt)).toBeVisible();
+    await expect(page.getByText(purgedSha.slice(0, 12))).toBeVisible();
+
+    slowSecondGate.resolve();
+    await expect(page.getByText(purgedExcerpt)).toHaveCount(0);
+    await expect(page.getByText(slowExcerpt)).toBeVisible();
+  });
+
+  test('publishes a source_purged metadata status immediately while a slow sibling excerpt stays pending', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-independent-status-purge';
+    const purgedId = 'ev-upload-status-purged';
+    const slowId = 'ev-upload-slow-status-purge';
+    const purgedSha = 'a'.repeat(64);
+    const slowSha = 'b'.repeat(64);
+    const purgedExcerpt = 'Upload excerpt marked source_purged at 30s while sibling hangs.';
+    const slowExcerpt = 'Slow sibling upload still pending after source_purged metadata.';
+    const slowSecondRequested = createDeferred();
+    const slowSecondGate = createDeferred();
+
+    const tracker = await installDualUploadRevalidationRoutes(page, {
+      runId,
+      objective: 'Verify source_purged metadata publishes immediately without waiting on slow sibling.',
+      uploads: [
+        {
+          evidenceId: purgedId,
+          contentSha256: purgedSha,
+          sourceUri: 'urn:cerebro:upload:status-purged',
+          locator: 'char:0-63',
+          getSourceStatus: (count) => (count >= 2 ? 'source_purged' : 'available'),
+          getExcerpt: () => purgedExcerpt,
+        },
+        {
+          evidenceId: slowId,
+          contentSha256: slowSha,
+          sourceUri: 'urn:cerebro:upload:slow-status-purge',
+          locator: 'char:0-63',
+          getExcerpt: async (count) => {
+            if (count === 2) {
+              slowSecondRequested.resolve();
+              await slowSecondGate.promise;
+            }
+            return slowExcerpt;
+          },
+        },
+      ],
+    });
+
+    await page.clock.install();
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(purgedExcerpt)).toBeVisible();
+    await expect(page.getByText(slowExcerpt)).toBeVisible();
+
+    await page.clock.runFor(30_000);
+    await slowSecondRequested.promise;
+
+    await expect(page.getByText(purgedExcerpt)).toHaveCount(0);
+    await expect(page.getByText(slowExcerpt)).toBeVisible();
+    expect(tracker.getCounts().excerpts[purgedId]).toBe(1);
+
+    slowSecondGate.resolve();
+    await expect(page.getByText(purgedExcerpt)).toHaveCount(0);
+    await expect(page.getByText(slowExcerpt)).toBeVisible();
   });
 
 });

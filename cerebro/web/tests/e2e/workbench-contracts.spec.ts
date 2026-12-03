@@ -9,6 +9,7 @@ import {
   adaptRun,
   adaptRunCollection,
   adaptTask,
+  applyUploadEvidenceUpdate,
   evidenceRefetchInterval,
   expireStaleUploadEvidence,
   nextUploadEvidenceDeadline,
@@ -345,6 +346,136 @@ test.describe('workbench transport contracts', () => {
     expect(nextUploadEvidenceDeadline(epochZeroBatch, 0)).toBe(
       UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
     );
+    expect(nextUploadEvidenceDeadline(epochZeroBatch)).toBe(
+      UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
+    );
+  });
+
+  test('applies independent per-upload renewals and confirmed purges without altering pending siblings', () => {
+    const base = adaptEvidenceCollection({
+      items: [
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-a',
+          source_type: 'uploaded_document',
+          excerpt: 'Initial A excerpt',
+        },
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-b',
+          source_type: 'uploaded_document',
+          excerpt: 'Initial B excerpt',
+        },
+      ],
+    });
+    const initial = {
+      ...base,
+      uploadExcerptReceivedAt: {
+        'ev-upload-a': 1_000,
+        'ev-upload-b': 1_000,
+      },
+    };
+
+    const renewedEvidence = adaptEvidence({
+      ...availableEvidenceFixture,
+      evidence_id: 'ev-upload-a',
+      source_type: 'uploaded_document',
+      excerpt: 'Renewed A excerpt',
+    }).value;
+    if (renewedEvidence === null) throw new Error('Expected valid renewed upload evidence');
+    const afterRenew = applyUploadEvidenceUpdate(
+      initial,
+      { evidence: renewedEvidence, receivedAt: 31_000, retryable: false },
+      31_000,
+    );
+    expect(afterRenew.items[0]?.excerpt).toBe('Renewed A excerpt');
+    expect(afterRenew.items[1]?.excerpt).toBe('Initial B excerpt');
+    expect(afterRenew.uploadExcerptReceivedAt).toEqual({
+      'ev-upload-a': 31_000,
+      'ev-upload-b': 1_000,
+    });
+    expect(nextUploadEvidenceDeadline(afterRenew)).toBe(
+      1_000 + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
+    );
+
+    const staleOutOfOrder = applyUploadEvidenceUpdate(
+      afterRenew,
+      {
+        evidence: { ...renewedEvidence, excerpt: 'Older A excerpt' },
+        receivedAt: 15_000,
+        retryable: false,
+      },
+      32_000,
+    );
+    expect(staleOutOfOrder).toBe(afterRenew);
+
+    const afterSiblingExpires = expireStaleUploadEvidence(
+      afterRenew,
+      1_000 + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
+    );
+    expect(afterSiblingExpires.items[0]).toMatchObject({
+      id: 'ev-upload-a',
+      availability: 'available',
+      excerpt: 'Renewed A excerpt',
+    });
+    expect(afterSiblingExpires.items[1]).toMatchObject({
+      id: 'ev-upload-b',
+      availability: 'unavailable',
+      excerpt: null,
+    });
+    expect(nextUploadEvidenceDeadline(afterSiblingExpires)).toBe(
+      31_000 + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
+    );
+
+    const purgedEvidence = adaptEvidence({
+      ...unavailableEvidenceFixture,
+      evidence_id: 'ev-upload-a',
+      source_type: 'uploaded_document',
+      source_status: 'source_purged',
+      excerpt: null,
+    }).value;
+    if (purgedEvidence === null) throw new Error('Expected valid purged upload evidence');
+    const afterConfirmedPurge = applyUploadEvidenceUpdate(
+      initial,
+      { evidence: purgedEvidence, receivedAt: null, retryable: false },
+      31_000,
+    );
+    expect(afterConfirmedPurge.hasRetryableExcerptErrors).toBeUndefined();
+    expect(afterConfirmedPurge.items[0]).toMatchObject({
+      id: 'ev-upload-a',
+      availability: 'unavailable',
+      excerpt: null,
+    });
+    expect(afterConfirmedPurge.items[1]).toMatchObject({
+      id: 'ev-upload-b',
+      availability: 'available',
+      excerpt: 'Initial B excerpt',
+    });
+    expect(afterConfirmedPurge.uploadExcerptReceivedAt).toEqual({
+      'ev-upload-b': 1_000,
+    });
+
+    const afterTransientFailure = applyUploadEvidenceUpdate(
+      initial,
+      { evidence: purgedEvidence, receivedAt: null, retryable: true },
+      31_000,
+    );
+    expect(afterTransientFailure.hasRetryableExcerptErrors).toBe(true);
+    expect(afterTransientFailure.uploadExcerptReceivedAt).toEqual({
+      'ev-upload-b': 1_000,
+    });
+
+    const alreadyExpiredUpdate = applyUploadEvidenceUpdate(
+      initial,
+      { evidence: renewedEvidence, receivedAt: 1_000, retryable: false },
+      1_000 + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
+    );
+    expect(alreadyExpiredUpdate.items[0]).toMatchObject({
+      id: 'ev-upload-a',
+      availability: 'unavailable',
+      excerpt: null,
+    });
+    expect(alreadyExpiredUpdate.hasRetryableExcerptErrors).toBe(true);
   });
 
   test('adapts evaluation explanation from explanation, rationale, or default text', () => {
