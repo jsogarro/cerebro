@@ -1002,7 +1002,8 @@ class TestCitationAgentCrossrefVerification:
         res = await integration.resolve_doi(doi)
         assert res["resolved"] is True
         assert res["evidence_id"] == "evidence-redacted-1"
-        assert captured_uris == ["https://doi.org/10.1234/[REDACTED]"]
+        assert captured_uris == ["https://doi.org/10.1234/%5BREDACTED%5D"]
+        assert secret not in captured_uris[0]
 
     @pytest.mark.asyncio
     async def test_execute_propagates_task_identity_and_denies_scoped_task_without_grant(
@@ -1635,3 +1636,340 @@ class TestCitationAgentCrossrefVerification:
         assert len(cache_store) == 2
         assert format_spy.await_count == 2
         assert len(routing_calls) == 2
+
+    @pytest.mark.asyncio
+    async def test_bound_none_worker_scope_cannot_be_caller_selected_across_two_scopes(
+        self,
+    ) -> None:
+        """Astra #1: bound worker_scope=None rejects caller-supplied worker scopes and preserves None replay namespace."""
+        calls: list[httpx.Request] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            calls.append(req)
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "DOI": "10.1234/ws-none",
+                        "title": ["Unscoped Bound Paper"],
+                    }
+                },
+            )
+
+        bound_none = ToolCallIdentity(
+            run_id="run-ws-none",
+            task_id="task-ws-none",
+            attempt_id="attempt-ws-none",
+            organization_id="org-ws-none",
+            worker_scope=None,
+        )
+        for worker_scope in ("plan-1:worker-a", "plan-1:worker-b"):
+            with pytest.raises(ValueError, match="conflicts with bound"):
+                bound_none.reconcile(worker_scope=worker_scope)
+        assert bound_none.reconcile(worker_scope=None).worker_scope is None
+        assert bound_none.reconcile(worker_scope="").worker_scope is None
+
+        audit_store = InMemoryToolAuditStore()
+        grants = _issued_grants(
+            tools=(TOOL_FORMAT_CITATIONS, TOOL_RESOLVE_DOI),
+            hosts=(CROSSREF_HOST,),
+            run_id="run-ws-none",
+            task_id="task-ws-none",
+        )
+        integration = MCPIntegration(
+            mcp_client=ResearchToolSet(citation=_crossref_citation_tool(handler)),
+            enable_fallback=False,
+            identity=bound_none,
+            grants=grants,
+            audit_store=audit_store,
+        )
+        integration.boundary.invoke = AsyncMock(  # type: ignore[method-assign]
+            wraps=integration.boundary.invoke
+        )
+
+        # Direct per-call identity overrides with two distinct worker scopes must fail before boundary.
+        for worker_scope in ("plan-1:worker-a", "plan-1:worker-b"):
+            with pytest.raises(ValueError, match="conflicts with bound"):
+                await integration.resolve_doi(
+                    "10.1234/ws-none",
+                    identity=ToolCallIdentity(
+                        "run-ws-none",
+                        "task-ws-none",
+                        "attempt-ws-none",
+                        "org-ws-none",
+                        worker_scope=worker_scope,
+                    ),
+                )
+
+        # AgentTask contexts supplying either worker_scope must fail before boundary.
+        agent = CitationAgent(config={"mcp_integration": integration})
+        for worker_scope in ("plan-1:worker-a", "plan-1:worker-b"):
+            res = await agent.execute(
+                AgentTask(
+                    id="task-ws-none",
+                    agent_type="citation",
+                    input_data={
+                        "sources": [
+                            {
+                                "title": "Unscoped Bound Paper",
+                                "authors": ["Ada"],
+                                "year": 2024,
+                                "doi": "10.1234/ws-none",
+                            }
+                        ],
+                        "style": "APA",
+                    },
+                    context={"worker_scope": worker_scope},
+                )
+            )
+            assert res.status == "failed"
+            assert res.output.get("error_type") == "ValueError"
+        assert calls == []
+        assert audit_store.invocations == []
+
+        # Omitting worker_scope preserves bound None and replays in one shared namespace.
+        first = await integration.resolve_doi("10.1234/ws-none")
+        second = await integration.resolve_doi("10.1234/ws-none")
+        assert first["resolved"] is True
+        assert second["resolved"] is True
+        assert len(calls) == 1
+        assert len({inv.tool_invocation_id for inv in audit_store.invocations}) == 1
+        assert integration.boundary.invoke.await_count == 2
+        for call in integration.boundary.invoke.await_args_list:
+            assert call.kwargs["worker_scope"] is None
+
+    @pytest.mark.asyncio
+    async def test_offline_citation_cache_respects_revision_feedback_and_delegation_brief(
+        self,
+    ) -> None:
+        """Astra #3: offline result cache varies with revision_feedback and delegation_brief."""
+        from src.agents.delegation_contract import (
+            DELEGATION_BRIEF_CONTEXT_KEY,
+            DelegationContract,
+        )
+        from src.agents.llm_worker_base import REVISION_FEEDBACK_CONTEXT_KEY
+
+        cache_store: dict[str, str] = {}
+
+        class _InMemoryCache:
+            async def get(self, key: str) -> str | None:
+                return cache_store.get(key)
+
+            async def setex(self, key: str, _ttl: int, value: str) -> None:
+                cache_store[key] = value
+
+        shared_input = {
+            "sources": [
+                {
+                    "title": "Prompt-Sensitive Citation Paper",
+                    "authors": ["Ada Lovelace"],
+                    "year": 2024,
+                }
+            ],
+            "style": "APA",
+        }
+        brief_a = DelegationContract(
+            objective="Format citations strictly in APA 7th edition.",
+            output_format="JSON",
+            tool_guidance="No tools available.",
+            task_boundaries="Format only supplied sources.",
+        )
+        brief_b = DelegationContract(
+            objective="Format citations with full author first names.",
+            output_format="JSON",
+            tool_guidance="No tools available.",
+            task_boundaries="Format only supplied sources.",
+        )
+
+        def _make_task(extra_ctx: dict[str, Any]) -> AgentTask:
+            return AgentTask(
+                id="cite-prompt-ctx-1",
+                agent_type="citation",
+                input_data=shared_input,
+                context={"task_id": "ctx-task-1", **extra_ctx},
+            )
+
+        task_base = _make_task({})
+        task_fb_1 = _make_task(
+            {REVISION_FEEDBACK_CONTEXT_KEY: "\nFix journal italics."}
+        )
+        task_fb_2 = _make_task(
+            {REVISION_FEEDBACK_CONTEXT_KEY: "\nInclude publisher city."}
+        )
+        task_brief_a = _make_task({DELEGATION_BRIEF_CONTEXT_KEY: brief_a})
+        task_brief_b = _make_task({DELEGATION_BRIEF_CONTEXT_KEY: brief_b})
+        task_both = _make_task(
+            {
+                REVISION_FEEDBACK_CONTEXT_KEY: "\nFix journal italics.",
+                DELEGATION_BRIEF_CONTEXT_KEY: brief_a,
+            }
+        )
+
+        agent = CitationAgent(cache_client=_InMemoryCache())
+        routing_calls = _stub_structured_citation_routing(agent)
+
+        keys = [
+            agent._generate_cache_key(t)
+            for t in (
+                task_base,
+                task_fb_1,
+                task_fb_2,
+                task_brief_a,
+                task_brief_b,
+                task_both,
+            )
+        ]
+        assert len(set(keys)) == len(keys)
+
+        await agent.execute(task_base)
+        await agent.execute(task_fb_1)
+        await agent.execute(task_fb_2)
+        await agent.execute(task_brief_a)
+        await agent.execute(task_brief_b)
+        assert len(routing_calls) == 5
+        assert len(cache_store) == 5
+
+        # Identical repeat hits cache without re-running model routing.
+        await agent.execute(task_brief_b)
+        assert len(routing_calls) == 5
+
+    @pytest.mark.asyncio
+    async def test_doi_evidence_uri_percent_encodes_hash_and_query_delimiters(
+        self,
+    ) -> None:
+        """Astra #4 / Sol #2: Crossref evidence URI encodes stored redacted DOI path for # and ?."""
+        from urllib.parse import unquote, urlsplit
+
+        def handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"message": {"DOI": "10.1234/encoded", "title": ["Encoded"]}},
+            )
+
+        captured_uris: list[str] = []
+
+        class _CapturingRecorder:
+            async def record_api_response(
+                self, invocation: Any, organization_id: Any, *, source_uri: str
+            ) -> str:
+                captured_uris.append(source_uri)
+                return f"evidence-encoded-{len(captured_uris)}"
+
+        integration = MCPIntegration(
+            mcp_client=ResearchToolSet(citation=_crossref_citation_tool(handler)),
+            enable_fallback=False,
+            identity=ToolCallIdentity("run-enc", "task-enc", "attempt-enc", None),
+            source_recorder=_CapturingRecorder(),
+        )
+        hash_doi = "10.1234/paper#section-1"
+        query_doi = "10.1234/paper?version=2"
+
+        res_hash = await integration.resolve_doi(hash_doi)
+        res_query = await integration.resolve_doi(query_doi)
+        assert res_hash["resolved"] is True
+        assert res_query["resolved"] is True
+        assert captured_uris == [
+            "https://doi.org/10.1234/paper%23section-1",
+            "https://doi.org/10.1234/paper%3Fversion%3D2",
+        ]
+        for uri, expected_doi in zip(captured_uris, (hash_doi, query_doi), strict=True):
+            parts = urlsplit(uri)
+            assert parts.query == ""
+            assert parts.fragment == ""
+            assert unquote(parts.path.lstrip("/")) == expected_doi
+            assert parts.path != "/10.1234/paper"
+
+    @pytest.mark.asyncio
+    async def test_doi_cache_and_comparison_distinguish_trailing_slash(self) -> None:
+        """Sol #1: per-task DOI cache and Crossref DOI comparison preserve trailing slash in suffix."""
+        requested_paths: list[str] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            requested_paths.append(req.url.path)
+            if req.url.path == "/works/10.1234/paper":
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "DOI": "10.1234/PAPER",
+                            "title": ["Exact Paper"],
+                        }
+                    },
+                )
+            if req.url.path == "/works/10.1234/paper/":
+                return httpx.Response(404)
+            if req.url.path == "/works/10.1234/slash-mismatch/":
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "DOI": "10.1234/slash-mismatch",
+                            "title": ["Slash Mismatch Paper"],
+                        }
+                    },
+                )
+            if req.url.path == "/works/10.1234/valid-slash/":
+                return httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "DOI": "10.1234/VALID-SLASH/",
+                            "title": ["Valid Slash Paper"],
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        agent = CitationAgent(config={"mcp_integration": _integration(handler)})
+        sources = [
+            {
+                "title": "Exact Paper",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/paper",
+            },
+            {
+                "title": "Exact Paper",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/paper/",
+            },
+            {
+                "title": "Exact Paper",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/PAPER",
+            },
+            {
+                "title": "Slash Mismatch Paper",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/slash-mismatch/",
+            },
+            {
+                "title": "Valid Slash Paper",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/valid-slash/",
+            },
+        ]
+
+        res = await agent._verify_sources_with_mcp(sources)
+        details = res["verification_details"]
+
+        assert requested_paths == [
+            "/works/10.1234/paper",
+            "/works/10.1234/paper/",
+            "/works/10.1234/slash-mismatch/",
+            "/works/10.1234/valid-slash/",
+        ]
+        assert details[0]["doi_status"] == "resolved"
+        assert details[0]["verified"] is True
+        assert details[1]["doi_status"] == "doi_not_found"
+        assert details[1]["verified"] is False
+        assert details[2]["doi_status"] == "resolved"
+        assert details[2]["verified"] is True
+        assert details[3]["doi_status"] == "doi_mismatch"
+        assert details[3]["verified"] is False
+        assert details[4]["doi_status"] == "resolved"
+        assert details[4]["verified"] is True

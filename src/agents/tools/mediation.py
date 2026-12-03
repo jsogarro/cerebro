@@ -237,6 +237,8 @@ class ToolCallIdentity:
             and getattr(self, name) != ""
             and value != getattr(self, name)
         ]
+        if self.bound and worker_scope and not self.worker_scope:
+            conflicts.append(f"worker_scope={worker_scope!r} != {self.worker_scope!r}")
         if conflicts:
             raise ValueError(
                 f"Identity conflicts with bound scope: {', '.join(conflicts)}"
@@ -247,7 +249,9 @@ class ToolCallIdentity:
             attempt_id=self.attempt_id or (attempt_id or ""),
             organization_id=organization_id or self.organization_id,
             bound=self.bound,
-            worker_scope=worker_scope or self.worker_scope,
+            worker_scope=(
+                self.worker_scope if self.bound else (worker_scope or self.worker_scope)
+            ),
         )
 
     @classmethod

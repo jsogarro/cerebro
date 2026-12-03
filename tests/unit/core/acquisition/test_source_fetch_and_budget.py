@@ -530,7 +530,28 @@ class TestLiteratureWorkerFullTextFetch:
 
     @pytest.mark.asyncio
     async def test_committed_ids_survive_failed_analysis(self, tmp_path: Path) -> None:
-        """Test 13b: when analysis fails after fetching, failed result keeps acquired full_text entries."""
+        """Test 13b / Sol #4: when analysis fails after fetching, failed result keeps acquired full_text entries whose IDs resolve to committed evidence rows."""
+        import uuid
+
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.agents.tools.mediation import build_tool_boundary
+        from src.core.acquisition.resolution import resolve
+        from src.core.acquisition.search_evidence import SearchEvidenceRecorder
+        from src.core.acquisition.sources import SourceType
+        from src.models.db.artifact import AgentArtifact
+        from src.models.db.base import Base
+        from src.models.db.evidence import AgentEvidence
+        from src.repositories.capability_repository import CapabilityRepository
+        from src.repositories.evidence_repository import EvidenceRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
+
         pdf_bytes = _make_pdf(["Committed full text"])
 
         async def stub_fetcher(
@@ -542,27 +563,122 @@ class TestLiteratureWorkerFullTextFetch:
                 final_uri=req.source_uri,
             )
 
-        sources = [_make_source(1, url="https://arxiv.org/abs/2401.00011")]
-        integration = MCPIntegration(
-            mcp_client=_fake_search_client(sources),
-            enable_fallback=False,
-            snapshot_store=FilesystemSnapshotStore(root=tmp_path / "snaps"),
-            source_fetcher=stub_fetcher,
-            source_recorder=_StubSourceRecorder(),
+        org_id = uuid.UUID("00000000-0000-0000-0000-00000000013b")
+        run_id = "run-lit-fail-analysis"
+        task_id = "lit-fail-analysis"
+        attempt_id = "attempt-lit-fail-analysis"
+        grants = _issued_research_grants(run_id=run_id, task_id=task_id)
+
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'failed_analysis.db'}"
         )
-        agent = _make_lit_agent(integration, fail_analysis=True)
-        result = await agent.execute(
-            AgentTask(
-                id="lit-fail-analysis",
-                agent_type="literature_review",
-                input_data={"query": "quantum optimization"},
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
             )
-        )
-        assert result.status == "failed"
-        assert result.output["error_code"] == "ANALYSIS_FAILED"
-        assert len(result.output["full_text"]) == 1
-        assert result.output["full_text"][0]["status"] == "acquired"
-        assert result.output["full_text"][0]["evidence_id"] == "evidence-ft-1"
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=run_id,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                )
+                cap_repo = CapabilityRepository(session)
+                for grant in grants:
+                    await cap_repo.create_grant(grant, organization_id=org_id)
+                await session.commit()
+
+            store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+            audit_store = SessionToolAuditStore(session_factory)
+            recorder = SearchEvidenceRecorder(
+                session_factory=session_factory, store=store
+            )
+            sources = [_make_source(1, url="https://arxiv.org/abs/2401.00011")]
+            integration = MCPIntegration(
+                mcp_client=_fake_search_client(sources),
+                enable_fallback=False,
+                identity=ToolCallIdentity(
+                    run_id=run_id,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    organization_id=str(org_id),
+                ),
+                boundary=build_tool_boundary(audit_store=audit_store),
+                grants=grants,
+                evidence_recorder=recorder,
+                source_recorder=recorder,
+                snapshot_store=store,
+                source_fetcher=stub_fetcher,
+            )
+            agent = _make_lit_agent(integration, fail_analysis=True)
+            result = await agent.execute(
+                AgentTask(
+                    id=task_id,
+                    agent_type="literature_review",
+                    input_data={"query": "quantum optimization"},
+                )
+            )
+            assert result.status == "failed"
+            assert result.output["error_code"] == "ANALYSIS_FAILED"
+            assert len(result.output["full_text"]) == 1
+            ft_entry = result.output["full_text"][0]
+            assert ft_entry["status"] == "acquired"
+            evidence_id = ft_entry["evidence_id"]
+            search_evidence_id = ft_entry["search_evidence_id"]
+            assert isinstance(evidence_id, str) and evidence_id.startswith("evidence-")
+            assert isinstance(
+                search_evidence_id, str
+            ) and search_evidence_id.startswith("evidence-")
+
+            # Resolve both returned IDs against committed rows in a fresh session.
+            async with session_factory() as session:
+                ev_repo = EvidenceRepository(session)
+                committed_ft = await ev_repo.get_evidence(
+                    evidence_id, organization_id=str(org_id)
+                )
+                assert committed_ft is not None
+                assert committed_ft.evidence_id == evidence_id
+                assert committed_ft.run_id == run_id
+                assert committed_ft.task_id == task_id
+                assert committed_ft.source_type == SourceType.ACADEMIC_PAPER.value
+                assert committed_ft.producer_kind == "system"
+
+                committed_search = await ev_repo.get_evidence(
+                    search_evidence_id, organization_id=str(org_id)
+                )
+                assert committed_search is not None
+                assert committed_search.evidence_id == search_evidence_id
+
+                text_artifact = (
+                    await session.execute(
+                        select(AgentArtifact).where(
+                            AgentArtifact.artifact_id
+                            == committed_ft.snapshot_artifact_id
+                        )
+                    )
+                ).scalar_one()
+                assert text_artifact.kind == "extracted_text"
+                assert (
+                    text_artifact.metadata_["search_evidence_id"] == search_evidence_id
+                )
+                stored_bytes = store.get(text_artifact.storage_uri)
+                assert b"Committed full text" in resolve(
+                    committed_ft.locator, stored_bytes
+                )
+
+                ev_row = (
+                    await session.execute(
+                        select(AgentEvidence).where(
+                            AgentEvidence.evidence_id == evidence_id
+                        )
+                    )
+                ).scalar_one()
+                assert ev_row.evidence_id == evidence_id
+        finally:
+            await engine.dispose()
 
     @pytest.mark.asyncio
     async def test_eligibility_skips_non_arxiv_and_malformed_urls(
@@ -1869,3 +1985,194 @@ class TestLiteratureWorkerFullTextFetch:
                 ok_audit._organization_by_invocation[inv.tool_invocation_id]
                 == "org-lit-bound"
             )
+
+    @pytest.mark.asyncio
+    async def test_timed_out_fetch_bounds_slow_cleanup_without_dropping_terminal_audit_transition(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Astra #2: slow cleanup on a timed-out fetch is bounded and still finishes its durable CANCELLED audit write."""
+        import time
+
+        import src.agents.literature_review_agent as lit_module
+        from src.agents.tools.mediation import InMemoryToolAuditStore
+        from src.core.contracts.provenance import ToolInvocationStatus
+
+        monkeypatch.setattr(lit_module, "_FULL_TEXT_FETCH_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(
+            lit_module,
+            "_FULL_TEXT_FETCH_CLEANUP_TIMEOUT_SECONDS",
+            0.12,
+            raising=False,
+        )
+
+        never_set = asyncio.Event()
+        cleanup_started = asyncio.Event()
+        release_cleanup = asyncio.Event()
+        cancel_count = 0
+
+        class _SlowTerminalAuditStore(InMemoryToolAuditStore):
+            async def persist(
+                self,
+                *,
+                invocation: Any,
+                events: Any,
+                organization_id: str | None,
+                capability_decision: Any,
+            ) -> None:
+                nonlocal cancel_count
+                if (
+                    invocation.tool_name == TOOL_SOURCE_FETCH
+                    and invocation.status is ToolInvocationStatus.CANCELLED
+                ):
+                    cleanup_started.set()
+                    try:
+                        await release_cleanup.wait()
+                    except asyncio.CancelledError:
+                        cancel_count += 1
+                        raise
+                await super().persist(
+                    invocation=invocation,
+                    events=events,
+                    organization_id=organization_id,
+                    capability_decision=capability_decision,
+                )
+
+        async def hanging_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            await never_set.wait()
+            raise AssertionError("unreachable")
+
+        audit_store = _SlowTerminalAuditStore()
+        sources = [_make_source(1, url="https://arxiv.org/abs/2401.00901")]
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            audit_store=audit_store,
+            snapshot_store=FilesystemSnapshotStore(root=tmp_path / "snaps-slow-clean"),
+            source_fetcher=hanging_fetcher,
+        )
+
+        try:
+            t0 = time.monotonic()
+            result = await asyncio.wait_for(
+                _make_lit_agent(integration).execute(
+                    AgentTask(
+                        id="lit-slow-cleanup",
+                        agent_type="literature_review",
+                        input_data={"query": "quantum optimization"},
+                    )
+                ),
+                timeout=1.0,
+            )
+            elapsed = time.monotonic() - t0
+            assert result.status == "success"
+            assert result.output["full_text"][0]["status"] == "failed"
+            assert cleanup_started.is_set()
+            assert elapsed < 0.8
+            assert cancel_count == 0
+        finally:
+            release_cleanup.set()
+            pending_bg = list(
+                getattr(lit_module, "_BACKGROUND_FETCH_CLEANUP_TASKS", ())
+            )
+            if pending_bg:
+                await asyncio.gather(*pending_bg, return_exceptions=True)
+
+        assert cancel_count == 0
+        fetch_invs = [
+            inv for inv in audit_store.invocations if inv.tool_name == TOOL_SOURCE_FETCH
+        ]
+        assert fetch_invs
+        assert fetch_invs[-1].status is ToolInvocationStatus.CANCELLED
+        assert not getattr(lit_module, "_BACKGROUND_FETCH_CLEANUP_TASKS", set())
+
+    @pytest.mark.asyncio
+    async def test_caller_cancellation_during_timed_out_fetch_join_preserves_terminal_audit_write(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Sol #3: cancelling the caller while joining a timed-out fetch preserves the terminal CANCELLED audit transition."""
+        import src.agents.literature_review_agent as lit_module
+        from src.agents.tools.mediation import InMemoryToolAuditStore
+        from src.core.contracts.provenance import ToolInvocationStatus
+
+        monkeypatch.setattr(lit_module, "_FULL_TEXT_FETCH_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(
+            lit_module,
+            "_FULL_TEXT_FETCH_CLEANUP_TIMEOUT_SECONDS",
+            1.0,
+            raising=False,
+        )
+
+        terminal_write_started = asyncio.Event()
+        terminal_write_finished = asyncio.Event()
+
+        class _DelayedTerminalAuditStore(InMemoryToolAuditStore):
+            async def persist(
+                self,
+                *,
+                invocation: Any,
+                events: Any,
+                organization_id: str | None,
+                capability_decision: Any,
+            ) -> None:
+                if (
+                    invocation.tool_name == TOOL_SOURCE_FETCH
+                    and invocation.status is ToolInvocationStatus.CANCELLED
+                ):
+                    terminal_write_started.set()
+                    await asyncio.sleep(0.06)
+                    await super().persist(
+                        invocation=invocation,
+                        events=events,
+                        organization_id=organization_id,
+                        capability_decision=capability_decision,
+                    )
+                    terminal_write_finished.set()
+                    return
+                await super().persist(
+                    invocation=invocation,
+                    events=events,
+                    organization_id=organization_id,
+                    capability_decision=capability_decision,
+                )
+
+        never_set = asyncio.Event()
+
+        async def hanging_fetcher(
+            req: SourceFetchInput, _ctx: ToolCallContext
+        ) -> FetchedSource:
+            await never_set.wait()
+            raise AssertionError("unreachable")
+
+        audit_store = _DelayedTerminalAuditStore()
+        sources = [_make_source(1, url="https://arxiv.org/abs/2401.00902")]
+        integration = MCPIntegration(
+            mcp_client=_fake_search_client(sources),
+            enable_fallback=False,
+            audit_store=audit_store,
+            snapshot_store=FilesystemSnapshotStore(root=tmp_path / "snaps-cancel-join"),
+            source_fetcher=hanging_fetcher,
+        )
+
+        outer = asyncio.create_task(
+            _make_lit_agent(integration).execute(
+                AgentTask(
+                    id="lit-cancel-during-join",
+                    agent_type="literature_review",
+                    input_data={"query": "quantum optimization"},
+                )
+            )
+        )
+        await asyncio.wait_for(terminal_write_started.wait(), timeout=2.0)
+        outer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await outer
+
+        # Terminal CANCELLED audit transition must already be persisted when caller cancellation unwinds.
+        assert terminal_write_finished.is_set()
+        fetch_invs = [
+            inv for inv in audit_store.invocations if inv.tool_name == TOOL_SOURCE_FETCH
+        ]
+        assert fetch_invs
+        assert fetch_invs[-1].status is ToolInvocationStatus.CANCELLED

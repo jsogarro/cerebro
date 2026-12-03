@@ -10,6 +10,7 @@ import contextvars
 import hashlib
 import re
 from collections import defaultdict
+from contextlib import suppress
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -53,6 +54,18 @@ _CURRENT_CALL_IDENTITY: contextvars.ContextVar[ToolCallIdentity | None] = (
 DEFAULT_CONTEXT_WINDOW_TOKENS: Final[int] = 100_000
 DEFAULT_OUTPUT_TOKEN_RESERVE: Final[int] = MIN_WORKER_CALL_TOKENS
 _FULL_TEXT_FETCH_TIMEOUT_SECONDS: Final[float] = 30.0
+_FULL_TEXT_FETCH_CLEANUP_TIMEOUT_SECONDS: Final[float] = 2.0
+_BACKGROUND_FETCH_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _release_background_fetch_task(task: asyncio.Task[Any]) -> None:
+    """Drop reference and consume any late exception once a quarantined fetch settles."""
+    _BACKGROUND_FETCH_CLEANUP_TASKS.discard(task)
+    if not task.cancelled():
+        with suppress(BaseException):
+            task.exception()
+
+
 _ARXIV_ELIGIBLE_HOSTS: Final[frozenset[str]] = frozenset(
     {"arxiv.org", "export.arxiv.org"}
 )
@@ -1017,9 +1030,53 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
     ) -> None:
         if not tasks:
             return
+        pending: set[asyncio.Task[dict[str, Any]]] = set()
         for t in tasks:
-            t.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+            if not t.done():
+                t.cancel()
+                pending.add(t)
+            elif not t.cancelled():
+                with suppress(BaseException):
+                    t.exception()
+        if not pending:
+            return
+
+        loop = asyncio.get_running_loop()
+        cleanup_deadline = loop.time() + _FULL_TEXT_FETCH_CLEANUP_TIMEOUT_SECONDS
+        caught_cancel: asyncio.CancelledError | None = None
+        while pending:
+            time_left = cleanup_deadline - loop.time()
+            if time_left <= 0:
+                break
+            try:
+                done, pending = await asyncio.wait(pending, timeout=time_left)
+            except asyncio.CancelledError as exc:
+                caught_cancel = exc
+                continue
+            for t in done:
+                if not t.cancelled():
+                    with suppress(BaseException):
+                        t.exception()
+            if not done:
+                break
+
+        if pending:
+            logger.warning(
+                "full_text_fetch_cleanup_timed_out",
+                pending_count=len(pending),
+                cleanup_timeout_seconds=_FULL_TEXT_FETCH_CLEANUP_TIMEOUT_SECONDS,
+            )
+            for t in pending:
+                if t.done():
+                    if not t.cancelled():
+                        with suppress(BaseException):
+                            t.exception()
+                    continue
+                _BACKGROUND_FETCH_CLEANUP_TASKS.add(t)
+                t.add_done_callback(_release_background_fetch_task)
+
+        if caught_cancel is not None:
+            raise caught_cancel
 
     @staticmethod
     def _first_fatal_fetch_error(

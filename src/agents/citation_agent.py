@@ -8,18 +8,25 @@ import asyncio
 import contextvars
 import dataclasses
 import hashlib
+import re
 from datetime import UTC, datetime
 from typing import Any, Final
 
 import orjson
 from structlog import get_logger
 
+from src.agents.delegation_contract import (
+    DELEGATION_BRIEF_CONTEXT_KEY,
+    DelegationContract,
+)
 from src.agents.integrations.mcp_integration import MCPIntegration
-from src.agents.llm_worker_base import LLMWorkerAgentBase
+from src.agents.llm_worker_base import (
+    REVISION_FEEDBACK_CONTEXT_KEY,
+    LLMWorkerAgentBase,
+)
 from src.agents.models import AgentResult, AgentTask
 from src.agents.tools.mediation import ToolCallIdentity
 from src.core.acquisition.doi import is_valid_doi, titles_match
-from src.core.acquisition.search_result import canonical_doi
 from src.core.budget import BudgetExceededError
 from src.core.constants import LONG_TERM_CACHE_TTL
 
@@ -58,6 +65,20 @@ _UNRESOLVED_DOI_STATUSES: Final[dict[str, str]] = {
     "invalid_doi_format": "doi_malformed",
 }
 
+_DOI_URI_PREFIX: Final[re.Pattern[str]] = re.compile(
+    r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE
+)
+
+
+def _doi_lookup_key(value: object) -> str | None:
+    """Normalize a validated DOI for per-task caching and equality without stripping trailing slashes."""
+    if not isinstance(value, str):
+        return None
+    cleaned = _DOI_URI_PREFIX.sub("", value.strip()).strip()
+    if not is_valid_doi(cleaned):
+        return None
+    return cleaned.lower()
+
 
 def _evaluate_crossref_lookup(
     source: dict[str, Any], canon: str, lookup: dict[str, Any]
@@ -76,10 +97,7 @@ def _evaluate_crossref_lookup(
     if not isinstance(record, dict):
         return "doi_lookup_failed", evidence_id
 
-    crossref_doi_raw = record.get("crossref_doi")
-    crossref_canon = (
-        canonical_doi(crossref_doi_raw) if isinstance(crossref_doi_raw, str) else None
-    )
+    crossref_canon = _doi_lookup_key(record.get("crossref_doi"))
     if crossref_canon is None or crossref_canon != canon:
         return "doi_mismatch", evidence_id
 
@@ -283,13 +301,28 @@ class CitationAgent(LLMWorkerAgentBase):
         resolved = (
             identity if identity is not None else self._resolve_call_identity(task)
         )
+        context = task.context or {}
+        raw_feedback = context.get(REVISION_FEEDBACK_CONTEXT_KEY)
+        revision_feedback = (
+            raw_feedback
+            if isinstance(raw_feedback, str) and raw_feedback.strip()
+            else None
+        )
+        raw_brief = context.get(DELEGATION_BRIEF_CONTEXT_KEY)
+        delegation_brief = (
+            raw_brief.render()
+            if isinstance(raw_brief, DelegationContract) and not raw_brief.validate()
+            else None
+        )
         payload = {
-            "v": 3,
+            "v": 4,
             "agent_type": self.get_agent_type(),
             "agent_task_id": task.id,
             "style": task.input_data.get("style", "APA"),
             "export_formats": task.input_data.get("export_formats", ["text"]),
             "sources": task.input_data.get("sources", []),
+            "revision_feedback": revision_feedback,
+            "delegation_brief": delegation_brief,
             "organization_id": resolved.organization_id,
             "run_id": resolved.run_id,
             "task_id": resolved.task_id,
@@ -634,9 +667,7 @@ Return formatted citations as structured JSON."""
         if not self.mcp_integration:
             return "doi_lookup_unavailable", None
 
-        canon = canonical_doi(raw_doi)
-        if canon is None:
-            return "doi_malformed", None
+        canon = raw_doi.lower()
 
         lookup = await self._lookup_doi_cached(
             raw_doi, canon, lookup_state, identity=identity
