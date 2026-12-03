@@ -785,7 +785,7 @@ test.describe('workbench transport contracts', () => {
     expect(afterLateWallSleep.uploadExcerptWallReceivedAt).toBeUndefined();
   });
 
-  test('expires pre-rollback receipts immediately on backward wall-clock jump while preserving post-rollback per-upload sleep deadlines', () => {
+  test('expires pre-rollback receipts immediately on backward wall-clock jump and fails closed on paused-monotonic sleep while preserving post-rollback awake deadlines', () => {
     const base = adaptEvidenceCollection({
       items: [
         {
@@ -841,7 +841,7 @@ test.describe('workbench transport contracts', () => {
       excerpt: null,
     });
 
-    // Fresh receipts recorded after the rollback preserve independent per-upload sleep deadlines.
+    // Fresh receipts recorded after the rollback preserve independent per-upload awake deadlines.
     const postLate = advanceUploadClock(afterRollback, { monotonicMs: 82_000, wallMs: 781_000 });
     const postBatch = {
       ...base,
@@ -855,16 +855,16 @@ test.describe('workbench transport contracts', () => {
       },
     };
 
-    // Laptop sleeps 25s (monotonic paused, wall advances +25_000 from post-rollback base):
-    // early upload reaches 65s >= 60s and expires; late upload has 25s elapsed and stays live.
-    const afterFirstSleep = advanceUploadClock(postLate, {
-      monotonicMs: 82_000,
-      wallMs: 806_000,
+    // +20s awake (monotonic and wall advance together): early reaches 60s and expires;
+    // late has 20s elapsed and stays live with 40s remaining.
+    const afterTwentyAwake = advanceUploadClock(postLate, {
+      monotonicMs: 102_000,
+      wallMs: 801_000,
     });
-    expect(afterFirstSleep.elapsedMs).toBe(postLate.elapsedMs + 25_000);
+    expect(afterTwentyAwake.elapsedMs).toBe(postLate.elapsedMs + 20_000);
     const expiredEarly = expireStaleUploadEvidence(postBatch, {
-      monotonicMs: afterFirstSleep.elapsedMs,
-      wallMs: afterFirstSleep.lastWallMs,
+      monotonicMs: afterTwentyAwake.elapsedMs,
+      wallMs: afterTwentyAwake.lastWallMs,
     });
     expect(expiredEarly.items[0]).toMatchObject({
       id: 'ev-upload-early',
@@ -878,19 +878,23 @@ test.describe('workbench transport contracts', () => {
     });
     expect(
       nextUploadEvidenceRemainingMs(expiredEarly, {
-        monotonicMs: afterFirstSleep.elapsedMs,
-        wallMs: afterFirstSleep.lastWallMs,
+        monotonicMs: afterTwentyAwake.elapsedMs,
+        wallMs: afterTwentyAwake.lastWallMs,
       }),
-    ).toBe(35_000);
+    ).toBe(40_000);
 
-    // Another 35s sleep pushes late upload to 60s >= 60s.
-    const afterSecondSleep = advanceUploadClock(afterFirstSleep, {
-      monotonicMs: 82_000,
-      wallMs: 841_000,
+    // Paused-monotonic sleep (+25s wall, 0ms mono) fails closed on remaining pre-suspend receipt
+    // because a concurrent wall rollback could mask a >60s suspend.
+    const afterSuspendWake = advanceUploadClock(afterTwentyAwake, {
+      monotonicMs: 102_000,
+      wallMs: 826_000,
     });
+    expect(afterSuspendWake.elapsedMs).toBe(
+      afterTwentyAwake.elapsedMs + UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
+    );
     const expiredLate = expireStaleUploadEvidence(expiredEarly, {
-      monotonicMs: afterSecondSleep.elapsedMs,
-      wallMs: afterSecondSleep.lastWallMs,
+      monotonicMs: afterSuspendWake.elapsedMs,
+      wallMs: afterSuspendWake.lastWallMs,
     });
     expect(expiredLate.items[1]).toMatchObject({
       id: 'ev-upload-late',
@@ -898,14 +902,14 @@ test.describe('workbench transport contracts', () => {
       excerpt: null,
     });
 
-    // Normal monotonic expiry for a receipt captured after rollback still fires at 60s.
-    const monoPostT0 = advanceUploadClock(afterRollback, {
-      monotonicMs: 42_000,
-      wallMs: 741_000,
+    // Normal monotonic expiry for a receipt captured after wake still fires at 60s.
+    const monoPostT0 = advanceUploadClock(afterSuspendWake, {
+      monotonicMs: 102_000,
+      wallMs: 826_000,
     });
     const monoPostT60 = advanceUploadClock(monoPostT0, {
-      monotonicMs: 102_000,
-      wallMs: 801_000,
+      monotonicMs: 162_000,
+      wallMs: 886_000,
     });
     expect(monoPostT60.elapsedMs - monoPostT0.elapsedMs).toBe(60_000);
   });
@@ -984,6 +988,96 @@ test.describe('workbench transport contracts', () => {
         wallMs: tenSecondsLater.lastWallMs,
       }),
     ).toBe(50_000);
+  });
+
+  test('fails closed on wake when 65s sleep plus 30s rollback yields positive net wall delta and paused monotonic clock', () => {
+    const base = adaptEvidenceCollection({
+      items: [
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-positive-net-rollback-sleep',
+          source_type: 'uploaded_document',
+          excerpt: 'Upload excerpt predating sleep with concurrent 30s rollback',
+        },
+      ],
+    });
+
+    const t0 = advanceUploadClock(null, { monotonicMs: 1_000, wallMs: 1_000_000 });
+    const t5 = advanceUploadClock(t0, { monotonicMs: 6_000, wallMs: 1_005_000 });
+    const batch = {
+      ...base,
+      uploadExcerptReceivedAt: { 'ev-upload-positive-net-rollback-sleep': t0.elapsedMs },
+      uploadExcerptWallReceivedAt: { 'ev-upload-positive-net-rollback-sleep': t0.lastWallMs },
+    };
+
+    // Small awake jitter within tolerance must not spuriously expire.
+    const t6Jitter = advanceUploadClock(t5, { monotonicMs: 7_000, wallMs: 1_006_150 });
+    expect(
+      expireStaleUploadEvidence(batch, {
+        monotonicMs: t6Jitter.elapsedMs,
+        wallMs: t6Jitter.lastWallMs,
+      }),
+    ).toBe(batch);
+
+    // 65s asleep + 30s rollback with no intermediate sample: +35s positive wall delta, 0ms mono.
+    const afterWake = advanceUploadClock(t6Jitter, { monotonicMs: 7_000, wallMs: 1_041_150 });
+    expect(afterWake.elapsedMs - t0.elapsedMs).toBeGreaterThanOrEqual(
+      UPLOAD_EVIDENCE_FRESHNESS_TTL_MS,
+    );
+    expect(
+      nextUploadEvidenceRemainingMs(batch, {
+        monotonicMs: afterWake.elapsedMs,
+        wallMs: afterWake.lastWallMs,
+      }),
+    ).toBeLessThanOrEqual(0);
+    const expired = expireStaleUploadEvidence(batch, {
+      monotonicMs: afterWake.elapsedMs,
+      wallMs: afterWake.lastWallMs,
+    });
+    expect(expired.hasRetryableExcerptErrors).toBe(true);
+    expect(expired.items[0]).toMatchObject({
+      id: 'ev-upload-positive-net-rollback-sleep',
+      availability: 'unavailable',
+      excerpt: null,
+    });
+
+    // Fresh receipt after wake retains a full TTL while awake, and fails closed if monotonic
+    // advances far ahead of wall clock (e.g. 40s awake + 30s rollback = +10s positive wall delta).
+    const postWakeBatch = {
+      ...base,
+      uploadExcerptReceivedAt: { 'ev-upload-positive-net-rollback-sleep': afterWake.elapsedMs },
+      uploadExcerptWallReceivedAt: { 'ev-upload-positive-net-rollback-sleep': afterWake.lastWallMs },
+    };
+    const tenSecondsAwake = advanceUploadClock(afterWake, {
+      monotonicMs: 17_000,
+      wallMs: 1_051_150,
+    });
+    expect(
+      expireStaleUploadEvidence(postWakeBatch, {
+        monotonicMs: tenSecondsAwake.elapsedMs,
+        wallMs: tenSecondsAwake.lastWallMs,
+      }),
+    ).toBe(postWakeBatch);
+    expect(
+      nextUploadEvidenceRemainingMs(postWakeBatch, {
+        monotonicMs: tenSecondsAwake.elapsedMs,
+        wallMs: tenSecondsAwake.lastWallMs,
+      }),
+    ).toBe(50_000);
+
+    const positiveDivergentRollback = advanceUploadClock(tenSecondsAwake, {
+      monotonicMs: 57_000,
+      wallMs: 1_061_150,
+    });
+    const expiredOnDivergence = expireStaleUploadEvidence(postWakeBatch, {
+      monotonicMs: positiveDivergentRollback.elapsedMs,
+      wallMs: positiveDivergentRollback.lastWallMs,
+    });
+    expect(expiredOnDivergence.items[0]).toMatchObject({
+      id: 'ev-upload-positive-net-rollback-sleep',
+      availability: 'unavailable',
+      excerpt: null,
+    });
   });
 
   test('bounds shared initial and retry tasks to concurrency cap and drops aborted queued tasks', async () => {

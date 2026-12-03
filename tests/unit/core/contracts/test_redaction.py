@@ -421,3 +421,59 @@ def test_redact_text_span_masks_bearer_and_url_when_full_source_secret_overlaps(
         )
         == f"{REDACTION_MARKER}example.test/data"
     )
+
+
+def test_redact_and_span_mask_bearer_when_masked_secret_creates_word_boundary() -> None:
+    secret = "fixturePrefix"
+    token_body = "ABCDEFGHIJKLMNOP"
+    text = f"{secret}Bearer {token_body} tail"
+    secrets = frozenset({secret})
+    expected = f"{REDACTION_MARKER}{REDACTION_MARKER} tail"
+
+    redacted = redact(text, known_secret_values=secrets)
+    assert redacted == expected
+    assert token_body not in str(redacted)
+    assert redact(redacted, known_secret_values=secrets) == redacted
+
+    full_span = redact_text_span(text, 0, len(text), known_secret_values=secrets)
+    assert full_span == expected
+    assert redact(full_span, known_secret_values=secrets) == full_span
+
+    # Clipped end inside the Bearer token leaves only 5 token chars; full-source
+    # boundary detection before slicing must still mask the clipped fragment.
+    clip_end = len(f"{secret}Bearer ABCDE")
+    clipped = redact_text_span(text, 0, clip_end, known_secret_values=secrets)
+    assert clipped == f"{REDACTION_MARKER}{REDACTION_MARKER}"
+    assert "ABCDE" not in clipped
+    assert redact(clipped, known_secret_values=secrets) == clipped
+
+    mid_clipped = redact_text_span(
+        text, len("fixture"), clip_end, known_secret_values=secrets
+    )
+    assert mid_clipped == f"{REDACTION_MARKER}{REDACTION_MARKER}"
+    assert "ABCDE" not in mid_clipped
+    assert redact(mid_clipped, known_secret_values=secrets) == mid_clipped
+
+    # Secret shorter than REDACTION_MARKER verifies non-1:1 coordinate remapping.
+    short_secret = "sec12345"
+    short_text = f"pre {short_secret}Bearer {token_body} post"
+    short_redacted = redact(short_text, known_secret_values=frozenset({short_secret}))
+    assert short_redacted == f"pre {REDACTION_MARKER}{REDACTION_MARKER} post"
+    assert redact(short_redacted, known_secret_values=frozenset({short_secret})) == (
+        short_redacted
+    )
+
+    # Fixed-length pattern match ending before Bearer also creates a word boundary.
+    aws_bearer = f"AKIAIOSFODNN7EXAMPLEBearer {token_body} end"
+    aws_redacted = redact(aws_bearer)
+    assert aws_redacted == f"{REDACTION_MARKER}{REDACTION_MARKER} end"
+    assert redact(aws_redacted) == aws_redacted
+
+    # Secret ending with '_' before a URL scheme exposes the credential URL after masking.
+    url_secret = "fixture_prefix_"
+    url_text = f"{url_secret}https://alice:s3cr3t@example.test/data"
+    url_redacted = redact(url_text, known_secret_values=frozenset({url_secret}))
+    assert url_redacted == f"{REDACTION_MARKER}{REDACTION_MARKER}example.test/data"
+    assert redact(url_redacted, known_secret_values=frozenset({url_secret})) == (
+        url_redacted
+    )

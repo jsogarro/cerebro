@@ -1377,7 +1377,7 @@ test.describe('inspectable run detail', () => {
     expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
   });
 
-  test('preserves independent per-upload deadlines across sleep so only wall-expired sibling clears', async ({
+  test('fails closed on all pre-suspend upload excerpts when performance.now pauses during sleep while preserving awake per-upload deadlines', async ({
     page,
   }) => {
     const runId = 'run-upload-sleep-per-upload';
@@ -1385,31 +1385,38 @@ test.describe('inspectable run detail', () => {
     const lateId = 'ev-upload-sleep-late';
     const earlySha = 'e'.repeat(64);
     const lateSha = 'f'.repeat(64);
-    const earlyExcerpt = 'Early upload excerpt expiring across 25s sleep after 40s.';
-    const lateExcerpt = 'Late sibling upload excerpt staying live across 25s sleep.';
-    const lateRequested = createDeferred();
-    const lateGate = createDeferred();
+    const earlyExcerpt = 'Early upload excerpt expiring across paused-monotonic sleep.';
+    const lateExcerpt = 'Late sibling upload excerpt also failing closed across paused-monotonic sleep.';
+    const lateFirstRequested = createDeferred();
+    const lateFirstGate = createDeferred();
+    const lateSecondRequested = createDeferred();
+    const lateSecondGate = createDeferred();
 
     await installDualUploadRevalidationRoutes(page, {
       runId,
-      objective: 'Verify per-upload wall deadlines stay independent across sleep.',
+      objective:
+        'Verify paused-monotonic sleep fails closed on all pre-suspend uploads while fresh post-wake uploads keep independent awake deadlines.',
       uploads: [
         {
           evidenceId: earlyId,
           contentSha256: earlySha,
           sourceUri: 'urn:cerebro:upload:sleep-early',
-          locator: 'char:0-57',
+          locator: 'char:0-60',
           getExcerpt: () => earlyExcerpt,
         },
         {
           evidenceId: lateId,
           contentSha256: lateSha,
           sourceUri: 'urn:cerebro:upload:sleep-late',
-          locator: 'char:0-58',
+          locator: 'char:0-78',
           getExcerpt: async (count) => {
             if (count === 1) {
-              lateRequested.resolve();
-              await lateGate.promise;
+              lateFirstRequested.resolve();
+              await lateFirstGate.promise;
+            }
+            if (count === 2) {
+              lateSecondRequested.resolve();
+              await lateSecondGate.promise;
             }
             return lateExcerpt;
           },
@@ -1427,28 +1434,51 @@ test.describe('inspectable run detail', () => {
     await page.goto(`/app/runs/${runId}`);
 
     await earlyFirstResponse;
-    await lateRequested.promise;
+    await lateFirstRequested.promise;
     await page.clock.runFor(100);
     await page.clock.runFor(40_000);
 
-    lateGate.resolve();
+    lateFirstGate.resolve();
     await lateFirstResponse;
 
     await expect(page.getByText(earlyExcerpt)).toBeVisible();
     await expect(page.getByText(lateExcerpt)).toBeVisible();
 
+    // Paused monotonic clock with +25s net wall jump cannot rule out a >60s suspend plus
+    // rollback, so both pre-suspend uploads must fail closed on wake.
     await page.context().setOffline(true);
-    const beforeFirstSleep = await page.evaluate(() => Date.now());
-    await page.clock.setSystemTime(beforeFirstSleep + 25_000);
+    const beforeSleep = await page.evaluate(() => Date.now());
+    await page.clock.setSystemTime(beforeSleep + 25_000);
     await page.clock.runFor(2_000);
 
     await expect(page.getByText(earlyExcerpt)).toHaveCount(0);
+    await expect(page.getByText(lateExcerpt)).toHaveCount(0);
+
+    // Reconnecting establishes fresh post-wake receipts whose independent awake deadlines hold.
+    const earlySecondResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${earlyId}/excerpt`),
+    );
+    const lateSecondResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${lateId}/excerpt`),
+    );
+    await page.context().setOffline(false);
+    await earlySecondResponse;
+    await lateSecondRequested.promise;
+    await page.clock.runFor(100);
+    await page.clock.runFor(40_000);
+
+    lateSecondGate.resolve();
+    await lateSecondResponse;
+
+    await expect(page.getByText(earlyExcerpt)).toBeVisible();
     await expect(page.getByText(lateExcerpt)).toBeVisible();
 
-    const beforeSecondSleep = await page.evaluate(() => Date.now());
-    await page.clock.setSystemTime(beforeSecondSleep + 40_000);
-    await page.clock.runFor(2_000);
+    await page.context().setOffline(true);
+    await page.clock.runFor(20_000);
+    await expect(page.getByText(earlyExcerpt)).toHaveCount(0);
+    await expect(page.getByText(lateExcerpt)).toBeVisible();
 
+    await page.clock.runFor(40_000);
     await expect(page.getByText(lateExcerpt)).toHaveCount(0);
   });
 
@@ -1724,7 +1754,76 @@ test.describe('inspectable run detail', () => {
     expect(tracker.getCounts().excerpt).toBeGreaterThanOrEqual(2);
   });
 
-  test('fails closed on pre-rollback uploads across a wall-clock rollback and preserves post-rollback per-upload sleep deadlines', async ({
+  test('expires offline uploaded-document excerpt immediately on wake after 65s sleep with 30s rollback yielding positive net wall delta', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-sleep-positive-net-rollback';
+    const evidenceId = 'ev-upload-sleep-positive-net-rollback';
+    const contentSha256 = 'f'.repeat(64);
+    const secretExcerpt =
+      'Offline upload excerpt that must fail closed on wake when 65s sleep plus 30s rollback leaves +35s wall delta.';
+    const tracker = await installUploadRevalidationRoutes(page, {
+      runId,
+      evidenceId,
+      contentSha256,
+      objective:
+        'Verify 65s sleep with 30s rollback (+35s net wall, paused monotonic) fails closed immediately on wake with frozen timers.',
+      sourceUri: 'urn:cerebro:upload:sleep-positive-net-rollback',
+      locator: 'char:0-108',
+      getExcerptResponse: () => ({
+        status: 200,
+        body: {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'char:0-108',
+          content_sha256: contentSha256,
+          availability: 'available',
+          excerpt: secretExcerpt,
+        },
+      }),
+    });
+
+    await page.clock.install({ time: new Date('2026-12-03T12:00:00Z') });
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
+
+    await page.context().setOffline(true);
+    await page.clock.runFor(5_000);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+
+    const beforeSleep = await page.evaluate(() => ({
+      wall: Date.now(),
+      mono: performance.now(),
+    }));
+    await page.clock.pauseAt(beforeSleep.wall);
+    // 65s sleep + 30s rollback with NO intermediate tick: positive +35s wall delta, 0ms monotonic.
+    await page.clock.setSystemTime(beforeSleep.wall + 65_000 - 30_000);
+    await page.clock.runFor(0);
+    const afterSleep = await page.evaluate(() => ({
+      wall: Date.now(),
+      mono: performance.now(),
+    }));
+    expect(afterSleep.wall - beforeSleep.wall).toBe(35_000);
+    expect(afterSleep.mono - beforeSleep.mono).toBe(0);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+
+    // Wake with timers frozen: focus handler must fail closed immediately before any timer fires.
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.clock.runFor(0);
+
+    await expect(page.getByText(secretExcerpt)).toHaveCount(0);
+    await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+    expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
+
+    await page.clock.resume();
+    await page.context().setOffline(false);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(tracker.getCounts().evidence).toBeGreaterThanOrEqual(2);
+    expect(tracker.getCounts().excerpt).toBeGreaterThanOrEqual(2);
+  });
+
+  test('fails closed on pre-rollback uploads across a wall-clock rollback and preserves post-rollback awake per-upload deadlines until suspend', async ({
     page,
   }) => {
     const runId = 'run-upload-rollback-sleep-per-upload';
@@ -1732,8 +1831,8 @@ test.describe('inspectable run detail', () => {
     const lateId = 'ev-upload-rollback-late';
     const earlySha = '5'.repeat(64);
     const lateSha = '6'.repeat(64);
-    const earlyExcerpt = 'Early upload excerpt expiring after rollback fail-closed and post-rollback sleep.';
-    const lateExcerpt = 'Late upload excerpt staying live across 25s post-rollback sleep.';
+    const earlyExcerpt = 'Early upload excerpt expiring after rollback fail-closed and post-rollback awake TTL.';
+    const lateExcerpt = 'Late upload excerpt staying live while awake then failing closed on suspend.';
     const lateFirstRequested = createDeferred();
     const lateFirstGate = createDeferred();
     const lateSecondRequested = createDeferred();
@@ -1742,20 +1841,20 @@ test.describe('inspectable run detail', () => {
     await installDualUploadRevalidationRoutes(page, {
       runId,
       objective:
-        'Verify pre-rollback uploads fail closed on rollback and post-rollback per-upload sleep deadlines hold.',
+        'Verify pre-rollback uploads fail closed on rollback and post-rollback awake per-upload deadlines hold until suspend.',
       uploads: [
         {
           evidenceId: earlyId,
           contentSha256: earlySha,
           sourceUri: 'urn:cerebro:upload:rollback-early',
-          locator: 'char:0-81',
+          locator: 'char:0-85',
           getExcerpt: () => earlyExcerpt,
         },
         {
           evidenceId: lateId,
           contentSha256: lateSha,
           sourceUri: 'urn:cerebro:upload:rollback-late',
-          locator: 'char:0-64',
+          locator: 'char:0-76',
           getExcerpt: async (count) => {
             if (count === 1) {
               lateFirstRequested.resolve();
@@ -1817,16 +1916,15 @@ test.describe('inspectable run detail', () => {
     await expect(page.getByText(earlyExcerpt)).toBeVisible();
     await expect(page.getByText(lateExcerpt)).toBeVisible();
 
+    // Awake progression expires early at 60s while late remains visible with 40s left.
     await page.context().setOffline(true);
-    const beforeFirstSleep = await page.evaluate(() => Date.now());
-    await page.clock.setSystemTime(beforeFirstSleep + 25_000);
-    await page.clock.runFor(2_000);
-
+    await page.clock.runFor(20_000);
     await expect(page.getByText(earlyExcerpt)).toHaveCount(0);
     await expect(page.getByText(lateExcerpt)).toBeVisible();
 
-    const beforeSecondSleep = await page.evaluate(() => Date.now());
-    await page.clock.setSystemTime(beforeSecondSleep + 40_000);
+    // Paused-monotonic suspend (+25s wall, 0ms mono) fails closed on the remaining live receipt.
+    const beforeSleep = await page.evaluate(() => Date.now());
+    await page.clock.setSystemTime(beforeSleep + 25_000);
     await page.clock.runFor(2_000);
 
     await expect(page.getByText(lateExcerpt)).toHaveCount(0);

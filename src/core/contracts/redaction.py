@@ -77,6 +77,7 @@ quarantined zone: unredacted at rest, redacted on every read that leaves it.
 import hashlib
 import json
 import re
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from typing import Final
 
@@ -274,7 +275,7 @@ def merge_sensitive_spans(
     return merged
 
 
-def _find_sensitive_spans(
+def _find_raw_sensitive_spans(
     text: str, known_secret_values: frozenset[str]
 ) -> list[tuple[int, int]]:
     if text == REDACTION_MARKER:
@@ -295,6 +296,78 @@ def _find_sensitive_spans(
     spans.extend(_pem_private_key_spans(text))
     spans.extend(_url_credential_spans(text))
     return merge_sensitive_spans(spans)
+
+
+def _build_masked_text_with_map(
+    text: str, spans: Sequence[tuple[int, int]]
+) -> tuple[str, list[tuple[int, int, int, int, bool]], list[int]]:
+    marker_len = len(REDACTION_MARKER)
+    parts: list[str] = []
+    segments: list[tuple[int, int, int, int, bool]] = []
+    segment_starts: list[int] = []
+    cursor = 0
+    masked_cursor = 0
+    for span_start, span_end in spans:
+        if span_start > cursor:
+            chunk = text[cursor:span_start]
+            parts.append(chunk)
+            segments.append(
+                (masked_cursor, masked_cursor + len(chunk), cursor, span_start, False)
+            )
+            segment_starts.append(masked_cursor)
+            masked_cursor += len(chunk)
+        parts.append(REDACTION_MARKER)
+        segments.append(
+            (masked_cursor, masked_cursor + marker_len, span_start, span_end, True)
+        )
+        segment_starts.append(masked_cursor)
+        masked_cursor += marker_len
+        cursor = span_end
+    if cursor < len(text):
+        chunk = text[cursor:]
+        parts.append(chunk)
+        segments.append(
+            (masked_cursor, masked_cursor + len(chunk), cursor, len(text), False)
+        )
+        segment_starts.append(masked_cursor)
+    return "".join(parts), segments, segment_starts
+
+
+def _map_masked_spans(
+    masked_spans: Sequence[tuple[int, int]],
+    segments: Sequence[tuple[int, int, int, int, bool]],
+    segment_starts: Sequence[int],
+) -> list[tuple[int, int]]:
+    mapped: list[tuple[int, int]] = []
+    for m_start, m_end in masked_spans:
+        start_seg = segments[bisect_right(segment_starts, m_start) - 1]
+        orig_start = (
+            start_seg[2] if start_seg[4] else start_seg[2] + (m_start - start_seg[0])
+        )
+        end_seg = segments[bisect_right(segment_starts, m_end - 1) - 1]
+        orig_end = end_seg[3] if end_seg[4] else end_seg[2] + (m_end - end_seg[0])
+        mapped.append((orig_start, orig_end))
+    return mapped
+
+
+def _find_sensitive_spans(
+    text: str, known_secret_values: frozenset[str]
+) -> list[tuple[int, int]]:
+    spans = _find_raw_sensitive_spans(text, known_secret_values)
+    # Re-scan after applying markers and map newly exposed spans back to source
+    # offsets until fixed point so masking a secret cannot create a word boundary
+    # that leaves an adjacent Bearer token or URL credential intact.
+    while spans:
+        masked, segments, segment_starts = _build_masked_text_with_map(text, spans)
+        followup = _find_raw_sensitive_spans(masked, known_secret_values)
+        if not followup:
+            break
+        mapped = _map_masked_spans(followup, segments, segment_starts)
+        combined = merge_sensitive_spans([*spans, *mapped])
+        if combined == spans:
+            break
+        spans = combined
+    return spans
 
 
 def sensitive_spans(

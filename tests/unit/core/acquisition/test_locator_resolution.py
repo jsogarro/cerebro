@@ -21,7 +21,7 @@ from src.core.acquisition.resolution import (
     resolve_redacted_excerpt,
 )
 from src.core.contracts.locators import InvalidLocatorError
-from src.core.contracts.redaction import REDACTION_MARKER
+from src.core.contracts.redaction import REDACTION_MARKER, redact
 
 SNAPSHOT = b"alpha\nbeta\ngamma\n"
 
@@ -307,3 +307,89 @@ class TestResolveRedactedExcerpt:
             )
             == f"{REDACTION_MARKER}\n"
         )
+
+    def test_masks_bearer_after_configured_secret_across_full_clipped_and_capped_locators(
+        self,
+    ) -> None:
+        secret = "fixturePrefix"
+        token_body = "ABCDEFGHIJKLMNOP"
+        secrets = frozenset({secret})
+        line1 = f"café {secret}Bearer {token_body} tail\n"
+        line2 = f"next {secret}Bearer {token_body}\n"
+        text = line1 + line2
+        raw = text.encode("utf-8")
+
+        expected_full = (
+            f"café {REDACTION_MARKER}{REDACTION_MARKER} tail\n"
+            f"next {REDACTION_MARKER}{REDACTION_MARKER}\n"
+        )
+        for locator in (f"char:0-{len(text)}", f"bytes:0-{len(raw)}", "line:1-3"):
+            resolved = resolve_redacted_excerpt(
+                locator, raw, known_secret_values=secrets
+            )
+            assert resolved == expected_full, locator
+            assert token_body not in resolved, locator
+            assert redact(resolved, known_secret_values=secrets) == resolved, locator
+
+        line1_resolved = resolve_redacted_excerpt(
+            "line:1-2", raw, known_secret_values=secrets
+        )
+        assert line1_resolved == f"café {REDACTION_MARKER}{REDACTION_MARKER} tail\n"
+        assert redact(line1_resolved, known_secret_values=secrets) == line1_resolved
+
+        line2_resolved = resolve_redacted_excerpt(
+            "line:2-3", raw, known_secret_values=secrets
+        )
+        assert line2_resolved == f"next {REDACTION_MARKER}{REDACTION_MARKER}\n"
+        assert redact(line2_resolved, known_secret_values=secrets) == line2_resolved
+
+        # Clipped char and byte locators cutting midway through the Bearer token.
+        clipped_prefix = f"café {secret}Bearer ABCDE"
+        char_clip = resolve_redacted_excerpt(
+            f"char:0-{len(clipped_prefix)}", raw, known_secret_values=secrets
+        )
+        byte_clip = resolve_redacted_excerpt(
+            f"bytes:0-{len(clipped_prefix.encode('utf-8'))}",
+            raw,
+            known_secret_values=secrets,
+        )
+        for resolved in (char_clip, byte_clip):
+            assert resolved == f"café {REDACTION_MARKER}{REDACTION_MARKER}"
+            assert "ABCDE" not in resolved
+            assert redact(resolved, known_secret_values=secrets) == resolved
+
+        # Clipped locators starting inside the secret and ending inside the Bearer token.
+        mid_char_start = len("café fixture")
+        mid_byte_start = len("café fixture".encode())
+        mid_char = resolve_redacted_excerpt(
+            f"char:{mid_char_start}-{len(clipped_prefix)}",
+            raw,
+            known_secret_values=secrets,
+        )
+        mid_byte = resolve_redacted_excerpt(
+            f"bytes:{mid_byte_start}-{len(clipped_prefix.encode('utf-8'))}",
+            raw,
+            known_secret_values=secrets,
+        )
+        for resolved in (mid_char, mid_byte):
+            assert resolved == f"{REDACTION_MARKER}{REDACTION_MARKER}"
+            assert "ABCDE" not in resolved
+            assert redact(resolved, known_secret_values=secrets) == resolved
+
+        # Capped excerpt (mirrors evidence_service MAX_EXCERPT_CHARS truncation).
+        cap = 64
+        pad = "p" * (cap - len(REDACTION_MARKER) - 8)
+        padded_text = f"{pad}{secret}Bearer {token_body} tail"
+        padded_raw = padded_text.encode("utf-8")
+        for locator in (
+            f"char:0-{len(padded_text)}",
+            f"bytes:0-{len(padded_raw)}",
+            "line:1-2",
+        ):
+            capped = resolve_redacted_excerpt(
+                locator, padded_raw, known_secret_values=secrets
+            )[:cap]
+            assert capped == f"{pad}{REDACTION_MARKER}{REDACTION_MARKER}"[:cap]
+            assert "Bearer" not in capped
+            assert token_body[:4] not in capped
+            assert redact(capped, known_secret_values=secrets) == capped

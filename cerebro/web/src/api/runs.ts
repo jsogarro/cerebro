@@ -172,6 +172,7 @@ export const runKeys = {
 const ACTIVE_POLL_INTERVAL_MS = 2_000;
 export const UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS = 30_000;
 export const UPLOAD_EVIDENCE_FRESHNESS_TTL_MS = UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS * 2;
+const UPLOAD_CLOCK_DIVERGENCE_TOLERANCE_MS = 1_000;
 const UPLOAD_EVIDENCE_WAKE_CHECK_INTERVAL_MS = 1_000;
 const MAX_POLL_FAILURES = 3;
 
@@ -1063,12 +1064,16 @@ export function advanceUploadClock(
   const rawMonotonicDelta = sample.monotonicMs - previous.lastMonotonicMs;
   const rawWallDelta = sample.wallMs - previous.lastWallMs;
   const monotonicDelta = Math.max(0, rawMonotonicDelta);
-  // A backward clock jump can mask arbitrary suspension time while performance.now is paused;
-  // advance elapsed time by a full TTL so receipts predating the jump fail closed.
-  const elapsedDelta =
-    rawWallDelta < 0 || rawMonotonicDelta < 0
-      ? Math.max(monotonicDelta, UPLOAD_EVIDENCE_FRESHNESS_TTL_MS)
-      : Math.max(monotonicDelta, rawWallDelta);
+  const clockDiverged =
+    rawWallDelta < 0 ||
+    rawMonotonicDelta < 0 ||
+    Math.abs(rawWallDelta - rawMonotonicDelta) > UPLOAD_CLOCK_DIVERGENCE_TOLERANCE_MS;
+  // A backward jump or wall/monotonic divergence (such as OS sleep pausing performance.now,
+  // even when a concurrent rollback leaves a positive net wall delta) means true elapsed time
+  // cannot be established; advance by a full TTL so pre-gap receipts fail closed.
+  const elapsedDelta = clockDiverged
+    ? Math.max(monotonicDelta, rawWallDelta, UPLOAD_EVIDENCE_FRESHNESS_TTL_MS)
+    : Math.max(monotonicDelta, rawWallDelta);
   return {
     elapsedMs: previous.elapsedMs + elapsedDelta,
     lastMonotonicMs: sample.monotonicMs,
