@@ -37,15 +37,6 @@ class GeminiConfig:
     rate_period: int = 60  # period in seconds
     max_concurrent: int = 2  # max concurrent requests
 
-    # Retry settings
-    max_retries: int = 3
-    retry_delay: float = 1.0
-    retry_backoff: float = 2.0
-
-    # Cache settings
-    cache_enabled: bool = True
-    cache_ttl: int = 3600  # 1 hour
-
     # Safety settings
     block_none: bool = False
     block_few: bool = False
@@ -74,8 +65,6 @@ class GeminiConfig:
             rate_limit=_env_number("GEMINI_RATE_LIMIT", cls.rate_limit),
             rate_period=_env_number("GEMINI_RATE_PERIOD", cls.rate_period),
             max_concurrent=_env_number("GEMINI_MAX_CONCURRENT", cls.max_concurrent),
-            cache_enabled=os.getenv("GEMINI_CACHE_ENABLED", "true").lower() == "true",
-            cache_ttl=_env_number("GEMINI_CACHE_TTL", cls.cache_ttl),
         )
 
 

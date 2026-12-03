@@ -8,7 +8,6 @@ Language-model calls go through two layers. `GeminiService` is the default clien
 |---|---|---|---|
 | `GeminiService` text and structured generation | Active | `LLMWorkerAgentBase._generate_with_routing`, supervisors, TalkHier services | `src/services/gemini_service.py` (`GeminiService`) |
 | `GeminiService` rate limiting and circuit breaker | Active | every `GeminiService` call | `src/services/gemini_limiter.py` (`RateLimiter`), `src/services/gemini_service.py` (`generate_content_result`) |
-| `GeminiService` response cache | Not wired | `GeminiService(cache_client=...)` | `src/services/gemini_service.py` (`_get_cached_response`) |
 | Plan-backed provider route | Active | tasks that carry `provider_model_policy` | `src/agents/llm_worker_base.py` (`_build_plan_route`) |
 | Multi-provider OpenRouter route | Off by default | `MULTI_PROVIDER_ROUTING_ENABLED=true` with `OPENROUTER_API_KEY` | `src/agents/llm_worker_base.py` (`_build_legacy_openrouter_route`) |
 | `ModelRouter` provider registry | Active | plan-backed and OpenRouter routes | `src/ai_brain/providers/model_router.py` (`ModelRouter`) |
@@ -37,11 +36,8 @@ Language-model calls go through two layers. `GeminiService` is the default clien
 The `GEMINI_*` environment variables are read by `GeminiConfig.from_env`, which `GeminiService` uses unless a complete `config` is given; an `api_key` argument replaces only `GEMINI_API_KEY`. See [configuration](02-configuration.md).
 
 - **Generation.** `generate_content_result(prompt)` returns a `GeminiResult` with the text, finish reason and the token counts the provider reported (`None` when it reported none), and records one `LLMCallMetrics` entry; `generate_content(prompt)` returns its text. A call while the breaker is open raises `GeminiCircuitOpenError`. `generate_structured_content(prompt, schema, max_retries=0)` appends Pydantic format instructions and parses the reply with `PydanticOutputParser`; each re-ask allowed by `max_retries` is a new billed call.
-- **Research helpers.** `generate_research_plan`, `analyze_literature`, `synthesize_findings`, `generate_citations` and `validate_hypothesis` build a prompt from `src/services/prompts/`, call the model and parse JSON with `parse_json_response`.
 - **Rate limiting.** `RateLimiter` is a token bucket plus a semaphore. Each call waits for a token and a free concurrency slot before the request.
-- **Parsers and prompts.** `src/services/parsers/json_parser.py` (`parse_json_response`) is the only parser function imported outside the package; it tolerates Markdown fences around JSON. The prompt builders in `src/services/prompts/` (`research_prompts`, `agent_prompts`, `validation_prompts`) are used by `GeminiService` and by the literature and comparative agents. The other parser modules (`citation_parser`, `text_parser`, `response_sanitizer`) are imported only by the package `__init__`.
-
-> **Not wired.** `GeminiService` can cache the research-helper results in Redis under keys `gemini:<prefix>:<sha256>` with a TTL from `GeminiConfig.cache_ttl`. It caches only when a `cache_client` is passed, and no production construction passes one, so every call reaches the model. `generate_content` and `generate_structured_content` never use the cache.
+- **Parsers and prompts.** `src/services/parsers/json_parser.py` (`parse_json_response`) tolerates Markdown fences around JSON. The prompt builders in `src/services/prompts/` (`agent_prompts`, `base_prompts`) are used by the literature and comparative agents.
 
 ### Without `GEMINI_API_KEY`
 
@@ -105,11 +101,11 @@ See [security, audit and observability](12-security-audit-observability.md) for 
 
 ## Source map
 
-- `src/services/gemini_service.py`: `GeminiService` generation, structured output, research helpers, cache hooks
+- `src/services/gemini_service.py`: `GeminiService` generation and structured output
 - `src/services/gemini_config.py`: `GeminiConfig` defaults and `from_env`
 - `src/services/gemini_limiter.py`: `RateLimiter` token bucket
-- `src/services/parsers/`: response parsers; `json_parser.py` is the one used in production
-- `src/services/prompts/`: prompt builders used by `GeminiService` and agents
+- `src/services/parsers/`: JSON response parser (`json_parser.py`)
+- `src/services/prompts/`: prompt builders used by agents
 - `src/ai_brain/providers/base_provider.py`: `BaseProvider`, request, response and health types
 - `src/ai_brain/providers/model_router.py`: `ModelRouter`, provider registry, health caching
 - `src/ai_brain/providers/gemini_provider.py`, `deepseek_provider.py`, `llama_provider.py`, `openrouter_provider.py`: provider implementations
