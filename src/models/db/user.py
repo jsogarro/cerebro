@@ -102,13 +102,6 @@ class User(BaseModel):
     # Authentication relationships
     audit_logs = relationship("AuditLog", back_populates="user", lazy="dynamic")
 
-    oauth_accounts = relationship(
-        "OAuthAccount",
-        back_populates="user",
-        lazy="dynamic",
-        cascade="all, delete-orphan",
-    )
-
     security_alerts = relationship(
         "SecurityAlert",
         back_populates="user",

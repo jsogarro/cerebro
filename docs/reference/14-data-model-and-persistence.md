@@ -63,7 +63,7 @@ Seventeen tables extend `Base` directly and carry their own columns:
 | `agent_evaluation_results` | `id`, `PortableUUID` | yes |
 | `mfa_recovery_codes` | `id`, `PortableUUID` | no |
 
-The other 21 tables extend `BaseModel`, so they have soft deletion. `generated_reports` and `report_formats` redeclare `id` as `postgresql.UUID(as_uuid=True)` with `uuid4` as the default instead of `PortableUUID`.
+The other 20 tables extend `BaseModel`, so they have soft deletion. `generated_reports` and `report_formats` redeclare `id` as `postgresql.UUID(as_uuid=True)` with `uuid4` as the default instead of `PortableUUID`.
 
 `register_append_only` (`src/models/db/append_only.py`) is a class decorator that registers `before_update` and `before_delete` listeners raising `AppendOnlyViolationError`. It covers ORM unit-of-work writes only. Migration `c3f5a1d7b209` installs the function `reject_append_only_mutation()` and `BEFORE UPDATE OR DELETE` triggers on `agent_run_events` and `agent_run_config_snapshots`; migration `5d04cec6c232` installs the same trigger on `agent_evidence` and `agent_claim_supports`; migration `c5a9e2f7d1b4` installs it on `agent_evaluation_results`. The triggers are created on PostgreSQL only. `agent_execution_authorities` is decorated too but has no trigger.
 
@@ -75,7 +75,6 @@ The models declare 38 tables.
 |---|---|---|---|---|---|---|
 | `users` | `User` | `user.py` | `organization_id`, nullable | no | no | authentication |
 | `mfa_recovery_codes` | `MfaRecoveryCode` | `user.py` | none (cascades from `users`) | no | no | authentication (TOTP MFA) |
-| `oauth_accounts` | `OAuthAccount` | `oauth_account.py` | none | no | no | authentication |
 | `audit_logs` | `AuditLog` | `audit_log.py` | none | no | no | security and audit |
 | `security_alerts` | `SecurityAlert` | `security_alert.py` | none | no | no | security and audit |
 | `research_projects` | `ResearchProject` | `research_project.py` | `organization_id`, nullable | `tenant_isolation_research_projects` | no | research execution |
@@ -115,11 +114,11 @@ The models declare 38 tables.
 
 Authentication tables are described in [authentication and tenancy](04-authentication-and-tenancy.md), audit and alert tables in [security, audit and observability](12-security-audit-observability.md), research and checkpoint tables in [research execution](05-research-execution.md), report tables in [reports](11-reports.md), run and event tables in [durable runs and events](08-durable-runs-and-events.md) and capability, invocation, artifact, evidence and claim tables in [tool boundary and evidence](09-tool-boundary-and-evidence.md).
 
-Tables dropped by migrations and absent from the models: `api_keys`, `password_history`, `user_sessions` and `mfa_settings` (migration `f8c9d0e1a2b3`), and `agent_tasks` (migration `d2e6f0a4b8c1`).
+Tables dropped by migrations and absent from the models: `api_keys`, `password_history`, `user_sessions` and `mfa_settings` (migration `f8c9d0e1a2b3`), `agent_tasks` (migration `d2e6f0a4b8c1`), and `oauth_accounts` (migration `e2b4d6f8a1c3`).
 
 ### `users`
 
-Columns: `email` (`String(255)`), `username` (`String(100)`), `hashed_password`, `full_name`, `organization` (free text), `organization_id` (UUID, nullable, indexed), `role`, `is_active`, `is_superuser`, `is_verified`, `last_login`, `login_count`, `max_projects`, `api_rate_limit`. Both `email` and `username` carry a unique index. Migration `b5d7e9f1a3c2` adds the functional unique indexes `uq_users_email_lower` and `uq_users_username_lower` on `lower(email)` and `lower(username)`; they cover soft-deleted rows, so a deleted account's email or username is not reusable. Composite indexes: `idx_user_org_active` (`organization_id`, `is_active`), `idx_user_active`, `idx_user_login`. Relationships: `audit_logs`, `oauth_accounts` and `security_alerts` (the last two with `cascade="all, delete-orphan"`).
+Columns: `email` (`String(255)`), `username` (`String(100)`), `hashed_password`, `full_name`, `organization` (free text), `organization_id` (UUID, nullable, indexed), `role`, `is_active`, `is_superuser`, `is_verified`, `last_login`, `login_count`, `max_projects`, `api_rate_limit`. Both `email` and `username` carry a unique index. Migration `b5d7e9f1a3c2` adds the functional unique indexes `uq_users_email_lower` and `uq_users_username_lower` on `lower(email)` and `lower(username)`; they cover soft-deleted rows, so a deleted account's email or username is not reusable. Composite indexes: `idx_user_org_active` (`organization_id`, `is_active`), `idx_user_active`, `idx_user_login`. Relationships: `audit_logs` and `security_alerts` (the latter with `cascade="all, delete-orphan"`).
 
 ### `research_projects`
 
@@ -206,11 +205,11 @@ Repository modules:
 | `ClaimSupportRepository` | `AgentClaimSupport` | session only | `record_claim_support`, `get_claim_support`, `list_claim_supports_for_claim` |
 | `ExperimentRepository` | `Experiment`, `ExperimentVariant`, `ExperimentAssignment`, `ExperimentResult`, `ExperimentAnalysis` | session only | `create_experiment`, `get_experiment`, `list_experiments`, `find_active_experiment`, `assign_subject`, `assign_for_run`, `record_outcome`, `record_analysis` |
 
-The "session only" repositories take an `AsyncSession` in the constructor and `organization_id` on every method. They write through the Pydantic contracts in `src/core/contracts/` (`Run`, `Task`, `Attempt`, `ToolInvocation`, `Artifact`, `Evidence`, `ClaimSupport`) and never re-implement the state machines. No module under `src/repositories/` exists for `audit_logs`, `oauth_accounts` or `security_alerts`. `src/repositories/__init__.py` re-exports `BaseRepository`, `CheckpointRepository`, `ResearchRepository`, `ResultRepository`, `RunConfigSnapshotRepository`, `RunEventRepository`, `RunLifecycleRepository`, `UserRepository`, `hash_configuration` and the tenant helpers; the remaining repositories are imported from their own modules.
+The "session only" repositories take an `AsyncSession` in the constructor and `organization_id` on every method. They write through the Pydantic contracts in `src/core/contracts/` (`Run`, `Task`, `Attempt`, `ToolInvocation`, `Artifact`, `Evidence`, `ClaimSupport`) and never re-implement the state machines. No module under `src/repositories/` exists for `audit_logs` or `security_alerts`. `src/repositories/__init__.py` re-exports `BaseRepository`, `CheckpointRepository`, `ResearchRepository`, `ResultRepository`, `RunConfigSnapshotRepository`, `RunEventRepository`, `RunLifecycleRepository`, `UserRepository`, `hash_configuration` and the tenant helpers; the remaining repositories are imported from their own modules.
 
 ## Migrations
 
-Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `a1f4c8e2d9b7`:
+Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `e2b4d6f8a1c3`:
 
 | Revision | Purpose |
 |---|---|
@@ -248,6 +247,7 @@ Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DA
 | `f7b2c8d9e3a4` | partial index `idx_agent_artifact_org_upload_uri` on `agent_artifacts (organization_id, storage_uri)` for `uploaded-document://` evidence artifacts |
 | `d8f2a9c4b6e1` | `organization_id` and FORCE row-level security on the five experiment tables, tenant-scoped `uq_experiments_org_name`, `experiment_results.run_id`, and partial unique index `uq_experiment_result_exp_metric_run` |
 | `a1f4c8e2d9b7` | extends `uploaded_documents.media_type` CHECK constraint (`ck_uploaded_documents_media_type`) to allow `'csv'` |
+| `e2b4d6f8a1c3` | drops `oauth_accounts`, its seven indexes and the `oauth_provider` enum |
 
 Migrations that create row-level security or triggers do so inside an `_is_postgresql()` guard; on another dialect they create tables and indexes only.
 
@@ -283,7 +283,7 @@ When `settings.DATABASE_URL` contains `sqlite`, the API lifespan calls `Base.met
 - `src/models/db/session.py`: engine, session factories, `get_session`, `tenant_session`
 - `src/models/db/append_only.py`: `register_append_only`, `AppendOnlyViolationError`
 - `src/models/db/provenance_columns.py`: shared prompt-binding columns and CHECK builders
-- `src/models/db/user.py`, `oauth_account.py`, `audit_log.py`, `security_alert.py`: account and audit tables
+- `src/models/db/user.py`, `audit_log.py`, `security_alert.py`: account and audit tables
 - `src/models/db/research_project.py`, `research_result.py`, `workflow_checkpoint.py`: research tables
 - `src/models/db/generated_report.py`: report tables
 - `src/models/db/run_lifecycle.py`, `run_config_snapshot.py`, `run_event.py`: durable run tables

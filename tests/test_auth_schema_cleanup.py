@@ -1,17 +1,25 @@
 """Reachability and migration contracts for the dormant auth schema cleanup."""
 
 import ast
+import importlib.util
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+
+import src.models.db as db_models
 from src.models.db import Base, ResearchProject, User
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS_DIR = REPO_ROOT / "alembic" / "versions"
 CLEANUP_REVISION = "f8c9d0e1a2b3"
 PARENT_REVISION = "c4a8d1e2f307"
+DROP_REVISION = "e2b4d6f8a1c3"
+DROP_PARENT_REVISION = "a1f4c8e2d9b7"
 
 REMOVED_TABLES = {
     "api_keys",
@@ -58,18 +66,65 @@ def _run_alembic(*arguments: str) -> subprocess.CompletedProcess[str]:
 def test_model_registry_excludes_removed_auth_schema_but_keeps_live_models() -> None:
     """Only models with live callers remain registered in the ORM metadata."""
     assert not REMOVED_TABLES.intersection(Base.metadata.tables)
+    assert "oauth_accounts" not in Base.metadata.tables
     assert {
         "audit_logs",
-        "oauth_accounts",
         "security_alerts",
     }.issubset(Base.metadata.tables)
 
     user_relationships = set(User.__mapper__.relationships.keys())
     assert not REMOVED_RELATIONSHIPS.intersection(user_relationships)
-    assert {"audit_logs", "oauth_accounts", "security_alerts"}.issubset(
-        user_relationships
-    )
+    assert "oauth_accounts" not in user_relationships
+    assert {"audit_logs", "security_alerts"}.issubset(user_relationships)
     assert "results" in ResearchProject.__mapper__.relationships
+
+
+def test_oauth_account_model_module_and_exports_are_removed() -> None:
+    assert "oauth_accounts" not in Base.metadata.tables
+    assert "oauth_accounts" not in User.__mapper__.relationships
+    assert importlib.util.find_spec("src.models.db.oauth_account") is None
+    assert not hasattr(db_models, "OAuthAccount")
+    assert not hasattr(db_models, "OAuthProvider")
+    assert "OAuthAccount" not in db_models.__all__
+    assert "OAuthProvider" not in db_models.__all__
+
+
+def test_alembic_history_has_single_head() -> None:
+    script = ScriptDirectory.from_config(Config(str(REPO_ROOT / "alembic.ini")))
+    heads = script.get_heads()
+    assert len(heads) == 1
+    assert DROP_REVISION in [
+        rev.revision for rev in script.walk_revisions("base", heads[0])
+    ]
+
+
+def test_oauth_drop_migration_offline_upgrade_drops_only_oauth_accounts_and_enum() -> (
+    None
+):
+    result = _run_alembic("upgrade", f"{DROP_PARENT_REVISION}:{DROP_REVISION}")
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    assert "DROP TABLE oauth_accounts" in output
+    assert "DROP TYPE oauth_provider" in output
+    dropped_tables = re.findall(
+        r"DROP TABLE\s+(?:IF EXISTS\s+)?([^\s;(]+)",
+        output,
+        flags=re.IGNORECASE,
+    )
+    assert dropped_tables == ["oauth_accounts"]
+
+
+def test_oauth_drop_migration_offline_downgrade_restores_oauth_accounts_and_enum() -> (
+    None
+):
+    result = _run_alembic("downgrade", f"{DROP_REVISION}:{DROP_PARENT_REVISION}")
+    output = result.stdout + result.stderr
+
+    assert result.returncode == 0, output
+    assert "CREATE TYPE oauth_provider AS ENUM" in output
+    assert "CREATE TABLE oauth_accounts" in output
+    assert "uq_oauth_provider_user" in output
 
 
 def test_removed_auth_modules_have_no_source_or_factory_importers() -> None:

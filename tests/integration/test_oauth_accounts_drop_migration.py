@@ -1,0 +1,231 @@
+"""Real-PostgreSQL round-trip verification for dropping ``oauth_accounts``.
+
+Built exclusively with ``alembic upgrade`` (never ``Base.metadata.create_all``)
+so the downgrade is compared directly against the live parent revision's schema.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
+
+from tests.integration.container_lifecycle import managed_postgres_container
+
+pytestmark = [pytest.mark.integration, pytest.mark.slow]
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ALEMBIC = Path(sys.executable).parent / "alembic"
+PARENT_REVISION = "a1f4c8e2d9b7"
+DROP_REVISION = "e2b4d6f8a1c3"
+
+
+@dataclass(frozen=True)
+class _OAuthTableSnapshot:
+    columns: tuple[tuple[str, str, int | None, str, str | None, str | None], ...]
+    enum_labels: tuple[str, ...]
+    constraints: tuple[tuple[str, str, str], ...]
+    indexes: tuple[tuple[str, str], ...]
+
+
+def _run_alembic(url: str, *args: str) -> str:
+    result = subprocess.run(
+        [str(ALEMBIC), *args],
+        cwd=REPO_ROOT,
+        env={**os.environ, "DATABASE_URL": url},
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    return result.stdout
+
+
+async def _snapshot_oauth_accounts(connection: AsyncConnection) -> _OAuthTableSnapshot:
+    col_rows = await connection.execute(
+        text(
+            "SELECT c.column_name, c.udt_name, c.character_maximum_length, "
+            "c.is_nullable, c.column_default, col_description(cls.oid, c.ordinal_position) "
+            "FROM information_schema.columns c "
+            "JOIN pg_class cls ON cls.relname = c.table_name "
+            "JOIN pg_namespace ns ON ns.oid = cls.relnamespace AND ns.nspname = c.table_schema "
+            "WHERE c.table_schema = 'public' AND c.table_name = 'oauth_accounts' "
+            "ORDER BY c.ordinal_position"
+        )
+    )
+    columns = tuple(
+        (str(r[0]), str(r[1]), r[2], str(r[3]), r[4], r[5]) for r in col_rows
+    )
+
+    enum_rows = await connection.execute(
+        text(
+            "SELECT e.enumlabel FROM pg_enum e "
+            "JOIN pg_type t ON t.oid = e.enumtypid "
+            "WHERE t.typname = 'oauth_provider' "
+            "ORDER BY e.enumsortorder"
+        )
+    )
+    enum_labels = tuple(str(r[0]) for r in enum_rows)
+
+    constraint_rows = await connection.execute(
+        text(
+            "SELECT conname, contype::text, pg_get_constraintdef(oid) "
+            "FROM pg_constraint "
+            "WHERE conrelid = 'public.oauth_accounts'::regclass "
+            "ORDER BY conname"
+        )
+    )
+    constraints = tuple((str(r[0]), str(r[1]), str(r[2])) for r in constraint_rows)
+
+    index_rows = await connection.execute(
+        text(
+            "SELECT indexname, indexdef FROM pg_indexes "
+            "WHERE schemaname = 'public' AND tablename = 'oauth_accounts' "
+            "ORDER BY indexname"
+        )
+    )
+    indexes = tuple((str(r[0]), str(r[1])) for r in index_rows)
+
+    return _OAuthTableSnapshot(
+        columns=columns,
+        enum_labels=enum_labels,
+        constraints=constraints,
+        indexes=indexes,
+    )
+
+
+async def _assert_oauth_schema_absent(connection: AsyncConnection) -> None:
+    assert (
+        await connection.scalar(text("SELECT to_regclass('public.oauth_accounts')"))
+        is None
+    )
+    assert (
+        await connection.scalar(
+            text("SELECT count(*) FROM pg_type WHERE typname = 'oauth_provider'")
+        )
+        == 0
+    )
+    assert (
+        await connection.scalar(
+            text(
+                "SELECT count(*) FROM pg_attribute a "
+                "JOIN pg_type t ON a.atttypid = t.oid "
+                "WHERE t.typname = 'oauth_provider'"
+            )
+        )
+        == 0
+    )
+    remaining_indexes = [
+        row[0]
+        for row in await connection.execute(
+            text(
+                "SELECT indexname FROM pg_indexes "
+                "WHERE schemaname = 'public' "
+                "AND (indexname LIKE 'idx_oauth_account_%' "
+                "OR indexname LIKE 'ix_oauth_accounts_%')"
+            )
+        )
+    ]
+    assert remaining_indexes == []
+
+
+@pytest.fixture(name="database_url", scope="module")
+def database_url_fixture() -> Iterator[str]:
+    url = os.environ.get("MIGRATION_TEST_DATABASE_URL")
+    if url:
+        yield url
+        return
+
+    with managed_postgres_container(image="postgres:16-alpine") as container:
+        yield (
+            f"postgresql://{container.username}:{container.password}"
+            f"@{container.get_container_host_ip()}:{container.get_exposed_port(5432)}"
+            f"/{container.dbname}"
+        )
+
+
+@pytest.mark.asyncio
+async def test_oauth_accounts_drop_migration_round_trip(database_url: str) -> None:
+    _run_alembic(database_url, "upgrade", PARENT_REVISION)
+
+    engine = create_async_engine(
+        database_url.replace("postgresql://", "postgresql+asyncpg://")
+    )
+    try:
+        async with engine.connect() as conn:
+            row_count = await conn.scalar(text("SELECT count(*) FROM oauth_accounts"))
+            assert row_count == 0
+
+            other_type_refs = await conn.scalar(
+                text(
+                    "SELECT count(*) FROM pg_attribute a "
+                    "JOIN pg_type t ON a.atttypid = t.oid "
+                    "JOIN pg_class c ON c.oid = a.attrelid "
+                    "WHERE t.typname = 'oauth_provider' "
+                    "AND c.relkind IN ('r', 'p', 'v', 'm', 'f') "
+                    "AND c.relname <> 'oauth_accounts' "
+                    "AND a.attnum > 0 AND NOT a.attisdropped"
+                )
+            )
+            assert other_type_refs == 0
+
+            parent_snapshot = await _snapshot_oauth_accounts(conn)
+
+        assert parent_snapshot.columns
+        assert parent_snapshot.enum_labels
+        col_defaults = {col[0]: col[4] for col in parent_snapshot.columns}
+        assert col_defaults["first_connected_at"] == "now()"
+        constraint_defs = {name: defn for name, _, defn in parent_snapshot.constraints}
+        assert "uq_oauth_provider_user" in constraint_defs
+        assert any(
+            "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE" in defn
+            for defn in constraint_defs.values()
+        )
+        explicit_indexes = [
+            name
+            for name, _ in parent_snapshot.indexes
+            if name.startswith(("idx_oauth_account_", "ix_oauth_accounts_"))
+        ]
+        assert len(explicit_indexes) == 7
+
+        _run_alembic(database_url, "upgrade", DROP_REVISION)
+
+        async with engine.connect() as conn:
+            await _assert_oauth_schema_absent(conn)
+            audit_labels = {
+                row[0]
+                for row in await conn.execute(
+                    text(
+                        "SELECT e.enumlabel FROM pg_enum e "
+                        "JOIN pg_type t ON t.oid = e.enumtypid "
+                        "WHERE t.typname = 'audit_event_type'"
+                    )
+                )
+            }
+            assert {
+                "oauth_connected",
+                "oauth_disconnected",
+                "oauth_login",
+            } <= audit_labels
+
+        _run_alembic(database_url, "downgrade", PARENT_REVISION)
+
+        async with engine.connect() as conn:
+            downgraded_snapshot = await _snapshot_oauth_accounts(conn)
+
+        assert downgraded_snapshot == parent_snapshot
+
+        _run_alembic(database_url, "upgrade", DROP_REVISION)
+
+        async with engine.connect() as conn:
+            await _assert_oauth_schema_absent(conn)
+    finally:
+        await engine.dispose()
