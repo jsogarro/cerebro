@@ -1,8 +1,7 @@
 """Tests for audit logging security behavior."""
 
-from datetime import UTC, datetime, timedelta
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -81,30 +80,6 @@ class TestAuditLogger:
         )
 
         assert logger.metrics["alerts_generated"] >= 0
-
-    @pytest.mark.asyncio
-    async def test_compliance_report(self, db_session: Any) -> None:
-        """Test compliance report generation."""
-        logger = AuditLogger(db_session=db_session)
-        mock_logs = [
-            MagicMock(
-                event_type=AuditEventType.DATA_ACCESSED,
-                metadata={"consent_verified": True},
-            ),
-            MagicMock(event_type=AuditEventType.DATA_EXPORTED, metadata={}),
-        ]
-
-        with patch.object(logger, "query_logs", return_value=mock_logs):
-            report = await logger.generate_compliance_report(
-                start_date=datetime.now(UTC) - timedelta(days=30),
-                end_date=datetime.now(UTC),
-                compliance_type="gdpr",
-            )
-
-        assert report["compliance_type"] == "gdpr"
-        assert "summary" in report
-        assert "violations" in report
-        assert "recommendations" in report
 
     def test_as_columns_truncates_oversized_action_and_user_agent(self) -> None:
         """Oversized action and user_agent are bounded to AuditLog VARCHAR limits."""

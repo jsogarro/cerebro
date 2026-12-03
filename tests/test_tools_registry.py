@@ -5,7 +5,8 @@ import pytest
 from src.agents.tools.arithmetic_tool import ArithmeticTool
 from src.agents.tools.base_tool import ToolResult
 from src.agents.tools.datetime_tool import DatetimeTool
-from src.agents.tools.registry import ToolRegistry, create_default_registry
+from src.agents.tools.registry import ToolRegistry
+from src.agents.tools.unit_conversion_tool import UnitConversionTool
 
 
 class TestToolRegistry:
@@ -104,19 +105,13 @@ class TestToolRegistry:
         registry.register(DatetimeTool())
         assert len(registry) == 2
 
-    def test_create_default_registry(self):
-        """Test creating default registry with built-in tools."""
-        registry = create_default_registry()
-
-        assert len(registry) >= 3  # At least arithmetic, datetime, unit_conversion
-        assert registry.has_tool("arithmetic")
-        assert registry.has_tool("datetime_info")
-        assert registry.has_tool("unit_conversion")
-
     @pytest.mark.asyncio
-    async def test_default_registry_tools_work(self):
-        """Test that tools in default registry are functional."""
-        registry = create_default_registry()
+    async def test_builtin_tools_work_in_registry(self):
+        """Test that built-in tools registered on ToolRegistry are functional."""
+        registry = ToolRegistry()
+        registry.register(ArithmeticTool())
+        registry.register(DatetimeTool())
+        registry.register(UnitConversionTool())
 
         # Test arithmetic
         result = await registry.execute("arithmetic", {"expression": "10 / 2"})

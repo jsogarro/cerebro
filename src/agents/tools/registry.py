@@ -255,28 +255,10 @@ def _result_of(outcome: ToolOutcome) -> ToolResult:
     )
 
 
-def create_default_registry(
-    *,
-    boundary: ToolBoundary | None = None,
-    audit_store: ToolAuditStore | None = None,
-) -> ToolRegistry:
-    """Create a registry with all built-in internal tools."""
-    from src.agents.tools.arithmetic_tool import ArithmeticTool
-    from src.agents.tools.datetime_tool import DatetimeTool
-    from src.agents.tools.unit_conversion_tool import UnitConversionTool
-
-    registry = ToolRegistry(boundary=boundary, audit_store=audit_store)
-    registry.register(ArithmeticTool())
-    registry.register(DatetimeTool())
-    registry.register(UnitConversionTool())
-    return registry
-
-
 __all__ = [
     "DEFAULT_INTERNAL_INPUT_TRUST",
     "INTERNAL_TOOL_MAX_INPUT_TRUST",
     "INTERNAL_TOOL_SENSITIVITY",
     "InternalToolOutput",
     "ToolRegistry",
-    "create_default_registry",
 ]

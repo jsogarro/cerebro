@@ -33,8 +33,6 @@ Callers authenticate with RS256-signed JWTs issued by the `/api/v1/auth` routes 
 4. It resolves the shared `JWTService` and calls `validate_token`. A `JWTError` returns `401` ("Invalid authentication token"). An unavailable service, key store or revocation store (`AuthenticationServiceUnavailableError`, `JWTServiceUnavailableError` or any other exception) returns `503` with code `AUTHENTICATION_SERVICE_UNAVAILABLE`.
 5. On success it stores the identity on the request (`user_id` is the token `sub`) and calls the next layer.
 
-The constructor argument `exclude_paths` is accepted and ignored: access is defined only by the exact allowlist, so a newly mounted route is protected by default.
-
 `get_current_token` is a FastAPI dependency that reuses the payload set by the middleware and otherwise validates the bearer credential itself (`401` for a missing or invalid token, `503` when the service is unavailable). Domain routers attach it at router or route level; see [HTTP API](03-http-api.md#routers).
 
 ### WebSocket authentication
@@ -143,7 +141,7 @@ Tokens carry `roles` and `permissions` lists (see [Auth endpoints](#auth-endpoin
 
 1. Revoke every token of the user (`revoke_all_user_tokens`). If the token store is unavailable the route returns `503` and deletes nothing.
 2. Delete, in order, the user's `generated_reports` (rows owned by the user or attached to the user's projects; `report_formats` follow through the database cascade), `research_results` and `workflow_checkpoints` of the user's projects, the user's `research_projects` and the `users` row.
-3. Commit, then emit an `ACCOUNT_DELETED` audit event (feeds the `account_deletions` count of the GDPR compliance report) when `app.state.audit_logger` is attached.
+3. Commit, then emit an `ACCOUNT_DELETED` audit event when `app.state.audit_logger` is attached.
 4. Return `{"user_id", "deleted": {...counts, memory}, "not_erased": {...}, "audit_recorded"}`. `audit_recorded` is false when no audit logger is attached or the event could not be persisted; the erasure is already committed, so that failure is logged rather than returned as an error. `not_erased` names every store the route does not erase: `audit_logs` and `agent_runs` are retained (the audit trail keeps denormalized username/email and the subject id), and `memory` is reported `not_configured` when no memory backend is attached.
 
 The API lifespan attaches `app.state.memory_system` via `create_memory_system(settings)`. After committing the PostgreSQL deletes, `delete_user_gdpr` calls `MultiTierMemorySystem.purge_user_data(user_id, organization_id=...)`, which erases working (Redis), episodic (`episodic_events` and `episodic_sessions`), semantic (Qdrant), and procedural entries and reports per-tier counts under `deleted.memory`. If any configured store is unavailable or fails, the route returns HTTP `503` with `erasure_status: "incomplete"`, `memory_purged: false`, and sanitized error codes in `failed_stores` (`store_unavailable` or `erasure_failed`).

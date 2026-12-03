@@ -28,7 +28,8 @@ from pydantic import BaseModel
 from src.agents.tools import finance_math
 from src.agents.tools.arithmetic_tool import ArithmeticTool
 from src.agents.tools.base_tool import AgentTool, ToolResult
-from src.agents.tools.registry import ToolRegistry, create_default_registry
+from src.agents.tools.registry import ToolRegistry
+from tests.helpers.tool_registry import create_default_registry
 
 
 class _EchoParams(BaseModel):

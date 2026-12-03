@@ -8,7 +8,6 @@ The API records an audit trail of requests, sets browser security headers on eve
 |---|---|---|---|
 | Request audit trail | Active | every route except the unaudited paths | `src/security/audit_middleware.py` (`AuditTrailMiddleware`) |
 | Audit logger (buffer, flush, alerts) | Active | started in the application `lifespan` | `src/security/audit_logger.py` (`AuditLogger`) |
-| Audit query and compliance report | Not wired | none | `src/security/audit_logger.py` (`AuditLogger.query_logs`, `AuditLogger.generate_compliance_report`) |
 | Rejected-request log line | Active | every request | `src/security/audit_middleware.py` (`log_rejected_requests`) |
 | Security response headers | Active | every response except CORS preflights answered by `CORSMiddleware` | `src/security/headers.py` (`SecurityHeadersMiddleware`), `src/security/security_headers.py` |
 | Delimiter escaping of worker output | Active | research supervisor prompts | `src/security/content_sanitizer.py` (`escape_for_delimited_prompt`) |
@@ -66,7 +65,7 @@ After buffering an event, `AuditLogger` checks alert conditions and writes a `se
 - `LOGIN_FAILED` events that carry a user id create a `HIGH` alert at 5 failures in 15 minutes (threshold key `failed_login_attempts`).
 - `RATE_LIMIT_EXCEEDED` events trigger a `MEDIUM` alert check at 1 sampled event (threshold key `rate_limit_exceeded`, default `1`; rejections are sampled per caller per window, and when configured above `1`, recent events are counted in a 5-minute window per user id or client address). Crossing any alert threshold does not guarantee a new `security_alerts` row: repeat alerts for the same `(alert_type, user_id, ip_address)` are suppressed for 900 seconds in process memory (`_ALERT_SUPPRESSION`).
 
-The other keys in the default threshold map (`suspicious_activity`, `unauthorized_access`, `data_exfiltration`, `sql_injection_attempt`, `xss_attempt`) are never read. `AlertType` has 26 members, `AlertSeverity` has `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` and `AlertStatus` has `NEW`, `ACKNOWLEDGED`, `INVESTIGATING`, `RESOLVED`, `FALSE_POSITIVE`, `ESCALATED`.
+`AlertType` has 26 members, `AlertSeverity` has `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` and `AlertStatus` has `NEW`, `ACKNOWLEDGED`, `INVESTIGATING`, `RESOLVED`, `FALSE_POSITIVE`, `ESCALATED`.
 
 ### Rejected requests
 
@@ -74,9 +73,11 @@ The other keys in the default threshold map (`suspicious_activity`, `unauthorize
 
 ### Audit queries
 
-> **Not wired.** `AuditLogger.query_logs` filters `audit_logs` and `AuditLogger.generate_compliance_report` summarises a date range, but no route or other production code outside `AuditLogger` calls either (`generate_compliance_report` calls `query_logs`). The superuser-only `/api/v1/admin` routes below read the tables directly. `generate_compliance_report` produces a summary only for `compliance_type="gdpr"`.
+Superuser-only routes in `src/api/routes/admin_security.py` read and update the audit tables directly:
 
-`POST /api/v1/admin/alerts/{alert_id}/acknowledge` (superuser only, with the other `/api/v1/admin` reads) marks a `security_alerts` row `acknowledged` and records the acknowledging user's id in `acknowledged_by`; an unknown id returns 404.
+- `GET /api/v1/admin/audit-events` returns `audit_logs` rows newest first, with optional `event_type` filtering and bounded `limit`/`offset` pagination (`limit` 1–200, default 50).
+- `GET /api/v1/admin/alerts` returns `security_alerts` rows newest first, with optional `alert_type` and `status` filtering and bounded `limit`/`offset` pagination (`limit` 1–200, default 50).
+- `POST /api/v1/admin/alerts/{alert_id}/acknowledge` marks a `security_alerts` row `acknowledged` and records the acknowledging user's id in `acknowledged_by`; an unknown id returns 404.
 
 ## Security headers
 
@@ -185,7 +186,7 @@ All four probes are in the public-route allowlist.
 ## Source map
 
 - `src/security/audit_middleware.py`: `AuditTrailMiddleware`, `log_rejected_requests`
-- `src/security/audit_logger.py`: `AuditLogger`: buffering, flush, alerts, query and compliance methods
+- `src/security/audit_logger.py`: `AuditLogger`: buffering, flush and alerts
 - `src/security/headers.py`: `SecurityHeadersMiddleware`; `src/security/security_headers.py` re-exports it
 - `src/security/content_sanitizer.py`: `ContentSanitizer`, `escape_for_delimited_prompt`
 - `src/security/login_throttle.py`: failed-login lockout counter
