@@ -115,7 +115,12 @@ interface DualUploadItemConfig {
   sourceUri: string;
   locator: string;
   getSourceStatus?: (evidenceFetchCount: number) => 'available' | 'source_purged';
-  getExcerpt: (fetchCount: number) => Promise<string | null> | string | null;
+  getExcerpt?: (fetchCount: number) => Promise<string | null> | string | null;
+  getExcerptResponse?: (
+    fetchCount: number,
+  ) =>
+    | Promise<{ status: number; body: Record<string, unknown> }>
+    | { status: number; body: Record<string, unknown> };
 }
 
 async function installDualUploadRevalidationRoutes(
@@ -168,7 +173,16 @@ async function installDualUploadRevalidationRoutes(
     if (upload) {
       const count = (excerpts[upload.evidenceId] ?? 0) + 1;
       excerpts[upload.evidenceId] = count;
-      const excerpt = await upload.getExcerpt(count);
+      if (upload.getExcerptResponse) {
+        const response = await upload.getExcerptResponse(count);
+        await route.fulfill({
+          status: response.status,
+          contentType: 'application/json',
+          body: JSON.stringify(response.body),
+        });
+        return;
+      }
+      const excerpt = upload.getExcerpt ? await upload.getExcerpt(count) : null;
       await fulfillJson(route, {
         evidence_id: upload.evidenceId,
         run_id: config.runId,
@@ -1352,8 +1366,12 @@ test.describe('inspectable run detail', () => {
     await expect(page.getByText(secretExcerpt)).toBeVisible();
 
     const beforeSleep = await page.evaluate(() => Date.now());
+    await page.clock.pauseAt(beforeSleep);
     await page.clock.setSystemTime(beforeSleep + 65_000);
+    await page.clock.runFor(0);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.clock.runFor(0);
 
     await expect(page.getByText(secretExcerpt)).toHaveCount(0);
     expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
@@ -1571,6 +1589,360 @@ test.describe('inspectable run detail', () => {
     await expect(record.locator('.wb-badge')).toContainText('Unavailable');
     await expect(record.locator('.wb-badge')).toContainText('(reported as "source_purged")');
     await expect(record.locator('.wb-badge')).not.toContainText('(reported as "unavailable")');
+  });
+
+  test('expires offline uploaded-document excerpt when wall clock rolls back 5 minutes before a 65-second sleep', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-rollback-then-sleep';
+    const evidenceId = 'ev-upload-rollback-sleep';
+    const contentSha256 = '4'.repeat(64);
+    const secretExcerpt =
+      'Offline upload excerpt that must expire across 65s sleep after a 5m rollback.';
+    const tracker = await installUploadRevalidationRoutes(page, {
+      runId,
+      evidenceId,
+      contentSha256,
+      objective: 'Verify rollback followed by sleep still expires offline upload excerpts.',
+      sourceUri: 'urn:cerebro:upload:rollback-then-sleep',
+      locator: 'char:0-76',
+      getExcerptResponse: () => ({
+        status: 200,
+        body: {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'char:0-76',
+          content_sha256: contentSha256,
+          availability: 'available',
+          excerpt: secretExcerpt,
+        },
+      }),
+    });
+
+    await page.clock.install({ time: new Date('2026-12-03T12:00:00Z') });
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
+
+    await page.context().setOffline(true);
+    await page.clock.runFor(5_000);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+
+    const beforeRollback = await page.evaluate(() => Date.now());
+    await page.clock.setSystemTime(beforeRollback - 300_000);
+    await page.clock.runFor(1_000);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+
+    const beforeSleep = await page.evaluate(() => ({
+      wall: Date.now(),
+      mono: performance.now(),
+    }));
+    await page.clock.setSystemTime(beforeSleep.wall + 65_000);
+    const afterSleep = await page.evaluate(() => ({
+      wall: Date.now(),
+      mono: performance.now(),
+    }));
+    expect(afterSleep.wall - beforeSleep.wall).toBeGreaterThanOrEqual(65_000);
+    expect(afterSleep.mono - beforeSleep.mono).toBeLessThan(1_000);
+
+    await page.clock.runFor(2_000);
+    await expect(page.getByText(secretExcerpt)).toHaveCount(0);
+    await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
+    expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
+
+    await page.context().setOffline(false);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(tracker.getCounts().evidence).toBeGreaterThanOrEqual(2);
+    expect(tracker.getCounts().excerpt).toBeGreaterThanOrEqual(2);
+  });
+
+  test('preserves pre-rollback elapsed age and per-upload deadlines across a wall-clock rollback and sleep', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-rollback-sleep-per-upload';
+    const earlyId = 'ev-upload-rollback-early';
+    const lateId = 'ev-upload-rollback-late';
+    const earlySha = '5'.repeat(64);
+    const lateSha = '6'.repeat(64);
+    const earlyExcerpt = 'Early upload excerpt expiring after 41s awake, 5m rollback, and 25s sleep.';
+    const lateExcerpt = 'Late upload excerpt staying live across 25s sleep after 5m rollback.';
+    const lateRequested = createDeferred();
+    const lateGate = createDeferred();
+
+    await installDualUploadRevalidationRoutes(page, {
+      runId,
+      objective:
+        'Verify pre-rollback elapsed age and per-upload deadlines hold across rollback and sleep.',
+      uploads: [
+        {
+          evidenceId: earlyId,
+          contentSha256: earlySha,
+          sourceUri: 'urn:cerebro:upload:rollback-early',
+          locator: 'char:0-74',
+          getExcerpt: () => earlyExcerpt,
+        },
+        {
+          evidenceId: lateId,
+          contentSha256: lateSha,
+          sourceUri: 'urn:cerebro:upload:rollback-late',
+          locator: 'char:0-68',
+          getExcerpt: async (count) => {
+            if (count === 1) {
+              lateRequested.resolve();
+              await lateGate.promise;
+            }
+            return lateExcerpt;
+          },
+        },
+      ],
+    });
+
+    await page.clock.install({ time: new Date('2026-12-03T12:00:00Z') });
+    const earlyFirstResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${earlyId}/excerpt`),
+    );
+    const lateFirstResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${lateId}/excerpt`),
+    );
+    await page.goto(`/app/runs/${runId}`);
+
+    await earlyFirstResponse;
+    await lateRequested.promise;
+    await page.clock.runFor(100);
+    await page.clock.runFor(40_000);
+
+    lateGate.resolve();
+    await lateFirstResponse;
+
+    await expect(page.getByText(earlyExcerpt)).toBeVisible();
+    await expect(page.getByText(lateExcerpt)).toBeVisible();
+
+    await page.context().setOffline(true);
+    const beforeRollback = await page.evaluate(() => Date.now());
+    await page.clock.setSystemTime(beforeRollback - 300_000);
+    await page.clock.runFor(1_000);
+    await expect(page.getByText(earlyExcerpt)).toBeVisible();
+    await expect(page.getByText(lateExcerpt)).toBeVisible();
+
+    const beforeFirstSleep = await page.evaluate(() => Date.now());
+    await page.clock.setSystemTime(beforeFirstSleep + 25_000);
+    await page.clock.runFor(2_000);
+
+    await expect(page.getByText(earlyExcerpt)).toHaveCount(0);
+    await expect(page.getByText(lateExcerpt)).toBeVisible();
+
+    const beforeSecondSleep = await page.evaluate(() => Date.now());
+    await page.clock.setSystemTime(beforeSecondSleep + 40_000);
+    await page.clock.runFor(2_000);
+
+    await expect(page.getByText(lateExcerpt)).toHaveCount(0);
+  });
+
+  test('retries a 503 upload excerpt independently while a slow sibling excerpt remains pending', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-503-independent-retry';
+    const retryId = 'ev-upload-503-retry';
+    const slowId = 'ev-upload-503-slow-sibling';
+    const retrySha = '7'.repeat(64);
+    const slowSha = '8'.repeat(64);
+    const initialRetryExcerpt = 'Upload A initial excerpt before transient 503.';
+    const recoveredRetryExcerpt = 'Upload A recovered excerpt while sibling B is still pending.';
+    const slowExcerpt = 'Upload B sibling excerpt whose 30s revalidation remains pending.';
+    const slowSecondRequested = createDeferred();
+    const slowSecondGate = createDeferred();
+
+    const tracker = await installDualUploadRevalidationRoutes(page, {
+      runId,
+      objective:
+        'Verify a 503 upload excerpt retries independently while a sibling excerpt request hangs.',
+      uploads: [
+        {
+          evidenceId: retryId,
+          contentSha256: retrySha,
+          sourceUri: 'urn:cerebro:upload:retry-503',
+          locator: 'char:0-60',
+          getExcerptResponse: (count) =>
+            count === 2
+              ? { status: 503, body: { detail: 'Temporary upstream outage for upload A' } }
+              : {
+                  status: 200,
+                  body: {
+                    evidence_id: retryId,
+                    run_id: runId,
+                    locator: 'char:0-60',
+                    content_sha256: retrySha,
+                    availability: 'available',
+                    excerpt: count === 1 ? initialRetryExcerpt : recoveredRetryExcerpt,
+                  },
+                },
+        },
+        {
+          evidenceId: slowId,
+          contentSha256: slowSha,
+          sourceUri: 'urn:cerebro:upload:slow-sibling-503',
+          locator: 'char:0-64',
+          getExcerpt: async (count) => {
+            if (count === 2) {
+              slowSecondRequested.resolve();
+              await slowSecondGate.promise;
+            }
+            return slowExcerpt;
+          },
+        },
+      ],
+    });
+
+    await page.clock.install();
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(initialRetryExcerpt)).toBeVisible();
+    await expect(page.getByText(slowExcerpt)).toBeVisible();
+    expect(tracker.getCounts().excerpts).toEqual({ [retryId]: 1, [slowId]: 1 });
+
+    const retry503Response = page.waitForResponse(
+      (response) =>
+        response.url().includes(`/runs/${runId}/evidence/${retryId}/excerpt`) &&
+        response.status() === 503,
+    );
+    await page.clock.runFor(30_000);
+    await retry503Response;
+    await slowSecondRequested.promise;
+
+    await expect(page.getByText(initialRetryExcerpt)).toHaveCount(0);
+    await expect(page.getByText(retrySha.slice(0, 12))).toBeVisible();
+    await expect(page.getByText(slowExcerpt)).toBeVisible();
+    expect(tracker.getCounts().excerpts).toEqual({ [retryId]: 2, [slowId]: 2 });
+
+    const retryRecoveredResponse = page.waitForResponse(
+      (response) =>
+        response.url().includes(`/runs/${runId}/evidence/${retryId}/excerpt`) &&
+        response.status() === 200,
+    );
+    await page.clock.runFor(30_000);
+    await retryRecoveredResponse;
+
+    await expect(page.getByText(recoveredRetryExcerpt)).toBeVisible();
+    await expect(page.getByText(slowExcerpt)).toHaveCount(0);
+    expect(tracker.getCounts().excerpts[retryId]).toBeGreaterThanOrEqual(3);
+    expect(tracker.getCounts().excerpts[slowId]).toBe(2);
+
+    const slowSecondResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${slowId}/excerpt`),
+    );
+    slowSecondGate.resolve();
+    await slowSecondResponse;
+
+    await expect(page.getByText(recoveredRetryExcerpt)).toBeVisible();
+    await expect(page.getByText(slowExcerpt)).toBeVisible();
+  });
+
+  test('stops independent retries for a 503 upload once a retry confirms unavailable while a sibling stays pending', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-503-retry-confirmed-unavailable';
+    const retryId = 'ev-upload-503-confirmed-gone';
+    const slowId = 'ev-upload-503-still-pending';
+    const retrySha = '9'.repeat(64);
+    const slowSha = 'a'.repeat(64);
+    const initialRetryExcerpt = 'Upload A initial excerpt before 503 then confirmed purge.';
+    const slowExcerpt = 'Upload B sibling excerpt still pending during confirmed purge.';
+    const slowSecondRequested = createDeferred();
+    const slowSecondGate = createDeferred();
+
+    const tracker = await installDualUploadRevalidationRoutes(page, {
+      runId,
+      objective:
+        'Verify independent retry stops when confirmed unavailable while sibling stays pending.',
+      uploads: [
+        {
+          evidenceId: retryId,
+          contentSha256: retrySha,
+          sourceUri: 'urn:cerebro:upload:retry-confirmed-gone',
+          locator: 'char:0-57',
+          getExcerptResponse: (count) => {
+            if (count === 1) {
+              return {
+                status: 200,
+                body: {
+                  evidence_id: retryId,
+                  run_id: runId,
+                  locator: 'char:0-57',
+                  content_sha256: retrySha,
+                  availability: 'available',
+                  excerpt: initialRetryExcerpt,
+                },
+              };
+            }
+            if (count === 2) {
+              return { status: 503, body: { detail: 'Transient upstream error' } };
+            }
+            return {
+              status: 200,
+              body: {
+                evidence_id: retryId,
+                run_id: runId,
+                locator: 'char:0-57',
+                content_sha256: retrySha,
+                availability: 'unavailable',
+                excerpt: null,
+              },
+            };
+          },
+        },
+        {
+          evidenceId: slowId,
+          contentSha256: slowSha,
+          sourceUri: 'urn:cerebro:upload:slow-confirmed-gone',
+          locator: 'char:0-62',
+          getExcerpt: async (count) => {
+            if (count === 2) {
+              slowSecondRequested.resolve();
+              await slowSecondGate.promise;
+            }
+            return count === 1 ? slowExcerpt : null;
+          },
+        },
+      ],
+    });
+
+    await page.clock.install();
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(initialRetryExcerpt)).toBeVisible();
+    await expect(page.getByText(slowExcerpt)).toBeVisible();
+
+    const retry503Response = page.waitForResponse(
+      (response) =>
+        response.url().includes(`/runs/${runId}/evidence/${retryId}/excerpt`) &&
+        response.status() === 503,
+    );
+    await page.clock.runFor(30_000);
+    await retry503Response;
+    await slowSecondRequested.promise;
+    await expect(page.getByText(initialRetryExcerpt)).toHaveCount(0);
+
+    const confirmedUnavailableResponse = page.waitForResponse(
+      (response) =>
+        response.url().includes(`/runs/${runId}/evidence/${retryId}/excerpt`) &&
+        response.status() === 200,
+    );
+    await page.clock.runFor(30_000);
+    await confirmedUnavailableResponse;
+    await page.clock.runFor(1_000);
+    expect(tracker.getCounts().excerpts[retryId]).toBe(3);
+
+    await page.clock.runFor(30_000);
+    await page.clock.runFor(1_000);
+    expect(tracker.getCounts().excerpts[retryId]).toBe(3);
+
+    const slowSecondResponse = page.waitForResponse((response) =>
+      response.url().includes(`/runs/${runId}/evidence/${slowId}/excerpt`),
+    );
+    slowSecondGate.resolve();
+    await slowSecondResponse;
+
+    const evidenceAfterBothUnavailable = tracker.getCounts().evidence;
+    await page.clock.runFor(60_000);
+    expect(tracker.getCounts().evidence).toBe(evidenceAfterBothUnavailable);
   });
 
 });

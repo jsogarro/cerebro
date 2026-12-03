@@ -9,6 +9,7 @@ import {
   adaptRun,
   adaptRunCollection,
   adaptTask,
+  advanceUploadClock,
   applyUploadEvidenceUpdate,
   evidenceRefetchInterval,
   expireStaleUploadEvidence,
@@ -781,5 +782,104 @@ test.describe('workbench transport contracts', () => {
     });
     expect(afterLateWallSleep.uploadExcerptReceivedAt).toBeUndefined();
     expect(afterLateWallSleep.uploadExcerptWallReceivedAt).toBeUndefined();
+  });
+
+  test('preserves elapsed age across backward wall-clock rollbacks followed by sleep while keeping per-upload deadlines', () => {
+    const base = adaptEvidenceCollection({
+      items: [
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-early',
+          source_type: 'uploaded_document',
+          excerpt: 'Early upload excerpt',
+        },
+        {
+          ...availableEvidenceFixture,
+          evidence_id: 'ev-upload-late',
+          source_type: 'uploaded_document',
+          excerpt: 'Late upload excerpt',
+        },
+      ],
+    });
+
+    // t=0: early upload arrives.
+    const t0 = advanceUploadClock(null, { monotonicMs: 1_000, wallMs: 1_000_000 });
+    expect(t0.elapsedMs).toBe(1_000);
+
+    // t=40s awake: late upload arrives.
+    const t40 = advanceUploadClock(t0, { monotonicMs: 41_000, wallMs: 1_040_000 });
+    expect(t40.elapsedMs).toBe(41_000);
+
+    const batch = {
+      ...base,
+      uploadExcerptReceivedAt: {
+        'ev-upload-early': t0.elapsedMs,
+        'ev-upload-late': t40.elapsedMs,
+      },
+      uploadExcerptWallReceivedAt: {
+        'ev-upload-early': t0.lastWallMs,
+        'ev-upload-late': t40.lastWallMs,
+      },
+    };
+
+    // Wall clock rolls back 5 minutes while awake (+1s monotonic).
+    const afterRollback = advanceUploadClock(t40, { monotonicMs: 42_000, wallMs: 741_000 });
+    expect(afterRollback.elapsedMs).toBe(42_000);
+    expect(
+      expireStaleUploadEvidence(batch, {
+        monotonicMs: afterRollback.elapsedMs,
+        wallMs: afterRollback.lastWallMs,
+      }),
+    ).toBe(batch);
+
+    // Laptop sleeps 25s (monotonic paused at 42_000, wall advances +25_000 from rolled-back base):
+    // early upload has 42s + 25s = 67s >= 60s and expires; late upload has 2s + 25s = 27s and stays live.
+    const afterFirstSleep = advanceUploadClock(afterRollback, {
+      monotonicMs: 42_000,
+      wallMs: 766_000,
+    });
+    expect(afterFirstSleep.elapsedMs).toBe(67_000);
+    const expiredEarly = expireStaleUploadEvidence(batch, {
+      monotonicMs: afterFirstSleep.elapsedMs,
+      wallMs: afterFirstSleep.lastWallMs,
+    });
+    expect(expiredEarly.items[0]).toMatchObject({
+      id: 'ev-upload-early',
+      availability: 'unavailable',
+      excerpt: null,
+    });
+    expect(expiredEarly.items[1]).toMatchObject({
+      id: 'ev-upload-late',
+      availability: 'available',
+      excerpt: 'Late upload excerpt',
+    });
+    expect(
+      nextUploadEvidenceRemainingMs(expiredEarly, {
+        monotonicMs: afterFirstSleep.elapsedMs,
+        wallMs: afterFirstSleep.lastWallMs,
+      }),
+    ).toBe(34_000);
+
+    // Another 35s sleep (monotonic still paused) pushes late upload to 62s >= 60s.
+    const afterSecondSleep = advanceUploadClock(afterFirstSleep, {
+      monotonicMs: 42_000,
+      wallMs: 801_000,
+    });
+    expect(afterSecondSleep.elapsedMs).toBe(102_000);
+    const expiredLate = expireStaleUploadEvidence(expiredEarly, {
+      monotonicMs: afterSecondSleep.elapsedMs,
+      wallMs: afterSecondSleep.lastWallMs,
+    });
+    expect(expiredLate.items[1]).toMatchObject({
+      id: 'ev-upload-late',
+      availability: 'unavailable',
+      excerpt: null,
+    });
+
+    // Normal monotonic expiry after a 5m rollback with no sleep still fires at 60s.
+    const monoT0 = advanceUploadClock(null, { monotonicMs: 5_000, wallMs: 2_000_000 });
+    const monoRollback = advanceUploadClock(monoT0, { monotonicMs: 25_000, wallMs: 1_720_000 });
+    const monoT60 = advanceUploadClock(monoRollback, { monotonicMs: 65_000, wallMs: 1_760_000 });
+    expect(monoT60.elapsedMs - monoT0.elapsedMs).toBe(60_000);
   });
 });
