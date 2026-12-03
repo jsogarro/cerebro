@@ -96,6 +96,9 @@ _QUERY_CREDENTIAL_SUFFIXES: Final[tuple[str, ...]] = (
     "secretkey",
     "signingkey",
     "authkey",
+    "subscriptionkey",
+    "functionskey",
+    "functionkey",
     "token",
     "secret",
     "password",
@@ -473,7 +476,7 @@ def _upload_canonical_locator(raw_locator: str) -> str | None:
         return None
 
 
-def _sanitize_http_uri(cleaned: str, *, matcher: _SecretMatcher) -> str | None:
+def _parse_http_uri(cleaned: str) -> tuple[str, str, str, str, str, str] | None:
     _, raw_converged = _decode_variants(cleaned)
     if not raw_converged:
         return None
@@ -487,9 +490,24 @@ def _sanitize_http_uri(cleaned: str, *, matcher: _SecretMatcher) -> str | None:
     if authority is None:
         return None
     hostport, hostname = authority
-    path = _strip_nested_url_userinfo(parsed.path)
-    query = _strip_nested_url_userinfo(parsed.query)
-    fragment = _strip_nested_url_userinfo(parsed.fragment)
+    return (
+        parsed.scheme,
+        hostport,
+        hostname,
+        parsed.path,
+        parsed.query,
+        parsed.fragment,
+    )
+
+
+def _sanitize_http_uri(cleaned: str, *, matcher: _SecretMatcher) -> str | None:
+    parsed = _parse_http_uri(cleaned)
+    if parsed is None:
+        return None
+    scheme, hostport, hostname, raw_path, raw_query, raw_fragment = parsed
+    path = _strip_nested_url_userinfo(raw_path)
+    query = _strip_nested_url_userinfo(raw_query)
+    fragment = _strip_nested_url_userinfo(raw_fragment)
     if path is None or query is None or fragment is None:
         return None
     path = _sanitize_path_matrix_params(path)
@@ -497,7 +515,7 @@ def _sanitize_http_uri(cleaned: str, *, matcher: _SecretMatcher) -> str | None:
     fragment = _sanitize_fragment(fragment)
     if path is None or query is None or fragment is None:
         return None
-    rebuilt = urlunsplit((parsed.scheme, hostport, path, query, fragment))
+    rebuilt = urlunsplit((scheme, hostport, path, query, fragment))
     if _has_doi_secret_variant(
         rebuilt, is_doi_host=_is_doi_resolver_host(hostname), matcher=matcher
     ):
@@ -907,6 +925,12 @@ def _index_relations(
     return {f"_:{prefix}{idx}": rel for idx, rel in enumerate(items, start=1)}
 
 
+def _json_string_ids(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return sorted({item for item in raw if isinstance(item, str)})
+
+
 def _count_relations_bounded(
     *,
     evidence_rows: Sequence[AgentEvidence],
@@ -933,14 +957,16 @@ def _count_relations_bounded(
             total += 1
         total += sum(
             1
-            for parent_id in set(ev.parent_evidence_ids or ())
+            for parent_id in _json_string_ids(ev.parent_evidence_ids)
             if parent_id != ev.evidence_id and parent_id in evidence_nodes
         )
     for claim in claims:
         if claim.artifact_id in report_nodes:
             total += 1
         total += sum(
-            1 for ev_id in set(claim.evidence_ids or ()) if ev_id in evidence_nodes
+            1
+            for ev_id in _json_string_ids(claim.evidence_ids)
+            if ev_id in evidence_nodes
         )
     for attempt in attempts:
         task = tasks_by_id.get(attempt.task_id)
@@ -980,7 +1006,7 @@ def _build_evidence_relations(
                 "prov:generatedEntity": ev_node,
                 "prov:usedEntity": evidence_nodes[parent_id],
             }
-            for parent_id in sorted(set(ev.parent_evidence_ids or ()))
+            for parent_id in _json_string_ids(ev.parent_evidence_ids)
             if parent_id != ev.evidence_id and parent_id in evidence_nodes
         )
     return wgb, wdf
@@ -1007,7 +1033,7 @@ def _build_claim_relations(
                 "prov:influencee": claim_node,
                 "prov:influencer": evidence_nodes[ev_id],
             }
-            for ev_id in sorted(set(claim.evidence_ids or ()))
+            for ev_id in _json_string_ids(claim.evidence_ids)
             if ev_id in evidence_nodes
         )
     return had_member, wib

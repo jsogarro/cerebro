@@ -242,3 +242,175 @@ async def test_provenance_edge_precount_exact_under_postgres_rls(
     assert rejected.status_code == 413, rejected.text
     assert rejected.json()["error"]["details"]["counts"]["edges"] == 12
     assert not called
+
+
+async def test_provenance_malformed_json_arrays_match_sql_edge_precount_under_postgres_rls(
+    admin_url: str,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import timedelta
+
+    from sqlalchemy import update
+
+    from src.core.claims import _provenance_loader, run_provenance
+    from src.models.db.claim_support import AgentClaimSupport
+    from src.models.db.evidence import AgentEvidence
+
+    org_a = uuid.UUID(ORG_A)
+    t0 = datetime(2026, 11, 1, tzinfo=UTC)
+    admin = create_async_engine(
+        admin_url.replace("postgresql://", "postgresql+asyncpg://")
+    )
+    try:
+        async with async_sessionmaker(admin, expire_on_commit=False)() as seed:
+            await seed.execute(text("SET session_replication_role = replica"))
+            await _seed_provenance_run(
+                seed,
+                ORG_A,
+                "prov-rls-mal",
+                upload_uri="uploaded-document://77777777-7777-7777-7777-777777777777",
+            )
+            await seed.execute(
+                update(AgentEvidence)
+                .where(AgentEvidence.evidence_id == "prov-rls-mal-ev-2")
+                .values(
+                    parent_evidence_ids=[
+                        "prov-rls-mal-ev-1",
+                        {"nested": 1},
+                        ["arr"],
+                        123,
+                        True,
+                        None,
+                        "prov-rls-mal-ev-1",
+                    ]
+                )
+            )
+            await seed.execute(
+                update(AgentClaimSupport)
+                .where(AgentClaimSupport.claim_support_id == "prov-rls-mal-cs-1")
+                .values(
+                    evidence_ids=[
+                        "prov-rls-mal-ev-1",
+                        {"nested": 2},
+                        ["arr"],
+                        456,
+                        False,
+                        None,
+                        "prov-rls-mal-ev-2",
+                    ],
+                    evidence_count=7,
+                )
+            )
+            seed.add_all(
+                [
+                    AgentEvidence(
+                        evidence_id="prov-rls-mal-ev-dict",
+                        run_id="prov-rls-mal",
+                        task_id="prov-rls-mal-task",
+                        organization_id=org_a,
+                        source_type="search_result",
+                        source_uri="https://papers.example.org/rls-mal-dict",
+                        snapshot_artifact_id="prov-rls-mal-snap-2",
+                        content_sha256="22" * 32,
+                        locator="bytes:0-10",
+                        locator_scheme="bytes",
+                        locator_start=0,
+                        locator_end=10,
+                        trust="external_untrusted",
+                        producer_kind="system",
+                        parent_evidence_ids={"prov-rls-mal-ev-1": True},  # type: ignore[arg-type]
+                        acquired_at=t0 + timedelta(seconds=40),
+                    ),
+                    AgentEvidence(
+                        evidence_id="prov-rls-mal-ev-scalar",
+                        run_id="prov-rls-mal",
+                        task_id="prov-rls-mal-task",
+                        organization_id=org_a,
+                        source_type="search_result",
+                        source_uri="https://papers.example.org/rls-mal-scalar",
+                        snapshot_artifact_id="prov-rls-mal-snap-2",
+                        content_sha256="22" * 32,
+                        locator="bytes:11-20",
+                        locator_scheme="bytes",
+                        locator_start=11,
+                        locator_end=20,
+                        trust="external_untrusted",
+                        producer_kind="system",
+                        parent_evidence_ids=42,  # type: ignore[arg-type]
+                        acquired_at=t0 + timedelta(seconds=41),
+                    ),
+                    AgentClaimSupport(
+                        claim_support_id="prov-rls-mal-cs-dict",
+                        run_id="prov-rls-mal",
+                        artifact_id="prov-rls-mal-report-1",
+                        claim_id="char:100-110",
+                        organization_id=org_a,
+                        claim_text="Dict claim",
+                        status="supported",
+                        evidence_ids={"prov-rls-mal-ev-1": True},  # type: ignore[arg-type]
+                        evidence_count=1,
+                        absent_evidence_reason=None,
+                        evaluator_id="eval",
+                        evaluator_version="1.0",
+                        producer_kind="system",
+                        explanation="ok",
+                        evaluated_at=t0 + timedelta(minutes=3, seconds=10),
+                        recorded_at=t0 + timedelta(minutes=3, seconds=10),
+                    ),
+                    AgentClaimSupport(
+                        claim_support_id="prov-rls-mal-cs-scalar",
+                        run_id="prov-rls-mal",
+                        artifact_id="prov-rls-mal-report-1",
+                        claim_id="char:111-120",
+                        organization_id=org_a,
+                        claim_text="Scalar claim",
+                        status="supported",
+                        evidence_ids=99,  # type: ignore[arg-type]
+                        evidence_count=1,
+                        absent_evidence_reason=None,
+                        evaluator_id="eval",
+                        evaluator_version="1.0",
+                        producer_kind="system",
+                        explanation="ok",
+                        evaluated_at=t0 + timedelta(minutes=3, seconds=11),
+                        recorded_at=t0 + timedelta(minutes=3, seconds=11),
+                    ),
+                ]
+            )
+            await seed.commit()
+    finally:
+        await admin.dispose()
+
+    # Exact emitted edges: base 12 + 2 snapshot edges + 2 hadMember edges = 16.
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_EDGES", 16)
+    ok = await client.get("/api/v1/runs/prov-rls-mal/provenance", headers=_as(ORG_A))
+    assert ok.status_code == 200, ok.text
+    doc = ok.json()
+    emitted = sum(
+        len(doc.get(section, {}))
+        for section in (
+            "wasGeneratedBy",
+            "wasDerivedFrom",
+            "hadMember",
+            "wasInfluencedBy",
+            "wasAssociatedWith",
+        )
+    )
+    assert emitted == 16
+
+    called = False
+
+    async def _fail_if_loaded(*args: object, **kwargs: object) -> list[object]:
+        nonlocal called
+        called = True
+        raise AssertionError("SQL edge pre-count failed to short-circuit on Postgres")
+
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_EDGES", 15)
+    monkeypatch.setattr(_provenance_loader, "_load_latest_claims_sql", _fail_if_loaded)
+    rejected = await client.get(
+        "/api/v1/runs/prov-rls-mal/provenance", headers=_as(ORG_A)
+    )
+    assert rejected.status_code == 413, rejected.text
+    assert rejected.json()["error"]["details"]["counts"]["edges"] == 16
+    assert not called

@@ -4165,3 +4165,438 @@ async def test_run_provenance_sqlite_parent_edge_precount_scales_linearly_with_i
     # Deterministic SQLite VM-instruction scaling check (quadratic is ~4x per 2x N / ~16x for 4x N).
     assert ops_200 / ops_100 < 3.0, f"Non-linear 2x scaling: {ops_100} -> {ops_200}"
     assert ops_400 / ops_100 < 6.0, f"Non-linear 4x scaling: {ops_100} -> {ops_400}"
+
+
+async def test_run_provenance_api_redacts_azure_apim_and_functions_keys(seeded) -> None:
+    from urllib.parse import quote
+
+    client, factory = seeded
+    nested_ocp = quote(
+        "https://apim.example.org/v1/items?Ocp-Apim-Subscription-Key=API_OCP_NESTED_333",
+        safe="",
+    )
+    nested_func = quote(
+        "https://func.azurewebsites.net/api/run?x-functions-key=API_FUNC_NESTED_444",
+        safe="",
+    )
+    sub_direct = "TEST_SUB_DIRECT_111"
+    ocp_direct = "TEST_OCP_DIRECT_222"
+    async with factory() as db:
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-az-keys",
+            external_uri=(
+                "https://apim.example.org/v1/search"
+                f"?subscription-key={sub_direct}"
+                f"&Ocp-Apim-Subscription-Key={ocp_direct}"
+                "&subscription_id=sub-keep"
+            ),
+        )
+        org_id = uuid.UUID(ORG_A)
+        db.add_all(
+            [
+                AgentEvidence(
+                    evidence_id="prov-az-keys-ev-nested",
+                    run_id="prov-az-keys",
+                    task_id="prov-az-keys-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri=f"https://proxy.example.org/r?next={nested_ocp}&alt={nested_func}&ref=ok",
+                    snapshot_artifact_id="prov-az-keys-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:0-10",
+                    locator_scheme="bytes",
+                    locator_start=0,
+                    locator_end=10,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=30),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-az-keys-ev-matrix-frag",
+                    run_id="prov-az-keys",
+                    task_id="prov-az-keys-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri=(
+                        "https://func.azurewebsites.net/api;x-functions-key=API_FUNC_MATRIX_555;v=2/run"
+                        "#/cb?subscription-key=API_SUB_FRAG_666&x-functions-key=API_FUNC_FRAG_777&page=1"
+                    ),
+                    snapshot_artifact_id="prov-az-keys-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:11-20",
+                    locator_scheme="bytes",
+                    locator_start=11,
+                    locator_end=20,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=31),
+                ),
+            ]
+        )
+        await db.commit()
+
+    resp = await client.get("/api/v1/runs/prov-az-keys/provenance", headers=_as(ORG_A))
+    assert resp.status_code == 200, resp.text
+    body = resp.text
+    for forbidden in (
+        sub_direct,
+        ocp_direct,
+        "API_OCP_NESTED_333",
+        "API_FUNC_NESTED_444",
+        "API_FUNC_MATRIX_555",
+        "API_SUB_FRAG_666",
+        "API_FUNC_FRAG_777",
+    ):
+        assert forbidden not in body, f"Leaked: {forbidden}"
+
+    doc = resp.json()
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert ev_by_id["prov-az-keys-ev-1"]["cerebro:source_uri"] == (
+        "https://apim.example.org/v1/search"
+        "?subscription-key=[REDACTED]"
+        "&Ocp-Apim-Subscription-Key=[REDACTED]"
+        "&subscription_id=sub-keep"
+    )
+    assert "v=2/run" in ev_by_id["prov-az-keys-ev-matrix-frag"]["cerebro:source_uri"]
+    assert "page=1" in ev_by_id["prov-az-keys-ev-matrix-frag"]["cerebro:source_uri"]
+
+
+async def test_run_provenance_malformed_json_arrays_match_sql_edge_precount(
+    seeded, monkeypatch
+) -> None:
+    from sqlalchemy import update
+
+    from src.core.claims import _provenance_loader, run_provenance
+
+    client, factory = seeded
+    org_id = uuid.UUID(ORG_A)
+    async with factory() as db:
+        await _seed_provenance_run(db, ORG_A, "prov-mal-json")
+        # Seed malformed parent_evidence_ids (dict, scalar int, string, mixed array)
+        # and malformed claim evidence_ids (dict, scalar int, string, mixed array).
+        await db.execute(
+            update(AgentEvidence)
+            .where(AgentEvidence.evidence_id == "prov-mal-json-ev-2")
+            .values(
+                parent_evidence_ids=[
+                    "prov-mal-json-ev-1",
+                    {"nested": 1},
+                    ["list"],
+                    123,
+                    True,
+                    None,
+                    "prov-mal-json-ev-1",
+                ]
+            )
+        )
+        await db.execute(
+            update(AgentClaimSupport)
+            .where(AgentClaimSupport.claim_support_id == "prov-mal-json-cs-1")
+            .values(
+                evidence_ids=[
+                    "prov-mal-json-ev-1",
+                    {"nested": 2},
+                    ["list"],
+                    456,
+                    False,
+                    None,
+                    "prov-mal-json-ev-2",
+                ],
+                evidence_count=7,
+            )
+        )
+        db.add_all(
+            [
+                AgentEvidence(
+                    evidence_id="prov-mal-json-ev-dict",
+                    run_id="prov-mal-json",
+                    task_id="prov-mal-json-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri="https://papers.example.org/mal-dict",
+                    snapshot_artifact_id="prov-mal-json-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:0-10",
+                    locator_scheme="bytes",
+                    locator_start=0,
+                    locator_end=10,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids={"prov-mal-json-ev-1": True},  # type: ignore[arg-type]
+                    acquired_at=T0 + timedelta(seconds=40),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-mal-json-ev-scalar",
+                    run_id="prov-mal-json",
+                    task_id="prov-mal-json-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri="https://papers.example.org/mal-scalar",
+                    snapshot_artifact_id="prov-mal-json-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:11-20",
+                    locator_scheme="bytes",
+                    locator_start=11,
+                    locator_end=20,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=42,  # type: ignore[arg-type]
+                    acquired_at=T0 + timedelta(seconds=41),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-mal-json-ev-str",
+                    run_id="prov-mal-json",
+                    task_id="prov-mal-json-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri="https://papers.example.org/mal-str",
+                    snapshot_artifact_id="prov-mal-json-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:21-30",
+                    locator_scheme="bytes",
+                    locator_start=21,
+                    locator_end=30,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids="prov-mal-json-ev-1",  # type: ignore[arg-type]
+                    acquired_at=T0 + timedelta(seconds=42),
+                ),
+                AgentClaimSupport(
+                    claim_support_id="prov-mal-json-cs-dict",
+                    run_id="prov-mal-json",
+                    artifact_id="prov-mal-json-report-1",
+                    claim_id="char:100-110",
+                    organization_id=org_id,
+                    claim_text="Dict claim",
+                    status="supported",
+                    evidence_ids={"prov-mal-json-ev-1": True},  # type: ignore[arg-type]
+                    evidence_count=1,
+                    absent_evidence_reason=None,
+                    evaluator_id="eval",
+                    evaluator_version="1.0",
+                    producer_kind="system",
+                    explanation="ok",
+                    evaluated_at=T0 + timedelta(minutes=3, seconds=10),
+                    recorded_at=T0 + timedelta(minutes=3, seconds=10),
+                ),
+                AgentClaimSupport(
+                    claim_support_id="prov-mal-json-cs-scalar",
+                    run_id="prov-mal-json",
+                    artifact_id="prov-mal-json-report-1",
+                    claim_id="char:111-120",
+                    organization_id=org_id,
+                    claim_text="Scalar claim",
+                    status="supported",
+                    evidence_ids=99,  # type: ignore[arg-type]
+                    evidence_count=1,
+                    absent_evidence_reason=None,
+                    evaluator_id="eval",
+                    evaluator_version="1.0",
+                    producer_kind="system",
+                    explanation="ok",
+                    evaluated_at=T0 + timedelta(minutes=3, seconds=11),
+                    recorded_at=T0 + timedelta(minutes=3, seconds=11),
+                ),
+            ]
+        )
+        await db.commit()
+
+    # Exact edge count: base 12 + 3 snapshot edges for extra ev + 2 hadMember for extra claims = 17.
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_EDGES", 17)
+    ok = await client.get("/api/v1/runs/prov-mal-json/provenance", headers=_as(ORG_A))
+    assert ok.status_code == 200, ok.text
+    doc = ok.json()
+    emitted = sum(
+        len(doc.get(section, {}))
+        for section in (
+            "wasGeneratedBy",
+            "wasDerivedFrom",
+            "hadMember",
+            "wasInfluencedBy",
+            "wasAssociatedWith",
+        )
+    )
+    assert emitted == 17
+
+    called = False
+
+    async def _fail_if_loaded(*args: Any, **kwargs: Any) -> list[Any]:
+        nonlocal called
+        called = True
+        raise AssertionError("SQL edge pre-count failed to short-circuit hydration")
+
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_EDGES", 16)
+    monkeypatch.setattr(_provenance_loader, "_load_latest_claims_sql", _fail_if_loaded)
+    rejected = await client.get(
+        "/api/v1/runs/prov-mal-json/provenance", headers=_as(ORG_A)
+    )
+    assert rejected.status_code == 413, rejected.text
+    assert rejected.json()["error"]["details"]["counts"]["edges"] == 17
+    assert not called
+
+
+async def test_run_provenance_concurrent_exports_on_shared_sqlite_static_pool(
+    seeded, tmp_path, monkeypatch
+) -> None:
+    import asyncio
+
+    from sqlalchemy import text
+
+    from src.core.claims import run_provenance
+    from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+
+    client, factory = seeded
+    async with factory() as db:
+        await _seed_provenance_run(db, ORG_A, "prov-conc-1")
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-conc-2",
+            upload_uri="uploaded-document://aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        )
+
+    # Interleave concurrent exports inside get_run so any race on BEGIN DEFERRED
+    # or sibling session close resetting driver_conn.in_transaction fails deterministically.
+    original_get_run = RunLifecycleRepository.get_run
+    snapshot_still_active: list[bool] = []
+
+    async def _yielding_get_run(
+        self: RunLifecycleRepository, run_id: str, **kwargs: Any
+    ) -> Any:
+        run = await original_get_run(self, run_id, **kwargs)
+        await asyncio.sleep(0.01)
+        conn = await self.session.connection()
+        raw = await conn.get_raw_connection()
+        driver_conn = getattr(raw, "driver_connection", None)
+        snapshot_still_active.append(
+            bool(getattr(driver_conn, "in_transaction", False))
+        )
+        return run
+
+    monkeypatch.setattr(RunLifecycleRepository, "get_run", _yielding_get_run)
+
+    # Launch concurrent HTTP exports on the shared StaticPool in-memory engine.
+    responses = await asyncio.gather(
+        client.get("/api/v1/runs/prov-conc-1/provenance", headers=_as(ORG_A)),
+        client.get("/api/v1/runs/prov-conc-2/provenance", headers=_as(ORG_A)),
+        client.get("/api/v1/runs/prov-conc-1/provenance", headers=_as(ORG_A)),
+        client.get("/api/v1/runs/no-such-run/provenance", headers=_as(ORG_A)),
+        client.get("/api/v1/runs/prov-conc-2/provenance", headers=_as(ORG_A)),
+    )
+    assert [r.status_code for r in responses] == [200, 200, 200, 404, 200], [
+        (r.status_code, r.text) for r in responses
+    ]
+    assert responses[0].json() == responses[2].json()
+    assert responses[1].json() == responses[4].json()
+    # Every sibling kept its own active transaction snapshot across the yield.
+    assert snapshot_still_active == [True] * 5
+
+    # Error exit (413) must also release the shared connection cleanly for siblings.
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_NODES", 5)
+    too_large_responses = await asyncio.gather(
+        client.get("/api/v1/runs/prov-conc-1/provenance", headers=_as(ORG_A)),
+        client.get("/api/v1/runs/prov-conc-2/provenance", headers=_as(ORG_A)),
+    )
+    assert [r.status_code for r in too_large_responses] == [413, 413]
+    monkeypatch.undo()
+
+    # After 413s, subsequent normal export succeeds without dangling transaction.
+    after_413 = await client.get(
+        "/api/v1/runs/prov-conc-1/provenance", headers=_as(ORG_A)
+    )
+    assert after_413.status_code == 200, after_413.text
+
+    # Caller with an existing uncommitted write transaction must not be rolled back.
+    async with factory() as writer_db:
+        writer_db.add(
+            AgentRunTask(
+                task_id="prov-conc-uncommitted-task",
+                run_id="prov-conc-1",
+                organization_id=uuid.UUID(ORG_A),
+                task_key="uncommitted",
+                task_type="research",
+                objective="keep uncommitted",
+                idempotency_key="prov-conc-uncommitted-idem",
+                assigned_worker_type="uncommitted_worker",
+                status="succeeded",
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+        await writer_db.flush()
+        records = await run_provenance.load_run_provenance_records(
+            writer_db, run_id="prov-conc-1", organization_id=ORG_A
+        )
+        assert records is not None
+        assert "uncommitted_worker" in {t.assigned_worker_type for t in records.tasks}
+        await writer_db.commit()
+
+    # Verify committed write survived load_run_provenance_records.
+    async with factory() as verify_db:
+        post_records = await run_provenance.load_run_provenance_records(
+            verify_db, run_id="prov-conc-1", organization_id=ORG_A
+        )
+        assert post_records is not None
+        assert "uncommitted_worker" in {
+            t.assigned_worker_type for t in post_records.tasks
+        }
+
+    # File-backed SQLite WAL must still allow concurrent exports on distinct connections.
+    wal_path = tmp_path / "provenance_wal_concurrent.db"
+    wal_engine = create_async_engine(f"sqlite+aiosqlite:///{wal_path}")
+    try:
+        async with wal_engine.begin() as conn:
+            await conn.execute(text("PRAGMA journal_mode=WAL"))
+            for model in (
+                AgentRun,
+                AgentRunTask,
+                AgentTaskAttempt,
+                AgentRunConfigSnapshot,
+                AgentToolInvocation,
+                AgentArtifact,
+                AgentEvidence,
+                AgentClaimSupport,
+            ):
+                await conn.run_sync(model.__table__.create)
+        wal_factory = async_sessionmaker(wal_engine, expire_on_commit=False)
+        async with wal_factory() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-wal-1")
+
+        entered = 0
+        both_entered = asyncio.Event()
+        seen_driver_conns: set[int] = set()
+
+        async def _wal_barrier_get_run(
+            self: RunLifecycleRepository, run_id: str, **kwargs: Any
+        ) -> Any:
+            nonlocal entered
+            conn = await self.session.connection()
+            raw = await conn.get_raw_connection()
+            seen_driver_conns.add(id(getattr(raw, "driver_connection", None)))
+            entered += 1
+            if entered == 2:
+                both_entered.set()
+            await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+            return await original_get_run(self, run_id, **kwargs)
+
+        monkeypatch.setattr(RunLifecycleRepository, "get_run", _wal_barrier_get_run)
+
+        async def _load_one() -> Any:
+            async with wal_factory() as db:
+                return await run_provenance.load_run_provenance_records(
+                    db, run_id="prov-wal-1", organization_id=ORG_A
+                )
+
+        res_a, res_b = await asyncio.gather(_load_one(), _load_one())
+        assert res_a is not None and res_b is not None
+        assert len(seen_driver_conns) == 2
+    finally:
+        await wal_engine.dispose()

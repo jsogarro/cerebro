@@ -2285,3 +2285,333 @@ def test_build_run_provenance_emits_only_canonical_span_for_uploaded_document_lo
         ev_by_id["ev-external-heading"]["cerebro:locator"]
         == "char:0-31|heading:Public_Section"
     )
+
+
+def test_build_run_provenance_redacts_azure_apim_and_functions_key_params() -> None:
+    from urllib.parse import quote
+
+    base = _make_fixture_records()
+    nested_apim = quote(
+        "https://apim.example.org/v1/search?subscription-key=AZ_APIM_NESTED_111",
+        safe="",
+    )
+    nested_ocp = quote(
+        "https://apim.example.org/v1/search?Ocp-Apim-Subscription-Key=AZ_OCP_NESTED_222",
+        safe="",
+    )
+    nested_func = quote(
+        "https://func.azurewebsites.net/api/run?x-functions-key=AZ_FUNC_NESTED_333",
+        safe="",
+    )
+    dbl_nested_apim = quote(nested_apim, safe="")
+
+    cases = [
+        (
+            "ev-apim-sub-direct",
+            "https://apim.example.org/v1/data?subscription-key=AZ_APIM_SUB_DIRECT_1&ref=1",
+        ),
+        (
+            "ev-apim-sub-upper",
+            "https://apim.example.org/v1/data?SUBSCRIPTION-KEY=AZ_APIM_SUB_UPPER_2&ref=2",
+        ),
+        (
+            "ev-apim-ocp-direct",
+            "https://apim.example.org/v1/data?Ocp-Apim-Subscription-Key=AZ_APIM_OCP_DIRECT_3&ref=3",
+        ),
+        (
+            "ev-apim-ocp-snake",
+            "https://apim.example.org/v1/data?ocp_apim_subscription_key=AZ_APIM_OCP_SNAKE_4&ref=4",
+        ),
+        (
+            "ev-func-xkey-direct",
+            "https://func.azurewebsites.net/api/run?x-functions-key=AZ_FUNC_XKEY_DIRECT_5&ref=5",
+        ),
+        (
+            "ev-func-xkey-upper",
+            "https://func.azurewebsites.net/api/run?X-Functions-Key=AZ_FUNC_XKEY_UPPER_6&ref=6",
+        ),
+        (
+            "ev-func-singular-key",
+            "https://func.azurewebsites.net/api/run?x-function-key=AZ_FUNC_SINGULAR_7&ref=7",
+        ),
+        (
+            "ev-apim-nested",
+            f"https://proxy.example.org/r?ref=8&next={nested_apim}",
+        ),
+        (
+            "ev-ocp-nested",
+            f"https://proxy.example.org/r?ref=9&next={nested_ocp}",
+        ),
+        (
+            "ev-func-nested",
+            f"https://proxy.example.org/r?ref=10&next={nested_func}",
+        ),
+        (
+            "ev-apim-dbl-nested",
+            f"https://proxy.example.org/r?ref=11&next={dbl_nested_apim}",
+        ),
+        (
+            "ev-apim-matrix",
+            "https://apim.example.org/v1;subscription-key=AZ_APIM_MATRIX_12;v=2/items",
+        ),
+        (
+            "ev-ocp-matrix",
+            "https://apim.example.org/v1;Ocp-Apim-Subscription-Key=AZ_OCP_MATRIX_13;v=3/items",
+        ),
+        (
+            "ev-func-matrix",
+            "https://func.azurewebsites.net/api;x-functions-key=AZ_FUNC_MATRIX_14;v=4/run",
+        ),
+        (
+            "ev-ocp-enc-matrix",
+            "https://apim.example.org/v1%3BOcp-Apim-Subscription-Key%3DAZ_OCP_ENCMATRIX_15/items",
+        ),
+        (
+            "ev-apim-frag",
+            "https://apim.example.org/#/cb?Ocp-Apim-Subscription-Key=AZ_OCP_FRAG_16&page=1",
+        ),
+        (
+            "ev-func-frag",
+            "https://func.azurewebsites.net/#/cb?x-functions-key=AZ_FUNC_FRAG_17&page=2",
+        ),
+        (
+            "ev-apim-frag-bare",
+            "https://apim.example.org/#subscription-key=AZ_SUB_FRAGBARE_18&page=3",
+        ),
+        (
+            "ev-apim-semi",
+            "https://apim.example.org/v1?ref=19;subscription-key=AZ_SUB_SEMI_19;x-functions-key=AZ_FUNC_SEMI_20",
+        ),
+        (
+            "ev-enc-keyname",
+            "https://apim.example.org/v1?subscription%2Dkey=AZ_SUB_ENCKEY_21&x%2Dfunctions%2Dkey=AZ_FUNC_ENCKEY_22&ref=21",
+        ),
+        (
+            "ev-benign-params",
+            "https://apim.example.org/v1/data?subscription_id=sub-123&function_name=fetch&sort_key=asc",
+        ),
+    ]
+    extra_ev = [
+        AgentEvidence(
+            evidence_id=ev_id,
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri=uri,
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        )
+        for ev_id, uri in cases
+    ]
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=(*base.evidence, *extra_ev),
+        claim_supports=base.claim_supports,
+    )
+    doc = build_run_provenance(records)
+    serialized = json.dumps(doc)
+    for forbidden in (
+        "AZ_APIM_NESTED_111",
+        "AZ_OCP_NESTED_222",
+        "AZ_FUNC_NESTED_333",
+        "AZ_APIM_SUB_DIRECT_1",
+        "AZ_APIM_SUB_UPPER_2",
+        "AZ_APIM_OCP_DIRECT_3",
+        "AZ_APIM_OCP_SNAKE_4",
+        "AZ_FUNC_XKEY_DIRECT_5",
+        "AZ_FUNC_XKEY_UPPER_6",
+        "AZ_FUNC_SINGULAR_7",
+        "AZ_APIM_MATRIX_12",
+        "AZ_OCP_MATRIX_13",
+        "AZ_FUNC_MATRIX_14",
+        "AZ_OCP_ENCMATRIX_15",
+        "AZ_OCP_FRAG_16",
+        "AZ_FUNC_FRAG_17",
+        "AZ_SUB_FRAGBARE_18",
+        "AZ_SUB_SEMI_19",
+        "AZ_FUNC_SEMI_20",
+        "AZ_SUB_ENCKEY_21",
+        "AZ_FUNC_ENCKEY_22",
+    ):
+        assert forbidden not in serialized, f"Leaked: {forbidden}"
+
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert ev_by_id["ev-apim-sub-direct"]["cerebro:source_uri"] == (
+        "https://apim.example.org/v1/data?subscription-key=[REDACTED]&ref=1"
+    )
+    assert ev_by_id["ev-apim-ocp-direct"]["cerebro:source_uri"] == (
+        "https://apim.example.org/v1/data?Ocp-Apim-Subscription-Key=[REDACTED]&ref=3"
+    )
+    assert ev_by_id["ev-func-xkey-direct"]["cerebro:source_uri"] == (
+        "https://func.azurewebsites.net/api/run?x-functions-key=[REDACTED]&ref=5"
+    )
+    assert "v=2/items" in ev_by_id["ev-apim-matrix"]["cerebro:source_uri"]
+    assert "v=4/run" in ev_by_id["ev-func-matrix"]["cerebro:source_uri"]
+    assert "page=1" in ev_by_id["ev-apim-frag"]["cerebro:source_uri"]
+    assert "page=2" in ev_by_id["ev-func-frag"]["cerebro:source_uri"]
+    assert "cerebro:source_uri" not in ev_by_id["ev-ocp-enc-matrix"]
+    assert ev_by_id["ev-benign-params"]["cerebro:source_uri"] == (
+        "https://apim.example.org/v1/data?subscription_id=sub-123&function_name=fetch&sort_key=asc"
+    )
+
+
+def test_build_run_provenance_normalizes_malformed_json_edge_arrays_like_sql() -> None:
+    base = _make_fixture_records()
+    # Single-char evidence id catches accidental string character iteration.
+    ev_char = AgentEvidence(
+        evidence_id="e",
+        run_id="run-1",
+        task_id="task-1",
+        organization_id=ORG_A,
+        source_type="search_result",
+        source_uri="https://papers.example.org/char-id",
+        snapshot_artifact_id="snap-2",
+        content_sha256=DIGEST_B,
+        locator="bytes:0-10",
+        locator_scheme="bytes",
+        locator_start=0,
+        locator_end=10,
+        trust="external_untrusted",
+        producer_kind="system",
+        parent_evidence_ids=[],
+        acquired_at=T0,
+    )
+    malformed_parents: list[tuple[str, Any]] = [
+        ("ev-mal-dict", {"ev-1": True, "e": 1}),
+        ("ev-mal-int", 42),
+        ("ev-mal-bool", True),
+        ("ev-mal-str", "ev-1"),
+        ("ev-mal-mixed", ["ev-1", {"bad": 1}, ["nested"], 123, True, None, "ev-1"]),
+    ]
+    extra_ev = [
+        ev_char,
+        *[
+            AgentEvidence(
+                evidence_id=ev_id,
+                run_id="run-1",
+                task_id="task-1",
+                organization_id=ORG_A,
+                source_type="search_result",
+                source_uri=f"https://papers.example.org/{ev_id}",
+                snapshot_artifact_id="snap-2",
+                content_sha256=DIGEST_B,
+                locator="bytes:0-10",
+                locator_scheme="bytes",
+                locator_start=0,
+                locator_end=10,
+                trust="external_untrusted",
+                producer_kind="system",
+                parent_evidence_ids=raw_parents,
+                acquired_at=T0,
+            )
+            for ev_id, raw_parents in malformed_parents
+        ],
+    ]
+    malformed_claims: list[tuple[str, str, Any]] = [
+        ("cs-mal-dict", "char:100-110", {"ev-1": True}),
+        ("cs-mal-int", "char:111-120", 99),
+        ("cs-mal-str", "char:121-130", "ev-1"),
+        (
+            "cs-mal-mixed",
+            "char:131-140",
+            ["ev-1", {"nested": 1}, ["nested"], 7, False, None, "ev-1"],
+        ),
+    ]
+    extra_claims = [
+        AgentClaimSupport(
+            claim_support_id=cs_id,
+            run_id="run-1",
+            artifact_id="report-1",
+            claim_id=claim_id,
+            organization_id=ORG_A,
+            claim_text="Malformed claim",
+            status="supported",
+            evidence_ids=raw_ev_ids,
+            evidence_count=1,
+            absent_evidence_reason=None,
+            evaluator_id="eval",
+            evaluator_version="1.0",
+            producer_kind="system",
+            explanation="ok",
+            evaluated_at=T0,
+            recorded_at=T0,
+        )
+        for cs_id, claim_id, raw_ev_ids in malformed_claims
+    ]
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=(*base.evidence, *extra_ev),
+        claim_supports=(*base.claim_supports, *extra_claims),
+    )
+
+    # Base 12 edges + 6 snapshot edges for extra_ev + 1 valid mixed parent edge
+    # + 4 hadMember edges for extra_claims + 1 valid mixed claim edge = 24 exact edges.
+    doc = build_run_provenance(records, max_edges=24)
+    emitted = sum(
+        len(doc.get(section, {}))
+        for section in (
+            "wasGeneratedBy",
+            "wasDerivedFrom",
+            "hadMember",
+            "wasInfluencedBy",
+            "wasAssociatedWith",
+        )
+    )
+    assert emitted == 24
+    _assert_no_dangling_references(doc)
+
+    entities = doc["entity"]
+    ev_nodes = {
+        attrs["cerebro:evidence_id"]: node_id
+        for node_id, attrs in entities.items()
+        if "cerebro:evidence_id" in attrs
+    }
+    claim_nodes = {
+        attrs["cerebro:claim_id"]: node_id
+        for node_id, attrs in entities.items()
+        if "cerebro:claim_id" in attrs
+    }
+    wdf_pairs = {
+        (rel["prov:generatedEntity"], rel["prov:usedEntity"])
+        for rel in doc["wasDerivedFrom"].values()
+    }
+    # Only ev-mal-mixed derives from ev-1; dict/int/bool/str emit zero parent edges.
+    assert (ev_nodes["ev-mal-mixed"], ev_nodes["ev-1"]) in wdf_pairs
+    for no_parent in ("ev-mal-dict", "ev-mal-int", "ev-mal-bool", "ev-mal-str"):
+        assert (ev_nodes[no_parent], ev_nodes["ev-1"]) not in wdf_pairs
+        assert (ev_nodes[no_parent], ev_nodes["e"]) not in wdf_pairs
+
+    wib_pairs = {
+        (rel["prov:influencee"], rel["prov:influencer"])
+        for rel in doc["wasInfluencedBy"].values()
+    }
+    assert (claim_nodes["char:131-140"], ev_nodes["ev-1"]) in wib_pairs
+    for no_ev_claim in ("char:100-110", "char:111-120", "char:121-130"):
+        assert all(inf != claim_nodes[no_ev_claim] for inf, _ in wib_pairs)
+
+    with pytest.raises(ProvenanceTooLargeError) as exc_info:
+        build_run_provenance(records, max_edges=23)
+    assert exc_info.value.counts["edges"] == 24

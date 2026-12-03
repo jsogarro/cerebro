@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Final
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import (
     JSON,
@@ -22,8 +25,10 @@ from sqlalchemy import (
     true,
 )
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, defer, load_only
+from sqlalchemy.pool import StaticPool
 
 from src.core.acquisition.service import SNAPSHOT_ARTIFACT_KIND
 from src.core.claims.materiality import DELIVERABLE_ARTIFACT_KINDS
@@ -37,6 +42,7 @@ from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 from src.repositories.tenant_scope import normalize_organization_id
 
 _ASCII_WHITESPACE: Final[str] = " \t\n\r"
+_SQLITE_CONNECTION_LOCKS: WeakKeyDictionary[Any, asyncio.Lock] = WeakKeyDictionary()
 
 
 class ProvenanceTooLargeError(ValueError):
@@ -77,17 +83,68 @@ async def _scalar_count(session: AsyncSession, stmt: Any) -> int:
     return int((await session.execute(stmt)).scalar_one() or 0)
 
 
-async def begin_sqlite_read_snapshot(session: AsyncSession) -> None:
-    """Pin one SQLite read snapshot before provenance queries run."""
+def _lock_for_sqlite_target(target: Any) -> asyncio.Lock:
+    lock = _SQLITE_CONNECTION_LOCKS.get(target)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SQLITE_CONNECTION_LOCKS[target] = lock
+    return lock
+
+
+async def _begin_sqlite_deferred_snapshot(conn: Any, driver_conn: Any) -> bool:
+    if getattr(driver_conn, "in_transaction", False):
+        return False
+    await conn.exec_driver_sql("BEGIN DEFERRED")
+    (await conn.exec_driver_sql("SELECT 1 FROM sqlite_master LIMIT 1")).first()
+    return True
+
+
+@asynccontextmanager
+async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
+    """Pin one SQLite read snapshot across the full provenance load scope.
+
+    Sessions backed by a shared StaticPool connection serialize before checkout
+    and close the read transaction before releasing the lock so session teardown
+    cannot reset a sibling export's snapshot. File-backed pooled connections
+    stay independent and concurrent.
+    """
     bind = session.get_bind()
     if bind is None or bind.dialect.name != "sqlite":
+        yield
         return
+
+    pool = getattr(getattr(bind, "engine", None), "pool", None)
+    had_session_tx = session.in_transaction()
+    if isinstance(pool, StaticPool):
+        async with _lock_for_sqlite_target(pool):
+            conn = await session.connection()
+            raw = await conn.get_raw_connection()
+            driver_conn = getattr(raw, "driver_connection", None)
+            started_snapshot = await _begin_sqlite_deferred_snapshot(conn, driver_conn)
+            try:
+                yield
+            finally:
+                if started_snapshot and not had_session_tx:
+                    session.expunge_all()
+                    await session.rollback()
+        return
+
     conn = await session.connection()
     raw = await conn.get_raw_connection()
     driver_conn = getattr(raw, "driver_connection", None)
-    if not getattr(driver_conn, "in_transaction", False):
-        await conn.exec_driver_sql("BEGIN DEFERRED")
-        (await conn.exec_driver_sql("SELECT 1 FROM sqlite_master LIMIT 1")).first()
+    if driver_conn is None:
+        await _begin_sqlite_deferred_snapshot(conn, driver_conn)
+        yield
+        return
+
+    async with _lock_for_sqlite_target(driver_conn):
+        started_snapshot = await _begin_sqlite_deferred_snapshot(conn, driver_conn)
+        try:
+            yield
+        finally:
+            if isinstance(bind, Connection) and started_snapshot and not had_session_tx:
+                session.expunge_all()
+                await session.rollback()
 
 
 def _is_postgres(session: AsyncSession) -> bool:
@@ -705,72 +762,76 @@ async def load_run_provenance_records_with_limit(
     """Load one tenant-scoped run's rows, enforcing node and edge caps before hydrating."""
     org_id = normalize_organization_id(organization_id)
     bind = session.get_bind()
-    if bind is not None and bind.dialect.name == "postgresql":
-        if not session.in_transaction():
-            await session.connection(
-                execution_options={"isolation_level": "REPEATABLE READ"}
+    if (
+        bind is not None
+        and bind.dialect.name == "postgresql"
+        and not session.in_transaction()
+    ):
+        await session.connection(
+            execution_options={"isolation_level": "REPEATABLE READ"}
+        )
+
+    async with _sqlite_read_snapshot(session):
+        run = await RunLifecycleRepository(session).get_run(
+            run_id, organization_id=org_id
+        )
+        if run is None:
+            return None
+
+        counts = await _count_run_provenance_nodes(
+            session, run_id=run_id, organization_id=org_id
+        )
+        if counts["total"] > limit:
+            raise ProvenanceTooLargeError(
+                limit=limit, total_nodes=counts["total"], counts=counts
             )
-    elif bind is not None and bind.dialect.name == "sqlite":
-        await begin_sqlite_read_snapshot(session)
-
-    run = await RunLifecycleRepository(session).get_run(run_id, organization_id=org_id)
-    if run is None:
-        return None
-
-    counts = await _count_run_provenance_nodes(
-        session, run_id=run_id, organization_id=org_id
-    )
-    if counts["total"] > limit:
-        raise ProvenanceTooLargeError(
-            limit=limit, total_nodes=counts["total"], counts=counts
+        estimated_edges = await _count_run_provenance_edges_sql(
+            session, run_id=run_id, organization_id=org_id, counts=counts
         )
-    estimated_edges = await _count_run_provenance_edges_sql(
-        session, run_id=run_id, organization_id=org_id, counts=counts
-    )
-    if estimated_edges > edge_limit:
-        raise ProvenanceTooLargeError(
-            limit=edge_limit,
-            total_nodes=counts["total"],
-            counts={**counts, "edges": estimated_edges},
-            message=(
-                f"Run provenance exceeds maximum of {edge_limit} edges "
-                f"({estimated_edges})"
-            ),
-        )
+        if estimated_edges > edge_limit:
+            raise ProvenanceTooLargeError(
+                limit=edge_limit,
+                total_nodes=counts["total"],
+                counts={**counts, "edges": estimated_edges},
+                message=(
+                    f"Run provenance exceeds maximum of {edge_limit} edges "
+                    f"({estimated_edges})"
+                ),
+            )
 
-    scoped_report_candidates, report_cond, snapshot_cond = _artifact_filters(
-        run_id=run_id, organization_id=org_id
-    )
-    # Child-before-parent order preserves FK consistency even on READ COMMITTED.
-    claim_supports = await _load_latest_claims_sql(
-        session,
-        run_id=run_id,
-        organization_id=org_id,
-        scoped_report_candidates=scoped_report_candidates,
-    )
-    (
-        evidence,
-        tool_invocations,
-        attempts,
-        tasks,
-        config_snapshot,
-    ) = await _load_evidence_and_execution_rows(
-        session, run_id=run_id, organization_id=org_id
-    )
-    artifacts = await _load_participating_artifacts(
-        session,
-        run_id=run_id,
-        organization_id=org_id,
-        report_cond=report_cond,
-        snapshot_cond=snapshot_cond,
-    )
-    return RunProvenanceRecords(
-        run=run,
-        config_snapshot=config_snapshot,
-        tasks=tuple(tasks),
-        attempts=tuple(attempts),
-        tool_invocations=tuple(tool_invocations),
-        artifacts=tuple(artifacts),
-        evidence=tuple(evidence),
-        claim_supports=tuple(claim_supports),
-    )
+        scoped_report_candidates, report_cond, snapshot_cond = _artifact_filters(
+            run_id=run_id, organization_id=org_id
+        )
+        # Child-before-parent order preserves FK consistency even on READ COMMITTED.
+        claim_supports = await _load_latest_claims_sql(
+            session,
+            run_id=run_id,
+            organization_id=org_id,
+            scoped_report_candidates=scoped_report_candidates,
+        )
+        (
+            evidence,
+            tool_invocations,
+            attempts,
+            tasks,
+            config_snapshot,
+        ) = await _load_evidence_and_execution_rows(
+            session, run_id=run_id, organization_id=org_id
+        )
+        artifacts = await _load_participating_artifacts(
+            session,
+            run_id=run_id,
+            organization_id=org_id,
+            report_cond=report_cond,
+            snapshot_cond=snapshot_cond,
+        )
+        return RunProvenanceRecords(
+            run=run,
+            config_snapshot=config_snapshot,
+            tasks=tuple(tasks),
+            attempts=tuple(attempts),
+            tool_invocations=tuple(tool_invocations),
+            artifacts=tuple(artifacts),
+            evidence=tuple(evidence),
+            claim_supports=tuple(claim_supports),
+        )
