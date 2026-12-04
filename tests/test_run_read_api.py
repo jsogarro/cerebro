@@ -8945,11 +8945,69 @@ async def test_run_provenance_hydrates_fresh_snapshot_without_clobbering_stale_c
             await engine.dispose()
 
 
+class _FakePgRouteSession:
+    def __init__(
+        self,
+        *,
+        in_tx: bool,
+        bind_in_tx: bool = False,
+        isolation: str = "repeatable read",
+        preset_org: str | None = None,
+    ) -> None:
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        self._in_tx = in_tx
+        self._bind_in_tx = bind_in_tx
+        self._isolation = isolation
+        self._preset_org = preset_org
+        self.no_autoflush = nullcontext()
+        self.events: list[tuple[Any, ...]] = []
+        self._bind = SimpleNamespace(
+            dialect=SimpleNamespace(name="postgresql"),
+            in_transaction=lambda: self._bind_in_tx,
+        )
+
+    def get_bind(self) -> Any:
+        return self._bind
+
+    def in_transaction(self) -> bool:
+        return self._in_tx
+
+    async def rollback(self) -> None:
+        self.events.append(("rollback",))
+        self._in_tx = False
+        self._isolation = "read committed"
+
+    async def connection(
+        self, *, execution_options: dict[str, Any] | None = None
+    ) -> Any:
+        from types import SimpleNamespace
+
+        iso = (execution_options or {}).get("isolation_level")
+        self.events.append(("connection", iso))
+        if iso is not None:
+            self._isolation = str(iso).lower()
+        self._in_tx = True
+        return SimpleNamespace()
+
+    async def execute(self, stmt: Any, params: dict[str, Any] | None = None) -> Any:
+        from types import SimpleNamespace
+
+        sql = str(stmt)
+        if "transaction_isolation" in sql:
+            return SimpleNamespace(scalar_one_or_none=lambda: self._isolation)
+        if "current_setting" in sql:
+            return SimpleNamespace(scalar_one_or_none=lambda: self._preset_org)
+        if "set_config" in sql:
+            self.events.append(("set_config", (params or {}).get("organization_id")))
+        self._in_tx = True
+        return SimpleNamespace()
+
+
 async def test_run_provenance_postgres_service_preserves_caller_tx_and_route_uses_repeatable_read(
     monkeypatch,
 ) -> None:
-    from types import SimpleNamespace
-
     from src.api.routes import runs as runs_route
     from src.api.services import run_read_service
     from src.api.services.run_read_service import RunReadService
@@ -8972,43 +9030,6 @@ async def test_run_provenance_postgres_service_preserves_caller_tx_and_route_use
         updated_at=T0,
     )
 
-    class _FakePgSession:
-        def __init__(self, *, in_tx: bool, bind_in_tx: bool = False) -> None:
-            self._in_tx = in_tx
-            self._bind_in_tx = bind_in_tx
-            self.events: list[tuple[Any, ...]] = []
-            self._bind = SimpleNamespace(
-                dialect=SimpleNamespace(name="postgresql"),
-                in_transaction=lambda: self._bind_in_tx,
-            )
-
-        def get_bind(self) -> Any:
-            return self._bind
-
-        def in_transaction(self) -> bool:
-            return self._in_tx
-
-        async def rollback(self) -> None:
-            self.events.append(("rollback",))
-            self._in_tx = False
-
-        async def connection(
-            self, *, execution_options: dict[str, Any] | None = None
-        ) -> Any:
-            iso = (execution_options or {}).get("isolation_level")
-            self.events.append(("connection", iso))
-            self._in_tx = True
-            return SimpleNamespace()
-
-        async def execute(self, stmt: Any, params: dict[str, Any] | None = None) -> Any:
-            sql = str(stmt)
-            if "set_config" in sql:
-                self.events.append(
-                    ("set_config", (params or {}).get("organization_id"))
-                )
-            self._in_tx = True
-            return SimpleNamespace()
-
     async def _fake_load(
         _session: Any, *, run_id: str, organization_id: Any
     ) -> RunProvenanceRecords:
@@ -9020,7 +9041,7 @@ async def test_run_provenance_postgres_service_preserves_caller_tx_and_route_use
 
     # Case 1: Caller-owned active session transaction (e.g. flushed write) must NOT
     # be rolled back or have its isolation level altered by RunReadService.provenance().
-    active_sess = _FakePgSession(in_tx=True)
+    active_sess = _FakePgRouteSession(in_tx=True)
     doc = await RunReadService(active_sess, ORG_A).provenance("pg-unit-run")  # type: ignore[arg-type]
     assert doc["activity"]["cerebro:run.pg-unit-run"]["cerebro:run_id"] == "pg-unit-run"
     assert active_sess.in_transaction()
@@ -9030,7 +9051,7 @@ async def test_run_provenance_postgres_service_preserves_caller_tx_and_route_use
 
     # Case 2: Caller-owned outer connection transaction (session.in_transaction() False,
     # bind.in_transaction() True) must NOT be rolled back or reset.
-    outer_conn_sess = _FakePgSession(in_tx=False, bind_in_tx=True)
+    outer_conn_sess = _FakePgRouteSession(in_tx=False, bind_in_tx=True)
     doc2 = await RunReadService(outer_conn_sess, ORG_A).provenance("pg-unit-run")  # type: ignore[arg-type]
     assert (
         doc2["activity"]["cerebro:run.pg-unit-run"]["cerebro:run_id"] == "pg-unit-run"
@@ -9040,7 +9061,7 @@ async def test_run_provenance_postgres_service_preserves_caller_tx_and_route_use
     )
 
     # Case 3: Clean direct session (not in_transaction) starts REPEATABLE READ + RLS.
-    clean_sess = _FakePgSession(in_tx=False)
+    clean_sess = _FakePgRouteSession(in_tx=False)
     doc3 = await RunReadService(clean_sess, ORG_A).provenance("pg-unit-run")  # type: ignore[arg-type]
     assert (
         doc3["activity"]["cerebro:run.pg-unit-run"]["cerebro:run_id"] == "pg-unit-run"
@@ -9053,7 +9074,7 @@ async def test_run_provenance_postgres_service_preserves_caller_tx_and_route_use
     # Case 4: Route-owned provenance dependency resets the empty transaction opened by
     # get_tenant_context into a REPEATABLE READ + RLS snapshot, and service.provenance()
     # then preserves that transaction without rolling back again.
-    route_sess = _FakePgSession(in_tx=True)
+    route_sess = _FakePgRouteSession(in_tx=True)
     route_dep = getattr(runs_route, "_provenance_service", None)
     assert route_dep is not None, (
         "runs.py must own REPEATABLE READ + RLS initialization in _provenance_service"
@@ -9274,7 +9295,8 @@ class _PgCallerSessionStub:
         bind: Any,
         in_tx: bool,
         bind_in_tx: bool = False,
-        isolation: str = "read committed",
+        isolation: str | None = "read committed",
+        preset_org: str | None = None,
     ) -> None:
         from contextlib import nullcontext
         from types import SimpleNamespace
@@ -9283,6 +9305,7 @@ class _PgCallerSessionStub:
         self._in_tx = in_tx
         self._bind_in_tx = bind_in_tx
         self._isolation = isolation
+        self._preset_org = preset_org
         self.events: list[tuple[Any, ...]] = []
         self.no_autoflush = nullcontext()
         self._sync_bind = SimpleNamespace(
@@ -9300,139 +9323,413 @@ class _PgCallerSessionStub:
         self.events.append(("rollback",))
         self._in_tx = False
 
-    async def execute(self, stmt: Any, _params: Any = None) -> Any:
+    async def connection(
+        self, *, execution_options: dict[str, Any] | None = None
+    ) -> Any:
+        from types import SimpleNamespace
+
+        iso = (execution_options or {}).get("isolation_level")
+        self.events.append(("connection", iso))
+        if iso is not None:
+            self._isolation = str(iso).lower()
+        self._in_tx = True
+        return SimpleNamespace()
+
+    async def execute(self, stmt: Any, params: dict[str, Any] | None = None) -> Any:
         from types import SimpleNamespace
 
         sql = str(stmt)
-        self.events.append(("execute", sql))
-        val = self._isolation if "transaction_isolation" in sql else None
-        return SimpleNamespace(scalar_one_or_none=lambda: val)
+        if "transaction_isolation" in sql:
+            self.events.append(("execute", sql))
+            return SimpleNamespace(scalar_one_or_none=lambda: self._isolation)
+        if "current_setting" in sql:
+            self.events.append(("current_setting",))
+            return SimpleNamespace(scalar_one_or_none=lambda: self._preset_org)
+        if "set_config" in sql:
+            self.events.append(("set_config", (params or {}).get("organization_id")))
+        else:
+            self.events.append(("execute", sql))
+        return SimpleNamespace(scalar_one_or_none=lambda: None)
 
 
-def _make_pg_snapshot_session_cls(snapshot_events: list[tuple[Any, ...]]) -> Any:
-    from types import SimpleNamespace
+async def test_run_provenance_api_redacts_configured_secret_in_evidence_id_and_other_ids(
+    seeded, monkeypatch
+) -> None:
+    import hashlib
 
-    class _SnapshotSession:
-        def __init__(self, *, bind: Any, **kwargs: Any) -> None:
-            self.bind = bind
-            self.kwargs = kwargs
-            snapshot_events.append(("open", bind))
+    from src.core.claims import run_provenance
+    from src.core.config import settings
 
-        async def __aenter__(self) -> "_SnapshotSession":
-            return self
+    secret_val = "API_EVIDENCE_ID_SECRET_TOKEN_4321"
+    monkeypatch.setattr(settings, "OPENALEX_API_KEY", secret_val)
 
-        async def __aexit__(self, *_exc: Any) -> None:
-            snapshot_events.append(("close",))
+    secret_ev_id = f"prov-evsec-{secret_val}"
+    secret_ev_digest = hashlib.sha256(secret_ev_id.encode("utf-8")).hexdigest()
+    literal_redacted_ev_id = "prov-evsec-[REDACTED]"
+    child_ev_id = "prov-evsec-child"
+    secret_inv_id = f"prov-evsec-inv-{secret_val}"
+    secret_inv_digest = hashlib.sha256(secret_inv_id.encode("utf-8")).hexdigest()
+    secret_snap_id = f"prov-evsec-snap-{secret_val}"
+    secret_snap_digest = hashlib.sha256(secret_snap_id.encode("utf-8")).hexdigest()
+    secret_rep_id = f"prov-evsec-report-{secret_val}"
+    secret_rep_digest = hashlib.sha256(secret_rep_id.encode("utf-8")).hexdigest()
+    secret_task_id = f"prov-evsec-task-{secret_val}"
+    secret_att_id = f"prov-evsec-att-{secret_val}"
+    secret_att_digest = hashlib.sha256(secret_att_id.encode("utf-8")).hexdigest()
 
-        def get_bind(self) -> Any:
-            return self.bind.sync_engine
+    client, factory = seeded
+    async with factory() as db:
+        await _seed_provenance_run(db, ORG_A, "prov-evsec")
+        org_id = uuid.UUID(ORG_A)
+        db.add(
+            AgentRunTask(
+                task_id=secret_task_id,
+                run_id="prov-evsec",
+                organization_id=org_id,
+                task_key="sec_task",
+                task_type="research",
+                objective="Test task id redaction",
+                idempotency_key="prov-evsec-task-idem",
+                assigned_worker_type="literature_review",
+                status="succeeded",
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+        db.add(
+            AgentTaskAttempt(
+                attempt_id=secret_att_id,
+                task_id=secret_task_id,
+                run_id="prov-evsec",
+                organization_id=org_id,
+                ordinal=1,
+                idempotency_key="prov-evsec-att-idem",
+                status="succeeded",
+                started_at=T0,
+                completed_at=T0 + timedelta(seconds=10),
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+        db.add(
+            AgentToolInvocation(
+                tool_invocation_id=secret_inv_id,
+                run_id="prov-evsec",
+                task_id=secret_task_id,
+                attempt_id=secret_att_id,
+                organization_id=org_id,
+                tool_name="academic_search",
+                tool_version="1.0",
+                status="succeeded",
+                capability_scope="search",
+                idempotency_key="prov-evsec-inv-idem",
+                input={},
+                input_sha256="a" * 64,
+                input_trust="application",
+                output={},
+                output_sha256="b" * 64,
+                output_trust="external_untrusted",
+                capability_decision_effect="allow",
+                capability_grant_id="grant-1",
+                request_fingerprint="e" * 64,
+                producer_kind="system",
+                requested_at=T0,
+                completed_at=T0 + timedelta(seconds=5),
+            )
+        )
+        db.add(
+            AgentArtifact(
+                artifact_id=secret_snap_id,
+                run_id="prov-evsec",
+                task_id=secret_task_id,
+                attempt_id=secret_att_id,
+                organization_id=org_id,
+                kind="source_snapshot",
+                media_type="text/plain",
+                content_sha256="c" * 64,
+                storage_uri="file:///private/evsec-snap.txt",
+                status="final",
+                trust="external_untrusted",
+                producer="fetcher",
+                producer_kind="system",
+                created_at=T0,
+                updated_at=T0,
+            )
+        )
+        db.add(
+            AgentArtifact(
+                artifact_id=secret_rep_id,
+                run_id="prov-evsec",
+                task_id=secret_task_id,
+                attempt_id=secret_att_id,
+                organization_id=org_id,
+                kind="research_report",
+                media_type="application/json",
+                content_sha256="d" * 64,
+                storage_uri="file:///private/evsec-rep.json",
+                status="final",
+                trust="derived_untrusted",
+                producer="synthesis_worker",
+                producer_kind="system",
+                created_at=T0 + timedelta(minutes=1),
+                updated_at=T0 + timedelta(minutes=1),
+            )
+        )
+        db.add_all(
+            [
+                AgentEvidence(
+                    evidence_id=secret_ev_id,
+                    run_id="prov-evsec",
+                    task_id=secret_task_id,
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri="https://papers.example.org/evsec/1",
+                    snapshot_artifact_id=secret_snap_id,
+                    content_sha256="c" * 64,
+                    locator="char:0-10",
+                    locator_scheme="char",
+                    locator_start=0,
+                    locator_end=10,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id=secret_inv_id,
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=20),
+                ),
+                AgentEvidence(
+                    evidence_id=literal_redacted_ev_id,
+                    run_id="prov-evsec",
+                    task_id=secret_task_id,
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri="https://papers.example.org/evsec/2",
+                    snapshot_artifact_id=secret_snap_id,
+                    content_sha256="c" * 64,
+                    locator="char:11-20",
+                    locator_scheme="char",
+                    locator_start=11,
+                    locator_end=20,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id=secret_inv_id,
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=21),
+                ),
+                AgentEvidence(
+                    evidence_id=child_ev_id,
+                    run_id="prov-evsec",
+                    task_id=secret_task_id,
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri="https://papers.example.org/evsec/3",
+                    snapshot_artifact_id=secret_snap_id,
+                    content_sha256="c" * 64,
+                    locator="char:21-30",
+                    locator_scheme="char",
+                    locator_start=21,
+                    locator_end=30,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id=secret_inv_id,
+                    parent_evidence_ids=[secret_ev_id],
+                    acquired_at=T0 + timedelta(seconds=22),
+                ),
+            ]
+        )
+        db.add(
+            AgentClaimSupport(
+                claim_support_id="prov-evsec-cs-sec",
+                run_id="prov-evsec",
+                artifact_id=secret_rep_id,
+                claim_id="char:0-25",
+                organization_id=org_id,
+                claim_text="Hidden claim body",
+                status="supported",
+                evidence_ids=[secret_ev_id, literal_redacted_ev_id],
+                evidence_count=2,
+                absent_evidence_reason=None,
+                evaluator_id="eval.claim",
+                evaluator_version="1.0",
+                producer_kind="system",
+                explanation="ok",
+                evaluated_at=T0 + timedelta(minutes=3),
+                recorded_at=T0 + timedelta(minutes=3),
+            )
+        )
+        await db.commit()
 
-        async def connection(
-            self, *, execution_options: dict[str, Any] | None = None
-        ) -> Any:
-            iso = (execution_options or {}).get("isolation_level")
-            snapshot_events.append(("connection", iso))
-            return SimpleNamespace()
+    # 14 base + 1 attempt + 1 invocation + 1 snapshot + 1 report + 3 evidence + 1 claim = 22.
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_NODES", 22)
+    resp = await client.get("/api/v1/runs/prov-evsec/provenance", headers=_as(ORG_A))
+    assert resp.status_code == 200, resp.text
+    assert secret_val not in resp.text, "Configured secret in IDs leaked via HTTP"
 
-        async def execute(self, stmt: Any, params: dict[str, Any] | None = None) -> Any:
-            if "set_config" in str(stmt):
-                snapshot_events.append(
-                    ("set_config", (params or {}).get("organization_id"))
-                )
-            return SimpleNamespace()
+    doc = resp.json()
+    ev_redacted_node = f"cerebro:evidence.redacted.{secret_ev_digest}"
+    inv_redacted_node = f"cerebro:invocation.redacted.{secret_inv_digest}"
+    snap_redacted_node = f"cerebro:snapshot.redacted.{secret_snap_digest}"
+    rep_redacted_node = f"cerebro:report.redacted.{secret_rep_digest}"
+    att_redacted_node = f"cerebro:attempt.redacted.{secret_att_digest}"
+    claim_redacted_node = (
+        f"cerebro:claim.redacted-artifact.{secret_rep_digest}.char_3a0-25"
+    )
 
-    return _SnapshotSession
+    assert ev_redacted_node in doc["entity"]
+    assert doc["entity"][ev_redacted_node]["cerebro:evidence_id"] == (
+        "prov-evsec-[REDACTED]"
+    )
+    assert "cerebro:evidence.prov-evsec-_5bREDACTED_5d" in doc["entity"]
+    assert att_redacted_node in doc["activity"]
+    assert doc["activity"][att_redacted_node]["cerebro:task_id"] == (
+        "prov-evsec-task-[REDACTED]"
+    )
+    assert inv_redacted_node in doc["activity"]
+    assert snap_redacted_node in doc["entity"]
+    assert rep_redacted_node in doc["entity"]
+    assert claim_redacted_node in doc["entity"]
+
+    wgb_pairs = {
+        (rel["prov:entity"], rel["prov:activity"])
+        for rel in doc["wasGeneratedBy"].values()
+    }
+    assert (ev_redacted_node, inv_redacted_node) in wgb_pairs
+    wdf_pairs = {
+        (rel["prov:generatedEntity"], rel["prov:usedEntity"])
+        for rel in doc["wasDerivedFrom"].values()
+    }
+    assert (ev_redacted_node, snap_redacted_node) in wdf_pairs
+    assert ("cerebro:evidence.prov-evsec-child", ev_redacted_node) in wdf_pairs
+    wib_pairs = {
+        (rel["prov:influencee"], rel["prov:influencer"])
+        for rel in doc["wasInfluencedBy"].values()
+    }
+    assert (claim_redacted_node, ev_redacted_node) in wib_pairs
+    assert (
+        claim_redacted_node,
+        "cerebro:evidence.prov-evsec-_5bREDACTED_5d",
+    ) in wib_pairs
 
 
-async def test_run_provenance_direct_service_in_caller_pg_read_committed_uses_isolated_repeatable_read_snapshot(
+async def test_run_provenance_postgres_service_fails_closed_on_active_read_committed_and_never_opens_second_connection(
     monkeypatch,
 ) -> None:
+    import pytest
+
     from src.api.services import run_read_service
-    from src.api.services.run_read_service import RunReadService
+    from src.api.services.run_read_service import (
+        ProvenanceSnapshotIsolationError,
+        RunReadService,
+    )
     from src.core.claims._provenance_loader import RunProvenanceRecords
 
     stub_run = AgentRun(
-        run_id="pg-rc-run",
+        run_id="pg-failclosed-run",
         tenant_id=ORG_A,
         organization_id=uuid.UUID(ORG_A),
         workflow_definition_id="wf.pg",
         workflow_definition_version="1.0",
         routing_policy_id="rp.pg",
         routing_policy_version="1.0",
-        idempotency_key="pg-rc-run",
+        idempotency_key="pg-failclosed-run",
         requested_by="u",
         status="running",
         created_at=T0,
         updated_at=T0,
     )
-    snapshot_events: list[tuple[Any, ...]] = []
     loaded_sessions: list[Any] = []
-    snapshot_cls = _make_pg_snapshot_session_cls(snapshot_events)
 
     async def _fake_load(
         session: Any, *, run_id: str, organization_id: Any
     ) -> RunProvenanceRecords:
         loaded_sessions.append(session)
-        assert run_id == "pg-rc-run"
-        assert str(organization_id) == ORG_A
         return RunProvenanceRecords(run=stub_run)
 
+    class _ForbidSecondSession:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise AssertionError(
+                "RunReadService.provenance must never open a second AsyncSession"
+            )
+
     monkeypatch.setattr(run_read_service, "load_run_provenance_records", _fake_load)
-    monkeypatch.setattr(run_read_service, "AsyncSession", snapshot_cls)
+    monkeypatch.setattr(run_read_service, "AsyncSession", _ForbidSecondSession)
 
     engine = _make_pg_engine_stub(pool=_PgPoolStub(size_val=5, max_overflow=10))
-    expected_snapshot = [
-        ("open", engine),
-        ("connection", "REPEATABLE READ"),
-        ("set_config", ORG_A),
-        ("close",),
-    ]
+    single_engine = _make_pg_engine_stub(pool=_PgPoolStub(size_val=1, max_overflow=0))
 
-    # Case 1: Caller active PG READ COMMITTED session -> opens isolated REPEATABLE READ + RLS snapshot.
-    rc_sess = _PgCallerSessionStub(bind=engine, in_tx=True, isolation="read committed")
-    doc = await RunReadService(rc_sess, ORG_A).provenance("pg-rc-run")  # type: ignore[arg-type]
-    assert doc["activity"]["cerebro:run.pg-rc-run"]["cerebro:status"] == "running"
-    assert rc_sess.in_transaction()
-    assert ("rollback",) not in rc_sess.events
-    assert snapshot_events == expected_snapshot
-    assert len(loaded_sessions) == 1 and isinstance(loaded_sessions[0], snapshot_cls)
+    # Case 1: Active PG READ COMMITTED, READ UNCOMMITTED, or unknown isolation fails
+    # closed without rollback or extra checkout.
+    for bad_iso in ("read committed", "read uncommitted", None):
+        rc_sess = _PgCallerSessionStub(bind=engine, in_tx=True, isolation=bad_iso)
+        with pytest.raises(ProvenanceSnapshotIsolationError):
+            await RunReadService(rc_sess, ORG_A).provenance("pg-failclosed-run")  # type: ignore[arg-type]
+        assert rc_sess.in_transaction()
+        assert ("rollback",) not in rc_sess.events
+        assert loaded_sessions == []
 
-    # Case 2: Caller active PG REPEATABLE READ session (e.g. route) -> reuses caller session directly.
-    snapshot_events.clear()
-    loaded_sessions.clear()
-    rr_sess = _PgCallerSessionStub(bind=engine, in_tx=True, isolation="repeatable read")
-    doc_rr = await RunReadService(rr_sess, ORG_A).provenance("pg-rc-run")  # type: ignore[arg-type]
-    assert doc_rr["activity"]["cerebro:run.pg-rc-run"]["cerebro:status"] == "running"
-    assert snapshot_events == []
-    assert loaded_sessions == [rr_sess]
+    # Case 2: Pool capacity 1 with active READ COMMITTED also fails closed (never silent fallback).
+    single_sess = _PgCallerSessionStub(
+        bind=single_engine, in_tx=True, isolation="read committed"
+    )
+    with pytest.raises(ProvenanceSnapshotIsolationError):
+        await RunReadService(single_sess, ORG_A).provenance("pg-failclosed-run")  # type: ignore[arg-type]
+    assert single_sess.in_transaction()
+    assert ("rollback",) not in single_sess.events
+    assert loaded_sessions == []
 
-    # Case 3: Caller outer AsyncConnection tx in READ COMMITTED -> inspects conn without starting
-    # a session tx, then opens isolated REPEATABLE READ + RLS snapshot on conn.engine.
-    snapshot_events.clear()
-    loaded_sessions.clear()
+    # Case 3: Outer AsyncConnection tx in READ COMMITTED fails closed without starting session tx.
     outer_conn = _make_pg_conn_stub(engine=engine, isolation="read committed")
     outer_sess = _PgCallerSessionStub(
         bind=outer_conn, in_tx=False, bind_in_tx=True, isolation="read committed"
     )
-    doc_outer = await RunReadService(outer_sess, ORG_A).provenance("pg-rc-run")  # type: ignore[arg-type]
-    assert doc_outer["activity"]["cerebro:run.pg-rc-run"]["cerebro:status"] == "running"
+    with pytest.raises(ProvenanceSnapshotIsolationError):
+        await RunReadService(outer_sess, ORG_A).provenance("pg-failclosed-run")  # type: ignore[arg-type]
     assert not outer_sess.in_transaction()
     assert outer_sess.events == []
-    assert len(outer_conn.events) == 1
-    assert "transaction_isolation" in outer_conn.events[0][1]
-    assert snapshot_events == expected_snapshot
-    assert len(loaded_sessions) == 1 and isinstance(loaded_sessions[0], snapshot_cls)
+    assert loaded_sessions == []
 
-    # Case 4: Single-connection pool must not deadlock by opening a second connection.
-    snapshot_events.clear()
+    # Case 4: Active REPEATABLE READ and SERIALIZABLE reuse the exact caller session.
+    for iso in ("repeatable read", "serializable"):
+        loaded_sessions.clear()
+        snap_sess = _PgCallerSessionStub(bind=engine, in_tx=True, isolation=iso)
+        doc = await RunReadService(snap_sess, ORG_A).provenance("pg-failclosed-run")  # type: ignore[arg-type]
+        assert (
+            doc["activity"]["cerebro:run.pg-failclosed-run"]["cerebro:status"]
+            == "running"
+        )
+        assert loaded_sessions == [snap_sess]
+
+    # Case 5: Active outer AsyncConnection in REPEATABLE READ reuses caller session directly.
     loaded_sessions.clear()
-    single_engine = _make_pg_engine_stub(pool=_PgPoolStub(size_val=1, max_overflow=0))
-    single_sess = _PgCallerSessionStub(
-        bind=single_engine, in_tx=True, isolation="read committed"
+    outer_rr_conn = _make_pg_conn_stub(engine=engine, isolation="repeatable read")
+    outer_rr_sess = _PgCallerSessionStub(
+        bind=outer_rr_conn, in_tx=False, bind_in_tx=True, isolation="repeatable read"
     )
-    doc_single = await RunReadService(single_sess, ORG_A).provenance("pg-rc-run")  # type: ignore[arg-type]
+    doc_outer_rr = await RunReadService(outer_rr_sess, ORG_A).provenance(  # type: ignore[arg-type]
+        "pg-failclosed-run"
+    )
     assert (
-        doc_single["activity"]["cerebro:run.pg-rc-run"]["cerebro:status"] == "running"
+        doc_outer_rr["activity"]["cerebro:run.pg-failclosed-run"]["cerebro:status"]
+        == "running"
     )
-    assert snapshot_events == []
-    assert loaded_sessions == [single_sess]
+    assert loaded_sessions == [outer_rr_sess]
+
+    # Case 6: Clean session with pre-existing RLS scope (e.g. tenant_session(ORG_A))
+    # must NOT overwrite app.current_org_id with ORG_B; unscoped clean session sets it.
+    loaded_sessions.clear()
+    scoped_clean = _PgCallerSessionStub(bind=engine, in_tx=False, preset_org=ORG_A)
+    await RunReadService(scoped_clean, ORG_B).provenance("pg-failclosed-run")  # type: ignore[arg-type]
+    assert scoped_clean.events == [
+        ("connection", "REPEATABLE READ"),
+        ("current_setting",),
+    ]
+    assert loaded_sessions == [scoped_clean]
+
+    loaded_sessions.clear()
+    unscoped_clean = _PgCallerSessionStub(bind=engine, in_tx=False, preset_org="")
+    await RunReadService(unscoped_clean, ORG_A).provenance("pg-failclosed-run")  # type: ignore[arg-type]
+    assert unscoped_clean.events == [
+        ("connection", "REPEATABLE READ"),
+        ("current_setting",),
+        ("set_config", ORG_A),
+    ]
+    assert loaded_sessions == [unscoped_clean]

@@ -22,11 +22,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import ArgumentError
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from src.core.claims.run_provenance import (
-    RunProvenanceRecords,
     build_run_provenance,
     load_run_provenance_records,
 )
@@ -234,6 +232,10 @@ class RunNotFoundError(LookupError):
 
 class InvalidCursorError(ValueError):
     """The cursor is malformed or was issued for a different request."""
+
+
+class ProvenanceSnapshotIsolationError(RuntimeError):
+    """Caller's active PostgreSQL transaction does not provide snapshot isolation."""
 
 
 class RunSummary(BaseModel):
@@ -470,28 +472,6 @@ def _bind_in_transaction(bind: Any) -> bool:
     return bool(in_tx()) if callable(in_tx) else False
 
 
-def _async_engine_for_session(session: AsyncSession) -> AsyncEngine | None:
-    session_bind = getattr(session, "bind", None)
-    if isinstance(session_bind, AsyncEngine):
-        return session_bind
-    if isinstance(session_bind, AsyncConnection):
-        return session_bind.engine
-    return None
-
-
-def _can_open_snapshot_connection(engine: AsyncEngine) -> bool:
-    pool = getattr(getattr(engine, "sync_engine", None), "pool", None)
-    if pool is None:
-        return True
-    if isinstance(pool, StaticPool):
-        return False
-    size_fn = getattr(pool, "size", None)
-    max_overflow = getattr(pool, "_max_overflow", None)
-    if callable(size_fn) and isinstance(max_overflow, int) and max_overflow >= 0:
-        return int(size_fn()) + max_overflow > 1
-    return True
-
-
 async def _postgres_transaction_isolation(session: AsyncSession) -> str | None:
     session_bind = getattr(session, "bind", None)
     if not session.in_transaction() and isinstance(session_bind, AsyncConnection):
@@ -504,6 +484,19 @@ async def _postgres_transaction_isolation(session: AsyncSession) -> str | None:
                 await session.execute(text("SHOW transaction_isolation"))
             ).scalar_one_or_none()
     return str(raw).strip().lower() if raw is not None else None
+
+
+async def _postgres_current_org_id(session: AsyncSession) -> str | None:
+    with session.no_autoflush:
+        raw = (
+            await session.execute(
+                text("SELECT current_setting('app.current_org_id', true)")
+            )
+        ).scalar_one_or_none()
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    return cleaned or None
 
 
 class RunReadService:
@@ -817,29 +810,9 @@ class RunReadService:
                 return report
         return None
 
-    async def _load_postgres_repeatable_read_records(
-        self, engine: AsyncEngine, *, run_id: str
-    ) -> RunProvenanceRecords | None:
-        async with AsyncSession(
-            bind=engine,
-            expire_on_commit=False,
-            autoflush=False,
-        ) as snapshot_session:
-            await snapshot_session.connection(
-                execution_options={"isolation_level": "REPEATABLE READ"}
-            )
-            await set_postgres_tenant_context(snapshot_session, str(self._org))
-            return await load_run_provenance_records(
-                snapshot_session,
-                run_id=run_id,
-                organization_id=self._org,
-            )
-
     async def provenance(self, run_id: str) -> dict[str, Any]:
         """Project a tenant-scoped run into a W3C PROV-JSON document."""
         bind = self._session.get_bind()
-        records: RunProvenanceRecords | None = None
-        loaded_isolated = False
         if bind is not None and bind.dialect.name == "postgresql":
             caller_owns_tx = self._session.in_transaction() or _bind_in_transaction(
                 bind
@@ -848,22 +821,21 @@ class RunReadService:
                 await self._session.connection(
                     execution_options={"isolation_level": "REPEATABLE READ"}
                 )
-                await set_postgres_tenant_context(self._session, str(self._org))
+                if await _postgres_current_org_id(self._session) is None:
+                    await set_postgres_tenant_context(self._session, str(self._org))
             else:
-                engine = _async_engine_for_session(self._session)
-                if engine is not None and _can_open_snapshot_connection(engine):
-                    isolation = await _postgres_transaction_isolation(self._session)
-                    if isolation not in _SNAPSHOT_ISOLATION_LEVELS:
-                        records = await self._load_postgres_repeatable_read_records(
-                            engine, run_id=run_id
-                        )
-                        loaded_isolated = True
-        if not loaded_isolated:
-            records = await load_run_provenance_records(
-                self._session,
-                run_id=run_id,
-                organization_id=self._org,
-            )
+                isolation = await _postgres_transaction_isolation(self._session)
+                if isolation not in _SNAPSHOT_ISOLATION_LEVELS:
+                    raise ProvenanceSnapshotIsolationError(
+                        "Run provenance export on PostgreSQL requires a REPEATABLE READ "
+                        "or SERIALIZABLE transaction (or a clean session with no active "
+                        f"transaction); active transaction isolation is {isolation or 'unknown'!r}"
+                    )
+        records = await load_run_provenance_records(
+            self._session,
+            run_id=run_id,
+            organization_id=self._org,
+        )
         if records is None:
             raise RunNotFoundError(run_id)
         return build_run_provenance(

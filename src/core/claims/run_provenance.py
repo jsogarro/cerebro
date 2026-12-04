@@ -219,6 +219,38 @@ def _node_id(kind: str, *parts: str) -> str:
     return f"cerebro:{kind}." + ".".join(_encode_id_part(part) for part in parts)
 
 
+def _safe_node_id(
+    kind: str, raw_id: str, *, matcher: _SecretMatcher
+) -> tuple[str, str]:
+    safe_id = matcher.redact_text(raw_id)
+    if safe_id == raw_id:
+        return _node_id(kind, raw_id), safe_id
+    digest = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()
+    return _node_id(kind, "redacted", digest), safe_id
+
+
+def _safe_claim_node_id(
+    artifact_id: str, claim_id: str, *, matcher: _SecretMatcher
+) -> tuple[str, str, str]:
+    safe_artifact_id = matcher.redact_text(artifact_id)
+    safe_claim_id = matcher.redact_text(claim_id)
+    art_redacted = safe_artifact_id != artifact_id
+    claim_redacted = safe_claim_id != claim_id
+    if not art_redacted and not claim_redacted:
+        node = _node_id("claim", artifact_id, claim_id)
+    elif not art_redacted:
+        claim_digest = hashlib.sha256(claim_id.encode("utf-8")).hexdigest()
+        node = _node_id("claim", "redacted", artifact_id, claim_digest)
+    elif not claim_redacted:
+        art_digest = hashlib.sha256(artifact_id.encode("utf-8")).hexdigest()
+        node = _node_id("claim", "redacted-artifact", art_digest, claim_id)
+    else:
+        art_digest = hashlib.sha256(artifact_id.encode("utf-8")).hexdigest()
+        claim_digest = hashlib.sha256(claim_id.encode("utf-8")).hexdigest()
+        node = _node_id("claim", "redacted-both", art_digest, claim_digest)
+    return node, safe_artifact_id, safe_claim_id
+
+
 def _qname(value: str) -> dict[str, str]:
     return {"$": value, "type": "xsd:QName"}
 
@@ -765,12 +797,14 @@ def _build_invocation_activities(
     activities: dict[str, dict[str, Any]] = {}
     invocation_nodes: dict[str, str] = {}
     for inv in sorted(tool_invocations, key=lambda row: row.tool_invocation_id):
-        node = _node_id("invocation", inv.tool_invocation_id)
+        node, safe_inv_id = _safe_node_id(
+            "invocation", inv.tool_invocation_id, matcher=matcher
+        )
         invocation_nodes[inv.tool_invocation_id] = node
         inv_attrs: dict[str, Any] = {
             "prov:type": _qname("cerebro:ToolInvocation"),
             "prov:startTime": _iso_utc(inv.requested_at),
-            "cerebro:tool_invocation_id": inv.tool_invocation_id,
+            "cerebro:tool_invocation_id": safe_inv_id,
             "cerebro:tool_name": matcher.redact_text(inv.tool_name),
             "cerebro:tool_version": matcher.redact_text(inv.tool_version),
             "cerebro:status": inv.status,
@@ -779,9 +813,9 @@ def _build_invocation_activities(
             "cerebro:producer_kind": inv.producer_kind,
         }
         if inv.attempt_id in attempt_nodes:
-            inv_attrs["cerebro:attempt_id"] = inv.attempt_id
+            inv_attrs["cerebro:attempt_id"] = matcher.redact_text(inv.attempt_id)
         if inv.task_id in scoped_task_ids:
-            inv_attrs["cerebro:task_id"] = inv.task_id
+            inv_attrs["cerebro:task_id"] = matcher.redact_text(inv.task_id)
         if inv.completed_at is not None:
             inv_attrs["prov:endTime"] = _iso_utc(inv.completed_at)
         if inv.output_sha256 is not None:
@@ -800,10 +834,10 @@ def _build_activities(
     scoped_task_ids: frozenset[str],
     matcher: _SecretMatcher,
 ) -> tuple[dict[str, dict[str, Any]], str, dict[str, str], dict[str, str]]:
-    run_node = _node_id("run", run.run_id)
+    run_node, safe_run_id = _safe_node_id("run", run.run_id, matcher=matcher)
     run_attrs: dict[str, Any] = {
         "prov:type": _qname("cerebro:Run"),
-        "cerebro:run_id": run.run_id,
+        "cerebro:run_id": safe_run_id,
         "cerebro:status": run.status,
         "cerebro:workflow_definition_id": matcher.redact_text(
             run.workflow_definition_id
@@ -825,16 +859,18 @@ def _build_activities(
     activities: dict[str, dict[str, Any]] = {run_node: run_attrs}
     attempt_nodes: dict[str, str] = {}
     for attempt in sorted(attempts, key=lambda row: row.attempt_id):
-        node = _node_id("attempt", attempt.attempt_id)
+        node, safe_attempt_id = _safe_node_id(
+            "attempt", attempt.attempt_id, matcher=matcher
+        )
         attempt_nodes[attempt.attempt_id] = node
         attrs: dict[str, Any] = {
             "prov:type": _qname("cerebro:TaskAttempt"),
-            "cerebro:attempt_id": attempt.attempt_id,
+            "cerebro:attempt_id": safe_attempt_id,
             "cerebro:ordinal": attempt.ordinal,
             "cerebro:status": attempt.status,
         }
         if attempt.task_id in scoped_task_ids:
-            attrs["cerebro:task_id"] = attempt.task_id
+            attrs["cerebro:task_id"] = matcher.redact_text(attempt.task_id)
         if attempt.started_at is not None:
             attrs["prov:startTime"] = _iso_utc(attempt.started_at)
         if attempt.completed_at is not None:
@@ -904,11 +940,13 @@ def _build_artifact_entities(
     entities: dict[str, dict[str, Any]] = {}
     snapshot_nodes: dict[str, str] = {}
     for snap in snapshots:
-        node = _node_id("snapshot", snap.artifact_id)
+        node, safe_artifact_id = _safe_node_id(
+            "snapshot", snap.artifact_id, matcher=matcher
+        )
         snapshot_nodes[snap.artifact_id] = node
         entities[node] = {
             "prov:type": _qname("cerebro:SnapshotArtifact"),
-            "cerebro:artifact_id": snap.artifact_id,
+            "cerebro:artifact_id": safe_artifact_id,
             "cerebro:kind": matcher.redact_text(snap.kind),
             "cerebro:media_type": matcher.redact_text(snap.media_type),
             "cerebro:content_sha256": snap.content_sha256,
@@ -919,14 +957,16 @@ def _build_artifact_entities(
 
     report_nodes: dict[str, str] = {}
     for report in reports:
-        node = _node_id("report", report.artifact_id)
+        node, safe_artifact_id = _safe_node_id(
+            "report", report.artifact_id, matcher=matcher
+        )
         report_nodes[report.artifact_id] = node
         entities[node] = {
             "prov:type": [
                 _qname("prov:Collection"),
                 _qname("cerebro:ReportArtifact"),
             ],
-            "cerebro:artifact_id": report.artifact_id,
+            "cerebro:artifact_id": safe_artifact_id,
             "cerebro:kind": matcher.redact_text(report.kind),
             "cerebro:media_type": matcher.redact_text(report.media_type),
             "cerebro:content_sha256": report.content_sha256,
@@ -946,7 +986,9 @@ def _build_evidence_entities(
     entities: dict[str, dict[str, Any]] = {}
     evidence_nodes: dict[str, str] = {}
     for ev in sorted(evidence_rows, key=lambda row: row.evidence_id):
-        node = _node_id("evidence", ev.evidence_id)
+        node, safe_evidence_id = _safe_node_id(
+            "evidence", ev.evidence_id, matcher=matcher
+        )
         evidence_nodes[ev.evidence_id] = node
         snapshot = artifacts_by_id.get(ev.snapshot_artifact_id)
         is_upload = _is_upload_evidence(ev, snapshot)
@@ -957,7 +999,7 @@ def _build_evidence_entities(
         )
         attrs: dict[str, Any] = {
             "prov:type": _qname("cerebro:Evidence"),
-            "cerebro:evidence_id": ev.evidence_id,
+            "cerebro:evidence_id": safe_evidence_id,
             "cerebro:content_sha256": ev.content_sha256,
             "cerebro:trust": ev.trust,
             "cerebro:source_type": matcher.redact_text(ev.source_type),
@@ -987,16 +1029,13 @@ def _build_claim_entities(
     claim_nodes: dict[tuple[str, str], str] = {}
     for claim in sorted(claims, key=lambda row: (row.artifact_id, row.claim_id)):
         key = (claim.artifact_id, claim.claim_id)
-        safe_claim_id = matcher.redact_text(claim.claim_id)
-        if safe_claim_id == claim.claim_id:
-            node = _node_id("claim", claim.artifact_id, claim.claim_id)
-        else:
-            digest = hashlib.sha256(claim.claim_id.encode("utf-8")).hexdigest()
-            node = _node_id("claim", "redacted", claim.artifact_id, digest)
+        node, safe_artifact_id, safe_claim_id = _safe_claim_node_id(
+            claim.artifact_id, claim.claim_id, matcher=matcher
+        )
         claim_nodes[key] = node
         attrs: dict[str, Any] = {
             "prov:type": _qname("cerebro:Claim"),
-            "cerebro:artifact_id": claim.artifact_id,
+            "cerebro:artifact_id": safe_artifact_id,
             "cerebro:claim_id": safe_claim_id,
             "cerebro:support_status": claim.status,
             "cerebro:evaluator_id": matcher.redact_text(claim.evaluator_id),

@@ -451,9 +451,13 @@ async def test_provenance_service_preserves_caller_active_postgres_transaction_w
     org_a_uuid = uuid.UUID(ORG_A)
     t0 = datetime(2026, 11, 5, tzinfo=UTC)
     try:
-        # Case A: Caller flushes a write in an active PostgreSQL transaction, then
-        # calls RunReadService.provenance() — transaction and write must survive.
+        # Case A: Caller flushes a write in an active REPEATABLE READ PostgreSQL
+        # transaction, then calls RunReadService.provenance() — transaction, write,
+        # and flushed run visibility must survive on the same connection.
         async with factory() as sess:
+            await sess.connection(
+                execution_options={"isolation_level": "REPEATABLE READ"}
+            )
             await set_postgres_tenant_context(sess, ORG_A)
             sess.add(
                 AgentRun(
@@ -479,6 +483,15 @@ async def test_provenance_service_preserves_caller_active_postgres_transaction_w
                 doc["activity"]["cerebro:run.prov-rls-caller-tx"]["cerebro:run_id"]
                 == "prov-rls-caller-tx"
             )
+            flushed_doc = await RunReadService(sess, ORG_A).provenance(
+                "prov-rls-flushed-keep"
+            )
+            assert (
+                flushed_doc["activity"]["cerebro:run.prov-rls-flushed-keep"][
+                    "cerebro:run_id"
+                ]
+                == "prov-rls-flushed-keep"
+            )
             assert sess.in_transaction(), (
                 "RunReadService.provenance rolled back caller's active PG transaction"
             )
@@ -500,6 +513,9 @@ async def test_provenance_service_preserves_caller_active_postgres_transaction_w
         # Case B: Missing-run and oversized errors inside caller active transaction
         # still preserve caller's flushed write when caller catches the error.
         async with factory() as sess:
+            await sess.connection(
+                execution_options={"isolation_level": "REPEATABLE READ"}
+            )
             await set_postgres_tenant_context(sess, ORG_A)
             sess.add(
                 AgentRun(
@@ -542,36 +558,51 @@ async def test_provenance_service_preserves_caller_active_postgres_transaction_w
             ).scalar_one_or_none()
             assert persisted_err == "prov-rls-flushed-after-err"
 
-        # Case C: Fresh AsyncSession(bind=conn) inside outer app_engine.begin().
-        async with app_engine.begin() as conn:
-            await conn.execute(
-                text("SELECT set_config('app.current_org_id', :org_id, true)"),
-                {"org_id": ORG_A},
-            )
-            async with AsyncSession(bind=conn, expire_on_commit=False) as sess:
-                sess.add(
-                    AgentRun(
-                        run_id="prov-rls-outer-conn",
-                        tenant_id=ORG_A,
-                        organization_id=org_a_uuid,
-                        workflow_definition_id="wf.caller",
-                        workflow_definition_version="1.0",
-                        routing_policy_id="rp.caller",
-                        routing_policy_version="1.0",
-                        idempotency_key="prov-rls-outer-conn",
-                        requested_by="caller-user",
-                        status="running",
-                        created_at=t0,
-                        updated_at=t0,
+        # Case C: Fresh AsyncSession(bind=conn) inside outer REPEATABLE READ tx.
+        async with app_engine.connect() as conn:
+            await conn.execution_options(isolation_level="REPEATABLE READ")
+            async with conn.begin():
+                await conn.execute(
+                    text("SELECT set_config('app.current_org_id', :org_id, true)"),
+                    {"org_id": ORG_A},
+                )
+                async with AsyncSession(bind=conn, expire_on_commit=False) as sess:
+                    sess.add(
+                        AgentRun(
+                            run_id="prov-rls-outer-conn",
+                            tenant_id=ORG_A,
+                            organization_id=org_a_uuid,
+                            workflow_definition_id="wf.caller",
+                            workflow_definition_version="1.0",
+                            routing_policy_id="rp.caller",
+                            routing_policy_version="1.0",
+                            idempotency_key="prov-rls-outer-conn",
+                            requested_by="caller-user",
+                            status="running",
+                            created_at=t0,
+                            updated_at=t0,
+                        )
                     )
-                )
-                await sess.flush()
-                doc = await RunReadService(sess, ORG_A).provenance("prov-rls-caller-tx")
-                assert (
-                    doc["activity"]["cerebro:run.prov-rls-caller-tx"]["cerebro:run_id"]
-                    == "prov-rls-caller-tx"
-                )
-                assert conn.in_transaction()
+                    await sess.flush()
+                    doc = await RunReadService(sess, ORG_A).provenance(
+                        "prov-rls-caller-tx"
+                    )
+                    assert (
+                        doc["activity"]["cerebro:run.prov-rls-caller-tx"][
+                            "cerebro:run_id"
+                        ]
+                        == "prov-rls-caller-tx"
+                    )
+                    outer_flushed = await RunReadService(sess, ORG_A).provenance(
+                        "prov-rls-outer-conn"
+                    )
+                    assert (
+                        outer_flushed["activity"]["cerebro:run.prov-rls-outer-conn"][
+                            "cerebro:run_id"
+                        ]
+                        == "prov-rls-outer-conn"
+                    )
+                    assert conn.in_transaction()
 
         async with factory() as verify_db:
             await set_postgres_tenant_context(verify_db, ORG_A)
@@ -927,9 +958,13 @@ async def test_provenance_direct_service_in_caller_read_committed_tx_does_not_mi
                 RunLifecycleRepository, "get_run", _probe_and_concurrently_commit
             )
 
+            from src.api.services.run_read_service import (
+                ProvenanceSnapshotIsolationError,
+            )
+
             # Case 1: Direct service in caller-owned active PG READ COMMITTED session
-            # with a flushed write must see one consistent snapshot (never mixing old
-            # run status with new post-commit worker) while preserving the caller tx.
+            # with a flushed write must FAIL CLOSED (never silently mix snapshots or
+            # open an independent session) while preserving the caller tx and write.
             async with factory() as sess:
                 await set_postgres_tenant_context(sess, ORG_A)
                 caller_iso = (
@@ -955,14 +990,8 @@ async def test_provenance_direct_service_in_caller_read_committed_tx_does_not_mi
                 await sess.flush()
                 assert sess.in_transaction()
 
-                doc = await RunReadService(sess, ORG_A).provenance("prov-rls-rc-direct")
-                assert (
-                    doc["activity"]["cerebro:run.prov-rls-rc-direct"]["cerebro:status"]
-                    == "running"
-                )
-                assert "agent" not in doc, (
-                    "Direct service in caller READ COMMITTED mixed old run with new child rows"
-                )
+                with pytest.raises(ProvenanceSnapshotIsolationError):
+                    await RunReadService(sess, ORG_A).provenance("prov-rls-rc-direct")
                 assert sess.in_transaction()
                 assert (
                     str(
@@ -974,7 +1003,7 @@ async def test_provenance_direct_service_in_caller_read_committed_tx_does_not_mi
                 )
                 await sess.commit()
 
-            assert ("prov-rls-rc-direct", "repeatable read", ORG_A) in observed
+            assert observed == []
 
             async with factory() as verify_db:
                 await set_postgres_tenant_context(verify_db, ORG_A)
@@ -988,8 +1017,7 @@ async def test_provenance_direct_service_in_caller_read_committed_tx_does_not_mi
                 assert persisted == "prov-rls-rc-flushed-keep"
 
             # Case 2: Caller-owned outer app_engine.begin() (READ COMMITTED) +
-            # AsyncSession(bind=conn) also reads a consistent REPEATABLE READ snapshot
-            # while preserving the outer transaction and its flushed write.
+            # AsyncSession(bind=conn) also fails closed while preserving outer tx/write.
             async with app_engine.begin() as conn:
                 await conn.execute(
                     text("SELECT set_config('app.current_org_id', :org_id, true)"),
@@ -1013,21 +1041,13 @@ async def test_provenance_direct_service_in_caller_read_committed_tx_does_not_mi
                         )
                     )
                     await sess.flush()
-                    doc_outer = await RunReadService(sess, ORG_A).provenance(
-                        "prov-rls-rc-outer"
-                    )
-                    assert (
-                        doc_outer["activity"]["cerebro:run.prov-rls-rc-outer"][
-                            "cerebro:status"
-                        ]
-                        == "running"
-                    )
-                    assert "agent" not in doc_outer, (
-                        "Outer READ COMMITTED conn mixed old run with new child rows"
-                    )
+                    with pytest.raises(ProvenanceSnapshotIsolationError):
+                        await RunReadService(sess, ORG_A).provenance(
+                            "prov-rls-rc-outer"
+                        )
                     assert conn.in_transaction()
 
-            assert ("prov-rls-rc-outer", "repeatable read", ORG_A) in observed
+            assert observed == []
 
             async with factory() as verify_db:
                 await set_postgres_tenant_context(verify_db, ORG_A)
@@ -1040,11 +1060,50 @@ async def test_provenance_direct_service_in_caller_read_committed_tx_does_not_mi
                 ).scalar_one_or_none()
                 assert persisted_outer == "prov-rls-rc-outer-keep"
 
-            # Subsequent call sees the committed post-snapshot state consistently,
-            # and RLS still hides the run from ORG_B on the isolated snapshot connection.
+            # Case 3: Caller-owned active REPEATABLE READ session and outer connection
+            # read one consistent snapshot on the SAME connection without mixing a
+            # concurrent commit from another session.
+            async with factory() as rr_sess:
+                await rr_sess.connection(
+                    execution_options={"isolation_level": "REPEATABLE READ"}
+                )
+                await set_postgres_tenant_context(rr_sess, ORG_A)
+                doc = await RunReadService(rr_sess, ORG_A).provenance(
+                    "prov-rls-rc-direct"
+                )
+                assert (
+                    doc["activity"]["cerebro:run.prov-rls-rc-direct"]["cerebro:status"]
+                    == "running"
+                )
+                assert "agent" not in doc
+
+            assert ("prov-rls-rc-direct", "repeatable read", ORG_A) in observed
+
+            async with app_engine.connect() as conn:
+                await conn.execution_options(isolation_level="REPEATABLE READ")
+                async with conn.begin():
+                    await conn.execute(
+                        text("SELECT set_config('app.current_org_id', :org_id, true)"),
+                        {"org_id": ORG_A},
+                    )
+                    async with AsyncSession(bind=conn, expire_on_commit=False) as sess:
+                        doc_outer = await RunReadService(sess, ORG_A).provenance(
+                            "prov-rls-rc-outer"
+                        )
+                        assert (
+                            doc_outer["activity"]["cerebro:run.prov-rls-rc-outer"][
+                                "cerebro:status"
+                            ]
+                            == "running"
+                        )
+                        assert "agent" not in doc_outer
+
+            assert ("prov-rls-rc-outer", "repeatable read", ORG_A) in observed
+
+            # Subsequent clean-session call sees the committed post-snapshot state
+            # consistently, and RLS still hides the run from ORG_B.
             monkeypatch.setattr(RunLifecycleRepository, "get_run", orig_get_run)
             async with factory() as after_sess:
-                await set_postgres_tenant_context(after_sess, ORG_A)
                 doc_after = await RunReadService(after_sess, ORG_A).provenance(
                     "prov-rls-rc-direct"
                 )
@@ -1059,12 +1118,320 @@ async def test_provenance_direct_service_in_caller_read_committed_tx_does_not_mi
                 }
 
             async with factory() as foreign_sess:
-                await set_postgres_tenant_context(foreign_sess, ORG_B)
                 with pytest.raises(RunNotFoundError):
                     await RunReadService(foreign_sess, ORG_B).provenance(
                         "prov-rls-rc-direct"
                     )
         finally:
             await app_engine.dispose()
+    finally:
+        await admin.dispose()
+
+
+async def test_provenance_direct_service_pg_same_connection_rls_uncommitted_writes_and_pool_limits(
+    admin_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from datetime import UTC, datetime
+
+    from sqlalchemy import select, update
+
+    from src.api.services.run_read_service import (
+        ProvenanceSnapshotIsolationError,
+        RunNotFoundError,
+        RunReadService,
+    )
+    from src.middleware.tenant_context import set_postgres_tenant_context
+    from src.models.db.run_lifecycle import AgentRun, AgentRunTask
+    from src.models.db.session import tenant_session
+
+    admin = create_async_engine(
+        admin_url.replace("postgresql://", "postgresql+asyncpg://")
+    )
+    org_a_uuid = uuid.UUID(ORG_A)
+    t0 = datetime(2026, 11, 6, tzinfo=UTC)
+    try:
+        async with async_sessionmaker(admin, expire_on_commit=False)() as seed:
+            await seed.execute(text("SET session_replication_role = replica"))
+            await _seed_provenance_run(
+                seed,
+                ORG_A,
+                "prov-rls-sameconn-a",
+                upload_uri="uploaded-document://dddddddd-dddd-dddd-dddd-dddddddddddd",
+            )
+            await _seed_provenance_run(
+                seed,
+                ORG_B,
+                "prov-rls-sameconn-b",
+                upload_uri="uploaded-document://eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+            )
+            await seed.execute(
+                update(AgentRun)
+                .where(AgentRun.run_id == "prov-rls-sameconn-a")
+                .values(status="running")
+            )
+            await seed.execute(
+                update(AgentRunTask)
+                .where(AgentRunTask.run_id == "prov-rls-sameconn-a")
+                .values(assigned_worker_type=None)
+            )
+            await seed.commit()
+
+        # 1) HIGH: Caller RLS scoped to ORG_A must NEVER switch to ORG_B.
+        app_engine = create_async_engine(_role_url(admin_url, "cerebro_app"))
+        factory = async_sessionmaker(app_engine, expire_on_commit=False)
+        try:
+            # 1a) Active READ COMMITTED session RLS-scoped to ORG_A -> fails closed,
+            # RLS stays ORG_A, never reads ORG_B's run.
+            async with factory() as sess:
+                await set_postgres_tenant_context(sess, ORG_A)
+                with pytest.raises(ProvenanceSnapshotIsolationError):
+                    await RunReadService(sess, ORG_B).provenance("prov-rls-sameconn-b")
+                current_org = (
+                    await sess.execute(
+                        text("SELECT current_setting('app.current_org_id', true)")
+                    )
+                ).scalar_one()
+                assert current_org == ORG_A
+                assert sess.in_transaction()
+
+            # 1b) Active REPEATABLE READ session RLS-scoped to ORG_A -> raises
+            # RunNotFoundError (never reads ORG_B's run), RLS stays ORG_A.
+            async with factory() as sess:
+                await sess.connection(
+                    execution_options={"isolation_level": "REPEATABLE READ"}
+                )
+                await set_postgres_tenant_context(sess, ORG_A)
+                with pytest.raises(RunNotFoundError):
+                    await RunReadService(sess, ORG_B).provenance("prov-rls-sameconn-b")
+                current_org = (
+                    await sess.execute(
+                        text("SELECT current_setting('app.current_org_id', true)")
+                    )
+                ).scalar_one()
+                assert current_org == ORG_A
+
+            # 1c) Clean tenant_session(ORG_A) (not yet in_transaction, after_begin sets ORG_A)
+            # must NOT overwrite ORG_A with ORG_B.
+            async with tenant_session(factory, ORG_A) as sess:
+                assert not sess.in_transaction()
+                with pytest.raises(RunNotFoundError):
+                    await RunReadService(sess, ORG_B).provenance("prov-rls-sameconn-b")
+                current_org = (
+                    await sess.execute(
+                        text("SELECT current_setting('app.current_org_id', true)")
+                    )
+                ).scalar_one()
+                assert current_org == ORG_A
+
+            # 2) MEDIUM: Same-connection REPEATABLE READ sees caller's flushed
+            # uncommitted new run AND flushed uncommitted status/worker update while
+            # remaining isolated from concurrent commits.
+            async with factory() as sess:
+                await sess.connection(
+                    execution_options={"isolation_level": "REPEATABLE READ"}
+                )
+                await set_postgres_tenant_context(sess, ORG_A)
+                sess.add(
+                    AgentRun(
+                        run_id="prov-rls-uncommitted-new",
+                        tenant_id=ORG_A,
+                        organization_id=org_a_uuid,
+                        workflow_definition_id="wf.uncommitted",
+                        workflow_definition_version="1.0",
+                        routing_policy_id="rp.uncommitted",
+                        routing_policy_version="1.0",
+                        idempotency_key="prov-rls-uncommitted-new",
+                        requested_by="caller-user",
+                        status="running",
+                        created_at=t0,
+                        updated_at=t0,
+                    )
+                )
+                await sess.execute(
+                    update(AgentRun)
+                    .where(AgentRun.run_id == "prov-rls-sameconn-a")
+                    .values(status="succeeded")
+                )
+                await sess.execute(
+                    update(AgentRunTask)
+                    .where(AgentRunTask.run_id == "prov-rls-sameconn-a")
+                    .values(assigned_worker_type="flushed_same_tx_worker")
+                )
+                await sess.flush()
+
+                doc_new = await RunReadService(sess, ORG_A).provenance(
+                    "prov-rls-uncommitted-new"
+                )
+                assert (
+                    doc_new["activity"]["cerebro:run.prov-rls-uncommitted-new"][
+                        "cerebro:run_id"
+                    ]
+                    == "prov-rls-uncommitted-new"
+                )
+
+                doc_upd = await RunReadService(sess, ORG_A).provenance(
+                    "prov-rls-sameconn-a"
+                )
+                assert (
+                    doc_upd["activity"]["cerebro:run.prov-rls-sameconn-a"][
+                        "cerebro:status"
+                    ]
+                    == "succeeded"
+                )
+                assert set(doc_upd["agent"]) == {
+                    "cerebro:agent.raw.flushed_5fsame_5ftx_5fworker"
+                }
+                await sess.rollback()
+        finally:
+            await app_engine.dispose()
+
+        # 3) MEDIUM: Pool capacity 1 fails closed on active READ COMMITTED (never
+        # silently falls back to mixed READ COMMITTED snapshots), preserves caller tx
+        # and flushed writes, and succeeds on clean / REPEATABLE READ paths.
+        pool1_engine = create_async_engine(
+            _role_url(admin_url, "cerebro_app"),
+            pool_size=1,
+            max_overflow=0,
+            pool_timeout=2,
+        )
+        pool1_factory = async_sessionmaker(pool1_engine, expire_on_commit=False)
+        try:
+            async with pool1_factory() as sess:
+                await set_postgres_tenant_context(sess, ORG_A)
+                sess.add(
+                    AgentRun(
+                        run_id="prov-rls-pool1-keep",
+                        tenant_id=ORG_A,
+                        organization_id=org_a_uuid,
+                        workflow_definition_id="wf.pool1",
+                        workflow_definition_version="1.0",
+                        routing_policy_id="rp.pool1",
+                        routing_policy_version="1.0",
+                        idempotency_key="prov-rls-pool1-keep",
+                        requested_by="caller-user",
+                        status="running",
+                        created_at=t0,
+                        updated_at=t0,
+                    )
+                )
+                await sess.flush()
+                with pytest.raises(ProvenanceSnapshotIsolationError):
+                    await RunReadService(sess, ORG_A).provenance("prov-rls-sameconn-a")
+                assert sess.in_transaction()
+                await sess.commit()
+
+            async with pool1_factory() as verify_db:
+                await set_postgres_tenant_context(verify_db, ORG_A)
+                kept = (
+                    await verify_db.execute(
+                        select(AgentRun.run_id).where(
+                            AgentRun.run_id == "prov-rls-pool1-keep"
+                        )
+                    )
+                ).scalar_one_or_none()
+                assert kept == "prov-rls-pool1-keep"
+
+            # Clean session works at pool capacity 1 in REPEATABLE READ.
+            async with pool1_factory() as clean_sess:
+                doc_p1 = await RunReadService(clean_sess, ORG_A).provenance(
+                    "prov-rls-sameconn-a"
+                )
+                assert (
+                    doc_p1["activity"]["cerebro:run.prov-rls-sameconn-a"][
+                        "cerebro:status"
+                    ]
+                    == "running"
+                )
+        finally:
+            await pool1_engine.dispose()
+
+        # 4) MEDIUM: Two concurrent callers at pool capacity 2 never deadlock.
+        pool2_engine = create_async_engine(
+            _role_url(admin_url, "cerebro_app"),
+            pool_size=2,
+            max_overflow=0,
+            pool_timeout=2,
+        )
+        pool2_factory = async_sessionmaker(pool2_engine, expire_on_commit=False)
+        try:
+            # 4a) Two concurrent active READ COMMITTED callers holding both slots
+            # both fail closed immediately without deadlocking and preserve writes.
+            rc_ready = asyncio.Event()
+            rc_entered = 0
+
+            async def _rc_caller(write_id: str) -> None:
+                nonlocal rc_entered
+                async with pool2_factory() as sess:
+                    await set_postgres_tenant_context(sess, ORG_A)
+                    sess.add(
+                        AgentRun(
+                            run_id=write_id,
+                            tenant_id=ORG_A,
+                            organization_id=org_a_uuid,
+                            workflow_definition_id="wf.pool2",
+                            workflow_definition_version="1.0",
+                            routing_policy_id="rp.pool2",
+                            routing_policy_version="1.0",
+                            idempotency_key=write_id,
+                            requested_by="caller-user",
+                            status="running",
+                            created_at=t0,
+                            updated_at=t0,
+                        )
+                    )
+                    await sess.flush()
+                    rc_entered += 1
+                    if rc_entered == 2:
+                        rc_ready.set()
+                    await rc_ready.wait()
+                    with pytest.raises(ProvenanceSnapshotIsolationError):
+                        await RunReadService(sess, ORG_A).provenance(
+                            "prov-rls-sameconn-a"
+                        )
+                    assert sess.in_transaction()
+                    await sess.commit()
+
+            await asyncio.wait_for(
+                asyncio.gather(
+                    _rc_caller("prov-rls-pool2-rc-1"),
+                    _rc_caller("prov-rls-pool2-rc-2"),
+                ),
+                timeout=10,
+            )
+
+            # 4b) Two concurrent active REPEATABLE READ callers holding both slots
+            # both succeed concurrently without deadlocking.
+            rr_ready = asyncio.Event()
+            rr_entered = 0
+
+            async def _rr_caller() -> dict[str, object]:
+                nonlocal rr_entered
+                async with pool2_factory() as sess:
+                    await sess.connection(
+                        execution_options={"isolation_level": "REPEATABLE READ"}
+                    )
+                    await set_postgres_tenant_context(sess, ORG_A)
+                    rr_entered += 1
+                    if rr_entered == 2:
+                        rr_ready.set()
+                    await rr_ready.wait()
+                    return await RunReadService(sess, ORG_A).provenance(
+                        "prov-rls-sameconn-a"
+                    )
+
+            docs = await asyncio.wait_for(
+                asyncio.gather(_rr_caller(), _rr_caller()),
+                timeout=10,
+            )
+            assert len(docs) == 2
+            for doc in docs:
+                assert (
+                    doc["activity"]["cerebro:run.prov-rls-sameconn-a"]["cerebro:run_id"]
+                    == "prov-rls-sameconn-a"
+                )
+        finally:
+            await pool2_engine.dispose()
     finally:
         await admin.dispose()
