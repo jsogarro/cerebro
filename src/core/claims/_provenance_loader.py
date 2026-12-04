@@ -215,7 +215,9 @@ def _expunge_loader_objects(
     sync_session = getattr(session, "sync_session", None)
     identity_map = getattr(sync_session, "identity_map", None)
     if identity_map is None:
-        session.expunge_all()
+        expunge_all = getattr(session, "expunge_all", None)
+        if callable(expunge_all):
+            expunge_all()
         return []
     saved_states: list[tuple[Any, Any, dict[str, Any], set[str]]] = []
     for key, obj in list(identity_map.items()):
@@ -1155,14 +1157,9 @@ async def load_run_provenance_records_with_limit(
                 preexisting_keys=preexisting_keys,
             )
 
-    pg_conn: Any = None
     if bind is not None and bind.dialect.name == "postgresql":
         caller_owns_tx = session.in_transaction() or _bind_in_transaction(bind)
-        if not caller_owns_tx:
-            pg_conn = await session.connection(
-                execution_options={"isolation_level": "REPEATABLE READ"}
-            )
-        else:
+        if caller_owns_tx:
             isolation = await _postgres_transaction_isolation(session)
             if isolation not in _SNAPSHOT_ISOLATION_LEVELS:
                 raise ProvenanceSnapshotIsolationError(
@@ -1170,11 +1167,24 @@ async def load_run_provenance_records_with_limit(
                     "or SERIALIZABLE transaction (or a clean session with no active "
                     f"transaction); active transaction isolation is {isolation or 'unknown'!r}"
                 )
+            return await _load_records_on_connection(await session.connection(), spec)
+
+        preexisting_keys = _identity_map_keys(session)
+        try:
+            pg_conn = await session.connection(
+                execution_options={"isolation_level": "REPEATABLE READ"}
+            )
+            return await _load_records_on_connection(pg_conn, spec)
+        finally:
+            await _cleanup_loader_snapshot(
+                session,
+                caller_owns_tx=False,
+                driver_conn=None,
+                preexisting_keys=preexisting_keys,
+            )
 
     async with _sqlite_read_snapshot(session) as snapshot_conn:
         conn = (
-            snapshot_conn
-            if snapshot_conn is not None
-            else (pg_conn if pg_conn is not None else await session.connection())
+            snapshot_conn if snapshot_conn is not None else await session.connection()
         )
         return await _load_records_on_connection(conn, spec)

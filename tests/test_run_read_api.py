@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
@@ -9058,13 +9059,15 @@ async def test_run_provenance_postgres_service_preserves_caller_tx_and_route_use
         f"RunReadService.provenance mutated outer-conn PG tx: {outer_conn_sess.events!r}"
     )
 
-    # Case 3: Clean direct session starts REPEATABLE READ without installing RLS org.
+    # Case 3: Clean direct session starts REPEATABLE READ without installing RLS org
+    # and ends its loader-owned transaction in finally.
     clean_sess = _FakePgRouteSession(in_tx=False)
     doc3 = await RunReadService(clean_sess, ORG_A).provenance("pg-unit-run")  # type: ignore[arg-type]
     assert (
         doc3["activity"]["cerebro:run.pg-unit-run"]["cerebro:run_id"] == "pg-unit-run"
     )
-    assert clean_sess.events == [("connection", "REPEATABLE READ")]
+    assert clean_sess.events == [("connection", "REPEATABLE READ"), ("rollback",)]
+    assert not clean_sess.in_transaction()
 
     # Case 4: Route-owned provenance dependency resets the empty transaction opened by
     # get_tenant_context into a REPEATABLE READ + RLS snapshot, and service.provenance()
@@ -9708,17 +9711,20 @@ async def test_run_provenance_postgres_service_fails_closed_on_active_read_commi
     assert len(loaded_conns) == 1
 
     # Case 6: Clean sessions (both pre-scoped tenant_session(ORG_A) and explicitly
-    # unscoped tenant_session(None)) open REPEATABLE READ and NEVER call set_config.
+    # unscoped tenant_session(None)) open REPEATABLE READ, NEVER call set_config,
+    # and end their loader-owned transaction in finally.
     loaded_conns.clear()
     scoped_clean = _PgCallerSessionStub(bind=engine, in_tx=False, preset_org=ORG_A)
     await RunReadService(scoped_clean, ORG_B).provenance("pg-failclosed-run")  # type: ignore[arg-type]
-    assert scoped_clean.events == [("connection", "REPEATABLE READ")]
+    assert scoped_clean.events == [("connection", "REPEATABLE READ"), ("rollback",)]
+    assert not scoped_clean.in_transaction()
     assert len(loaded_conns) == 1
 
     loaded_conns.clear()
     unscoped_clean = _PgCallerSessionStub(bind=engine, in_tx=False, preset_org="")
     await RunReadService(unscoped_clean, ORG_A).provenance("pg-failclosed-run")  # type: ignore[arg-type]
-    assert unscoped_clean.events == [("connection", "REPEATABLE READ")]
+    assert unscoped_clean.events == [("connection", "REPEATABLE READ"), ("rollback",)]
+    assert not unscoped_clean.in_transaction()
     assert len(loaded_conns) == 1
 
 
@@ -9896,3 +9902,435 @@ async def test_run_provenance_api_redacts_adjacent_alphabetic_prefixed_jwt_in_ru
     assert doc["activity"][expected_run_node]["cerebro:run_id"] == "run[REDACTED]"
     wgb_activities = {rel["prov:activity"] for rel in doc["wasGeneratedBy"].values()}
     assert expected_run_node in wgb_activities
+
+
+async def test_run_provenance_api_omits_long_jose_source_uris_and_redacts_double_encoded_secret_ids(
+    seeded, monkeypatch
+) -> None:
+    import base64
+    import hashlib
+    import json
+    from urllib.parse import quote
+
+    from src.core.config import settings
+
+    def _b64u(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    secret_val = "API_DBL_ENC/SECRET+99=XYZ"
+    monkeypatch.setattr(settings, "OPENALEX_API_KEY", secret_val)
+    single_enc = quote(secret_val, safe="")
+    double_enc = quote(single_enc, safe="")
+
+    long_jws_hdr = _b64u(
+        json.dumps({"alg": "HS256", "typ": "JWT", "x5c": ["X" * 3600]}).encode("utf-8")
+    )
+    long_jwe_hdr = _b64u(
+        json.dumps({"alg": "RSA-OAEP-256", "enc": "A256GCM", "kid": "Y" * 3600}).encode(
+            "utf-8"
+        )
+    )
+    assert len(long_jws_hdr) > 4096 and len(long_jwe_hdr) > 4096
+    pay = _b64u(b'{"sub":"API_LONG_JOSE_SUB"}')
+    sig = "API_LONG_JOSE_SIG_777"
+    benign_uri = (
+        "https://papers.example.org/archive/" + ("slug-" * 1100) + "ok.2026.pdf"
+    )
+
+    dbl_ev_id = f"prov-dbl-{double_enc}"
+    dbl_ev_digest = hashlib.sha256(dbl_ev_id.encode("utf-8")).hexdigest()
+    child_ev_id = "prov-dbl-child"
+
+    client, factory = seeded
+    org_id = uuid.UUID(ORG_A)
+    async with factory() as db:
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-l5-remed",
+            upload_uri="uploaded-document://14141414-1414-1414-1414-141414141414",
+        )
+        db.add_all(
+            [
+                AgentEvidence(
+                    evidence_id="prov-long-jws-uri",
+                    run_id="prov-l5-remed",
+                    task_id="prov-l5-remed-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri=f"https://papers.example.org/runs/tok{long_jws_hdr}.{pay}.{sig}",
+                    snapshot_artifact_id="prov-l5-remed-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:0-10",
+                    locator_scheme="bytes",
+                    locator_start=0,
+                    locator_end=10,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id="prov-l5-remed-inv-1",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=20),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-long-jwe-uri",
+                    run_id="prov-l5-remed",
+                    task_id="prov-l5-remed-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri=f"https://papers.example.org/runs/tok{long_jwe_hdr}..IV_LONG_1.CT_LONG_1.TAG_LONG_1",
+                    snapshot_artifact_id="prov-l5-remed-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:10-20",
+                    locator_scheme="bytes",
+                    locator_start=10,
+                    locator_end=20,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id="prov-l5-remed-inv-1",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=21),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-long-benign-uri",
+                    run_id="prov-l5-remed",
+                    task_id="prov-l5-remed-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri=benign_uri,
+                    snapshot_artifact_id="prov-l5-remed-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:20-30",
+                    locator_scheme="bytes",
+                    locator_start=20,
+                    locator_end=30,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id="prov-l5-remed-inv-1",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=22),
+                ),
+                AgentEvidence(
+                    evidence_id=dbl_ev_id,
+                    run_id="prov-l5-remed",
+                    task_id="prov-l5-remed-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri="https://papers.example.org/dbl-ev",
+                    snapshot_artifact_id="prov-l5-remed-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:30-40",
+                    locator_scheme="bytes",
+                    locator_start=30,
+                    locator_end=40,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id="prov-l5-remed-inv-1",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=23),
+                ),
+                AgentEvidence(
+                    evidence_id=child_ev_id,
+                    run_id="prov-l5-remed",
+                    task_id="prov-l5-remed-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri="https://papers.example.org/dbl-child",
+                    snapshot_artifact_id="prov-l5-remed-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:40-50",
+                    locator_scheme="bytes",
+                    locator_start=40,
+                    locator_end=50,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id="prov-l5-remed-inv-1",
+                    parent_evidence_ids=[dbl_ev_id],
+                    acquired_at=T0 + timedelta(seconds=24),
+                ),
+            ]
+        )
+        db.add(
+            AgentClaimSupport(
+                claim_support_id="prov-l5-remed-cs",
+                run_id="prov-l5-remed",
+                artifact_id="prov-l5-remed-report-1",
+                claim_id="char:60-90",
+                organization_id=org_id,
+                claim_text="Hidden claim body",
+                status="supported",
+                evidence_ids=[dbl_ev_id],
+                evidence_count=1,
+                absent_evidence_reason=None,
+                evaluator_id="eval.claim",
+                evaluator_version="1.0",
+                producer_kind="system",
+                explanation="ok",
+                evaluated_at=T0 + timedelta(minutes=3),
+                recorded_at=T0 + timedelta(minutes=3),
+            )
+        )
+        await db.commit()
+
+    resp = await client.get("/api/v1/runs/prov-l5-remed/provenance", headers=_as(ORG_A))
+    assert resp.status_code == 200, resp.text
+    for forbidden in (
+        long_jws_hdr,
+        long_jwe_hdr,
+        pay,
+        sig,
+        "IV_LONG_1",
+        "CT_LONG_1",
+        "TAG_LONG_1",
+        secret_val,
+        single_enc,
+        double_enc,
+    ):
+        assert forbidden not in resp.text, f"Leaked via HTTP: {forbidden[:40]}"
+
+    doc = resp.json()
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert "cerebro:source_uri" not in ev_by_id["prov-long-jws-uri"]
+    assert "cerebro:source_uri" not in ev_by_id["prov-long-jwe-uri"]
+    assert ev_by_id["prov-long-benign-uri"]["cerebro:source_uri"] == benign_uri
+
+    dbl_node = f"cerebro:evidence.redacted.{dbl_ev_digest}"
+    assert dbl_node in doc["entity"]
+    assert doc["entity"][dbl_node]["cerebro:evidence_id"] == "[REDACTED]"
+
+    wgb_pairs = {
+        (rel["prov:entity"], rel["prov:activity"])
+        for rel in doc["wasGeneratedBy"].values()
+    }
+    assert (dbl_node, "cerebro:invocation.prov-l5-remed-inv-1") in wgb_pairs
+    wdf_pairs = {
+        (rel["prov:generatedEntity"], rel["prov:usedEntity"])
+        for rel in doc["wasDerivedFrom"].values()
+    }
+    assert ("cerebro:evidence.prov-dbl-child", dbl_node) in wdf_pairs
+    wib_pairs = {
+        (rel["prov:influencee"], rel["prov:influencer"])
+        for rel in doc["wasInfluencedBy"].values()
+    }
+    assert ("cerebro:claim.prov-l5-remed-report-1.char_3a60-90", dbl_node) in wib_pairs
+
+
+@pytest.mark.integration
+async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_without_touching_caller_tx() -> (
+    None
+):
+    """Real PostgreSQL proof: clean-session loader ends its REPEATABLE READ tx so a
+    second export observes intervening commits, while caller-owned REPEATABLE READ tx
+    stays open and preserves flushed uncommitted writes.
+    """
+    from sqlalchemy import text
+
+    from src.api.services.run_read_service import (
+        ProvenanceSnapshotIsolationError,
+        RunReadService,
+    )
+    from src.core.claims.run_provenance import (
+        ProvenanceTooLargeError,
+        load_run_provenance_records,
+    )
+    from src.models.db.base import Base
+    from src.models.db.capability import (  # noqa: F401
+        AgentCapabilityApproval,
+        AgentCapabilityGrant,
+    )
+    from tests.integration.container_lifecycle import managed_postgres_container
+
+    with managed_postgres_container(image="postgres:16-alpine") as container:
+        pg_url = (
+            f"postgresql+asyncpg://{container.username}:{container.password}@"
+            f"{container.get_container_host_ip()}:{container.get_exposed_port(5432)}"
+            f"/{container.dbname}"
+        )
+        engine = create_async_engine(pg_url, echo=False)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+
+            async with factory() as seed_db:
+                await seed_db.execute(
+                    text("SET LOCAL session_replication_role = replica")
+                )
+                await _seed_provenance_run(
+                    seed_db,
+                    ORG_A,
+                    "pg-fresh-run",
+                    upload_uri="uploaded-document://15151515-1515-1515-1515-151515151515",
+                )
+
+            org_id = uuid.UUID(ORG_A)
+            # 1. Clean session: direct loader ends its own REPEATABLE READ tx after export #1,
+            # so export #2 on the same session observes a newly committed row from another session.
+            async with factory() as clean_sess:
+                rec1 = await load_run_provenance_records(
+                    clean_sess, run_id="pg-fresh-run", organization_id=ORG_A
+                )
+                assert rec1 is not None
+                assert not clean_sess.in_transaction()
+                ev_ids_1 = {ev.evidence_id for ev in rec1.evidence}
+                assert "pg-fresh-ev-later" not in ev_ids_1
+
+                async with factory() as writer_sess:
+                    writer_sess.add(
+                        AgentEvidence(
+                            evidence_id="pg-fresh-ev-later",
+                            run_id="pg-fresh-run",
+                            task_id="pg-fresh-run-task",
+                            organization_id=org_id,
+                            source_type="search_result",
+                            source_uri="https://papers.example.org/pg-fresh-later",
+                            snapshot_artifact_id="pg-fresh-run-snap-2",
+                            content_sha256="22" * 32,
+                            locator="bytes:0-10",
+                            locator_scheme="bytes",
+                            locator_start=0,
+                            locator_end=10,
+                            trust="external_untrusted",
+                            producer_kind="system",
+                            producer_tool_invocation_id="pg-fresh-run-inv-1",
+                            parent_evidence_ids=[],
+                            acquired_at=T0 + timedelta(seconds=30),
+                        )
+                    )
+                    await writer_sess.commit()
+
+                rec2 = await load_run_provenance_records(
+                    clean_sess, run_id="pg-fresh-run", organization_id=ORG_A
+                )
+                assert rec2 is not None
+                assert not clean_sess.in_transaction()
+                ev_ids_2 = {ev.evidence_id for ev in rec2.evidence}
+                assert "pg-fresh-ev-later" in ev_ids_2
+
+                # Direct RunReadService.provenance on clean session also stays fresh across exports.
+                doc1 = await RunReadService(clean_sess, ORG_A).provenance(
+                    "pg-fresh-run"
+                )
+                assert not clean_sess.in_transaction()
+                assert "cerebro:evidence.pg-fresh-ev-service" not in doc1["entity"]
+
+                async with factory() as writer_sess:
+                    writer_sess.add(
+                        AgentEvidence(
+                            evidence_id="pg-fresh-ev-service",
+                            run_id="pg-fresh-run",
+                            task_id="pg-fresh-run-task",
+                            organization_id=org_id,
+                            source_type="search_result",
+                            source_uri="https://papers.example.org/pg-fresh-service",
+                            snapshot_artifact_id="pg-fresh-run-snap-2",
+                            content_sha256="22" * 32,
+                            locator="bytes:10-20",
+                            locator_scheme="bytes",
+                            locator_start=10,
+                            locator_end=20,
+                            trust="external_untrusted",
+                            producer_kind="system",
+                            producer_tool_invocation_id="pg-fresh-run-inv-1",
+                            parent_evidence_ids=[],
+                            acquired_at=T0 + timedelta(seconds=31),
+                        )
+                    )
+                    await writer_sess.commit()
+
+                doc2 = await RunReadService(clean_sess, ORG_A).provenance(
+                    "pg-fresh-run"
+                )
+                assert not clean_sess.in_transaction()
+                assert "cerebro:evidence.pg-fresh-ev-service" in doc2["entity"]
+
+                # Error path (ProvenanceTooLargeError) also ends loader-owned tx in finally.
+                with pytest.raises(ProvenanceTooLargeError):
+                    await load_run_provenance_records(
+                        clean_sess,
+                        run_id="pg-fresh-run",
+                        organization_id=ORG_A,
+                        max_nodes=1,
+                    )
+                assert not clean_sess.in_transaction()
+
+            # 2. Caller-owned REPEATABLE READ tx: loader must NOT roll back or end caller's tx,
+            # must see caller's flushed uncommitted row, and must stay on caller's snapshot.
+            async with factory() as caller_sess:
+                await caller_sess.connection(
+                    execution_options={"isolation_level": "REPEATABLE READ"}
+                )
+                # Pin caller's REPEATABLE READ snapshot before concurrent commit.
+                await caller_sess.execute(text("SELECT 1"))
+                caller_sess.add(
+                    AgentEvidence(
+                        evidence_id="pg-caller-uncommitted",
+                        run_id="pg-fresh-run",
+                        task_id="pg-fresh-run-task",
+                        organization_id=org_id,
+                        source_type="search_result",
+                        source_uri="https://papers.example.org/pg-caller-uncommitted",
+                        snapshot_artifact_id="pg-fresh-run-snap-2",
+                        content_sha256="22" * 32,
+                        locator="bytes:20-30",
+                        locator_scheme="bytes",
+                        locator_start=20,
+                        locator_end=30,
+                        trust="external_untrusted",
+                        producer_kind="system",
+                        producer_tool_invocation_id="pg-fresh-run-inv-1",
+                        parent_evidence_ids=[],
+                        acquired_at=T0 + timedelta(seconds=32),
+                    )
+                )
+                await caller_sess.flush()
+
+                async with factory() as concurrent_sess:
+                    concurrent_sess.add(
+                        AgentEvidence(
+                            evidence_id="pg-concurrent-after-pin",
+                            run_id="pg-fresh-run",
+                            task_id="pg-fresh-run-task",
+                            organization_id=org_id,
+                            source_type="search_result",
+                            source_uri="https://papers.example.org/pg-concurrent",
+                            snapshot_artifact_id="pg-fresh-run-snap-2",
+                            content_sha256="22" * 32,
+                            locator="bytes:30-40",
+                            locator_scheme="bytes",
+                            locator_start=30,
+                            locator_end=40,
+                            trust="external_untrusted",
+                            producer_kind="system",
+                            producer_tool_invocation_id="pg-fresh-run-inv-1",
+                            parent_evidence_ids=[],
+                            acquired_at=T0 + timedelta(seconds=33),
+                        )
+                    )
+                    await concurrent_sess.commit()
+
+                rec_caller = await load_run_provenance_records(
+                    caller_sess, run_id="pg-fresh-run", organization_id=ORG_A
+                )
+                assert rec_caller is not None
+                assert caller_sess.in_transaction()
+                caller_ev_ids = {ev.evidence_id for ev in rec_caller.evidence}
+                assert "pg-caller-uncommitted" in caller_ev_ids
+                assert "pg-concurrent-after-pin" not in caller_ev_ids
+                await caller_sess.rollback()
+
+            # 3. Caller-owned READ COMMITTED tx still fails closed without rolling back.
+            async with factory() as rc_sess:
+                await rc_sess.execute(text("SELECT 1"))
+                assert rc_sess.in_transaction()
+                with pytest.raises(ProvenanceSnapshotIsolationError):
+                    await load_run_provenance_records(
+                        rc_sess, run_id="pg-fresh-run", organization_id=ORG_A
+                    )
+                assert rc_sess.in_transaction()
+                await rc_sess.rollback()
+        finally:
+            await engine.dispose()

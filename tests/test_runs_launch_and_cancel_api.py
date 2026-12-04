@@ -1397,10 +1397,13 @@ async def sqlite_pool_stack(
         httpx.AsyncClient,
         AsyncEngine,
         async_sessionmaker[AsyncSession],
+        DirectExecutionService,
         _CountingBridge,
-        list[int],
+        list[dict[str, int]],
+        dict[str, int],
     ]
 ]:
+    from sqlalchemy import event
     from sqlalchemy.pool import NullPool, StaticPool
 
     from src.api.main import app
@@ -1420,6 +1423,22 @@ async def sqlite_pool_stack(
             "sqlite+aiosqlite:///:memory:",
             poolclass=StaticPool,
         )
+
+    pool_tracker: dict[str, int] = {
+        "active": 0,
+        "checkouts": 0,
+        "checkins": 0,
+    }
+
+    @event.listens_for(engine.sync_engine, "checkout")
+    def _on_checkout(_dbapi_conn: Any, _conn_rec: Any, _conn_proxy: Any) -> None:
+        pool_tracker["active"] += 1
+        pool_tracker["checkouts"] += 1
+
+    @event.listens_for(engine.sync_engine, "checkin")
+    def _on_checkin(_dbapi_conn: Any, _conn_rec: Any) -> None:
+        pool_tracker["active"] -= 1
+        pool_tracker["checkins"] += 1
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all, tables=_TABLES)
@@ -1447,11 +1466,18 @@ async def sqlite_pool_stack(
         session_factory=factory,
     )
 
-    observed_checkouts_at_launch: list[int] = []
+    observed_checkouts_at_launch: list[dict[str, int]] = []
     orig_launch = launch_service.launch
 
     async def _observing_launch(*args: Any, **kwargs: Any) -> Any:
-        observed_checkouts_at_launch.append(sqlite_static_pool_active_checkouts(engine))
+        observed_checkouts_at_launch.append(
+            {
+                "active": pool_tracker["active"],
+                "checkouts": pool_tracker["checkouts"],
+                "checkins": pool_tracker["checkins"],
+                "static_active": sqlite_static_pool_active_checkouts(engine),
+            }
+        )
         return await orig_launch(*args, **kwargs)
 
     launch_service.launch = _observing_launch  # type: ignore[method-assign]
@@ -1488,8 +1514,10 @@ async def sqlite_pool_stack(
                 client,
                 engine,
                 factory,
+                exec_service,
                 bridge,
                 observed_checkouts_at_launch,
+                pool_tracker,
             )
     finally:
         app.dependency_overrides.pop(get_jwt_service, None)
@@ -1521,7 +1549,8 @@ async def test_post_runs_project_bound_launch_replay_and_exclusivity_across_sqli
         AsyncEngine,
         async_sessionmaker[AsyncSession],
         _CountingBridge,
-        list[int],
+        list[dict[str, int]],
+        dict[str, int],
     ],
 ) -> None:
     from src.models.db.session import (
@@ -1534,9 +1563,17 @@ async def test_post_runs_project_bound_launch_replay_and_exclusivity_across_sqli
         client,
         engine,
         factory,
+        exec_service,
         bridge,
         observed_checkouts_at_launch,
+        pool_tracker,
     ) = sqlite_pool_stack
+
+    async def _drain_background_tasks() -> None:
+        while exec_service._background_tasks:
+            await asyncio.gather(
+                *list(exec_service._background_tasks), return_exceptions=True
+            )
 
     async def _create_project(org_id: str, user_id: str, title: str) -> str:
         resp = await client.post(
@@ -1563,7 +1600,10 @@ async def test_post_runs_project_bound_launch_replay_and_exclusivity_across_sqli
         "dry_run": True,
     }
 
-    # Unknown and foreign-org project_id fail closed with 404 and leave no checkout behind.
+    # Unknown and foreign-org project_id fail closed with 404, actually checking out
+    # and returning the validation connection with no active checkout left behind.
+    before_404_co = pool_tracker["checkouts"]
+    before_404_ci = pool_tracker["checkins"]
     unknown = await client.post(
         "/api/v1/runs",
         headers=_auth(ORG_A, USER_A1, idem_key=f"{pool_mode}-unknown"),
@@ -1576,9 +1616,16 @@ async def test_post_runs_project_bound_launch_replay_and_exclusivity_across_sqli
     )
     assert unknown.status_code == 404, unknown.text
     assert foreign.status_code == 404, foreign.text
+    assert pool_tracker["checkouts"] >= before_404_co + 2
+    assert pool_tracker["checkins"] >= before_404_ci + 2
+    assert pool_tracker["checkins"] == pool_tracker["checkouts"]
+    assert pool_tracker["active"] == 0
     assert sqlite_static_pool_active_checkouts(engine) == 0
 
-    # Project-bound launch must release validation checkout before launch and return 201.
+    # Project-bound launch must check out for validation, return that checkout BEFORE launch,
+    # and return 201.
+    before_launch_co = pool_tracker["checkouts"]
+    before_launch_ci = pool_tracker["checkins"]
     created = await client.post(
         "/api/v1/runs",
         headers=_auth(ORG_A, USER_A1, idem_key=f"{pool_mode}-p1"),
@@ -1587,10 +1634,20 @@ async def test_post_runs_project_bound_launch_replay_and_exclusivity_across_sqli
     assert created.status_code == 201, created.text
     run_id = created.json()["run_id"]
     assert created.json()["replayed"] is False
-    assert observed_checkouts_at_launch == [0]
+    assert len(observed_checkouts_at_launch) == 1
+    first_obs = observed_checkouts_at_launch[0]
+    assert first_obs["checkouts"] > before_launch_co
+    assert first_obs["checkins"] > before_launch_ci
+    assert first_obs["checkins"] == first_obs["checkouts"]
+    assert first_obs["active"] == 0
+    assert first_obs["static_active"] == 0
     assert (await _wait_run_terminal(factory, run_id)).status == "succeeded"
+    await _drain_background_tasks()
 
-    # Exact replay with project_id -> 201 replayed=True, no second admission.
+    # Exact replay with project_id -> 201 replayed=True, no second admission,
+    # and validation checkout again returned before launch.
+    before_replay_co = pool_tracker["checkouts"]
+    before_replay_ci = pool_tracker["checkins"]
     replay = await client.post(
         "/api/v1/runs",
         headers=_auth(ORG_A, USER_A1, idem_key=f"{pool_mode}-p1"),
@@ -1600,7 +1657,13 @@ async def test_post_runs_project_bound_launch_replay_and_exclusivity_across_sqli
     assert replay.json()["run_id"] == run_id
     assert replay.json()["replayed"] is True
     assert bridge.admit_calls == 1
-    assert observed_checkouts_at_launch == [0, 0]
+    assert len(observed_checkouts_at_launch) == 2
+    replay_obs = observed_checkouts_at_launch[1]
+    assert replay_obs["checkouts"] > before_replay_co
+    assert replay_obs["checkins"] > before_replay_ci
+    assert replay_obs["checkins"] == replay_obs["checkouts"]
+    assert replay_obs["active"] == 0
+    assert replay_obs["static_active"] == 0
 
     # Mismatched project_id on same key -> 409 IDEMPOTENCY_CONFLICT.
     swap = await client.post(
@@ -1642,16 +1705,20 @@ async def test_post_runs_project_bound_launch_replay_and_exclusivity_across_sqli
     assert (await _wait_run_terminal(factory, resp_a.json()["run_id"])).status == (
         "succeeded"
     )
+    await _drain_background_tasks()
     assert bridge.execute_calls == 2
+    assert pool_tracker["active"] == 0
 
-    # Pool exclusivity remains enforced on StaticPool: holding an open checkout
-    # while opening a second tenant_session in the same task must still fail closed.
-    if pool_mode != "null_pool":
-        async with factory() as outer_session:
-            await outer_session.execute(select(DBResearchProject.id).limit(1))
+    # Prove checkout/checkin instrumentation is non-vacuous under BOTH NullPool and StaticPool,
+    # and that StaticPool exclusivity remains enforced when holding an open checkout.
+    async with factory() as outer_session:
+        await outer_session.execute(select(DBResearchProject.id).limit(1))
+        assert pool_tracker["active"] == 1
+        if pool_mode != "null_pool":
             assert sqlite_static_pool_active_checkouts(engine) == 1
             with pytest.raises(RuntimeError, match="StaticPool"):
                 async with tenant_session(factory, ORG_A) as inner_session:
                     await inner_session.execute(select(DBResearchProject.id).limit(1))
-            await outer_session.rollback()
-        assert sqlite_static_pool_active_checkouts(engine) == 0
+        await outer_session.rollback()
+        assert pool_tracker["active"] == 0
+    assert sqlite_static_pool_active_checkouts(engine) == 0

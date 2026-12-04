@@ -1541,10 +1541,12 @@ async def test_run_read_service_provenance_postgres_repeatable_read_order(
     ]
 
     # Direct service call with a clean session opens REPEATABLE READ without
-    # installing a tenant GUC (preserving deny-all on unscoped sessions).
+    # installing a tenant GUC (preserving deny-all on unscoped sessions) and
+    # ends its loader-owned transaction in finally.
     events.clear()
+    clean_sess = _FakePgOrderSession(events, in_tx=False)
     clean_svc = RunReadService(
-        _FakePgOrderSession(events, in_tx=False),
+        clean_sess,
         str(ORG_A),  # type: ignore[arg-type]
     )
     doc_clean = await clean_svc.provenance("run-1")
@@ -1552,17 +1554,22 @@ async def test_run_read_service_provenance_postgres_repeatable_read_order(
     assert events == [
         "connection:REPEATABLE READ",
         "load",
+        "rollback",
     ]
+    assert not clean_sess.in_transaction()
 
-    # Clean session already scoped to ORG_A via after_begin keeps ORG_A (no set_config overwrite).
+    # Clean session already scoped to ORG_A via after_begin keeps ORG_A (no set_config overwrite)
+    # and ends its loader-owned transaction in finally.
     events.clear()
     other_org = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    scoped_sess = _FakePgOrderSession(events, in_tx=False, preset_org=str(ORG_A))
     scoped_svc = RunReadService(
-        _FakePgOrderSession(events, in_tx=False, preset_org=str(ORG_A)),
+        scoped_sess,
         other_org,  # type: ignore[arg-type]
     )
     await scoped_svc.provenance("run-1")
-    assert events == ["connection:REPEATABLE READ", "load"]
+    assert events == ["connection:REPEATABLE READ", "load", "rollback"]
+    assert not scoped_sess.in_transaction()
 
     # Direct service call with a caller-owned active REPEATABLE READ tx preserves it.
     events.clear()
@@ -4967,7 +4974,8 @@ async def test_load_run_provenance_records_direct_rejects_active_pg_read_committ
         assert data_reads == ["run-1"]
         assert ("rollback",) not in sess.events
 
-    # Clean PG session opens REPEATABLE READ and proceeds without installing any tenant GUC.
+    # Clean PG session opens REPEATABLE READ, proceeds without installing any tenant GUC,
+    # and ends its loader-owned transaction in finally so subsequent reads stay fresh.
     data_reads.clear()
     clean_sess = _FakeDirectPgSession(in_tx=False, isolation="read committed")
     loaded_clean = await load_run_provenance_records(
@@ -4976,8 +4984,59 @@ async def test_load_run_provenance_records_direct_rejects_active_pg_read_committ
         organization_id=ORG_A,
     )
     assert loaded_clean is not None
-    assert clean_sess.events == [("connection", "REPEATABLE READ")]
+    assert clean_sess.events == [("connection", "REPEATABLE READ"), ("rollback",)]
+    assert not clean_sess.in_transaction()
     assert data_reads == ["run-1"]
+
+    # Second load on the same clean PG session opens a fresh REPEATABLE READ tx and ends it.
+    data_reads.clear()
+    loaded_clean_2 = await load_run_provenance_records(
+        clean_sess,  # type: ignore[arg-type]
+        run_id="run-1",
+        organization_id=ORG_A,
+    )
+    assert loaded_clean_2 is not None
+    assert clean_sess.events == [
+        ("connection", "REPEATABLE READ"),
+        ("rollback",),
+        ("connection", "REPEATABLE READ"),
+        ("rollback",),
+    ]
+    assert not clean_sess.in_transaction()
+    assert data_reads == ["run-1"]
+
+    # Clean PG session still ends its loader-owned tx when the load returns None or raises.
+    async def _return_none(conn: Any, spec: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(_provenance_loader, "_load_records_on_connection", _return_none)
+    none_sess = _FakeDirectPgSession(in_tx=False, isolation="read committed")
+    assert (
+        await load_run_provenance_records(
+            none_sess,  # type: ignore[arg-type]
+            run_id="run-missing",
+            organization_id=ORG_A,
+        )
+        is None
+    )
+    assert none_sess.events == [("connection", "REPEATABLE READ"), ("rollback",)]
+    assert not none_sess.in_transaction()
+
+    async def _raise_too_large(conn: Any, spec: Any) -> Any:
+        raise ProvenanceTooLargeError(limit=1, total_nodes=2, counts={"total": 2})
+
+    monkeypatch.setattr(
+        _provenance_loader, "_load_records_on_connection", _raise_too_large
+    )
+    err_sess = _FakeDirectPgSession(in_tx=False, isolation="read committed")
+    with pytest.raises(ProvenanceTooLargeError):
+        await load_run_provenance_records(
+            err_sess,  # type: ignore[arg-type]
+            run_id="run-1",
+            organization_id=ORG_A,
+        )
+    assert err_sess.events == [("connection", "REPEATABLE READ"), ("rollback",)]
+    assert not err_sess.in_transaction()
 
 
 @pytest.mark.asyncio
@@ -5009,6 +5068,10 @@ async def test_run_read_service_provenance_unscoped_pg_session_never_installs_or
         def in_transaction(self) -> bool:
             return self._in_tx
 
+        async def rollback(self) -> None:
+            self.events.append(("rollback",))
+            self._in_tx = False
+
         async def connection(
             self, *, execution_options: dict[str, Any] | None = None
         ) -> Any:
@@ -5028,10 +5091,12 @@ async def test_run_read_service_provenance_unscoped_pg_session_never_installs_or
             raise AssertionError(f"Unexpected SQL: {sql}")
 
     # Direct service call on an explicitly unscoped session (e.g. tenant_session(factory, None))
-    # must open REPEATABLE READ without installing app.current_org_id via set_config.
+    # must open REPEATABLE READ, never install app.current_org_id via set_config,
+    # and end its loader-owned transaction on exit.
     unscoped = _FakeUnscopedPgSession()
     await RunReadService(unscoped, str(ORG_A)).provenance("run-1")  # type: ignore[arg-type]
-    assert unscoped.events == [("connection", "REPEATABLE READ")]
+    assert unscoped.events == [("connection", "REPEATABLE READ"), ("rollback",)]
+    assert not unscoped.in_transaction()
     assert not any(ev[0] == "set_config" for ev in unscoped.events)
 
 
@@ -5161,3 +5226,464 @@ def test_build_run_provenance_redacts_adjacent_prefixed_jwt_in_run_id_and_preser
         assert run_provenance._has_bare_jwt(sample) is False
         assert run_provenance._redact_bare_jwts(sample) == sample
     assert time.perf_counter() - t0 < 0.25
+
+
+def test_build_run_provenance_omits_source_uri_on_long_jose_header_and_exhausted_scan_while_retaining_benign_uri() -> (
+    None
+):
+    import base64
+    import time
+    from dataclasses import replace
+
+    def _b64u(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    # Build a valid JOSE JWS header longer than the 4096-char embedded scan tail (4097+ and 5000+).
+    long_jws_hdr = _b64u(
+        json.dumps({"alg": "HS256", "typ": "JWT", "x5c": ["A" * 3600]}).encode("utf-8")
+    )
+    assert len(long_jws_hdr) > 4096
+
+    # Build a header at the exact boundary: 4097 chars (1 char past the 4096-char tail).
+    # 3072 raw bytes -> 4096 b64u chars; 3073 raw bytes -> 4098 b64u chars; craft exact 4097+ boundary
+    # by testing both 4096 (inside window) and 4098 (first valid unpadded base64url length > 4096).
+    prefix_json = '{"alg":"HS256","p":"'
+    suffix_json = '"}'
+    pad_4096 = 3072 - len(prefix_json) - len(suffix_json)
+    exact_4096_hdr = _b64u((prefix_json + ("B" * pad_4096) + suffix_json).encode())
+    assert len(exact_4096_hdr) == 4096
+    pad_over = 3073 - len(prefix_json) - len(suffix_json)
+    just_over_4096_hdr = _b64u((prefix_json + ("C" * pad_over) + suffix_json).encode())
+    assert len(just_over_4096_hdr) == 4098
+
+    long_jwe_hdr = _b64u(
+        json.dumps({"alg": "RSA-OAEP-256", "enc": "A256GCM", "kid": "K" * 3600}).encode(
+            "utf-8"
+        )
+    )
+    assert len(long_jwe_hdr) > 4096
+
+    # Build a valid header <= 4096 chars whose tail contains >16 aligned embedded IHs candidates
+    # (exhausting the parse budget before reaching the real header start).
+    budget_exhaust_hdr = _b64u(
+        json.dumps({"alg": "HS256", "pad": "aa" + (" { " * 24)}).encode("utf-8")
+    )
+    assert len(budget_exhaust_hdr) < 4096
+    assert run_provenance._parse_jwt_header_dict(budget_exhaust_hdr) is not None
+
+    pay = _b64u(b'{"sub":"LONG_JOSE_URI_LEAK_USER"}')
+    sig = "LONG_JOSE_URI_SIG_99887766"
+    jwe_ek = "LONG_JWE_EKEY_9988"
+    jwe_iv = "LONG_JWE_IV_9988"
+    jwe_ct = "LONG_JWE_CT_9988"
+    jwe_tag = "LONG_JWE_TAG_9988"
+
+    benign_short_uri = "https://papers.example.org/articles/hockeyJersey.v1.pdf?ref=42"
+    benign_long_uri = (
+        "https://papers.example.org/archive/" + ("slug-" * 1100) + "paper.2026.pdf"
+    )
+    benign_long_eyj_uri = (
+        "https://papers.example.org/archive/"
+        + ("hockeyJersey_" * 450)
+        + "report.2026.pdf"
+    )
+
+    base = _make_fixture_records()
+
+    def _ev(ev_id: str, uri: str, offset_sec: int) -> AgentEvidence:
+        return AgentEvidence(
+            evidence_id=ev_id,
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="search_result",
+            source_uri=uri,
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            producer_tool_invocation_id="inv-1",
+            parent_evidence_ids=[],
+            acquired_at=T0 + timedelta(seconds=offset_sec),
+        )
+
+    extra_evidence = (
+        _ev(
+            "ev-long-jws-path",
+            f"https://example.org/runs/tok{long_jws_hdr}.{pay}.{sig}",
+            30,
+        ),
+        _ev(
+            "ev-boundary-4096",
+            f"https://example.org/runs/tok{exact_4096_hdr}.{pay}.{sig}",
+            31,
+        ),
+        _ev(
+            "ev-boundary-over",
+            f"https://example.org/runs/a{just_over_4096_hdr}.{pay}.{sig}",
+            32,
+        ),
+        _ev(
+            "ev-long-jwe-kw",
+            f"https://example.org/runs/tok{long_jwe_hdr}.{jwe_ek}.{jwe_iv}.{jwe_ct}.{jwe_tag}",
+            33,
+        ),
+        _ev(
+            "ev-long-jwe-dir",
+            f"https://example.org/runs/tok{long_jwe_hdr}..{jwe_iv}.{jwe_ct}.{jwe_tag}",
+            34,
+        ),
+        _ev(
+            "ev-long-jws-query",
+            f"https://example.org/doc?ref=1&item=tok{long_jws_hdr}.{pay}.{sig}",
+            35,
+        ),
+        _ev(
+            "ev-long-jws-pct",
+            f"https://example.org/runs/tok{long_jws_hdr}%2E{pay}%2E{sig}",
+            36,
+        ),
+        _ev(
+            "ev-budget-exhaust",
+            f"https://example.org/runs/tok{budget_exhaust_hdr}.{pay}.{sig}",
+            37,
+        ),
+        _ev("ev-benign-short", benign_short_uri, 38),
+        _ev("ev-benign-long", benign_long_uri, 39),
+        _ev("ev-benign-long-eyj", benign_long_eyj_uri, 40),
+    )
+    records = replace(base, evidence=(*base.evidence, *extra_evidence))
+
+    t0 = time.perf_counter()
+    doc = build_run_provenance(records)
+    assert time.perf_counter() - t0 < 1.0
+
+    serialized = json.dumps(doc)
+    for forbidden in (
+        long_jws_hdr,
+        exact_4096_hdr,
+        just_over_4096_hdr,
+        long_jwe_hdr,
+        budget_exhaust_hdr,
+        pay,
+        sig,
+        jwe_ek,
+        jwe_iv,
+        jwe_ct,
+        jwe_tag,
+    ):
+        assert forbidden not in serialized, (
+            f"Long JOSE token leaked from URI: {forbidden[:40]}"
+        )
+
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    for omitted_id in (
+        "ev-long-jws-path",
+        "ev-boundary-4096",
+        "ev-boundary-over",
+        "ev-long-jwe-kw",
+        "ev-long-jwe-dir",
+        "ev-long-jws-query",
+        "ev-long-jws-pct",
+        "ev-budget-exhaust",
+    ):
+        assert "cerebro:source_uri" not in ev_by_id[omitted_id], omitted_id
+
+    assert ev_by_id["ev-benign-short"]["cerebro:source_uri"] == benign_short_uri
+    assert ev_by_id["ev-benign-long"]["cerebro:source_uri"] == benign_long_uri
+    assert ev_by_id["ev-benign-long-eyj"]["cerebro:source_uri"] == benign_long_eyj_uri
+    _assert_no_dangling_references(doc)
+
+
+def test_build_run_provenance_redacts_doubly_percent_encoded_configured_secret_in_identifiers() -> (
+    None
+):
+    import hashlib
+    from dataclasses import replace
+    from urllib.parse import quote
+
+    secret_val = "CFG_SEC/RET+VAL=9876"
+    single_enc = quote(secret_val, safe="")
+    double_enc = quote(single_enc, safe="")
+    triple_enc = quote(double_enc, safe="")
+    quad_enc = quote(triple_enc, safe="")
+    # Non-canonical single encoding of alphanumeric prefix character ('C' -> %43).
+    noncanon_enc = "%43" + secret_val[1:]
+
+    ev_dbl_id = f"ev-{double_enc}"
+    ev_dbl_2_id = f"ev-alt-{double_enc}"
+    ev_triple_id = f"ev-tri-{triple_enc}"
+    ev_quad_id = f"ev-quad-{quad_enc}"
+    ev_noncanon_id = f"ev-nc-{noncanon_enc}"
+    ev_benign_pct_id = "ev-50%25+ok"
+    ev_literal_redacted_id = "[REDACTED]"
+    claim_dbl_id = f"claim:{double_enc}"
+    snap_dbl_id = f"snap-{double_enc}"
+    rep_dbl_id = f"rep-{double_enc}"
+    inv_dbl_id = f"inv-{double_enc}"
+    att_dbl_id = f"att-{double_enc}"
+    task_dbl_id = f"task-{double_enc}"
+    worker_dbl = f"worker-{double_enc}"
+
+    base = _make_fixture_records()
+    task_dbl = AgentRunTask(
+        task_id=task_dbl_id,
+        run_id="run-1",
+        organization_id=ORG_A,
+        task_key="dbl_task",
+        task_type="research",
+        objective="Test doubly-encoded secret redaction",
+        idempotency_key="task-dbl-idem",
+        assigned_worker_type=worker_dbl,
+        input={},
+        status="succeeded",
+        started_at=T0,
+        completed_at=T0 + timedelta(minutes=1),
+        created_at=T0,
+        updated_at=T0 + timedelta(minutes=1),
+    )
+    att_dbl = AgentTaskAttempt(
+        attempt_id=att_dbl_id,
+        task_id=task_dbl_id,
+        run_id="run-1",
+        organization_id=ORG_A,
+        ordinal=1,
+        idempotency_key="att-dbl-idem",
+        status="succeeded",
+        started_at=T0,
+        completed_at=T0 + timedelta(minutes=1),
+        created_at=T0,
+        updated_at=T0 + timedelta(minutes=1),
+    )
+    inv_dbl = AgentToolInvocation(
+        tool_invocation_id=inv_dbl_id,
+        run_id="run-1",
+        task_id=task_dbl_id,
+        attempt_id=att_dbl_id,
+        organization_id=ORG_A,
+        tool_name="mcp.search",
+        tool_version="1.0.0",
+        status="succeeded",
+        capability_scope="search",
+        idempotency_key="inv-dbl-idem",
+        input={},
+        input_trust="user_supplied",
+        input_sha256=DIGEST_A,
+        output={},
+        output_trust="external_untrusted",
+        output_sha256=DIGEST_B,
+        capability_decision_effect="allow",
+        capability_grant_id="grant-dbl",
+        request_fingerprint=DIGEST_C,
+        producer_kind="system",
+        requested_at=T0 + timedelta(seconds=5),
+        completed_at=T0 + timedelta(seconds=10),
+    )
+    snap_dbl = AgentArtifact(
+        artifact_id=snap_dbl_id,
+        run_id="run-1",
+        task_id=task_dbl_id,
+        attempt_id=att_dbl_id,
+        organization_id=ORG_A,
+        kind="source_snapshot",
+        media_type="application/ld+json",
+        storage_uri="file:///tmp/snap-dbl",
+        content_sha256=DIGEST_A,
+        status="final",
+        trust="external_untrusted",
+        producer="mcp.search",
+        producer_kind="system",
+        metadata_={},
+        created_at=T0 + timedelta(seconds=11),
+        updated_at=T0 + timedelta(seconds=11),
+    )
+    rep_dbl = AgentArtifact(
+        artifact_id=rep_dbl_id,
+        run_id="run-1",
+        task_id=task_dbl_id,
+        attempt_id=att_dbl_id,
+        organization_id=ORG_A,
+        kind="research_report",
+        media_type="application/json",
+        storage_uri="memory://artifacts/rep-dbl",
+        content_sha256=DIGEST_R2,
+        status="final",
+        trust="derived_untrusted",
+        producer="direct_execution_service",
+        producer_kind="system",
+        metadata_={},
+        created_at=T0 + timedelta(minutes=2),
+        updated_at=T0 + timedelta(minutes=2),
+    )
+
+    def _mk_ev(
+        ev_id: str,
+        *,
+        snap_id: str = snap_dbl_id,
+        inv_id: str = inv_dbl_id,
+        parents: list[str] | None = None,
+        sec: int = 15,
+    ) -> AgentEvidence:
+        return AgentEvidence(
+            evidence_id=ev_id,
+            run_id="run-1",
+            task_id=task_dbl_id,
+            organization_id=ORG_A,
+            source_type="search_result",
+            source_uri="https://papers.example.org/dbl",
+            snapshot_artifact_id=snap_id,
+            content_sha256=DIGEST_A,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            producer_tool_invocation_id=inv_id,
+            parent_evidence_ids=parents or [],
+            acquired_at=T0 + timedelta(seconds=sec),
+        )
+
+    claim_dbl = AgentClaimSupport(
+        claim_support_id="cs-dbl-1",
+        run_id="run-1",
+        artifact_id=rep_dbl_id,
+        claim_id=claim_dbl_id,
+        organization_id=ORG_A,
+        claim_text="Hidden claim body",
+        status="supported",
+        evidence_ids=[ev_dbl_id, ev_dbl_2_id, ev_benign_pct_id, ev_literal_redacted_id],
+        evidence_count=4,
+        absent_evidence_reason=None,
+        evaluator_id="eval.claim",
+        evaluator_version="1.0.0",
+        producer_kind="system",
+        explanation="ok",
+        evaluated_at=T0 + timedelta(minutes=2, seconds=5),
+        recorded_at=T0 + timedelta(minutes=2, seconds=5),
+    )
+
+    records = replace(
+        base,
+        tasks=(*base.tasks, task_dbl),
+        attempts=(*base.attempts, att_dbl),
+        tool_invocations=(*base.tool_invocations, inv_dbl),
+        artifacts=(*base.artifacts, snap_dbl, rep_dbl),
+        evidence=(
+            *base.evidence,
+            _mk_ev(ev_dbl_id, sec=15),
+            _mk_ev(ev_dbl_2_id, parents=[ev_dbl_id], sec=16),
+            _mk_ev(ev_triple_id, sec=17),
+            _mk_ev(ev_quad_id, sec=18),
+            _mk_ev(ev_noncanon_id, sec=19),
+            _mk_ev(ev_benign_pct_id, parents=[ev_dbl_id], sec=20),
+            _mk_ev(ev_literal_redacted_id, sec=21),
+        ),
+        claim_supports=(*base.claim_supports, claim_dbl),
+    )
+
+    doc = build_run_provenance(records, known_secret_values=frozenset({secret_val}))
+    serialized = json.dumps(doc)
+    for forbidden in (
+        secret_val,
+        single_enc,
+        double_enc,
+        triple_enc,
+        quad_enc,
+        noncanon_enc,
+    ):
+        assert forbidden not in serialized, f"Encoded secret leaked: {forbidden}"
+
+    def _sha(raw: str) -> str:
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    ev_dbl_node = f"cerebro:evidence.redacted.{_sha(ev_dbl_id)}"
+    ev_dbl_2_node = f"cerebro:evidence.redacted.{_sha(ev_dbl_2_id)}"
+    ev_triple_node = f"cerebro:evidence.redacted.{_sha(ev_triple_id)}"
+    ev_quad_node = f"cerebro:evidence.redacted.{_sha(ev_quad_id)}"
+    ev_noncanon_node = f"cerebro:evidence.redacted.{_sha(ev_noncanon_id)}"
+    ev_benign_node = "cerebro:evidence.ev-50_2525_2bok"
+    ev_lit_node = "cerebro:evidence._5bREDACTED_5d"
+    snap_dbl_node = f"cerebro:snapshot.redacted.{_sha(snap_dbl_id)}"
+    rep_dbl_node = f"cerebro:report.redacted.{_sha(rep_dbl_id)}"
+    inv_dbl_node = f"cerebro:invocation.redacted.{_sha(inv_dbl_id)}"
+    att_dbl_node = f"cerebro:attempt.redacted.{_sha(att_dbl_id)}"
+    agent_dbl_node = f"cerebro:agent.redacted.{_sha(worker_dbl)}"
+    claim_dbl_node = (
+        f"cerebro:claim.redacted-both.{_sha(rep_dbl_id)}.{_sha(claim_dbl_id)}"
+    )
+
+    for node in (
+        ev_dbl_node,
+        ev_dbl_2_node,
+        ev_triple_node,
+        ev_quad_node,
+        ev_noncanon_node,
+        ev_benign_node,
+        ev_lit_node,
+        snap_dbl_node,
+        rep_dbl_node,
+        claim_dbl_node,
+    ):
+        assert node in doc["entity"], f"Missing expected entity key: {node}"
+
+    assert doc["entity"][ev_dbl_node]["cerebro:evidence_id"] == "[REDACTED]"
+    assert doc["entity"][ev_dbl_2_node]["cerebro:evidence_id"] == "[REDACTED]"
+    assert doc["entity"][ev_triple_node]["cerebro:evidence_id"] == "[REDACTED]"
+    assert doc["entity"][ev_quad_node]["cerebro:evidence_id"] == "[REDACTED]"
+    assert doc["entity"][ev_noncanon_node]["cerebro:evidence_id"] == "[REDACTED]"
+    assert doc["entity"][ev_benign_node]["cerebro:evidence_id"] == ev_benign_pct_id
+    assert doc["entity"][ev_lit_node]["cerebro:evidence_id"] == "[REDACTED]"
+    assert doc["entity"][snap_dbl_node]["cerebro:media_type"] == "application/ld+json"
+    assert doc["entity"][claim_dbl_node]["cerebro:artifact_id"] == "[REDACTED]"
+    assert doc["entity"][claim_dbl_node]["cerebro:claim_id"] == "[REDACTED]"
+    assert inv_dbl_node in doc["activity"]
+    assert doc["activity"][inv_dbl_node]["cerebro:task_id"] == "[REDACTED]"
+    assert att_dbl_node in doc["activity"]
+    assert agent_dbl_node in doc["agent"]
+    assert doc["agent"][agent_dbl_node]["cerebro:worker_type"] == "[REDACTED]"
+
+    wgb_pairs = {
+        (rel["prov:entity"], rel["prov:activity"])
+        for rel in doc["wasGeneratedBy"].values()
+    }
+    assert (ev_dbl_node, inv_dbl_node) in wgb_pairs
+    assert (ev_dbl_2_node, inv_dbl_node) in wgb_pairs
+
+    wdf_pairs = {
+        (rel["prov:generatedEntity"], rel["prov:usedEntity"])
+        for rel in doc["wasDerivedFrom"].values()
+    }
+    assert (ev_dbl_node, snap_dbl_node) in wdf_pairs
+    assert (ev_dbl_2_node, ev_dbl_node) in wdf_pairs
+    assert (ev_benign_node, ev_dbl_node) in wdf_pairs
+
+    hm_pairs = {
+        (rel["prov:collection"], rel["prov:entity"])
+        for rel in doc["hadMember"].values()
+    }
+    assert (rep_dbl_node, claim_dbl_node) in hm_pairs
+
+    wib_pairs = {
+        (rel["prov:influencee"], rel["prov:influencer"])
+        for rel in doc["wasInfluencedBy"].values()
+    }
+    assert (claim_dbl_node, ev_dbl_node) in wib_pairs
+    assert (claim_dbl_node, ev_dbl_2_node) in wib_pairs
+    assert (claim_dbl_node, ev_benign_node) in wib_pairs
+    assert (claim_dbl_node, ev_lit_node) in wib_pairs
+
+    waw_pairs = {
+        (rel["prov:activity"], rel["prov:agent"])
+        for rel in doc["wasAssociatedWith"].values()
+    }
+    assert (att_dbl_node, agent_dbl_node) in waw_pairs
+    _assert_no_dangling_references(doc)

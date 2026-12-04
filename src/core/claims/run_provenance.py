@@ -174,7 +174,7 @@ class _SecretMatcher:
             encoded_patterns=tuple(patterns),
         )
 
-    def redact_text(self, value: str) -> str:
+    def _redact_direct(self, value: str) -> str:
         cleaned = value
         for secret in self.raw_longest_first:
             cleaned = cleaned.replace(secret, REDACTION_MARKER)
@@ -184,6 +184,19 @@ class _SecretMatcher:
         cleaned = _redact_bare_jwts(cleaned)
         redacted = redact(cleaned, known_secret_values=frozenset())
         return redacted if isinstance(redacted, str) else cleaned
+
+    def redact_text(self, value: str) -> str:
+        cleaned = self._redact_direct(value)
+        if "%" not in cleaned and "+" not in cleaned:
+            return cleaned
+        variants, converged = _decode_variants(cleaned)
+        if not converged or any(
+            self.has_known_secret(variant)
+            or _has_credential_value_pattern(variant, fail_closed_on_exhausted=True)
+            for variant in variants
+        ):
+            return REDACTION_MARKER
+        return cleaned
 
     def has_known_secret(self, text: str, *, case_insensitive: bool = False) -> bool:
         if not self.raw_longest_first:
@@ -196,18 +209,19 @@ class _SecretMatcher:
     def redact_uri(self, uri: str) -> str | None:
         raw_variants, raw_converged = _decode_variants(uri)
         if not raw_converged or any(
-            _CEREBRO_PAT_RE.search(variant) or _has_bare_jwt(variant)
+            _CEREBRO_PAT_RE.search(variant)
+            or _has_bare_jwt(variant, fail_closed_on_exhausted=True)
             for variant in (uri, *raw_variants)
         ):
             return None
-        cleaned = self.redact_text(uri)
+        cleaned = self._redact_direct(uri)
         variants, converged = _decode_variants(cleaned)
         if not converged:
             return None
         for variant in (cleaned, *variants):
             if (
                 self.has_known_secret(variant)
-                or _has_credential_value_pattern(variant)
+                or _has_credential_value_pattern(variant, fail_closed_on_exhausted=True)
                 or _text_has_unredacted_credential_param(variant)
             ):
                 return None
@@ -358,7 +372,16 @@ def _find_separator_eyj_header(body: str) -> tuple[int, bool] | None:
         search_pos = idx + 3
 
 
-def _find_embedded_jwt_header(body: str) -> tuple[int, bool] | None:
+def _has_any_json_object_b64_tail(body: str) -> bool:
+    body_len = len(body)
+    return any(
+        _has_json_object_b64_tail(body, body_len - tail_len)
+        for tail_len in (8, 10, 11)
+        if body_len >= tail_len
+    )
+
+
+def _find_embedded_jwt_header(body: str) -> tuple[tuple[int, bool] | None, bool]:
     window_start = max(1, len(body) - _MAX_EMBEDDED_JWT_HEADER_LEN)
     candidates = [
         match.start()
@@ -366,23 +389,37 @@ def _find_embedded_jwt_header(body: str) -> tuple[int, bool] | None:
         if len(body) - match.start() >= 8
     ]
     parses = 0
+    exhausted = False
     for idx in reversed(candidates):
         if not _has_json_object_b64_tail(body, idx):
             continue
         parses += 1
         if parses > _MAX_EMBEDDED_JWT_HEADER_PARSES:
+            exhausted = True
             break
         parsed = _parse_jwt_header_dict(body[idx:])
         if parsed is not None:
             is_sub_jwe = isinstance(parsed.get("enc"), str) and bool(parsed["enc"])
-            return idx, is_sub_jwe
-    return None
+            return (idx, is_sub_jwe), False
+    if not exhausted and window_start > 1 and _has_any_json_object_b64_tail(body):
+        for match in _EMBEDDED_JWT_HEADER_RE.finditer(
+            body, 1, min(len(body), window_start + 3)
+        ):
+            if match.start() >= window_start:
+                break
+            if _has_json_object_b64_tail(body, match.start()):
+                exhausted = True
+                break
+    return None, exhausted
 
 
-def _find_prefixed_jwt_header(body: str) -> tuple[int, bool] | None:
-    found = _find_separator_eyj_header(body) or _find_embedded_jwt_header(body)
+def _find_prefixed_jwt_header(body: str) -> tuple[tuple[int, bool] | None, bool]:
+    found = _find_separator_eyj_header(body)
+    if found is not None:
+        return found, False
+    found, exhausted = _find_embedded_jwt_header(body)
     if found is not None or len(body) > _MAX_PREFIX_HEADER_SCAN_LEN:
-        return found
+        return found, exhausted
     splits = 0
     for pos, ch in enumerate(body):
         if ch not in "-_":
@@ -393,14 +430,16 @@ def _find_prefixed_jwt_header(body: str) -> tuple[int, bool] | None:
         parsed = _parse_jwt_header_dict(body[pos + 1 :])
         if parsed is not None:
             is_sub_jwe = isinstance(parsed.get("enc"), str) and bool(parsed["enc"])
-            return pos + 1, is_sub_jwe
-    return None
+            return (pos + 1, is_sub_jwe), False
+    return None, exhausted
 
 
-def _find_jwt_header_in_segment(segment: str) -> tuple[int, bool] | None:
+def _find_jwt_header_in_segment(
+    segment: str,
+) -> tuple[tuple[int, bool] | None, bool]:
     stripped = segment.rstrip("=")
     if len(segment) - len(stripped) > 2:
-        return None
+        return None, False
     if "=" in stripped:
         prefix, _, body = stripped.rpartition("=")
         offset = len(prefix) + 1
@@ -408,12 +447,14 @@ def _find_jwt_header_in_segment(segment: str) -> tuple[int, bool] | None:
         body = stripped
         offset = 0
     if len(body) < 7:
-        return None
+        return None, False
     is_header, is_jwe = _classify_jwt_header_segment(body)
     if is_header:
-        return offset, is_jwe
-    prefixed = _find_prefixed_jwt_header(body)
-    return (offset + prefixed[0], prefixed[1]) if prefixed is not None else None
+        return (offset, is_jwe), False
+    prefixed, exhausted = _find_prefixed_jwt_header(body)
+    if prefixed is not None:
+        return (offset + prefixed[0], prefixed[1]), False
+    return None, exhausted
 
 
 def _jwt_middle_body(segment: str) -> str | None:
@@ -430,11 +471,19 @@ def _jwt_tail_end(segment: str) -> tuple[int, int]:
     return len(core), len(core)
 
 
-def _match_bare_jwt_at(parts: Sequence[str], idx: int) -> tuple[int, int, int] | None:
-    header_match = _find_jwt_header_in_segment(parts[idx])
+def _match_bare_jwt_at(
+    parts: Sequence[str],
+    idx: int,
+    *,
+    fail_closed_on_exhausted: bool = False,
+) -> tuple[int, int, int] | None:
+    header_match, exhausted = _find_jwt_header_in_segment(parts[idx])
     if header_match is None:
-        return None
-    header_start, is_jwe_header = header_match
+        if not (fail_closed_on_exhausted and exhausted):
+            return None
+        header_start, is_jwe_header = 0, True
+    else:
+        header_start, is_jwe_header = header_match
     payload = _jwt_middle_body(parts[idx + 1])
     if payload is None:
         return None
@@ -459,7 +508,7 @@ def _match_bare_jwt_at(parts: Sequence[str], idx: int) -> tuple[int, int, int] |
     return None
 
 
-def _has_bare_jwt(text: str) -> bool:
+def _has_bare_jwt(text: str, *, fail_closed_on_exhausted: bool = False) -> bool:
     if "." not in text:
         return False
     for match in _JWT_CHARS_RE.finditer(text):
@@ -468,7 +517,11 @@ def _has_bare_jwt(text: str) -> bool:
             continue
         parts = run.split(".")
         if any(
-            _match_bare_jwt_at(parts, idx) is not None for idx in range(len(parts) - 2)
+            _match_bare_jwt_at(
+                parts, idx, fail_closed_on_exhausted=fail_closed_on_exhausted
+            )
+            is not None
+            for idx in range(len(parts) - 2)
         ):
             return True
     return False
@@ -519,8 +572,13 @@ def _redact_bare_jwts(text: str) -> str:
     return text
 
 
-def _has_credential_value_pattern(text: str) -> bool:
-    if _has_bare_jwt(text) or _CEREBRO_PAT_RE.search(text) is not None:
+def _has_credential_value_pattern(
+    text: str, *, fail_closed_on_exhausted: bool = False
+) -> bool:
+    if (
+        _has_bare_jwt(text, fail_closed_on_exhausted=fail_closed_on_exhausted)
+        or _CEREBRO_PAT_RE.search(text) is not None
+    ):
         return True
     redacted = redact(text, known_secret_values=frozenset())
     return isinstance(redacted, str) and redacted != text
@@ -810,7 +868,7 @@ def _has_unsafe_doi_content(text: str, *, matcher: _SecretMatcher) -> bool:
         return True
     return any(
         matcher.has_known_secret(candidate, case_insensitive=True)
-        or _has_credential_value_pattern(candidate)
+        or _has_credential_value_pattern(candidate, fail_closed_on_exhausted=True)
         or _NESTED_USERINFO_RE.search(candidate) is not None
         or _text_has_unredacted_credential_param(candidate)
         for candidate in (text, *variants)
