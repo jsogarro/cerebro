@@ -858,6 +858,18 @@ async def test_sqlalchemy_asyncpg_dialect_consumes_prepared_statement_cache_size
             "postgresql://tester:S3CR3T_PW@127.0.0.1:5432/shared_base?timeout=30",
             ("S3CR3T_PW", "30"),
         ),
+        (
+            "postgresql://tester:S3CR3T\uff0fPW@127.0.0.1:5432/shared_base",
+            ("S3CR3T\uff0fPW", "S3CR3T", "127.0.0.1", "tester"),
+        ),
+        (
+            "postgresql://tester:S3CR3T\uff0fPW@127.0.0.1:5432/shared_base?ssl=disable",
+            ("S3CR3T\uff0fPW", "S3CR3T", "127.0.0.1", "tester"),
+        ),
+        (
+            "postgresql://tester:S3CR3T[PW]@S3CR3T_HOST:5432/shared_base",
+            ("S3CR3T", "S3CR3T_HOST", "tester"),
+        ),
     ],
 )
 async def test_url_validation_errors_never_leak_passwords_or_url_values(
@@ -874,14 +886,30 @@ async def test_url_validation_errors_never_leak_passwords_or_url_values(
     monkeypatch.setattr(drop_mod, "create_async_engine", fail_if_called)
 
     def assert_sanitized(exc: BaseException) -> None:
+        assert str(exc)
         rendered = str(exc) + "\n" + "".join(traceback.format_exception(exc))
         assert exc.__cause__ is None
+        if exc.__context__ is not None:
+            assert exc.__suppress_context__ is True
         for token in forbidden_tokens:
             assert token not in rendered
 
     with pytest.raises(ValueError) as norm_exc:
         drop_mod._normalize_server_url(bad_url)
     assert_sanitized(norm_exc.value)
+
+    if "\uff0f" in bad_url or "[" in bad_url:
+        assert str(norm_exc.value) == "Invalid PostgreSQL server URL"
+
+        with pytest.raises(ValueError) as raw_exc:
+            drop_mod._raw_query_items(bad_url)
+        assert_sanitized(raw_exc.value)
+        assert str(raw_exc.value) == "Invalid PostgreSQL server URL"
+
+        with pytest.raises(ValueError) as val_exc:
+            drop_mod._validate_asyncpg_url(bad_url)
+        assert_sanitized(val_exc.value)
+        assert str(val_exc.value) == "Invalid PostgreSQL server URL"
 
     with pytest.raises(ValueError) as disp_exc:
         async with drop_mod._disposable_database(bad_url):

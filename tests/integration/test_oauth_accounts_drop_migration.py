@@ -153,7 +153,11 @@ def _parsed_query_items(parsed: URL) -> tuple[tuple[str, str], ...]:
 
 
 def _raw_query_items(raw_url: str) -> tuple[tuple[str, str], ...]:
-    return tuple(parse_qsl(urlsplit(raw_url).query, keep_blank_values=True))
+    try:
+        raw_query = urlsplit(raw_url).query
+    except ValueError:
+        raise ValueError("Invalid PostgreSQL server URL") from None
+    return tuple(parse_qsl(raw_query, keep_blank_values=True))
 
 
 def _query_items(raw_url: str, parsed: URL) -> tuple[tuple[str, str], ...]:
