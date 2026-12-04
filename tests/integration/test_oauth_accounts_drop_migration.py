@@ -9,13 +9,17 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-from collections.abc import Iterator
+import uuid
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
+from sqlalchemy.pool import NullPool
 
 from tests.integration.container_lifecycle import managed_postgres_container
 
@@ -35,11 +39,69 @@ class _OAuthTableSnapshot:
     indexes: tuple[tuple[str, str], ...]
 
 
+def _alembic_env(url: str) -> dict[str, str]:
+    return {
+        **os.environ,
+        "DATABASE_URL": url,
+        "MIGRATION_DATABASE_URL": url,
+    }
+
+
+def _to_async_url(url: str) -> str:
+    return (
+        make_url(url)
+        .set(drivername="postgresql+asyncpg")
+        .render_as_string(hide_password=False)
+    )
+
+
+def _with_database(base_url: str, db_name: str) -> str:
+    return (
+        make_url(base_url)
+        .set(drivername="postgresql", database=db_name)
+        .render_as_string(hide_password=False)
+    )
+
+
+@asynccontextmanager
+async def _disposable_database(base_url: str) -> AsyncIterator[str]:
+    db_name = f"oauth_drop_test_{uuid.uuid4().hex[:12]}"
+    base_db = make_url(base_url).database
+    assert db_name != base_db
+
+    admin_engine = create_async_engine(
+        _to_async_url(base_url),
+        isolation_level="AUTOCOMMIT",
+        poolclass=NullPool,
+    )
+    created = False
+    try:
+        async with admin_engine.connect() as conn:
+            await conn.execute(text(f'CREATE DATABASE "{db_name}"'))
+        created = True
+        yield _with_database(base_url, db_name)
+    finally:
+        try:
+            if created:
+                async with admin_engine.connect() as conn:
+                    await conn.execute(
+                        text(
+                            "SELECT pg_terminate_backend(pid) "
+                            "FROM pg_stat_activity "
+                            "WHERE datname = :db_name AND pid <> pg_backend_pid()"
+                        ),
+                        {"db_name": db_name},
+                    )
+                    await conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
+        finally:
+            await admin_engine.dispose()
+
+
 def _run_alembic(url: str, *args: str) -> str:
     result = subprocess.run(
         [str(ALEMBIC), *args],
         cwd=REPO_ROOT,
-        env={**os.environ, "DATABASE_URL": url},
+        env=_alembic_env(url),
         capture_output=True,
         text=True,
         timeout=300,
@@ -137,8 +199,8 @@ async def _assert_oauth_schema_absent(connection: AsyncConnection) -> None:
     assert remaining_indexes == []
 
 
-@pytest.fixture(name="database_url", scope="module")
-def database_url_fixture() -> Iterator[str]:
+@pytest.fixture(name="server_database_url", scope="module")
+def server_database_url_fixture() -> Iterator[str]:
     url = os.environ.get("MIGRATION_TEST_DATABASE_URL")
     if url:
         yield url
@@ -152,80 +214,109 @@ def database_url_fixture() -> Iterator[str]:
         )
 
 
-@pytest.mark.asyncio
-async def test_oauth_accounts_drop_migration_round_trip(database_url: str) -> None:
-    _run_alembic(database_url, "upgrade", PARENT_REVISION)
+async def _run_round_trip(server_database_url: str) -> None:
+    async with _disposable_database(server_database_url) as disposable_url:
+        _run_alembic(disposable_url, "upgrade", PARENT_REVISION)
 
-    engine = create_async_engine(
-        database_url.replace("postgresql://", "postgresql+asyncpg://")
-    )
-    try:
-        async with engine.connect() as conn:
-            row_count = await conn.scalar(text("SELECT count(*) FROM oauth_accounts"))
-            assert row_count == 0
-
-            other_type_refs = await conn.scalar(
-                text(
-                    "SELECT count(*) FROM pg_attribute a "
-                    "JOIN pg_type t ON a.atttypid = t.oid "
-                    "JOIN pg_class c ON c.oid = a.attrelid "
-                    "WHERE t.typname = 'oauth_provider' "
-                    "AND c.relkind IN ('r', 'p', 'v', 'm', 'f') "
-                    "AND c.relname <> 'oauth_accounts' "
-                    "AND a.attnum > 0 AND NOT a.attisdropped"
+        engine = create_async_engine(_to_async_url(disposable_url), poolclass=NullPool)
+        try:
+            async with engine.connect() as conn:
+                row_count = await conn.scalar(
+                    text("SELECT count(*) FROM oauth_accounts")
                 )
-            )
-            assert other_type_refs == 0
+                assert row_count == 0
 
-            parent_snapshot = await _snapshot_oauth_accounts(conn)
-
-        assert parent_snapshot.columns
-        assert parent_snapshot.enum_labels
-        col_defaults = {col[0]: col[4] for col in parent_snapshot.columns}
-        assert col_defaults["first_connected_at"] == "now()"
-        constraint_defs = {name: defn for name, _, defn in parent_snapshot.constraints}
-        assert "uq_oauth_provider_user" in constraint_defs
-        assert any(
-            "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE" in defn
-            for defn in constraint_defs.values()
-        )
-        explicit_indexes = [
-            name
-            for name, _ in parent_snapshot.indexes
-            if name.startswith(("idx_oauth_account_", "ix_oauth_accounts_"))
-        ]
-        assert len(explicit_indexes) == 7
-
-        _run_alembic(database_url, "upgrade", DROP_REVISION)
-
-        async with engine.connect() as conn:
-            await _assert_oauth_schema_absent(conn)
-            audit_labels = {
-                row[0]
-                for row in await conn.execute(
+                other_type_refs = await conn.scalar(
                     text(
-                        "SELECT e.enumlabel FROM pg_enum e "
-                        "JOIN pg_type t ON t.oid = e.enumtypid "
-                        "WHERE t.typname = 'audit_event_type'"
+                        "SELECT count(*) FROM pg_attribute a "
+                        "JOIN pg_type t ON a.atttypid = t.oid "
+                        "JOIN pg_class c ON c.oid = a.attrelid "
+                        "WHERE t.typname = 'oauth_provider' "
+                        "AND c.relkind IN ('r', 'p', 'v', 'm', 'f') "
+                        "AND c.relname <> 'oauth_accounts' "
+                        "AND a.attnum > 0 AND NOT a.attisdropped"
                     )
                 )
+                assert other_type_refs == 0
+
+                parent_snapshot = await _snapshot_oauth_accounts(conn)
+
+            assert parent_snapshot.columns
+            assert parent_snapshot.enum_labels
+            col_defaults = {col[0]: col[4] for col in parent_snapshot.columns}
+            assert col_defaults["first_connected_at"] == "now()"
+            constraint_defs = {
+                name: defn for name, _, defn in parent_snapshot.constraints
             }
-            assert {
-                "oauth_connected",
-                "oauth_disconnected",
-                "oauth_login",
-            } <= audit_labels
+            assert "uq_oauth_provider_user" in constraint_defs
+            assert any(
+                "FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE" in defn
+                for defn in constraint_defs.values()
+            )
+            explicit_indexes = [
+                name
+                for name, _ in parent_snapshot.indexes
+                if name.startswith(("idx_oauth_account_", "ix_oauth_accounts_"))
+            ]
+            assert len(explicit_indexes) == 7
 
-        _run_alembic(database_url, "downgrade", PARENT_REVISION)
+            _run_alembic(disposable_url, "upgrade", DROP_REVISION)
 
-        async with engine.connect() as conn:
-            downgraded_snapshot = await _snapshot_oauth_accounts(conn)
+            async with engine.connect() as conn:
+                await _assert_oauth_schema_absent(conn)
+                audit_labels = {
+                    row[0]
+                    for row in await conn.execute(
+                        text(
+                            "SELECT e.enumlabel FROM pg_enum e "
+                            "JOIN pg_type t ON t.oid = e.enumtypid "
+                            "WHERE t.typname = 'audit_event_type'"
+                        )
+                    )
+                }
+                assert {
+                    "oauth_connected",
+                    "oauth_disconnected",
+                    "oauth_login",
+                } <= audit_labels
 
-        assert downgraded_snapshot == parent_snapshot
+            _run_alembic(disposable_url, "downgrade", PARENT_REVISION)
 
-        _run_alembic(database_url, "upgrade", DROP_REVISION)
+            async with engine.connect() as conn:
+                downgraded_snapshot = await _snapshot_oauth_accounts(conn)
 
-        async with engine.connect() as conn:
-            await _assert_oauth_schema_absent(conn)
-    finally:
-        await engine.dispose()
+            assert downgraded_snapshot == parent_snapshot
+
+            _run_alembic(disposable_url, "upgrade", DROP_REVISION)
+
+            async with engine.connect() as conn:
+                await _assert_oauth_schema_absent(conn)
+        finally:
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_oauth_accounts_drop_migration_round_trip(
+    server_database_url: str,
+) -> None:
+    await _run_round_trip(server_database_url)
+
+
+@pytest.mark.asyncio
+async def test_oauth_accounts_drop_migration_is_repeatable_on_reused_server_url(
+    server_database_url: str,
+) -> None:
+    await _run_round_trip(server_database_url)
+    await _run_round_trip(server_database_url)
+
+
+@pytest.mark.asyncio
+async def test_oauth_accounts_drop_migration_ignores_inherited_migration_database_url(
+    server_database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "MIGRATION_DATABASE_URL",
+        "postgresql://owner:secret@127.0.0.1:1/owner_never_touch",
+    )
+    await _run_round_trip(server_database_url)

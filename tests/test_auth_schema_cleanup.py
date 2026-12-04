@@ -51,7 +51,9 @@ def _cleanup_migration() -> Path:
 
 def _run_alembic(*arguments: str) -> subprocess.CompletedProcess[str]:
     environment = os.environ.copy()
-    environment["DATABASE_URL"] = "postgresql://user:pass@localhost/db"
+    offline_url = "postgresql://user:pass@localhost/db"
+    environment["DATABASE_URL"] = offline_url
+    environment["MIGRATION_DATABASE_URL"] = offline_url
     return subprocess.run(
         [sys.executable, "-m", "alembic", *arguments, "--sql"],
         cwd=REPO_ROOT,
