@@ -133,6 +133,11 @@ _JWT_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_.=-]+")
 _JWT_PCT_RUN_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_.=%-]+")
 _MAX_PREFIX_HEADER_SCAN_LEN: Final[int] = 1024
 _MAX_PREFIX_HEADER_SPLITS: Final[int] = 8
+_EMBEDDED_JWT_HEADER_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?=(?:ey[IJAB]|ew[klop01]|IHs|CXs|Cns|DXs|(?:C[Qg]|DQ|IA)[1lp]7|(?:[CD]S|Ci|IC)B7))"
+)
+_MAX_EMBEDDED_JWT_HEADER_LEN: Final[int] = 4096
+_MAX_EMBEDDED_JWT_HEADER_PARSES: Final[int] = 16
 _CEREBRO_PAT_RE: Final[re.Pattern[str]] = re.compile(r"(?i)crb_pat_[A-Za-z0-9_-]{8,}")
 
 
@@ -324,19 +329,60 @@ def _classify_jwt_header_segment(segment: str) -> tuple[bool, bool]:
     return False, False
 
 
-def _find_prefixed_jwt_header(body: str) -> tuple[int, bool] | None:
+def _has_json_object_b64_tail(body: str, start: int) -> bool:
+    length = len(body) - start
+    rem = length % 4
+    if length < 8 or rem == 1:
+        return False
+    tail_len = 4 if rem == 0 else rem
+    tail = body[len(body) - tail_len :]
+    padded = tail + "=" * (-tail_len % 4)
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except ValueError:
+        return False
+    stripped = decoded.rstrip(b" \t\r\n")
+    return not stripped or stripped.endswith(b"}")
+
+
+def _find_separator_eyj_header(body: str) -> tuple[int, bool] | None:
     search_pos = 1
     while True:
         idx = body.find("eyJ", search_pos)
         if idx == -1:
-            break
+            return None
         if body[idx - 1] in "-_" and len(body) - idx >= 7:
             is_sub, sub_jwe = _classify_jwt_header_segment(body[idx:])
             if is_sub:
                 return idx, sub_jwe
         search_pos = idx + 3
-    if len(body) > _MAX_PREFIX_HEADER_SCAN_LEN:
-        return None
+
+
+def _find_embedded_jwt_header(body: str) -> tuple[int, bool] | None:
+    window_start = max(1, len(body) - _MAX_EMBEDDED_JWT_HEADER_LEN)
+    candidates = [
+        match.start()
+        for match in _EMBEDDED_JWT_HEADER_RE.finditer(body, window_start)
+        if len(body) - match.start() >= 8
+    ]
+    parses = 0
+    for idx in reversed(candidates):
+        if not _has_json_object_b64_tail(body, idx):
+            continue
+        parses += 1
+        if parses > _MAX_EMBEDDED_JWT_HEADER_PARSES:
+            break
+        parsed = _parse_jwt_header_dict(body[idx:])
+        if parsed is not None:
+            is_sub_jwe = isinstance(parsed.get("enc"), str) and bool(parsed["enc"])
+            return idx, is_sub_jwe
+    return None
+
+
+def _find_prefixed_jwt_header(body: str) -> tuple[int, bool] | None:
+    found = _find_separator_eyj_header(body) or _find_embedded_jwt_header(body)
+    if found is not None or len(body) > _MAX_PREFIX_HEADER_SCAN_LEN:
+        return found
     splits = 0
     for pos, ch in enumerate(body):
         if ch not in "-_":

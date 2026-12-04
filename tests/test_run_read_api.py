@@ -9856,3 +9856,43 @@ async def test_run_provenance_api_redacts_bare_jwt_and_jwe_in_evidence_id(
     }
     assert ("cerebro:claim.prov-jwt-evid-report-1.char_3a50-70", jws_node) in wib_pairs
     assert ("cerebro:claim.prov-jwt-evid-report-1.char_3a50-70", jwe_node) in wib_pairs
+
+
+async def test_run_provenance_api_redacts_adjacent_alphabetic_prefixed_jwt_in_run_id(
+    seeded,
+) -> None:
+    import base64
+    import hashlib
+
+    def _b64u(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    client, factory = seeded
+    hdr = _b64u(b'{"alg":"HS256","typ":"JWT"}')
+    pay = _b64u(b'{"sub":"API_ADJ_RUN_JWT_1"}')
+    sig = "API_ADJ_RUN_SIG_1_01234567890"
+    run_id = f"run{hdr}.{pay}.{sig}"
+    assert len(run_id) == 106
+    run_digest = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+
+    async with factory() as db:
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            run_id,
+            upload_uri="uploaded-document://13131313-1313-1313-1313-131313131313",
+        )
+
+    resp = await client.get(f"/api/v1/runs/{run_id}/provenance", headers=_as(ORG_A))
+    assert resp.status_code == 200, resp.text
+    for forbidden in (hdr, pay, sig, run_id):
+        assert forbidden not in resp.text, (
+            f"Adjacent-prefixed JWT in run_id leaked via HTTP: {forbidden}"
+        )
+
+    doc = resp.json()
+    expected_run_node = f"cerebro:run.redacted.{run_digest}"
+    assert expected_run_node in doc["activity"]
+    assert doc["activity"][expected_run_node]["cerebro:run_id"] == "run[REDACTED]"
+    wgb_activities = {rel["prov:activity"] for rel in doc["wasGeneratedBy"].values()}
+    assert expected_run_node in wgb_activities

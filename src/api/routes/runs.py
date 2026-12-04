@@ -156,29 +156,34 @@ async def create_run(
         )
         project: ResearchProject | None = None
         if payload.project_id is not None:
-            db_project = await ResearchRepository(session).get_for_user(
-                payload.project_id,
-                user_id=tenant_context.user_id,
-                organization_id=tenant_context.organization_id,
-            )
-            if db_project is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail={
-                        "code": "PROJECT_NOT_FOUND",
-                        "message": "Project was not found",
-                    },
+            try:
+                db_project = await ResearchRepository(session).get_for_user(
+                    payload.project_id,
+                    user_id=tenant_context.user_id,
+                    organization_id=tenant_context.organization_id,
                 )
-            domains = [str(d) for d in (db_project.domains or []) if str(d).strip()]
-            project = ResearchProject(
-                id=db_project.id,
-                title=db_project.title,
-                query=ResearchQuery(
-                    text=payload.objective.strip() or db_project.title,
-                    domains=domains or ["research"],
-                ),
-                user_id=tenant_context.user_id,
-            )
+                if db_project is None:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail={
+                            "code": "PROJECT_NOT_FOUND",
+                            "message": "Project was not found",
+                        },
+                    )
+                domains = [str(d) for d in (db_project.domains or []) if str(d).strip()]
+                project = ResearchProject(
+                    id=db_project.id,
+                    title=db_project.title,
+                    query=ResearchQuery(
+                        text=payload.objective.strip() or db_project.title,
+                        domains=domains or ["research"],
+                    ),
+                    user_id=tenant_context.user_id,
+                )
+            finally:
+                # Release the validation read snapshot and pooled checkout
+                # before WorkflowLaunchService opens its own tenant_session.
+                await session.rollback()
 
         launch_request = WorkflowLaunchRequest(
             workflow_id=payload.workflow_id,
@@ -201,11 +206,6 @@ async def create_run(
             payload.project_id
         ):
             raise WorkflowIdempotencyConflictError()
-
-        # Release any read snapshot opened for project_id validation so the
-        # freshly committed run rows from WorkflowLaunchService are visible.
-        if payload.project_id is not None:
-            await session.rollback()
 
         summary = await RunReadService(session, tenant_context.organization_id).get_run(
             launch_result.run_id

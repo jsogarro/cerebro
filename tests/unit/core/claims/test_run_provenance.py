@@ -5033,3 +5033,131 @@ async def test_run_read_service_provenance_unscoped_pg_session_never_installs_or
     await RunReadService(unscoped, str(ORG_A)).provenance("run-1")  # type: ignore[arg-type]
     assert unscoped.events == [("connection", "REPEATABLE READ")]
     assert not any(ev[0] == "set_config" for ev in unscoped.events)
+
+
+def test_build_run_provenance_redacts_adjacent_prefixed_jwt_in_run_id_and_preserves_linear_scan() -> (
+    None
+):
+    import base64
+    import hashlib
+    import time
+    from dataclasses import replace
+
+    def _b64u(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    # Build a valid 106-character run ID with an adjacent alphabetic prefix before a signed JWT.
+    hdr = _b64u(b'{"alg":"HS256","typ":"JWT"}')
+    pay = _b64u(b'{"sub":"ADJ_RUN_JWT_USER_42"}')
+    sig = "ADJ_RUN_JWT_SIG_42_0123456"
+    run_id = f"run{hdr}.{pay}.{sig}"
+    assert len(run_id) == 106
+
+    base = _make_fixture_records()
+    run_cols = {
+        col.name: getattr(base.run, col.name) for col in AgentRun.__table__.columns
+    }
+    run_cols["run_id"] = run_id
+    run_with_jwt = AgentRun(**run_cols)
+
+    def _rebind_run(row: Any) -> Any:
+        cols = {col.name: getattr(row, col.name) for col in row.__table__.columns}
+        if "run_id" in cols:
+            cols["run_id"] = run_id
+        return type(row)(**cols)
+
+    records = replace(
+        base,
+        run=run_with_jwt,
+        config_snapshot=(
+            _rebind_run(base.config_snapshot)
+            if base.config_snapshot is not None
+            else None
+        ),
+        tasks=tuple(_rebind_run(r) for r in base.tasks),
+        attempts=tuple(_rebind_run(r) for r in base.attempts),
+        tool_invocations=tuple(_rebind_run(r) for r in base.tool_invocations),
+        artifacts=tuple(_rebind_run(r) for r in base.artifacts),
+        evidence=tuple(_rebind_run(r) for r in base.evidence),
+        claim_supports=tuple(_rebind_run(r) for r in base.claim_supports),
+    )
+
+    doc = build_run_provenance(records)
+    serialized = json.dumps(doc)
+    for forbidden in (hdr, pay, sig, run_id):
+        assert forbidden not in serialized, f"Adjacent-prefixed JWT leaked: {forbidden}"
+
+    expected_run_node = (
+        f"cerebro:run.redacted.{hashlib.sha256(run_id.encode('utf-8')).hexdigest()}"
+    )
+    assert expected_run_node in doc["activity"]
+    assert doc["activity"][expected_run_node]["cerebro:run_id"] == "run[REDACTED]"
+    wgb_activities = {
+        (rel["prov:entity"], rel["prov:activity"])
+        for rel in doc["wasGeneratedBy"].values()
+    }
+    assert ("cerebro:report.report-1", expected_run_node) in wgb_activities
+    _assert_no_dangling_references(doc)
+
+    # Preserve hyphenated prefix, whitespace-padded adjacent headers, adjacent JWE, and URI fail-closed.
+    hyphen_jwt = f"run-{hdr}.{pay}.{sig}"
+    assert run_provenance._redact_bare_jwts(hyphen_jwt) == "run-[REDACTED]"
+    assert (
+        run_provenance._redact_bare_jwts(f"run-eyJ1234.{pay}.{sig}") == "run-[REDACTED]"
+    )
+
+    ws_after_hdr = _b64u(b'{ "alg":"HS256"}')
+    ws_lead1_hdr = _b64u(b' {"alg":"HS256"}')
+    ws_lead2_hdr = _b64u(b'  {"alg":"HS256"}')
+    ws_tabnl_hdr = _b64u(b'\t\n{"alg":"HS256"}')
+    jwe_hdr = _b64u(b'{"alg":"RSA-OAEP-256","enc":"A256GCM"}')
+    assert (
+        run_provenance._redact_bare_jwts(f"run{ws_after_hdr}.{pay}.{sig}")
+        == "run[REDACTED]"
+    )
+    assert (
+        run_provenance._redact_bare_jwts(f"run{ws_lead1_hdr}.{pay}.{sig}")
+        == "run[REDACTED]"
+    )
+    assert (
+        run_provenance._redact_bare_jwts(f"runey{ws_lead1_hdr}.{pay}.{sig}")
+        == "runey[REDACTED]"
+    )
+    assert (
+        run_provenance._redact_bare_jwts(f"run{ws_lead2_hdr}.{pay}.{sig}")
+        == "run[REDACTED]"
+    )
+    assert (
+        run_provenance._redact_bare_jwts(f"run{ws_tabnl_hdr}.{pay}.{sig}")
+        == "run[REDACTED]"
+    )
+    assert (
+        run_provenance._redact_bare_jwts(f"run123{jwe_hdr}.EKEY_1.IV_1.CT_1.TAG_1")
+        == "run123[REDACTED]"
+    )
+    assert run_provenance._redact_bare_jwts(f"run{hdr}%2E{pay}%2E{sig}") == "[REDACTED]"
+    matcher = run_provenance._SecretMatcher.build(frozenset())
+    assert matcher.redact_uri(f"https://example.org/runs/{run_id}") is None
+
+    # Benign dotted words containing eyJ/eyA/IHs must not be redacted.
+    for benign in (
+        "hockeyJersey.v1.pdf",
+        "moneyJar123.v1.2",
+        "keyAccess.v2.txt",
+        "run-v1.2.3-plain",
+    ):
+        assert run_provenance._has_bare_jwt(benign) is False
+        assert run_provenance._redact_bare_jwts(benign) == benign
+
+    # Preserve strictly linear scaling on long benign and adversarial repeated-eyJ inputs.
+    adversarial_inputs = [
+        ("a-" * 16_000) + ".bbb.ccc",
+        "a" + ("eyJ" * 10_000) + ".bbb.ccc",
+        "a" + ("eyJa" * 10_000) + "fQ.bbb.ccc",
+        "a" + ("eyAa" * 10_000) + "fQ.bbb.ccc",
+    ]
+    t0 = time.perf_counter()
+    for sample in adversarial_inputs:
+        assert run_provenance._has_bare_jwt(sample) is False
+        assert run_provenance._redact_bare_jwts(sample) == sample
+    assert time.perf_counter() - t0 < 0.25

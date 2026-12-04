@@ -1385,3 +1385,273 @@ async def test_research_results_prefers_latest_linked_run_and_skips_invalidated_
     )
     assert after_invalidation.status_code == 200, after_invalidation.text
     assert after_invalidation.json()["run_id"] == r1_id
+
+
+@pytest_asyncio.fixture
+async def sqlite_pool_stack(
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> AsyncIterator[
+    tuple[
+        str,
+        httpx.AsyncClient,
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        _CountingBridge,
+        list[int],
+    ]
+]:
+    from sqlalchemy.pool import NullPool, StaticPool
+
+    from src.api.main import app
+    from src.models.db.session import (
+        sqlite_static_pool_active_checkouts,
+        sqlite_static_pool_lock,
+    )
+
+    pool_mode: str = request.param
+    if pool_mode == "null_pool":
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'runs_project_nullpool.db'}",
+            poolclass=NullPool,
+        )
+    else:
+        engine = create_async_engine(
+            "sqlite+aiosqlite:///:memory:",
+            poolclass=StaticPool,
+        )
+
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all, tables=_TABLES)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    bridge = _CountingBridge()
+    resolver = PersistedExecutionAuthorityResolver(session_factory=factory)
+    router = MASRouter(
+        config=settings_to_router_config(get_settings(), fixture_mode=True)
+    )
+    exec_service = DirectExecutionService(
+        masr_router=router,
+        supervisor_bridge=bridge,
+        supervisor_factory=Mock(),
+        session_factory=factory,
+        execution_authority_resolver=resolver,
+        execution_plan_compiler=ExecutionPlanCompiler(),
+    )
+    catalog = ExecutableWorkflowCatalog(
+        default_workflow_entries(), registered_workers=tuple(AGENT_KEYS)
+    )
+    launch_service = WorkflowLaunchService(
+        catalog,
+        execution_service=exec_service,
+        session_factory=factory,
+    )
+
+    observed_checkouts_at_launch: list[int] = []
+    orig_launch = launch_service.launch
+
+    async def _observing_launch(*args: Any, **kwargs: Any) -> Any:
+        observed_checkouts_at_launch.append(sqlite_static_pool_active_checkouts(engine))
+        return await orig_launch(*args, **kwargs)
+
+    launch_service.launch = _observing_launch  # type: ignore[method-assign]
+
+    async def session_override() -> AsyncIterator[AsyncSession]:
+        if pool_mode == "static_pool_scoped":
+            session_cm = factory()
+            async with sqlite_static_pool_lock(session_cm), session_cm as db:
+                try:
+                    yield db
+                    await db.commit()
+                except Exception:
+                    await db.rollback()
+                    raise
+                finally:
+                    await db.close()
+        else:
+            async with factory() as db:
+                yield db
+
+    prev_exec = getattr(app.state, "direct_execution_service", None)
+    prev_launch = getattr(app.state, "workflow_launch_service", None)
+    app.state.direct_execution_service = exec_service
+    app.state.workflow_launch_service = launch_service
+    app.dependency_overrides[get_jwt_service] = _ScopedJWT
+    app.dependency_overrides[get_session] = session_override
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            yield (
+                pool_mode,
+                client,
+                engine,
+                factory,
+                bridge,
+                observed_checkouts_at_launch,
+            )
+    finally:
+        app.dependency_overrides.pop(get_jwt_service, None)
+        app.dependency_overrides.pop(get_session, None)
+        if prev_exec is None:
+            if hasattr(app.state, "direct_execution_service"):
+                delattr(app.state, "direct_execution_service")
+        else:
+            app.state.direct_execution_service = prev_exec
+        if prev_launch is None:
+            if hasattr(app.state, "workflow_launch_service"):
+                delattr(app.state, "workflow_launch_service")
+        else:
+            app.state.workflow_launch_service = prev_launch
+        await exec_service.close()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sqlite_pool_stack",
+    ["null_pool", "static_pool_raw", "static_pool_scoped"],
+    indirect=True,
+)
+async def test_post_runs_project_bound_launch_replay_and_exclusivity_across_sqlite_pools(
+    sqlite_pool_stack: tuple[
+        str,
+        httpx.AsyncClient,
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        _CountingBridge,
+        list[int],
+    ],
+) -> None:
+    from src.models.db.session import (
+        sqlite_static_pool_active_checkouts,
+        tenant_session,
+    )
+
+    (
+        pool_mode,
+        client,
+        engine,
+        factory,
+        bridge,
+        observed_checkouts_at_launch,
+    ) = sqlite_pool_stack
+
+    async def _create_project(org_id: str, user_id: str, title: str) -> str:
+        resp = await client.post(
+            "/api/v1/research/projects",
+            headers=_auth(org_id, user_id),
+            json={
+                "title": title,
+                "query": {
+                    "text": "Summarize recent literature on sleep and memory",
+                    "domains": ["research"],
+                },
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        return str(resp.json()["id"])
+
+    p1 = await _create_project(ORG_A, USER_A1, f"Pool {pool_mode} P1")
+    p2 = await _create_project(ORG_A, USER_A1, f"Pool {pool_mode} P2")
+    p_foreign = await _create_project(ORG_B, USER_B1, f"Pool {pool_mode} Foreign")
+
+    base = {
+        "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+        "objective": "Summarize recent literature on sleep and memory",
+        "dry_run": True,
+    }
+
+    # Unknown and foreign-org project_id fail closed with 404 and leave no checkout behind.
+    unknown = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key=f"{pool_mode}-unknown"),
+        json={**base, "project_id": str(uuid.uuid4())},
+    )
+    foreign = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key=f"{pool_mode}-foreign"),
+        json={**base, "project_id": p_foreign},
+    )
+    assert unknown.status_code == 404, unknown.text
+    assert foreign.status_code == 404, foreign.text
+    assert sqlite_static_pool_active_checkouts(engine) == 0
+
+    # Project-bound launch must release validation checkout before launch and return 201.
+    created = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key=f"{pool_mode}-p1"),
+        json={**base, "project_id": p1},
+    )
+    assert created.status_code == 201, created.text
+    run_id = created.json()["run_id"]
+    assert created.json()["replayed"] is False
+    assert observed_checkouts_at_launch == [0]
+    assert (await _wait_run_terminal(factory, run_id)).status == "succeeded"
+
+    # Exact replay with project_id -> 201 replayed=True, no second admission.
+    replay = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key=f"{pool_mode}-p1"),
+        json={**base, "project_id": p1},
+    )
+    assert replay.status_code == 201, replay.text
+    assert replay.json()["run_id"] == run_id
+    assert replay.json()["replayed"] is True
+    assert bridge.admit_calls == 1
+    assert observed_checkouts_at_launch == [0, 0]
+
+    # Mismatched project_id on same key -> 409 IDEMPOTENCY_CONFLICT.
+    swap = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key=f"{pool_mode}-p1"),
+        json={**base, "project_id": p2},
+    )
+    assert swap.status_code == 409, swap.text
+    assert swap.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+    drop = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A1, idem_key=f"{pool_mode}-p1"),
+        json=base,
+    )
+    assert drop.status_code == 409, drop.text
+    assert drop.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+
+    # Concurrent project-bound launch on same key coalesces cleanly under both pools.
+    resp_a, resp_b = await asyncio.gather(
+        client.post(
+            "/api/v1/runs",
+            headers=_auth(ORG_A, USER_A1, idem_key=f"{pool_mode}-race"),
+            json={**base, "project_id": p1},
+        ),
+        client.post(
+            "/api/v1/runs",
+            headers=_auth(ORG_A, USER_A1, idem_key=f"{pool_mode}-race"),
+            json={**base, "project_id": p1},
+        ),
+    )
+    assert resp_a.status_code == 201, resp_a.text
+    assert resp_b.status_code == 201, resp_b.text
+    assert resp_a.json()["run_id"] == resp_b.json()["run_id"]
+    assert sorted([resp_a.json()["replayed"], resp_b.json()["replayed"]]) == [
+        False,
+        True,
+    ]
+    assert (await _wait_run_terminal(factory, resp_a.json()["run_id"])).status == (
+        "succeeded"
+    )
+    assert bridge.execute_calls == 2
+
+    # Pool exclusivity remains enforced on StaticPool: holding an open checkout
+    # while opening a second tenant_session in the same task must still fail closed.
+    if pool_mode != "null_pool":
+        async with factory() as outer_session:
+            await outer_session.execute(select(DBResearchProject.id).limit(1))
+            assert sqlite_static_pool_active_checkouts(engine) == 1
+            with pytest.raises(RuntimeError, match="StaticPool"):
+                async with tenant_session(factory, ORG_A) as inner_session:
+                    await inner_session.execute(select(DBResearchProject.id).limit(1))
+            await outer_session.rollback()
+        assert sqlite_static_pool_active_checkouts(engine) == 0
