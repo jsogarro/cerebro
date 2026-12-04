@@ -52,8 +52,8 @@ from src.repositories.tenant_scope import normalize_organization_id
 
 _ASCII_WHITESPACE: Final[str] = " \t\n\r"
 _SQLITE_CONNECTION_LOCKS: WeakKeyDictionary[Any, asyncio.Lock] = WeakKeyDictionary()
-_SHIELD_STATIC_POOL_READS: ContextVar[bool] = ContextVar(
-    "_shield_static_pool_reads", default=False
+_CANCEL_REQUESTED: ContextVar[list[bool] | None] = ContextVar(
+    "_provenance_cancel_requested", default=None
 )
 
 
@@ -91,10 +91,17 @@ class RunProvenanceRecords:
     claim_supports: tuple[AgentClaimSupport, ...] = ()
 
 
+def _check_cancelled() -> None:
+    flag = _CANCEL_REQUESTED.get()
+    if flag is not None and flag[0]:
+        raise asyncio.CancelledError()
+
+
 async def _execute_query(session: AsyncSession, stmt: Any) -> Any:
-    if _SHIELD_STATIC_POOL_READS.get():
-        return await _await_uninterruptible(session.execute(stmt))
-    return await session.execute(stmt)
+    _check_cancelled()
+    result = await session.execute(stmt)
+    _check_cancelled()
+    return result
 
 
 async def _scalar_count(session: AsyncSession, stmt: Any) -> int:
@@ -157,6 +164,12 @@ async def _await_uninterruptible(coro: Any) -> Any:
 async def _begin_sqlite_deferred_snapshot(conn: Any, driver_conn: Any) -> bool:
     if getattr(driver_conn, "in_transaction", False):
         return False
+    if _CANCEL_REQUESTED.get() is not None:
+        await conn.exec_driver_sql("BEGIN DEFERRED")
+        _check_cancelled()
+        (await conn.exec_driver_sql("SELECT 1 FROM sqlite_master LIMIT 1")).first()
+        _check_cancelled()
+        return True
     await _await_uninterruptible(conn.exec_driver_sql("BEGIN DEFERRED"))
 
     async def _pin_snapshot() -> None:
@@ -247,17 +260,60 @@ async def _cleanup_loader_snapshot(
         if _driver_needs_rollback(driver_conn):
             await driver_conn.rollback()
 
+    if _CANCEL_REQUESTED.get() is not None:
+        await _rollback()
+        return
     await _await_uninterruptible(_rollback())
 
 
-@asynccontextmanager
-async def _sqlite_static_pool_read_snapshot(
+@dataclass(frozen=True, slots=True)
+class _ProvenanceLoadSpec:
+    run_id: str
+    organization_id: uuid.UUID
+    limit: int
+    edge_limit: int
+
+
+async def _await_shielded_worker(
+    worker_task: asyncio.Task[RunProvenanceRecords | None],
+    cancel_requested: list[bool],
+) -> RunProvenanceRecords | None:
+    cancelled: asyncio.CancelledError | None = None
+    while True:
+        try:
+            result = await asyncio.shield(worker_task)
+        except asyncio.CancelledError as exc:
+            cancel_requested[0] = True
+            if worker_task.done():
+                if not worker_task.cancelled():
+                    worker_task.exception()
+                raise
+            cancelled = exc
+        except BaseException:
+            if cancelled is not None:
+                raise cancelled from None
+            raise
+        else:
+            if cancelled is not None:
+                raise cancelled
+            return result
+
+
+async def _run_static_pool_load(
     session: AsyncSession,
     pool: StaticPool,
+    spec: _ProvenanceLoadSpec,
     *,
     caller_owns_tx: bool,
     preexisting_keys: frozenset[Any],
-) -> AsyncIterator[None]:
+) -> RunProvenanceRecords | None:
+    """Run one StaticPool snapshot load inside a single shielded worker task.
+
+    Keeping connection acquisition (including checkout pre-ping), snapshot
+    setup, queries, and cleanup in one uninterruptible child task preserves
+    O(1) checkout-task ownership across the entire checkout lifetime while
+    cooperatively stopping between phases if the caller is cancelled.
+    """
     async with sqlite_static_pool_lock(session):
         active_checkouts = sqlite_static_pool_active_checkouts(pool)
         session_checkouts = sqlite_static_pool_session_checkouts(session)
@@ -268,56 +324,45 @@ async def _sqlite_static_pool_read_snapshot(
                 "Cannot start an isolated SQLite provenance read snapshot while "
                 "another session holds an open checkout on the shared StaticPool connection"
             )
-        driver_conn: Any = None
-        shield_token = _SHIELD_STATIC_POOL_READS.set(True)
-        try:
-            conn = await session.connection()
-            raw = await conn.get_raw_connection()
-            driver_conn = getattr(raw, "driver_connection", None)
-            if not caller_owns_tx and getattr(driver_conn, "in_transaction", False):
-                caller_owns_tx = True
-            await _begin_sqlite_deferred_snapshot(conn, driver_conn)
-            yield
-        finally:
-            _SHIELD_STATIC_POOL_READS.reset(shield_token)
-            await _cleanup_loader_snapshot(
-                session,
-                caller_owns_tx=caller_owns_tx,
-                driver_conn=driver_conn,
-                preexisting_keys=preexisting_keys,
-            )
+
+        cancel_requested = [False]
+
+        async def _worker() -> RunProvenanceRecords | None:
+            nonlocal caller_owns_tx
+            driver_conn: Any = None
+            token = _CANCEL_REQUESTED.set(cancel_requested)
+            try:
+                conn = await session.connection()
+                raw = await conn.get_raw_connection()
+                driver_conn = getattr(raw, "driver_connection", None)
+                if not caller_owns_tx and getattr(driver_conn, "in_transaction", False):
+                    caller_owns_tx = True
+                _check_cancelled()
+                await _begin_sqlite_deferred_snapshot(conn, driver_conn)
+                return await _load_records_on_connection(conn, spec)
+            finally:
+                await _cleanup_loader_snapshot(
+                    session,
+                    caller_owns_tx=caller_owns_tx,
+                    driver_conn=driver_conn,
+                    preexisting_keys=preexisting_keys,
+                )
+                _CANCEL_REQUESTED.reset(token)
+
+        worker_task = asyncio.create_task(_worker())
+        return await _await_shielded_worker(worker_task, cancel_requested)
 
 
 @asynccontextmanager
-async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
-    """Pin one SQLite read snapshot across the full provenance load scope.
-
-    Async SQLite ``StaticPool`` connections enforce exclusive per-task physical
-    connection ownership across all borrowers, while same-task multi-session
-    overlaps fail closed so a read snapshot cannot observe, roll back, or commit
-    another session's pending writes. File-backed pooled connections stay
-    independent and concurrent. On ``StaticPool`` connections, in-flight read
-    queries are shielded and joined across cancellation so SQLAlchemy never
-    invalidates the sole ``:memory:`` DBAPI connection.
-    """
+async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[Any]:
+    """Pin one non-StaticPool SQLite read snapshot across the load scope."""
     bind = session.get_bind()
     if bind is None or bind.dialect.name != "sqlite":
-        yield
+        yield None
         return
 
-    pool = getattr(getattr(bind, "engine", None), "pool", None)
     caller_owns_tx = session.in_transaction() or _bind_in_transaction(bind)
     preexisting_keys = frozenset() if caller_owns_tx else _identity_map_keys(session)
-    if isinstance(pool, StaticPool):
-        async with _sqlite_static_pool_read_snapshot(
-            session,
-            pool,
-            caller_owns_tx=caller_owns_tx,
-            preexisting_keys=preexisting_keys,
-        ):
-            yield
-        return
-
     driver_conn = None
     try:
         conn = await session.connection()
@@ -328,7 +373,7 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
         if driver_conn is None:
             try:
                 await _begin_sqlite_deferred_snapshot(conn, driver_conn)
-                yield
+                yield conn
             finally:
                 await _cleanup_loader_snapshot(
                     session,
@@ -341,7 +386,7 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[None]:
         async with _lock_for_sqlite_target(driver_conn):
             try:
                 await _begin_sqlite_deferred_snapshot(conn, driver_conn)
-                yield
+                yield conn
             finally:
                 await _cleanup_loader_snapshot(
                     session,
@@ -969,68 +1014,59 @@ async def _load_evidence_and_execution_rows(
     return evidence, tool_invocations, attempts, tasks, config_snapshot
 
 
-async def load_run_provenance_records_with_limit(
-    session: AsyncSession,
-    *,
-    run_id: str,
-    organization_id: uuid.UUID | str,
-    limit: int,
-    edge_limit: int,
+async def _load_records_on_connection(
+    conn: Any,
+    spec: _ProvenanceLoadSpec,
 ) -> RunProvenanceRecords | None:
-    """Load one tenant-scoped run's rows, enforcing node and edge caps before hydrating."""
-    org_id = normalize_organization_id(organization_id)
-    bind = session.get_bind()
-    if (
-        bind is not None
-        and bind.dialect.name == "postgresql"
-        and not session.in_transaction()
-        and not _bind_in_transaction(bind)
-    ):
-        await session.connection(
-            execution_options={"isolation_level": "REPEATABLE READ"}
+    # Hydrate through an ephemeral session bound to the active snapshot
+    # connection so cached caller ORM objects are neither reused nor clobbered.
+    read_session = AsyncSession(
+        bind=conn,
+        expire_on_commit=False,
+        autoflush=False,
+        join_transaction_mode="rollback_only",
+    )
+    try:
+        _check_cancelled()
+        run = await RunLifecycleRepository(read_session).get_run(
+            spec.run_id, organization_id=spec.organization_id
         )
-
-    async with _sqlite_read_snapshot(session):
-        run_lookup = RunLifecycleRepository(session).get_run(
-            run_id, organization_id=org_id
-        )
-        run = (
-            await _await_uninterruptible(run_lookup)
-            if _SHIELD_STATIC_POOL_READS.get()
-            else await run_lookup
-        )
+        _check_cancelled()
         if run is None:
             return None
 
         counts = await _count_run_provenance_nodes(
-            session, run_id=run_id, organization_id=org_id
+            read_session, run_id=spec.run_id, organization_id=spec.organization_id
         )
-        if counts["total"] > limit:
+        if counts["total"] > spec.limit:
             raise ProvenanceTooLargeError(
-                limit=limit, total_nodes=counts["total"], counts=counts
+                limit=spec.limit, total_nodes=counts["total"], counts=counts
             )
         estimated_edges = await _count_run_provenance_edges_sql(
-            session, run_id=run_id, organization_id=org_id, counts=counts
+            read_session,
+            run_id=spec.run_id,
+            organization_id=spec.organization_id,
+            counts=counts,
         )
-        if estimated_edges > edge_limit:
+        if estimated_edges > spec.edge_limit:
             raise ProvenanceTooLargeError(
-                limit=edge_limit,
+                limit=spec.edge_limit,
                 total_nodes=counts["total"],
                 counts={**counts, "edges": estimated_edges},
                 message=(
-                    f"Run provenance exceeds maximum of {edge_limit} edges "
+                    f"Run provenance exceeds maximum of {spec.edge_limit} edges "
                     f"({estimated_edges})"
                 ),
             )
 
         scoped_report_candidates, report_cond, snapshot_cond = _artifact_filters(
-            run_id=run_id, organization_id=org_id
+            run_id=spec.run_id, organization_id=spec.organization_id
         )
         # Child-before-parent order preserves FK consistency even on READ COMMITTED.
         claim_supports = await _load_latest_claims_sql(
-            session,
-            run_id=run_id,
-            organization_id=org_id,
+            read_session,
+            run_id=spec.run_id,
+            organization_id=spec.organization_id,
             scoped_report_candidates=scoped_report_candidates,
         )
         (
@@ -1040,16 +1076,16 @@ async def load_run_provenance_records_with_limit(
             tasks,
             config_snapshot,
         ) = await _load_evidence_and_execution_rows(
-            session, run_id=run_id, organization_id=org_id
+            read_session, run_id=spec.run_id, organization_id=spec.organization_id
         )
         artifacts = await _load_participating_artifacts(
-            session,
-            run_id=run_id,
-            organization_id=org_id,
+            read_session,
+            run_id=spec.run_id,
+            organization_id=spec.organization_id,
             report_cond=report_cond,
             snapshot_cond=snapshot_cond,
         )
-        return RunProvenanceRecords(
+        records = RunProvenanceRecords(
             run=run,
             config_snapshot=config_snapshot,
             tasks=tuple(tasks),
@@ -1059,3 +1095,59 @@ async def load_run_provenance_records_with_limit(
             evidence=tuple(evidence),
             claim_supports=tuple(claim_supports),
         )
+        read_session.expunge_all()
+        return records
+    finally:
+        read_session.expunge_all()
+        await read_session.close()
+
+
+async def load_run_provenance_records_with_limit(
+    session: AsyncSession,
+    *,
+    run_id: str,
+    organization_id: uuid.UUID | str,
+    limit: int,
+    edge_limit: int,
+) -> RunProvenanceRecords | None:
+    """Load one tenant-scoped run's rows, enforcing node and edge caps before hydrating."""
+    spec = _ProvenanceLoadSpec(
+        run_id=run_id,
+        organization_id=normalize_organization_id(organization_id),
+        limit=limit,
+        edge_limit=edge_limit,
+    )
+    bind = session.get_bind()
+    if bind is not None and bind.dialect.name == "sqlite":
+        pool = getattr(getattr(bind, "engine", None), "pool", None)
+        if isinstance(pool, StaticPool):
+            caller_owns_tx = session.in_transaction() or _bind_in_transaction(bind)
+            preexisting_keys = (
+                frozenset() if caller_owns_tx else _identity_map_keys(session)
+            )
+            return await _run_static_pool_load(
+                session,
+                pool,
+                spec,
+                caller_owns_tx=caller_owns_tx,
+                preexisting_keys=preexisting_keys,
+            )
+
+    pg_conn: Any = None
+    if (
+        bind is not None
+        and bind.dialect.name == "postgresql"
+        and not session.in_transaction()
+        and not _bind_in_transaction(bind)
+    ):
+        pg_conn = await session.connection(
+            execution_options={"isolation_level": "REPEATABLE READ"}
+        )
+
+    async with _sqlite_read_snapshot(session) as snapshot_conn:
+        conn = (
+            snapshot_conn
+            if snapshot_conn is not None
+            else (pg_conn if pg_conn is not None else await session.connection())
+        )
+        return await _load_records_on_connection(conn, spec)

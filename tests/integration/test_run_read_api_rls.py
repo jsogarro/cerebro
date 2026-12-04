@@ -414,3 +414,421 @@ async def test_provenance_malformed_json_arrays_match_sql_edge_precount_under_po
     assert rejected.status_code == 413, rejected.text
     assert rejected.json()["error"]["details"]["counts"]["edges"] == 16
     assert not called
+
+
+async def test_provenance_service_preserves_caller_active_postgres_transaction_with_flushed_write(
+    admin_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from src.api.services.run_read_service import RunNotFoundError, RunReadService
+    from src.core.claims import run_provenance
+    from src.core.claims._provenance_loader import ProvenanceTooLargeError
+    from src.middleware.tenant_context import set_postgres_tenant_context
+    from src.models.db.run_lifecycle import AgentRun
+    from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+
+    admin = create_async_engine(
+        admin_url.replace("postgresql://", "postgresql+asyncpg://")
+    )
+    try:
+        async with async_sessionmaker(admin, expire_on_commit=False)() as seed:
+            await seed.execute(text("SET session_replication_role = replica"))
+            await _seed_provenance_run(
+                seed,
+                ORG_A,
+                "prov-rls-caller-tx",
+                upload_uri="uploaded-document://88888888-8888-8888-8888-888888888888",
+            )
+            await seed.commit()
+    finally:
+        await admin.dispose()
+
+    app_engine = create_async_engine(_role_url(admin_url, "cerebro_app"))
+    factory = async_sessionmaker(app_engine, expire_on_commit=False)
+    org_a_uuid = uuid.UUID(ORG_A)
+    t0 = datetime(2026, 11, 5, tzinfo=UTC)
+    try:
+        # Case A: Caller flushes a write in an active PostgreSQL transaction, then
+        # calls RunReadService.provenance() — transaction and write must survive.
+        async with factory() as sess:
+            await set_postgres_tenant_context(sess, ORG_A)
+            sess.add(
+                AgentRun(
+                    run_id="prov-rls-flushed-keep",
+                    tenant_id=ORG_A,
+                    organization_id=org_a_uuid,
+                    workflow_definition_id="wf.caller",
+                    workflow_definition_version="1.0",
+                    routing_policy_id="rp.caller",
+                    routing_policy_version="1.0",
+                    idempotency_key="prov-rls-flushed-keep",
+                    requested_by="caller-user",
+                    status="running",
+                    created_at=t0,
+                    updated_at=t0,
+                )
+            )
+            await sess.flush()
+            assert sess.in_transaction()
+
+            doc = await RunReadService(sess, ORG_A).provenance("prov-rls-caller-tx")
+            assert (
+                doc["activity"]["cerebro:run.prov-rls-caller-tx"]["cerebro:run_id"]
+                == "prov-rls-caller-tx"
+            )
+            assert sess.in_transaction(), (
+                "RunReadService.provenance rolled back caller's active PG transaction"
+            )
+            await sess.commit()
+
+        async with factory() as verify_db:
+            await set_postgres_tenant_context(verify_db, ORG_A)
+            persisted = (
+                await verify_db.execute(
+                    select(AgentRun.run_id).where(
+                        AgentRun.run_id == "prov-rls-flushed-keep"
+                    )
+                )
+            ).scalar_one_or_none()
+            assert persisted == "prov-rls-flushed-keep", (
+                "Flushed write was lost because RunReadService.provenance rolled back caller tx"
+            )
+
+        # Case B: Missing-run and oversized errors inside caller active transaction
+        # still preserve caller's flushed write when caller catches the error.
+        async with factory() as sess:
+            await set_postgres_tenant_context(sess, ORG_A)
+            sess.add(
+                AgentRun(
+                    run_id="prov-rls-flushed-after-err",
+                    tenant_id=ORG_A,
+                    organization_id=org_a_uuid,
+                    workflow_definition_id="wf.caller",
+                    workflow_definition_version="1.0",
+                    routing_policy_id="rp.caller",
+                    routing_policy_version="1.0",
+                    idempotency_key="prov-rls-flushed-after-err",
+                    requested_by="caller-user",
+                    status="running",
+                    created_at=t0,
+                    updated_at=t0,
+                )
+            )
+            await sess.flush()
+            service = RunReadService(sess, ORG_A)
+            with pytest.raises(RunNotFoundError):
+                await service.provenance("prov-rls-no-such-run")
+            assert sess.in_transaction()
+            monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_NODES", 1)
+            try:
+                with pytest.raises(ProvenanceTooLargeError):
+                    await service.provenance("prov-rls-caller-tx")
+            finally:
+                monkeypatch.undo()
+            assert sess.in_transaction()
+            await sess.commit()
+
+        async with factory() as verify_db:
+            await set_postgres_tenant_context(verify_db, ORG_A)
+            persisted_err = (
+                await verify_db.execute(
+                    select(AgentRun.run_id).where(
+                        AgentRun.run_id == "prov-rls-flushed-after-err"
+                    )
+                )
+            ).scalar_one_or_none()
+            assert persisted_err == "prov-rls-flushed-after-err"
+
+        # Case C: Fresh AsyncSession(bind=conn) inside outer app_engine.begin().
+        async with app_engine.begin() as conn:
+            await conn.execute(
+                text("SELECT set_config('app.current_org_id', :org_id, true)"),
+                {"org_id": ORG_A},
+            )
+            async with AsyncSession(bind=conn, expire_on_commit=False) as sess:
+                sess.add(
+                    AgentRun(
+                        run_id="prov-rls-outer-conn",
+                        tenant_id=ORG_A,
+                        organization_id=org_a_uuid,
+                        workflow_definition_id="wf.caller",
+                        workflow_definition_version="1.0",
+                        routing_policy_id="rp.caller",
+                        routing_policy_version="1.0",
+                        idempotency_key="prov-rls-outer-conn",
+                        requested_by="caller-user",
+                        status="running",
+                        created_at=t0,
+                        updated_at=t0,
+                    )
+                )
+                await sess.flush()
+                doc = await RunReadService(sess, ORG_A).provenance("prov-rls-caller-tx")
+                assert (
+                    doc["activity"]["cerebro:run.prov-rls-caller-tx"]["cerebro:run_id"]
+                    == "prov-rls-caller-tx"
+                )
+                assert conn.in_transaction()
+
+        async with factory() as verify_db:
+            await set_postgres_tenant_context(verify_db, ORG_A)
+            persisted_outer = (
+                await verify_db.execute(
+                    select(AgentRun.run_id).where(
+                        AgentRun.run_id == "prov-rls-outer-conn"
+                    )
+                )
+            ).scalar_one_or_none()
+            assert persisted_outer == "prov-rls-outer-conn"
+
+        # Case D: Clean direct session (not in_transaction) still opens
+        # REPEATABLE READ with RLS tenant context set.
+        observed: list[tuple[str, str | None]] = []
+        orig_get_run = RunLifecycleRepository.get_run
+
+        async def _inspect_get_run(
+            self: RunLifecycleRepository,
+            run_id: str,
+            *,
+            organization_id: object = None,
+        ) -> object:
+            iso = (
+                await self.session.execute(text("SHOW transaction_isolation"))
+            ).scalar_one()
+            org_setting = (
+                await self.session.execute(
+                    text("SELECT current_setting('app.current_org_id', true)")
+                )
+            ).scalar_one()
+            observed.append((str(iso), org_setting))
+            return await orig_get_run(
+                self,
+                run_id,
+                organization_id=organization_id,  # type: ignore[arg-type]
+            )
+
+        monkeypatch.setattr(RunLifecycleRepository, "get_run", _inspect_get_run)
+        async with factory() as clean_sess:
+            assert not clean_sess.in_transaction()
+            doc = await RunReadService(clean_sess, ORG_A).provenance(
+                "prov-rls-caller-tx"
+            )
+            assert (
+                doc["activity"]["cerebro:run.prov-rls-caller-tx"]["cerebro:run_id"]
+                == "prov-rls-caller-tx"
+            )
+        assert observed == [("repeatable read", ORG_A)]
+    finally:
+        await app_engine.dispose()
+
+
+async def test_provenance_route_uses_repeatable_read_and_rls_snapshot_on_postgres(
+    admin_url: str,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy import update
+
+    from src.models.db.run_lifecycle import AgentRun, AgentRunTask
+    from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+
+    admin = create_async_engine(
+        admin_url.replace("postgresql://", "postgresql+asyncpg://")
+    )
+    try:
+        async with async_sessionmaker(admin, expire_on_commit=False)() as seed:
+            await seed.execute(text("SET session_replication_role = replica"))
+            await _seed_provenance_run(
+                seed,
+                ORG_A,
+                "prov-rls-rr",
+                upload_uri="uploaded-document://99999999-9999-9999-9999-999999999999",
+            )
+            await seed.execute(
+                update(AgentRun)
+                .where(AgentRun.run_id == "prov-rls-rr")
+                .values(status="running")
+            )
+            await seed.execute(
+                update(AgentRunTask)
+                .where(AgentRunTask.run_id == "prov-rls-rr")
+                .values(assigned_worker_type=None)
+            )
+            await seed.commit()
+
+        observed: list[tuple[str, str | None]] = []
+        committed_concurrent = False
+        orig_get_run = RunLifecycleRepository.get_run
+
+        async def _probe_and_mutate_get_run(
+            self: RunLifecycleRepository,
+            run_id: str,
+            *,
+            organization_id: object = None,
+        ) -> object:
+            nonlocal committed_concurrent
+            run = await orig_get_run(
+                self,
+                run_id,
+                organization_id=organization_id,  # type: ignore[arg-type]
+            )
+            iso = (
+                await self.session.execute(text("SHOW transaction_isolation"))
+            ).scalar_one()
+            org_setting = (
+                await self.session.execute(
+                    text("SELECT current_setting('app.current_org_id', true)")
+                )
+            ).scalar_one()
+            observed.append((str(iso), org_setting))
+            if not committed_concurrent and run_id == "prov-rls-rr":
+                committed_concurrent = True
+                async with async_sessionmaker(admin, expire_on_commit=False)() as w:
+                    await w.execute(
+                        update(AgentRun)
+                        .where(AgentRun.run_id == "prov-rls-rr")
+                        .values(status="succeeded")
+                    )
+                    await w.execute(
+                        update(AgentRunTask)
+                        .where(AgentRunTask.run_id == "prov-rls-rr")
+                        .values(assigned_worker_type="post_snapshot_worker")
+                    )
+                    await w.commit()
+            return run
+
+        monkeypatch.setattr(
+            RunLifecycleRepository, "get_run", _probe_and_mutate_get_run
+        )
+        first = await client.get(
+            "/api/v1/runs/prov-rls-rr/provenance", headers=_as(ORG_A)
+        )
+        assert first.status_code == 200, first.text
+        assert observed == [("repeatable read", ORG_A)]
+        first_doc = first.json()
+        assert (
+            first_doc["activity"]["cerebro:run.prov-rls-rr"]["cerebro:status"]
+            == "running"
+        )
+        assert "agent" not in first_doc
+
+        monkeypatch.setattr(RunLifecycleRepository, "get_run", orig_get_run)
+        second = await client.get(
+            "/api/v1/runs/prov-rls-rr/provenance", headers=_as(ORG_A)
+        )
+        assert second.status_code == 200, second.text
+        second_doc = second.json()
+        assert (
+            second_doc["activity"]["cerebro:run.prov-rls-rr"]["cerebro:status"]
+            == "succeeded"
+        )
+        assert set(second_doc["agent"]) == {
+            "cerebro:agent.raw.post_5fsnapshot_5fworker"
+        }
+
+        foreign = await client.get(
+            "/api/v1/runs/prov-rls-rr/provenance", headers=_as(ORG_B)
+        )
+        assert foreign.status_code == 404
+    finally:
+        await admin.dispose()
+
+
+async def test_provenance_hydrates_fresh_snapshot_without_clobbering_caller_identity_map_on_postgres(
+    admin_url: str,
+) -> None:
+    from sqlalchemy import select, update
+
+    from src.api.services.run_read_service import RunReadService
+    from src.core.claims import run_provenance
+    from src.middleware.tenant_context import set_postgres_tenant_context
+    from src.models.db.run_lifecycle import AgentRun, AgentRunTask
+
+    admin = create_async_engine(
+        admin_url.replace("postgresql://", "postgresql+asyncpg://")
+    )
+    try:
+        async with async_sessionmaker(admin, expire_on_commit=False)() as seed:
+            await seed.execute(text("SET session_replication_role = replica"))
+            await _seed_provenance_run(
+                seed,
+                ORG_A,
+                "prov-rls-stale",
+                upload_uri="uploaded-document://aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+            )
+            await seed.execute(
+                update(AgentRun)
+                .where(AgentRun.run_id == "prov-rls-stale")
+                .values(status="running")
+            )
+            await seed.execute(
+                update(AgentRunTask)
+                .where(AgentRunTask.run_id == "prov-rls-stale")
+                .values(assigned_worker_type=None)
+            )
+            await seed.commit()
+    finally:
+        await admin.dispose()
+
+    app_engine = create_async_engine(_role_url(admin_url, "cerebro_app"))
+    factory = async_sessionmaker(app_engine, expire_on_commit=False)
+    try:
+        async with factory() as sess:
+            await set_postgres_tenant_context(sess, ORG_A)
+            cached_run = (
+                await sess.execute(
+                    select(AgentRun).where(AgentRun.run_id == "prov-rls-stale")
+                )
+            ).scalar_one()
+            cached_task = (
+                await sess.execute(
+                    select(AgentRunTask).where(AgentRunTask.run_id == "prov-rls-stale")
+                )
+            ).scalar_one()
+            await sess.commit()
+            assert cached_run.status == "running"
+            assert cached_task.assigned_worker_type is None
+
+            async with factory() as sess2:
+                await set_postgres_tenant_context(sess2, ORG_A)
+                await sess2.execute(
+                    update(AgentRun)
+                    .where(AgentRun.run_id == "prov-rls-stale")
+                    .values(status="succeeded")
+                )
+                await sess2.execute(
+                    update(AgentRunTask)
+                    .where(AgentRunTask.run_id == "prov-rls-stale")
+                    .values(assigned_worker_type="pg_fresh_worker")
+                )
+                await sess2.commit()
+
+            doc = await RunReadService(sess, ORG_A).provenance("prov-rls-stale")
+            assert (
+                doc["activity"]["cerebro:run.prov-rls-stale"]["cerebro:status"]
+                == "succeeded"
+            )
+            assert set(doc["agent"]) == {"cerebro:agent.raw.pg_5ffresh_5fworker"}
+            assert cached_run in sess
+            assert cached_task in sess
+            assert cached_run.status == "running"
+            assert cached_task.assigned_worker_type is None
+
+            records = await run_provenance.load_run_provenance_records(
+                sess,
+                run_id="prov-rls-stale",
+                organization_id=ORG_A,
+                max_nodes=14,
+                max_edges=12,
+            )
+            assert records is not None
+            assert records.run is not cached_run
+            assert records.run.status == "succeeded"
+            assert [t.assigned_worker_type for t in records.tasks] == [
+                "pg_fresh_worker"
+            ]
+    finally:
+        await app_engine.dispose()

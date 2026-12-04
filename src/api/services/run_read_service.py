@@ -457,6 +457,11 @@ def _verified_report_content(artifact: Any) -> Any | None:
         return None
 
 
+def _bind_in_transaction(bind: Any) -> bool:
+    in_tx = getattr(bind, "in_transaction", None)
+    return bool(in_tx()) if callable(in_tx) else False
+
+
 class RunReadService:
     def __init__(self, session: AsyncSession, organization_id: str) -> None:
         self._session = session
@@ -771,11 +776,12 @@ class RunReadService:
     async def provenance(self, run_id: str) -> dict[str, Any]:
         """Project a tenant-scoped run into a W3C PROV-JSON document."""
         bind = self._session.get_bind()
-        if bind is not None and bind.dialect.name == "postgresql":
-            # Reset the empty transaction opened by get_tenant_context so the
-            # read-only count + load runs under one REPEATABLE READ snapshot.
-            if self._session.in_transaction():
-                await self._session.rollback()
+        if (
+            bind is not None
+            and bind.dialect.name == "postgresql"
+            and not self._session.in_transaction()
+            and not _bind_in_transaction(bind)
+        ):
             await self._session.connection(
                 execution_options={"isolation_level": "REPEATABLE READ"}
             )

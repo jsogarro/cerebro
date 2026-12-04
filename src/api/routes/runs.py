@@ -50,7 +50,11 @@ from src.api.services.workflow_launch_service import (
 )
 from src.core.claims.run_provenance import ProvenanceTooLargeError
 from src.core.contracts.states import RunStatus
-from src.middleware.tenant_context import TenantContext, get_tenant_context
+from src.middleware.tenant_context import (
+    TenantContext,
+    get_tenant_context,
+    set_postgres_tenant_context,
+)
 from src.models.db.session import SessionDep
 from src.models.research_project import ResearchProject, ResearchQuery
 from src.repositories.research_repository import ResearchRepository
@@ -101,6 +105,23 @@ def _service(
     tenant_context: TenantContext = Depends(get_tenant_context),
     session: AsyncSession = SessionDep,
 ) -> RunReadService:
+    return RunReadService(session, tenant_context.organization_id)
+
+
+async def _provenance_service(
+    tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
+    session: AsyncSession = SessionDep,
+) -> RunReadService:
+    bind = session.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        # Reset the empty transaction opened by get_tenant_context so this
+        # route-owned read runs in one REPEATABLE READ snapshot with RLS set.
+        if session.in_transaction():
+            await session.rollback()
+        await session.connection(
+            execution_options={"isolation_level": "REPEATABLE READ"}
+        )
+        await set_postgres_tenant_context(session, tenant_context.organization_id)
     return RunReadService(session, tenant_context.organization_id)
 
 
@@ -286,7 +307,7 @@ async def run_event_history(
 async def run_provenance(
     run_id: str,
     response: Response,
-    service: Annotated[RunReadService, Depends(_service)],
+    service: Annotated[RunReadService, Depends(_provenance_service)],
 ) -> dict[str, Any]:
     no_store = {"Cache-Control": "no-store"}
     response.headers.update(no_store)

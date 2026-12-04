@@ -8451,7 +8451,10 @@ async def test_run_provenance_loader_preserves_caller_identity_map_objects_acros
                 assert records is not None
                 assert not sess.in_transaction(), label
                 assert same_run in sess, label
-                assert records.run is same_run
+                assert records.run is not same_run, label
+                assert records.run not in sess, label
+                assert records.run.run_id == same_run.run_id, label
+                assert records.run.status == "succeeded", label
                 doc = run_provenance.build_run_provenance(records)
                 assert doc["activity"]
                 assert same_run.status == "succeeded"
@@ -8539,3 +8542,535 @@ async def test_run_provenance_loader_preserves_caller_identity_map_objects_acros
                 assert persisted == "running", label
         finally:
             await engine.dispose()
+
+
+async def test_run_provenance_static_pool_cancel_during_checkout_pre_ping_preserves_memory_db(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    import aiosqlite
+    import pytest
+    from sqlalchemy import event, text
+
+    from src.core.claims import run_provenance
+    from src.models.db.session import sqlite_static_pool_active_checkouts
+
+    engine, factory = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:",
+        pool_pre_ping=True,
+    )
+    connect_count = 0
+
+    def _on_connect(_dbapi_conn: Any, _conn_rec: Any) -> None:
+        nonlocal connect_count
+        connect_count += 1
+
+    event.listen(engine.sync_engine, "connect", _on_connect)
+    orig_cursor_execute = aiosqlite.Cursor.execute
+    try:
+        async with engine.begin() as setup_conn:
+            await setup_conn.execute(
+                text(
+                    "CREATE TABLE committed_sentinel "
+                    "(k TEXT PRIMARY KEY, v TEXT NOT NULL)"
+                )
+            )
+            await setup_conn.execute(
+                text(
+                    "INSERT INTO committed_sentinel (k, v) "
+                    "VALUES ('anchor', 'sentinel-alive')"
+                )
+            )
+        async with factory() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-preping-cancel")
+        assert connect_count == 0
+        rec = engine.sync_engine.pool.__dict__.get("connection")
+        assert rec is not None and rec.driver_connection is not None
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        finished = [False]
+        armed = [True]
+        cancel_sent = [False]
+        post_cancel_sql: list[str] = []
+
+        async def _blocking_pre_ping(
+            self: aiosqlite.Cursor, sql: str, parameters: Any = None
+        ) -> aiosqlite.Cursor:
+            if cancel_sent[0]:
+                post_cancel_sql.append(sql)
+            if armed[0] and sql.strip().upper() == "SELECT 1":
+                armed[0] = False
+                entered.set()
+                await asyncio.wait_for(release.wait(), timeout=2.0)
+                try:
+                    return await orig_cursor_execute(self, sql, parameters)
+                finally:
+                    finished[0] = True
+            return await orig_cursor_execute(self, sql, parameters)
+
+        monkeypatch.setattr(aiosqlite.Cursor, "execute", _blocking_pre_ping)
+
+        loader_session_ref: list[Any] = []
+
+        async def _run_loader() -> Any:
+            async with factory() as sess:
+                loader_session_ref.append(sess)
+                return await run_provenance.load_run_provenance_records(
+                    sess, run_id="prov-preping-cancel", organization_id=ORG_A
+                )
+
+        async def _waiter_read_sentinel() -> str:
+            async with factory() as other_db:
+                return str(
+                    (
+                        await other_db.execute(
+                            text("SELECT v FROM committed_sentinel WHERE k = 'anchor'")
+                        )
+                    ).scalar_one()
+                )
+
+        loader_task = asyncio.create_task(_run_loader())
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        assert sqlite_static_pool_active_checkouts(engine) == 1
+
+        waiter_task = asyncio.create_task(_waiter_read_sentinel())
+        await asyncio.sleep(0.01)
+        assert not waiter_task.done()
+
+        cancel_sent[0] = True
+        loader_task.cancel()
+        await asyncio.sleep(0.01)
+        loader_task.cancel()
+        await asyncio.sleep(0.01)
+
+        assert not loader_task.done(), (
+            "Loader exited before in-flight StaticPool checkout pre-ping completed"
+        )
+        assert not finished[0]
+        assert sqlite_static_pool_active_checkouts(engine) == 1
+        assert not waiter_task.done(), (
+            "Sibling waiter acquired connection while pre-ping was still in flight"
+        )
+
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(loader_task, timeout=2.0)
+
+        assert finished[0]
+        assert len(loader_session_ref) == 1
+        assert not loader_session_ref[0].in_transaction()
+        assert not any(
+            "BEGIN DEFERRED" in q or "FROM agent_runs" in q for q in post_cancel_sql
+        ), f"Ran post-acquisition SQL after cancel: {post_cancel_sql!r}"
+
+        sentinel_val = await asyncio.wait_for(waiter_task, timeout=2.0)
+        assert sentinel_val == "sentinel-alive"
+        assert connect_count == 0, (
+            "Sole :memory: StaticPool connection was invalidated during pre-ping cancel"
+        )
+        assert sqlite_static_pool_active_checkouts(engine) == 0
+        assert not rec.driver_connection.in_transaction
+
+        # Caller-owned lazy transaction cancelled during checkout pre-ping stays
+        # joined, preserves the caller transaction, and keeps the sentinel intact.
+        entered.clear()
+        release.clear()
+        finished[0] = False
+        cancel_sent[0] = False
+        post_cancel_sql.clear()
+        armed[0] = True
+        caller_tx_intact = [False]
+
+        async def _run_lazy_tx_pre_ping() -> None:
+            async with factory() as lazy_sess:
+                await lazy_sess.begin()
+                try:
+                    await run_provenance.load_run_provenance_records(
+                        lazy_sess,
+                        run_id="prov-preping-cancel",
+                        organization_id=ORG_A,
+                    )
+                except asyncio.CancelledError:
+                    caller_tx_intact[0] = lazy_sess.in_transaction()
+                    raise
+
+        lazy_task = asyncio.create_task(_run_lazy_tx_pre_ping())
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        cancel_sent[0] = True
+        lazy_task.cancel()
+        await asyncio.sleep(0.01)
+        lazy_task.cancel()
+        await asyncio.sleep(0.01)
+        assert not lazy_task.done()
+        assert not finished[0]
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(lazy_task, timeout=2.0)
+        assert finished[0]
+        assert caller_tx_intact[0]
+        assert connect_count == 0
+        assert sqlite_static_pool_active_checkouts(engine) == 0
+        assert not rec.driver_connection.in_transaction
+
+        monkeypatch.setattr(aiosqlite.Cursor, "execute", orig_cursor_execute)
+        async with factory() as verify_db:
+            loaded = await run_provenance.load_run_provenance_records(
+                verify_db, run_id="prov-preping-cancel", organization_id=ORG_A
+            )
+            assert loaded is not None
+            assert loaded.run.status == "succeeded"
+            sentinel_after = (
+                await verify_db.execute(
+                    text("SELECT v FROM committed_sentinel WHERE k = 'anchor'")
+                )
+            ).scalar_one()
+            assert sentinel_after == "sentinel-alive"
+    finally:
+        monkeypatch.setattr(aiosqlite.Cursor, "execute", orig_cursor_execute)
+        event.remove(engine.sync_engine, "connect", _on_connect)
+        await engine.dispose()
+
+
+async def test_run_provenance_hydrates_fresh_snapshot_without_clobbering_stale_caller_identity_map(
+    tmp_path,
+) -> None:
+    import pytest
+    from sqlalchemy import select, update
+    from sqlalchemy.pool import NullPool, StaticPool
+
+    from src.api.services.run_read_service import RunReadService
+    from src.core.claims import run_provenance
+    from src.core.claims._provenance_loader import ProvenanceTooLargeError
+
+    backends: list[tuple[str, str, bool, Any]] = [
+        ("static_pool_memory", "sqlite+aiosqlite:///:memory:", False, None),
+        (
+            "static_pool_file",
+            f"sqlite+aiosqlite:///{tmp_path / 'stale_idmap_static.db'}",
+            False,
+            StaticPool,
+        ),
+        (
+            "wal_null_pool",
+            f"sqlite+aiosqlite:///{tmp_path / 'stale_idmap_wal.db'}",
+            True,
+            NullPool,
+        ),
+    ]
+
+    for label, url, use_wal, poolclass in backends:
+        engine, factory = await _create_provenance_sqlite_factory(
+            url, wal=use_wal, poolclass=poolclass
+        )
+        run_id = f"prov-stale-{label.replace('_', '-')}"
+        try:
+            async with factory() as seed_db:
+                await _seed_provenance_run(seed_db, ORG_A, run_id)
+                await seed_db.execute(
+                    update(AgentRun)
+                    .where(AgentRun.run_id == run_id)
+                    .values(status="running")
+                )
+                await seed_db.execute(
+                    update(AgentRunTask)
+                    .where(AgentRunTask.run_id == run_id)
+                    .values(assigned_worker_type=None)
+                )
+                await seed_db.commit()
+
+            # Case 1: Caller caches running/no-worker ORM rows, second session
+            # commits succeeded + worker="synthesis_worker" (14 nodes, 12 edges).
+            async with factory() as sess:
+                cached_run = (
+                    await sess.execute(
+                        select(AgentRun).where(AgentRun.run_id == run_id)
+                    )
+                ).scalar_one()
+                cached_task = (
+                    await sess.execute(
+                        select(AgentRunTask).where(AgentRunTask.run_id == run_id)
+                    )
+                ).scalar_one()
+                cached_run._caller_marker = "keep-run"  # type: ignore[attr-defined]
+                cached_task._caller_marker = "keep-task"  # type: ignore[attr-defined]
+                await sess.commit()
+                assert not sess.in_transaction()
+                assert cached_run.status == "running"
+                assert cached_task.assigned_worker_type is None
+
+                async with factory() as sess2:
+                    await sess2.execute(
+                        update(AgentRun)
+                        .where(AgentRun.run_id == run_id)
+                        .values(status="succeeded")
+                    )
+                    await sess2.execute(
+                        update(AgentRunTask)
+                        .where(AgentRunTask.run_id == run_id)
+                        .values(assigned_worker_type="synthesis_worker")
+                    )
+                    await sess2.commit()
+
+                records = await run_provenance.load_run_provenance_records(
+                    sess,
+                    run_id=run_id,
+                    organization_id=ORG_A,
+                    max_nodes=14,
+                    max_edges=12,
+                )
+                assert records is not None
+                assert not sess.in_transaction(), label
+                assert records.run.status == "succeeded", label
+                assert [t.assigned_worker_type for t in records.tasks] == [
+                    "synthesis_worker"
+                ], label
+                assert records.run is not cached_run, label
+                assert records.run not in sess, label
+                assert all(
+                    t is not cached_task and t not in sess for t in records.tasks
+                ), label
+
+                doc = await RunReadService(sess, ORG_A).provenance(run_id)
+                assert doc["activity"][f"cerebro:run.{run_id}"]["cerebro:status"] == (
+                    "succeeded"
+                ), label
+                assert set(doc["agent"]) == {"cerebro:agent.raw.synthesis_5fworker"}, (
+                    label
+                )
+                emitted_nodes = (
+                    len(doc.get("activity", {}))
+                    + len(doc.get("entity", {}))
+                    + len(doc.get("agent", {}))
+                )
+                emitted_edges = sum(
+                    len(doc.get(section, {}))
+                    for section in (
+                        "wasGeneratedBy",
+                        "wasDerivedFrom",
+                        "hadMember",
+                        "wasInfluencedBy",
+                        "wasAssociatedWith",
+                    )
+                )
+                assert emitted_nodes == 14, label
+                assert emitted_edges == 12, label
+
+                with pytest.raises(ProvenanceTooLargeError) as node_err:
+                    await run_provenance.load_run_provenance_records(
+                        sess, run_id=run_id, organization_id=ORG_A, max_nodes=13
+                    )
+                assert node_err.value.counts["agents"] == 1
+                assert node_err.value.total_nodes == 14
+
+                with pytest.raises(ProvenanceTooLargeError) as edge_err:
+                    await run_provenance.load_run_provenance_records(
+                        sess, run_id=run_id, organization_id=ORG_A, max_edges=11
+                    )
+                assert edge_err.value.counts["edges"] == 12
+
+                # Caller identity-map objects stay attached and unclobbered.
+                assert cached_run in sess, label
+                assert cached_task in sess, label
+                assert cached_run.status == "running", label
+                assert cached_task.assigned_worker_type is None, label
+                assert cached_run._caller_marker == "keep-run", label  # type: ignore[attr-defined]
+                assert cached_task._caller_marker == "keep-task", label  # type: ignore[attr-defined]
+                assert not sess.dirty, label
+
+            # Case 2 (reverse direction): Caller caches succeeded + worker, second
+            # session commits failed + worker=None (13 nodes, 11 edges).
+            async with factory() as sess:
+                cached_run2 = (
+                    await sess.execute(
+                        select(AgentRun).where(AgentRun.run_id == run_id)
+                    )
+                ).scalar_one()
+                cached_task2 = (
+                    await sess.execute(
+                        select(AgentRunTask).where(AgentRunTask.run_id == run_id)
+                    )
+                ).scalar_one()
+                await sess.commit()
+                assert cached_run2.status == "succeeded"
+                assert cached_task2.assigned_worker_type == "synthesis_worker"
+
+                async with factory() as sess2:
+                    await sess2.execute(
+                        update(AgentRun)
+                        .where(AgentRun.run_id == run_id)
+                        .values(status="failed")
+                    )
+                    await sess2.execute(
+                        update(AgentRunTask)
+                        .where(AgentRunTask.run_id == run_id)
+                        .values(assigned_worker_type=None)
+                    )
+                    await sess2.commit()
+
+                records2 = await run_provenance.load_run_provenance_records(
+                    sess,
+                    run_id=run_id,
+                    organization_id=ORG_A,
+                    max_nodes=13,
+                    max_edges=11,
+                )
+                assert records2 is not None
+                doc2 = run_provenance.build_run_provenance(
+                    records2, max_nodes=13, max_edges=11
+                )
+                assert doc2["activity"][f"cerebro:run.{run_id}"]["cerebro:status"] == (
+                    "failed"
+                ), label
+                assert "agent" not in doc2, label
+                assert "wasAssociatedWith" not in doc2, label
+
+                # Caller's cached objects stayed attached, unclobbered, and editable.
+                assert cached_run2 in sess, label
+                assert cached_task2 in sess, label
+                assert cached_run2.status == "succeeded", label
+                assert cached_task2.assigned_worker_type == "synthesis_worker", label
+                cached_run2.status = "cancelled"
+                await sess.commit()
+
+            async with factory() as verify_db:
+                persisted_status = (
+                    await verify_db.execute(
+                        select(AgentRun.status).where(AgentRun.run_id == run_id)
+                    )
+                ).scalar_one()
+                assert persisted_status == "cancelled", label
+        finally:
+            await engine.dispose()
+
+
+async def test_run_provenance_postgres_service_preserves_caller_tx_and_route_uses_repeatable_read(
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from src.api.routes import runs as runs_route
+    from src.api.services import run_read_service
+    from src.api.services.run_read_service import RunReadService
+    from src.core.claims._provenance_loader import RunProvenanceRecords
+    from src.middleware.tenant_context import TenantContext
+
+    org_a_uuid = uuid.UUID(ORG_A)
+    stub_run = AgentRun(
+        run_id="pg-unit-run",
+        tenant_id=ORG_A,
+        organization_id=org_a_uuid,
+        workflow_definition_id="wf.pg",
+        workflow_definition_version="1.0",
+        routing_policy_id="rp.pg",
+        routing_policy_version="1.0",
+        idempotency_key="pg-unit-run",
+        requested_by="u",
+        status="succeeded",
+        created_at=T0,
+        updated_at=T0,
+    )
+
+    class _FakePgSession:
+        def __init__(self, *, in_tx: bool, bind_in_tx: bool = False) -> None:
+            self._in_tx = in_tx
+            self._bind_in_tx = bind_in_tx
+            self.events: list[tuple[Any, ...]] = []
+            self._bind = SimpleNamespace(
+                dialect=SimpleNamespace(name="postgresql"),
+                in_transaction=lambda: self._bind_in_tx,
+            )
+
+        def get_bind(self) -> Any:
+            return self._bind
+
+        def in_transaction(self) -> bool:
+            return self._in_tx
+
+        async def rollback(self) -> None:
+            self.events.append(("rollback",))
+            self._in_tx = False
+
+        async def connection(
+            self, *, execution_options: dict[str, Any] | None = None
+        ) -> Any:
+            iso = (execution_options or {}).get("isolation_level")
+            self.events.append(("connection", iso))
+            self._in_tx = True
+            return SimpleNamespace()
+
+        async def execute(self, stmt: Any, params: dict[str, Any] | None = None) -> Any:
+            sql = str(stmt)
+            if "set_config" in sql:
+                self.events.append(
+                    ("set_config", (params or {}).get("organization_id"))
+                )
+            self._in_tx = True
+            return SimpleNamespace()
+
+    async def _fake_load(
+        _session: Any, *, run_id: str, organization_id: Any
+    ) -> RunProvenanceRecords:
+        assert run_id == "pg-unit-run"
+        assert str(organization_id) == ORG_A
+        return RunProvenanceRecords(run=stub_run)
+
+    monkeypatch.setattr(run_read_service, "load_run_provenance_records", _fake_load)
+
+    # Case 1: Caller-owned active session transaction (e.g. flushed write) must NOT
+    # be rolled back or have its isolation level altered by RunReadService.provenance().
+    active_sess = _FakePgSession(in_tx=True)
+    doc = await RunReadService(active_sess, ORG_A).provenance("pg-unit-run")  # type: ignore[arg-type]
+    assert doc["activity"]["cerebro:run.pg-unit-run"]["cerebro:run_id"] == "pg-unit-run"
+    assert active_sess.in_transaction()
+    assert active_sess.events == [], (
+        f"RunReadService.provenance mutated caller active PG tx: {active_sess.events!r}"
+    )
+
+    # Case 2: Caller-owned outer connection transaction (session.in_transaction() False,
+    # bind.in_transaction() True) must NOT be rolled back or reset.
+    outer_conn_sess = _FakePgSession(in_tx=False, bind_in_tx=True)
+    doc2 = await RunReadService(outer_conn_sess, ORG_A).provenance("pg-unit-run")  # type: ignore[arg-type]
+    assert (
+        doc2["activity"]["cerebro:run.pg-unit-run"]["cerebro:run_id"] == "pg-unit-run"
+    )
+    assert outer_conn_sess.events == [], (
+        f"RunReadService.provenance mutated outer-conn PG tx: {outer_conn_sess.events!r}"
+    )
+
+    # Case 3: Clean direct session (not in_transaction) starts REPEATABLE READ + RLS.
+    clean_sess = _FakePgSession(in_tx=False)
+    doc3 = await RunReadService(clean_sess, ORG_A).provenance("pg-unit-run")  # type: ignore[arg-type]
+    assert (
+        doc3["activity"]["cerebro:run.pg-unit-run"]["cerebro:run_id"] == "pg-unit-run"
+    )
+    assert clean_sess.events == [
+        ("connection", "REPEATABLE READ"),
+        ("set_config", ORG_A),
+    ]
+
+    # Case 4: Route-owned provenance dependency resets the empty transaction opened by
+    # get_tenant_context into a REPEATABLE READ + RLS snapshot, and service.provenance()
+    # then preserves that transaction without rolling back again.
+    route_sess = _FakePgSession(in_tx=True)
+    route_dep = getattr(runs_route, "_provenance_service", None)
+    assert route_dep is not None, (
+        "runs.py must own REPEATABLE READ + RLS initialization in _provenance_service"
+    )
+    service = await route_dep(
+        tenant_context=TenantContext(user_id="u-1", organization_id=ORG_A),
+        session=route_sess,
+    )
+    assert route_sess.events == [
+        ("rollback",),
+        ("connection", "REPEATABLE READ"),
+        ("set_config", ORG_A),
+    ]
+    assert route_sess.in_transaction()
+    route_sess.events.clear()
+    doc4 = await service.provenance("pg-unit-run")
+    assert (
+        doc4["activity"]["cerebro:run.pg-unit-run"]["cerebro:run_id"] == "pg-unit-run"
+    )
+    assert route_sess.events == []

@@ -1456,26 +1456,34 @@ async def test_run_read_service_provenance_postgres_repeatable_read_order(
 ) -> None:
     from types import SimpleNamespace
 
+    from src.api.routes.runs import _provenance_service
     from src.api.services import run_read_service
     from src.api.services.run_read_service import RunReadService
+    from src.middleware.tenant_context import TenantContext
 
     events: list[str] = []
 
     class _FakePgSession:
+        def __init__(self, *, in_tx: bool) -> None:
+            self._in_tx = in_tx
+
         def get_bind(self) -> Any:
             return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
 
         def in_transaction(self) -> bool:
-            return True
+            return self._in_tx
 
         async def rollback(self) -> None:
             events.append("rollback")
+            self._in_tx = False
 
         async def connection(self, *, execution_options: dict[str, Any]) -> None:
             events.append(f"connection:{execution_options['isolation_level']}")
+            self._in_tx = True
 
         async def execute(self, stmt: Any, params: Any = None) -> None:
             events.append(f"execute:{params}")
+            self._in_tx = True
 
     async def _fake_load(
         session: Any, *, run_id: str, organization_id: Any
@@ -1484,8 +1492,14 @@ async def test_run_read_service_provenance_postgres_repeatable_read_order(
         return _make_fixture_records()
 
     monkeypatch.setattr(run_read_service, "load_run_provenance_records", _fake_load)
-    svc = RunReadService(_FakePgSession(), str(ORG_A))  # type: ignore[arg-type]
-    doc = await svc.provenance("run-1")
+
+    # Route-owned scope resets the empty get_tenant_context transaction into
+    # REPEATABLE READ + RLS, then service.provenance() preserves it.
+    route_svc = await _provenance_service(
+        tenant_context=TenantContext(user_id="u-1", organization_id=str(ORG_A)),
+        session=_FakePgSession(in_tx=True),  # type: ignore[arg-type]
+    )
+    doc = await route_svc.provenance("run-1")
     assert "prefix" in doc
     assert events == [
         "rollback",
@@ -1493,6 +1507,24 @@ async def test_run_read_service_provenance_postgres_repeatable_read_order(
         f"execute:{{'organization_id': '{ORG_A}'}}",
         "load",
     ]
+
+    # Direct service call with a clean session opens REPEATABLE READ + RLS.
+    events.clear()
+    clean_svc = RunReadService(_FakePgSession(in_tx=False), str(ORG_A))  # type: ignore[arg-type]
+    doc_clean = await clean_svc.provenance("run-1")
+    assert "prefix" in doc_clean
+    assert events == [
+        "connection:REPEATABLE READ",
+        f"execute:{{'organization_id': '{ORG_A}'}}",
+        "load",
+    ]
+
+    # Direct service call with a caller-owned active transaction preserves it.
+    events.clear()
+    active_svc = RunReadService(_FakePgSession(in_tx=True), str(ORG_A))  # type: ignore[arg-type]
+    doc_active = await active_svc.provenance("run-1")
+    assert "prefix" in doc_active
+    assert events == ["load"]
 
 
 def test_build_run_provenance_redacts_swift_temp_url_sig_direct_and_nested() -> None:
@@ -3589,3 +3621,159 @@ def test_build_run_provenance_namespaces_raw_and_redacted_agent_ids_with_full_di
         )
     assert exc_info.value.counts["agents"] == 7
     assert exc_info.value.total_nodes == 26
+
+
+def test_build_run_provenance_encodes_empty_and_nul_node_id_components_distinctly() -> (
+    None
+):
+    import re
+
+    from src.core.claims.run_provenance import _node_id
+
+    qname_re = re.compile(r"^cerebro:[a-z]+\.[A-Za-z0-9._-]+$")
+
+    single_ids = {
+        part: _node_id("claim", "report-1", part) for part in ("", "\x00", "_", "_00")
+    }
+    assert len(set(single_ids.values())) == 4, single_ids
+    for node_id in single_ids.values():
+        assert qname_re.match(node_id), f"Invalid qname: {node_id}"
+
+    pair_ids = {
+        pair: _node_id("claim", *pair)
+        for pair in (("", ""), ("", "\x00"), ("\x00", ""), ("\x00", "\x00"))
+    }
+    assert len(set(pair_ids.values())) == 4, pair_ids
+    for node_id in pair_ids.values():
+        assert qname_re.match(node_id), f"Invalid qname: {node_id}"
+
+    base = _make_fixture_records()
+    extra_claims = (
+        AgentClaimSupport(
+            claim_support_id="cs-empty",
+            run_id="run-1",
+            artifact_id="report-1",
+            claim_id="",
+            organization_id=ORG_A,
+            claim_text="Empty claim id text",
+            status="supported",
+            evidence_ids=["ev-1"],
+            absent_evidence_reason=None,
+            evaluator_id="eval.claim",
+            evaluator_version="1.0",
+            producer_kind="system",
+            explanation="ok",
+            evaluated_at=T0 + timedelta(minutes=3),
+            recorded_at=T0 + timedelta(minutes=3),
+        ),
+        AgentClaimSupport(
+            claim_support_id="cs-nul",
+            run_id="run-1",
+            artifact_id="report-1",
+            claim_id="\x00",
+            organization_id=ORG_A,
+            claim_text="NUL claim id text",
+            status="disputed",
+            evidence_ids=["ev-2"],
+            absent_evidence_reason=None,
+            evaluator_id="eval.claim",
+            evaluator_version="1.0",
+            producer_kind="system",
+            explanation="conflict",
+            evaluated_at=T0 + timedelta(minutes=3, seconds=1),
+            recorded_at=T0 + timedelta(minutes=3, seconds=1),
+        ),
+        AgentClaimSupport(
+            claim_support_id="cs-underscore",
+            run_id="run-1",
+            artifact_id="report-1",
+            claim_id="_",
+            organization_id=ORG_A,
+            claim_text="Underscore claim id text",
+            status="unsupported",
+            evidence_ids=[],
+            absent_evidence_reason="no_source_found",
+            evaluator_id="eval.claim",
+            evaluator_version="1.0",
+            producer_kind="system",
+            explanation="none",
+            evaluated_at=T0 + timedelta(minutes=3, seconds=2),
+            recorded_at=T0 + timedelta(minutes=3, seconds=2),
+        ),
+        AgentClaimSupport(
+            claim_support_id="cs-lit00",
+            run_id="run-1",
+            artifact_id="report-1",
+            claim_id="_00",
+            organization_id=ORG_A,
+            claim_text="Literal _00 claim id text",
+            status="partially_supported",
+            evidence_ids=["ev-1"],
+            absent_evidence_reason=None,
+            evaluator_id="eval.claim",
+            evaluator_version="1.0",
+            producer_kind="system",
+            explanation="partial",
+            evaluated_at=T0 + timedelta(minutes=3, seconds=3),
+            recorded_at=T0 + timedelta(minutes=3, seconds=3),
+        ),
+    )
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=base.evidence,
+        claim_supports=(*base.claim_supports, *extra_claims),
+    )
+    # Base has 14 nodes (2 claims) and 12 edges; adding 4 distinct claims adds
+    # 4 claim nodes, 4 hadMember edges, and 3 wasInfluencedBy edges -> 18 nodes, 19 edges.
+    doc = build_run_provenance(records, max_nodes=18, max_edges=19)
+    _assert_no_dangling_references(doc)
+
+    claim_entities = {
+        node_id: attrs
+        for node_id, attrs in doc["entity"].items()
+        if attrs["prov:type"] == {"$": "cerebro:Claim", "type": "xsd:QName"}
+    }
+    assert len(claim_entities) == 6
+    for node_id in claim_entities:
+        assert qname_re.match(node_id), f"Invalid claim qname: {node_id}"
+
+    empty_node = single_ids[""]
+    nul_node = single_ids["\x00"]
+    underscore_node = single_ids["_"]
+    lit00_node = single_ids["_00"]
+    assert empty_node != nul_node
+    assert {empty_node, nul_node, underscore_node, lit00_node} <= set(claim_entities)
+    assert claim_entities[empty_node]["cerebro:claim_id"] == ""
+    assert claim_entities[empty_node]["cerebro:support_status"] == "supported"
+    assert claim_entities[nul_node]["cerebro:claim_id"] == "\x00"
+    assert claim_entities[nul_node]["cerebro:support_status"] == "disputed"
+    assert claim_entities[underscore_node]["cerebro:claim_id"] == "_"
+    assert claim_entities[lit00_node]["cerebro:claim_id"] == "_00"
+
+    had_member_pairs = [
+        (rel["prov:collection"], rel["prov:entity"])
+        for rel in doc["hadMember"].values()
+    ]
+    assert len(had_member_pairs) == 6
+    assert len(set(had_member_pairs)) == 6
+    assert ("cerebro:report.report-1", empty_node) in had_member_pairs
+    assert ("cerebro:report.report-1", nul_node) in had_member_pairs
+
+    wib_pairs = {
+        (rel["prov:influencee"], rel["prov:influencer"])
+        for rel in doc["wasInfluencedBy"].values()
+    }
+    assert (empty_node, "cerebro:evidence.ev-1") in wib_pairs
+    assert (empty_node, "cerebro:evidence.ev-2") not in wib_pairs
+    assert (nul_node, "cerebro:evidence.ev-2") in wib_pairs
+    assert (nul_node, "cerebro:evidence.ev-1") not in wib_pairs
+
+    with pytest.raises(ProvenanceTooLargeError):
+        build_run_provenance(records, max_nodes=17, max_edges=19)
+    with pytest.raises(ProvenanceTooLargeError):
+        build_run_provenance(records, max_nodes=18, max_edges=18)

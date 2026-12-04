@@ -200,7 +200,7 @@ class _SecretMatcher:
 
 def _encode_id_part(part: str) -> str:
     if not part:
-        return "_00"
+        return "_"
     out: list[str] = []
     for byte in part.encode("utf-8"):
         if 65 <= byte <= 90 or 97 <= byte <= 122 or 48 <= byte <= 57 or byte == 45:
