@@ -3161,6 +3161,308 @@ def test_build_run_provenance_redacts_saml_oauth_oidc_cas_params_and_bare_jwts()
     assert ev_by_id["ev-benign-sso"]["cerebro:source_uri"] == benign_uri
 
 
+def test_build_run_provenance_redacts_oauth_device_pkce_and_verifier_params() -> None:
+    from urllib.parse import quote
+
+    base = _make_fixture_records()
+    nested_device = quote(
+        "https://idp.example.org/token?device_code=NESTED_DEV_24&grant_type=device",
+        safe="",
+    )
+    nested_user = quote(
+        "https://idp.example.org/device?user_code=NESTED_USR_25&step=1",
+        safe="",
+    )
+    nested_pkce = quote(
+        "https://idp.example.org/token?code_verifier=NESTED_CV_26&client_id=app1",
+        safe="",
+    )
+    nested_oauth1 = quote(
+        "https://oauth.example.org/cb?oauth_verifier=NESTED_OV_27&oauth_version=1.0",
+        safe="",
+    )
+    dbl_nested_device = quote(
+        quote("https://idp.example.org/token?device_code=DBL_DEV_28", safe=""),
+        safe="",
+    )
+    triple_nested_ov = "https://oauth.example.org/cb?oauth_verifier=TRIPLE_OV_29"
+    for _ in range(3):
+        triple_nested_ov = quote(triple_nested_ov, safe="")
+    quad_nonconv_cv = "https://idp.example.org/token?code_verifier=QUAD_CV_30"
+    for _ in range(4):
+        quad_nonconv_cv = quote(quad_nonconv_cv, safe="")
+
+    benign_oauth_uri = (
+        "https://idp.example.org/device"
+        "?code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        "&code_challenge_method=S256"
+        "&verification_uri=https://idp.example.org/activate"
+        "&country_code=US&status_code=200&error_code=none"
+        "&device_id=dev-42&device_type=terminal&device_code_expires_in=600"
+        "&user_id=u-9&user_code_format=8-char"
+        "&oauth_version=1.0&oauth_signature_method=HMAC-SHA1"
+        "&oauth_nonce=nonce-123&oauth_timestamp=1700000000"
+        "&oauth_callback=https://app.example.org/cb"
+        "&verifier=orcid&verifier_method=pkce"
+    )
+
+    cases = [
+        (
+            "ev-device-code",
+            "https://idp.example.org/token?device_code=OAUTH_DEVCODE_DIRECT_1&ref=1",
+        ),
+        (
+            "ev-user-code",
+            "https://idp.example.org/device?user_code=OAUTH_USERCODE_DIRECT_2&ref=2",
+        ),
+        (
+            "ev-code-verifier",
+            "https://idp.example.org/token?code_verifier=PKCE_VERIFIER_DIRECT_3&client_id=app1",
+        ),
+        (
+            "ev-oauth-verifier",
+            "https://oauth.example.org/access_token?oauth_verifier=OAUTH1_VERIFIER_DIRECT_4&oauth_version=1.0",
+        ),
+        (
+            "ev-norm-device",
+            "https://idp.example.org/token?DEVICE-CODE=NORM_DEV_5&deviceCode=NORM_DEV_6"
+            "&x_device_code=NORM_DEV_7&device+code=NORM_DEV_8&ref=5",
+        ),
+        (
+            "ev-norm-user",
+            "https://idp.example.org/device?USER-CODE=NORM_USR_9&user.code=NORM_USR_10"
+            "&oauth_user_code=NORM_USR_11&user%20code=NORM_USR_12&ref=6",
+        ),
+        (
+            "ev-norm-pkce",
+            "https://idp.example.org/token?CODE-VERIFIER=NORM_CV_13&codeVerifier=NORM_CV_14"
+            "&pkce_code_verifier=NORM_CV_15&ref=7",
+        ),
+        (
+            "ev-norm-oauth1",
+            "https://oauth.example.org/cb?OAUTH-VERIFIER=NORM_OV_16&oauthVerifier=NORM_OV_17"
+            "&x-oauth-verifier=NORM_OV_18&ref=8",
+        ),
+        (
+            "ev-enc-oauth-keys",
+            "https://idp.example.org/cb?device%5Fcode=ENCKEY_DEV_19"
+            "&user%2Dcode=ENCKEY_USR_20&code%5Fverifi%65r=ENCKEY_CV_21"
+            "&oauth%255Fverifier=ENCKEY_OV_22&ref=9",
+        ),
+        (
+            "ev-nested-unenc-user",
+            "https://proxy.example.org/r"
+            "?verification_uri_complete=https://idp.example.org/activate?user_code=NESTED_UNENC_USR_23&ref=10",
+        ),
+        (
+            "ev-nested-device",
+            f"https://proxy.example.org/r?ref=11&next={nested_device}",
+        ),
+        (
+            "ev-nested-user",
+            f"https://proxy.example.org/r?ref=12&next={nested_user}",
+        ),
+        (
+            "ev-nested-pkce",
+            f"https://proxy.example.org/r?ref=13&next={nested_pkce}",
+        ),
+        (
+            "ev-nested-oauth1",
+            f"https://proxy.example.org/r?ref=14&next={nested_oauth1}",
+        ),
+        (
+            "ev-dbl-nested-device",
+            f"https://proxy.example.org/r?ref=15&next={dbl_nested_device}",
+        ),
+        (
+            "ev-triple-nested-ov",
+            f"https://proxy.example.org/r?ref=16&next={triple_nested_ov}",
+        ),
+        (
+            "ev-quad-nonconv-cv",
+            f"https://proxy.example.org/r?next={quad_nonconv_cv}",
+        ),
+        (
+            "ev-semi-oauth",
+            "https://idp.example.org/cb?ref=20;device_code=SEMI_DEV_31;"
+            "user_code=SEMI_USR_32;code_verifier=SEMI_CV_33;oauth_verifier=SEMI_OV_34",
+        ),
+        (
+            "ev-frag-query-oauth",
+            "https://idp.example.org/#/cb?device_code=FRAGQ_DEV_35"
+            "&user_code=FRAGQ_USR_36&code_verifier=FRAGQ_CV_37"
+            "&oauth_verifier=FRAGQ_OV_38&page=1",
+        ),
+        (
+            "ev-frag-bare-oauth",
+            "https://idp.example.org/#device_code=FRAGB_DEV_39"
+            "&oauth_verifier=FRAGB_OV_40&tab=2",
+        ),
+        (
+            "ev-matrix-oauth",
+            "https://idp.example.org/oauth;device_code=MAT_DEV_41;user_code=MAT_USR_42;"
+            "code_verifier=MAT_CV_43;oauth_verifier=MAT_OV_44;v=3/cb",
+        ),
+        (
+            "ev-frag-matrix-oauth",
+            "https://idp.example.org/#/oauth;code_verifier=FRAGMAT_CV_45;v=4?page=2",
+        ),
+        (
+            "ev-enc-matrix-oauth",
+            "https://idp.example.org/oauth%3Bdevice_code%3DENCMAT_DEV_46/cb",
+        ),
+        (
+            "ev-path-oauth",
+            "https://idp.example.org/oauth/user_code=PATH_USR_47/activate",
+        ),
+        (
+            "ev-noeq-oauth",
+            "https://idp.example.org/p?oauth_verifier%3DNOEQ_OV_48",
+        ),
+        (
+            "ev-doi-oauth",
+            "doi:10.1000/paper?code_verifier=DOI_CV_49",
+        ),
+        ("ev-benign-oauth", benign_oauth_uri),
+    ]
+    extra_ev = [
+        AgentEvidence(
+            evidence_id=ev_id,
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri=uri,
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            parent_evidence_ids=[],
+            acquired_at=T0,
+        )
+        for ev_id, uri in cases
+    ]
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=(*base.evidence, *extra_ev),
+        claim_supports=base.claim_supports,
+    )
+    doc = build_run_provenance(records)
+    serialized = json.dumps(doc)
+
+    for forbidden in (
+        "OAUTH_DEVCODE_DIRECT_1",
+        "OAUTH_USERCODE_DIRECT_2",
+        "PKCE_VERIFIER_DIRECT_3",
+        "OAUTH1_VERIFIER_DIRECT_4",
+        "NORM_DEV_5",
+        "NORM_DEV_6",
+        "NORM_DEV_7",
+        "NORM_DEV_8",
+        "NORM_USR_9",
+        "NORM_USR_10",
+        "NORM_USR_11",
+        "NORM_USR_12",
+        "NORM_CV_13",
+        "NORM_CV_14",
+        "NORM_CV_15",
+        "NORM_OV_16",
+        "NORM_OV_17",
+        "NORM_OV_18",
+        "ENCKEY_DEV_19",
+        "ENCKEY_USR_20",
+        "ENCKEY_CV_21",
+        "ENCKEY_OV_22",
+        "NESTED_UNENC_USR_23",
+        "NESTED_DEV_24",
+        "NESTED_USR_25",
+        "NESTED_CV_26",
+        "NESTED_OV_27",
+        "DBL_DEV_28",
+        "TRIPLE_OV_29",
+        "QUAD_CV_30",
+        "SEMI_DEV_31",
+        "SEMI_USR_32",
+        "SEMI_CV_33",
+        "SEMI_OV_34",
+        "FRAGQ_DEV_35",
+        "FRAGQ_USR_36",
+        "FRAGQ_CV_37",
+        "FRAGQ_OV_38",
+        "FRAGB_DEV_39",
+        "FRAGB_OV_40",
+        "MAT_DEV_41",
+        "MAT_USR_42",
+        "MAT_CV_43",
+        "MAT_OV_44",
+        "FRAGMAT_CV_45",
+        "ENCMAT_DEV_46",
+        "PATH_USR_47",
+        "NOEQ_OV_48",
+        "DOI_CV_49",
+    ):
+        assert forbidden not in serialized, f"Leaked: {forbidden}"
+
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert ev_by_id["ev-device-code"]["cerebro:source_uri"] == (
+        "https://idp.example.org/token?device_code=[REDACTED]&ref=1"
+    )
+    assert ev_by_id["ev-user-code"]["cerebro:source_uri"] == (
+        "https://idp.example.org/device?user_code=[REDACTED]&ref=2"
+    )
+    assert ev_by_id["ev-code-verifier"]["cerebro:source_uri"] == (
+        "https://idp.example.org/token?code_verifier=[REDACTED]&client_id=app1"
+    )
+    assert ev_by_id["ev-oauth-verifier"]["cerebro:source_uri"] == (
+        "https://oauth.example.org/access_token?oauth_verifier=[REDACTED]&oauth_version=1.0"
+    )
+    assert ev_by_id["ev-nested-unenc-user"]["cerebro:source_uri"] == (
+        "https://proxy.example.org/r?verification_uri_complete=[REDACTED]&ref=10"
+    )
+    assert "ref=5" in ev_by_id["ev-norm-device"]["cerebro:source_uri"]
+    assert "ref=6" in ev_by_id["ev-norm-user"]["cerebro:source_uri"]
+    assert "ref=7" in ev_by_id["ev-norm-pkce"]["cerebro:source_uri"]
+    assert "ref=8" in ev_by_id["ev-norm-oauth1"]["cerebro:source_uri"]
+    assert "ref=9" in ev_by_id["ev-enc-oauth-keys"]["cerebro:source_uri"]
+    assert "ref=11" in ev_by_id["ev-nested-device"]["cerebro:source_uri"]
+    assert "ref=12" in ev_by_id["ev-nested-user"]["cerebro:source_uri"]
+    assert "ref=13" in ev_by_id["ev-nested-pkce"]["cerebro:source_uri"]
+    assert "ref=14" in ev_by_id["ev-nested-oauth1"]["cerebro:source_uri"]
+    assert "ref=15" in ev_by_id["ev-dbl-nested-device"]["cerebro:source_uri"]
+    assert "ref=16" in ev_by_id["ev-triple-nested-ov"]["cerebro:source_uri"]
+    assert "ref=20" in ev_by_id["ev-semi-oauth"]["cerebro:source_uri"]
+    assert "page=1" in ev_by_id["ev-frag-query-oauth"]["cerebro:source_uri"]
+    assert "tab=2" in ev_by_id["ev-frag-bare-oauth"]["cerebro:source_uri"]
+    assert "v=3/cb" in ev_by_id["ev-matrix-oauth"]["cerebro:source_uri"]
+    assert "v=4?page=2" in ev_by_id["ev-frag-matrix-oauth"]["cerebro:source_uri"]
+
+    for dropped in (
+        "ev-quad-nonconv-cv",
+        "ev-enc-matrix-oauth",
+        "ev-path-oauth",
+        "ev-noeq-oauth",
+        "ev-doi-oauth",
+    ):
+        assert "cerebro:source_uri" not in ev_by_id[dropped], (
+            f"Expected fail-closed omission for {dropped}"
+        )
+
+    assert ev_by_id["ev-benign-oauth"]["cerebro:source_uri"] == benign_oauth_uri
+
+
 def test_build_run_provenance_namespaces_raw_and_redacted_agent_ids_with_full_digest() -> (
     None
 ):

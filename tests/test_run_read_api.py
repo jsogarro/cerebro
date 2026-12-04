@@ -7591,6 +7591,173 @@ async def test_run_provenance_api_redacts_sso_saml_oauth_cas_params_and_bare_jwt
     assert ev_by_id["prov-sso-jwt-ev-benign"]["cerebro:source_uri"] == benign_uri
 
 
+async def test_run_provenance_api_redacts_oauth_device_pkce_and_verifier_params(
+    seeded,
+) -> None:
+    from urllib.parse import quote
+
+    client, factory = seeded
+    nested_oauth = quote(
+        "https://idp.example.org/token?device_code=API_DEV_NESTED_1"
+        "&user_code=API_USR_NESTED_1&code_verifier=API_CV_NESTED_1"
+        "&oauth_verifier=API_OV_NESTED_1",
+        safe="",
+    )
+    benign_oauth_uri = (
+        "https://idp.example.org/device"
+        "?code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        "&code_challenge_method=S256"
+        "&verification_uri=https://idp.example.org/activate"
+        "&country_code=US&device_id=dev-1&user_id=u-1"
+        "&oauth_version=1.0&oauth_nonce=n-1&verifier=orcid"
+    )
+
+    async with factory() as db:
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-oauth-uri",
+            external_uri=(
+                "https://idp.example.org/token"
+                "?device_code=API_DEV_DIRECT_1&user_code=API_USR_DIRECT_1"
+                "&code_verifier=API_CV_DIRECT_1&oauth_verifier=API_OV_DIRECT_1"
+                "&client_id=app1"
+            ),
+        )
+        org_id = uuid.UUID(ORG_A)
+        db.add_all(
+            [
+                AgentEvidence(
+                    evidence_id="prov-oauth-ev-norm",
+                    run_id="prov-oauth-uri",
+                    task_id="prov-oauth-uri-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri=(
+                        "https://idp.example.org/cb"
+                        "?DEVICE-CODE=API_DEV_NORM_2&userCode=API_USR_NORM_2"
+                        "&pkce_code_verifier=API_CV_NORM_2"
+                        "&x-oauth-verifier=API_OV_NORM_2&ref=2"
+                    ),
+                    snapshot_artifact_id="prov-oauth-uri-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:0-10",
+                    locator_scheme="bytes",
+                    locator_start=0,
+                    locator_end=10,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=20),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-oauth-ev-nested-mat-frag",
+                    run_id="prov-oauth-uri",
+                    task_id="prov-oauth-uri-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri=(
+                        f"https://proxy.example.org/oauth;device_code=API_MAT_DEV_3;v=2/r"
+                        f"?ref=3&next={nested_oauth}"
+                        f"&verification_uri_complete=https://idp.example.org/activate?user_code=API_UNENC_USR_3"
+                        f"#/cb?code_verifier=API_FRAG_CV_3&oauth_verifier=API_FRAG_OV_3&page=1"
+                    ),
+                    snapshot_artifact_id="prov-oauth-uri-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:11-20",
+                    locator_scheme="bytes",
+                    locator_start=11,
+                    locator_end=20,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=21),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-oauth-ev-fail-closed",
+                    run_id="prov-oauth-uri",
+                    task_id="prov-oauth-uri-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri="https://idp.example.org/oauth%3Bcode_verifier%3DAPI_ENCMAT_CV_4/cb",
+                    snapshot_artifact_id="prov-oauth-uri-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:21-30",
+                    locator_scheme="bytes",
+                    locator_start=21,
+                    locator_end=30,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=22),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-oauth-ev-benign",
+                    run_id="prov-oauth-uri",
+                    task_id="prov-oauth-uri-task",
+                    organization_id=org_id,
+                    source_type="web_page",
+                    source_uri=benign_oauth_uri,
+                    snapshot_artifact_id="prov-oauth-uri-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:31-40",
+                    locator_scheme="bytes",
+                    locator_start=31,
+                    locator_end=40,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=23),
+                ),
+            ]
+        )
+        await db.commit()
+
+    resp = await client.get(
+        "/api/v1/runs/prov-oauth-uri/provenance", headers=_as(ORG_A)
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.text
+    for forbidden in (
+        "API_DEV_DIRECT_1",
+        "API_USR_DIRECT_1",
+        "API_CV_DIRECT_1",
+        "API_OV_DIRECT_1",
+        "API_DEV_NORM_2",
+        "API_USR_NORM_2",
+        "API_CV_NORM_2",
+        "API_OV_NORM_2",
+        "API_DEV_NESTED_1",
+        "API_USR_NESTED_1",
+        "API_CV_NESTED_1",
+        "API_OV_NESTED_1",
+        "API_MAT_DEV_3",
+        "API_UNENC_USR_3",
+        "API_FRAG_CV_3",
+        "API_FRAG_OV_3",
+        "API_ENCMAT_CV_4",
+    ):
+        assert forbidden not in body, f"Leaked: {forbidden}"
+
+    doc = resp.json()
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert ev_by_id["prov-oauth-uri-ev-1"]["cerebro:source_uri"] == (
+        "https://idp.example.org/token"
+        "?device_code=[REDACTED]&user_code=[REDACTED]"
+        "&code_verifier=[REDACTED]&oauth_verifier=[REDACTED]"
+        "&client_id=app1"
+    )
+    assert "ref=2" in ev_by_id["prov-oauth-ev-norm"]["cerebro:source_uri"]
+    assert "v=2/r" in ev_by_id["prov-oauth-ev-nested-mat-frag"]["cerebro:source_uri"]
+    assert "page=1" in ev_by_id["prov-oauth-ev-nested-mat-frag"]["cerebro:source_uri"]
+    assert "cerebro:source_uri" not in ev_by_id["prov-oauth-ev-fail-closed"]
+    assert ev_by_id["prov-oauth-ev-benign"]["cerebro:source_uri"] == benign_oauth_uri
+
+
 async def test_run_provenance_api_colliding_redacted_worker_name_matches_sql_precount_and_relations(
     seeded, monkeypatch
 ) -> None:
