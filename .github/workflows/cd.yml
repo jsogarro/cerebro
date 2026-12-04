@@ -137,7 +137,7 @@ jobs:
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          credentials_json: ${{ secrets.GCP_FENCED_DEPLOY_SA_KEY }}
 
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v3
@@ -166,6 +166,9 @@ jobs:
     if: needs.determine-environment.outputs.environment == 'staging'
     runs-on: ubuntu-latest
     environment: staging
+    permissions:
+      contents: read
+      actions: read
     env:
       GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
       GKE_CLUSTER_NAME: ${{ secrets.GKE_CLUSTER_NAME }}
@@ -179,7 +182,7 @@ jobs:
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          credentials_json: ${{ secrets.GCP_FENCED_DEPLOY_SA_KEY }}
 
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v3
@@ -219,17 +222,61 @@ jobs:
           cd ..
           python scripts/verify_deployment_assets.py k8s
           kustomize build k8s/ > /tmp/rendered-k8s-staging.yaml
-          python3 -c '
+          IMAGE_DIGEST="$IMAGE_DIGEST" python3 - <<'PY'
+          import os
           import yaml
-          docs = [d for d in yaml.safe_load_all(open("/tmp/rendered-k8s-staging.yaml")) if d]
-          deps = [d for d in docs if d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "research-api"]
-          if len(deps) != 1 or deps[0].get("spec", {}).get("strategy", {}).get("type") != "Recreate":
+
+          digest = os.environ["IMAGE_DIGEST"]
+          with open("/tmp/rendered-k8s-staging.yaml", encoding="utf-8") as fh:
+              docs = [d for d in yaml.safe_load_all(fh) if d]
+
+          deps = [d for d in docs if d.get("kind") == "Deployment" and (d.get("metadata") or {}).get("name") == "research-api"]
+          if len(deps) != 1 or (deps[0].get("spec") or {}).get("strategy", {}).get("type") != "Recreate":
               raise SystemExit("Deployment/research-api must specify strategy.type=Recreate for non-overlapping cutover")
-          for c in deps[0].get("spec", {}).get("template", {}).get("spec", {}).get("containers", []):
-              for item in c.get("env", []):
-                  if item.get("name") == "SKIP_MIGRATIONS" and str(item.get("value", "")) == "1":
-                      raise SystemExit("Rendered Deployment/research-api must not set SKIP_MIGRATIONS=1")
-          '
+
+          api_containers = ((deps[0].get("spec") or {}).get("template") or {}).get("spec", {}).get("containers") or []
+          api_c = next((c for c in api_containers if c.get("name") == "api"), None)
+          if api_c is None:
+              raise SystemExit("Deployment/research-api missing api container")
+          api_env = {item.get("name"): str(item.get("value", "")) for item in (api_c.get("env") or [])}
+          if api_env.get("SKIP_MIGRATIONS") != "1":
+              raise SystemExit("Rendered Deployment/research-api must set SKIP_MIGRATIONS=1 (API runs as cerebro_app)")
+          if "MIGRATION_DATABASE_URL" in api_env or "ROLES_ADMIN_DATABASE_URL" in api_env:
+              raise SystemExit("Rendered Deployment/research-api must not hold migrator/admin database URLs")
+          api_secret_refs = {
+              src["secretRef"]["name"]
+              for src in (api_c.get("envFrom") or [])
+              if isinstance(src, dict) and "secretRef" in src
+          }
+          if "research-platform-migration-secrets" in api_secret_refs:
+              raise SystemExit("Rendered Deployment/research-api must not mount research-platform-migration-secrets")
+
+          jobs = [d for d in docs if d.get("kind") == "Job" and (d.get("metadata") or {}).get("name") == "research-db-migrate"]
+          if len(jobs) != 1:
+              raise SystemExit("Rendered manifest must include exactly one Job/research-db-migrate")
+          job_spec = jobs[0].get("spec") or {}
+          if job_spec.get("parallelism") != 1 or job_spec.get("completions") != 1 or job_spec.get("backoffLimit") != 0:
+              raise SystemExit("Job/research-db-migrate must set parallelism=1, completions=1, backoffLimit=0")
+          job_tpl = job_spec.get("template") or {}
+          job_labels = (job_tpl.get("metadata") or {}).get("labels") or {}
+          if job_labels.get("app") != "research-db-migrate":
+              raise SystemExit("Job/research-db-migrate pod template must set label app=research-db-migrate")
+          job_containers = (job_tpl.get("spec") or {}).get("containers") or []
+          if len(job_containers) != 1:
+              raise SystemExit("Job/research-db-migrate must define exactly one container")
+          mig_c = job_containers[0]
+          if not str(mig_c.get("image") or "").endswith(f"@{digest}"):
+              raise SystemExit("Job/research-db-migrate must be pinned to the exact built IMAGE_DIGEST")
+          if mig_c.get("command") != ["alembic"] or mig_c.get("args") != ["upgrade", "head"]:
+              raise SystemExit("Job/research-db-migrate must run alembic upgrade head")
+          mig_secret_refs = {
+              src["secretRef"]["name"]
+              for src in (mig_c.get("envFrom") or [])
+              if isinstance(src, dict) and "secretRef" in src
+          }
+          if "research-platform-migration-secrets" not in mig_secret_refs or "research-platform-secrets" in mig_secret_refs:
+              raise SystemExit("Job/research-db-migrate must mount only research-platform-migration-secrets")
+          PY
 
       - name: Fail-closed staging cutover and backend isolation gate
         env:
@@ -239,14 +286,24 @@ jobs:
           CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE: ${{ github.event.inputs.confirm_staging_isolation_or_shared_fence }}
           REQUIRE_STAGING_ISOLATION_CONFIRMATION: 'true'
           REQUIRE_SECRET_DIGEST_PROOF: '0'
+          LEGACY_GCP_SA_KEY_PRESENT: ${{ secrets.GCP_SA_KEY != '' }}
+          FENCED_DEPLOY_KEY_PRESENT: ${{ secrets.GCP_FENCED_DEPLOY_SA_KEY != '' }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import base64
-          import hashlib
+          import ipaddress
           import json
           import os
+          import posixpath
           import subprocess
+          import urllib.error
+          import urllib.parse
+          import urllib.request
           import yaml
 
           target_ns = os.environ["TARGET_NAMESPACE"]
@@ -266,6 +323,64 @@ jobs:
                   "an isolated DB/Redis/secret path or that every namespace sharing the backend (including production) "
                   "is drained and fenced. See docs/deployment-monitoring-guide.md."
               )
+          if os.environ.get("FENCED_DEPLOY_KEY_PRESENT") != "true":
+              raise SystemExit(
+                  "ERROR: GCP_FENCED_DEPLOY_SA_KEY must be configured for fenced N13+ deployments."
+              )
+          if os.environ.get("LEGACY_GCP_SA_KEY_PRESENT") != "false":
+              raise SystemExit(
+                  "ERROR: Legacy GCP_SA_KEY is still present (or unset flag invalid); revoke/delete legacy "
+                  "GCP_SA_KEY in GCP IAM and GitHub Secrets before cutover so legacy workflow runs outside "
+                  "cd-deployment-fence cannot mutate the cluster. See docs/deployment-monitoring-guide.md."
+              )
+
+          def verify_no_other_active_cd_runs() -> None:
+              gh_token = os.environ.get("GH_TOKEN", "")
+              gh_repo = os.environ.get("GITHUB_REPOSITORY", "")
+              gh_api = os.environ.get("GITHUB_API_URL", "").rstrip("/")
+              raw_run_id = os.environ.get("GITHUB_RUN_ID", "")
+              if not (gh_token and gh_repo and gh_api and raw_run_id.isdigit()):
+                  raise SystemExit(
+                      "ERROR: Missing GitHub Actions context (GH_TOKEN/GITHUB_REPOSITORY/GITHUB_API_URL/GITHUB_RUN_ID) "
+                      "required to verify zero other active cd.yml runs."
+                  )
+              current_run_id = int(raw_run_id)
+              for status_name in ("in_progress", "queued", "waiting", "requested", "pending"):
+                  url = f"{gh_api}/repos/{gh_repo}/actions/workflows/cd.yml/runs?status={status_name}&per_page=100"
+                  req = urllib.request.Request(
+                      url,
+                      headers={
+                          "Authorization": f"Bearer {gh_token}",
+                          "Accept": "application/vnd.github+json",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                      },
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=15) as resp:
+                          if resp.status != 200:
+                              raise SystemExit(f"ERROR: GitHub Actions runs API returned HTTP {resp.status}")
+                          payload = json.loads(resp.read().decode("utf-8"))
+                  except (urllib.error.URLError, json.JSONDecodeError, ValueError) as exc:
+                      raise SystemExit(
+                          f"ERROR: Failed querying active cd.yml workflow runs ({status_name}): {exc}"
+                      ) from exc
+                  runs = payload.get("workflow_runs")
+                  total_count = payload.get("total_count")
+                  if not isinstance(runs, list) or not isinstance(total_count, int):
+                      raise SystemExit("ERROR: Unexpected GitHub Actions workflow runs JSON shape")
+                  if total_count > len(runs):
+                      raise SystemExit(
+                          f"ERROR: Truncated active cd.yml workflow run list for status={status_name} "
+                          f"({len(runs)}/{total_count}); drain active runs before cutover"
+                      )
+                  others = [r.get("id") for r in runs if r.get("id") != current_run_id]
+                  if others:
+                      raise SystemExit(
+                          f"ERROR: Other cd.yml workflow runs are {status_name}: {others}. "
+                          "Drain/cancel legacy workflow runs before cutover."
+                      )
+
+          verify_no_other_active_cd_runs()
 
           def kubectl_json(*args: str) -> dict:
               proc = subprocess.run(
@@ -284,7 +399,14 @@ jobs:
                   raise SystemExit(f"ERROR: kubectl {' '.join(args)} returned unexpected JSON shape")
               return parsed
 
-          def find_fence_violations(ns: str, deps: list[dict], pods: list[dict], hpas: list[dict], *, check_skip_env: bool) -> list[str]:
+          def find_fence_violations(
+              ns: str,
+              deps: list[dict],
+              pods: list[dict],
+              hpas: list[dict],
+              jobs: list[dict],
+              mig_pods: list[dict],
+          ) -> list[str]:
               violations: list[str] = []
               for hpa in hpas:
                   meta = hpa.get("metadata") or {}
@@ -311,15 +433,6 @@ jobs:
                           violations.append(
                               f"Deployment/research-api in namespace {ns} has status.{field}={val!r} (must be 0)"
                           )
-                  if check_skip_env:
-                      containers = ((spec.get("template") or {}).get("spec") or {}).get("containers") or []
-                      for container in containers:
-                          for item in container.get("env") or []:
-                              if item.get("name") == "SKIP_MIGRATIONS" and str(item.get("value", "")) == "1":
-                                  violations.append(
-                                      f"Deployment/research-api in namespace {ns} still has SKIP_MIGRATIONS=1; "
-                                      "unset it before deploying so migrations are not skipped"
-                                  )
               live_pods = [
                   (p.get("metadata") or {}).get("name", "<unnamed>")
                   for p in pods
@@ -327,13 +440,33 @@ jobs:
               ]
               if live_pods:
                   violations.append(f"research-api pods still present in namespace {ns}: {live_pods}")
+              for job in jobs:
+                  meta = job.get("metadata") or {}
+                  if meta.get("namespace") != ns:
+                      continue
+                  labels = meta.get("labels") or {}
+                  if meta.get("name") == "research-db-migrate" or labels.get("app") == "research-db-migrate":
+                      active = (job.get("status") or {}).get("active")
+                      if active not in (None, 0):
+                          violations.append(
+                              f"Job/{meta.get('name')} in namespace {ns} still active (status.active={active!r})"
+                          )
+              live_mig_pods = [
+                  (p.get("metadata") or {}).get("name", "<unnamed>")
+                  for p in mig_pods
+                  if (p.get("metadata") or {}).get("namespace") == ns
+              ]
+              if live_mig_pods:
+                  violations.append(f"research-db-migrate pods still present in namespace {ns}: {live_mig_pods}")
               return violations
 
           target_hpas = kubectl_json("get", "hpa", "-n", target_ns)["items"]
           target_deps = kubectl_json("get", "deployments", "-n", target_ns)["items"]
           target_pods = kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-api")["items"]
+          target_jobs = kubectl_json("get", "jobs", "-n", target_ns)["items"]
+          target_mig_pods = kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-db-migrate")["items"]
           target_violations = find_fence_violations(
-              target_ns, target_deps, target_pods, target_hpas, check_skip_env=True
+              target_ns, target_deps, target_pods, target_hpas, target_jobs, target_mig_pods
           )
           if target_violations:
               raise SystemExit("ERROR: Target namespace not fenced:\n- " + "\n- ".join(target_violations))
@@ -348,8 +481,18 @@ jobs:
               ),
               None,
           )
-          if rendered_es is None:
-              raise SystemExit("ERROR: Rendered manifest missing ExternalSecret/research-platform-secrets")
+          rendered_mig_es = next(
+              (
+                  d for d in rendered_docs
+                  if d.get("kind") == "ExternalSecret"
+                  and (d.get("metadata") or {}).get("name") == "research-platform-migration-secrets"
+              ),
+              None,
+          )
+          if rendered_es is None or rendered_mig_es is None:
+              raise SystemExit(
+                  "ERROR: Rendered manifest missing ExternalSecret/research-platform-secrets or research-platform-migration-secrets"
+              )
 
           backend_keys = (
               "DATABASE_URL",
@@ -373,61 +516,162 @@ jobs:
               return out
 
           target_refs = es_refs(rendered_es)
-          if not all(k in target_refs for k in backend_keys):
-              raise SystemExit("ERROR: Rendered ExternalSecret/research-platform-secrets missing required backend/replay keys")
+          target_mig_refs = es_refs(rendered_mig_es)
+          if not all(k in target_refs for k in backend_keys) or "MIGRATION_DATABASE_URL" not in target_mig_refs:
+              raise SystemExit("ERROR: Rendered ExternalSecrets missing required backend/replay/migration keys")
+
+          def is_loopback_or_unspecified(host: str) -> bool:
+              h = host.strip().lower().rstrip(".")
+              if not h or h in ("localhost", "localhost.localdomain"):
+                  return True
+              try:
+                  ip = ipaddress.ip_address(h)
+                  return ip.is_loopback or ip.is_unspecified
+              except ValueError:
+                  return False
+
+          def parse_host_port(entry: str, default_port: int) -> tuple[str, str, int | None] | None:
+              item = entry.strip()
+              if not item:
+                  return None
+              if item.startswith("/"):
+                  return ("socket", posixpath.normpath(item), None)
+              if item.startswith("["):
+                  end = item.find("]")
+                  if end == -1:
+                      return None
+                  host = item[1:end]
+                  rest = item[end + 1 :]
+                  if not rest:
+                      port = default_port
+                  elif rest.startswith(":") and rest[1:].isdigit():
+                      port = int(rest[1:])
+                  else:
+                      return None
+              elif ":" in item:
+                  host, port_s = item.rsplit(":", 1)
+                  if not port_s.isdigit():
+                      return None
+                  port = int(port_s)
+              else:
+                  host, port = item, default_port
+              if not (1 <= port <= 65535):
+                  return None
+              norm_host = host.strip().lower().rstrip(".")
+              if is_loopback_or_unspecified(norm_host):
+                  return None
+              return ("tcp", norm_host, port)
+
+          def parse_pg_endpoints(raw_url: str) -> set[tuple[str, str, int | None]] | None:
+              text = raw_url.strip()
+              if not text:
+                  return None
+              parsed = urllib.parse.urlsplit(text)
+              scheme = parsed.scheme.lower()
+              if scheme not in ("postgres", "postgresql") and not scheme.startswith("postgresql+"):
+                  return None
+              qs = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+              dbname = parsed.path.lstrip("/") or qs.get("dbname", "")
+              if not dbname.strip():
+                  return None
+              endpoints: set[tuple[str, str, int | None]] = set()
+              host_port_part = parsed.netloc.rsplit("@", 1)[-1]
+              if host_port_part:
+                  for token in host_port_part.split(","):
+                      ep = parse_host_port(token, 5432)
+                      if ep is None:
+                          return None
+                      endpoints.add(ep)
+              q_ports = [p.strip() for p in qs.get("port", "").split(",") if p.strip()]
+              default_q_port = 5432
+              if q_ports:
+                  if not q_ports[0].isdigit() or not (1 <= int(q_ports[0]) <= 65535):
+                      return None
+                  default_q_port = int(q_ports[0])
+              for qk in ("host", "hostaddr"):
+                  raw_q = qs.get(qk, "")
+                  if raw_q:
+                      for idx, token in enumerate(raw_q.split(",")):
+                          token = token.strip()
+                          if not token:
+                              return None
+                          p_for_idx = int(q_ports[idx]) if idx < len(q_ports) and q_ports[idx].isdigit() else default_q_port
+                          if token.startswith("/"):
+                              endpoints.add(("socket", posixpath.normpath(token), None))
+                          else:
+                              ep = parse_host_port(f"{token}:{p_for_idx}", p_for_idx)
+                              if ep is None:
+                                  return None
+                              endpoints.add(ep)
+              return endpoints if endpoints else None
+
+          def parse_redis_endpoints(raw_url: str) -> set[tuple[str, str, int | None]] | None:
+              text = raw_url.strip()
+              if not text:
+                  return None
+              parsed = urllib.parse.urlsplit(text)
+              scheme = parsed.scheme.lower()
+              if scheme == "unix":
+                  if not parsed.path.strip():
+                      return None
+                  return {("socket", posixpath.normpath(parsed.path.strip()), None)}
+              if scheme not in ("redis", "rediss"):
+                  return None
+              host_port_part = parsed.netloc.rsplit("@", 1)[-1]
+              ep = parse_host_port(host_port_part, 6379)
+              return {ep} if ep is not None else None
+
+          def decode_secret_str(sec: dict | None, key: str) -> str | None:
+              if sec is None:
+                  return None
+              raw_b64 = (sec.get("data") or {}).get(key)
+              if not isinstance(raw_b64, str) or not raw_b64:
+                  return None
+              try:
+                  return base64.b64decode(raw_b64, validate=True).decode("utf-8")
+              except Exception:
+                  return None
+
+          def backend_identities(ns: str, *, require_migration_secret: bool) -> dict[str, set[tuple[str, str, int | None]]] | None:
+              secrets = kubectl_json("get", "secrets", "-n", ns)["items"]
+              app_sec = next((s for s in secrets if (s.get("metadata") or {}).get("name") == "research-platform-secrets"), None)
+              mig_sec = next((s for s in secrets if (s.get("metadata") or {}).get("name") == "research-platform-migration-secrets"), None)
+              db_url = decode_secret_str(app_sec, "DATABASE_URL")
+              redis_url = decode_secret_str(app_sec, "REDIS_URL")
+              if db_url is None or redis_url is None:
+                  return None
+              pg_eps = parse_pg_endpoints(db_url)
+              redis_eps = parse_redis_endpoints(redis_url)
+              if pg_eps is None or redis_eps is None:
+                  return None
+              mig_url = decode_secret_str(mig_sec, "MIGRATION_DATABASE_URL")
+              if mig_url is not None:
+                  mig_eps = parse_pg_endpoints(mig_url)
+                  if mig_eps is None:
+                      return None
+                  pg_eps = pg_eps | mig_eps
+              elif require_migration_secret:
+                  return None
+              return {"pg": pg_eps, "redis": redis_eps}
 
           all_deps = kubectl_json("get", "deployments", "-A")["items"]
           all_pods = kubectl_json("get", "pods", "-A", "-l", "app=research-api")["items"]
           all_hpas = kubectl_json("get", "hpa", "-A")["items"]
+          all_jobs = kubectl_json("get", "jobs", "-A")["items"]
+          all_mig_pods = kubectl_json("get", "pods", "-A", "-l", "app=research-db-migrate")["items"]
           all_es = kubectl_json("get", "externalsecrets", "-A")["items"]
 
           candidate_namespaces: set[str] = set()
-          for item in all_deps:
+          for item in (*all_deps, *all_pods, *all_hpas, *all_jobs, *all_mig_pods, *all_es):
               meta = item.get("metadata") or {}
-              if meta.get("name") == "research-api" and meta.get("namespace"):
-                  candidate_namespaces.add(meta["namespace"])
-          for item in all_pods:
-              ns = (item.get("metadata") or {}).get("namespace")
-              if ns:
-                  candidate_namespaces.add(ns)
-          for item in all_hpas:
-              meta = item.get("metadata") or {}
-              ref = (item.get("spec") or {}).get("scaleTargetRef") or {}
-              if meta.get("namespace") and (
-                  meta.get("name") == "research-api-hpa"
-                  or (ref.get("kind") == "Deployment" and ref.get("name") == "research-api")
-              ):
-                  candidate_namespaces.add(meta["namespace"])
-          for item in all_es:
-              meta = item.get("metadata") or {}
-              if meta.get("name") == "research-platform-secrets" and meta.get("namespace"):
-                  candidate_namespaces.add(meta["namespace"])
+              ns_name = meta.get("namespace")
+              if ns_name:
+                  candidate_namespaces.add(ns_name)
           candidate_namespaces.discard(target_ns)
-
-          def secret_digests(ns: str) -> dict[str, str] | None:
-              secrets = kubectl_json("get", "secrets", "-n", ns)["items"]
-              sec = next(
-                  (s for s in secrets if (s.get("metadata") or {}).get("name") == "research-platform-secrets"),
-                  None,
-              )
-              if sec is None:
-                  return None
-              data = sec.get("data") or {}
-              digests: dict[str, str] = {}
-              for key in ("DATABASE_URL", "REDIS_URL"):
-                  raw_b64 = data.get(key)
-                  if not isinstance(raw_b64, str) or not raw_b64:
-                      return None
-                  try:
-                      raw = base64.b64decode(raw_b64, validate=True)
-                  except Exception:
-                      return None
-                  digests[key] = hashlib.sha256(raw).hexdigest()
-              return digests
 
           for other_ns in sorted(candidate_namespaces):
               other_violations = find_fence_violations(
-                  other_ns, all_deps, all_pods, all_hpas, check_skip_env=False
+                  other_ns, all_deps, all_pods, all_hpas, all_jobs, all_mig_pods
               )
               if not other_violations:
                   continue
@@ -454,27 +698,42 @@ jobs:
                       f"ERROR: Namespace {other_ns} shares ExternalSecret store/path with {target_ns} "
                       f"for keys {shared_keys} and is not fenced: {other_violations}"
                   )
-              other_digests = secret_digests(other_ns)
-              if other_digests is None:
+              other_mig_es = next(
+                  (
+                      e for e in all_es
+                      if (e.get("metadata") or {}).get("namespace") == other_ns
+                      and (e.get("metadata") or {}).get("name") == "research-platform-migration-secrets"
+                  ),
+                  None,
+              )
+              if other_mig_es is not None:
+                  other_mig_refs = es_refs(other_mig_es)
+                  if other_mig_refs.get("MIGRATION_DATABASE_URL") == target_mig_refs.get("MIGRATION_DATABASE_URL"):
+                      raise SystemExit(
+                          f"ERROR: Namespace {other_ns} shares migration ExternalSecret path with {target_ns} "
+                          f"and is not fenced: {other_violations}"
+                      )
+              other_ids = backend_identities(other_ns, require_migration_secret=False)
+              if other_ids is None:
                   raise SystemExit(
-                      f"ERROR: Cannot prove DATABASE_URL/REDIS_URL isolation for active namespace {other_ns}: "
-                      f"Secret/research-platform-secrets unreadable or incomplete; fence {other_ns} first: {other_violations}"
+                      f"ERROR: Cannot verify credential-free DATABASE_URL/REDIS_URL resource identity for active "
+                      f"namespace {other_ns}; fence {other_ns} first: {other_violations}"
                   )
-              target_digests = secret_digests(target_ns)
-              if target_digests is None:
+              target_ids = backend_identities(target_ns, require_migration_secret=require_digest_proof)
+              if target_ids is None:
                   if require_digest_proof:
                       raise SystemExit(
-                          f"ERROR: Secret/research-platform-secrets in {target_ns} missing DATABASE_URL/REDIS_URL "
-                          f"for isolation proof against active namespace {other_ns}"
+                          f"ERROR: Cannot verify credential-free DATABASE_URL/MIGRATION_DATABASE_URL/REDIS_URL "
+                          f"resource identity in {target_ns} against active namespace {other_ns}; fence {other_ns} first"
                       )
                   continue
               shared_backends = [
-                  k for k in ("DATABASE_URL", "REDIS_URL") if target_digests[k] == other_digests[k]
+                  kind for kind in ("pg", "redis") if (target_ids[kind] & other_ids[kind])
               ]
               if shared_backends:
                   raise SystemExit(
-                      f"ERROR: Namespace {other_ns} shares materialized {shared_backends} backend with {target_ns} "
-                      f"and is not fenced: {other_violations}"
+                      f"ERROR: Namespace {other_ns} shares verified {shared_backends} backend endpoint with {target_ns} "
+                      f"(regardless of credentials) and is not fenced: {other_violations}"
                   )
           PY
 
@@ -485,6 +744,12 @@ jobs:
           CONFIRM_DRAINED_CUTOVER: ${{ github.event.inputs.confirm_drained_cutover }}
           CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE: ${{ github.event.inputs.confirm_staging_isolation_or_shared_fence }}
           REQUIRE_STAGING_ISOLATION_CONFIRMATION: 'true'
+          LEGACY_GCP_SA_KEY_PRESENT: ${{ secrets.GCP_SA_KEY != '' }}
+          FENCED_DEPLOY_KEY_PRESENT: ${{ secrets.GCP_FENCED_DEPLOY_SA_KEY != '' }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
           EXTERNAL_SECRET_SYNC_TIMEOUT_SECONDS: '120'
           EXTERNAL_SECRET_POLL_INTERVAL_SECONDS: '2'
         run: |
@@ -500,7 +765,8 @@ jobs:
 
           # 2. Record prior ExternalSecret refreshTime before applying and forcing a refresh.
           PRIOR_REFRESH_FILE="$(mktemp)"
-          trap 'rm -f "$PRIOR_REFRESH_FILE"' EXIT
+          APPLIED_GEN_FILE="$(mktemp)"
+          trap 'rm -f "$PRIOR_REFRESH_FILE" "$APPLIED_GEN_FILE"' EXIT
           kubectl get externalsecrets -n "$TARGET_NAMESPACE" -o json | python3 -c '
           import json, sys
           doc = json.load(sys.stdin)
@@ -513,23 +779,43 @@ jobs:
           json.dump(prior, sys.stdout)
           ' > "$PRIOR_REFRESH_FILE"
 
-          # 3. Apply ExternalSecrets, force an immediate sync, and verify a newer successful sync.
+          # 3. Apply all four ExternalSecrets, record applied generation, force sync, and verify acknowledged generation + newer sync.
           python3 -c '
           import sys, yaml
           docs = [d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if d and d.get("kind") == "ExternalSecret"]
           names = {(d.get("metadata") or {}).get("name") for d in docs}
-          expected = {"research-platform-secrets", "research-platform-jwt-keys", "research-platform-metrics-token"}
+          expected = {
+              "research-platform-secrets",
+              "research-platform-migration-secrets",
+              "research-platform-jwt-keys",
+              "research-platform-metrics-token",
+          }
           if not expected.issubset(names):
               raise SystemExit(f"ERROR: Rendered manifest missing ExternalSecrets: {sorted(expected - names)}")
           sys.stdout.write(yaml.safe_dump_all(docs))
           ' "$RENDERED_MANIFEST" | kubectl apply -f -
 
+          kubectl get externalsecrets -n "$TARGET_NAMESPACE" -o json | python3 -c '
+          import json, sys
+          doc = json.load(sys.stdin)
+          if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
+              raise SystemExit("ERROR: unexpected externalsecrets JSON shape after apply")
+          applied = {}
+          for item in doc["items"]:
+              meta = item.get("metadata") or {}
+              name = meta.get("name", "")
+              gen = meta.get("generation")
+              if name and isinstance(gen, int) and not isinstance(gen, bool) and gen >= 1:
+                  applied[name] = gen
+          json.dump(applied, sys.stdout)
+          ' > "$APPLIED_GEN_FILE"
+
           FORCE_SYNC_TOKEN="${FORCE_SYNC_TOKEN:-$(date -u +%Y-%m-%dT%H:%M:%SZ)-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}}"
-          for es in research-platform-secrets research-platform-jwt-keys research-platform-metrics-token; do
+          for es in research-platform-secrets research-platform-migration-secrets research-platform-jwt-keys research-platform-metrics-token; do
             kubectl annotate "externalsecret/${es}" -n "$TARGET_NAMESPACE" "force-sync=${FORCE_SYNC_TOKEN}" --overwrite
           done
 
-          FORCE_SYNC_TOKEN="$FORCE_SYNC_TOKEN" PRIOR_REFRESH_FILE="$PRIOR_REFRESH_FILE" python3 - <<'PY'
+          FORCE_SYNC_TOKEN="$FORCE_SYNC_TOKEN" PRIOR_REFRESH_FILE="$PRIOR_REFRESH_FILE" APPLIED_GEN_FILE="$APPLIED_GEN_FILE" python3 - <<'PY'
           import datetime
           import json
           import os
@@ -542,6 +828,8 @@ jobs:
           poll_s = float(os.environ.get("EXTERNAL_SECRET_POLL_INTERVAL_SECONDS", "2"))
           with open(os.environ["PRIOR_REFRESH_FILE"], encoding="utf-8") as fh:
               prior_map = json.load(fh)
+          with open(os.environ["APPLIED_GEN_FILE"], encoding="utf-8") as fh:
+              applied_gen_map = json.load(fh)
 
           def parse_ts(raw: str) -> datetime.datetime | None:
               if not isinstance(raw, str) or not raw.strip():
@@ -552,14 +840,23 @@ jobs:
                   return None
               return dt if dt.tzinfo is not None else None
 
+          def is_pos_int(val: object) -> bool:
+              return isinstance(val, int) and not isinstance(val, bool) and val >= 1
+
           required_es = (
               "research-platform-secrets",
+              "research-platform-migration-secrets",
               "research-platform-jwt-keys",
               "research-platform-metrics-token",
           )
           deadline = time.monotonic() + timeout_s
           for es in required_es:
               prior_dt = parse_ts(prior_map.get(es, ""))
+              applied_gen = applied_gen_map.get(es)
+              if not is_pos_int(applied_gen):
+                  raise SystemExit(
+                      f"ERROR: ExternalSecret/{es} in {ns} missing valid post-apply metadata.generation ({applied_gen!r})"
+                  )
               last_reason = "not checked"
               while True:
                   proc = subprocess.run(
@@ -585,13 +882,20 @@ jobs:
                       (c for c in (status.get("conditions") or []) if c.get("type") == "Ready"),
                       None,
                   )
+                  cond_obs_gen = ready_cond.get("observedGeneration") if isinstance(ready_cond, dict) else None
                   refresh_dt = parse_ts(status.get("refreshTime", ""))
                   if ann_token != token:
                       last_reason = f"force-sync annotation not observed ({ann_token!r} != {token!r})"
-                  elif obs_gen is not None and gen is not None and obs_gen != gen:
-                      last_reason = f"observedGeneration {obs_gen} != generation {gen}"
+                  elif not is_pos_int(gen) or gen < applied_gen:
+                      last_reason = f"invalid or regressed metadata.generation ({gen!r} < applied {applied_gen})"
                   elif ready_cond is None or ready_cond.get("status") != "True" or ready_cond.get("reason") != "SecretSynced":
                       last_reason = f"Ready condition not synced: {ready_cond!r}"
+                  elif obs_gen is None and cond_obs_gen is None:
+                      last_reason = f"missing observedGeneration acknowledgement for applied generation {gen}"
+                  elif obs_gen is not None and (not is_pos_int(obs_gen) or obs_gen != gen):
+                      last_reason = f"stale status.observedGeneration {obs_gen!r} != generation {gen}"
+                  elif cond_obs_gen is not None and (not is_pos_int(cond_obs_gen) or cond_obs_gen != gen):
+                      last_reason = f"stale Ready condition observedGeneration {cond_obs_gen!r} != generation {gen}"
                   elif refresh_dt is None:
                       last_reason = f"missing or invalid status.refreshTime ({status.get('refreshTime')!r})"
                   elif prior_dt is not None and refresh_dt <= prior_dt:
@@ -613,6 +917,7 @@ jobs:
                   "TOOL_BOUNDARY_REPLAY_HMAC_KEY",
                   "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS",
               ),
+              "research-platform-migration-secrets": ("MIGRATION_DATABASE_URL",),
               "research-platform-jwt-keys": ("jwt_private.pem", "jwt_public.pem"),
               "research-platform-metrics-token": ("token",),
           }
@@ -633,13 +938,17 @@ jobs:
                   raise SystemExit(f"ERROR: Secret/{sec_name} in {ns} missing reconciled keys: {missing}")
           PY
 
-          # 5. Recheck fence and shared-backend digest isolation IMMEDIATELY before workload apply.
+          # 5. Recheck fence, credential/run fence, and verified backend isolation IMMEDIATELY before workload apply.
           REQUIRE_SECRET_DIGEST_PROOF=1 python3 - <<'PY'
           import base64
-          import hashlib
+          import ipaddress
           import json
           import os
+          import posixpath
           import subprocess
+          import urllib.error
+          import urllib.parse
+          import urllib.request
           import yaml
 
           target_ns = os.environ["TARGET_NAMESPACE"]
@@ -651,6 +960,45 @@ jobs:
               "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE"
           ) != "true":
               raise SystemExit("ERROR: staging requires confirm_staging_isolation_or_shared_fence=true")
+          if os.environ.get("FENCED_DEPLOY_KEY_PRESENT") != "true":
+              raise SystemExit("ERROR: GCP_FENCED_DEPLOY_SA_KEY must be configured")
+          if os.environ.get("LEGACY_GCP_SA_KEY_PRESENT") != "false":
+              raise SystemExit("ERROR: Legacy GCP_SA_KEY must be revoked/deleted before apply")
+
+          def verify_no_other_active_cd_runs() -> None:
+              gh_token = os.environ.get("GH_TOKEN", "")
+              gh_repo = os.environ.get("GITHUB_REPOSITORY", "")
+              gh_api = os.environ.get("GITHUB_API_URL", "").rstrip("/")
+              raw_run_id = os.environ.get("GITHUB_RUN_ID", "")
+              if not (gh_token and gh_repo and gh_api and raw_run_id.isdigit()):
+                  raise SystemExit("ERROR: Missing GitHub Actions context for pre-apply run fence")
+              current_run_id = int(raw_run_id)
+              for status_name in ("in_progress", "queued", "waiting", "requested", "pending"):
+                  url = f"{gh_api}/repos/{gh_repo}/actions/workflows/cd.yml/runs?status={status_name}&per_page=100"
+                  req = urllib.request.Request(
+                      url,
+                      headers={
+                          "Authorization": f"Bearer {gh_token}",
+                          "Accept": "application/vnd.github+json",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                      },
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=15) as resp:
+                          if resp.status != 200:
+                              raise SystemExit(f"ERROR: GitHub Actions API returned HTTP {resp.status}")
+                          payload = json.loads(resp.read().decode("utf-8"))
+                  except (urllib.error.URLError, json.JSONDecodeError, ValueError) as exc:
+                      raise SystemExit(f"ERROR: Pre-apply active run check failed ({status_name}): {exc}") from exc
+                  runs = payload.get("workflow_runs")
+                  total_count = payload.get("total_count")
+                  if not isinstance(runs, list) or not isinstance(total_count, int) or total_count > len(runs):
+                      raise SystemExit("ERROR: Unexpected or truncated GitHub Actions workflow runs response")
+                  others = [r.get("id") for r in runs if r.get("id") != current_run_id]
+                  if others:
+                      raise SystemExit(f"ERROR: Other cd.yml workflow runs are {status_name}: {others}")
+
+          verify_no_other_active_cd_runs()
 
           def kubectl_json(*args: str) -> dict:
               proc = subprocess.run(
@@ -666,7 +1014,7 @@ jobs:
                   raise SystemExit(f"ERROR: kubectl {' '.join(args)} returned unexpected JSON shape")
               return parsed
 
-          def find_fence_violations(ns: str, deps: list[dict], pods: list[dict], hpas: list[dict], *, check_skip_env: bool) -> list[str]:
+          def find_fence_violations(ns: str, deps: list[dict], pods: list[dict], hpas: list[dict], jobs: list[dict], mig_pods: list[dict]) -> list[str]:
               violations: list[str] = []
               for hpa in hpas:
                   meta = hpa.get("metadata") or {}
@@ -689,14 +1037,21 @@ jobs:
                       val = status.get(field)
                       if val not in (None, 0):
                           violations.append(f"Deployment/research-api in {ns} has status.{field}={val!r}")
-                  if check_skip_env:
-                      for c in ((spec.get("template") or {}).get("spec") or {}).get("containers") or []:
-                          for item in c.get("env") or []:
-                              if item.get("name") == "SKIP_MIGRATIONS" and str(item.get("value", "")) == "1":
-                                  violations.append(f"Deployment/research-api in {ns} still has SKIP_MIGRATIONS=1")
               live_pods = [(p.get("metadata") or {}).get("name", "<unnamed>") for p in pods if (p.get("metadata") or {}).get("namespace") == ns]
               if live_pods:
                   violations.append(f"research-api pods still present in {ns}: {live_pods}")
+              for job in jobs:
+                  meta = job.get("metadata") or {}
+                  if meta.get("namespace") != ns:
+                      continue
+                  labels = meta.get("labels") or {}
+                  if meta.get("name") == "research-db-migrate" or labels.get("app") == "research-db-migrate":
+                      active = (job.get("status") or {}).get("active")
+                      if active not in (None, 0):
+                          violations.append(f"Job/{meta.get('name')} in {ns} still active (status.active={active!r})")
+              live_mig = [(p.get("metadata") or {}).get("name", "<unnamed>") for p in mig_pods if (p.get("metadata") or {}).get("namespace") == ns]
+              if live_mig:
+                  violations.append(f"research-db-migrate pods still present in {ns}: {live_mig}")
               return violations
 
           target_violations = find_fence_violations(
@@ -704,22 +1059,24 @@ jobs:
               kubectl_json("get", "deployments", "-n", target_ns)["items"],
               kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-api")["items"],
               kubectl_json("get", "hpa", "-n", target_ns)["items"],
-              check_skip_env=True,
+              kubectl_json("get", "jobs", "-n", target_ns)["items"],
+              kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-db-migrate")["items"],
           )
           if target_violations:
               raise SystemExit("ERROR: Pre-apply recheck failed:\n- " + "\n- ".join(target_violations))
 
           with open(manifest_path, encoding="utf-8") as fh:
-              rendered_es = next(
-                  (
-                      d for d in yaml.safe_load_all(fh)
-                      if d and d.get("kind") == "ExternalSecret"
-                      and (d.get("metadata") or {}).get("name") == "research-platform-secrets"
-                  ),
-                  None,
-              )
-          if rendered_es is None:
-              raise SystemExit("ERROR: Rendered manifest missing ExternalSecret/research-platform-secrets")
+              rendered_docs = [d for d in yaml.safe_load_all(fh) if d]
+          rendered_es = next(
+              (d for d in rendered_docs if d.get("kind") == "ExternalSecret" and (d.get("metadata") or {}).get("name") == "research-platform-secrets"),
+              None,
+          )
+          rendered_mig_es = next(
+              (d for d in rendered_docs if d.get("kind") == "ExternalSecret" and (d.get("metadata") or {}).get("name") == "research-platform-migration-secrets"),
+              None,
+          )
+          if rendered_es is None or rendered_mig_es is None:
+              raise SystemExit("ERROR: Rendered manifest missing required ExternalSecrets")
 
           backend_keys = (
               "DATABASE_URL",
@@ -738,49 +1095,147 @@ jobs:
                   if e.get("secretKey") and (e.get("remoteRef") or {}).get("key")
               }
 
-          def secret_digests(ns: str) -> dict[str, str] | None:
-              sec = next(
-                  (
-                      s for s in kubectl_json("get", "secrets", "-n", ns)["items"]
-                      if (s.get("metadata") or {}).get("name") == "research-platform-secrets"
-                  ),
-                  None,
-              )
+          def is_loopback_or_unspecified(host: str) -> bool:
+              h = host.strip().lower().rstrip(".")
+              if not h or h in ("localhost", "localhost.localdomain"):
+                  return True
+              try:
+                  ip = ipaddress.ip_address(h)
+                  return ip.is_loopback or ip.is_unspecified
+              except ValueError:
+                  return False
+
+          def parse_host_port(entry: str, default_port: int) -> tuple[str, str, int | None] | None:
+              item = entry.strip()
+              if not item:
+                  return None
+              if item.startswith("/"):
+                  return ("socket", posixpath.normpath(item), None)
+              if item.startswith("["):
+                  end = item.find("]")
+                  if end == -1:
+                      return None
+                  host, rest = item[1:end], item[end + 1 :]
+                  port = default_port if not rest else (int(rest[1:]) if rest.startswith(":") and rest[1:].isdigit() else -1)
+              elif ":" in item:
+                  host, port_s = item.rsplit(":", 1)
+                  port = int(port_s) if port_s.isdigit() else -1
+              else:
+                  host, port = item, default_port
+              if not (1 <= port <= 65535):
+                  return None
+              norm_host = host.strip().lower().rstrip(".")
+              if is_loopback_or_unspecified(norm_host):
+                  return None
+              return ("tcp", norm_host, port)
+
+          def parse_pg_endpoints(raw_url: str) -> set[tuple[str, str, int | None]] | None:
+              text = raw_url.strip()
+              if not text:
+                  return None
+              parsed = urllib.parse.urlsplit(text)
+              scheme = parsed.scheme.lower()
+              if scheme not in ("postgres", "postgresql") and not scheme.startswith("postgresql+"):
+                  return None
+              qs = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+              if not (parsed.path.lstrip("/") or qs.get("dbname", "")).strip():
+                  return None
+              endpoints: set[tuple[str, str, int | None]] = set()
+              hp = parsed.netloc.rsplit("@", 1)[-1]
+              if hp:
+                  for token in hp.split(","):
+                      ep = parse_host_port(token, 5432)
+                      if ep is None:
+                          return None
+                      endpoints.add(ep)
+              q_ports = [p.strip() for p in qs.get("port", "").split(",") if p.strip()]
+              default_q_port = int(q_ports[0]) if q_ports and q_ports[0].isdigit() and 1 <= int(q_ports[0]) <= 65535 else 5432
+              for qk in ("host", "hostaddr"):
+                  raw_q = qs.get(qk, "")
+                  if raw_q:
+                      for idx, token in enumerate(raw_q.split(",")):
+                          token = token.strip()
+                          if not token:
+                              return None
+                          p_idx = int(q_ports[idx]) if idx < len(q_ports) and q_ports[idx].isdigit() else default_q_port
+                          if token.startswith("/"):
+                              endpoints.add(("socket", posixpath.normpath(token), None))
+                          else:
+                              ep = parse_host_port(f"{token}:{p_idx}", p_idx)
+                              if ep is None:
+                                  return None
+                              endpoints.add(ep)
+              return endpoints if endpoints else None
+
+          def parse_redis_endpoints(raw_url: str) -> set[tuple[str, str, int | None]] | None:
+              text = raw_url.strip()
+              if not text:
+                  return None
+              parsed = urllib.parse.urlsplit(text)
+              scheme = parsed.scheme.lower()
+              if scheme == "unix":
+                  return {("socket", posixpath.normpath(parsed.path.strip()), None)} if parsed.path.strip() else None
+              if scheme not in ("redis", "rediss"):
+                  return None
+              ep = parse_host_port(parsed.netloc.rsplit("@", 1)[-1], 6379)
+              return {ep} if ep is not None else None
+
+          def decode_secret_str(sec: dict | None, key: str) -> str | None:
               if sec is None:
                   return None
-              data = sec.get("data") or {}
-              out: dict[str, str] = {}
-              for key in ("DATABASE_URL", "REDIS_URL"):
-                  raw_b64 = data.get(key)
-                  if not isinstance(raw_b64, str) or not raw_b64:
+              raw_b64 = (sec.get("data") or {}).get(key)
+              if not isinstance(raw_b64, str) or not raw_b64:
+                  return None
+              try:
+                  return base64.b64decode(raw_b64, validate=True).decode("utf-8")
+              except Exception:
+                  return None
+
+          def backend_identities(ns: str, *, require_migration_secret: bool) -> dict[str, set[tuple[str, str, int | None]]] | None:
+              secrets = kubectl_json("get", "secrets", "-n", ns)["items"]
+              app_sec = next((s for s in secrets if (s.get("metadata") or {}).get("name") == "research-platform-secrets"), None)
+              mig_sec = next((s for s in secrets if (s.get("metadata") or {}).get("name") == "research-platform-migration-secrets"), None)
+              db_url = decode_secret_str(app_sec, "DATABASE_URL")
+              redis_url = decode_secret_str(app_sec, "REDIS_URL")
+              if db_url is None or redis_url is None:
+                  return None
+              pg_eps = parse_pg_endpoints(db_url)
+              redis_eps = parse_redis_endpoints(redis_url)
+              if pg_eps is None or redis_eps is None:
+                  return None
+              mig_url = decode_secret_str(mig_sec, "MIGRATION_DATABASE_URL")
+              if mig_url is not None:
+                  mig_eps = parse_pg_endpoints(mig_url)
+                  if mig_eps is None:
                       return None
-                  out[key] = hashlib.sha256(base64.b64decode(raw_b64, validate=True)).hexdigest()
-              return out
+                  pg_eps = pg_eps | mig_eps
+              elif require_migration_secret:
+                  return None
+              return {"pg": pg_eps, "redis": redis_eps}
 
           target_refs = es_refs(rendered_es)
+          target_mig_refs = es_refs(rendered_mig_es)
           all_deps = kubectl_json("get", "deployments", "-A")["items"]
           all_pods = kubectl_json("get", "pods", "-A", "-l", "app=research-api")["items"]
           all_hpas = kubectl_json("get", "hpa", "-A")["items"]
+          all_jobs = kubectl_json("get", "jobs", "-A")["items"]
+          all_mig_pods = kubectl_json("get", "pods", "-A", "-l", "app=research-db-migrate")["items"]
           all_es = kubectl_json("get", "externalsecrets", "-A")["items"]
 
           other_namespaces = {
               (item.get("metadata") or {}).get("namespace")
-              for item in (*all_deps, *all_pods, *all_hpas, *all_es)
+              for item in (*all_deps, *all_pods, *all_hpas, *all_jobs, *all_mig_pods, *all_es)
               if (item.get("metadata") or {}).get("namespace")
           }
           other_namespaces.discard(target_ns)
 
-          target_digests = secret_digests(target_ns)
+          target_ids = backend_identities(target_ns, require_migration_secret=True)
           for other_ns in sorted(other_namespaces):
-              other_violations = find_fence_violations(other_ns, all_deps, all_pods, all_hpas, check_skip_env=False)
+              other_violations = find_fence_violations(other_ns, all_deps, all_pods, all_hpas, all_jobs, all_mig_pods)
               if not other_violations:
                   continue
               other_es = next(
-                  (
-                      e for e in all_es
-                      if (e.get("metadata") or {}).get("namespace") == other_ns
-                      and (e.get("metadata") or {}).get("name") == "research-platform-secrets"
-                  ),
+                  (e for e in all_es if (e.get("metadata") or {}).get("namespace") == other_ns and (e.get("metadata") or {}).get("name") == "research-platform-secrets"),
                   None,
               )
               if other_es is None:
@@ -789,39 +1244,121 @@ jobs:
               shared_keys = [k for k in backend_keys if k not in other_refs or other_refs[k] == target_refs.get(k)]
               if shared_keys:
                   raise SystemExit(f"ERROR: Active namespace {other_ns} shares secret path {shared_keys} with {target_ns}")
-              other_digests = secret_digests(other_ns)
-              if target_digests is None or other_digests is None:
-                  raise SystemExit(f"ERROR: Missing DATABASE_URL/REDIS_URL secret digest proof between {target_ns} and {other_ns}")
-              shared_backends = [k for k in ("DATABASE_URL", "REDIS_URL") if target_digests[k] == other_digests[k]]
+              other_mig_es = next(
+                  (e for e in all_es if (e.get("metadata") or {}).get("namespace") == other_ns and (e.get("metadata") or {}).get("name") == "research-platform-migration-secrets"),
+                  None,
+              )
+              if other_mig_es is not None and es_refs(other_mig_es).get("MIGRATION_DATABASE_URL") == target_mig_refs.get("MIGRATION_DATABASE_URL"):
+                  raise SystemExit(f"ERROR: Active namespace {other_ns} shares migration secret path with {target_ns}")
+              other_ids = backend_identities(other_ns, require_migration_secret=False)
+              if target_ids is None or other_ids is None:
+                  raise SystemExit(f"ERROR: Cannot verify credential-free backend resource identity between {target_ns} and {other_ns}")
+              shared_backends = [kind for kind in ("pg", "redis") if (target_ids[kind] & other_ids[kind])]
               if shared_backends:
-                  raise SystemExit(f"ERROR: Active namespace {other_ns} shares {shared_backends} with {target_ns}")
+                  raise SystemExit(f"ERROR: Active namespace {other_ns} shares verified {shared_backends} endpoint with {target_ns}")
           PY
 
-          kubectl apply -f "$RENDERED_MANIFEST"
+          # 6. Apply ServiceAccount and NetworkPolicy prerequisites, then run single fenced migration Job as cerebro_migrator.
+          python3 -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if d and d.get("kind") in ("ServiceAccount", "Role", "RoleBinding", "NetworkPolicy")]
+          if docs:
+              sys.stdout.write(yaml.safe_dump_all(docs))
+          ' "$RENDERED_MANIFEST" | kubectl apply -f -
+
+          kubectl delete job/research-db-migrate -n "$TARGET_NAMESPACE" --ignore-not-found
+          python3 -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if d and d.get("kind") == "Job" and (d.get("metadata") or {}).get("name") == "research-db-migrate"]
+          if len(docs) != 1:
+              raise SystemExit("ERROR: Rendered manifest must contain exactly one Job/research-db-migrate")
+          sys.stdout.write(yaml.safe_dump_all(docs))
+          ' "$RENDERED_MANIFEST" | kubectl apply -f -
+
+          kubectl wait --for=condition=complete job/research-db-migrate -n "$TARGET_NAMESPACE" --timeout=5m
+          kubectl get job/research-db-migrate -n "$TARGET_NAMESPACE" -o json | python3 -c '
+          import json, sys
+          job = json.load(sys.stdin)
+          status = job.get("status") or {}
+          if status.get("succeeded") != 1 or status.get("active") not in (None, 0) or status.get("failed") not in (None, 0):
+              raise SystemExit(f"ERROR: Job/research-db-migrate did not complete cleanly: {status!r}")
+          '
+
+          # 7. Apply remaining non-Job manifests (including Deployment/research-api with SKIP_MIGRATIONS=1) after migration succeeds.
+          python3 -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if d and d.get("kind") != "Job"]
+          sys.stdout.write(yaml.safe_dump_all(docs))
+          ' "$RENDERED_MANIFEST" | kubectl apply -f -
           kubectl rollout status deployment/research-api -n "$TARGET_NAMESPACE" --timeout=5m
 
       - name: Run smoke tests
         run: |
           set -euo pipefail
-          STAGING_URL=$(kubectl get ingress research-platform-ingress -n staging -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
-          if [[ -z "$STAGING_URL" ]]; then
-            echo "ERROR: ingress/research-platform-ingress in staging has no LoadBalancer IP." >&2
-            exit 1
+          INGRESS_JSON="$(kubectl get ingress research-platform-ingress -n staging -o json)"
+          INGRESS_PAIR="$(INGRESS_JSON="$INGRESS_JSON" python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          doc = json.loads(os.environ["INGRESS_JSON"])
+          rules = (doc.get("spec") or {}).get("rules") or []
+          host = (rules[0].get("host") if rules and isinstance(rules[0], dict) else "") or ""
+          ing = ((doc.get("status") or {}).get("loadBalancer") or {}).get("ingress") or []
+          ip = (ing[0].get("ip") if ing and isinstance(ing[0], dict) else "") or ""
+          if not host or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+              raise SystemExit(f"ERROR: ingress/research-platform-ingress in staging missing valid spec.rules[0].host: {host!r}")
+          if not ip or not re.fullmatch(r"[0-9A-Fa-f:.]+", ip):
+              raise SystemExit(f"ERROR: ingress/research-platform-ingress in staging missing valid LoadBalancer IP: {ip!r}")
+          print(host, ip)
+          PY
+          )"
+          read -r INGRESS_HOST INGRESS_IP <<< "$INGRESS_PAIR"
+          HEALTHCHECK_PORT="${HEALTHCHECK_PORT:-443}"
+          HEALTHCHECK_MAX_ATTEMPTS="${HEALTHCHECK_MAX_ATTEMPTS:-30}"
+          HEALTHCHECK_SLEEP_SECONDS="${HEALTHCHECK_SLEEP_SECONDS:-10}"
+          BASE_URL="https://${INGRESS_HOST}"
+          if [[ "$HEALTHCHECK_PORT" != "443" ]]; then
+            BASE_URL="https://${INGRESS_HOST}:${HEALTHCHECK_PORT}"
           fi
 
-          # Wait for service to be ready
-          for _ in {1..30}; do
-            if curl -f "http://${STAGING_URL}/health"; then
+          check_exact_200() {
+            local path="$1"
+            local -a curl_args=(
+              --silent --show-error --max-time 10
+              --resolve "${INGRESS_HOST}:${HEALTHCHECK_PORT}:${INGRESS_IP}"
+              --output /dev/null --write-out '%{http_code}'
+            )
+            if [[ -n "${CURL_CA_BUNDLE:-}" ]]; then
+              curl_args+=(--cacert "$CURL_CA_BUNDLE")
+            fi
+            local code
+            code="$(curl "${curl_args[@]}" "${BASE_URL}${path}")" || return 1
+            if [[ "$code" != "200" ]]; then
+              echo "ERROR: ${BASE_URL}${path} returned HTTP ${code} (expected exact 200, no redirects)" >&2
+              return 1
+            fi
+          }
+
+          ready=0
+          for ((attempt = 1; attempt <= HEALTHCHECK_MAX_ATTEMPTS; attempt++)); do
+            if check_exact_200 "/health"; then
+              ready=1
               echo "Service is ready"
               break
             fi
-            echo "Waiting for service..."
-            sleep 10
+            if (( attempt < HEALTHCHECK_MAX_ATTEMPTS )); then
+              echo "Waiting for service..."
+              sleep "$HEALTHCHECK_SLEEP_SECONDS"
+            fi
           done
+          if [[ "$ready" != "1" ]]; then
+            echo "ERROR: staging /health never returned exact HTTP 200" >&2
+            exit 1
+          fi
 
-          # Run smoke tests against staging
-          curl -f "http://${STAGING_URL}/health"
-          curl -f "http://${STAGING_URL}/ready"
+          check_exact_200 "/health"
+          check_exact_200 "/ready"
 
       - name: Notify deployment success
         if: success()
@@ -849,6 +1386,7 @@ jobs:
     environment: production
     permissions:
       contents: read
+      actions: read
     env:
       GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
       GKE_CLUSTER_NAME: ${{ secrets.GKE_CLUSTER_NAME }}
@@ -865,7 +1403,7 @@ jobs:
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          credentials_json: ${{ secrets.GCP_FENCED_DEPLOY_SA_KEY }}
 
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v3
@@ -903,18 +1441,62 @@ jobs:
           # The edited overlay must carry a real digest, not the placeholder.
           python ../scripts/verify_deployment_assets.py .
           kustomize build . > /tmp/rendered-k8s-production.yaml
-          # Enforce non-overlapping Recreate strategy and prohibit SKIP_MIGRATIONS=1 in rendered API Deployment.
-          python3 -c '
+          # Enforce Recreate + SKIP_MIGRATIONS=1 on Deployment/research-api and single fenced Job/research-db-migrate.
+          IMAGE_DIGEST="$IMAGE_DIGEST" python3 - <<'PY'
+          import os
           import yaml
-          docs = [d for d in yaml.safe_load_all(open("/tmp/rendered-k8s-production.yaml")) if d]
-          deps = [d for d in docs if d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "research-api"]
-          if len(deps) != 1 or deps[0].get("spec", {}).get("strategy", {}).get("type") != "Recreate":
+
+          digest = os.environ["IMAGE_DIGEST"]
+          with open("/tmp/rendered-k8s-production.yaml", encoding="utf-8") as fh:
+              docs = [d for d in yaml.safe_load_all(fh) if d]
+
+          deps = [d for d in docs if d.get("kind") == "Deployment" and (d.get("metadata") or {}).get("name") == "research-api"]
+          if len(deps) != 1 or (deps[0].get("spec") or {}).get("strategy", {}).get("type") != "Recreate":
               raise SystemExit("Deployment/research-api must specify strategy.type=Recreate for non-overlapping cutover")
-          for c in deps[0].get("spec", {}).get("template", {}).get("spec", {}).get("containers", []):
-              for item in c.get("env", []):
-                  if item.get("name") == "SKIP_MIGRATIONS" and str(item.get("value", "")) == "1":
-                      raise SystemExit("Rendered Deployment/research-api must not set SKIP_MIGRATIONS=1")
-          '
+
+          api_containers = ((deps[0].get("spec") or {}).get("template") or {}).get("spec", {}).get("containers") or []
+          api_c = next((c for c in api_containers if c.get("name") == "api"), None)
+          if api_c is None:
+              raise SystemExit("Deployment/research-api missing api container")
+          api_env = {item.get("name"): str(item.get("value", "")) for item in (api_c.get("env") or [])}
+          if api_env.get("SKIP_MIGRATIONS") != "1":
+              raise SystemExit("Rendered Deployment/research-api must set SKIP_MIGRATIONS=1 (API runs as cerebro_app)")
+          if "MIGRATION_DATABASE_URL" in api_env or "ROLES_ADMIN_DATABASE_URL" in api_env:
+              raise SystemExit("Rendered Deployment/research-api must not hold migrator/admin database URLs")
+          api_secret_refs = {
+              src["secretRef"]["name"]
+              for src in (api_c.get("envFrom") or [])
+              if isinstance(src, dict) and "secretRef" in src
+          }
+          if "research-platform-migration-secrets" in api_secret_refs:
+              raise SystemExit("Rendered Deployment/research-api must not mount research-platform-migration-secrets")
+
+          jobs = [d for d in docs if d.get("kind") == "Job" and (d.get("metadata") or {}).get("name") == "research-db-migrate"]
+          if len(jobs) != 1:
+              raise SystemExit("Rendered manifest must include exactly one Job/research-db-migrate")
+          job_spec = jobs[0].get("spec") or {}
+          if job_spec.get("parallelism") != 1 or job_spec.get("completions") != 1 or job_spec.get("backoffLimit") != 0:
+              raise SystemExit("Job/research-db-migrate must set parallelism=1, completions=1, backoffLimit=0")
+          job_tpl = job_spec.get("template") or {}
+          job_labels = (job_tpl.get("metadata") or {}).get("labels") or {}
+          if job_labels.get("app") != "research-db-migrate":
+              raise SystemExit("Job/research-db-migrate pod template must set label app=research-db-migrate")
+          job_containers = (job_tpl.get("spec") or {}).get("containers") or []
+          if len(job_containers) != 1:
+              raise SystemExit("Job/research-db-migrate must define exactly one container")
+          mig_c = job_containers[0]
+          if not str(mig_c.get("image") or "").endswith(f"@{digest}"):
+              raise SystemExit("Job/research-db-migrate must be pinned to the exact built IMAGE_DIGEST")
+          if mig_c.get("command") != ["alembic"] or mig_c.get("args") != ["upgrade", "head"]:
+              raise SystemExit("Job/research-db-migrate must run alembic upgrade head")
+          mig_secret_refs = {
+              src["secretRef"]["name"]
+              for src in (mig_c.get("envFrom") or [])
+              if isinstance(src, dict) and "secretRef" in src
+          }
+          if "research-platform-migration-secrets" not in mig_secret_refs or "research-platform-secrets" in mig_secret_refs:
+              raise SystemExit("Job/research-db-migrate must mount only research-platform-migration-secrets")
+          PY
 
       - name: Fail-closed cutover gate (non-overlap and drained/fenced attempts)
         env:
@@ -923,16 +1505,26 @@ jobs:
           CONFIRM_DRAINED_CUTOVER: ${{ github.event.inputs.confirm_drained_cutover }}
           REQUIRE_STAGING_ISOLATION_CONFIRMATION: 'false'
           REQUIRE_SECRET_DIGEST_PROOF: '0'
+          LEGACY_GCP_SA_KEY_PRESENT: ${{ secrets.GCP_SA_KEY != '' }}
+          FENCED_DEPLOY_KEY_PRESENT: ${{ secrets.GCP_FENCED_DEPLOY_SA_KEY != '' }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           # Every production v* tag (including same-generation releases) must pass this
           # fail-closed gate until automated generation/attempt-fence detection exists.
           python3 - <<'PY'
           import base64
-          import hashlib
+          import ipaddress
           import json
           import os
+          import posixpath
           import subprocess
+          import urllib.error
+          import urllib.parse
+          import urllib.request
           import yaml
 
           target_ns = os.environ["TARGET_NAMESPACE"]
@@ -946,6 +1538,64 @@ jobs:
                   "(applies to all production v* tags including same-generation releases). "
                   "See docs/deployment-monitoring-guide.md."
               )
+          if os.environ.get("FENCED_DEPLOY_KEY_PRESENT") != "true":
+              raise SystemExit(
+                  "ERROR: GCP_FENCED_DEPLOY_SA_KEY must be configured for fenced N13+ deployments."
+              )
+          if os.environ.get("LEGACY_GCP_SA_KEY_PRESENT") != "false":
+              raise SystemExit(
+                  "ERROR: Legacy GCP_SA_KEY is still present (or unset flag invalid); revoke/delete legacy "
+                  "GCP_SA_KEY in GCP IAM and GitHub Secrets before cutover so legacy workflow runs outside "
+                  "cd-deployment-fence cannot mutate the cluster. See docs/deployment-monitoring-guide.md."
+              )
+
+          def verify_no_other_active_cd_runs() -> None:
+              gh_token = os.environ.get("GH_TOKEN", "")
+              gh_repo = os.environ.get("GITHUB_REPOSITORY", "")
+              gh_api = os.environ.get("GITHUB_API_URL", "").rstrip("/")
+              raw_run_id = os.environ.get("GITHUB_RUN_ID", "")
+              if not (gh_token and gh_repo and gh_api and raw_run_id.isdigit()):
+                  raise SystemExit(
+                      "ERROR: Missing GitHub Actions context (GH_TOKEN/GITHUB_REPOSITORY/GITHUB_API_URL/GITHUB_RUN_ID) "
+                      "required to verify zero other active cd.yml runs."
+                  )
+              current_run_id = int(raw_run_id)
+              for status_name in ("in_progress", "queued", "waiting", "requested", "pending"):
+                  url = f"{gh_api}/repos/{gh_repo}/actions/workflows/cd.yml/runs?status={status_name}&per_page=100"
+                  req = urllib.request.Request(
+                      url,
+                      headers={
+                          "Authorization": f"Bearer {gh_token}",
+                          "Accept": "application/vnd.github+json",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                      },
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=15) as resp:
+                          if resp.status != 200:
+                              raise SystemExit(f"ERROR: GitHub Actions runs API returned HTTP {resp.status}")
+                          payload = json.loads(resp.read().decode("utf-8"))
+                  except (urllib.error.URLError, json.JSONDecodeError, ValueError) as exc:
+                      raise SystemExit(
+                          f"ERROR: Failed querying active cd.yml workflow runs ({status_name}): {exc}"
+                      ) from exc
+                  runs = payload.get("workflow_runs")
+                  total_count = payload.get("total_count")
+                  if not isinstance(runs, list) or not isinstance(total_count, int):
+                      raise SystemExit("ERROR: Unexpected GitHub Actions workflow runs JSON shape")
+                  if total_count > len(runs):
+                      raise SystemExit(
+                          f"ERROR: Truncated active cd.yml workflow run list for status={status_name} "
+                          f"({len(runs)}/{total_count}); drain active runs before cutover"
+                      )
+                  others = [r.get("id") for r in runs if r.get("id") != current_run_id]
+                  if others:
+                      raise SystemExit(
+                          f"ERROR: Other cd.yml workflow runs are {status_name}: {others}. "
+                          "Drain/cancel legacy workflow runs before cutover."
+                      )
+
+          verify_no_other_active_cd_runs()
 
           def kubectl_json(*args: str) -> dict:
               proc = subprocess.run(
@@ -964,7 +1614,7 @@ jobs:
                   raise SystemExit(f"ERROR: kubectl {' '.join(args)} returned unexpected JSON shape")
               return parsed
 
-          def find_fence_violations(ns: str, deps: list[dict], pods: list[dict], hpas: list[dict], *, check_skip_env: bool) -> list[str]:
+          def find_fence_violations(ns: str, deps: list[dict], pods: list[dict], hpas: list[dict], jobs: list[dict], mig_pods: list[dict]) -> list[str]:
               violations: list[str] = []
               for hpa in hpas:
                   meta = hpa.get("metadata") or {}
@@ -991,15 +1641,6 @@ jobs:
                           violations.append(
                               f"Deployment/research-api in namespace {ns} has status.{field}={val!r} (must be 0)"
                           )
-                  if check_skip_env:
-                      containers = ((spec.get("template") or {}).get("spec") or {}).get("containers") or []
-                      for container in containers:
-                          for item in container.get("env") or []:
-                              if item.get("name") == "SKIP_MIGRATIONS" and str(item.get("value", "")) == "1":
-                                  violations.append(
-                                      f"Deployment/research-api in namespace {ns} still has SKIP_MIGRATIONS=1; "
-                                      "unset it before deploying so migrations are not skipped"
-                                  )
               live_pods = [
                   (p.get("metadata") or {}).get("name", "<unnamed>")
                   for p in pods
@@ -1007,6 +1648,24 @@ jobs:
               ]
               if live_pods:
                   violations.append(f"research-api pods still present in namespace {ns}: {live_pods}")
+              for job in jobs:
+                  meta = job.get("metadata") or {}
+                  if meta.get("namespace") != ns:
+                      continue
+                  labels = meta.get("labels") or {}
+                  if meta.get("name") == "research-db-migrate" or labels.get("app") == "research-db-migrate":
+                      active = (job.get("status") or {}).get("active")
+                      if active not in (None, 0):
+                          violations.append(
+                              f"Job/{meta.get('name')} in namespace {ns} still active (status.active={active!r})"
+                          )
+              live_mig_pods = [
+                  (p.get("metadata") or {}).get("name", "<unnamed>")
+                  for p in mig_pods
+                  if (p.get("metadata") or {}).get("namespace") == ns
+              ]
+              if live_mig_pods:
+                  violations.append(f"research-db-migrate pods still present in namespace {ns}: {live_mig_pods}")
               return violations
 
           target_violations = find_fence_violations(
@@ -1014,7 +1673,8 @@ jobs:
               kubectl_json("get", "deployments", "-n", target_ns)["items"],
               kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-api")["items"],
               kubectl_json("get", "hpa", "-n", target_ns)["items"],
-              check_skip_env=True,
+              kubectl_json("get", "jobs", "-n", target_ns)["items"],
+              kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-db-migrate")["items"],
           )
           if target_violations:
               raise SystemExit("ERROR: Production namespace not fenced:\n- " + "\n- ".join(target_violations))
@@ -1029,8 +1689,18 @@ jobs:
               ),
               None,
           )
-          if rendered_es is None:
-              raise SystemExit("ERROR: Rendered manifest missing ExternalSecret/research-platform-secrets")
+          rendered_mig_es = next(
+              (
+                  d for d in rendered_docs
+                  if d.get("kind") == "ExternalSecret"
+                  and (d.get("metadata") or {}).get("name") == "research-platform-migration-secrets"
+              ),
+              None,
+          )
+          if rendered_es is None or rendered_mig_es is None:
+              raise SystemExit(
+                  "ERROR: Rendered manifest missing ExternalSecret/research-platform-secrets or research-platform-migration-secrets"
+              )
 
           backend_keys = (
               "DATABASE_URL",
@@ -1049,40 +1719,142 @@ jobs:
                   if e.get("secretKey") and (e.get("remoteRef") or {}).get("key")
               }
 
-          def secret_digests(ns: str) -> dict[str, str] | None:
-              sec = next(
-                  (
-                      s for s in kubectl_json("get", "secrets", "-n", ns)["items"]
-                      if (s.get("metadata") or {}).get("name") == "research-platform-secrets"
-                  ),
-                  None,
-              )
+          def is_loopback_or_unspecified(host: str) -> bool:
+              h = host.strip().lower().rstrip(".")
+              if not h or h in ("localhost", "localhost.localdomain"):
+                  return True
+              try:
+                  ip = ipaddress.ip_address(h)
+                  return ip.is_loopback or ip.is_unspecified
+              except ValueError:
+                  return False
+
+          def parse_host_port(entry: str, default_port: int) -> tuple[str, str, int | None] | None:
+              item = entry.strip()
+              if not item:
+                  return None
+              if item.startswith("/"):
+                  return ("socket", posixpath.normpath(item), None)
+              if item.startswith("["):
+                  end = item.find("]")
+                  if end == -1:
+                      return None
+                  host, rest = item[1:end], item[end + 1 :]
+                  port = default_port if not rest else (int(rest[1:]) if rest.startswith(":") and rest[1:].isdigit() else -1)
+              elif ":" in item:
+                  host, port_s = item.rsplit(":", 1)
+                  port = int(port_s) if port_s.isdigit() else -1
+              else:
+                  host, port = item, default_port
+              if not (1 <= port <= 65535):
+                  return None
+              norm_host = host.strip().lower().rstrip(".")
+              if is_loopback_or_unspecified(norm_host):
+                  return None
+              return ("tcp", norm_host, port)
+
+          def parse_pg_endpoints(raw_url: str) -> set[tuple[str, str, int | None]] | None:
+              text = raw_url.strip()
+              if not text:
+                  return None
+              parsed = urllib.parse.urlsplit(text)
+              scheme = parsed.scheme.lower()
+              if scheme not in ("postgres", "postgresql") and not scheme.startswith("postgresql+"):
+                  return None
+              qs = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+              if not (parsed.path.lstrip("/") or qs.get("dbname", "")).strip():
+                  return None
+              endpoints: set[tuple[str, str, int | None]] = set()
+              hp = parsed.netloc.rsplit("@", 1)[-1]
+              if hp:
+                  for token in hp.split(","):
+                      ep = parse_host_port(token, 5432)
+                      if ep is None:
+                          return None
+                      endpoints.add(ep)
+              q_ports = [p.strip() for p in qs.get("port", "").split(",") if p.strip()]
+              default_q_port = int(q_ports[0]) if q_ports and q_ports[0].isdigit() and 1 <= int(q_ports[0]) <= 65535 else 5432
+              for qk in ("host", "hostaddr"):
+                  raw_q = qs.get(qk, "")
+                  if raw_q:
+                      for idx, token in enumerate(raw_q.split(",")):
+                          token = token.strip()
+                          if not token:
+                              return None
+                          p_idx = int(q_ports[idx]) if idx < len(q_ports) and q_ports[idx].isdigit() else default_q_port
+                          if token.startswith("/"):
+                              endpoints.add(("socket", posixpath.normpath(token), None))
+                          else:
+                              ep = parse_host_port(f"{token}:{p_idx}", p_idx)
+                              if ep is None:
+                                  return None
+                              endpoints.add(ep)
+              return endpoints if endpoints else None
+
+          def parse_redis_endpoints(raw_url: str) -> set[tuple[str, str, int | None]] | None:
+              text = raw_url.strip()
+              if not text:
+                  return None
+              parsed = urllib.parse.urlsplit(text)
+              scheme = parsed.scheme.lower()
+              if scheme == "unix":
+                  return {("socket", posixpath.normpath(parsed.path.strip()), None)} if parsed.path.strip() else None
+              if scheme not in ("redis", "rediss"):
+                  return None
+              ep = parse_host_port(parsed.netloc.rsplit("@", 1)[-1], 6379)
+              return {ep} if ep is not None else None
+
+          def decode_secret_str(sec: dict | None, key: str) -> str | None:
               if sec is None:
                   return None
-              data = sec.get("data") or {}
-              out: dict[str, str] = {}
-              for key in ("DATABASE_URL", "REDIS_URL"):
-                  raw_b64 = data.get(key)
-                  if not isinstance(raw_b64, str) or not raw_b64:
+              raw_b64 = (sec.get("data") or {}).get(key)
+              if not isinstance(raw_b64, str) or not raw_b64:
+                  return None
+              try:
+                  return base64.b64decode(raw_b64, validate=True).decode("utf-8")
+              except Exception:
+                  return None
+
+          def backend_identities(ns: str, *, require_migration_secret: bool) -> dict[str, set[tuple[str, str, int | None]]] | None:
+              secrets = kubectl_json("get", "secrets", "-n", ns)["items"]
+              app_sec = next((s for s in secrets if (s.get("metadata") or {}).get("name") == "research-platform-secrets"), None)
+              mig_sec = next((s for s in secrets if (s.get("metadata") or {}).get("name") == "research-platform-migration-secrets"), None)
+              db_url = decode_secret_str(app_sec, "DATABASE_URL")
+              redis_url = decode_secret_str(app_sec, "REDIS_URL")
+              if db_url is None or redis_url is None:
+                  return None
+              pg_eps = parse_pg_endpoints(db_url)
+              redis_eps = parse_redis_endpoints(redis_url)
+              if pg_eps is None or redis_eps is None:
+                  return None
+              mig_url = decode_secret_str(mig_sec, "MIGRATION_DATABASE_URL")
+              if mig_url is not None:
+                  mig_eps = parse_pg_endpoints(mig_url)
+                  if mig_eps is None:
                       return None
-                  out[key] = hashlib.sha256(base64.b64decode(raw_b64, validate=True)).hexdigest()
-              return out
+                  pg_eps = pg_eps | mig_eps
+              elif require_migration_secret:
+                  return None
+              return {"pg": pg_eps, "redis": redis_eps}
 
           target_refs = es_refs(rendered_es)
+          target_mig_refs = es_refs(rendered_mig_es)
           all_deps = kubectl_json("get", "deployments", "-A")["items"]
           all_pods = kubectl_json("get", "pods", "-A", "-l", "app=research-api")["items"]
           all_hpas = kubectl_json("get", "hpa", "-A")["items"]
+          all_jobs = kubectl_json("get", "jobs", "-A")["items"]
+          all_mig_pods = kubectl_json("get", "pods", "-A", "-l", "app=research-db-migrate")["items"]
           all_es = kubectl_json("get", "externalsecrets", "-A")["items"]
 
           candidate_namespaces = {
               (item.get("metadata") or {}).get("namespace")
-              for item in (*all_deps, *all_pods, *all_hpas, *all_es)
+              for item in (*all_deps, *all_pods, *all_hpas, *all_jobs, *all_mig_pods, *all_es)
               if (item.get("metadata") or {}).get("namespace")
           }
           candidate_namespaces.discard(target_ns)
 
           for other_ns in sorted(candidate_namespaces):
-              other_violations = find_fence_violations(other_ns, all_deps, all_pods, all_hpas, check_skip_env=False)
+              other_violations = find_fence_violations(other_ns, all_deps, all_pods, all_hpas, all_jobs, all_mig_pods)
               if not other_violations:
                   continue
               other_es = next(
@@ -1101,17 +1873,29 @@ jobs:
                   raise SystemExit(
                       f"ERROR: Active namespace {other_ns} shares ExternalSecret store/path {shared_keys} with {target_ns}: {other_violations}"
                   )
-              other_digests = secret_digests(other_ns)
-              if other_digests is None:
-                  raise SystemExit(f"ERROR: Cannot prove DATABASE_URL/REDIS_URL isolation for active namespace {other_ns}")
-              target_digests = secret_digests(target_ns)
-              if target_digests is None:
+              other_mig_es = next(
+                  (
+                      e for e in all_es
+                      if (e.get("metadata") or {}).get("namespace") == other_ns
+                      and (e.get("metadata") or {}).get("name") == "research-platform-migration-secrets"
+                  ),
+                  None,
+              )
+              if other_mig_es is not None and es_refs(other_mig_es).get("MIGRATION_DATABASE_URL") == target_mig_refs.get("MIGRATION_DATABASE_URL"):
+                  raise SystemExit(
+                      f"ERROR: Active namespace {other_ns} shares migration ExternalSecret path with {target_ns}: {other_violations}"
+                  )
+              other_ids = backend_identities(other_ns, require_migration_secret=False)
+              if other_ids is None:
+                  raise SystemExit(f"ERROR: Cannot verify credential-free DATABASE_URL/REDIS_URL identity for active namespace {other_ns}")
+              target_ids = backend_identities(target_ns, require_migration_secret=require_digest_proof)
+              if target_ids is None:
                   if require_digest_proof:
-                      raise SystemExit(f"ERROR: Secret/research-platform-secrets in {target_ns} missing digest proof")
+                      raise SystemExit(f"ERROR: Cannot verify credential-free backend resource identity in {target_ns}")
                   continue
-              shared_backends = [k for k in ("DATABASE_URL", "REDIS_URL") if target_digests[k] == other_digests[k]]
+              shared_backends = [kind for kind in ("pg", "redis") if (target_ids[kind] & other_ids[kind])]
               if shared_backends:
-                  raise SystemExit(f"ERROR: Active namespace {other_ns} shares {shared_backends} with {target_ns}")
+                  raise SystemExit(f"ERROR: Active namespace {other_ns} shares verified {shared_backends} endpoint with {target_ns}")
           PY
 
       - name: Deploy new version
@@ -1121,6 +1905,12 @@ jobs:
           RENDERED_MANIFEST: /tmp/rendered-k8s-production.yaml
           CONFIRM_DRAINED_CUTOVER: ${{ github.event.inputs.confirm_drained_cutover }}
           REQUIRE_STAGING_ISOLATION_CONFIRMATION: 'false'
+          LEGACY_GCP_SA_KEY_PRESENT: ${{ secrets.GCP_SA_KEY != '' }}
+          FENCED_DEPLOY_KEY_PRESENT: ${{ secrets.GCP_FENCED_DEPLOY_SA_KEY != '' }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
           EXTERNAL_SECRET_SYNC_TIMEOUT_SECONDS: '120'
           EXTERNAL_SECRET_POLL_INTERVAL_SECONDS: '2'
         run: |
@@ -1136,7 +1926,8 @@ jobs:
 
           # 2. Record prior ExternalSecret refreshTime before applying and forcing a refresh.
           PRIOR_REFRESH_FILE="$(mktemp)"
-          trap 'rm -f "$PRIOR_REFRESH_FILE"' EXIT
+          APPLIED_GEN_FILE="$(mktemp)"
+          trap 'rm -f "$PRIOR_REFRESH_FILE" "$APPLIED_GEN_FILE"' EXIT
           kubectl get externalsecrets -n "$TARGET_NAMESPACE" -o json | python3 -c '
           import json, sys
           doc = json.load(sys.stdin)
@@ -1149,23 +1940,43 @@ jobs:
           json.dump(prior, sys.stdout)
           ' > "$PRIOR_REFRESH_FILE"
 
-          # 3. Apply ExternalSecrets, force an immediate sync, and verify a newer successful sync.
+          # 3. Apply all four ExternalSecrets, record applied generation, force sync, and verify acknowledged generation + newer sync.
           python3 -c '
           import sys, yaml
           docs = [d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if d and d.get("kind") == "ExternalSecret"]
           names = {(d.get("metadata") or {}).get("name") for d in docs}
-          expected = {"research-platform-secrets", "research-platform-jwt-keys", "research-platform-metrics-token"}
+          expected = {
+              "research-platform-secrets",
+              "research-platform-migration-secrets",
+              "research-platform-jwt-keys",
+              "research-platform-metrics-token",
+          }
           if not expected.issubset(names):
               raise SystemExit(f"ERROR: Rendered manifest missing ExternalSecrets: {sorted(expected - names)}")
           sys.stdout.write(yaml.safe_dump_all(docs))
           ' "$RENDERED_MANIFEST" | kubectl apply -f -
 
+          kubectl get externalsecrets -n "$TARGET_NAMESPACE" -o json | python3 -c '
+          import json, sys
+          doc = json.load(sys.stdin)
+          if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
+              raise SystemExit("ERROR: unexpected externalsecrets JSON shape after apply")
+          applied = {}
+          for item in doc["items"]:
+              meta = item.get("metadata") or {}
+              name = meta.get("name", "")
+              gen = meta.get("generation")
+              if name and isinstance(gen, int) and not isinstance(gen, bool) and gen >= 1:
+                  applied[name] = gen
+          json.dump(applied, sys.stdout)
+          ' > "$APPLIED_GEN_FILE"
+
           FORCE_SYNC_TOKEN="${FORCE_SYNC_TOKEN:-$(date -u +%Y-%m-%dT%H:%M:%SZ)-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}}"
-          for es in research-platform-secrets research-platform-jwt-keys research-platform-metrics-token; do
+          for es in research-platform-secrets research-platform-migration-secrets research-platform-jwt-keys research-platform-metrics-token; do
             kubectl annotate "externalsecret/${es}" -n "$TARGET_NAMESPACE" "force-sync=${FORCE_SYNC_TOKEN}" --overwrite
           done
 
-          FORCE_SYNC_TOKEN="$FORCE_SYNC_TOKEN" PRIOR_REFRESH_FILE="$PRIOR_REFRESH_FILE" python3 - <<'PY'
+          FORCE_SYNC_TOKEN="$FORCE_SYNC_TOKEN" PRIOR_REFRESH_FILE="$PRIOR_REFRESH_FILE" APPLIED_GEN_FILE="$APPLIED_GEN_FILE" python3 - <<'PY'
           import datetime
           import json
           import os
@@ -1178,6 +1989,8 @@ jobs:
           poll_s = float(os.environ.get("EXTERNAL_SECRET_POLL_INTERVAL_SECONDS", "2"))
           with open(os.environ["PRIOR_REFRESH_FILE"], encoding="utf-8") as fh:
               prior_map = json.load(fh)
+          with open(os.environ["APPLIED_GEN_FILE"], encoding="utf-8") as fh:
+              applied_gen_map = json.load(fh)
 
           def parse_ts(raw: str) -> datetime.datetime | None:
               if not isinstance(raw, str) or not raw.strip():
@@ -1188,14 +2001,23 @@ jobs:
                   return None
               return dt if dt.tzinfo is not None else None
 
+          def is_pos_int(val: object) -> bool:
+              return isinstance(val, int) and not isinstance(val, bool) and val >= 1
+
           required_es = (
               "research-platform-secrets",
+              "research-platform-migration-secrets",
               "research-platform-jwt-keys",
               "research-platform-metrics-token",
           )
           deadline = time.monotonic() + timeout_s
           for es in required_es:
               prior_dt = parse_ts(prior_map.get(es, ""))
+              applied_gen = applied_gen_map.get(es)
+              if not is_pos_int(applied_gen):
+                  raise SystemExit(
+                      f"ERROR: ExternalSecret/{es} in {ns} missing valid post-apply metadata.generation ({applied_gen!r})"
+                  )
               last_reason = "not checked"
               while True:
                   proc = subprocess.run(
@@ -1221,13 +2043,20 @@ jobs:
                       (c for c in (status.get("conditions") or []) if c.get("type") == "Ready"),
                       None,
                   )
+                  cond_obs_gen = ready_cond.get("observedGeneration") if isinstance(ready_cond, dict) else None
                   refresh_dt = parse_ts(status.get("refreshTime", ""))
                   if ann_token != token:
                       last_reason = f"force-sync annotation not observed ({ann_token!r} != {token!r})"
-                  elif obs_gen is not None and gen is not None and obs_gen != gen:
-                      last_reason = f"observedGeneration {obs_gen} != generation {gen}"
+                  elif not is_pos_int(gen) or gen < applied_gen:
+                      last_reason = f"invalid or regressed metadata.generation ({gen!r} < applied {applied_gen})"
                   elif ready_cond is None or ready_cond.get("status") != "True" or ready_cond.get("reason") != "SecretSynced":
                       last_reason = f"Ready condition not synced: {ready_cond!r}"
+                  elif obs_gen is None and cond_obs_gen is None:
+                      last_reason = f"missing observedGeneration acknowledgement for applied generation {gen}"
+                  elif obs_gen is not None and (not is_pos_int(obs_gen) or obs_gen != gen):
+                      last_reason = f"stale status.observedGeneration {obs_gen!r} != generation {gen}"
+                  elif cond_obs_gen is not None and (not is_pos_int(cond_obs_gen) or cond_obs_gen != gen):
+                      last_reason = f"stale Ready condition observedGeneration {cond_obs_gen!r} != generation {gen}"
                   elif refresh_dt is None:
                       last_reason = f"missing or invalid status.refreshTime ({status.get('refreshTime')!r})"
                   elif prior_dt is not None and refresh_dt <= prior_dt:
@@ -1249,6 +2078,7 @@ jobs:
                   "TOOL_BOUNDARY_REPLAY_HMAC_KEY",
                   "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS",
               ),
+              "research-platform-migration-secrets": ("MIGRATION_DATABASE_URL",),
               "research-platform-jwt-keys": ("jwt_private.pem", "jwt_public.pem"),
               "research-platform-metrics-token": ("token",),
           }
@@ -1269,13 +2099,17 @@ jobs:
                   raise SystemExit(f"ERROR: Secret/{sec_name} in {ns} missing reconciled keys: {missing}")
           PY
 
-          # 5. Recheck fence and shared-backend digest isolation IMMEDIATELY before workload apply.
+          # 5. Recheck fence, credential/run fence, and verified backend isolation IMMEDIATELY before workload apply.
           REQUIRE_SECRET_DIGEST_PROOF=1 python3 - <<'PY'
           import base64
-          import hashlib
+          import ipaddress
           import json
           import os
+          import posixpath
           import subprocess
+          import urllib.error
+          import urllib.parse
+          import urllib.request
           import yaml
 
           target_ns = os.environ["TARGET_NAMESPACE"]
@@ -1283,6 +2117,45 @@ jobs:
 
           if os.environ.get("CONFIRM_DRAINED_CUTOVER") != "true":
               raise SystemExit("ERROR: Production cutover requires confirm_drained_cutover=true")
+          if os.environ.get("FENCED_DEPLOY_KEY_PRESENT") != "true":
+              raise SystemExit("ERROR: GCP_FENCED_DEPLOY_SA_KEY must be configured")
+          if os.environ.get("LEGACY_GCP_SA_KEY_PRESENT") != "false":
+              raise SystemExit("ERROR: Legacy GCP_SA_KEY must be revoked/deleted before apply")
+
+          def verify_no_other_active_cd_runs() -> None:
+              gh_token = os.environ.get("GH_TOKEN", "")
+              gh_repo = os.environ.get("GITHUB_REPOSITORY", "")
+              gh_api = os.environ.get("GITHUB_API_URL", "").rstrip("/")
+              raw_run_id = os.environ.get("GITHUB_RUN_ID", "")
+              if not (gh_token and gh_repo and gh_api and raw_run_id.isdigit()):
+                  raise SystemExit("ERROR: Missing GitHub Actions context for pre-apply run fence")
+              current_run_id = int(raw_run_id)
+              for status_name in ("in_progress", "queued", "waiting", "requested", "pending"):
+                  url = f"{gh_api}/repos/{gh_repo}/actions/workflows/cd.yml/runs?status={status_name}&per_page=100"
+                  req = urllib.request.Request(
+                      url,
+                      headers={
+                          "Authorization": f"Bearer {gh_token}",
+                          "Accept": "application/vnd.github+json",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                      },
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=15) as resp:
+                          if resp.status != 200:
+                              raise SystemExit(f"ERROR: GitHub Actions API returned HTTP {resp.status}")
+                          payload = json.loads(resp.read().decode("utf-8"))
+                  except (urllib.error.URLError, json.JSONDecodeError, ValueError) as exc:
+                      raise SystemExit(f"ERROR: Pre-apply active run check failed ({status_name}): {exc}") from exc
+                  runs = payload.get("workflow_runs")
+                  total_count = payload.get("total_count")
+                  if not isinstance(runs, list) or not isinstance(total_count, int) or total_count > len(runs):
+                      raise SystemExit("ERROR: Unexpected or truncated GitHub Actions workflow runs response")
+                  others = [r.get("id") for r in runs if r.get("id") != current_run_id]
+                  if others:
+                      raise SystemExit(f"ERROR: Other cd.yml workflow runs are {status_name}: {others}")
+
+          verify_no_other_active_cd_runs()
 
           def kubectl_json(*args: str) -> dict:
               proc = subprocess.run(
@@ -1298,7 +2171,7 @@ jobs:
                   raise SystemExit(f"ERROR: kubectl {' '.join(args)} returned unexpected JSON shape")
               return parsed
 
-          def find_fence_violations(ns: str, deps: list[dict], pods: list[dict], hpas: list[dict], *, check_skip_env: bool) -> list[str]:
+          def find_fence_violations(ns: str, deps: list[dict], pods: list[dict], hpas: list[dict], jobs: list[dict], mig_pods: list[dict]) -> list[str]:
               violations: list[str] = []
               for hpa in hpas:
                   meta = hpa.get("metadata") or {}
@@ -1321,14 +2194,21 @@ jobs:
                       val = status.get(field)
                       if val not in (None, 0):
                           violations.append(f"Deployment/research-api in {ns} has status.{field}={val!r}")
-                  if check_skip_env:
-                      for c in ((spec.get("template") or {}).get("spec") or {}).get("containers") or []:
-                          for item in c.get("env") or []:
-                              if item.get("name") == "SKIP_MIGRATIONS" and str(item.get("value", "")) == "1":
-                                  violations.append(f"Deployment/research-api in {ns} still has SKIP_MIGRATIONS=1")
               live_pods = [(p.get("metadata") or {}).get("name", "<unnamed>") for p in pods if (p.get("metadata") or {}).get("namespace") == ns]
               if live_pods:
                   violations.append(f"research-api pods still present in {ns}: {live_pods}")
+              for job in jobs:
+                  meta = job.get("metadata") or {}
+                  if meta.get("namespace") != ns:
+                      continue
+                  labels = meta.get("labels") or {}
+                  if meta.get("name") == "research-db-migrate" or labels.get("app") == "research-db-migrate":
+                      active = (job.get("status") or {}).get("active")
+                      if active not in (None, 0):
+                          violations.append(f"Job/{meta.get('name')} in {ns} still active (status.active={active!r})")
+              live_mig = [(p.get("metadata") or {}).get("name", "<unnamed>") for p in mig_pods if (p.get("metadata") or {}).get("namespace") == ns]
+              if live_mig:
+                  violations.append(f"research-db-migrate pods still present in {ns}: {live_mig}")
               return violations
 
           target_violations = find_fence_violations(
@@ -1336,22 +2216,24 @@ jobs:
               kubectl_json("get", "deployments", "-n", target_ns)["items"],
               kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-api")["items"],
               kubectl_json("get", "hpa", "-n", target_ns)["items"],
-              check_skip_env=True,
+              kubectl_json("get", "jobs", "-n", target_ns)["items"],
+              kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-db-migrate")["items"],
           )
           if target_violations:
               raise SystemExit("ERROR: Pre-apply recheck failed:\n- " + "\n- ".join(target_violations))
 
           with open(manifest_path, encoding="utf-8") as fh:
-              rendered_es = next(
-                  (
-                      d for d in yaml.safe_load_all(fh)
-                      if d and d.get("kind") == "ExternalSecret"
-                      and (d.get("metadata") or {}).get("name") == "research-platform-secrets"
-                  ),
-                  None,
-              )
-          if rendered_es is None:
-              raise SystemExit("ERROR: Rendered manifest missing ExternalSecret/research-platform-secrets")
+              rendered_docs = [d for d in yaml.safe_load_all(fh) if d]
+          rendered_es = next(
+              (d for d in rendered_docs if d.get("kind") == "ExternalSecret" and (d.get("metadata") or {}).get("name") == "research-platform-secrets"),
+              None,
+          )
+          rendered_mig_es = next(
+              (d for d in rendered_docs if d.get("kind") == "ExternalSecret" and (d.get("metadata") or {}).get("name") == "research-platform-migration-secrets"),
+              None,
+          )
+          if rendered_es is None or rendered_mig_es is None:
+              raise SystemExit("ERROR: Rendered manifest missing required ExternalSecrets")
 
           backend_keys = (
               "DATABASE_URL",
@@ -1370,49 +2252,147 @@ jobs:
                   if e.get("secretKey") and (e.get("remoteRef") or {}).get("key")
               }
 
-          def secret_digests(ns: str) -> dict[str, str] | None:
-              sec = next(
-                  (
-                      s for s in kubectl_json("get", "secrets", "-n", ns)["items"]
-                      if (s.get("metadata") or {}).get("name") == "research-platform-secrets"
-                  ),
-                  None,
-              )
+          def is_loopback_or_unspecified(host: str) -> bool:
+              h = host.strip().lower().rstrip(".")
+              if not h or h in ("localhost", "localhost.localdomain"):
+                  return True
+              try:
+                  ip = ipaddress.ip_address(h)
+                  return ip.is_loopback or ip.is_unspecified
+              except ValueError:
+                  return False
+
+          def parse_host_port(entry: str, default_port: int) -> tuple[str, str, int | None] | None:
+              item = entry.strip()
+              if not item:
+                  return None
+              if item.startswith("/"):
+                  return ("socket", posixpath.normpath(item), None)
+              if item.startswith("["):
+                  end = item.find("]")
+                  if end == -1:
+                      return None
+                  host, rest = item[1:end], item[end + 1 :]
+                  port = default_port if not rest else (int(rest[1:]) if rest.startswith(":") and rest[1:].isdigit() else -1)
+              elif ":" in item:
+                  host, port_s = item.rsplit(":", 1)
+                  port = int(port_s) if port_s.isdigit() else -1
+              else:
+                  host, port = item, default_port
+              if not (1 <= port <= 65535):
+                  return None
+              norm_host = host.strip().lower().rstrip(".")
+              if is_loopback_or_unspecified(norm_host):
+                  return None
+              return ("tcp", norm_host, port)
+
+          def parse_pg_endpoints(raw_url: str) -> set[tuple[str, str, int | None]] | None:
+              text = raw_url.strip()
+              if not text:
+                  return None
+              parsed = urllib.parse.urlsplit(text)
+              scheme = parsed.scheme.lower()
+              if scheme not in ("postgres", "postgresql") and not scheme.startswith("postgresql+"):
+                  return None
+              qs = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+              if not (parsed.path.lstrip("/") or qs.get("dbname", "")).strip():
+                  return None
+              endpoints: set[tuple[str, str, int | None]] = set()
+              hp = parsed.netloc.rsplit("@", 1)[-1]
+              if hp:
+                  for token in hp.split(","):
+                      ep = parse_host_port(token, 5432)
+                      if ep is None:
+                          return None
+                      endpoints.add(ep)
+              q_ports = [p.strip() for p in qs.get("port", "").split(",") if p.strip()]
+              default_q_port = int(q_ports[0]) if q_ports and q_ports[0].isdigit() and 1 <= int(q_ports[0]) <= 65535 else 5432
+              for qk in ("host", "hostaddr"):
+                  raw_q = qs.get(qk, "")
+                  if raw_q:
+                      for idx, token in enumerate(raw_q.split(",")):
+                          token = token.strip()
+                          if not token:
+                              return None
+                          p_idx = int(q_ports[idx]) if idx < len(q_ports) and q_ports[idx].isdigit() else default_q_port
+                          if token.startswith("/"):
+                              endpoints.add(("socket", posixpath.normpath(token), None))
+                          else:
+                              ep = parse_host_port(f"{token}:{p_idx}", p_idx)
+                              if ep is None:
+                                  return None
+                              endpoints.add(ep)
+              return endpoints if endpoints else None
+
+          def parse_redis_endpoints(raw_url: str) -> set[tuple[str, str, int | None]] | None:
+              text = raw_url.strip()
+              if not text:
+                  return None
+              parsed = urllib.parse.urlsplit(text)
+              scheme = parsed.scheme.lower()
+              if scheme == "unix":
+                  return {("socket", posixpath.normpath(parsed.path.strip()), None)} if parsed.path.strip() else None
+              if scheme not in ("redis", "rediss"):
+                  return None
+              ep = parse_host_port(parsed.netloc.rsplit("@", 1)[-1], 6379)
+              return {ep} if ep is not None else None
+
+          def decode_secret_str(sec: dict | None, key: str) -> str | None:
               if sec is None:
                   return None
-              data = sec.get("data") or {}
-              out: dict[str, str] = {}
-              for key in ("DATABASE_URL", "REDIS_URL"):
-                  raw_b64 = data.get(key)
-                  if not isinstance(raw_b64, str) or not raw_b64:
+              raw_b64 = (sec.get("data") or {}).get(key)
+              if not isinstance(raw_b64, str) or not raw_b64:
+                  return None
+              try:
+                  return base64.b64decode(raw_b64, validate=True).decode("utf-8")
+              except Exception:
+                  return None
+
+          def backend_identities(ns: str, *, require_migration_secret: bool) -> dict[str, set[tuple[str, str, int | None]]] | None:
+              secrets = kubectl_json("get", "secrets", "-n", ns)["items"]
+              app_sec = next((s for s in secrets if (s.get("metadata") or {}).get("name") == "research-platform-secrets"), None)
+              mig_sec = next((s for s in secrets if (s.get("metadata") or {}).get("name") == "research-platform-migration-secrets"), None)
+              db_url = decode_secret_str(app_sec, "DATABASE_URL")
+              redis_url = decode_secret_str(app_sec, "REDIS_URL")
+              if db_url is None or redis_url is None:
+                  return None
+              pg_eps = parse_pg_endpoints(db_url)
+              redis_eps = parse_redis_endpoints(redis_url)
+              if pg_eps is None or redis_eps is None:
+                  return None
+              mig_url = decode_secret_str(mig_sec, "MIGRATION_DATABASE_URL")
+              if mig_url is not None:
+                  mig_eps = parse_pg_endpoints(mig_url)
+                  if mig_eps is None:
                       return None
-                  out[key] = hashlib.sha256(base64.b64decode(raw_b64, validate=True)).hexdigest()
-              return out
+                  pg_eps = pg_eps | mig_eps
+              elif require_migration_secret:
+                  return None
+              return {"pg": pg_eps, "redis": redis_eps}
 
           target_refs = es_refs(rendered_es)
+          target_mig_refs = es_refs(rendered_mig_es)
           all_deps = kubectl_json("get", "deployments", "-A")["items"]
           all_pods = kubectl_json("get", "pods", "-A", "-l", "app=research-api")["items"]
           all_hpas = kubectl_json("get", "hpa", "-A")["items"]
+          all_jobs = kubectl_json("get", "jobs", "-A")["items"]
+          all_mig_pods = kubectl_json("get", "pods", "-A", "-l", "app=research-db-migrate")["items"]
           all_es = kubectl_json("get", "externalsecrets", "-A")["items"]
 
           other_namespaces = {
               (item.get("metadata") or {}).get("namespace")
-              for item in (*all_deps, *all_pods, *all_hpas, *all_es)
+              for item in (*all_deps, *all_pods, *all_hpas, *all_jobs, *all_mig_pods, *all_es)
               if (item.get("metadata") or {}).get("namespace")
           }
           other_namespaces.discard(target_ns)
 
-          target_digests = secret_digests(target_ns)
+          target_ids = backend_identities(target_ns, require_migration_secret=True)
           for other_ns in sorted(other_namespaces):
-              other_violations = find_fence_violations(other_ns, all_deps, all_pods, all_hpas, check_skip_env=False)
+              other_violations = find_fence_violations(other_ns, all_deps, all_pods, all_hpas, all_jobs, all_mig_pods)
               if not other_violations:
                   continue
               other_es = next(
-                  (
-                      e for e in all_es
-                      if (e.get("metadata") or {}).get("namespace") == other_ns
-                      and (e.get("metadata") or {}).get("name") == "research-platform-secrets"
-                  ),
+                  (e for e in all_es if (e.get("metadata") or {}).get("namespace") == other_ns and (e.get("metadata") or {}).get("name") == "research-platform-secrets"),
                   None,
               )
               if other_es is None:
@@ -1421,29 +2401,121 @@ jobs:
               shared_keys = [k for k in backend_keys if k not in other_refs or other_refs[k] == target_refs.get(k)]
               if shared_keys:
                   raise SystemExit(f"ERROR: Active namespace {other_ns} shares secret path {shared_keys} with {target_ns}")
-              other_digests = secret_digests(other_ns)
-              if target_digests is None or other_digests is None:
-                  raise SystemExit(f"ERROR: Missing DATABASE_URL/REDIS_URL secret digest proof between {target_ns} and {other_ns}")
-              shared_backends = [k for k in ("DATABASE_URL", "REDIS_URL") if target_digests[k] == other_digests[k]]
+              other_mig_es = next(
+                  (e for e in all_es if (e.get("metadata") or {}).get("namespace") == other_ns and (e.get("metadata") or {}).get("name") == "research-platform-migration-secrets"),
+                  None,
+              )
+              if other_mig_es is not None and es_refs(other_mig_es).get("MIGRATION_DATABASE_URL") == target_mig_refs.get("MIGRATION_DATABASE_URL"):
+                  raise SystemExit(f"ERROR: Active namespace {other_ns} shares migration secret path with {target_ns}")
+              other_ids = backend_identities(other_ns, require_migration_secret=False)
+              if target_ids is None or other_ids is None:
+                  raise SystemExit(f"ERROR: Cannot verify credential-free backend resource identity between {target_ns} and {other_ns}")
+              shared_backends = [kind for kind in ("pg", "redis") if (target_ids[kind] & other_ids[kind])]
               if shared_backends:
-                  raise SystemExit(f"ERROR: Active namespace {other_ns} shares {shared_backends} with {target_ns}")
+                  raise SystemExit(f"ERROR: Active namespace {other_ns} shares verified {shared_backends} endpoint with {target_ns}")
           PY
 
+          # 6. Apply ServiceAccount and NetworkPolicy prerequisites, then run single fenced migration Job as cerebro_migrator.
+          python3 -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if d and d.get("kind") in ("ServiceAccount", "Role", "RoleBinding", "NetworkPolicy")]
+          if docs:
+              sys.stdout.write(yaml.safe_dump_all(docs))
+          ' "$RENDERED_MANIFEST" | kubectl apply -f -
+
+          kubectl delete job/research-db-migrate -n "$TARGET_NAMESPACE" --ignore-not-found
+          python3 -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if d and d.get("kind") == "Job" and (d.get("metadata") or {}).get("name") == "research-db-migrate"]
+          if len(docs) != 1:
+              raise SystemExit("ERROR: Rendered manifest must contain exactly one Job/research-db-migrate")
+          sys.stdout.write(yaml.safe_dump_all(docs))
+          ' "$RENDERED_MANIFEST" | kubectl apply -f -
+
+          kubectl wait --for=condition=complete job/research-db-migrate -n "$TARGET_NAMESPACE" --timeout=5m
+          kubectl get job/research-db-migrate -n "$TARGET_NAMESPACE" -o json | python3 -c '
+          import json, sys
+          job = json.load(sys.stdin)
+          status = job.get("status") or {}
+          if status.get("succeeded") != 1 or status.get("active") not in (None, 0) or status.get("failed") not in (None, 0):
+              raise SystemExit(f"ERROR: Job/research-db-migrate did not complete cleanly: {status!r}")
+          '
+
+          # 7. Apply remaining non-Job manifests (including Deployment/research-api with SKIP_MIGRATIONS=1) after migration succeeds.
           echo "deployment_applied=true" >> "$GITHUB_OUTPUT"
-          kubectl apply -f "$RENDERED_MANIFEST"
+          python3 -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if d and d.get("kind") != "Job"]
+          sys.stdout.write(yaml.safe_dump_all(docs))
+          ' "$RENDERED_MANIFEST" | kubectl apply -f -
           kubectl rollout status deployment/research-api -n "$TARGET_NAMESPACE" --timeout=10m
 
       - name: Verify production deployment
         id: verify
         run: |
           set -euo pipefail
-          PROD_URL=$(kubectl get ingress research-platform-ingress -n production -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
-          if [[ -z "$PROD_URL" ]]; then
-            echo "ERROR: ingress/research-platform-ingress in production has no LoadBalancer IP." >&2
+          INGRESS_JSON="$(kubectl get ingress research-platform-ingress -n production -o json)"
+          INGRESS_PAIR="$(INGRESS_JSON="$INGRESS_JSON" python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          doc = json.loads(os.environ["INGRESS_JSON"])
+          rules = (doc.get("spec") or {}).get("rules") or []
+          host = (rules[0].get("host") if rules and isinstance(rules[0], dict) else "") or ""
+          ing = ((doc.get("status") or {}).get("loadBalancer") or {}).get("ingress") or []
+          ip = (ing[0].get("ip") if ing and isinstance(ing[0], dict) else "") or ""
+          if not host or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+              raise SystemExit(f"ERROR: ingress/research-platform-ingress in production missing valid spec.rules[0].host: {host!r}")
+          if not ip or not re.fullmatch(r"[0-9A-Fa-f:.]+", ip):
+              raise SystemExit(f"ERROR: ingress/research-platform-ingress in production missing valid LoadBalancer IP: {ip!r}")
+          print(host, ip)
+          PY
+          )"
+          read -r INGRESS_HOST INGRESS_IP <<< "$INGRESS_PAIR"
+          HEALTHCHECK_PORT="${HEALTHCHECK_PORT:-443}"
+          HEALTHCHECK_MAX_ATTEMPTS="${HEALTHCHECK_MAX_ATTEMPTS:-6}"
+          HEALTHCHECK_SLEEP_SECONDS="${HEALTHCHECK_SLEEP_SECONDS:-5}"
+          BASE_URL="https://${INGRESS_HOST}"
+          if [[ "$HEALTHCHECK_PORT" != "443" ]]; then
+            BASE_URL="https://${INGRESS_HOST}:${HEALTHCHECK_PORT}"
+          fi
+
+          check_exact_200() {
+            local path="$1"
+            local -a curl_args=(
+              --silent --show-error --max-time 10
+              --resolve "${INGRESS_HOST}:${HEALTHCHECK_PORT}:${INGRESS_IP}"
+              --output /dev/null --write-out '%{http_code}'
+            )
+            if [[ -n "${CURL_CA_BUNDLE:-}" ]]; then
+              curl_args+=(--cacert "$CURL_CA_BUNDLE")
+            fi
+            local code
+            code="$(curl "${curl_args[@]}" "${BASE_URL}${path}")" || return 1
+            if [[ "$code" != "200" ]]; then
+              echo "ERROR: ${BASE_URL}${path} returned HTTP ${code} (expected exact 200, no redirects)" >&2
+              return 1
+            fi
+          }
+
+          ready=0
+          for ((attempt = 1; attempt <= HEALTHCHECK_MAX_ATTEMPTS; attempt++)); do
+            if check_exact_200 "/health"; then
+              ready=1
+              break
+            fi
+            if (( attempt < HEALTHCHECK_MAX_ATTEMPTS )); then
+              sleep "$HEALTHCHECK_SLEEP_SECONDS"
+            fi
+          done
+          if [[ "$ready" != "1" ]]; then
+            echo "ERROR: production /health never returned exact HTTP 200" >&2
             exit 1
           fi
-          curl -f "http://${PROD_URL}/health"
-          curl -f "http://${PROD_URL}/ready"
+
+          check_exact_200 "/health"
+          check_exact_200 "/ready"
           echo "health_verified=true" >> "$GITHUB_OUTPUT"
 
   publish-release:
@@ -1516,7 +2588,7 @@ jobs:
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          credentials_json: ${{ secrets.GCP_FENCED_DEPLOY_SA_KEY }}
 
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v3
@@ -1608,9 +2680,9 @@ jobs:
               body: `The production deployment for ${context.ref} failed during apply or health verification. To avoid overlapping boundary generations or double-dispatching redacted tool calls, automatic rollback is disabled and deployment/research-api has been halted at 0 replicas (HPA removed).
 
               Before rolling back to a previous release:
-              1. Verify zero live research-api pods and fence every namespace sharing PostgreSQL/Redis.
-              2. Drain/fence any non-terminal attempts and pending tool invocations per docs/deployment-monitoring-guide.md.
-              3. Account for N13 Alembic revision b2c3d4e5f6a7 (unknown to origin/main images): either use SKIP_MIGRATIONS=1 ONLY after explicitly verifying alembic_version is strictly additive above a1f4c8e2d9b7, or run a fenced controlled \`alembic downgrade a1f4c8e2d9b7\` from an N13 image before starting legacy pods.
+              1. Verify zero live research-api pods and zero active research-db-migrate jobs/pods, and fence every namespace sharing PostgreSQL/Redis.
+              2. Connect to PostgreSQL as cerebro_migrator (MIGRATION_DATABASE_URL, BYPASSRLS — NEVER cerebro_app, which silently hides cross-tenant rows under forced RLS) and drain/fence any non-terminal attempts and pending tool invocations per docs/deployment-monitoring-guide.md.
+              3. Account for N13 Alembic revision b2c3d4e5f6a7 (unknown to origin/main images) and runtime-role separation (API runs as cerebro_app with SKIP_MIGRATIONS=1 while Job/research-db-migrate runs migrations as cerebro_migrator): either use SKIP_MIGRATIONS=1 ONLY after explicitly verifying alembic_version as cerebro_migrator is strictly additive above a1f4c8e2d9b7, or run a fenced controlled \`alembic downgrade a1f4c8e2d9b7\` as cerebro_migrator from an N13 image before starting legacy pods.
 
               Workflow run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
               labels: ['deployment', 'production', 'incident']

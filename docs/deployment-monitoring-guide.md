@@ -64,24 +64,25 @@ Run a disposable backup and restore drill without modifying live volumes with `.
 
 ## Kubernetes
 
-`k8s/kustomization.yaml` lists these manifests; namespaced resources target `research-platform`, and the build also creates the cluster-scoped `Namespace` object. The kustomization builds cleanly with `kubectl kustomize k8s` and `kustomize build k8s` (rendering 21 objects), and `ci.yml` runs `kubectl kustomize k8s` in `validate-k8s`. The manifests are:
+`k8s/kustomization.yaml` lists these manifests; namespaced resources target `research-platform`, and the build also creates the cluster-scoped `Namespace` object. The kustomization builds cleanly with `kubectl kustomize k8s` and `kustomize build k8s` (rendering 24 objects), and `ci.yml` runs `kubectl kustomize k8s` in `validate-k8s`. The manifests are:
 
 | Manifest | Defines |
 |---|---|
 | `namespace.yaml` | The `research-platform` namespace |
 | `serviceaccount.yaml` | Service account `research-platform-sa` (with a GKE workload-identity annotation) and a read-only `Role` and `RoleBinding` |
 | `configmap.yaml` | `research-platform-config`: `ENVIRONMENT`, `LOG_LEVEL`, `MAX_REQUESTS_PER_MINUTE`, `ENABLE_RATE_LIMITING` and related values the API container loads with `envFrom` |
-| `external-secrets.yaml` | Three `ExternalSecret` resources (including `research-platform-metrics-token`, a bearer token for the `/metrics` scraper) that build `research-platform-secrets` (`GEMINI_API_KEY`, `SECRET_KEY`, `DATABASE_URL`, `REDIS_URL`, `MEMORY_ENCRYPTION_KEY`, `TOOL_BOUNDARY_REPLAY_HMAC_KEY`, `TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS`) and `research-platform-jwt-keys` (`jwt_private.pem`, `jwt_public.pem`) from a `ClusterSecretStore` named `research-platform-secret-store` |
+| `external-secrets.yaml` | Four `ExternalSecret` resources (including `research-platform-metrics-token`, a bearer token for the `/metrics` scraper, and `research-platform-migration-secrets`, which provides `MIGRATION_DATABASE_URL` for `cerebro_migrator` exclusively to the migration Job) that build `research-platform-secrets` (`GEMINI_API_KEY`, `SECRET_KEY`, `DATABASE_URL` for `cerebro_app`, `REDIS_URL`, `MEMORY_ENCRYPTION_KEY`, `TOOL_BOUNDARY_REPLAY_HMAC_KEY`, `TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS`) and `research-platform-jwt-keys` (`jwt_private.pem`, `jwt_public.pem`) from a `ClusterSecretStore` named `research-platform-secret-store` |
 | `pvc-source-snapshots.yaml` | ReadWriteMany `PersistentVolumeClaim` `research-platform-source-snapshots` (`10Gi`) mounted across API replicas at `/var/lib/cerebro/source_snapshots` |
 | `pvc-qdrant.yaml` | ReadWriteOnce `PersistentVolumeClaim` `research-platform-qdrant-data` (`10Gi`) for Qdrant semantic-memory storage |
-| `deployment-api.yaml` | Deployment `research-api`: 3 replicas, `strategy.type: Recreate` (non-overlapping pod replacement), non-root user 1000, read-only root filesystem, `/tmp` as an `emptyDir`, JWT keys mounted read-only at `/secrets`, resource requests 512Mi/250m and limits 2Gi/1000m |
+| `job-migrate.yaml` | Single fenced `Job` `research-db-migrate` (`parallelism: 1`, `completions: 1`, `backoffLimit: 0`, `restartPolicy: Never`): runs `alembic upgrade head` using `MIGRATION_DATABASE_URL` (`cerebro_migrator`, from `research-platform-migration-secrets`) before API pods start |
+| `deployment-api.yaml` | Deployment `research-api`: 3 replicas, `strategy.type: Recreate` (non-overlapping pod replacement), `SKIP_MIGRATIONS=1` (runtime pods run as `cerebro_app` and never touch `alembic_version`), non-root user 1000, read-only root filesystem, `/tmp` as an `emptyDir`, JWT keys mounted read-only at `/secrets`, resource requests 512Mi/250m and limits 2Gi/1000m |
 | `deployment-languagetool.yaml` | Deployment `languagetool`: 1 replica, non-root user 783, read-only root filesystem with `/tmp` `emptyDir`, resource requests 768Mi/250m and limits 1536Mi/1 CPU, 60s liveness and readiness probes on `/v2/languages:8010`, pinned by immutable digest in `kustomization.yaml` |
 | `statefulset-qdrant.yaml` | StatefulSet `qdrant`: 1 replica, non-root user 1000, read-only root filesystem, port 6333, pinned by immutable digest in `kustomization.yaml` |
 | `service.yaml` | `ClusterIP` services `research-api-service` (port 80 to 8000) and `languagetool` (port 8010 to 8010) |
 | `service-qdrant.yaml` | `ClusterIP` service `qdrant` (port 6333) |
 | `ingress.yaml` | A GCE ingress for `api.research-platform.example.com` and a managed certificate |
 | `hpa.yaml` | `research-api-hpa`: 3 to 20 replicas on 70% CPU and 80% memory |
-| `networkpolicy.yaml` | Ingress to the API pods on 8000 and egress to Postgres (5432), Redis (6379), Temporal (7233), LanguageTool (8010), DNS and HTTPS outside the metadata address; `languagetool-netpol` permits ingress only from `research-api` on 8010 with empty egress |
+| `networkpolicy.yaml` | Ingress to the API pods on 8000 and egress to Postgres (5432), Redis (6379), Temporal (7233), LanguageTool (8010), DNS and HTTPS outside the metadata address; `languagetool-netpol` permits ingress only from `research-api` on 8010 with empty egress; `research-migrate-netpol` restricts `research-db-migrate` to empty ingress and egress only to Postgres (5432) and DNS (53) |
 
 No `secrets.yaml` exists in `k8s/`; secrets come from `external-secrets.yaml`, so the External Secrets Operator and the `ClusterSecretStore` must exist in the cluster first. `k8s/` has no Deployment for Postgres or Redis; `DATABASE_URL` and `REDIS_URL` come from the secret store. The deployment mounts `/tmp`, the JWT keys and the ReadWriteMany claim `research-platform-source-snapshots` (`pvc-source-snapshots.yaml`) at `/var/lib/cerebro/source_snapshots`; set `storageClassName` in that file to a class that supports ReadWriteMany.
 
@@ -91,22 +92,23 @@ Make targets `k8s-namespace`, `k8s-config`, `k8s-deploy` and `k8s-clean` apply o
 
 ### Pre-rollout ExternalSecret provisioning and reconciliation
 
-Before applying `k8s/external-secrets.yaml` or deploying `research-api`, provision both replay HMAC secret paths in the cloud secret store backing `ClusterSecretStore/research-platform-secret-store`:
+Before applying `k8s/external-secrets.yaml` or deploying `research-api`, provision the replay HMAC and migrator secret paths in the cloud secret store backing `ClusterSecretStore/research-platform-secret-store`:
 
 | Secret key | Cloud `remoteRef.key` path | Initial / steady-state value |
 |---|---|---|
 | `TOOL_BOUNDARY_REPLAY_HMAC_KEY` | `research-platform/tool-boundary-replay-hmac-key` | Pinned `>= 32`-character key (set to exact current `SECRET_KEY` UTF-8 bytes before rotating `SECRET_KEY`), or empty string `""` to default to `SECRET_KEY` |
 | `TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS` | `research-platform/tool-boundary-replay-hmac-previous-keys` | JSON array of retained prior `>= 32`-character keys ordered newest-to-oldest, or `[]` / `""` when no prior generation is retained |
+| `MIGRATION_DATABASE_URL` | `research-platform/migration-database-url` | PostgreSQL connection URL for schema owner `cerebro_migrator` (`BYPASSRLS`), mounted exclusively into `Job/research-db-migrate` (never into `Deployment/research-api`, which uses `cerebro_app` via `DATABASE_URL` with `SKIP_MIGRATIONS=1`) |
 
-If either remote path is missing, `ExternalSecret/research-platform-secrets` fails to reconcile. Note that `k8s/external-secrets.yaml` references the cluster-scoped `ClusterSecretStore/research-platform-secret-store` with unprefixed `research-platform/*` paths, so any two namespaces in the same cluster using the base overlay share the same PostgreSQL, Redis, and replay HMAC secrets unless configured with an isolated cluster or distinct secret store and backend.
+If any remote path is missing, `ExternalSecret/research-platform-secrets` or `ExternalSecret/research-platform-migration-secrets` fails to reconcile. Note that `k8s/external-secrets.yaml` references the cluster-scoped `ClusterSecretStore/research-platform-secret-store` with unprefixed `research-platform/*` paths, so any two namespaces in the same cluster using the base overlay share the same PostgreSQL, Redis, and replay HMAC secrets unless configured with an isolated cluster or distinct secret store and backend.
 
-Both `deploy-staging` and `deploy-production` in `.github/workflows/cd.yml` apply the `Namespace` object first, apply the `ExternalSecret` manifests, trigger an immediate forced refresh (`force-sync` annotation), wait for `Ready=True` (`reason=SecretSynced`) with a strictly newer `status.refreshTime`, and perform a **presence-only** key check before applying `deployment/research-api` (never printing secret values or base64 material):
+Both `deploy-staging` and `deploy-production` in `.github/workflows/cd.yml` apply the `Namespace` object first, apply all four `ExternalSecret` manifests, record each applied `metadata.generation`, trigger an immediate forced refresh (`force-sync` annotation), wait for explicit controller acknowledgement of the applied spec generation (`status.observedGeneration` and/or `Ready` condition `observedGeneration` equal to `metadata.generation`, never accepting missing or stale generations) plus `Ready=True` (`reason=SecretSynced`) and a strictly newer `status.refreshTime`, and perform a **presence-only** key check before running the migration Job or applying `deployment/research-api` (never printing secret values or base64 material):
 
 ```bash
-kubectl annotate externalsecret/research-platform-secrets -n <namespace> \
+kubectl annotate externalsecret/research-platform-secrets externalsecret/research-platform-migration-secrets -n <namespace> \
   "force-sync=$(date -u +%Y-%m-%dT%H:%M:%SZ)" --overwrite
 kubectl get externalsecret/research-platform-secrets -n <namespace> \
-  -o jsonpath='{.status.refreshTime}{" "}{.status.conditions[?(@.type=="Ready")].status}{" "}{.status.conditions[?(@.type=="Ready")].reason}{"\n"}'
+  -o jsonpath='{.metadata.generation}{" "}{.status.observedGeneration}{" "}{.status.refreshTime}{" "}{.status.conditions[?(@.type=="Ready")].status}{" "}{.status.conditions[?(@.type=="Ready")].reason}{"\n"}'
 kubectl get secret research-platform-secrets -n <namespace> -o json | python3 -c '
 import json, sys
 keys = set((json.load(sys.stdin).get("data") or {}).keys())
@@ -120,14 +122,14 @@ print("Present keys:", sorted(required))
 
 ## Continuous deployment
 
-`.github/workflows/cd.yml` runs on tags matching `v*`, pushes to `develop` and manual dispatch (inputs `environment`, `skip_tests`, `confirm_drained_cutover`, `confirm_staging_isolation_or_shared_fence`). Top-level `concurrency` (`group: cd-deployment-fence`, `cancel-in-progress: false`) serializes staging deploys, production deploys, release publication, and emergency rollback across runs so concurrent workflows cannot race. The `determine-environment` job maps a manual dispatch to its input, `develop` to `staging` and a `v*` tag to `production`.
+`.github/workflows/cd.yml` runs on tags matching `v*`, pushes to `develop` and manual dispatch (inputs `environment`, `skip_tests`, `confirm_drained_cutover`, `confirm_staging_isolation_or_shared_fence`). Top-level `concurrency` (`group: cd-deployment-fence`, `cancel-in-progress: false`) serializes staging deploys, production deploys, release publication, and emergency rollback across N13+ runs so concurrent workflows cannot race. Because historical pre-N13 tags and `origin/main` workflows do not belong to `cd-deployment-fence` and authenticate with legacy `GCP_SA_KEY`, N13+ workflows authenticate exclusively with a dedicated `GCP_FENCED_DEPLOY_SA_KEY` secret and fail closed if legacy `GCP_SA_KEY` is still present or if any other `cd.yml` workflow run is active/queued. The `determine-environment` job maps a manual dispatch to its input, `develop` to `staging` and a `v*` tag to `production`.
 
 1. `pre-deployment-checks` (skipped when `skip_tests` is `true`) installs the project, runs `pytest tests/test_api.py::TestHealthEndpoints` and runs `python scripts/verify_deployment_assets.py --allow-placeholder-digest k8s`, which renders `k8s/` and checks that Services, the Ingress, the HPA, volumes and Secrets reference rendered objects that every image is pinned by a well-formed `@sha256:<64 hex>` digest (the flag admits only the base's all-zero placeholder) and that no Ingress path or default backend reaches `/metrics` or a subpath.
-2. `build-image` builds the `production` target of the `Dockerfile` and pushes it to `gcr.io/<GCP_PROJECT_ID>/research-platform-api`, tagged with the Git tag (or the commit SHA outside a tag), and exports the pushed image digest. The deploy jobs fail unless that digest is `sha256:<64 hex>` (an empty digest would make `kustomize edit set image` drop it and deploy `:latest`), then re-run the validator without the flag on the edited overlay before applying it.
-3. `deploy-staging` uses environment-scoped GKE secrets (`environment: staging`) and enforces the **fail-closed cutover and backend isolation gate** before touching the cluster: automatic pushes to `develop` build the image and then fail closed at the gate. Manual `workflow_dispatch` requires both `confirm_drained_cutover=true` and `confirm_staging_isolation_or_shared_fence=true`, verifies `staging` has no HPA targeting `research-api`, `deployment/research-api` absent or explicitly at `spec.replicas=0` (with zero status replicas and no lingering `SKIP_MIGRATIONS=1`), and zero `app=research-api` pods, and verifies that every other active namespace on the cluster is either proven isolated (distinct `secretStoreRef`/`remoteRef.key` and distinct materialized `DATABASE_URL` and `REDIS_URL` SHA-256 digests) or equally fenced. Any forbidden or malformed `kubectl` read fails closed. It then applies the rendered `Namespace` before `ExternalSecret` resources, forces an ExternalSecret refresh (`force-sync`) and verifies a newer `status.refreshTime` with `Ready=True` (`SecretSynced`), performs a presence-only key check, rechecks the fence and backend isolation immediately before applying workloads, applies the full manifests, waits for `deployment/research-api`, and requests `/health` and `/ready` through the ingress address.
-4. `deploy-production` runs only for a `refs/tags/v*` ref and enforces the same **fail-closed operator cutover gate** for **every production `v*` tag, including same-generation releases**: automatic tag pushes build the image and fail closed at the gate without mutating the cluster or triggering `rollback`. Because no automated generation or attempt-fence detector exists, same-generation production tags intentionally follow the same `workflow_dispatch` (`confirm_drained_cutover=true`, HPA removed, `spec.replicas=0`, zero pods, `strategy.type: Recreate`, and every namespace sharing the backend fenced) procedure rather than inventing unsafe certainty about running workers. `deploy-production` applies the `Namespace` first, forces a fresh ExternalSecret sync (`force-sync` + newer `status.refreshTime` + `Ready=True`/`SecretSynced` + presence-only key check), rechecks the fence immediately before `kubectl apply`, marks `deployment_applied=true`, waits for rollout, checks `/health` and `/ready`, and sets `health_verified=true`.
+2. `build-image` authenticates with `GCP_FENCED_DEPLOY_SA_KEY`, builds the `production` target of the `Dockerfile` and pushes it to `gcr.io/<GCP_PROJECT_ID>/research-platform-api`, tagged with the Git tag (or the commit SHA outside a tag), and exports the pushed image digest. The deploy jobs fail unless that digest is `sha256:<64 hex>` (an empty digest would make `kustomize edit set image` drop it and deploy `:latest`), verify that both `Deployment/research-api` (with `strategy.type: Recreate`, `SKIP_MIGRATIONS=1`, and no migrator credentials) and `Job/research-db-migrate` (`parallelism: 1`, `completions: 1`, `backoffLimit: 0`, pinned to the exact digest) render cleanly, and re-run the validator without the flag on the edited overlay before applying it.
+3. `deploy-staging` uses environment-scoped GKE secrets (`environment: staging`, `GCP_FENCED_DEPLOY_SA_KEY`) and enforces the **fail-closed cutover, credential-fence, and backend isolation gate** before touching the cluster: automatic pushes to `develop` build the image and then fail closed at the gate. Manual `workflow_dispatch` requires both `confirm_drained_cutover=true` and `confirm_staging_isolation_or_shared_fence=true`, verifies legacy `GCP_SA_KEY` is removed and zero other `cd.yml` runs are active/queued, verifies `staging` has no HPA targeting `research-api`, `deployment/research-api` absent or explicitly at `spec.replicas=0` (with zero status replicas), zero `app=research-api` pods, and zero active `research-db-migrate` Jobs/pods, and verifies that every other active namespace on the cluster is either proven isolated (distinct `secretStoreRef`/`remoteRef.key` AND distinct verified credential-free PostgreSQL, migrator DB, and Redis endpoint/socket identities — rejecting loopback/unverifiable proxies or same-endpoint different-credential URLs) or equally fenced. Any forbidden or malformed `kubectl` or GitHub Actions API read fails closed. It then applies the rendered `Namespace` before all four `ExternalSecret` resources, forces an ExternalSecret refresh (`force-sync`) and verifies applied generation acknowledgement (`observedGeneration == metadata.generation`) plus a newer `status.refreshTime` with `Ready=True` (`SecretSynced`), performs a presence-only key check, rechecks the fence, credential/run fence, and backend isolation immediately before mutation, applies `ServiceAccount`/`NetworkPolicy`, runs the single fenced `Job/research-db-migrate` (`alembic upgrade head` as `cerebro_migrator`) to completion while API remains at 0 replicas, rechecks the fence, applies the remaining non-Job manifests (`Deployment/research-api` with `SKIP_MIGRATIONS=1`, Service, Ingress, HPA, etc.), waits for rollout, and verifies exact HTTP `200` on `/health` and `/ready` over HTTPS using `curl --resolve <ingress-host>:443:<ingress-ip>` with no redirect following.
+4. `deploy-production` runs only for a `refs/tags/v*` ref and enforces the same **fail-closed operator cutover, credential-fence, and backend isolation gate** for **every production `v*` tag, including same-generation releases**: automatic tag pushes build the image and fail closed at the gate without mutating the cluster or triggering `rollback`. Because no automated generation or attempt-fence detector exists, same-generation production tags intentionally follow the same `workflow_dispatch` (`confirm_drained_cutover=true`, legacy `GCP_SA_KEY` revoked/removed, zero other active `cd.yml` runs, HPA removed, `spec.replicas=0`, zero API pods, zero active migration Jobs/pods, `strategy.type: Recreate`, and every namespace sharing the backend fenced) procedure rather than inventing unsafe certainty about running workers. `deploy-production` applies the `Namespace` first, forces a fresh ExternalSecret sync (`force-sync` + `observedGeneration == metadata.generation` + newer `status.refreshTime` + `Ready=True`/`SecretSynced` + presence-only key check), rechecks the fence immediately before mutation, runs the single fenced `Job/research-db-migrate` to completion, marks `deployment_applied=true`, applies the remaining non-Job manifests (`Deployment/research-api` with `SKIP_MIGRATIONS=1`), waits for rollout, verifies exact HTTP `200` on `/health` and `/ready` via `curl --resolve <ingress-host>:443:<ingress-ip>` (no redirects), and sets `health_verified=true`.
 5. `publish-release` runs as a separate job (`needs: deploy-production`, `if: success() && needs.deploy-production.outputs.health_verified == 'true'`) and publishes the GitHub Release idempotently (checking `getReleaseByTag` first and treating a concurrent `422 already_exists` race from `release.yml` as success). Because `publish-release` is decoupled from `rollback`, a GitHub Release failure after a healthy deployment can never scale the production API to zero.
-6. `rollback` runs **only** when `deploy-production` fails after `deployment_applied == 'true'` and before `health_verified == 'true'`. It **never** executes automatic `kubectl rollout undo`: instead it fails closed on any `kubectl` read/mutation error, removes any HPA targeting `research-api`, scales `deployment/research-api` to `0`, waits until zero `app=research-api` pods remain, and opens an incident issue requiring manual drained rollback.
+6. `rollback` authenticates with `GCP_FENCED_DEPLOY_SA_KEY` and runs **only** when `deploy-production` fails after `deployment_applied == 'true'` and before `health_verified == 'true'`. It **never** executes automatic `kubectl rollout undo`: instead it fails closed on any `kubectl` read/mutation error, removes any HPA targeting `research-api`, scales `deployment/research-api` to `0`, waits until zero `app=research-api` pods remain, and opens an incident issue requiring manual drained rollback.
 
 ### Non-overlapping upgrade and rollback procedure (`origin/main` ↔ N13)
 
@@ -135,57 +137,96 @@ A rolling upgrade or automatic `kubectl rollout undo` is **not safe** across the
 
 #### Initial `origin/main` → N13 production upgrade
 
-1. Provision `research-platform/tool-boundary-replay-hmac-key` and `research-platform/tool-boundary-replay-hmac-previous-keys` in the cloud secret store (see [Pre-rollout ExternalSecret provisioning and reconciliation](#pre-rollout-externalsecret-provisioning-and-reconciliation)).
-2. Stop autoscaling and halt legacy pods across `production` **and every other namespace sharing PostgreSQL/Redis** (such as `staging` if not isolated) to prove non-overlap:
+1. **First-cutover legacy workflow drain and credential fence:** Pre-N13 tags and `origin/main` runs of `.github/workflows/cd.yml` do not participate in `cd-deployment-fence` and authenticate with legacy `GCP_SA_KEY`, so an in-flight legacy run or old-tag rerun can mutate the cluster concurrently with cutover. Before starting cutover:
+   - Drain or cancel every `in_progress`, `queued`, or `waiting` run of `.github/workflows/cd.yml` in GitHub Actions.
+   - Create a dedicated fenced deploy GCP service account key and store it in GitHub Actions as `GCP_FENCED_DEPLOY_SA_KEY`.
+   - Revoke/delete the legacy GCP service account key in GCP IAM (or strip its GKE write RBAC) **and** delete the legacy `GCP_SA_KEY` secret from GitHub Actions (and configure GitHub Environment required reviewers/tag protection on `staging` and `production`). N13's cutover gate fails closed if `GCP_SA_KEY` is still set or if any other `cd.yml` run is active.
+2. Provision `research-platform/tool-boundary-replay-hmac-key`, `research-platform/tool-boundary-replay-hmac-previous-keys`, and `research-platform/migration-database-url` (`cerebro_migrator`) in the cloud secret store (see [Pre-rollout ExternalSecret provisioning and reconciliation](#pre-rollout-externalsecret-provisioning-and-reconciliation)).
+3. Stop autoscaling and halt legacy pods across `production` **and every other namespace sharing PostgreSQL/Redis** (such as `staging` if not isolated) to prove non-overlap:
 
    ```bash
    kubectl delete hpa/research-api-hpa -n production --ignore-not-found
    kubectl scale deployment/research-api -n production --replicas=0
    kubectl wait --for=delete pod -l app=research-api -n production --timeout=5m
    kubectl get pods -n production -l app=research-api
+   kubectl get jobs -n production -l app=research-db-migrate
    ```
 
-3. Verify in PostgreSQL that zero non-terminal runs, attempts, or pending tool invocations remain (or cancel/terminalize and fence affected attempts before proceeding):
+4. Verify in PostgreSQL **as `cerebro_migrator` (`MIGRATION_DATABASE_URL`, `BYPASSRLS`) or a database superuser** — **NEVER as `cerebro_app` (`DATABASE_URL`) or `cerebro_maint`** — that zero non-terminal runs, attempts, or pending tool invocations remain across **all** tenants (or cancel/terminalize and fence affected attempts before proceeding). All tenant tables enforce `FORCE ROW LEVEL SECURITY`, so running a bare `SELECT` as `cerebro_app` silently returns `0` (or only a single tenant's rows) and hides active work in other tenants. Run with `psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1`:
 
    ```sql
-   SELECT count(*) FROM agent_runs
+   BEGIN READ ONLY;
+   SET LOCAL row_security = off;
+   DO $$
+   BEGIN
+     IF NOT EXISTS (
+       SELECT 1 FROM pg_roles
+       WHERE rolname = current_user AND (rolbypassrls OR rolsuper)
+     ) THEN
+       RAISE EXCEPTION
+         'Drain check must run as cerebro_migrator (BYPASSRLS) or superuser, not %',
+         current_user;
+     END IF;
+   END
+   $$;
+
+   SELECT count(*) AS active_runs FROM agent_runs
    WHERE status IN ('created', 'queued', 'running', 'cancelling');
 
-   SELECT count(*) FROM agent_task_attempts
+   SELECT count(*) AS active_attempts FROM agent_task_attempts
    WHERE status IN ('created', 'running', 'cancelling');
 
-   SELECT count(*) FROM agent_tool_invocations
+   SELECT count(*) AS pending_invocations FROM agent_tool_invocations
    WHERE status IN ('requested', 'running');
+   COMMIT;
    ```
 
    Every count must be `0` before starting N13 workers.
-4. Dispatch `.github/workflows/cd.yml` via `workflow_dispatch` on the `v*` release tag with `environment=production` and `confirm_drained_cutover=true`. Automatic tag pushes fail closed at the cutover gate without modifying the cluster.
+5. Dispatch `.github/workflows/cd.yml` via `workflow_dispatch` on the `v*` release tag with `environment=production` and `confirm_drained_cutover=true`. Automatic tag pushes fail closed at the cutover gate without modifying the cluster. CD runs the single fenced `Job/research-db-migrate` as `cerebro_migrator` to completion before applying `Deployment/research-api` (which runs as `cerebro_app` with `SKIP_MIGRATIONS=1`).
 
 #### Production rollback (N13 → `origin/main`)
 
-After N13 runs `alembic upgrade head`, the database `alembic_version` advances from `a1f4c8e2d9b7` (`origin/main` head) to `b2c3d4e5f6a7` (which adds nullable column `agent_tool_invocations.replay_scope_tag`). Starting a legacy `origin/main` image directly with default entrypoint settings **fails at container startup** because `docker/entrypoint.sh` executes `alembic upgrade head` against revision `b2c3d4e5f6a7`, which does not exist in the legacy image's migration scripts.
+After N13's `Job/research-db-migrate` runs `alembic upgrade head` as `cerebro_migrator`, the database `alembic_version` advances from `a1f4c8e2d9b7` (`origin/main` head) to `b2c3d4e5f6a7` (which adds nullable column `agent_tool_invocations.replay_scope_tag`). Starting a legacy `origin/main` image directly with default entrypoint settings **fails at container startup** both because `cerebro_app` has no privileges on `alembic_version` and because `docker/entrypoint.sh` executes `alembic upgrade head` against revision `b2c3d4e5f6a7`, which does not exist in the legacy image's migration scripts.
 
-1. Confirm `deployment/research-api` is halted at `0` replicas, `hpa/research-api-hpa` (and any other HPA targeting `research-api`) is absent, and zero `app=research-api` pods exist across `production` **and every other namespace sharing PostgreSQL/Redis**.
-2. Verify in PostgreSQL that zero non-terminal attempts exist and that no non-terminal attempt holds N13-tagged invocations (`replay_scope_tag IS NOT NULL`); fence/terminalize any affected attempt before starting `origin/main` pods so a legacy worker cannot retry an attempt that already wrote under N13:
+1. Confirm `deployment/research-api` is halted at `0` replicas, `hpa/research-api-hpa` (and any other HPA targeting `research-api`) is absent, zero `app=research-api` pods exist, and zero active `research-db-migrate` Jobs/pods exist across `production` **and every other namespace sharing PostgreSQL/Redis**.
+2. Verify in PostgreSQL **as `cerebro_migrator` (`MIGRATION_DATABASE_URL`, `BYPASSRLS`) or a database superuser** (NEVER `cerebro_app`, which silently hides rows under forced RLS) that zero non-terminal attempts exist across all tenants and that no non-terminal attempt holds N13-tagged invocations (`replay_scope_tag IS NOT NULL`); fence/terminalize any affected attempt before starting `origin/main` pods so a legacy worker cannot retry an attempt that already wrote under N13. Run with `psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1`:
 
    ```sql
-   SELECT a.attempt_id, a.status, count(i.tool_invocation_id) AS n13_invocations
+   BEGIN READ ONLY;
+   SET LOCAL row_security = off;
+   DO $$
+   BEGIN
+     IF NOT EXISTS (
+       SELECT 1 FROM pg_roles
+       WHERE rolname = current_user AND (rolbypassrls OR rolsuper)
+     ) THEN
+       RAISE EXCEPTION
+         'Rollback drain check must run as cerebro_migrator (BYPASSRLS) or superuser, not %',
+         current_user;
+     END IF;
+   END
+   $$;
+
+   SELECT a.organization_id, a.attempt_id, a.status, count(i.tool_invocation_id) AS n13_invocations
    FROM agent_task_attempts a
    LEFT JOIN agent_tool_invocations i
-     ON i.attempt_id = a.attempt_id AND i.replay_scope_tag IS NOT NULL
+     ON i.attempt_id = a.attempt_id
+    AND i.organization_id = a.organization_id
+    AND i.replay_scope_tag IS NOT NULL
    WHERE a.status IN ('created', 'running', 'cancelling')
-   GROUP BY a.attempt_id, a.status;
+   GROUP BY a.organization_id, a.attempt_id, a.status;
+   COMMIT;
    ```
 
-   This query must return `0` rows (and pending `agent_tool_invocations` count must be `0`).
+   This query must return `0` rows (and pending `agent_tool_invocations` count as `cerebro_migrator` must be `0`).
 3. Choose **one** of the two gated schema-compatibility paths before starting legacy pods:
    - **Option A — Explicitly verified additive-schema rollback (`SKIP_MIGRATIONS=1`):**
-     1. Inspect `alembic_version` in PostgreSQL (`SELECT version_num FROM alembic_version;`) and explicitly verify that the only applied revision above `a1f4c8e2d9b7` is `b2c3d4e5f6a7` (strictly additive nullable column `agent_tool_invocations.replay_scope_tag`). If any non-additive migration has run, Option A is **forbidden** — use Option B or restore a pre-upgrade backup.
-     2. Restore the prior `origin/main` release image/manifest with `SKIP_MIGRATIONS=1` set on `deployment/research-api` (keeping `strategy.type: Recreate` until cutover completes) so `docker/entrypoint.sh` skips `alembic upgrade head` instead of crashing on unknown revision `b2c3d4e5f6a7`.
-     3. Before any subsequent forward upgrade via `.github/workflows/cd.yml`, unset `SKIP_MIGRATIONS` (`kubectl set env deployment/research-api -n production SKIP_MIGRATIONS-`); the CD cutover gate fails closed if `SKIP_MIGRATIONS=1` remains on the live Deployment.
-   - **Option B — Fenced controlled Alembic downgrade (using the N13 image):**
-     1. Keep all writers halted across every namespace sharing PostgreSQL (`replicas=0`, HPA removed, zero pods), confirm retention acceptability of dropping `agent_tool_invocations.replay_scope_tag`, and take a pre-downgrade database backup/snapshot.
-     2. Run a one-shot controlled downgrade from an **N13** container image (which contains revision `b2c3d4e5f6a7`):
+     1. Connect as `cerebro_migrator` (`MIGRATION_DATABASE_URL`, since `cerebro_app` has no `alembic_version` privileges), inspect `alembic_version` (`SELECT version_num FROM alembic_version;`), and explicitly verify that the only applied revision above `a1f4c8e2d9b7` is `b2c3d4e5f6a7` (strictly additive nullable column `agent_tool_invocations.replay_scope_tag`). If any non-additive migration has run, Option A is **forbidden** — use Option B or restore a pre-upgrade backup.
+     2. Restore the prior `origin/main` release image/manifest with `SKIP_MIGRATIONS=1` set on `deployment/research-api` (keeping `strategy.type: Recreate` until cutover completes) so `docker/entrypoint.sh` skips `alembic upgrade head` instead of crashing on `alembic_version` privileges or unknown revision `b2c3d4e5f6a7`.
+     3. On any subsequent forward upgrade via `.github/workflows/cd.yml`, `Deployment/research-api` retains `SKIP_MIGRATIONS=1` (as `cerebro_app`) while CD runs the fenced `Job/research-db-migrate` (`alembic upgrade head` as `cerebro_migrator`) to completion before starting API pods.
+   - **Option B — Fenced controlled Alembic downgrade (using the N13 image as `cerebro_migrator`):**
+     1. Keep all writers halted across every namespace sharing PostgreSQL (`replicas=0`, HPA removed, zero API pods, zero active migration Jobs), confirm retention acceptability of dropping `agent_tool_invocations.replay_scope_tag`, and take a pre-downgrade database backup/snapshot.
+     2. Run a one-shot controlled downgrade from an **N13** container image (which contains revision `b2c3d4e5f6a7`) with `MIGRATION_DATABASE_URL` (`cerebro_migrator`):
 
         ```bash
         alembic downgrade a1f4c8e2d9b7
@@ -193,7 +234,7 @@ After N13 runs `alembic upgrade head`, the database `alembic_version` advances f
         ```
 
         Confirm `alembic current` reports `a1f4c8e2d9b7` before proceeding.
-     3. Restore the prior `origin/main` release manifest/image without `SKIP_MIGRATIONS=1` (keeping `strategy.type: Recreate` until pods are down) and then restore replicas/HPA.
+     3. Restore the prior `origin/main` release manifest/image (keeping `SKIP_MIGRATIONS=1` when runtime pods connect as `cerebro_app` without `alembic_version` privileges, and keeping `strategy.type: Recreate` until pods are down) and then restore replicas/HPA.
 
 No manifest in `k8s/` deploys a web image, so the workflow builds none. The verification steps do not request `/metrics`, which needs the metrics credential (see [monitoring](#monitoring)).
 

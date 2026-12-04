@@ -583,3 +583,105 @@ def test_tool_boundary_reference_documents_explicit_key_replay_scope_tag_and_nul
         "legacy_derived_idempotency_key" in doc or "legacy derived key" in doc.lower()
     )
     assert "IdempotencyConflictError" in doc
+
+
+def test_api_uses_skip_migrations_and_migrator_runs_in_isolated_job() -> None:
+    """API pods must run as cerebro_app with SKIP_MIGRATIONS=1 while a single fenced Job runs migrations as cerebro_migrator."""
+    (deployment,) = _docs(K8S / "deployment-api.yaml")
+    api_container = deployment["spec"]["template"]["spec"]["containers"][0]
+    api_env = {item["name"]: item.get("value") for item in api_container.get("env", [])}
+    assert str(api_env.get("SKIP_MIGRATIONS")) == "1", (
+        "Deployment/research-api must set SKIP_MIGRATIONS=1 because cerebro_app has no alembic_version privileges"
+    )
+    assert "MIGRATION_DATABASE_URL" not in api_env
+    assert "ROLES_ADMIN_DATABASE_URL" not in api_env
+    api_secret_refs = {
+        entry["secretRef"]["name"]
+        for entry in api_container.get("envFrom", [])
+        if "secretRef" in entry
+    }
+    assert "research-platform-migration-secrets" not in api_secret_refs
+
+    es_docs = {d["metadata"]["name"]: d for d in _docs(K8S / "external-secrets.yaml")}
+    app_secret_keys = {
+        item["secretKey"]
+        for item in es_docs["research-platform-secrets"]["spec"]["data"]
+    }
+    assert "MIGRATION_DATABASE_URL" not in app_secret_keys
+    assert "ROLES_ADMIN_DATABASE_URL" not in app_secret_keys
+
+    assert "research-platform-migration-secrets" in es_docs
+    mig_es = es_docs["research-platform-migration-secrets"]
+    assert mig_es["spec"]["target"]["name"] == "research-platform-migration-secrets"
+    mig_refs = {
+        item["secretKey"]: item["remoteRef"]["key"] for item in mig_es["spec"]["data"]
+    }
+    assert mig_refs == {
+        "MIGRATION_DATABASE_URL": "research-platform/migration-database-url"
+    }
+
+    job_path = K8S / "job-migrate.yaml"
+    assert job_path.is_file(), (
+        "k8s/job-migrate.yaml must define the fenced migration Job"
+    )
+    kustomization = yaml.safe_load(
+        (K8S / "kustomization.yaml").read_text(encoding="utf-8")
+    )
+    assert "job-migrate.yaml" in kustomization["resources"]
+
+    (job,) = _docs(job_path)
+    assert job["apiVersion"] == "batch/v1"
+    assert job["kind"] == "Job"
+    assert job["metadata"]["name"] == "research-db-migrate"
+    assert job["spec"]["parallelism"] == 1
+    assert job["spec"]["completions"] == 1
+    assert job["spec"]["backoffLimit"] == 0
+
+    pod_meta = job["spec"]["template"]["metadata"]
+    assert pod_meta["labels"]["app"] == "research-db-migrate"
+    assert pod_meta["labels"]["app"] != "research-api"
+
+    pod_spec = job["spec"]["template"]["spec"]
+    assert pod_spec["restartPolicy"] == "Never"
+    assert pod_spec["serviceAccountName"] == "research-platform-sa"
+    assert pod_spec["automountServiceAccountToken"] is False
+    assert pod_spec["securityContext"]["runAsNonRoot"] is True
+    assert pod_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+
+    (mig_container,) = pod_spec["containers"]
+    assert mig_container["image"] == "gcr.io/PROJECT_ID/research-platform-api"
+    assert mig_container["command"] == ["alembic"]
+    assert mig_container["args"] == ["upgrade", "head"]
+    assert mig_container["securityContext"]["allowPrivilegeEscalation"] is False
+    assert mig_container["securityContext"]["readOnlyRootFilesystem"] is True
+    assert mig_container["securityContext"]["capabilities"] == {"drop": ["ALL"]}
+    assert "requests" in mig_container["resources"]
+    assert "limits" in mig_container["resources"]
+
+    mig_secret_refs = {
+        entry["secretRef"]["name"]
+        for entry in mig_container.get("envFrom", [])
+        if "secretRef" in entry
+    }
+    mig_env_secret_refs = {
+        item["valueFrom"]["secretKeyRef"]["name"]
+        for item in mig_container.get("env", [])
+        if "valueFrom" in item and "secretKeyRef" in item["valueFrom"]
+    }
+    all_mig_secrets = mig_secret_refs | mig_env_secret_refs
+    assert "research-platform-migration-secrets" in all_mig_secrets
+    assert "research-platform-secrets" not in all_mig_secrets
+    assert "research-platform-jwt-keys" not in all_mig_secrets
+
+    netpols = {d["metadata"]["name"]: d for d in _docs(K8S / "networkpolicy.yaml")}
+    assert "research-migrate-netpol" in netpols
+    mig_netpol = netpols["research-migrate-netpol"]["spec"]
+    assert mig_netpol["podSelector"] == {"matchLabels": {"app": "research-db-migrate"}}
+    assert mig_netpol["policyTypes"] == ["Ingress", "Egress"]
+    assert mig_netpol["ingress"] == []
+    egress_ports = {
+        (p["protocol"], p["port"])
+        for rule in mig_netpol["egress"]
+        for p in rule.get("ports", [])
+    }
+    assert egress_ports == {("TCP", 5432), ("UDP", 53)}

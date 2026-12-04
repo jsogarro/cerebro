@@ -43,6 +43,8 @@ spec:
           name: http
           protocol: TCP
         env:
+        - name: SKIP_MIGRATIONS
+          value: "1"
         - name: POD_NAME
           valueFrom:
             fieldRef:
