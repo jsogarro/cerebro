@@ -7,7 +7,9 @@ so the downgrade is compared directly against the live parent revision's schema.
 from __future__ import annotations
 
 import inspect
+import math
 import os
+import re
 import subprocess
 import sys
 import uuid
@@ -37,6 +39,50 @@ DROP_REVISION = "e2b4d6f8a1c3"
 _DB_NAME_QUERY_KEYS = frozenset({"database", "dbname"})
 _DB_OVERRIDE_QUERY_KEYS = _DB_NAME_QUERY_KEYS | frozenset({"dsn"})
 _SQLALCHEMY_ASYNCPG_URL_OPTIONS = frozenset({"prepared_statement_cache_size"})
+_ASYNCPG_SSL_MODES = frozenset(
+    {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}
+)
+_ASYNCPG_TARGET_SESSION_ATTRS = frozenset(
+    {"any", "primary", "standby", "prefer-standby", "read-write", "read-only"}
+)
+_ASYNCPG_GSSLIBS = frozenset({"gssapi", "sspi"})
+_ASYNCPG_ENUM_URL_OPTIONS: dict[str, frozenset[str]] = {
+    "ssl": _ASYNCPG_SSL_MODES,
+    "target_session_attrs": _ASYNCPG_TARGET_SESSION_ATTRS,
+    "gsslib": _ASYNCPG_GSSLIBS,
+}
+_ASYNCPG_STRING_URL_OPTIONS = frozenset(
+    {
+        "ssl",
+        "command_timeout",
+        "target_session_attrs",
+        "gsslib",
+        "krbsrvname",
+        "passfile",
+    }
+)
+_SUPPORTED_ASYNCPG_URL_QUERY_OPTIONS = (
+    _SQLALCHEMY_ASYNCPG_URL_OPTIONS | _ASYNCPG_STRING_URL_OPTIONS
+)
+_SA_URL_QUERY_RE = re.compile(
+    r"""
+    ^[\w+]+://
+    (?:
+        [^:/]*
+        (?::[^@]*)?
+    @)?
+    (?:
+        (?:
+            \[[^/?]+\] |
+            [^/:?]+
+        )?
+        (?::[^/?]*)?
+    )?
+    (?:/[^?]*)?
+    (?:\?(?P<query>.*))?
+    """,
+    re.VERBOSE,
+)
 _MIGRATION_CREATED_ROLES: tuple[str, ...] = ("cerebro_app", "cerebro_maint")
 _ASYNCPG_CONNECT_SIGNATURE = inspect.signature(asyncpg.connect)
 
@@ -63,24 +109,57 @@ def _alembic_env(url: str) -> dict[str, str]:
     return env
 
 
+def _parse_url_preserving_blanks(raw_url: str) -> URL:
+    # Keep SQLAlchemy >=2.1.0 compatibility instead of using make_url(..., keep_blank_values=True)
+    # which was added in SQLAlchemy 2.1.6.
+    try:
+        parsed = make_url(raw_url)
+    except (ArgumentError, TypeError, ValueError):
+        raise ValueError("Invalid PostgreSQL server URL") from None
+    match = _SA_URL_QUERY_RE.match(raw_url)
+    raw_query = match.group("query") if match is not None else None
+    if raw_query is not None:
+        query: dict[str, str | tuple[str, ...]] = {}
+        for key, value in parse_qsl(raw_query, keep_blank_values=True):
+            if key in query:
+                existing = query[key]
+                query[key] = (
+                    (*existing, value)
+                    if isinstance(existing, tuple)
+                    else (existing, value)
+                )
+            else:
+                query[key] = value
+        parsed = parsed.set(query=query)
+    return parsed
+
+
 def _to_async_url(url: str) -> str:
     return (
-        make_url(url, keep_blank_values=True)
+        _parse_url_preserving_blanks(url)
         .set(drivername="postgresql+asyncpg")
         .render_as_string(hide_password=False)
     )
 
 
-def _query_items(raw_url: str, parsed: URL) -> tuple[tuple[str, str], ...]:
+def _parsed_query_items(parsed: URL) -> tuple[tuple[str, str], ...]:
     items: list[tuple[str, str]] = []
     for key, value in parsed.query.items():
         if isinstance(value, tuple):
             items.extend((key, item) for item in value)
         else:
             items.append((key, value))
+    return tuple(items)
+
+
+def _raw_query_items(raw_url: str) -> tuple[tuple[str, str], ...]:
+    return tuple(parse_qsl(urlsplit(raw_url).query, keep_blank_values=True))
+
+
+def _query_items(raw_url: str, parsed: URL) -> tuple[tuple[str, str], ...]:
+    items = list(_parsed_query_items(parsed))
     seen = set(items)
-    for raw_key, raw_val in parse_qsl(urlsplit(raw_url).query, keep_blank_values=True):
-        pair = (raw_key, raw_val)
+    for pair in _raw_query_items(raw_url):
         if pair not in seen:
             items.append(pair)
             seen.add(pair)
@@ -89,31 +168,59 @@ def _query_items(raw_url: str, parsed: URL) -> tuple[tuple[str, str], ...]:
 
 def _validate_query_items(query_items: tuple[tuple[str, str], ...]) -> None:
     for raw_key, raw_val in query_items:
-        if not raw_val.strip():
-            raise ValueError(
-                f"Invalid URL query option {raw_key!r}: value cannot be empty"
-            )
+        if not raw_key.strip() or not raw_val.strip():
+            raise ValueError("Invalid URL query option: empty query key or value")
 
 
 def _validate_dialect_options(dialect_kwargs: dict[str, object]) -> None:
     if "prepared_statement_cache_size" in dialect_kwargs:
         cache_size = dialect_kwargs["prepared_statement_cache_size"]
-        if not isinstance(cache_size, int) or cache_size < 0:
+        if (
+            not isinstance(cache_size, int)
+            or isinstance(cache_size, bool)
+            or cache_size < 0
+        ):
             raise ValueError(
-                "Invalid SQLAlchemy asyncpg option "
-                f"'prepared_statement_cache_size': {cache_size!r}"
+                "Invalid SQLAlchemy asyncpg option 'prepared_statement_cache_size'"
             )
 
 
+def _validate_command_timeout(raw_value: str) -> None:
+    try:
+        parsed_timeout = float(raw_value)
+    except ValueError:
+        raise ValueError("Invalid asyncpg command_timeout option in URL") from None
+    if not math.isfinite(parsed_timeout) or parsed_timeout <= 0:
+        raise ValueError("Invalid asyncpg command_timeout option in URL")
+
+
+def _validate_driver_query_options(parsed: URL) -> None:
+    grouped: dict[str, list[str]] = {}
+    for key, value in _parsed_query_items(parsed):
+        if key not in _SUPPORTED_ASYNCPG_URL_QUERY_OPTIONS:
+            raise ValueError("Unsupported asyncpg connection option in URL")
+        grouped.setdefault(key, []).append(value)
+
+    for key, values in grouped.items():
+        if key in _SQLALCHEMY_ASYNCPG_URL_OPTIONS:
+            continue
+        if len(values) != 1:
+            raise ValueError("Duplicate asyncpg connection option in URL")
+        raw_value = values[0]
+        allowed_values = _ASYNCPG_ENUM_URL_OPTIONS.get(key)
+        if allowed_values is not None and raw_value not in allowed_values:
+            raise ValueError("Invalid asyncpg connection option in URL")
+        if key == "command_timeout":
+            _validate_command_timeout(raw_value)
+
+
 def _validate_asyncpg_url(url: str) -> dict[str, object]:
-    parsed = make_url(url, keep_blank_values=True).set(drivername="postgresql+asyncpg")
+    parsed = _parse_url_preserving_blanks(url).set(drivername="postgresql+asyncpg")
     _validate_query_items(_query_items(url, parsed))
     try:
         args, connect_kwargs = parsed.get_dialect()().create_connect_args(parsed)
-    except (ArgumentError, TypeError, ValueError) as exc:
-        raise ValueError(
-            f"Unsupported asyncpg connection option in URL: {exc}"
-        ) from exc
+    except (ArgumentError, TypeError, ValueError):
+        raise ValueError("Unsupported asyncpg connection option in URL") from None
 
     driver_kwargs = dict(connect_kwargs)
     dialect_kwargs = {
@@ -122,27 +229,26 @@ def _validate_asyncpg_url(url: str) -> dict[str, object]:
         if key in driver_kwargs
     }
     _validate_dialect_options(dialect_kwargs)
+    _validate_driver_query_options(parsed)
     try:
         _ASYNCPG_CONNECT_SIGNATURE.bind(*args, **driver_kwargs)
-    except TypeError as exc:
-        raise ValueError(
-            f"Unsupported asyncpg connection option in URL: {exc}"
-        ) from exc
+    except TypeError:
+        raise ValueError("Unsupported asyncpg connection option in URL") from None
     return dict(connect_kwargs)
 
 
-def _normalize_server_url(raw_url: str) -> str:
-    parsed = make_url(raw_url, keep_blank_values=True)
-    backend = parsed.drivername.split("+", 1)[0]
-    if backend not in {"postgres", "postgresql"}:
-        raise ValueError(f"Expected a PostgreSQL URL, got driver {parsed.drivername!r}")
+def _extract_db_candidates(raw_url: str, parsed: URL) -> list[str]:
+    candidates: list[str] = [parsed.database] if parsed.database else []
+    parsed_items = _parsed_query_items(parsed)
+    parsed_item_set = set(parsed_items)
+    for raw_key, raw_val in _raw_query_items(raw_url):
+        if (
+            raw_key.lower() in _DB_OVERRIDE_QUERY_KEYS
+            and (raw_key, raw_val) not in parsed_item_set
+        ):
+            raise ValueError("Ambiguous server URL: conflicting database targets")
 
-    candidates: list[str] = []
-    if parsed.database:
-        candidates.append(parsed.database)
-
-    query_items = _query_items(raw_url, parsed)
-    for raw_key, raw_val in query_items:
+    for raw_key, raw_val in parsed_items:
         lowered = raw_key.lower()
         if lowered == "dsn":
             raise ValueError(
@@ -150,18 +256,22 @@ def _normalize_server_url(raw_url: str) -> str:
             )
         if lowered in _DB_NAME_QUERY_KEYS:
             if not raw_val.strip():
-                raise ValueError(
-                    f"Ambiguous server URL: empty database query parameter {raw_key!r}"
-                )
+                raise ValueError("Ambiguous server URL: empty database query parameter")
             candidates.append(raw_val)
+    return candidates
 
-    distinct_dbs = dict.fromkeys(candidates)
+
+def _normalize_server_url(raw_url: str) -> str:
+    parsed = _parse_url_preserving_blanks(raw_url)
+    backend = parsed.drivername.split("+", 1)[0]
+    if backend not in {"postgres", "postgresql"}:
+        raise ValueError("Expected a PostgreSQL server URL")
+
+    distinct_dbs = dict.fromkeys(_extract_db_candidates(raw_url, parsed))
     if not distinct_dbs:
         raise ValueError("Server URL must specify a database name")
     if len(distinct_dbs) > 1:
-        raise ValueError(
-            f"Ambiguous server URL: conflicting database targets {tuple(distinct_dbs)!r}"
-        )
+        raise ValueError("Ambiguous server URL: conflicting database targets")
 
     resolved_db = next(iter(distinct_dbs))
     override_keys = tuple(
@@ -178,7 +288,7 @@ def _normalize_server_url(raw_url: str) -> str:
 
 
 def _with_database(base_url: str, db_name: str) -> str:
-    parsed = make_url(base_url, keep_blank_values=True)
+    parsed = _parse_url_preserving_blanks(base_url)
     override_keys = tuple(
         key for key in parsed.query if key.lower() in _DB_OVERRIDE_QUERY_KEYS
     )

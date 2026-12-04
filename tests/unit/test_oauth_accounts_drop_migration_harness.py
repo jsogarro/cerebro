@@ -16,6 +16,7 @@ import inspect
 import re
 import subprocess
 import sys
+import traceback
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -27,7 +28,7 @@ import asyncpg
 import pytest
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import async_engine_from_config, create_async_engine
 from sqlalchemy.pool import NullPool
 
 import src.models.db  # noqa: F401 - register all ORM models on Base.metadata
@@ -43,7 +44,7 @@ _DIALECT_URL_OPTIONS = frozenset({"prepared_statement_cache_size"})
 
 def _effective_asyncpg_connect_args(url: str) -> dict[str, Any]:
     """Return effective SQLAlchemy asyncpg connect kwargs and verify driver args."""
-    parsed = make_url(url, keep_blank_values=True)
+    parsed = drop_mod._parse_url_preserving_blanks(url)
     args, kwargs = parsed.get_dialect()().create_connect_args(parsed)
     assert args == []
     driver_kwargs = dict(kwargs)
@@ -799,6 +800,324 @@ async def test_sqlalchemy_asyncpg_dialect_consumes_prepared_statement_cache_size
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("bad_url", "forbidden_tokens"),
+    [
+        (
+            "postgresql://tester:p?database=S3CR3T_PW@127.0.0.1:5432/shared_base",
+            ("S3CR3T_PW", "shared_base", "127.0.0.1"),
+        ),
+        (
+            "postgresql://tester:p?dbname=S3CR3T_PW@127.0.0.1:5432/",
+            ("S3CR3T_PW", "127.0.0.1"),
+        ),
+        (
+            "postgresql://tester:S3CR3T_PW@127.0.0.1:5432/shared_base?database=S3CR3T_DB",
+            ("S3CR3T_PW", "S3CR3T_DB", "shared_base"),
+        ),
+        (
+            "postgresql://tester:S3CR3T_PW@127.0.0.1:5432/shared_base?prepared_statement_cache_size=S3CR3T_VAL",
+            ("S3CR3T_PW", "S3CR3T_VAL"),
+        ),
+        (
+            "postgresql://tester:S3CR3T_PW@127.0.0.1:5432/shared_base?prepared_statement_cache_size=-99991",
+            ("S3CR3T_PW", "-99991"),
+        ),
+        (
+            "postgresql://tester:S3CR3T_PW@127.0.0.1:5432/shared_base?S3CR3T_KEY=1",
+            ("S3CR3T_PW", "S3CR3T_KEY"),
+        ),
+        (
+            "postgresql://tester:S3CR3T_PW@127.0.0.1:5432/shared_base?S3CR3T_KEY=",
+            ("S3CR3T_PW", "S3CR3T_KEY"),
+        ),
+        (
+            "postgresql://tester:S3CR3T_PW@127.0.0.1:5432/shared_base?S3CR3T_KEY",
+            ("S3CR3T_PW", "S3CR3T_KEY"),
+        ),
+        (
+            "postgresql://tester:S3CR3T_PW@127.0.0.1:5432/shared_base?dsn=postgresql://owner:S3CR3T_DSN@127.0.0.1:5432/owner",
+            ("S3CR3T_PW", "S3CR3T_DSN"),
+        ),
+        (
+            "postgresql://tester:S3CR3T_PW@127.0.0.1:S3CR3T_PORT/shared_base",
+            ("S3CR3T_PW", "S3CR3T_PORT"),
+        ),
+        (
+            "mysql+S3CR3T_DRV://tester:S3CR3T_PW@127.0.0.1:5432/shared_base",
+            ("S3CR3T_PW", "S3CR3T_DRV"),
+        ),
+        (
+            "postgresql://tester:S3CR3T_PW@127.0.0.1:5432/shared_base?ssl=S3CR3T_VAL",
+            ("S3CR3T_PW", "S3CR3T_VAL"),
+        ),
+        (
+            "postgresql://tester:S3CR3T_PW@127.0.0.1:5432/shared_base?command_timeout=S3CR3T_VAL",
+            ("S3CR3T_PW", "S3CR3T_VAL"),
+        ),
+        (
+            "postgresql://tester:S3CR3T_PW@127.0.0.1:5432/shared_base?timeout=30",
+            ("S3CR3T_PW", "30"),
+        ),
+    ],
+)
+async def test_url_validation_errors_never_leak_passwords_or_url_values(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_url: str,
+    forbidden_tokens: tuple[str, ...],
+) -> None:
+    engine_calls: list[str] = []
+
+    def fail_if_called(url: str, **_kwargs: Any) -> Any:
+        engine_calls.append(url)
+        pytest.fail(f"create_async_engine must not be called for invalid URL: {url}")
+
+    monkeypatch.setattr(drop_mod, "create_async_engine", fail_if_called)
+
+    def assert_sanitized(exc: BaseException) -> None:
+        rendered = str(exc) + "\n" + "".join(traceback.format_exception(exc))
+        assert exc.__cause__ is None
+        for token in forbidden_tokens:
+            assert token not in rendered
+
+    with pytest.raises(ValueError) as norm_exc:
+        drop_mod._normalize_server_url(bad_url)
+    assert_sanitized(norm_exc.value)
+
+    with pytest.raises(ValueError) as disp_exc:
+        async with drop_mod._disposable_database(bad_url):
+            pytest.fail("body must not run for invalid URL")
+    assert_sanitized(disp_exc.value)
+
+    monkeypatch.setenv("MIGRATION_TEST_DATABASE_URL", bad_url)
+    with pytest.raises(ValueError) as srv_exc, drop_mod._migration_server():
+        pytest.fail("server context must not yield for invalid URL")
+    assert_sanitized(srv_exc.value)
+
+    assert engine_calls == []
+
+
+@pytest.mark.asyncio
+async def test_url_helpers_are_compatible_with_sqlalchemy_2_1_0_make_url_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SQLAlchemy 2.1.0..2.1.5 make_url does not accept keep_blank_values."""
+    real_make_url = make_url
+    engine_calls: list[str] = []
+
+    def sa_2_1_0_make_url(name_or_url: Any) -> Any:
+        return real_make_url(name_or_url)
+
+    def fail_if_called(url: str, **_kwargs: Any) -> Any:
+        engine_calls.append(url)
+        pytest.fail(f"create_async_engine must not be called for invalid URL: {url}")
+
+    monkeypatch.setattr(drop_mod, "make_url", sa_2_1_0_make_url)
+    monkeypatch.setattr(drop_mod, "create_async_engine", fail_if_called)
+
+    valid_url = (
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base"
+        "?dbname=shared_base&prepared_statement_cache_size=0"
+        "&command_timeout=10&ssl=disable"
+    )
+    normalized = drop_mod._normalize_server_url(valid_url)
+    assert normalized == (
+        "postgresql://tester:p%23w@127.0.0.1:5432/shared_base"
+        "?command_timeout=10&prepared_statement_cache_size=0&ssl=disable"
+    )
+    assert drop_mod._effective_asyncpg_database(normalized) == "shared_base"
+    disposable = drop_mod._with_database(normalized, "oauth_drop_test_deadbeef1234")
+    assert (
+        drop_mod._effective_asyncpg_database(disposable)
+        == "oauth_drop_test_deadbeef1234"
+    )
+    assert drop_mod._to_async_url(disposable).startswith("postgresql+asyncpg://")
+
+    for bad_url in (
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?unknown_opt=",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?unknown_opt",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?prepared_statement_cache_size=",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?prepared_statement_cache_size",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?database=",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?dbname",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?database=other",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&prepared_statement_cache_size=",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?=",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?=val",
+    ):
+        with pytest.raises(ValueError):
+            drop_mod._normalize_server_url(bad_url)
+        with pytest.raises(ValueError):
+            drop_mod._validate_asyncpg_url(bad_url)
+        if "database" not in bad_url.lower() and "dbname" not in bad_url.lower():
+            disposable_bad = drop_mod._with_database(
+                bad_url, "oauth_drop_test_0123456789ab"
+            )
+            with pytest.raises(ValueError):
+                drop_mod._validate_asyncpg_url(disposable_bad)
+        with pytest.raises(ValueError):
+            async with drop_mod._disposable_database(bad_url):
+                pytest.fail("body must not run for invalid URL")
+
+    assert engine_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?timeout=30",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?timeout=30.5",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?statement_cache_size=0",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?statement_cache_size=100",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?max_cached_statement_lifetime=300",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?max_cacheable_statement_size=15360",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&timeout=30",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&statement_cache_size=0",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?direct_tls=true",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?direct_tls=false",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?server_settings=application_name=test",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?loop=default",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?connection_class=Connection",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?record_class=Record",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?service=my_service",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?servicefile=/tmp/pg_service.conf",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?host=other.invalid",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?port=5432",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?user=other",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?password=other",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?ssl=bogus",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?ssl=disable&ssl=require",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?command_timeout=0",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?command_timeout=-5",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?command_timeout=abc",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?command_timeout=nan",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?command_timeout=inf",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?command_timeout=10&command_timeout=20",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?target_session_attrs=bogus",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?target_session_attrs=any&target_session_attrs=read-write",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?gsslib=bogus",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?krbsrvname=a&krbsrvname=b",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?passfile=/tmp/a&passfile=/tmp/b",
+    ],
+)
+async def test_non_string_or_invalid_asyncpg_url_options_rejected_before_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_url: str,
+) -> None:
+    engine_calls: list[str] = []
+
+    def fail_if_called(url: str, **_kwargs: Any) -> Any:
+        engine_calls.append(url)
+        pytest.fail(f"create_async_engine must not be called for invalid URL: {url}")
+
+    monkeypatch.setattr(drop_mod, "create_async_engine", fail_if_called)
+
+    with pytest.raises(ValueError):
+        drop_mod._normalize_server_url(bad_url)
+
+    with pytest.raises(ValueError):
+        drop_mod._validate_asyncpg_url(bad_url)
+
+    with pytest.raises(ValueError):
+        async with drop_mod._disposable_database(bad_url):
+            pytest.fail("body must not run for invalid asyncpg URL option")
+
+    monkeypatch.setenv("MIGRATION_TEST_DATABASE_URL", bad_url)
+    with pytest.raises(ValueError), drop_mod._migration_server():
+        pytest.fail("server context must not yield for invalid asyncpg URL option")
+
+    assert engine_calls == []
+
+
+@pytest.mark.asyncio
+async def test_normalized_disposable_and_alembic_urls_reach_real_asyncpg_driver_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admin, disposable, and Alembic URLs must pass real asyncpg.connect validation."""
+
+    class _DriverBoundaryReachedError(RuntimeError):
+        pass
+
+    raw_url = (
+        "postgresql://tester:p#w@127.0.0.1:1/shared_base"
+        "?dbname=shared_base&prepared_statement_cache_size=0"
+        "&command_timeout=10&target_session_attrs=read-write"
+        "&gsslib=gssapi&krbsrvname=postgres&passfile=/tmp/pgpass&ssl=disable"
+    )
+    normalized = drop_mod._normalize_server_url(raw_url)
+    disposable_db = "oauth_drop_test_0123456789ab"
+    disposable = drop_mod._with_database(normalized, disposable_db)
+    alembic_url = _resolve_alembic_env_url(drop_mod._alembic_env(disposable))
+
+    captured: list[tuple[Any, Any]] = []
+
+    async def stop_before_socket(
+        *,
+        params: Any,
+        config: Any,
+        **_kwargs: Any,
+    ) -> Any:
+        captured.append((params, config))
+        raise _DriverBoundaryReachedError("reached asyncpg socket boundary")
+
+    monkeypatch.setattr(asyncpg.connect_utils, "_connect_addr", stop_before_socket)
+
+    admin_engine = create_async_engine(
+        drop_mod._to_async_url(normalized),
+        isolation_level="AUTOCOMMIT",
+        poolclass=NullPool,
+    )
+    disposable_engine = create_async_engine(
+        drop_mod._to_async_url(disposable),
+        poolclass=NullPool,
+    )
+    alembic_engine = async_engine_from_config(
+        {"sqlalchemy.url": alembic_url},
+        prefix="sqlalchemy.",
+        poolclass=NullPool,
+    )
+    try:
+        for engine in (admin_engine, disposable_engine, alembic_engine):
+            with pytest.raises(_DriverBoundaryReachedError):
+                async with engine.connect():
+                    pass
+    finally:
+        await admin_engine.dispose()
+        await disposable_engine.dispose()
+        await alembic_engine.dispose()
+
+    assert [params.database for params, _ in captured] == [
+        "shared_base",
+        disposable_db,
+        disposable_db,
+    ]
+    for params, config in captured:
+        assert params.password == "p#w"
+        assert params.sslmode == asyncpg.connect_utils.SSLMode.disable
+        assert (
+            params.target_session_attrs
+            == asyncpg.connect_utils.SessionAttribute.read_write
+        )
+        assert params.gsslib == "gssapi"
+        assert params.krbsrvname == "postgres"
+        assert config.command_timeout == 10.0
+
+    # Confirm raw string numeric options genuinely fail at the real asyncpg boundary
+    for raw_bad_query in ("timeout=30", "statement_cache_size=0"):
+        bad_engine = create_async_engine(
+            f"postgresql+asyncpg://tester:pw@127.0.0.1:1/shared_base?{raw_bad_query}",
+            poolclass=NullPool,
+        )
+        try:
+            with pytest.raises(TypeError):
+                async with bad_engine.connect():
+                    pass
+        finally:
+            await bad_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "bad_url",
     [
         "postgresql://tester:p#w@127.0.0.1:5432/shared_base?database=other",
@@ -911,25 +1230,24 @@ async def test_blank_and_bare_query_options_rejected_before_normalization_and_en
             {"password": "p#w", "prepared_statement_cache_size": 0, "ssl": "disable"},
         ),
         (
-            "postgresql://tester:p#w@127.0.0.1:5432/shared_base?database=shared_base&prepared_statement_cache_size=0&ssl=disable&timeout=30",
-            "postgresql://tester:p%23w@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&ssl=disable&timeout=30",
+            "postgresql://tester:p#w@127.0.0.1:5432/shared_base?database=shared_base&prepared_statement_cache_size=0&ssl=disable&command_timeout=10",
+            "postgresql://tester:p%23w@127.0.0.1:5432/shared_base?command_timeout=10&prepared_statement_cache_size=0&ssl=disable",
             {
                 "password": "p#w",
                 "prepared_statement_cache_size": 0,
                 "ssl": "disable",
-                "timeout": "30",
+                "command_timeout": "10",
             },
         ),
         (
-            "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&timeout=30&command_timeout=10&statement_cache_size=0&target_session_attrs=read-write&ssl=disable",
-            "postgresql://tester:pw@127.0.0.1:5432/shared_base?command_timeout=10&prepared_statement_cache_size=0&ssl=disable&statement_cache_size=0&target_session_attrs=read-write&timeout=30",
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&command_timeout=10&target_session_attrs=read-write&gsslib=gssapi&ssl=disable",
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?command_timeout=10&gsslib=gssapi&prepared_statement_cache_size=0&ssl=disable&target_session_attrs=read-write",
             {
                 "password": "pw",
                 "prepared_statement_cache_size": 0,
-                "timeout": "30",
                 "command_timeout": "10",
-                "statement_cache_size": "0",
                 "target_session_attrs": "read-write",
+                "gsslib": "gssapi",
                 "ssl": "disable",
             },
         ),
