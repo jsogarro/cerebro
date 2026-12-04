@@ -77,6 +77,7 @@ quarantined zone: unredacted at rest, redacted on every read that leaves it.
 import hashlib
 import json
 import re
+from bisect import bisect_right
 from collections.abc import Mapping, Sequence
 from typing import Final
 
@@ -121,8 +122,17 @@ _CREDENTIAL_VALUE_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"AIza[0-9A-Za-z_-]{35}"),
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{16,}=*"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*KEY-----"),
-    re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"),
+)
+
+_PEM_BEGIN_RE: Final[re.Pattern[str]] = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
+)
+_PEM_END_RE: Final[re.Pattern[str]] = re.compile(r"-----END [A-Z ]*KEY-----")
+_URL_SCHEME_CHARS: Final[frozenset[str]] = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+.-"
+)
+_URL_CREDENTIAL_AUTHORITY_RE: Final[re.Pattern[str]] = re.compile(
+    r"[^\s/:@]*+:[^\s/@]++@"
 )
 
 _KEY_SEPARATORS: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9]")
@@ -178,18 +188,260 @@ configuration error and is rejected rather than applied.
 """
 
 
+def _validate_known_secret_values(known_secret_values: frozenset[str]) -> None:
+    short = sorted(
+        secret
+        for secret in known_secret_values
+        if len(secret) < MIN_REDACTABLE_SECRET_LENGTH
+    )
+    if short:
+        raise ValueError(
+            f"{len(short)} known secret value(s) are too short to redact by "
+            f"value; minimum is {MIN_REDACTABLE_SECRET_LENGTH} characters"
+        )
+
+
+def _pem_private_key_spans(text: str) -> list[tuple[int, int]]:
+    if "PRIVATE KEY-----" not in text or "-----END " not in text:
+        return []
+    ends = list(_PEM_END_RE.finditer(text))
+    if not ends:
+        return []
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    end_idx = 0
+    for begin in _PEM_BEGIN_RE.finditer(text):
+        if begin.start() < cursor:
+            continue
+        while end_idx < len(ends) and ends[end_idx].start() < begin.end():
+            end_idx += 1
+        if end_idx >= len(ends):
+            break
+        end = ends[end_idx]
+        spans.append((begin.start(), end.end()))
+        cursor = end.end()
+        end_idx += 1
+    return spans
+
+
+def _url_credential_spans(text: str) -> list[tuple[int, int]]:
+    if "://" not in text:
+        return []
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    pos = 0
+    while (sep := text.find("://", pos)) != -1:
+        creds = _URL_CREDENTIAL_AUTHORITY_RE.match(text, sep + 3)
+        if creds is None:
+            pos = sep + 3
+            continue
+        walk = sep
+        scheme_start = -1
+        while walk > cursor and text[walk - 1] in _URL_SCHEME_CHARS:
+            walk -= 1
+            ch = text[walk]
+            if (
+                ch.isascii()
+                and ch.isalpha()
+                and (
+                    walk == 0 or not (text[walk - 1].isalnum() or text[walk - 1] == "_")
+                )
+            ):
+                scheme_start = walk
+        if scheme_start == -1:
+            pos = sep + 3
+            continue
+        spans.append((scheme_start, creds.end()))
+        cursor = creds.end()
+        pos = cursor
+    return spans
+
+
+def merge_sensitive_spans(
+    spans: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Return sorted, non-overlapping spans merged from ``spans``."""
+    if len(spans) <= 1:
+        return list(spans)
+    ordered = sorted(spans)
+    merged = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start < prev_end:
+            if end > prev_end:
+                merged[-1] = (prev_start, end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _find_raw_sensitive_spans(
+    text: str, known_secret_values: frozenset[str]
+) -> list[tuple[int, int]]:
+    if text == REDACTION_MARKER:
+        return []
+    spans: list[tuple[int, int]] = []
+    for secret in known_secret_values:
+        length = len(secret)
+        step = next(
+            (i for i in range(1, length) if secret.startswith(secret[i:])),
+            length,
+        )
+        pos = 0
+        while (idx := text.find(secret, pos)) != -1:
+            spans.append((idx, idx + length))
+            pos = idx + step
+    for pattern in _CREDENTIAL_VALUE_PATTERNS:
+        spans.extend((match.start(), match.end()) for match in pattern.finditer(text))
+    spans.extend(_pem_private_key_spans(text))
+    spans.extend(_url_credential_spans(text))
+    return merge_sensitive_spans(spans)
+
+
+def _build_masked_text_with_map(
+    text: str, spans: Sequence[tuple[int, int]]
+) -> tuple[str, list[tuple[int, int, int, int, bool]], list[int]]:
+    marker_len = len(REDACTION_MARKER)
+    parts: list[str] = []
+    segments: list[tuple[int, int, int, int, bool]] = []
+    segment_starts: list[int] = []
+    cursor = 0
+    masked_cursor = 0
+    for span_start, span_end in spans:
+        if span_start > cursor:
+            chunk = text[cursor:span_start]
+            parts.append(chunk)
+            segments.append(
+                (masked_cursor, masked_cursor + len(chunk), cursor, span_start, False)
+            )
+            segment_starts.append(masked_cursor)
+            masked_cursor += len(chunk)
+        parts.append(REDACTION_MARKER)
+        segments.append(
+            (masked_cursor, masked_cursor + marker_len, span_start, span_end, True)
+        )
+        segment_starts.append(masked_cursor)
+        masked_cursor += marker_len
+        cursor = span_end
+    if cursor < len(text):
+        chunk = text[cursor:]
+        parts.append(chunk)
+        segments.append(
+            (masked_cursor, masked_cursor + len(chunk), cursor, len(text), False)
+        )
+        segment_starts.append(masked_cursor)
+    return "".join(parts), segments, segment_starts
+
+
+def _map_masked_spans(
+    masked_spans: Sequence[tuple[int, int]],
+    segments: Sequence[tuple[int, int, int, int, bool]],
+    segment_starts: Sequence[int],
+) -> list[tuple[int, int]]:
+    mapped: list[tuple[int, int]] = []
+    for m_start, m_end in masked_spans:
+        start_seg = segments[bisect_right(segment_starts, m_start) - 1]
+        orig_start = (
+            start_seg[2] if start_seg[4] else start_seg[2] + (m_start - start_seg[0])
+        )
+        end_seg = segments[bisect_right(segment_starts, m_end - 1) - 1]
+        orig_end = end_seg[3] if end_seg[4] else end_seg[2] + (m_end - end_seg[0])
+        mapped.append((orig_start, orig_end))
+    return mapped
+
+
+def _find_sensitive_spans(
+    text: str, known_secret_values: frozenset[str]
+) -> list[tuple[int, int]]:
+    spans = _find_raw_sensitive_spans(text, known_secret_values)
+    # Re-scan after applying markers and map newly exposed spans back to source
+    # offsets until fixed point so masking a secret cannot create a word boundary
+    # that leaves an adjacent Bearer token or URL credential intact.
+    while spans:
+        masked, segments, segment_starts = _build_masked_text_with_map(text, spans)
+        followup = _find_raw_sensitive_spans(masked, known_secret_values)
+        if not followup:
+            break
+        mapped = _map_masked_spans(followup, segments, segment_starts)
+        combined = merge_sensitive_spans([*spans, *mapped])
+        if combined == spans:
+            break
+        spans = combined
+    return spans
+
+
+def sensitive_spans(
+    text: str, *, known_secret_values: frozenset[str] = frozenset()
+) -> list[tuple[int, int]]:
+    """Return sorted, non-overlapping sensitive character ranges in ``text``."""
+    _validate_known_secret_values(known_secret_values)
+    return _find_sensitive_spans(text, known_secret_values)
+
+
+def _apply_redaction_spans(
+    text: str, start: int, end: int, spans: Sequence[tuple[int, int]]
+) -> str:
+    out: list[str] = []
+    cursor = start
+    for span_start, span_end in spans:
+        if span_end <= start:
+            continue
+        if span_start >= end:
+            break
+        cut_start = max(span_start, start)
+        cut_end = min(span_end, end)
+        if cut_start > cursor:
+            out.append(text[cursor:cut_start])
+        out.append(REDACTION_MARKER)
+        cursor = cut_end
+    if not out:
+        return text[start:end]
+    if cursor < end:
+        out.append(text[cursor:end])
+    return "".join(out)
+
+
+def redact_text_span(
+    text: str,
+    start: int,
+    end: int,
+    *,
+    known_secret_values: frozenset[str] = frozenset(),
+) -> str:
+    """Return ``text[start:end]`` with any overlapping sensitive ranges masked.
+
+    Sensitive ranges are detected on both the full ``text`` and the raw slice
+    and merged in full-text coordinates before replacements are applied.
+    Full-text detection prevents a locator boundary inside a secret from
+    leaking a fragment, while raw-slice detection catches boundary-sensitive
+    patterns (such as ``Bearer`` or URL schemes) before full-text masking can
+    erase their prefix.
+    """
+    start, end, _ = slice(start, end).indices(len(text))
+    full_spans = sensitive_spans(text, known_secret_values=known_secret_values)
+    if start >= end:
+        return ""
+    if start == 0 and end == len(text):
+        spans = full_spans
+    else:
+        slice_spans = _find_sensitive_spans(text[start:end], known_secret_values)
+        spans = (
+            merge_sensitive_spans(
+                [*full_spans, *((start + s, start + e) for s, e in slice_spans)]
+            )
+            if slice_spans
+            else full_spans
+        )
+    return _apply_redaction_spans(text, start, end, spans) if spans else text[start:end]
+
+
 def _redact_text(value: str, known_secret_values: frozenset[str]) -> str:
     if value == REDACTION_MARKER:
         return value
-    redacted = value
-    # Exact values first: they are certain, so removing them before the
-    # heuristic pass keeps the heuristic from splitting a known secret into
-    # fragments that no longer match it.
-    for secret in known_secret_values:
-        redacted = redacted.replace(secret, REDACTION_MARKER)
-    for pattern in _CREDENTIAL_VALUE_PATTERNS:
-        redacted = pattern.sub(REDACTION_MARKER, redacted)
-    return redacted
+    spans = _find_sensitive_spans(value, known_secret_values)
+    if not spans:
+        return value
+    return _apply_redaction_spans(value, 0, len(value), spans)
 
 
 def _is_secret_ref(value: Mapping[str, object]) -> bool:
@@ -262,16 +514,7 @@ def redact(
             value would scrub unrelated content, so it fails loudly instead.
     """
 
-    short = sorted(
-        secret
-        for secret in known_secret_values
-        if len(secret) < MIN_REDACTABLE_SECRET_LENGTH
-    )
-    if short:
-        raise ValueError(
-            f"{len(short)} known secret value(s) are too short to redact by "
-            f"value; minimum is {MIN_REDACTABLE_SECRET_LENGTH} characters"
-        )
+    _validate_known_secret_values(known_secret_values)
 
     if isinstance(payload, Mapping):
         if _is_secret_ref(payload):
@@ -356,6 +599,9 @@ __all__ = [
     "SecretRef",
     "boundary_digest",
     "is_credential_key",
+    "merge_sensitive_spans",
     "redact",
+    "redact_text_span",
+    "sensitive_spans",
     "snapshot_digest",
 ]

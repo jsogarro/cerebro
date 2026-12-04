@@ -73,7 +73,12 @@ from src.repositories.uploaded_document_repository import UploadedDocumentReposi
 
 from .fetch_tool import SOURCE_FETCH_TOOL, SourceFetchOutput
 from .pdf_text import ExtractedText, PageSpan, build_extracted_text_artifact
-from .resolution import UnresolvableLocatorError, locate, resolve
+from .resolution import (
+    UnresolvableLocatorError,
+    locate,
+    resolve,
+    resolve_redacted_excerpt,
+)
 from .snapshots import (
     UPLOADED_DOCUMENT_URI_PREFIX,
     SnapshotIntegrityError,
@@ -211,6 +216,20 @@ class AcquisitionOutcome:
                 "excerpt; a failure with a body is how a fabricated source "
                 "reaches a caller"
             )
+
+
+def _finalize_excerpt(
+    data: bytes, evidence: Evidence, known_secret_values: frozenset[str]
+) -> str:
+    if snapshot_digest(data) != evidence.content_sha256:
+        raise SnapshotIntegrityError(
+            f"evidence {evidence.evidence_id!r} cites digest "
+            f"{evidence.content_sha256} but its snapshot holds "
+            f"{snapshot_digest(data)}"
+        )
+    return resolve_redacted_excerpt(
+        evidence.locator, data, known_secret_values=known_secret_values
+    )
 
 
 @final
@@ -738,22 +757,9 @@ class SourceAcquisitionService:
                 organization_id=organization_id,
             )
         else:
-            data = self._store.get(row.storage_uri)
-        if snapshot_digest(data) != evidence.content_sha256:
-            raise SnapshotIntegrityError(
-                f"evidence {evidence.evidence_id!r} cites digest "
-                f"{evidence.content_sha256} but its snapshot holds "
-                f"{snapshot_digest(data)}"
-            )
-        excerpt = resolve(evidence.locator, data)
-        # `errors="replace"` rather than a raise: a span of a binary snapshot
-        # is legitimately not text, and a reader is better served by a visibly
-        # lossy rendering than by an exception that hides the citation.
-        text = excerpt.decode("utf-8", errors="replace")
-        redacted = redact(
-            text, known_secret_values=self._secret_provider.secret_values()
-        )
-        return redacted if isinstance(redacted, str) else text
+            data = await asyncio.to_thread(self._store.get, row.storage_uri)
+        secret_values = self._secret_provider.secret_values()
+        return await asyncio.to_thread(_finalize_excerpt, data, evidence, secret_values)
 
     async def _read_uploaded_document_bytes(
         self,

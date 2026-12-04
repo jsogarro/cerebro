@@ -14,6 +14,7 @@ from src.core.contracts.redaction import (
     boundary_digest,
     is_credential_key,
     redact,
+    redact_text_span,
     snapshot_digest,
 )
 
@@ -270,3 +271,209 @@ def test_credential_key_detection_is_public_so_callers_need_not_restate_it() -> 
     assert is_credential_key("api_key")
     assert is_credential_key("X-API-Key")
     assert not is_credential_key("query")
+
+
+def test_redact_url_pattern_stays_linear_on_dot_separated_tokens() -> None:
+    import time
+
+    hostile = "a." * 20_000
+    t0 = time.perf_counter()
+    assert redact(hostile) == hostile
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.15, f"URL redaction took {elapsed:.3f}s on 40k chars"
+
+    cases = (
+        (
+            "see https://alice:s3cr3t@example.test/data",
+            f"see {REDACTION_MARKER}example.test/data",
+        ),
+        ("1.https://alice:s3cr3t@db.internal/x", f"1.{REDACTION_MARKER}db.internal/x"),
+        ("-https://alice:s3cr3t@host/p", f"-{REDACTION_MARKER}host/p"),
+        ("+https://alice:s3cr3t@host/p", f"+{REDACTION_MARKER}host/p"),
+        ("...https://alice:s3cr3t@host/p", f"...{REDACTION_MARKER}host/p"),
+        (
+            "2026-12-01-postgres://alice:s3cr3t@host/db",
+            f"2026-12-01-{REDACTION_MARKER}host/db",
+        ),
+        (
+            f"{'a' * 40}://alice:s3cr3t@host/db",
+            f"{REDACTION_MARKER}host/db",
+        ),
+    )
+    for raw, expected in cases:
+        assert redact(raw) == expected, f"failed on {raw!r}"
+
+
+def test_redact_pem_pattern_stays_linear_on_unclosed_private_key_headers() -> None:
+    import time
+
+    begin_rsa = "-----BEGIN " + "RSA PRIVATE KEY-----"
+    begin_plain = "-----BEGIN " + "PRIVATE KEY-----"
+    for hostile in (
+        (f"{begin_rsa}\n" + "A" * 10_000 + "\n") * 80,
+        begin_plain * 1500,
+    ):
+        t0 = time.perf_counter()
+        assert redact(hostile) == hostile
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.15, f"PEM redaction took {elapsed:.3f}s on unclosed headers"
+
+    end_pem = "-----END " + "PRIVATE KEY-----"
+    closed = f"before {begin_plain}\nSYNTHETIC_PEM_BODY_FOR_TEST\n{end_pem} after"
+    assert redact(closed) == f"before {REDACTION_MARKER} after"
+
+    large_closed = f"before {begin_plain}\n{'A' * 18_000}\n{end_pem} after"
+    assert redact(large_closed) == f"before {REDACTION_MARKER} after"
+
+
+def test_redact_password_only_url_credentials() -> None:
+    cases = (
+        (
+            "redis://:example-password@redis:6379/0",
+            f"{REDACTION_MARKER}redis:6379/0",
+        ),
+        (
+            "rediss://:example-password@redis:6379/0",
+            f"{REDACTION_MARKER}redis:6379/0",
+        ),
+        (
+            "cache=redis://:p4ss:with:colons@redis.internal:6379/0 ok",
+            f"cache={REDACTION_MARKER}redis.internal:6379/0 ok",
+        ),
+    )
+    for raw, expected in cases:
+        redacted = redact(raw)
+        assert redacted == expected, f"failed on {raw!r}"
+        assert redact(redacted) == redacted
+
+    untouched = (
+        "redis://redis:6379/0",
+        "redis://:@redis:6379/0",
+        "https://example.test:8080/path",
+        "https://alice@example.test:8080/path",
+    )
+    for safe in untouched:
+        assert redact(safe) == safe
+
+
+def test_redact_text_span_masks_bearer_and_url_when_slice_creates_boundary() -> None:
+    token = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+    prefixed_bearer = f"foo{token} tail"
+    assert (
+        redact_text_span(prefixed_bearer, 3, len(prefixed_bearer))
+        == f"{REDACTION_MARKER} tail"
+    )
+
+    prefixed_url = "foo_https://alice:s3cr3t@example.test/data"
+    assert (
+        redact_text_span(prefixed_url, 4, len(prefixed_url))
+        == f"{REDACTION_MARKER}example.test/data"
+    )
+
+    # Full-snapshot masking still protects sliced known secrets without shifting offsets.
+    secret = "example-password"
+    combined = f"foo{token} {secret} end"
+    slice_end = len(f"foo{token} example")
+    assert (
+        redact_text_span(
+            combined, 3, slice_end, known_secret_values=frozenset({secret})
+        )
+        == f"{REDACTION_MARKER} {REDACTION_MARKER}"
+    )
+
+
+def test_redact_text_span_masks_bearer_and_url_when_full_source_secret_overlaps() -> (
+    None
+):
+    overlapping_prefix = "fixtureBearer"
+    bearer_source = f"{overlapping_prefix} ABCDEFGHIJKLMNOP"
+    bearer_start = len("fixture")
+    assert (
+        redact_text_span(
+            bearer_source,
+            bearer_start,
+            len(bearer_source),
+            known_secret_values=frozenset({overlapping_prefix}),
+        )
+        == REDACTION_MARKER
+    )
+
+    inner_secret = "fixtureToken"
+    inner_source = f"prefixBearer {inner_secret}.ABCDEFGHIJKLMNOP tail"
+    assert (
+        redact_text_span(
+            inner_source,
+            len("prefix"),
+            len(inner_source),
+            known_secret_values=frozenset({inner_secret}),
+        )
+        == f"{REDACTION_MARKER} tail"
+    )
+
+    url_prefix_secret = "foo_https"
+    url_source = f"{url_prefix_secret}://alice:s3cr3t@example.test/data"
+    assert (
+        redact_text_span(
+            url_source,
+            len("foo_"),
+            len(url_source),
+            known_secret_values=frozenset({url_prefix_secret}),
+        )
+        == f"{REDACTION_MARKER}example.test/data"
+    )
+
+
+def test_redact_and_span_mask_bearer_when_masked_secret_creates_word_boundary() -> None:
+    secret = "fixturePrefix"
+    token_body = "ABCDEFGHIJKLMNOP"
+    text = f"{secret}Bearer {token_body} tail"
+    secrets = frozenset({secret})
+    expected = f"{REDACTION_MARKER}{REDACTION_MARKER} tail"
+
+    redacted = redact(text, known_secret_values=secrets)
+    assert redacted == expected
+    assert token_body not in str(redacted)
+    assert redact(redacted, known_secret_values=secrets) == redacted
+
+    full_span = redact_text_span(text, 0, len(text), known_secret_values=secrets)
+    assert full_span == expected
+    assert redact(full_span, known_secret_values=secrets) == full_span
+
+    # Clipped end inside the Bearer token leaves only 5 token chars; full-source
+    # boundary detection before slicing must still mask the clipped fragment.
+    clip_end = len(f"{secret}Bearer ABCDE")
+    clipped = redact_text_span(text, 0, clip_end, known_secret_values=secrets)
+    assert clipped == f"{REDACTION_MARKER}{REDACTION_MARKER}"
+    assert "ABCDE" not in clipped
+    assert redact(clipped, known_secret_values=secrets) == clipped
+
+    mid_clipped = redact_text_span(
+        text, len("fixture"), clip_end, known_secret_values=secrets
+    )
+    assert mid_clipped == f"{REDACTION_MARKER}{REDACTION_MARKER}"
+    assert "ABCDE" not in mid_clipped
+    assert redact(mid_clipped, known_secret_values=secrets) == mid_clipped
+
+    # Secret shorter than REDACTION_MARKER verifies non-1:1 coordinate remapping.
+    short_secret = "sec12345"
+    short_text = f"pre {short_secret}Bearer {token_body} post"
+    short_redacted = redact(short_text, known_secret_values=frozenset({short_secret}))
+    assert short_redacted == f"pre {REDACTION_MARKER}{REDACTION_MARKER} post"
+    assert redact(short_redacted, known_secret_values=frozenset({short_secret})) == (
+        short_redacted
+    )
+
+    # Fixed-length pattern match ending before Bearer also creates a word boundary.
+    aws_bearer = f"AKIAIOSFODNN7EXAMPLEBearer {token_body} end"
+    aws_redacted = redact(aws_bearer)
+    assert aws_redacted == f"{REDACTION_MARKER}{REDACTION_MARKER} end"
+    assert redact(aws_redacted) == aws_redacted
+
+    # Secret ending with '_' before a URL scheme exposes the credential URL after masking.
+    url_secret = "fixture_prefix_"
+    url_text = f"{url_secret}https://alice:s3cr3t@example.test/data"
+    url_redacted = redact(url_text, known_secret_values=frozenset({url_secret}))
+    assert url_redacted == f"{REDACTION_MARKER}{REDACTION_MARKER}example.test/data"
+    assert redact(url_redacted, known_secret_values=frozenset({url_secret})) == (
+        url_redacted
+    )

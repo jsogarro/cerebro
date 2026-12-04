@@ -658,7 +658,7 @@ class TestRedactAfterLocate:
         # The whole reconciling rule in one test. The snapshot holds the
         # secret verbatim, because its digest and every offset depend on that;
         # the excerpt read back out of the quarantine does not.
-        secret = "sk-livesecret0123456789"
+        secret = "example-upstream-credential"
         page = f"The config contained {secret} in plain text.\n".encode()
         provider = MappingSecretProvider({"upstream": secret})
         service, _, evidence, _ = _build(
@@ -695,6 +695,75 @@ class TestRedactAfterLocate:
 
         with pytest.raises(ValueError, match="does not hash"):
             await service.read_excerpt(evidence.rows[0], organization_id=ORG)
+
+    @pytest.mark.asyncio
+    async def test_locator_cutting_inside_secret_masks_partial_secret_and_preserves_offsets(
+        self, store: FilesystemSnapshotStore, registry: PromptRegistry, prompt: Any
+    ) -> None:
+        secret = "example-password"
+        text = f"prefix {secret} suffix\n"
+        page = text.encode("utf-8")
+        provider = MappingSecretProvider({"db_pass": secret})
+        secret_start = text.index(secret)
+        secret_end = secret_start + len(secret)
+
+        excerpts = [
+            ExcerptRequest("char", 0, secret_start + 7),
+            ExcerptRequest("char", secret_start + 8, len(text)),
+            ExcerptRequest("char", secret_start + 3, secret_end - 3),
+            ExcerptRequest("char", 0, 6),
+            ExcerptRequest("bytes", 0, secret_start + 9),
+            ExcerptRequest("bytes", secret_start + 8, len(page)),
+        ]
+        service, _, evidence, _ = _build(
+            store=store,
+            registry=registry,
+            fetcher=_fetcher(page),
+            secret_provider=provider,
+        )
+        await _acquire(service, prompt=prompt, excerpts=excerpts)
+
+        resolved = [
+            await service.read_excerpt(row, organization_id=ORG)
+            for row in evidence.rows
+        ]
+        assert resolved == [
+            f"prefix {REDACTION_MARKER}",
+            f"{REDACTION_MARKER} suffix\n",
+            REDACTION_MARKER,
+            "prefix",
+            f"prefix {REDACTION_MARKER}",
+            f"{REDACTION_MARKER} suffix\n",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_line_locator_inside_multiline_pem_key_is_redacted(
+        self, store: FilesystemSnapshotStore, registry: PromptRegistry, prompt: Any
+    ) -> None:
+        begin_pem = "-----BEGIN " + "PRIVATE KEY-----"
+        end_pem = "-----END " + "PRIVATE KEY-----"
+        page = (
+            f"header line\n{begin_pem}\nSUPER_SECRET_PEM_BODY_LINE\n{end_pem}\ntrailer\n"
+        ).encode()
+        service, _, evidence, _ = _build(
+            store=store,
+            registry=registry,
+            fetcher=_fetcher(page),
+        )
+        await _acquire(
+            service,
+            prompt=prompt,
+            excerpts=[
+                ExcerptRequest("line", 3, 4),
+                ExcerptRequest("line", 5, 6),
+            ],
+        )
+
+        body_line = await service.read_excerpt(evidence.rows[0], organization_id=ORG)
+        trailer_line = await service.read_excerpt(evidence.rows[1], organization_id=ORG)
+        assert "SUPER_SECRET_PEM_BODY_LINE" not in body_line
+        assert body_line == REDACTION_MARKER
+        assert trailer_line == "trailer\n"
 
 
 # ---------------------------------------------------------------------------
@@ -858,10 +927,16 @@ class TestHandleRedactionStability:
         # this handle alone is a property of the handle's shape rather than of
         # redaction being inert on strings.
         presigned = "https://KEYID:SECRETVALUE@bucket.example.com/obj"
-        tokenized = "https://store.example.com/obj?token=ghp_0123456789abcdefghij"
+        query_secret = "example-query-credential"
+        tokenized = f"https://store.example.com/obj?token={query_secret}"
 
-        assert redact({"storage_uri": presigned}) != {"storage_uri": presigned}
-        assert redact({"storage_uri": tokenized}) != {"storage_uri": tokenized}
+        assert redact({"storage_uri": presigned}) == {
+            "storage_uri": f"{REDACTION_MARKER}bucket.example.com/obj"
+        }
+        assert redact(
+            {"storage_uri": tokenized},
+            known_secret_values=frozenset({query_secret}),
+        ) == {"storage_uri": f"https://store.example.com/obj?token={REDACTION_MARKER}"}
 
     def test_the_filesystem_store_produces_a_credential_free_uri(
         self, store: FilesystemSnapshotStore
