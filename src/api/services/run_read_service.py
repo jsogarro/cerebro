@@ -19,12 +19,12 @@ from typing import Any, Final, Generic, TypeVar
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 from pydantic import BaseModel, Field
-from sqlalchemy import text
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import ArgumentError
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.claims.run_provenance import (
+    ProvenanceSnapshotIsolationError,
     build_run_provenance,
     load_run_provenance_records,
 )
@@ -32,7 +32,6 @@ from src.core.config import settings
 from src.core.contracts import ArtifactStatus, RunEventCursor
 from src.core.contracts.redaction import MIN_REDACTABLE_SECRET_LENGTH
 from src.core.evaluation.registry import cached_default_registry, evaluation_states
-from src.middleware.tenant_context import set_postgres_tenant_context
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.claim_support_repository import ClaimSupportRepository
 from src.repositories.evaluation_result_repository import EvaluationResultRepository
@@ -232,10 +231,6 @@ class RunNotFoundError(LookupError):
 
 class InvalidCursorError(ValueError):
     """The cursor is malformed or was issued for a different request."""
-
-
-class ProvenanceSnapshotIsolationError(RuntimeError):
-    """Caller's active PostgreSQL transaction does not provide snapshot isolation."""
 
 
 class RunSummary(BaseModel):
@@ -460,43 +455,6 @@ def _verified_report_content(artifact: Any) -> Any | None:
         return json.loads(raw_content)
     except ValueError:
         return None
-
-
-_SNAPSHOT_ISOLATION_LEVELS: Final[frozenset[str]] = frozenset(
-    {"repeatable read", "serializable"}
-)
-
-
-def _bind_in_transaction(bind: Any) -> bool:
-    in_tx = getattr(bind, "in_transaction", None)
-    return bool(in_tx()) if callable(in_tx) else False
-
-
-async def _postgres_transaction_isolation(session: AsyncSession) -> str | None:
-    session_bind = getattr(session, "bind", None)
-    if not session.in_transaction() and isinstance(session_bind, AsyncConnection):
-        raw = (
-            await session_bind.execute(text("SHOW transaction_isolation"))
-        ).scalar_one_or_none()
-    else:
-        with session.no_autoflush:
-            raw = (
-                await session.execute(text("SHOW transaction_isolation"))
-            ).scalar_one_or_none()
-    return str(raw).strip().lower() if raw is not None else None
-
-
-async def _postgres_current_org_id(session: AsyncSession) -> str | None:
-    with session.no_autoflush:
-        raw = (
-            await session.execute(
-                text("SELECT current_setting('app.current_org_id', true)")
-            )
-        ).scalar_one_or_none()
-    if raw is None:
-        return None
-    cleaned = str(raw).strip()
-    return cleaned or None
 
 
 class RunReadService:
@@ -812,25 +770,6 @@ class RunReadService:
 
     async def provenance(self, run_id: str) -> dict[str, Any]:
         """Project a tenant-scoped run into a W3C PROV-JSON document."""
-        bind = self._session.get_bind()
-        if bind is not None and bind.dialect.name == "postgresql":
-            caller_owns_tx = self._session.in_transaction() or _bind_in_transaction(
-                bind
-            )
-            if not caller_owns_tx:
-                await self._session.connection(
-                    execution_options={"isolation_level": "REPEATABLE READ"}
-                )
-                if await _postgres_current_org_id(self._session) is None:
-                    await set_postgres_tenant_context(self._session, str(self._org))
-            else:
-                isolation = await _postgres_transaction_isolation(self._session)
-                if isolation not in _SNAPSHOT_ISOLATION_LEVELS:
-                    raise ProvenanceSnapshotIsolationError(
-                        "Run provenance export on PostgreSQL requires a REPEATABLE READ "
-                        "or SERIALIZABLE transaction (or a clean session with no active "
-                        f"transaction); active transaction isolation is {isolation or 'unknown'!r}"
-                    )
         records = await load_run_provenance_records(
             self._session,
             run_id=run_id,
@@ -842,3 +781,30 @@ class RunReadService:
             records,
             known_secret_values=_configured_secret_values(),
         )
+
+
+__all__ = [
+    "DEFAULT_PAGE",
+    "MAX_INLINE_ARTIFACT_CONTENT_BYTES",
+    "MAX_PAGE",
+    "MAX_STATE_ROWS",
+    "RESEARCH_REPORT_ARTIFACT_KIND",
+    "ArtifactView",
+    "AttemptView",
+    "ClaimSupportView",
+    "Collection",
+    "EvaluationCollection",
+    "EvaluationView",
+    "EvaluatorState",
+    "EventPage",
+    "EventView",
+    "InvalidCursorError",
+    "ProvenanceSnapshotIsolationError",
+    "RunEventView",
+    "RunNotFoundError",
+    "RunPage",
+    "RunReadService",
+    "RunSummary",
+    "TaskView",
+    "public_reason",
+]

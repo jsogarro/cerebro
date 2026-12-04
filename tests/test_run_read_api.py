@@ -9009,8 +9009,8 @@ async def test_run_provenance_postgres_service_preserves_caller_tx_and_route_use
     monkeypatch,
 ) -> None:
     from src.api.routes import runs as runs_route
-    from src.api.services import run_read_service
     from src.api.services.run_read_service import RunReadService
+    from src.core.claims import _provenance_loader
     from src.core.claims._provenance_loader import RunProvenanceRecords
     from src.middleware.tenant_context import TenantContext
 
@@ -9030,22 +9030,20 @@ async def test_run_provenance_postgres_service_preserves_caller_tx_and_route_use
         updated_at=T0,
     )
 
-    async def _fake_load(
-        _session: Any, *, run_id: str, organization_id: Any
-    ) -> RunProvenanceRecords:
-        assert run_id == "pg-unit-run"
-        assert str(organization_id) == ORG_A
+    async def _fake_load(_conn: Any, spec: Any) -> RunProvenanceRecords:
+        assert spec.run_id == "pg-unit-run"
+        assert str(spec.organization_id) == ORG_A
         return RunProvenanceRecords(run=stub_run)
 
-    monkeypatch.setattr(run_read_service, "load_run_provenance_records", _fake_load)
+    monkeypatch.setattr(_provenance_loader, "_load_records_on_connection", _fake_load)
 
-    # Case 1: Caller-owned active session transaction (e.g. flushed write) must NOT
+    # Case 1: Caller-owned active REPEATABLE READ session transaction must NOT
     # be rolled back or have its isolation level altered by RunReadService.provenance().
     active_sess = _FakePgRouteSession(in_tx=True)
     doc = await RunReadService(active_sess, ORG_A).provenance("pg-unit-run")  # type: ignore[arg-type]
     assert doc["activity"]["cerebro:run.pg-unit-run"]["cerebro:run_id"] == "pg-unit-run"
     assert active_sess.in_transaction()
-    assert active_sess.events == [], (
+    assert active_sess.events == [("connection", None)], (
         f"RunReadService.provenance mutated caller active PG tx: {active_sess.events!r}"
     )
 
@@ -9056,20 +9054,17 @@ async def test_run_provenance_postgres_service_preserves_caller_tx_and_route_use
     assert (
         doc2["activity"]["cerebro:run.pg-unit-run"]["cerebro:run_id"] == "pg-unit-run"
     )
-    assert outer_conn_sess.events == [], (
+    assert outer_conn_sess.events == [("connection", None)], (
         f"RunReadService.provenance mutated outer-conn PG tx: {outer_conn_sess.events!r}"
     )
 
-    # Case 3: Clean direct session (not in_transaction) starts REPEATABLE READ + RLS.
+    # Case 3: Clean direct session starts REPEATABLE READ without installing RLS org.
     clean_sess = _FakePgRouteSession(in_tx=False)
     doc3 = await RunReadService(clean_sess, ORG_A).provenance("pg-unit-run")  # type: ignore[arg-type]
     assert (
         doc3["activity"]["cerebro:run.pg-unit-run"]["cerebro:run_id"] == "pg-unit-run"
     )
-    assert clean_sess.events == [
-        ("connection", "REPEATABLE READ"),
-        ("set_config", ORG_A),
-    ]
+    assert clean_sess.events == [("connection", "REPEATABLE READ")]
 
     # Case 4: Route-owned provenance dependency resets the empty transaction opened by
     # get_tenant_context into a REPEATABLE READ + RLS snapshot, and service.provenance()
@@ -9094,7 +9089,7 @@ async def test_run_provenance_postgres_service_preserves_caller_tx_and_route_use
     assert (
         doc4["activity"]["cerebro:run.pg-unit-run"]["cerebro:run_id"] == "pg-unit-run"
     )
-    assert route_sess.events == []
+    assert route_sess.events == [("connection", None)]
 
 
 async def test_run_provenance_api_redacts_configured_secret_in_claim_id_and_crb_pat_in_uri(
@@ -9620,6 +9615,7 @@ async def test_run_provenance_postgres_service_fails_closed_on_active_read_commi
         ProvenanceSnapshotIsolationError,
         RunReadService,
     )
+    from src.core.claims import _provenance_loader
     from src.core.claims._provenance_loader import RunProvenanceRecords
 
     stub_run = AgentRun(
@@ -9636,12 +9632,10 @@ async def test_run_provenance_postgres_service_fails_closed_on_active_read_commi
         created_at=T0,
         updated_at=T0,
     )
-    loaded_sessions: list[Any] = []
+    loaded_conns: list[Any] = []
 
-    async def _fake_load(
-        session: Any, *, run_id: str, organization_id: Any
-    ) -> RunProvenanceRecords:
-        loaded_sessions.append(session)
+    async def _fake_load(conn: Any, spec: Any) -> RunProvenanceRecords:
+        loaded_conns.append(conn)
         return RunProvenanceRecords(run=stub_run)
 
     class _ForbidSecondSession:
@@ -9650,7 +9644,7 @@ async def test_run_provenance_postgres_service_fails_closed_on_active_read_commi
                 "RunReadService.provenance must never open a second AsyncSession"
             )
 
-    monkeypatch.setattr(run_read_service, "load_run_provenance_records", _fake_load)
+    monkeypatch.setattr(_provenance_loader, "_load_records_on_connection", _fake_load)
     monkeypatch.setattr(run_read_service, "AsyncSession", _ForbidSecondSession)
 
     engine = _make_pg_engine_stub(pool=_PgPoolStub(size_val=5, max_overflow=10))
@@ -9664,7 +9658,7 @@ async def test_run_provenance_postgres_service_fails_closed_on_active_read_commi
             await RunReadService(rc_sess, ORG_A).provenance("pg-failclosed-run")  # type: ignore[arg-type]
         assert rc_sess.in_transaction()
         assert ("rollback",) not in rc_sess.events
-        assert loaded_sessions == []
+        assert loaded_conns == []
 
     # Case 2: Pool capacity 1 with active READ COMMITTED also fails closed (never silent fallback).
     single_sess = _PgCallerSessionStub(
@@ -9674,7 +9668,7 @@ async def test_run_provenance_postgres_service_fails_closed_on_active_read_commi
         await RunReadService(single_sess, ORG_A).provenance("pg-failclosed-run")  # type: ignore[arg-type]
     assert single_sess.in_transaction()
     assert ("rollback",) not in single_sess.events
-    assert loaded_sessions == []
+    assert loaded_conns == []
 
     # Case 3: Outer AsyncConnection tx in READ COMMITTED fails closed without starting session tx.
     outer_conn = _make_pg_conn_stub(engine=engine, isolation="read committed")
@@ -9685,21 +9679,21 @@ async def test_run_provenance_postgres_service_fails_closed_on_active_read_commi
         await RunReadService(outer_sess, ORG_A).provenance("pg-failclosed-run")  # type: ignore[arg-type]
     assert not outer_sess.in_transaction()
     assert outer_sess.events == []
-    assert loaded_sessions == []
+    assert loaded_conns == []
 
     # Case 4: Active REPEATABLE READ and SERIALIZABLE reuse the exact caller session.
     for iso in ("repeatable read", "serializable"):
-        loaded_sessions.clear()
+        loaded_conns.clear()
         snap_sess = _PgCallerSessionStub(bind=engine, in_tx=True, isolation=iso)
         doc = await RunReadService(snap_sess, ORG_A).provenance("pg-failclosed-run")  # type: ignore[arg-type]
         assert (
             doc["activity"]["cerebro:run.pg-failclosed-run"]["cerebro:status"]
             == "running"
         )
-        assert loaded_sessions == [snap_sess]
+        assert len(loaded_conns) == 1
 
     # Case 5: Active outer AsyncConnection in REPEATABLE READ reuses caller session directly.
-    loaded_sessions.clear()
+    loaded_conns.clear()
     outer_rr_conn = _make_pg_conn_stub(engine=engine, isolation="repeatable read")
     outer_rr_sess = _PgCallerSessionStub(
         bind=outer_rr_conn, in_tx=False, bind_in_tx=True, isolation="repeatable read"
@@ -9711,25 +9705,154 @@ async def test_run_provenance_postgres_service_fails_closed_on_active_read_commi
         doc_outer_rr["activity"]["cerebro:run.pg-failclosed-run"]["cerebro:status"]
         == "running"
     )
-    assert loaded_sessions == [outer_rr_sess]
+    assert len(loaded_conns) == 1
 
-    # Case 6: Clean session with pre-existing RLS scope (e.g. tenant_session(ORG_A))
-    # must NOT overwrite app.current_org_id with ORG_B; unscoped clean session sets it.
-    loaded_sessions.clear()
+    # Case 6: Clean sessions (both pre-scoped tenant_session(ORG_A) and explicitly
+    # unscoped tenant_session(None)) open REPEATABLE READ and NEVER call set_config.
+    loaded_conns.clear()
     scoped_clean = _PgCallerSessionStub(bind=engine, in_tx=False, preset_org=ORG_A)
     await RunReadService(scoped_clean, ORG_B).provenance("pg-failclosed-run")  # type: ignore[arg-type]
-    assert scoped_clean.events == [
-        ("connection", "REPEATABLE READ"),
-        ("current_setting",),
-    ]
-    assert loaded_sessions == [scoped_clean]
+    assert scoped_clean.events == [("connection", "REPEATABLE READ")]
+    assert len(loaded_conns) == 1
 
-    loaded_sessions.clear()
+    loaded_conns.clear()
     unscoped_clean = _PgCallerSessionStub(bind=engine, in_tx=False, preset_org="")
     await RunReadService(unscoped_clean, ORG_A).provenance("pg-failclosed-run")  # type: ignore[arg-type]
-    assert unscoped_clean.events == [
-        ("connection", "REPEATABLE READ"),
-        ("current_setting",),
-        ("set_config", ORG_A),
-    ]
-    assert loaded_sessions == [unscoped_clean]
+    assert unscoped_clean.events == [("connection", "REPEATABLE READ")]
+    assert len(loaded_conns) == 1
+
+
+async def test_run_provenance_api_redacts_bare_jwt_and_jwe_in_evidence_id(
+    seeded, monkeypatch
+) -> None:
+    import base64
+    import hashlib
+    from datetime import timedelta
+
+    from src.core.claims import run_provenance
+    from src.models.db.claim_support import AgentClaimSupport
+    from src.models.db.evidence import AgentEvidence
+
+    def _b64u(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    client, factory = seeded
+    org_id = uuid.UUID(ORG_A)
+
+    jws_hdr = _b64u(b'{"alg":"HS256","typ":"JWT"}')
+    jws_pay = _b64u(b'{"sub":"API_BARE_JWT_EV_1"}')
+    jws_sig = "API_BARE_JWT_SIG_1"
+    jws_ev_id = f"{jws_hdr}.{jws_pay}.{jws_sig}"
+    jws_ev_digest = hashlib.sha256(jws_ev_id.encode("utf-8")).hexdigest()
+
+    jwe_hdr = _b64u(b'{"alg":"RSA-OAEP-256","enc":"A256GCM"}')
+    jwe_ev_id = f"ev-{jwe_hdr}.API_JWE_EKEY_2.API_JWE_IV_2.API_JWE_CT_2.API_JWE_TAG_2"
+    jwe_ev_digest = hashlib.sha256(jwe_ev_id.encode("utf-8")).hexdigest()
+
+    async with factory() as db:
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-jwt-evid",
+            upload_uri="uploaded-document://12121212-1212-1212-1212-121212121212",
+        )
+        db.add_all(
+            [
+                AgentEvidence(
+                    evidence_id=jws_ev_id,
+                    run_id="prov-jwt-evid",
+                    task_id="prov-jwt-evid-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri="https://papers.example.org/jwt-evid-1",
+                    snapshot_artifact_id="prov-jwt-evid-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:0-10",
+                    locator_scheme="bytes",
+                    locator_start=0,
+                    locator_end=10,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id="prov-jwt-evid-inv-1",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=20),
+                ),
+                AgentEvidence(
+                    evidence_id=jwe_ev_id,
+                    run_id="prov-jwt-evid",
+                    task_id="prov-jwt-evid-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri="https://papers.example.org/jwt-evid-2",
+                    snapshot_artifact_id="prov-jwt-evid-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:10-20",
+                    locator_scheme="bytes",
+                    locator_start=10,
+                    locator_end=20,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id="prov-jwt-evid-inv-1",
+                    parent_evidence_ids=[jws_ev_id],
+                    acquired_at=T0 + timedelta(seconds=21),
+                ),
+            ]
+        )
+        db.add(
+            AgentClaimSupport(
+                claim_support_id="prov-jwt-evid-cs-jwt",
+                run_id="prov-jwt-evid",
+                artifact_id="prov-jwt-evid-report-1",
+                claim_id="char:50-70",
+                organization_id=org_id,
+                claim_text="Hidden claim body",
+                status="supported",
+                evidence_ids=[jws_ev_id, jwe_ev_id],
+                evidence_count=2,
+                absent_evidence_reason=None,
+                evaluator_id="eval.claim",
+                evaluator_version="1.0",
+                producer_kind="system",
+                explanation="ok",
+                evaluated_at=T0 + timedelta(minutes=3),
+                recorded_at=T0 + timedelta(minutes=3),
+            )
+        )
+        await db.commit()
+
+    # Base 14 + 2 evidence + 1 claim = 17 nodes; base 12 + 2 wgb + 2 snap + 1 parent + 1 hm + 2 wib = 20 edges.
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_NODES", 17)
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_EDGES", 20)
+    resp = await client.get("/api/v1/runs/prov-jwt-evid/provenance", headers=_as(ORG_A))
+    assert resp.status_code == 200, resp.text
+    for forbidden in (
+        jws_hdr,
+        jws_pay,
+        jws_sig,
+        jwe_hdr,
+        "API_JWE_EKEY_2",
+        "API_JWE_IV_2",
+        "API_JWE_CT_2",
+        "API_JWE_TAG_2",
+    ):
+        assert forbidden not in resp.text, f"Bare JWT/JWE leaked via HTTP: {forbidden}"
+
+    doc = resp.json()
+    jws_node = f"cerebro:evidence.redacted.{jws_ev_digest}"
+    jwe_node = f"cerebro:evidence.redacted.{jwe_ev_digest}"
+    assert jws_node in doc["entity"]
+    assert jwe_node in doc["entity"]
+    assert doc["entity"][jws_node]["cerebro:evidence_id"] == "[REDACTED]"
+    assert doc["entity"][jwe_node]["cerebro:evidence_id"] == "ev-[REDACTED]"
+
+    wdf_pairs = {
+        (rel["prov:generatedEntity"], rel["prov:usedEntity"])
+        for rel in doc["wasDerivedFrom"].values()
+    }
+    assert (jwe_node, jws_node) in wdf_pairs
+    wib_pairs = {
+        (rel["prov:influencee"], rel["prov:influencer"])
+        for rel in doc["wasInfluencedBy"].values()
+    }
+    assert ("cerebro:claim.prov-jwt-evid-report-1.char_3a50-70", jws_node) in wib_pairs
+    assert ("cerebro:claim.prov-jwt-evid-report-1.char_3a50-70", jwe_node) in wib_pairs

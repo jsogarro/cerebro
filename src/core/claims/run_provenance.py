@@ -28,6 +28,7 @@ from src.core.acquisition.service import SNAPSHOT_ARTIFACT_KIND
 from src.core.acquisition.snapshots import UPLOADED_DOCUMENT_URI_PREFIX
 from src.core.acquisition.sources import SourceType
 from src.core.claims._provenance_loader import (
+    ProvenanceSnapshotIsolationError,
     ProvenanceTooLargeError,
     RunProvenanceRecords,
     load_run_provenance_records_with_limit,
@@ -129,6 +130,9 @@ _EMBEDDED_DOI_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)(?:https?://(?:[a-z0-9-]+\.)*doi\.org\.?(?::\d+)?/|doi:)"
 )
 _JWT_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_.=-]+")
+_JWT_PCT_RUN_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_.=%-]+")
+_MAX_PREFIX_HEADER_SCAN_LEN: Final[int] = 1024
+_MAX_PREFIX_HEADER_SPLITS: Final[int] = 8
 _CEREBRO_PAT_RE: Final[re.Pattern[str]] = re.compile(r"(?i)crb_pat_[A-Za-z0-9_-]{8,}")
 
 
@@ -172,6 +176,7 @@ class _SecretMatcher:
         for pattern in self.encoded_patterns:
             cleaned = pattern.sub(REDACTION_MARKER, cleaned)
         cleaned = _CEREBRO_PAT_RE.sub(REDACTION_MARKER, cleaned)
+        cleaned = _redact_bare_jwts(cleaned)
         redacted = redact(cleaned, known_secret_values=frozenset())
         return redacted if isinstance(redacted, str) else cleaned
 
@@ -186,7 +191,8 @@ class _SecretMatcher:
     def redact_uri(self, uri: str) -> str | None:
         raw_variants, raw_converged = _decode_variants(uri)
         if not raw_converged or any(
-            _CEREBRO_PAT_RE.search(variant) for variant in (uri, *raw_variants)
+            _CEREBRO_PAT_RE.search(variant) or _has_bare_jwt(variant)
+            for variant in (uri, *raw_variants)
         ):
             return None
         cleaned = self.redact_text(uri)
@@ -290,27 +296,78 @@ def _decode_variants(text: str) -> tuple[list[str], bool]:
     return results, converged
 
 
-def _is_jwt_header_segment(segment: str) -> bool:
-    if segment.startswith("eyJ"):
-        return True
+def _parse_jwt_header_dict(segment: str) -> dict[str, Any] | None:
     stripped = segment.rstrip("=")
     if len(stripped) < 8:
-        return False
+        return None
     padded = stripped + "=" * (-len(stripped) % 4)
     try:
         decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
         parsed = json.loads(decoded)
     except (ValueError, UnicodeDecodeError):
-        return False
-    return isinstance(parsed, dict) and bool(parsed)
+        return None
+    return parsed if isinstance(parsed, dict) and parsed else None
 
 
-def _jwt_header_body(segment: str) -> str | None:
+def _is_jwt_header_segment(segment: str) -> bool:
+    return segment.startswith("eyJ") or _parse_jwt_header_dict(segment) is not None
+
+
+def _classify_jwt_header_segment(segment: str) -> tuple[bool, bool]:
+    if len(segment) < 7:
+        return False, False
+    parsed = _parse_jwt_header_dict(segment)
+    if parsed is not None:
+        return True, isinstance(parsed.get("enc"), str) and bool(parsed["enc"])
+    if segment.startswith("eyJ"):
+        return True, False
+    return False, False
+
+
+def _find_prefixed_jwt_header(body: str) -> tuple[int, bool] | None:
+    search_pos = 1
+    while True:
+        idx = body.find("eyJ", search_pos)
+        if idx == -1:
+            break
+        if body[idx - 1] in "-_" and len(body) - idx >= 7:
+            is_sub, sub_jwe = _classify_jwt_header_segment(body[idx:])
+            if is_sub:
+                return idx, sub_jwe
+        search_pos = idx + 3
+    if len(body) > _MAX_PREFIX_HEADER_SCAN_LEN:
+        return None
+    splits = 0
+    for pos, ch in enumerate(body):
+        if ch not in "-_":
+            continue
+        splits += 1
+        if splits > _MAX_PREFIX_HEADER_SPLITS or len(body) - pos - 1 < 8:
+            break
+        parsed = _parse_jwt_header_dict(body[pos + 1 :])
+        if parsed is not None:
+            is_sub_jwe = isinstance(parsed.get("enc"), str) and bool(parsed["enc"])
+            return pos + 1, is_sub_jwe
+    return None
+
+
+def _find_jwt_header_in_segment(segment: str) -> tuple[int, bool] | None:
     stripped = segment.rstrip("=")
     if len(segment) - len(stripped) > 2:
         return None
-    body = stripped.rpartition("=")[2] if "=" in stripped else stripped
-    return body or None
+    if "=" in stripped:
+        prefix, _, body = stripped.rpartition("=")
+        offset = len(prefix) + 1
+    else:
+        body = stripped
+        offset = 0
+    if len(body) < 7:
+        return None
+    is_header, is_jwe = _classify_jwt_header_segment(body)
+    if is_header:
+        return offset, is_jwe
+    prefixed = _find_prefixed_jwt_header(body)
+    return (offset + prefixed[0], prefixed[1]) if prefixed is not None else None
 
 
 def _jwt_middle_body(segment: str) -> str | None:
@@ -320,30 +377,40 @@ def _jwt_middle_body(segment: str) -> str | None:
     return stripped
 
 
-def _is_bare_jwt_at(parts: Sequence[str], idx: int) -> bool:
-    header = _jwt_header_body(parts[idx])
-    if header is None or len(header) < 7 or not _is_jwt_header_segment(header):
-        return False
+def _jwt_tail_end(segment: str) -> tuple[int, int]:
+    core, sep, rest = segment.partition("=")
+    if not sep or not rest or rest == "=":
+        return len(core), len(segment)
+    return len(core), len(core)
+
+
+def _match_bare_jwt_at(parts: Sequence[str], idx: int) -> tuple[int, int, int] | None:
+    header_match = _find_jwt_header_in_segment(parts[idx])
+    if header_match is None:
+        return None
+    header_start, is_jwe_header = header_match
     payload = _jwt_middle_body(parts[idx + 1])
     if payload is None:
-        return False
+        return None
+    if (is_jwe_header or not payload) and idx + 4 < len(parts):
+        iv = _jwt_middle_body(parts[idx + 2])
+        ct = _jwt_middle_body(parts[idx + 3])
+        tag_core_len, tag_end = _jwt_tail_end(parts[idx + 4])
+        if (
+            iv is not None
+            and ct is not None
+            and len(iv) >= 3
+            and (len(ct) >= 3 or is_jwe_header)
+            and tag_core_len >= 3
+        ):
+            return header_start, idx + 4, tag_end
     sig_part = parts[idx + 2]
-    if len(payload) >= 3 and len(sig_part.partition("=")[0]) >= 3:
-        return True
+    sig_core_len, sig_end = _jwt_tail_end(sig_part)
+    if len(payload) >= 3 and sig_core_len >= 3:
+        return header_start, idx + 2, sig_end
     if len(payload) >= 3 and not sig_part and _is_jwt_header_segment(payload):
-        return True
-    if payload or idx + 4 >= len(parts):
-        return False
-    iv = _jwt_middle_body(parts[idx + 2])
-    ct = _jwt_middle_body(parts[idx + 3])
-    tag = parts[idx + 4].partition("=")[0]
-    return (
-        iv is not None
-        and ct is not None
-        and len(iv) >= 3
-        and len(ct) >= 3
-        and len(tag) >= 3
-    )
+        return header_start, idx + 2, 0
+    return None
 
 
 def _has_bare_jwt(text: str) -> bool:
@@ -354,9 +421,56 @@ def _has_bare_jwt(text: str) -> bool:
         if run.count(".") < 2:
             continue
         parts = run.split(".")
-        if any(_is_bare_jwt_at(parts, idx) for idx in range(len(parts) - 2)):
+        if any(
+            _match_bare_jwt_at(parts, idx) is not None for idx in range(len(parts) - 2)
+        ):
             return True
     return False
+
+
+def _redact_jwt_run(run: str) -> str:
+    if run.count(".") < 2:
+        return run
+    parts = run.split(".")
+    out: list[str] = []
+    idx = 0
+    changed = False
+    while idx < len(parts):
+        if idx + 2 < len(parts):
+            match = _match_bare_jwt_at(parts, idx)
+            if match is not None:
+                header_start, end_idx, end_char = match
+                changed = True
+                prefix = parts[idx][:header_start]
+                suffix = parts[end_idx][end_char:]
+                if not suffix:
+                    out.append(f"{prefix}{REDACTION_MARKER}")
+                    idx = end_idx + 1
+                else:
+                    parts[end_idx] = f"{prefix}{REDACTION_MARKER}{suffix}"
+                    idx = end_idx
+                continue
+        out.append(parts[idx])
+        idx += 1
+    return ".".join(out) if changed else run
+
+
+def _redact_percent_encoded_jwt_run(match: re.Match[str]) -> str:
+    run = match.group(0)
+    if "%" not in run:
+        return run
+    variants, _ = _decode_variants(run)
+    if any(_has_bare_jwt(variant) for variant in variants):
+        return REDACTION_MARKER
+    return run
+
+
+def _redact_bare_jwts(text: str) -> str:
+    if "." in text:
+        text = _JWT_CHARS_RE.sub(lambda m: _redact_jwt_run(m.group(0)), text)
+    if "%" in text:
+        text = _JWT_PCT_RUN_RE.sub(_redact_percent_encoded_jwt_run, text)
+    return text
 
 
 def _has_credential_value_pattern(text: str) -> bool:
@@ -742,7 +856,7 @@ def _check_rows_belong_to_run(
             raise ValueError(
                 f"Provenance record belongs to run {row.run_id!r}, expected {run_id!r}"
             )
-        if org_id is not None and row.organization_id != org_id:
+        if row.organization_id != org_id:
             raise ValueError("Provenance record organization does not match run")
 
 
@@ -1395,6 +1509,7 @@ __all__ = [
     "OMITTED_PROVENANCE_FIELDS",
     "PROV_CEREBRO_NS",
     "PROV_JSON_TOP_LEVEL_KEYS",
+    "ProvenanceSnapshotIsolationError",
     "ProvenanceTooLargeError",
     "RunProvenanceRecords",
     "build_run_provenance",

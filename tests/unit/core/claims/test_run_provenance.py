@@ -1450,76 +1450,86 @@ def test_build_run_provenance_round3_query_creds_nested_links_and_parent_scoping
         assert "cerebro:source_uri" not in ev_by_id[dropped]
 
 
+class _FakePgOrderSession:
+    def __init__(
+        self,
+        events: list[str],
+        *,
+        in_tx: bool,
+        isolation: str = "read committed",
+        preset_org: str | None = None,
+    ) -> None:
+        from contextlib import nullcontext
+
+        self._events = events
+        self._in_tx = in_tx
+        self._isolation = isolation
+        self._preset_org = preset_org
+        self.no_autoflush = nullcontext()
+
+    def get_bind(self) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+    def in_transaction(self) -> bool:
+        return self._in_tx
+
+    async def rollback(self) -> None:
+        self._events.append("rollback")
+        self._in_tx = False
+        self._isolation = "read committed"
+
+    async def connection(
+        self, *, execution_options: dict[str, Any] | None = None
+    ) -> Any:
+        from types import SimpleNamespace
+
+        iso = (execution_options or {}).get("isolation_level")
+        if iso is not None:
+            self._events.append(f"connection:{iso}")
+            self._isolation = str(iso).lower()
+        self._in_tx = True
+        return SimpleNamespace()
+
+    async def execute(self, stmt: Any, params: Any = None) -> Any:
+        from types import SimpleNamespace
+
+        sql = str(stmt)
+        if "transaction_isolation" in sql:
+            return SimpleNamespace(scalar_one_or_none=lambda: self._isolation)
+        if "current_setting" in sql:
+            return SimpleNamespace(scalar_one_or_none=lambda: self._preset_org)
+        self._events.append(f"execute:{params}")
+        self._in_tx = True
+        return SimpleNamespace()
+
+
 @pytest.mark.asyncio
 async def test_run_read_service_provenance_postgres_repeatable_read_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from contextlib import nullcontext
-    from types import SimpleNamespace
-
     from src.api.routes.runs import _provenance_service
-    from src.api.services import run_read_service
     from src.api.services.run_read_service import (
         ProvenanceSnapshotIsolationError,
         RunReadService,
     )
+    from src.core.claims import _provenance_loader
     from src.middleware.tenant_context import TenantContext
 
     events: list[str] = []
 
-    class _FakePgSession:
-        def __init__(
-            self,
-            *,
-            in_tx: bool,
-            isolation: str = "read committed",
-            preset_org: str | None = None,
-        ) -> None:
-            self._in_tx = in_tx
-            self._isolation = isolation
-            self._preset_org = preset_org
-            self.no_autoflush = nullcontext()
-
-        def get_bind(self) -> Any:
-            return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
-
-        def in_transaction(self) -> bool:
-            return self._in_tx
-
-        async def rollback(self) -> None:
-            events.append("rollback")
-            self._in_tx = False
-            self._isolation = "read committed"
-
-        async def connection(self, *, execution_options: dict[str, Any]) -> None:
-            iso = execution_options["isolation_level"]
-            events.append(f"connection:{iso}")
-            self._isolation = str(iso).lower()
-            self._in_tx = True
-
-        async def execute(self, stmt: Any, params: Any = None) -> Any:
-            sql = str(stmt)
-            if "transaction_isolation" in sql:
-                return SimpleNamespace(scalar_one_or_none=lambda: self._isolation)
-            if "current_setting" in sql:
-                return SimpleNamespace(scalar_one_or_none=lambda: self._preset_org)
-            events.append(f"execute:{params}")
-            self._in_tx = True
-            return SimpleNamespace()
-
-    async def _fake_load(
-        session: Any, *, run_id: str, organization_id: Any
-    ) -> RunProvenanceRecords:
+    async def _fake_load(conn: Any, spec: Any) -> RunProvenanceRecords:
         events.append("load")
         return _make_fixture_records()
 
-    monkeypatch.setattr(run_read_service, "load_run_provenance_records", _fake_load)
+    monkeypatch.setattr(_provenance_loader, "_load_records_on_connection", _fake_load)
 
     # Route-owned scope resets the empty get_tenant_context transaction into
     # REPEATABLE READ + RLS, then service.provenance() preserves it.
     route_svc = await _provenance_service(
         tenant_context=TenantContext(user_id="u-1", organization_id=str(ORG_A)),
-        session=_FakePgSession(in_tx=True),  # type: ignore[arg-type]
+        session=_FakePgOrderSession(events, in_tx=True),  # type: ignore[arg-type]
     )
     doc = await route_svc.provenance("run-1")
     assert "prefix" in doc
@@ -1530,14 +1540,17 @@ async def test_run_read_service_provenance_postgres_repeatable_read_order(
         "load",
     ]
 
-    # Direct service call with a clean session opens REPEATABLE READ + RLS.
+    # Direct service call with a clean session opens REPEATABLE READ without
+    # installing a tenant GUC (preserving deny-all on unscoped sessions).
     events.clear()
-    clean_svc = RunReadService(_FakePgSession(in_tx=False), str(ORG_A))  # type: ignore[arg-type]
+    clean_svc = RunReadService(
+        _FakePgOrderSession(events, in_tx=False),
+        str(ORG_A),  # type: ignore[arg-type]
+    )
     doc_clean = await clean_svc.provenance("run-1")
     assert "prefix" in doc_clean
     assert events == [
         "connection:REPEATABLE READ",
-        f"execute:{{'organization_id': '{ORG_A}'}}",
         "load",
     ]
 
@@ -1545,7 +1558,7 @@ async def test_run_read_service_provenance_postgres_repeatable_read_order(
     events.clear()
     other_org = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
     scoped_svc = RunReadService(
-        _FakePgSession(in_tx=False, preset_org=str(ORG_A)),
+        _FakePgOrderSession(events, in_tx=False, preset_org=str(ORG_A)),
         other_org,  # type: ignore[arg-type]
     )
     await scoped_svc.provenance("run-1")
@@ -1554,7 +1567,7 @@ async def test_run_read_service_provenance_postgres_repeatable_read_order(
     # Direct service call with a caller-owned active REPEATABLE READ tx preserves it.
     events.clear()
     active_rr = RunReadService(
-        _FakePgSession(in_tx=True, isolation="repeatable read"),
+        _FakePgOrderSession(events, in_tx=True, isolation="repeatable read"),
         str(ORG_A),  # type: ignore[arg-type]
     )
     doc_active = await active_rr.provenance("run-1")
@@ -1564,7 +1577,7 @@ async def test_run_read_service_provenance_postgres_repeatable_read_order(
     # Direct service call with a caller-owned active READ COMMITTED tx fails closed.
     events.clear()
     active_rc = RunReadService(
-        _FakePgSession(in_tx=True, isolation="read committed"),
+        _FakePgOrderSession(events, in_tx=True, isolation="read committed"),
         str(ORG_A),  # type: ignore[arg-type]
     )
     with pytest.raises(ProvenanceSnapshotIsolationError):
@@ -4533,3 +4546,490 @@ def test_build_run_provenance_redacts_secrets_in_evidence_id_and_all_external_id
             max_nodes=22,
             max_edges=34,
         )
+
+
+def test_build_run_provenance_redacts_bare_jwt_and_jwe_in_external_ids_injectively() -> (
+    None
+):
+    import base64
+    import hashlib
+    import re
+    import time
+
+    def _b64u(raw: bytes, *, pad: bool = False) -> str:
+        encoded = base64.urlsafe_b64encode(raw).decode("ascii")
+        return encoded if pad else encoded.rstrip("=")
+
+    qname_re = re.compile(r"^cerebro:[a-z]+\.[A-Za-z0-9._-]+$")
+
+    jws_hdr = _b64u(b'{"alg":"HS256","typ":"JWT"}')
+    jws_pay_a = _b64u(b'{"sub":"BARE_JWT_EVID_A_101"}')
+    jws_sig_a = "BARE_JWT_SIG_A_101"
+    jws_a = f"{jws_hdr}.{jws_pay_a}.{jws_sig_a}"
+
+    jws_pay_b = _b64u(b'{"sub":"BARE_JWT_EVID_B_102"}')
+    jws_sig_b = "BARE_JWT_SIG_B_102"
+    jws_b = f"{jws_hdr}.{jws_pay_b}.{jws_sig_b}"
+
+    jws_pref_pay = _b64u(b'{"sub":"PREF_JWT_EVID_103"}')
+    jws_pref_sig = "PREF_JWT_SIG_103"
+    jws_pref = f"ev-{jws_hdr}.{jws_pref_pay}.{jws_pref_sig}"
+
+    jws_under_pay = _b64u(b'{"sub":"UNDER_JWT_EVID_104"}')
+    jws_under_sig = "UNDER_JWT_SIG_104"
+    jws_under = f"ev_{jws_hdr}.{jws_under_pay}.{jws_under_sig}"
+
+    jws_ws_hdr = _b64u(b' {"alg":"HS256"}')
+    jws_ws_pay = _b64u(b'{"sub":"WS_JWT_EVID_105"}')
+    jws_ws_sig = "WS_JWT_SIG_105"
+    jws_ws_pref = f"ev-{jws_ws_hdr}.{jws_ws_pay}.{jws_ws_sig}"
+
+    unsec_hdr = _b64u(b'{"alg":"none"}')
+    unsec_pay = _b64u(b'{"sub":"UNSEC_JWT_EVID_106"}')
+    unsec_jwt = f"{unsec_hdr}.{unsec_pay}."
+
+    dir_hdr = _b64u(b'{"alg":"dir","enc":"A256GCM"}')
+    dir_jwe = f"{dir_hdr}..DIR_JWE_IV_107.DIR_JWE_CT_107.DIR_JWE_TAG_107"
+
+    kw_hdr = _b64u(b'{"alg":"RSA-OAEP-256","enc":"A256GCM"}')
+    kw_jwe = f"ev-{kw_hdr}.KW_JWE_EKEY_108.KW_JWE_IV_108.KW_JWE_CT_108.KW_JWE_TAG_108"
+
+    enc_pay = _b64u(b'{"sub":"ENC_JWT_EVID_109"}')
+    enc_sig = "ENC_JWT_SIG_109"
+    enc_jwt_id = f"ev-{jws_hdr}%2E{enc_pay}%2E{enc_sig}"
+
+    claim_jwt_pay = _b64u(b'{"sub":"CLAIM_JWT_110"}')
+    claim_jwt_sig = "CLAIM_JWT_SIG_110"
+    claim_jwt_id = f"claim:{jws_hdr}.{claim_jwt_pay}.{claim_jwt_sig}"
+
+    benign_ev_id = "ev-v1.2.3-plain"
+
+    base = _make_fixture_records()
+    ev_specs = [
+        (jws_a, []),
+        (jws_b, [jws_a]),
+        (jws_pref, [jws_a]),
+        (jws_under, []),
+        (jws_ws_pref, []),
+        (unsec_jwt, []),
+        (dir_jwe, []),
+        (kw_jwe, [dir_jwe]),
+        (enc_jwt_id, []),
+        (benign_ev_id, [jws_a]),
+    ]
+    extra_ev = tuple(
+        AgentEvidence(
+            evidence_id=eid,
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="web_page",
+            source_uri=f"https://papers.example.org/jwt-id/{idx}",
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator=f"bytes:{idx * 10}-{idx * 10 + 9}",
+            locator_scheme="bytes",
+            locator_start=idx * 10,
+            locator_end=idx * 10 + 9,
+            trust="external_untrusted",
+            producer_kind="system",
+            producer_tool_invocation_id="inv-1",
+            parent_evidence_ids=parents,
+            acquired_at=T0 + timedelta(seconds=50 + idx),
+        )
+        for idx, (eid, parents) in enumerate(ev_specs, start=1)
+    )
+    extra_claim = AgentClaimSupport(
+        claim_support_id="cs-jwt-id",
+        run_id="run-1",
+        artifact_id="report-1",
+        claim_id=claim_jwt_id,
+        organization_id=ORG_A,
+        claim_text="Hidden claim text",
+        status="supported",
+        evidence_ids=[jws_a, kw_jwe, benign_ev_id],
+        absent_evidence_reason=None,
+        evaluator_id="eval.claim",
+        evaluator_version="1.0",
+        producer_kind="system",
+        explanation="ok",
+        evaluated_at=T0 + timedelta(minutes=4),
+        recorded_at=T0 + timedelta(minutes=4),
+    )
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=(*base.evidence, *extra_ev),
+        claim_supports=(*base.claim_supports, extra_claim),
+    )
+
+    # Zero known_secret_values: bare JWT/JWE detection alone must scrub every token.
+    # Base: 14 nodes + 10 evidence + 1 claim = 25 nodes.
+    # Base: 12 edges + 10 ev wgb + 10 ev->snap wdf + 4 ev->parent wdf + 1 claim hm + 3 claim->ev wib = 40 edges.
+    doc = build_run_provenance(records, max_nodes=25, max_edges=40)
+    serialized = json.dumps(doc)
+    for forbidden in (
+        jws_hdr,
+        jws_pay_a,
+        jws_sig_a,
+        jws_pay_b,
+        jws_sig_b,
+        jws_pref_pay,
+        jws_pref_sig,
+        jws_under_pay,
+        jws_under_sig,
+        jws_ws_hdr,
+        jws_ws_pay,
+        jws_ws_sig,
+        unsec_hdr,
+        unsec_pay,
+        dir_hdr,
+        "DIR_JWE_IV_107",
+        "DIR_JWE_CT_107",
+        "DIR_JWE_TAG_107",
+        kw_hdr,
+        "KW_JWE_EKEY_108",
+        "KW_JWE_IV_108",
+        "KW_JWE_CT_108",
+        "KW_JWE_TAG_108",
+        enc_pay,
+        enc_sig,
+        claim_jwt_pay,
+        claim_jwt_sig,
+    ):
+        assert forbidden not in serialized, f"JWT/JWE material leaked: {forbidden}"
+
+    for section in ("activity", "entity", "agent"):
+        for node_id in doc[section]:
+            assert qname_re.match(node_id), f"Invalid PROV QName: {node_id}"
+
+    jws_a_node = (
+        f"cerebro:evidence.redacted.{hashlib.sha256(jws_a.encode()).hexdigest()}"
+    )
+    jws_b_node = (
+        f"cerebro:evidence.redacted.{hashlib.sha256(jws_b.encode()).hexdigest()}"
+    )
+    kw_jwe_node = (
+        f"cerebro:evidence.redacted.{hashlib.sha256(kw_jwe.encode()).hexdigest()}"
+    )
+    dir_jwe_node = (
+        f"cerebro:evidence.redacted.{hashlib.sha256(dir_jwe.encode()).hexdigest()}"
+    )
+    claim_jwt_node = f"cerebro:claim.redacted.report-1.{hashlib.sha256(claim_jwt_id.encode()).hexdigest()}"
+    benign_node = "cerebro:evidence.ev-v1_2e2_2e3-plain"
+
+    assert jws_a_node in doc["entity"]
+    assert jws_b_node in doc["entity"]
+    assert kw_jwe_node in doc["entity"]
+    assert doc["entity"][jws_a_node]["cerebro:evidence_id"] == "[REDACTED]"
+    assert doc["entity"][jws_b_node]["cerebro:evidence_id"] == "[REDACTED]"
+    assert doc["entity"][kw_jwe_node]["cerebro:evidence_id"] == "ev-[REDACTED]"
+    assert doc["entity"][benign_node]["cerebro:evidence_id"] == benign_ev_id
+    assert claim_jwt_node in doc["entity"]
+    assert doc["entity"][claim_jwt_node]["cerebro:claim_id"] == "claim:[REDACTED]"
+
+    wdf_pairs = {
+        (rel["prov:generatedEntity"], rel["prov:usedEntity"])
+        for rel in doc["wasDerivedFrom"].values()
+    }
+    assert (jws_b_node, jws_a_node) in wdf_pairs
+    assert (kw_jwe_node, dir_jwe_node) in wdf_pairs
+    assert (benign_node, jws_a_node) in wdf_pairs
+
+    wib_pairs = {
+        (rel["prov:influencee"], rel["prov:influencer"])
+        for rel in doc["wasInfluencedBy"].values()
+    }
+    assert (claim_jwt_node, jws_a_node) in wib_pairs
+    assert (claim_jwt_node, kw_jwe_node) in wib_pairs
+    assert (claim_jwt_node, benign_node) in wib_pairs
+    _assert_no_dangling_references(doc)
+
+    # Linear-time scaling check on long hyphenated benign strings.
+    long_hyphen_benign = ("a-" * 16_000) + ".bbb.ccc"
+    t0 = time.perf_counter()
+    assert run_provenance._redact_bare_jwts(long_hyphen_benign) == long_hyphen_benign
+    assert run_provenance._has_bare_jwt(long_hyphen_benign) is False
+    assert time.perf_counter() - t0 < 0.5
+
+
+def test_build_run_provenance_null_run_org_rejects_org_owned_children_but_allows_all_null_legacy() -> (
+    None
+):
+    from dataclasses import replace
+
+    base = _make_fixture_records()
+
+    def _with_org(obj: Any, org: uuid.UUID | None) -> Any:
+        # Clone SQLAlchemy model instance with a new organization_id.
+        cols = {
+            col.name: getattr(obj, col.name)
+            for col in obj.__table__.columns
+            if col.name in obj.__dict__
+        }
+        cols["organization_id"] = org
+        return type(obj)(**cols)
+
+    null_records = RunProvenanceRecords(
+        run=_with_org(base.run, None),
+        config_snapshot=(
+            _with_org(base.config_snapshot, None)
+            if base.config_snapshot is not None
+            else None
+        ),
+        tasks=tuple(_with_org(t, None) for t in base.tasks),
+        attempts=tuple(_with_org(a, None) for a in base.attempts),
+        tool_invocations=tuple(_with_org(i, None) for i in base.tool_invocations),
+        artifacts=tuple(_with_org(a, None) for a in base.artifacts),
+        evidence=tuple(_with_org(e, None) for e in base.evidence),
+        claim_supports=tuple(_with_org(c, None) for c in base.claim_supports),
+    )
+
+    # All-null legacy case remains valid.
+    legacy_doc = build_run_provenance(null_records)
+    assert "cerebro:run.run-1" in legacy_doc["activity"]
+    _assert_no_dangling_references(legacy_doc)
+
+    # Any organization-owned child under a run with organization_id=None must fail.
+    mismatched_cases = [
+        replace(null_records, config_snapshot=_with_org(base.config_snapshot, ORG_A)),
+        replace(null_records, tasks=(_with_org(base.tasks[0], ORG_A),)),
+        replace(null_records, attempts=(_with_org(base.attempts[0], ORG_A),)),
+        replace(
+            null_records,
+            tool_invocations=(_with_org(base.tool_invocations[0], ORG_A),),
+        ),
+        replace(
+            null_records,
+            artifacts=(
+                _with_org(base.artifacts[0], ORG_A),
+                *null_records.artifacts[1:],
+            ),
+        ),
+        replace(
+            null_records,
+            evidence=(_with_org(base.evidence[0], ORG_A), *null_records.evidence[1:]),
+        ),
+        replace(
+            null_records,
+            claim_supports=(
+                _with_org(base.claim_supports[0], ORG_A),
+                *null_records.claim_supports[1:],
+            ),
+        ),
+    ]
+    for bad_records in mismatched_cases:
+        with pytest.raises(ValueError, match="organization"):
+            build_run_provenance(bad_records)
+
+    # Converse: org-owned run with null-org child still fails.
+    with pytest.raises(ValueError, match="organization"):
+        build_run_provenance(
+            replace(
+                base, evidence=(_with_org(base.evidence[0], None), *base.evidence[1:])
+            )
+        )
+
+
+class _FakeDirectPgConn:
+    def __init__(self, *, isolation: str | None) -> None:
+        self._isolation = isolation
+        self.events: list[tuple[Any, ...]] = []
+
+    @property
+    def dialect(self) -> Any:
+        from types import SimpleNamespace
+
+        return SimpleNamespace(name="postgresql")
+
+    def in_transaction(self) -> bool:
+        return True
+
+    async def execute(self, stmt: Any, *_args: Any, **_kwargs: Any) -> Any:
+        from types import SimpleNamespace
+
+        if "transaction_isolation" in str(stmt):
+            self.events.append(("show_iso",))
+            return SimpleNamespace(scalar_one_or_none=lambda: self._isolation)
+        raise AssertionError(f"Unexpected conn SQL: {stmt}")
+
+
+class _FakeDirectPgSession:
+    def __init__(
+        self,
+        *,
+        in_tx: bool,
+        isolation: str | None = "read committed",
+        bind: Any = None,
+    ) -> None:
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        self._in_tx = in_tx
+        self._isolation = isolation
+        self.bind = bind or SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+        self.events: list[tuple[Any, ...]] = []
+        self.no_autoflush = nullcontext()
+
+    def get_bind(self) -> Any:
+        return self.bind
+
+    def in_transaction(self) -> bool:
+        return self._in_tx
+
+    async def rollback(self) -> None:
+        self.events.append(("rollback",))
+        self._in_tx = False
+
+    async def connection(
+        self, *, execution_options: dict[str, Any] | None = None
+    ) -> Any:
+        from types import SimpleNamespace
+
+        iso = (execution_options or {}).get("isolation_level")
+        self.events.append(("connection", iso))
+        self._in_tx = True
+        return SimpleNamespace()
+
+    async def execute(self, stmt: Any, _params: Any = None) -> Any:
+        from types import SimpleNamespace
+
+        if "transaction_isolation" in str(stmt):
+            self.events.append(("show_iso",))
+            return SimpleNamespace(scalar_one_or_none=lambda: self._isolation)
+        raise AssertionError(f"Unexpected session SQL: {stmt}")
+
+
+@pytest.mark.asyncio
+async def test_load_run_provenance_records_direct_rejects_active_pg_read_committed_without_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.ext.asyncio import AsyncConnection
+
+    from src.api.services.run_read_service import ProvenanceSnapshotIsolationError
+    from src.core.claims import _provenance_loader
+    from src.core.claims.run_provenance import load_run_provenance_records
+
+    data_reads: list[str] = []
+
+    async def _fail_on_data_read(conn: Any, spec: Any) -> Any:
+        data_reads.append(spec.run_id)
+        return _make_fixture_records()
+
+    monkeypatch.setattr(
+        _provenance_loader, "_load_records_on_connection", _fail_on_data_read
+    )
+
+    class _FakeAsyncPgConn(_FakeDirectPgConn, AsyncConnection):
+        pass
+
+    # Active READ COMMITTED / READ UNCOMMITTED / unknown fails closed BEFORE any data read or rollback.
+    for bad_iso in ("read committed", "read uncommitted", None):
+        sess = _FakeDirectPgSession(in_tx=True, isolation=bad_iso)
+        with pytest.raises(ProvenanceSnapshotIsolationError):
+            await load_run_provenance_records(
+                sess,  # type: ignore[arg-type]
+                run_id="run-1",
+                organization_id=ORG_A,
+            )
+        assert sess.in_transaction()
+        assert ("rollback",) not in sess.events
+        assert data_reads == []
+
+    # Outer AsyncConnection in READ COMMITTED also fails closed without starting session tx or rollback.
+    outer_conn = _FakeAsyncPgConn(isolation="read committed")
+    outer_sess = _FakeDirectPgSession(in_tx=False, bind=outer_conn)
+    with pytest.raises(ProvenanceSnapshotIsolationError):
+        await load_run_provenance_records(
+            outer_sess,  # type: ignore[arg-type]
+            run_id="run-1",
+            organization_id=ORG_A,
+        )
+    assert not outer_sess.in_transaction()
+    assert outer_sess.events == []
+    assert outer_conn.events == [("show_iso",)]
+    assert data_reads == []
+
+    # Active REPEATABLE READ and SERIALIZABLE proceed to data read on caller connection.
+    for good_iso in ("repeatable read", "serializable"):
+        data_reads.clear()
+        sess = _FakeDirectPgSession(in_tx=True, isolation=good_iso)
+        loaded = await load_run_provenance_records(
+            sess,  # type: ignore[arg-type]
+            run_id="run-1",
+            organization_id=ORG_A,
+        )
+        assert loaded is not None
+        assert data_reads == ["run-1"]
+        assert ("rollback",) not in sess.events
+
+    # Clean PG session opens REPEATABLE READ and proceeds without installing any tenant GUC.
+    data_reads.clear()
+    clean_sess = _FakeDirectPgSession(in_tx=False, isolation="read committed")
+    loaded_clean = await load_run_provenance_records(
+        clean_sess,  # type: ignore[arg-type]
+        run_id="run-1",
+        organization_id=ORG_A,
+    )
+    assert loaded_clean is not None
+    assert clean_sess.events == [("connection", "REPEATABLE READ")]
+    assert data_reads == ["run-1"]
+
+
+@pytest.mark.asyncio
+async def test_run_read_service_provenance_unscoped_pg_session_never_installs_org(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from src.api.services.run_read_service import RunReadService
+    from src.core.claims import _provenance_loader
+
+    async def _fake_load_on_conn(conn: Any, spec: Any) -> RunProvenanceRecords:
+        return _make_fixture_records()
+
+    monkeypatch.setattr(
+        _provenance_loader, "_load_records_on_connection", _fake_load_on_conn
+    )
+
+    class _FakeUnscopedPgSession:
+        def __init__(self) -> None:
+            self._in_tx = False
+            self.events: list[tuple[Any, ...]] = []
+            self.no_autoflush = nullcontext()
+
+        def get_bind(self) -> Any:
+            return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+        def in_transaction(self) -> bool:
+            return self._in_tx
+
+        async def connection(
+            self, *, execution_options: dict[str, Any] | None = None
+        ) -> Any:
+            iso = (execution_options or {}).get("isolation_level")
+            self.events.append(("connection", iso))
+            self._in_tx = True
+            return SimpleNamespace()
+
+        async def execute(self, stmt: Any, params: Any = None) -> Any:
+            sql = str(stmt)
+            if "current_setting" in sql:
+                self.events.append(("current_setting",))
+                return SimpleNamespace(scalar_one_or_none=lambda: "")
+            if "set_config" in sql:
+                self.events.append(("set_config", params))
+                return SimpleNamespace()
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+    # Direct service call on an explicitly unscoped session (e.g. tenant_session(factory, None))
+    # must open REPEATABLE READ without installing app.current_org_id via set_config.
+    unscoped = _FakeUnscopedPgSession()
+    await RunReadService(unscoped, str(ORG_A)).provenance("run-1")  # type: ignore[arg-type]
+    assert unscoped.events == [("connection", "REPEATABLE READ")]
+    assert not any(ev[0] == "set_config" for ev in unscoped.events)

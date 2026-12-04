@@ -23,13 +23,14 @@ from sqlalchemy import (
     not_,
     or_,
     select,
+    text,
     true,
 )
 from sqlalchemy import (
     inspect as sa_inspect,
 )
 from sqlalchemy.dialects import postgresql
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from sqlalchemy.orm import aliased, defer, load_only
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.pool import StaticPool
@@ -51,10 +52,17 @@ from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 from src.repositories.tenant_scope import normalize_organization_id
 
 _ASCII_WHITESPACE: Final[str] = " \t\n\r"
+_SNAPSHOT_ISOLATION_LEVELS: Final[frozenset[str]] = frozenset(
+    {"repeatable read", "serializable"}
+)
 _SQLITE_CONNECTION_LOCKS: WeakKeyDictionary[Any, asyncio.Lock] = WeakKeyDictionary()
 _CANCEL_REQUESTED: ContextVar[list[bool] | None] = ContextVar(
     "_provenance_cancel_requested", default=None
 )
+
+
+class ProvenanceSnapshotIsolationError(RuntimeError):
+    """Caller's active PostgreSQL transaction does not provide snapshot isolation."""
 
 
 class ProvenanceTooLargeError(ValueError):
@@ -128,6 +136,20 @@ def _static_pool_in_transaction(pool: StaticPool) -> bool:
 def _bind_in_transaction(bind: Any) -> bool:
     in_tx = getattr(bind, "in_transaction", None)
     return bool(in_tx()) if callable(in_tx) else False
+
+
+async def _postgres_transaction_isolation(session: AsyncSession) -> str | None:
+    session_bind = getattr(session, "bind", None)
+    if not session.in_transaction() and isinstance(session_bind, AsyncConnection):
+        raw = (
+            await session_bind.execute(text("SHOW transaction_isolation"))
+        ).scalar_one_or_none()
+    else:
+        with session.no_autoflush:
+            raw = (
+                await session.execute(text("SHOW transaction_isolation"))
+            ).scalar_one_or_none()
+    return str(raw).strip().lower() if raw is not None else None
 
 
 async def _await_uninterruptible(coro: Any) -> Any:
@@ -1134,15 +1156,20 @@ async def load_run_provenance_records_with_limit(
             )
 
     pg_conn: Any = None
-    if (
-        bind is not None
-        and bind.dialect.name == "postgresql"
-        and not session.in_transaction()
-        and not _bind_in_transaction(bind)
-    ):
-        pg_conn = await session.connection(
-            execution_options={"isolation_level": "REPEATABLE READ"}
-        )
+    if bind is not None and bind.dialect.name == "postgresql":
+        caller_owns_tx = session.in_transaction() or _bind_in_transaction(bind)
+        if not caller_owns_tx:
+            pg_conn = await session.connection(
+                execution_options={"isolation_level": "REPEATABLE READ"}
+            )
+        else:
+            isolation = await _postgres_transaction_isolation(session)
+            if isolation not in _SNAPSHOT_ISOLATION_LEVELS:
+                raise ProvenanceSnapshotIsolationError(
+                    "Run provenance export on PostgreSQL requires a REPEATABLE READ "
+                    "or SERIALIZABLE transaction (or a clean session with no active "
+                    f"transaction); active transaction isolation is {isolation or 'unknown'!r}"
+                )
 
     async with _sqlite_read_snapshot(session) as snapshot_conn:
         conn = (
