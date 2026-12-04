@@ -448,29 +448,45 @@ def test_external_secret_remote_ref_paths_documented_and_gated_before_rollout() 
         assert secret_key in guide
         assert expected_remote_path in guide
     assert "externalsecret/research-platform-secrets" in guide
-    assert "condition=Ready" in guide
+    assert "force-sync" in guide
+    assert "refreshTime" in guide
+    assert ".data.TOOL_BOUNDARY_REPLAY_HMAC_KEY" not in guide
 
     cd = _cd_workflow()
-    for job_name in ("deploy-staging", "deploy-production"):
-        script = _job_run_scripts(cd, job_name)
-        wait_idx = script.find(
-            "kubectl wait --for=condition=Ready externalsecret/research-platform-secrets"
+    for job_name, deploy_step_prefix in (
+        ("deploy-staging", "Deploy to staging"),
+        ("deploy-production", "Deploy new version"),
+    ):
+        deploy_step = next(
+            step
+            for step in cd["jobs"][job_name]["steps"]
+            if step.get("name") == deploy_step_prefix
         )
-        assert wait_idx != -1, f"{job_name} must wait for ExternalSecret reconciliation"
+        script = deploy_step["run"]
+        ns_apply_idx = script.find('d.get("kind") == "Namespace"')
+        es_apply_idx = script.find('d.get("kind") == "ExternalSecret"')
+        refresh_idx = script.find("force-sync=")
         key_check_idx = script.find("TOOL_BOUNDARY_REPLAY_HMAC_KEY")
         prev_check_idx = script.find("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS")
         rollout_idx = script.find("kubectl rollout status deployment/research-api")
+        assert ns_apply_idx != -1 and es_apply_idx != -1, (
+            f"{job_name} must apply Namespace before ExternalSecret"
+        )
+        assert ns_apply_idx < es_apply_idx
+        assert refresh_idx != -1, (
+            f"{job_name} must force ExternalSecret refresh and verify newer sync"
+        )
         assert key_check_idx != -1 and prev_check_idx != -1, (
             f"{job_name} must verify both replay HMAC keys in materialized Secret"
         )
         assert rollout_idx != -1
-        assert wait_idx < rollout_idx
+        assert es_apply_idx < refresh_idx < rollout_idx
         assert key_check_idx < rollout_idx
         assert prev_check_idx < rollout_idx
-        # ExternalSecret reconciliation must happen BEFORE applying the Deployment manifest.
+        # ExternalSecret fresh sync must happen BEFORE applying the full workload manifest.
         apply_all_idx = script.rfind("kubectl apply -f")
         assert apply_all_idx != -1
-        assert wait_idx < apply_all_idx, (
+        assert refresh_idx < apply_all_idx, (
             f"{job_name} must reconcile ExternalSecret before applying Deployment"
         )
 
@@ -502,32 +518,34 @@ def test_production_deployment_and_rollback_require_non_overlapping_drained_cuto
         "deploy-production must wire workflow_dispatch confirm_drained_cutover into the gate"
     )
 
-    # Must fail closed if existing deployment replicas != 0 or any research-api pod is still present.
+    # Must fail closed if existing deployment replicas != 0, HPA exists, or any research-api pod is still present.
     gate_idx = prod_script.find("CONFIRM_DRAINED_CUTOVER")
     pods_check_idx = prod_script.find(
-        "kubectl get pods -n production -l app=research-api"
+        '"pods", "-n", target_ns, "-l", "app=research-api"'
     )
+    recheck_idx = prod_script.rfind('"pods", "-n", target_ns, "-l", "app=research-api"')
     recreate_check_idx = prod_script.find("Recreate")
     apply_all_idx = prod_script.rfind("kubectl apply -f")
     assert gate_idx != -1 and pods_check_idx != -1 and recreate_check_idx != -1
     assert gate_idx < apply_all_idx
-    assert pods_check_idx < apply_all_idx
+    assert pods_check_idx < recheck_idx < apply_all_idx
     assert recreate_check_idx < apply_all_idx
 
     # Rollback must NEVER run automatic `kubectl rollout undo`; it must halt at 0 replicas fail-closed
-    # and only trigger when deploy-production actually applied the Deployment (never on a pre-apply gate refusal).
+    # and only trigger when deploy-production actually applied the Deployment and did not verify health.
     rollback_job = cd["jobs"]["rollback"]
     assert "deployment_applied == 'true'" in str(rollback_job["if"])
+    assert "health_verified != 'true'" in str(rollback_job["if"])
     assert "deployment_applied=true" in prod_script
     rollback_script = _job_run_scripts(cd, "rollback")
     assert "rollout undo" not in rollback_script
     assert (
-        "kubectl scale deployment/research-api -n production --replicas=0"
+        '"scale", "deployment/research-api", "-n", "production", "--replicas=0"'
         in rollback_script
     )
     assert "hpa/research-api-hpa" in rollback_script
     assert (
-        "kubectl wait --for=delete pod -l app=research-api -n production"
+        '"wait", "--for=delete", "pod", "-l", "app=research-api", "-n", "production"'
         in rollback_script
     )
 

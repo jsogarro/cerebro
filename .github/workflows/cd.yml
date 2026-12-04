@@ -22,16 +22,21 @@ on:
         default: false
         type: boolean
       confirm_drained_cutover:
-        description: 'Confirm active attempts are drained/fenced and research-api is scaled to 0 before non-overlapping production cutover'
+        description: 'Confirm active attempts are drained/fenced, HPA removed, and research-api scaled to 0 before non-overlapping cutover (required for every production v* tag including same-generation releases, and for staging)'
+        required: false
+        default: false
+        type: boolean
+      confirm_staging_isolation_or_shared_fence:
+        description: 'Required for staging: confirm staging uses an isolated DB/Redis/secret path OR every namespace sharing the backend (including production) is drained and fenced'
         required: false
         default: false
         type: boolean
 
-env:
-  GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
-  GKE_CLUSTER_NAME: ${{ secrets.GKE_CLUSTER_NAME }}
-  GKE_ZONE: ${{ secrets.GKE_ZONE }}
-  REGISTRY: gcr.io
+# Serialize staging deploy, production deploy, release publication, and emergency
+# rollback under one shared deployment fence so concurrent runs cannot race.
+concurrency:
+  group: cd-deployment-fence
+  cancel-in-progress: false
 
 jobs:
   determine-environment:
@@ -40,23 +45,28 @@ jobs:
     outputs:
       environment: ${{ steps.determine.outputs.environment }}
       namespace: ${{ steps.determine.outputs.namespace }}
-    
+
     steps:
       - name: Determine environment
         id: determine
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ENVIRONMENT: ${{ github.event.inputs.environment }}
+          GITHUB_REF_VAL: ${{ github.ref }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "environment=${{ github.event.inputs.environment }}" >> $GITHUB_OUTPUT
-            echo "namespace=${{ github.event.inputs.environment }}" >> $GITHUB_OUTPUT
-          elif [[ "${{ github.ref }}" == "refs/heads/develop" ]]; then
-            echo "environment=staging" >> $GITHUB_OUTPUT
-            echo "namespace=staging" >> $GITHUB_OUTPUT
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            echo "environment=production" >> $GITHUB_OUTPUT
-            echo "namespace=production" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "environment=${INPUT_ENVIRONMENT}" >> "$GITHUB_OUTPUT"
+            echo "namespace=${INPUT_ENVIRONMENT}" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF_VAL" == "refs/heads/develop" ]]; then
+            echo "environment=staging" >> "$GITHUB_OUTPUT"
+            echo "namespace=staging" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF_VAL" == refs/tags/v* ]]; then
+            echo "environment=production" >> "$GITHUB_OUTPUT"
+            echo "namespace=production" >> "$GITHUB_OUTPUT"
           else
-            echo "environment=staging" >> $GITHUB_OUTPUT
-            echo "namespace=staging" >> $GITHUB_OUTPUT
+            echo "environment=staging" >> "$GITHUB_OUTPUT"
+            echo "namespace=staging" >> "$GITHUB_OUTPUT"
           fi
 
   pre-deployment-checks:
@@ -64,30 +74,30 @@ jobs:
     needs: determine-environment
     runs-on: ubuntu-latest
     if: github.event.inputs.skip_tests != 'true'
-    
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-      
+
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-      
+
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
           version: '0.13.7'
           enable-cache: true
-      
+
       - name: Install dependencies
         run: |
           UV_SYSTEM_PYTHON=1 scripts/install-locked.sh --extra dev
-      
+
       - name: Run smoke tests
         run: |
           pytest tests/test_api.py::TestHealthEndpoints -v
-      
+
       - name: Validate Kubernetes manifests
         run: |
           curl -s "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash
@@ -100,6 +110,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+      REGISTRY: gcr.io
     outputs:
       digest: ${{ steps.build.outputs.digest }}
 
@@ -109,11 +122,16 @@ jobs:
 
       - name: Get image tag
         id: image-tags
+        env:
+          GITHUB_REF_VAL: ${{ github.ref }}
+          GITHUB_REF_NAME_VAL: ${{ github.ref_name }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
         run: |
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            echo "tag=${{ github.ref_name }}" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          if [[ "$GITHUB_REF_VAL" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME_VAL}" >> "$GITHUB_OUTPUT"
           else
-            echo "tag=${{ github.sha }}" >> $GITHUB_OUTPUT
+            echo "tag=${GITHUB_SHA_VAL}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Authenticate to Google Cloud
@@ -148,30 +166,35 @@ jobs:
     if: needs.determine-environment.outputs.environment == 'staging'
     runs-on: ubuntu-latest
     environment: staging
-    
+    env:
+      GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+      GKE_CLUSTER_NAME: ${{ secrets.GKE_CLUSTER_NAME }}
+      GKE_ZONE: ${{ secrets.GKE_ZONE }}
+      REGISTRY: gcr.io
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-      
+
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
           credentials_json: ${{ secrets.GCP_SA_KEY }}
-      
+
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v3
-      
+
       - name: Configure kubectl
         run: |
-          gcloud container clusters get-credentials ${{ env.GKE_CLUSTER_NAME }} \
-            --zone ${{ env.GKE_ZONE }} \
-            --project ${{ env.GCP_PROJECT_ID }}
-      
+          gcloud container clusters get-credentials "$GKE_CLUSTER_NAME" \
+            --zone "$GKE_ZONE" \
+            --project "$GCP_PROJECT_ID"
+
       - name: Install kustomize
         run: |
           curl -s "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash
           sudo mv kustomize /usr/local/bin/
-      
+
       - name: Set up Python for manifest validation
         uses: actions/setup-python@v7
         with:
@@ -184,57 +207,622 @@ jobs:
         env:
           IMAGE_DIGEST: ${{ needs.build-image.outputs.digest }}
         run: |
+          set -euo pipefail
           # `kustomize edit set image X=Y@` with an empty digest exits 0 and
           # drops the digest, which would deploy :latest.
           [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || {
             echo "invalid image digest: '$IMAGE_DIGEST'" >&2; exit 1; }
           cd k8s
           kustomize edit set image \
-            gcr.io/PROJECT_ID/research-platform-api=${{ env.REGISTRY }}/${{ env.GCP_PROJECT_ID }}/research-platform-api@"$IMAGE_DIGEST"
+            "gcr.io/PROJECT_ID/research-platform-api=${REGISTRY}/${GCP_PROJECT_ID}/research-platform-api@${IMAGE_DIGEST}"
           kustomize edit set namespace staging
           cd ..
           python scripts/verify_deployment_assets.py k8s
-      
-      - name: Deploy to staging
-        run: |
           kustomize build k8s/ > /tmp/rendered-k8s-staging.yaml
-          python -c '
-          import sys, yaml
-          docs = [d for d in yaml.safe_load_all(open("/tmp/rendered-k8s-staging.yaml")) if d and d.get("kind") == "ExternalSecret"]
-          sys.stdout.write(yaml.safe_dump_all(docs))
-          ' | kubectl apply -f -
-          kubectl wait --for=condition=Ready externalsecret/research-platform-secrets -n staging --timeout=2m
-          kubectl wait --for=condition=Ready externalsecret/research-platform-jwt-keys -n staging --timeout=2m
-          kubectl wait --for=condition=Ready externalsecret/research-platform-metrics-token -n staging --timeout=2m
-          kubectl get secret research-platform-secrets -n staging -o json | python -c '
-          import json, sys
-          data = json.load(sys.stdin).get("data") or {}
-          required = ("TOOL_BOUNDARY_REPLAY_HMAC_KEY", "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS")
-          missing = [k for k in required if k not in data]
-          if missing:
-              raise SystemExit(f"Secret/research-platform-secrets missing reconciled keys: {missing}")
+          python3 -c '
+          import yaml
+          docs = [d for d in yaml.safe_load_all(open("/tmp/rendered-k8s-staging.yaml")) if d]
+          deps = [d for d in docs if d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "research-api"]
+          if len(deps) != 1 or deps[0].get("spec", {}).get("strategy", {}).get("type") != "Recreate":
+              raise SystemExit("Deployment/research-api must specify strategy.type=Recreate for non-overlapping cutover")
+          for c in deps[0].get("spec", {}).get("template", {}).get("spec", {}).get("containers", []):
+              for item in c.get("env", []):
+                  if item.get("name") == "SKIP_MIGRATIONS" and str(item.get("value", "")) == "1":
+                      raise SystemExit("Rendered Deployment/research-api must not set SKIP_MIGRATIONS=1")
           '
-          kubectl apply -f /tmp/rendered-k8s-staging.yaml
-          kubectl rollout status deployment/research-api -n staging --timeout=5m
-      
+
+      - name: Fail-closed staging cutover and backend isolation gate
+        env:
+          TARGET_NAMESPACE: staging
+          RENDERED_MANIFEST: /tmp/rendered-k8s-staging.yaml
+          CONFIRM_DRAINED_CUTOVER: ${{ github.event.inputs.confirm_drained_cutover }}
+          CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE: ${{ github.event.inputs.confirm_staging_isolation_or_shared_fence }}
+          REQUIRE_STAGING_ISOLATION_CONFIRMATION: 'true'
+          REQUIRE_SECRET_DIGEST_PROOF: '0'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import yaml
+
+          target_ns = os.environ["TARGET_NAMESPACE"]
+          manifest_path = os.environ["RENDERED_MANIFEST"]
+          require_staging_confirm = os.environ.get("REQUIRE_STAGING_ISOLATION_CONFIRMATION") == "true"
+          require_digest_proof = os.environ.get("REQUIRE_SECRET_DIGEST_PROOF") == "1"
+
+          if os.environ.get("CONFIRM_DRAINED_CUTOVER") != "true":
+              raise SystemExit(
+                  f"ERROR: {target_ns} cutover requires workflow_dispatch with confirm_drained_cutover=true "
+                  "after draining/fencing active attempts, removing HPA, and scaling deployment/research-api to 0. "
+                  "See docs/deployment-monitoring-guide.md."
+              )
+          if require_staging_confirm and os.environ.get("CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE") != "true":
+              raise SystemExit(
+                  "ERROR: Staging deployment requires confirm_staging_isolation_or_shared_fence=true to confirm "
+                  "an isolated DB/Redis/secret path or that every namespace sharing the backend (including production) "
+                  "is drained and fenced. See docs/deployment-monitoring-guide.md."
+              )
+
+          def kubectl_json(*args: str) -> dict:
+              proc = subprocess.run(
+                  ["kubectl", *args, "-o", "json"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  raise SystemExit(f"ERROR: kubectl {' '.join(args)} failed (exit {proc.returncode}): {proc.stderr.strip()}")
+              try:
+                  parsed = json.loads(proc.stdout)
+              except json.JSONDecodeError as exc:
+                  raise SystemExit(f"ERROR: kubectl {' '.join(args)} returned malformed JSON: {exc}") from exc
+              if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
+                  raise SystemExit(f"ERROR: kubectl {' '.join(args)} returned unexpected JSON shape")
+              return parsed
+
+          def find_fence_violations(ns: str, deps: list[dict], pods: list[dict], hpas: list[dict], *, check_skip_env: bool) -> list[str]:
+              violations: list[str] = []
+              for hpa in hpas:
+                  meta = hpa.get("metadata") or {}
+                  if meta.get("namespace") != ns:
+                      continue
+                  ref = (hpa.get("spec") or {}).get("scaleTargetRef") or {}
+                  if meta.get("name") == "research-api-hpa" or (
+                      ref.get("kind") == "Deployment" and ref.get("name") == "research-api"
+                  ):
+                      violations.append(f"HPA/{meta.get('name')} still present in namespace {ns}")
+              for dep in deps:
+                  meta = dep.get("metadata") or {}
+                  if meta.get("namespace") != ns or meta.get("name") != "research-api":
+                      continue
+                  spec = dep.get("spec") or {}
+                  if "replicas" not in spec or type(spec["replicas"]) is not int or spec["replicas"] != 0:
+                      violations.append(
+                          f"Deployment/research-api in namespace {ns} has spec.replicas={spec.get('replicas')!r} (must be explicit 0)"
+                      )
+                  status = dep.get("status") or {}
+                  for field in ("replicas", "readyReplicas", "availableReplicas", "updatedReplicas", "unavailableReplicas"):
+                      val = status.get(field)
+                      if val not in (None, 0):
+                          violations.append(
+                              f"Deployment/research-api in namespace {ns} has status.{field}={val!r} (must be 0)"
+                          )
+                  if check_skip_env:
+                      containers = ((spec.get("template") or {}).get("spec") or {}).get("containers") or []
+                      for container in containers:
+                          for item in container.get("env") or []:
+                              if item.get("name") == "SKIP_MIGRATIONS" and str(item.get("value", "")) == "1":
+                                  violations.append(
+                                      f"Deployment/research-api in namespace {ns} still has SKIP_MIGRATIONS=1; "
+                                      "unset it before deploying so migrations are not skipped"
+                                  )
+              live_pods = [
+                  (p.get("metadata") or {}).get("name", "<unnamed>")
+                  for p in pods
+                  if (p.get("metadata") or {}).get("namespace") == ns
+              ]
+              if live_pods:
+                  violations.append(f"research-api pods still present in namespace {ns}: {live_pods}")
+              return violations
+
+          target_hpas = kubectl_json("get", "hpa", "-n", target_ns)["items"]
+          target_deps = kubectl_json("get", "deployments", "-n", target_ns)["items"]
+          target_pods = kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-api")["items"]
+          target_violations = find_fence_violations(
+              target_ns, target_deps, target_pods, target_hpas, check_skip_env=True
+          )
+          if target_violations:
+              raise SystemExit("ERROR: Target namespace not fenced:\n- " + "\n- ".join(target_violations))
+
+          with open(manifest_path, encoding="utf-8") as fh:
+              rendered_docs = [d for d in yaml.safe_load_all(fh) if d]
+          rendered_es = next(
+              (
+                  d for d in rendered_docs
+                  if d.get("kind") == "ExternalSecret"
+                  and (d.get("metadata") or {}).get("name") == "research-platform-secrets"
+              ),
+              None,
+          )
+          if rendered_es is None:
+              raise SystemExit("ERROR: Rendered manifest missing ExternalSecret/research-platform-secrets")
+
+          backend_keys = (
+              "DATABASE_URL",
+              "REDIS_URL",
+              "SECRET_KEY",
+              "TOOL_BOUNDARY_REPLAY_HMAC_KEY",
+              "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS",
+          )
+
+          def es_refs(es_doc: dict) -> dict[str, tuple[str, str, str]]:
+              spec = es_doc.get("spec") or {}
+              store = spec.get("secretStoreRef") or {}
+              store_kind = str(store.get("kind") or "")
+              store_name = str(store.get("name") or "")
+              out: dict[str, tuple[str, str, str]] = {}
+              for entry in spec.get("data") or []:
+                  sk = entry.get("secretKey")
+                  rk = (entry.get("remoteRef") or {}).get("key")
+                  if sk and rk:
+                      out[str(sk)] = (store_kind, store_name, str(rk))
+              return out
+
+          target_refs = es_refs(rendered_es)
+          if not all(k in target_refs for k in backend_keys):
+              raise SystemExit("ERROR: Rendered ExternalSecret/research-platform-secrets missing required backend/replay keys")
+
+          all_deps = kubectl_json("get", "deployments", "-A")["items"]
+          all_pods = kubectl_json("get", "pods", "-A", "-l", "app=research-api")["items"]
+          all_hpas = kubectl_json("get", "hpa", "-A")["items"]
+          all_es = kubectl_json("get", "externalsecrets", "-A")["items"]
+
+          candidate_namespaces: set[str] = set()
+          for item in all_deps:
+              meta = item.get("metadata") or {}
+              if meta.get("name") == "research-api" and meta.get("namespace"):
+                  candidate_namespaces.add(meta["namespace"])
+          for item in all_pods:
+              ns = (item.get("metadata") or {}).get("namespace")
+              if ns:
+                  candidate_namespaces.add(ns)
+          for item in all_hpas:
+              meta = item.get("metadata") or {}
+              ref = (item.get("spec") or {}).get("scaleTargetRef") or {}
+              if meta.get("namespace") and (
+                  meta.get("name") == "research-api-hpa"
+                  or (ref.get("kind") == "Deployment" and ref.get("name") == "research-api")
+              ):
+                  candidate_namespaces.add(meta["namespace"])
+          for item in all_es:
+              meta = item.get("metadata") or {}
+              if meta.get("name") == "research-platform-secrets" and meta.get("namespace"):
+                  candidate_namespaces.add(meta["namespace"])
+          candidate_namespaces.discard(target_ns)
+
+          def secret_digests(ns: str) -> dict[str, str] | None:
+              secrets = kubectl_json("get", "secrets", "-n", ns)["items"]
+              sec = next(
+                  (s for s in secrets if (s.get("metadata") or {}).get("name") == "research-platform-secrets"),
+                  None,
+              )
+              if sec is None:
+                  return None
+              data = sec.get("data") or {}
+              digests: dict[str, str] = {}
+              for key in ("DATABASE_URL", "REDIS_URL"):
+                  raw_b64 = data.get(key)
+                  if not isinstance(raw_b64, str) or not raw_b64:
+                      return None
+                  try:
+                      raw = base64.b64decode(raw_b64, validate=True)
+                  except Exception:
+                      return None
+                  digests[key] = hashlib.sha256(raw).hexdigest()
+              return digests
+
+          for other_ns in sorted(candidate_namespaces):
+              other_violations = find_fence_violations(
+                  other_ns, all_deps, all_pods, all_hpas, check_skip_env=False
+              )
+              if not other_violations:
+                  continue
+              other_es = next(
+                  (
+                      e for e in all_es
+                      if (e.get("metadata") or {}).get("namespace") == other_ns
+                      and (e.get("metadata") or {}).get("name") == "research-platform-secrets"
+                  ),
+                  None,
+              )
+              if other_es is None:
+                  raise SystemExit(
+                      f"ERROR: Namespace {other_ns} has active research-api resources without verifiable "
+                      f"ExternalSecret isolation from {target_ns}: {other_violations}"
+                  )
+              other_refs = es_refs(other_es)
+              shared_keys = [
+                  k for k in backend_keys
+                  if k not in other_refs or other_refs[k] == target_refs[k]
+              ]
+              if shared_keys:
+                  raise SystemExit(
+                      f"ERROR: Namespace {other_ns} shares ExternalSecret store/path with {target_ns} "
+                      f"for keys {shared_keys} and is not fenced: {other_violations}"
+                  )
+              other_digests = secret_digests(other_ns)
+              if other_digests is None:
+                  raise SystemExit(
+                      f"ERROR: Cannot prove DATABASE_URL/REDIS_URL isolation for active namespace {other_ns}: "
+                      f"Secret/research-platform-secrets unreadable or incomplete; fence {other_ns} first: {other_violations}"
+                  )
+              target_digests = secret_digests(target_ns)
+              if target_digests is None:
+                  if require_digest_proof:
+                      raise SystemExit(
+                          f"ERROR: Secret/research-platform-secrets in {target_ns} missing DATABASE_URL/REDIS_URL "
+                          f"for isolation proof against active namespace {other_ns}"
+                      )
+                  continue
+              shared_backends = [
+                  k for k in ("DATABASE_URL", "REDIS_URL") if target_digests[k] == other_digests[k]
+              ]
+              if shared_backends:
+                  raise SystemExit(
+                      f"ERROR: Namespace {other_ns} shares materialized {shared_backends} backend with {target_ns} "
+                      f"and is not fenced: {other_violations}"
+                  )
+          PY
+
+      - name: Deploy to staging
+        env:
+          TARGET_NAMESPACE: staging
+          RENDERED_MANIFEST: /tmp/rendered-k8s-staging.yaml
+          CONFIRM_DRAINED_CUTOVER: ${{ github.event.inputs.confirm_drained_cutover }}
+          CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE: ${{ github.event.inputs.confirm_staging_isolation_or_shared_fence }}
+          REQUIRE_STAGING_ISOLATION_CONFIRMATION: 'true'
+          EXTERNAL_SECRET_SYNC_TIMEOUT_SECONDS: '120'
+          EXTERNAL_SECRET_POLL_INTERVAL_SECONDS: '2'
+        run: |
+          set -euo pipefail
+          # 1. Apply Namespace first so ExternalSecrets never fail on a missing namespace.
+          python3 -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if d and d.get("kind") == "Namespace"]
+          if not docs:
+              raise SystemExit("ERROR: Rendered manifest missing Namespace resource")
+          sys.stdout.write(yaml.safe_dump_all(docs))
+          ' "$RENDERED_MANIFEST" | kubectl apply -f -
+
+          # 2. Record prior ExternalSecret refreshTime before applying and forcing a refresh.
+          PRIOR_REFRESH_FILE="$(mktemp)"
+          trap 'rm -f "$PRIOR_REFRESH_FILE"' EXIT
+          kubectl get externalsecrets -n "$TARGET_NAMESPACE" -o json | python3 -c '
+          import json, sys
+          doc = json.load(sys.stdin)
+          if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
+              raise SystemExit("ERROR: unexpected externalsecrets JSON shape")
+          prior = {
+              (item.get("metadata") or {}).get("name", ""): (item.get("status") or {}).get("refreshTime", "")
+              for item in doc["items"]
+          }
+          json.dump(prior, sys.stdout)
+          ' > "$PRIOR_REFRESH_FILE"
+
+          # 3. Apply ExternalSecrets, force an immediate sync, and verify a newer successful sync.
+          python3 -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if d and d.get("kind") == "ExternalSecret"]
+          names = {(d.get("metadata") or {}).get("name") for d in docs}
+          expected = {"research-platform-secrets", "research-platform-jwt-keys", "research-platform-metrics-token"}
+          if not expected.issubset(names):
+              raise SystemExit(f"ERROR: Rendered manifest missing ExternalSecrets: {sorted(expected - names)}")
+          sys.stdout.write(yaml.safe_dump_all(docs))
+          ' "$RENDERED_MANIFEST" | kubectl apply -f -
+
+          FORCE_SYNC_TOKEN="${FORCE_SYNC_TOKEN:-$(date -u +%Y-%m-%dT%H:%M:%SZ)-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}}"
+          for es in research-platform-secrets research-platform-jwt-keys research-platform-metrics-token; do
+            kubectl annotate "externalsecret/${es}" -n "$TARGET_NAMESPACE" "force-sync=${FORCE_SYNC_TOKEN}" --overwrite
+          done
+
+          FORCE_SYNC_TOKEN="$FORCE_SYNC_TOKEN" PRIOR_REFRESH_FILE="$PRIOR_REFRESH_FILE" python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import subprocess
+          import time
+
+          ns = os.environ["TARGET_NAMESPACE"]
+          token = os.environ["FORCE_SYNC_TOKEN"]
+          timeout_s = float(os.environ.get("EXTERNAL_SECRET_SYNC_TIMEOUT_SECONDS", "120"))
+          poll_s = float(os.environ.get("EXTERNAL_SECRET_POLL_INTERVAL_SECONDS", "2"))
+          with open(os.environ["PRIOR_REFRESH_FILE"], encoding="utf-8") as fh:
+              prior_map = json.load(fh)
+
+          def parse_ts(raw: str) -> datetime.datetime | None:
+              if not isinstance(raw, str) or not raw.strip():
+                  return None
+              try:
+                  dt = datetime.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+              except ValueError:
+                  return None
+              return dt if dt.tzinfo is not None else None
+
+          required_es = (
+              "research-platform-secrets",
+              "research-platform-jwt-keys",
+              "research-platform-metrics-token",
+          )
+          deadline = time.monotonic() + timeout_s
+          for es in required_es:
+              prior_dt = parse_ts(prior_map.get(es, ""))
+              last_reason = "not checked"
+              while True:
+                  proc = subprocess.run(
+                      ["kubectl", "get", "externalsecret", es, "-n", ns, "-o", "json"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  if proc.returncode != 0:
+                      raise SystemExit(
+                          f"ERROR: kubectl get externalsecret/{es} -n {ns} failed (exit {proc.returncode}): {proc.stderr.strip()}"
+                      )
+                  try:
+                      obj = json.loads(proc.stdout)
+                  except json.JSONDecodeError as exc:
+                      raise SystemExit(f"ERROR: malformed JSON for externalsecret/{es}: {exc}") from exc
+                  meta = obj.get("metadata") or {}
+                  status = obj.get("status") or {}
+                  ann_token = (meta.get("annotations") or {}).get("force-sync")
+                  gen = meta.get("generation")
+                  obs_gen = status.get("observedGeneration")
+                  ready_cond = next(
+                      (c for c in (status.get("conditions") or []) if c.get("type") == "Ready"),
+                      None,
+                  )
+                  refresh_dt = parse_ts(status.get("refreshTime", ""))
+                  if ann_token != token:
+                      last_reason = f"force-sync annotation not observed ({ann_token!r} != {token!r})"
+                  elif obs_gen is not None and gen is not None and obs_gen != gen:
+                      last_reason = f"observedGeneration {obs_gen} != generation {gen}"
+                  elif ready_cond is None or ready_cond.get("status") != "True" or ready_cond.get("reason") != "SecretSynced":
+                      last_reason = f"Ready condition not synced: {ready_cond!r}"
+                  elif refresh_dt is None:
+                      last_reason = f"missing or invalid status.refreshTime ({status.get('refreshTime')!r})"
+                  elif prior_dt is not None and refresh_dt <= prior_dt:
+                      last_reason = f"stale status.refreshTime ({refresh_dt.isoformat()} <= prior {prior_dt.isoformat()})"
+                  else:
+                      break
+                  if time.monotonic() >= deadline:
+                      raise SystemExit(
+                          f"ERROR: ExternalSecret/{es} in {ns} failed fresh sync verification: {last_reason}"
+                      )
+                  time.sleep(poll_s)
+
+          # 4. Presence-only secret key check (never emit secret values or base64).
+          expected_keys = {
+              "research-platform-secrets": (
+                  "DATABASE_URL",
+                  "REDIS_URL",
+                  "SECRET_KEY",
+                  "TOOL_BOUNDARY_REPLAY_HMAC_KEY",
+                  "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS",
+              ),
+              "research-platform-jwt-keys": ("jwt_private.pem", "jwt_public.pem"),
+              "research-platform-metrics-token": ("token",),
+          }
+          for sec_name, keys in expected_keys.items():
+              proc = subprocess.run(
+                  ["kubectl", "get", "secret", sec_name, "-n", ns, "-o", "json"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  raise SystemExit(
+                      f"ERROR: kubectl get secret/{sec_name} -n {ns} failed (exit {proc.returncode}): {proc.stderr.strip()}"
+                  )
+              data = json.loads(proc.stdout).get("data") or {}
+              missing = [k for k in keys if k not in data]
+              if missing:
+                  raise SystemExit(f"ERROR: Secret/{sec_name} in {ns} missing reconciled keys: {missing}")
+          PY
+
+          # 5. Recheck fence and shared-backend digest isolation IMMEDIATELY before workload apply.
+          REQUIRE_SECRET_DIGEST_PROOF=1 python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import yaml
+
+          target_ns = os.environ["TARGET_NAMESPACE"]
+          manifest_path = os.environ["RENDERED_MANIFEST"]
+
+          if os.environ.get("CONFIRM_DRAINED_CUTOVER") != "true":
+              raise SystemExit(f"ERROR: {target_ns} cutover requires confirm_drained_cutover=true")
+          if os.environ.get("REQUIRE_STAGING_ISOLATION_CONFIRMATION") == "true" and os.environ.get(
+              "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE"
+          ) != "true":
+              raise SystemExit("ERROR: staging requires confirm_staging_isolation_or_shared_fence=true")
+
+          def kubectl_json(*args: str) -> dict:
+              proc = subprocess.run(
+                  ["kubectl", *args, "-o", "json"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  raise SystemExit(f"ERROR: kubectl {' '.join(args)} failed (exit {proc.returncode}): {proc.stderr.strip()}")
+              parsed = json.loads(proc.stdout)
+              if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
+                  raise SystemExit(f"ERROR: kubectl {' '.join(args)} returned unexpected JSON shape")
+              return parsed
+
+          def find_fence_violations(ns: str, deps: list[dict], pods: list[dict], hpas: list[dict], *, check_skip_env: bool) -> list[str]:
+              violations: list[str] = []
+              for hpa in hpas:
+                  meta = hpa.get("metadata") or {}
+                  if meta.get("namespace") != ns:
+                      continue
+                  ref = (hpa.get("spec") or {}).get("scaleTargetRef") or {}
+                  if meta.get("name") == "research-api-hpa" or (
+                      ref.get("kind") == "Deployment" and ref.get("name") == "research-api"
+                  ):
+                      violations.append(f"HPA/{meta.get('name')} still present in namespace {ns}")
+              for dep in deps:
+                  meta = dep.get("metadata") or {}
+                  if meta.get("namespace") != ns or meta.get("name") != "research-api":
+                      continue
+                  spec = dep.get("spec") or {}
+                  if "replicas" not in spec or type(spec["replicas"]) is not int or spec["replicas"] != 0:
+                      violations.append(f"Deployment/research-api in {ns} has spec.replicas={spec.get('replicas')!r}")
+                  status = dep.get("status") or {}
+                  for field in ("replicas", "readyReplicas", "availableReplicas", "updatedReplicas", "unavailableReplicas"):
+                      val = status.get(field)
+                      if val not in (None, 0):
+                          violations.append(f"Deployment/research-api in {ns} has status.{field}={val!r}")
+                  if check_skip_env:
+                      for c in ((spec.get("template") or {}).get("spec") or {}).get("containers") or []:
+                          for item in c.get("env") or []:
+                              if item.get("name") == "SKIP_MIGRATIONS" and str(item.get("value", "")) == "1":
+                                  violations.append(f"Deployment/research-api in {ns} still has SKIP_MIGRATIONS=1")
+              live_pods = [(p.get("metadata") or {}).get("name", "<unnamed>") for p in pods if (p.get("metadata") or {}).get("namespace") == ns]
+              if live_pods:
+                  violations.append(f"research-api pods still present in {ns}: {live_pods}")
+              return violations
+
+          target_violations = find_fence_violations(
+              target_ns,
+              kubectl_json("get", "deployments", "-n", target_ns)["items"],
+              kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-api")["items"],
+              kubectl_json("get", "hpa", "-n", target_ns)["items"],
+              check_skip_env=True,
+          )
+          if target_violations:
+              raise SystemExit("ERROR: Pre-apply recheck failed:\n- " + "\n- ".join(target_violations))
+
+          with open(manifest_path, encoding="utf-8") as fh:
+              rendered_es = next(
+                  (
+                      d for d in yaml.safe_load_all(fh)
+                      if d and d.get("kind") == "ExternalSecret"
+                      and (d.get("metadata") or {}).get("name") == "research-platform-secrets"
+                  ),
+                  None,
+              )
+          if rendered_es is None:
+              raise SystemExit("ERROR: Rendered manifest missing ExternalSecret/research-platform-secrets")
+
+          backend_keys = (
+              "DATABASE_URL",
+              "REDIS_URL",
+              "SECRET_KEY",
+              "TOOL_BOUNDARY_REPLAY_HMAC_KEY",
+              "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS",
+          )
+
+          def es_refs(es_doc: dict) -> dict[str, tuple[str, str, str]]:
+              spec = es_doc.get("spec") or {}
+              store = spec.get("secretStoreRef") or {}
+              return {
+                  str(e["secretKey"]): (str(store.get("kind") or ""), str(store.get("name") or ""), str(e["remoteRef"]["key"]))
+                  for e in (spec.get("data") or [])
+                  if e.get("secretKey") and (e.get("remoteRef") or {}).get("key")
+              }
+
+          def secret_digests(ns: str) -> dict[str, str] | None:
+              sec = next(
+                  (
+                      s for s in kubectl_json("get", "secrets", "-n", ns)["items"]
+                      if (s.get("metadata") or {}).get("name") == "research-platform-secrets"
+                  ),
+                  None,
+              )
+              if sec is None:
+                  return None
+              data = sec.get("data") or {}
+              out: dict[str, str] = {}
+              for key in ("DATABASE_URL", "REDIS_URL"):
+                  raw_b64 = data.get(key)
+                  if not isinstance(raw_b64, str) or not raw_b64:
+                      return None
+                  out[key] = hashlib.sha256(base64.b64decode(raw_b64, validate=True)).hexdigest()
+              return out
+
+          target_refs = es_refs(rendered_es)
+          all_deps = kubectl_json("get", "deployments", "-A")["items"]
+          all_pods = kubectl_json("get", "pods", "-A", "-l", "app=research-api")["items"]
+          all_hpas = kubectl_json("get", "hpa", "-A")["items"]
+          all_es = kubectl_json("get", "externalsecrets", "-A")["items"]
+
+          other_namespaces = {
+              (item.get("metadata") or {}).get("namespace")
+              for item in (*all_deps, *all_pods, *all_hpas, *all_es)
+              if (item.get("metadata") or {}).get("namespace")
+          }
+          other_namespaces.discard(target_ns)
+
+          target_digests = secret_digests(target_ns)
+          for other_ns in sorted(other_namespaces):
+              other_violations = find_fence_violations(other_ns, all_deps, all_pods, all_hpas, check_skip_env=False)
+              if not other_violations:
+                  continue
+              other_es = next(
+                  (
+                      e for e in all_es
+                      if (e.get("metadata") or {}).get("namespace") == other_ns
+                      and (e.get("metadata") or {}).get("name") == "research-platform-secrets"
+                  ),
+                  None,
+              )
+              if other_es is None:
+                  raise SystemExit(f"ERROR: Active namespace {other_ns} lacks ExternalSecret isolation proof: {other_violations}")
+              other_refs = es_refs(other_es)
+              shared_keys = [k for k in backend_keys if k not in other_refs or other_refs[k] == target_refs.get(k)]
+              if shared_keys:
+                  raise SystemExit(f"ERROR: Active namespace {other_ns} shares secret path {shared_keys} with {target_ns}")
+              other_digests = secret_digests(other_ns)
+              if target_digests is None or other_digests is None:
+                  raise SystemExit(f"ERROR: Missing DATABASE_URL/REDIS_URL secret digest proof between {target_ns} and {other_ns}")
+              shared_backends = [k for k in ("DATABASE_URL", "REDIS_URL") if target_digests[k] == other_digests[k]]
+              if shared_backends:
+                  raise SystemExit(f"ERROR: Active namespace {other_ns} shares {shared_backends} with {target_ns}")
+          PY
+
+          kubectl apply -f "$RENDERED_MANIFEST"
+          kubectl rollout status deployment/research-api -n "$TARGET_NAMESPACE" --timeout=5m
+
       - name: Run smoke tests
         run: |
+          set -euo pipefail
           STAGING_URL=$(kubectl get ingress research-platform-ingress -n staging -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
-          
+          if [[ -z "$STAGING_URL" ]]; then
+            echo "ERROR: ingress/research-platform-ingress in staging has no LoadBalancer IP." >&2
+            exit 1
+          fi
+
           # Wait for service to be ready
-          for i in {1..30}; do
-            if curl -f "http://$STAGING_URL/health"; then
+          for _ in {1..30}; do
+            if curl -f "http://${STAGING_URL}/health"; then
               echo "Service is ready"
               break
             fi
             echo "Waiting for service..."
             sleep 10
           done
-          
+
           # Run smoke tests against staging
-          curl -f "http://$STAGING_URL/health" || exit 1
-          curl -f "http://$STAGING_URL/ready" || exit 1
-      
+          curl -f "http://${STAGING_URL}/health"
+          curl -f "http://${STAGING_URL}/ready"
+
       - name: Notify deployment success
         if: success()
         uses: actions/github-script@v9
@@ -252,39 +840,47 @@ jobs:
   deploy-production:
     name: Deploy to Production
     needs: [determine-environment, pre-deployment-checks, build-image]
+    # Applies to every production v* tag, including same-generation releases:
+    # automatic tag pushes build the image and then fail closed at the cutover
+    # gate without mutating the cluster; operators trigger workflow_dispatch
+    # with confirm_drained_cutover=true after draining/fencing active attempts.
     if: needs.determine-environment.outputs.environment == 'production' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: production
+    permissions:
+      contents: read
+    env:
+      GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+      GKE_CLUSTER_NAME: ${{ secrets.GKE_CLUSTER_NAME }}
+      GKE_ZONE: ${{ secrets.GKE_ZONE }}
+      REGISTRY: gcr.io
     outputs:
       deployment_applied: ${{ steps.deploy.outputs.deployment_applied }}
-    
+      health_verified: ${{ steps.verify.outputs.health_verified }}
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-      
+
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
           credentials_json: ${{ secrets.GCP_SA_KEY }}
-      
+
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v3
-      
+
       - name: Configure kubectl
         run: |
-          gcloud container clusters get-credentials ${{ env.GKE_CLUSTER_NAME }} \
-            --zone ${{ env.GKE_ZONE }} \
-            --project ${{ env.GCP_PROJECT_ID }}
-      
+          gcloud container clusters get-credentials "$GKE_CLUSTER_NAME" \
+            --zone "$GKE_ZONE" \
+            --project "$GCP_PROJECT_ID"
+
       - name: Install kustomize
         run: |
           curl -s "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash
           sudo mv kustomize /usr/local/bin/
-      
-      - name: Create production namespace if not exists
-        run: |
-          kubectl create namespace production --dry-run=client -o yaml | kubectl apply -f -
-      
+
       - name: Set up Python for manifest validation
         uses: actions/setup-python@v7
         with:
@@ -293,134 +889,713 @@ jobs:
       - name: Install manifest validator dependency
         run: pip install pyyaml==6.0.4
 
-      - name: Fail-closed cutover gate (non-overlap and drained/fenced attempts)
-        env:
-          CONFIRM_DRAINED_CUTOVER: ${{ github.event.inputs.confirm_drained_cutover }}
-        run: |
-          if [[ "$CONFIRM_DRAINED_CUTOVER" != "true" ]]; then
-            echo "ERROR: Production cutover requires workflow_dispatch with confirm_drained_cutover=true after draining/fencing active attempts and scaling deployment/research-api to 0. See docs/deployment-monitoring-guide.md." >&2
-            exit 1
-          fi
-          if kubectl get deployment/research-api -n production >/dev/null 2>&1; then
-            CURRENT_REPLICAS=$(kubectl get deployment/research-api -n production -o jsonpath='{.spec.replicas}')
-            if [[ "${CURRENT_REPLICAS:-0}" != "0" ]]; then
-              echo "ERROR: deployment/research-api in production has spec.replicas=${CURRENT_REPLICAS}; remove HPA, scale to 0, and drain/fence active attempts before cutover." >&2
-              exit 1
-            fi
-          fi
-          LIVE_PODS=$(kubectl get pods -n production -l app=research-api -o name)
-          if [[ -n "$LIVE_PODS" ]]; then
-            echo "ERROR: research-api pods are still present in production (${LIVE_PODS}); wait for full termination to prove non-overlap before cutover." >&2
-            exit 1
-          fi
-
-      - name: Deploy new version
-        id: deploy
+      - name: Update Kubernetes manifests
         env:
           IMAGE_DIGEST: ${{ needs.build-image.outputs.digest }}
         run: |
+          set -euo pipefail
           [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || {
             echo "invalid image digest: '$IMAGE_DIGEST'" >&2; exit 1; }
           cd k8s
-
           kustomize edit set image \
-            gcr.io/PROJECT_ID/research-platform-api=${{ env.REGISTRY }}/${{ env.GCP_PROJECT_ID }}/research-platform-api@"$IMAGE_DIGEST"
+            "gcr.io/PROJECT_ID/research-platform-api=${REGISTRY}/${GCP_PROJECT_ID}/research-platform-api@${IMAGE_DIGEST}"
           kustomize edit set namespace production
-
           # The edited overlay must carry a real digest, not the placeholder.
           python ../scripts/verify_deployment_assets.py .
-
           kustomize build . > /tmp/rendered-k8s-production.yaml
-
-          # Enforce non-overlapping Recreate strategy on the rendered API Deployment.
-          python -c '
+          # Enforce non-overlapping Recreate strategy and prohibit SKIP_MIGRATIONS=1 in rendered API Deployment.
+          python3 -c '
           import yaml
           docs = [d for d in yaml.safe_load_all(open("/tmp/rendered-k8s-production.yaml")) if d]
           deps = [d for d in docs if d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "research-api"]
           if len(deps) != 1 or deps[0].get("spec", {}).get("strategy", {}).get("type") != "Recreate":
               raise SystemExit("Deployment/research-api must specify strategy.type=Recreate for non-overlapping cutover")
+          for c in deps[0].get("spec", {}).get("template", {}).get("spec", {}).get("containers", []):
+              for item in c.get("env", []):
+                  if item.get("name") == "SKIP_MIGRATIONS" and str(item.get("value", "")) == "1":
+                      raise SystemExit("Rendered Deployment/research-api must not set SKIP_MIGRATIONS=1")
           '
 
-          # Apply ExternalSecrets and gate successful reconciliation before starting API pods.
-          python -c '
+      - name: Fail-closed cutover gate (non-overlap and drained/fenced attempts)
+        env:
+          TARGET_NAMESPACE: production
+          RENDERED_MANIFEST: /tmp/rendered-k8s-production.yaml
+          CONFIRM_DRAINED_CUTOVER: ${{ github.event.inputs.confirm_drained_cutover }}
+          REQUIRE_STAGING_ISOLATION_CONFIRMATION: 'false'
+          REQUIRE_SECRET_DIGEST_PROOF: '0'
+        run: |
+          set -euo pipefail
+          # Every production v* tag (including same-generation releases) must pass this
+          # fail-closed gate until automated generation/attempt-fence detection exists.
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import yaml
+
+          target_ns = os.environ["TARGET_NAMESPACE"]
+          manifest_path = os.environ["RENDERED_MANIFEST"]
+          require_digest_proof = os.environ.get("REQUIRE_SECRET_DIGEST_PROOF") == "1"
+
+          if os.environ.get("CONFIRM_DRAINED_CUTOVER") != "true":
+              raise SystemExit(
+                  "ERROR: Production cutover requires workflow_dispatch with confirm_drained_cutover=true "
+                  "after draining/fencing active attempts, removing HPA, and scaling deployment/research-api to 0 "
+                  "(applies to all production v* tags including same-generation releases). "
+                  "See docs/deployment-monitoring-guide.md."
+              )
+
+          def kubectl_json(*args: str) -> dict:
+              proc = subprocess.run(
+                  ["kubectl", *args, "-o", "json"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  raise SystemExit(f"ERROR: kubectl {' '.join(args)} failed (exit {proc.returncode}): {proc.stderr.strip()}")
+              try:
+                  parsed = json.loads(proc.stdout)
+              except json.JSONDecodeError as exc:
+                  raise SystemExit(f"ERROR: kubectl {' '.join(args)} returned malformed JSON: {exc}") from exc
+              if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
+                  raise SystemExit(f"ERROR: kubectl {' '.join(args)} returned unexpected JSON shape")
+              return parsed
+
+          def find_fence_violations(ns: str, deps: list[dict], pods: list[dict], hpas: list[dict], *, check_skip_env: bool) -> list[str]:
+              violations: list[str] = []
+              for hpa in hpas:
+                  meta = hpa.get("metadata") or {}
+                  if meta.get("namespace") != ns:
+                      continue
+                  ref = (hpa.get("spec") or {}).get("scaleTargetRef") or {}
+                  if meta.get("name") == "research-api-hpa" or (
+                      ref.get("kind") == "Deployment" and ref.get("name") == "research-api"
+                  ):
+                      violations.append(f"HPA/{meta.get('name')} still present in namespace {ns}")
+              for dep in deps:
+                  meta = dep.get("metadata") or {}
+                  if meta.get("namespace") != ns or meta.get("name") != "research-api":
+                      continue
+                  spec = dep.get("spec") or {}
+                  if "replicas" not in spec or type(spec["replicas"]) is not int or spec["replicas"] != 0:
+                      violations.append(
+                          f"Deployment/research-api in namespace {ns} has spec.replicas={spec.get('replicas')!r} (must be explicit 0)"
+                      )
+                  status = dep.get("status") or {}
+                  for field in ("replicas", "readyReplicas", "availableReplicas", "updatedReplicas", "unavailableReplicas"):
+                      val = status.get(field)
+                      if val not in (None, 0):
+                          violations.append(
+                              f"Deployment/research-api in namespace {ns} has status.{field}={val!r} (must be 0)"
+                          )
+                  if check_skip_env:
+                      containers = ((spec.get("template") or {}).get("spec") or {}).get("containers") or []
+                      for container in containers:
+                          for item in container.get("env") or []:
+                              if item.get("name") == "SKIP_MIGRATIONS" and str(item.get("value", "")) == "1":
+                                  violations.append(
+                                      f"Deployment/research-api in namespace {ns} still has SKIP_MIGRATIONS=1; "
+                                      "unset it before deploying so migrations are not skipped"
+                                  )
+              live_pods = [
+                  (p.get("metadata") or {}).get("name", "<unnamed>")
+                  for p in pods
+                  if (p.get("metadata") or {}).get("namespace") == ns
+              ]
+              if live_pods:
+                  violations.append(f"research-api pods still present in namespace {ns}: {live_pods}")
+              return violations
+
+          target_violations = find_fence_violations(
+              target_ns,
+              kubectl_json("get", "deployments", "-n", target_ns)["items"],
+              kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-api")["items"],
+              kubectl_json("get", "hpa", "-n", target_ns)["items"],
+              check_skip_env=True,
+          )
+          if target_violations:
+              raise SystemExit("ERROR: Production namespace not fenced:\n- " + "\n- ".join(target_violations))
+
+          with open(manifest_path, encoding="utf-8") as fh:
+              rendered_docs = [d for d in yaml.safe_load_all(fh) if d]
+          rendered_es = next(
+              (
+                  d for d in rendered_docs
+                  if d.get("kind") == "ExternalSecret"
+                  and (d.get("metadata") or {}).get("name") == "research-platform-secrets"
+              ),
+              None,
+          )
+          if rendered_es is None:
+              raise SystemExit("ERROR: Rendered manifest missing ExternalSecret/research-platform-secrets")
+
+          backend_keys = (
+              "DATABASE_URL",
+              "REDIS_URL",
+              "SECRET_KEY",
+              "TOOL_BOUNDARY_REPLAY_HMAC_KEY",
+              "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS",
+          )
+
+          def es_refs(es_doc: dict) -> dict[str, tuple[str, str, str]]:
+              spec = es_doc.get("spec") or {}
+              store = spec.get("secretStoreRef") or {}
+              return {
+                  str(e["secretKey"]): (str(store.get("kind") or ""), str(store.get("name") or ""), str(e["remoteRef"]["key"]))
+                  for e in (spec.get("data") or [])
+                  if e.get("secretKey") and (e.get("remoteRef") or {}).get("key")
+              }
+
+          def secret_digests(ns: str) -> dict[str, str] | None:
+              sec = next(
+                  (
+                      s for s in kubectl_json("get", "secrets", "-n", ns)["items"]
+                      if (s.get("metadata") or {}).get("name") == "research-platform-secrets"
+                  ),
+                  None,
+              )
+              if sec is None:
+                  return None
+              data = sec.get("data") or {}
+              out: dict[str, str] = {}
+              for key in ("DATABASE_URL", "REDIS_URL"):
+                  raw_b64 = data.get(key)
+                  if not isinstance(raw_b64, str) or not raw_b64:
+                      return None
+                  out[key] = hashlib.sha256(base64.b64decode(raw_b64, validate=True)).hexdigest()
+              return out
+
+          target_refs = es_refs(rendered_es)
+          all_deps = kubectl_json("get", "deployments", "-A")["items"]
+          all_pods = kubectl_json("get", "pods", "-A", "-l", "app=research-api")["items"]
+          all_hpas = kubectl_json("get", "hpa", "-A")["items"]
+          all_es = kubectl_json("get", "externalsecrets", "-A")["items"]
+
+          candidate_namespaces = {
+              (item.get("metadata") or {}).get("namespace")
+              for item in (*all_deps, *all_pods, *all_hpas, *all_es)
+              if (item.get("metadata") or {}).get("namespace")
+          }
+          candidate_namespaces.discard(target_ns)
+
+          for other_ns in sorted(candidate_namespaces):
+              other_violations = find_fence_violations(other_ns, all_deps, all_pods, all_hpas, check_skip_env=False)
+              if not other_violations:
+                  continue
+              other_es = next(
+                  (
+                      e for e in all_es
+                      if (e.get("metadata") or {}).get("namespace") == other_ns
+                      and (e.get("metadata") or {}).get("name") == "research-platform-secrets"
+                  ),
+                  None,
+              )
+              if other_es is None:
+                  raise SystemExit(f"ERROR: Active namespace {other_ns} lacks ExternalSecret isolation proof: {other_violations}")
+              other_refs = es_refs(other_es)
+              shared_keys = [k for k in backend_keys if k not in other_refs or other_refs[k] == target_refs.get(k)]
+              if shared_keys:
+                  raise SystemExit(
+                      f"ERROR: Active namespace {other_ns} shares ExternalSecret store/path {shared_keys} with {target_ns}: {other_violations}"
+                  )
+              other_digests = secret_digests(other_ns)
+              if other_digests is None:
+                  raise SystemExit(f"ERROR: Cannot prove DATABASE_URL/REDIS_URL isolation for active namespace {other_ns}")
+              target_digests = secret_digests(target_ns)
+              if target_digests is None:
+                  if require_digest_proof:
+                      raise SystemExit(f"ERROR: Secret/research-platform-secrets in {target_ns} missing digest proof")
+                  continue
+              shared_backends = [k for k in ("DATABASE_URL", "REDIS_URL") if target_digests[k] == other_digests[k]]
+              if shared_backends:
+                  raise SystemExit(f"ERROR: Active namespace {other_ns} shares {shared_backends} with {target_ns}")
+          PY
+
+      - name: Deploy new version
+        id: deploy
+        env:
+          TARGET_NAMESPACE: production
+          RENDERED_MANIFEST: /tmp/rendered-k8s-production.yaml
+          CONFIRM_DRAINED_CUTOVER: ${{ github.event.inputs.confirm_drained_cutover }}
+          REQUIRE_STAGING_ISOLATION_CONFIRMATION: 'false'
+          EXTERNAL_SECRET_SYNC_TIMEOUT_SECONDS: '120'
+          EXTERNAL_SECRET_POLL_INTERVAL_SECONDS: '2'
+        run: |
+          set -euo pipefail
+          # 1. Apply Namespace first so ExternalSecrets never fail on a missing namespace.
+          python3 -c '
           import sys, yaml
-          docs = [d for d in yaml.safe_load_all(open("/tmp/rendered-k8s-production.yaml")) if d and d.get("kind") == "ExternalSecret"]
+          docs = [d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if d and d.get("kind") == "Namespace"]
+          if not docs:
+              raise SystemExit("ERROR: Rendered manifest missing Namespace resource")
           sys.stdout.write(yaml.safe_dump_all(docs))
-          ' | kubectl apply -f -
-          kubectl wait --for=condition=Ready externalsecret/research-platform-secrets -n production --timeout=2m
-          kubectl wait --for=condition=Ready externalsecret/research-platform-jwt-keys -n production --timeout=2m
-          kubectl wait --for=condition=Ready externalsecret/research-platform-metrics-token -n production --timeout=2m
-          kubectl get secret research-platform-secrets -n production -o json | python -c '
+          ' "$RENDERED_MANIFEST" | kubectl apply -f -
+
+          # 2. Record prior ExternalSecret refreshTime before applying and forcing a refresh.
+          PRIOR_REFRESH_FILE="$(mktemp)"
+          trap 'rm -f "$PRIOR_REFRESH_FILE"' EXIT
+          kubectl get externalsecrets -n "$TARGET_NAMESPACE" -o json | python3 -c '
           import json, sys
-          data = json.load(sys.stdin).get("data") or {}
-          required = ("TOOL_BOUNDARY_REPLAY_HMAC_KEY", "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS")
-          missing = [k for k in required if k not in data]
-          if missing:
-              raise SystemExit(f"Secret/research-platform-secrets missing reconciled keys: {missing}")
-          '
+          doc = json.load(sys.stdin)
+          if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
+              raise SystemExit("ERROR: unexpected externalsecrets JSON shape")
+          prior = {
+              (item.get("metadata") or {}).get("name", ""): (item.get("status") or {}).get("refreshTime", "")
+              for item in doc["items"]
+          }
+          json.dump(prior, sys.stdout)
+          ' > "$PRIOR_REFRESH_FILE"
+
+          # 3. Apply ExternalSecrets, force an immediate sync, and verify a newer successful sync.
+          python3 -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if d and d.get("kind") == "ExternalSecret"]
+          names = {(d.get("metadata") or {}).get("name") for d in docs}
+          expected = {"research-platform-secrets", "research-platform-jwt-keys", "research-platform-metrics-token"}
+          if not expected.issubset(names):
+              raise SystemExit(f"ERROR: Rendered manifest missing ExternalSecrets: {sorted(expected - names)}")
+          sys.stdout.write(yaml.safe_dump_all(docs))
+          ' "$RENDERED_MANIFEST" | kubectl apply -f -
+
+          FORCE_SYNC_TOKEN="${FORCE_SYNC_TOKEN:-$(date -u +%Y-%m-%dT%H:%M:%SZ)-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}}"
+          for es in research-platform-secrets research-platform-jwt-keys research-platform-metrics-token; do
+            kubectl annotate "externalsecret/${es}" -n "$TARGET_NAMESPACE" "force-sync=${FORCE_SYNC_TOKEN}" --overwrite
+          done
+
+          FORCE_SYNC_TOKEN="$FORCE_SYNC_TOKEN" PRIOR_REFRESH_FILE="$PRIOR_REFRESH_FILE" python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import subprocess
+          import time
+
+          ns = os.environ["TARGET_NAMESPACE"]
+          token = os.environ["FORCE_SYNC_TOKEN"]
+          timeout_s = float(os.environ.get("EXTERNAL_SECRET_SYNC_TIMEOUT_SECONDS", "120"))
+          poll_s = float(os.environ.get("EXTERNAL_SECRET_POLL_INTERVAL_SECONDS", "2"))
+          with open(os.environ["PRIOR_REFRESH_FILE"], encoding="utf-8") as fh:
+              prior_map = json.load(fh)
+
+          def parse_ts(raw: str) -> datetime.datetime | None:
+              if not isinstance(raw, str) or not raw.strip():
+                  return None
+              try:
+                  dt = datetime.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+              except ValueError:
+                  return None
+              return dt if dt.tzinfo is not None else None
+
+          required_es = (
+              "research-platform-secrets",
+              "research-platform-jwt-keys",
+              "research-platform-metrics-token",
+          )
+          deadline = time.monotonic() + timeout_s
+          for es in required_es:
+              prior_dt = parse_ts(prior_map.get(es, ""))
+              last_reason = "not checked"
+              while True:
+                  proc = subprocess.run(
+                      ["kubectl", "get", "externalsecret", es, "-n", ns, "-o", "json"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  if proc.returncode != 0:
+                      raise SystemExit(
+                          f"ERROR: kubectl get externalsecret/{es} -n {ns} failed (exit {proc.returncode}): {proc.stderr.strip()}"
+                      )
+                  try:
+                      obj = json.loads(proc.stdout)
+                  except json.JSONDecodeError as exc:
+                      raise SystemExit(f"ERROR: malformed JSON for externalsecret/{es}: {exc}") from exc
+                  meta = obj.get("metadata") or {}
+                  status = obj.get("status") or {}
+                  ann_token = (meta.get("annotations") or {}).get("force-sync")
+                  gen = meta.get("generation")
+                  obs_gen = status.get("observedGeneration")
+                  ready_cond = next(
+                      (c for c in (status.get("conditions") or []) if c.get("type") == "Ready"),
+                      None,
+                  )
+                  refresh_dt = parse_ts(status.get("refreshTime", ""))
+                  if ann_token != token:
+                      last_reason = f"force-sync annotation not observed ({ann_token!r} != {token!r})"
+                  elif obs_gen is not None and gen is not None and obs_gen != gen:
+                      last_reason = f"observedGeneration {obs_gen} != generation {gen}"
+                  elif ready_cond is None or ready_cond.get("status") != "True" or ready_cond.get("reason") != "SecretSynced":
+                      last_reason = f"Ready condition not synced: {ready_cond!r}"
+                  elif refresh_dt is None:
+                      last_reason = f"missing or invalid status.refreshTime ({status.get('refreshTime')!r})"
+                  elif prior_dt is not None and refresh_dt <= prior_dt:
+                      last_reason = f"stale status.refreshTime ({refresh_dt.isoformat()} <= prior {prior_dt.isoformat()})"
+                  else:
+                      break
+                  if time.monotonic() >= deadline:
+                      raise SystemExit(
+                          f"ERROR: ExternalSecret/{es} in {ns} failed fresh sync verification: {last_reason}"
+                      )
+                  time.sleep(poll_s)
+
+          # 4. Presence-only secret key check (never emit secret values or base64).
+          expected_keys = {
+              "research-platform-secrets": (
+                  "DATABASE_URL",
+                  "REDIS_URL",
+                  "SECRET_KEY",
+                  "TOOL_BOUNDARY_REPLAY_HMAC_KEY",
+                  "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS",
+              ),
+              "research-platform-jwt-keys": ("jwt_private.pem", "jwt_public.pem"),
+              "research-platform-metrics-token": ("token",),
+          }
+          for sec_name, keys in expected_keys.items():
+              proc = subprocess.run(
+                  ["kubectl", "get", "secret", sec_name, "-n", ns, "-o", "json"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  raise SystemExit(
+                      f"ERROR: kubectl get secret/{sec_name} -n {ns} failed (exit {proc.returncode}): {proc.stderr.strip()}"
+                  )
+              data = json.loads(proc.stdout).get("data") or {}
+              missing = [k for k in keys if k not in data]
+              if missing:
+                  raise SystemExit(f"ERROR: Secret/{sec_name} in {ns} missing reconciled keys: {missing}")
+          PY
+
+          # 5. Recheck fence and shared-backend digest isolation IMMEDIATELY before workload apply.
+          REQUIRE_SECRET_DIGEST_PROOF=1 python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import yaml
+
+          target_ns = os.environ["TARGET_NAMESPACE"]
+          manifest_path = os.environ["RENDERED_MANIFEST"]
+
+          if os.environ.get("CONFIRM_DRAINED_CUTOVER") != "true":
+              raise SystemExit("ERROR: Production cutover requires confirm_drained_cutover=true")
+
+          def kubectl_json(*args: str) -> dict:
+              proc = subprocess.run(
+                  ["kubectl", *args, "-o", "json"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  raise SystemExit(f"ERROR: kubectl {' '.join(args)} failed (exit {proc.returncode}): {proc.stderr.strip()}")
+              parsed = json.loads(proc.stdout)
+              if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
+                  raise SystemExit(f"ERROR: kubectl {' '.join(args)} returned unexpected JSON shape")
+              return parsed
+
+          def find_fence_violations(ns: str, deps: list[dict], pods: list[dict], hpas: list[dict], *, check_skip_env: bool) -> list[str]:
+              violations: list[str] = []
+              for hpa in hpas:
+                  meta = hpa.get("metadata") or {}
+                  if meta.get("namespace") != ns:
+                      continue
+                  ref = (hpa.get("spec") or {}).get("scaleTargetRef") or {}
+                  if meta.get("name") == "research-api-hpa" or (
+                      ref.get("kind") == "Deployment" and ref.get("name") == "research-api"
+                  ):
+                      violations.append(f"HPA/{meta.get('name')} still present in namespace {ns}")
+              for dep in deps:
+                  meta = dep.get("metadata") or {}
+                  if meta.get("namespace") != ns or meta.get("name") != "research-api":
+                      continue
+                  spec = dep.get("spec") or {}
+                  if "replicas" not in spec or type(spec["replicas"]) is not int or spec["replicas"] != 0:
+                      violations.append(f"Deployment/research-api in {ns} has spec.replicas={spec.get('replicas')!r}")
+                  status = dep.get("status") or {}
+                  for field in ("replicas", "readyReplicas", "availableReplicas", "updatedReplicas", "unavailableReplicas"):
+                      val = status.get(field)
+                      if val not in (None, 0):
+                          violations.append(f"Deployment/research-api in {ns} has status.{field}={val!r}")
+                  if check_skip_env:
+                      for c in ((spec.get("template") or {}).get("spec") or {}).get("containers") or []:
+                          for item in c.get("env") or []:
+                              if item.get("name") == "SKIP_MIGRATIONS" and str(item.get("value", "")) == "1":
+                                  violations.append(f"Deployment/research-api in {ns} still has SKIP_MIGRATIONS=1")
+              live_pods = [(p.get("metadata") or {}).get("name", "<unnamed>") for p in pods if (p.get("metadata") or {}).get("namespace") == ns]
+              if live_pods:
+                  violations.append(f"research-api pods still present in {ns}: {live_pods}")
+              return violations
+
+          target_violations = find_fence_violations(
+              target_ns,
+              kubectl_json("get", "deployments", "-n", target_ns)["items"],
+              kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-api")["items"],
+              kubectl_json("get", "hpa", "-n", target_ns)["items"],
+              check_skip_env=True,
+          )
+          if target_violations:
+              raise SystemExit("ERROR: Pre-apply recheck failed:\n- " + "\n- ".join(target_violations))
+
+          with open(manifest_path, encoding="utf-8") as fh:
+              rendered_es = next(
+                  (
+                      d for d in yaml.safe_load_all(fh)
+                      if d and d.get("kind") == "ExternalSecret"
+                      and (d.get("metadata") or {}).get("name") == "research-platform-secrets"
+                  ),
+                  None,
+              )
+          if rendered_es is None:
+              raise SystemExit("ERROR: Rendered manifest missing ExternalSecret/research-platform-secrets")
+
+          backend_keys = (
+              "DATABASE_URL",
+              "REDIS_URL",
+              "SECRET_KEY",
+              "TOOL_BOUNDARY_REPLAY_HMAC_KEY",
+              "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS",
+          )
+
+          def es_refs(es_doc: dict) -> dict[str, tuple[str, str, str]]:
+              spec = es_doc.get("spec") or {}
+              store = spec.get("secretStoreRef") or {}
+              return {
+                  str(e["secretKey"]): (str(store.get("kind") or ""), str(store.get("name") or ""), str(e["remoteRef"]["key"]))
+                  for e in (spec.get("data") or [])
+                  if e.get("secretKey") and (e.get("remoteRef") or {}).get("key")
+              }
+
+          def secret_digests(ns: str) -> dict[str, str] | None:
+              sec = next(
+                  (
+                      s for s in kubectl_json("get", "secrets", "-n", ns)["items"]
+                      if (s.get("metadata") or {}).get("name") == "research-platform-secrets"
+                  ),
+                  None,
+              )
+              if sec is None:
+                  return None
+              data = sec.get("data") or {}
+              out: dict[str, str] = {}
+              for key in ("DATABASE_URL", "REDIS_URL"):
+                  raw_b64 = data.get(key)
+                  if not isinstance(raw_b64, str) or not raw_b64:
+                      return None
+                  out[key] = hashlib.sha256(base64.b64decode(raw_b64, validate=True)).hexdigest()
+              return out
+
+          target_refs = es_refs(rendered_es)
+          all_deps = kubectl_json("get", "deployments", "-A")["items"]
+          all_pods = kubectl_json("get", "pods", "-A", "-l", "app=research-api")["items"]
+          all_hpas = kubectl_json("get", "hpa", "-A")["items"]
+          all_es = kubectl_json("get", "externalsecrets", "-A")["items"]
+
+          other_namespaces = {
+              (item.get("metadata") or {}).get("namespace")
+              for item in (*all_deps, *all_pods, *all_hpas, *all_es)
+              if (item.get("metadata") or {}).get("namespace")
+          }
+          other_namespaces.discard(target_ns)
+
+          target_digests = secret_digests(target_ns)
+          for other_ns in sorted(other_namespaces):
+              other_violations = find_fence_violations(other_ns, all_deps, all_pods, all_hpas, check_skip_env=False)
+              if not other_violations:
+                  continue
+              other_es = next(
+                  (
+                      e for e in all_es
+                      if (e.get("metadata") or {}).get("namespace") == other_ns
+                      and (e.get("metadata") or {}).get("name") == "research-platform-secrets"
+                  ),
+                  None,
+              )
+              if other_es is None:
+                  raise SystemExit(f"ERROR: Active namespace {other_ns} lacks ExternalSecret isolation proof: {other_violations}")
+              other_refs = es_refs(other_es)
+              shared_keys = [k for k in backend_keys if k not in other_refs or other_refs[k] == target_refs.get(k)]
+              if shared_keys:
+                  raise SystemExit(f"ERROR: Active namespace {other_ns} shares secret path {shared_keys} with {target_ns}")
+              other_digests = secret_digests(other_ns)
+              if target_digests is None or other_digests is None:
+                  raise SystemExit(f"ERROR: Missing DATABASE_URL/REDIS_URL secret digest proof between {target_ns} and {other_ns}")
+              shared_backends = [k for k in ("DATABASE_URL", "REDIS_URL") if target_digests[k] == other_digests[k]]
+              if shared_backends:
+                  raise SystemExit(f"ERROR: Active namespace {other_ns} shares {shared_backends} with {target_ns}")
+          PY
 
           echo "deployment_applied=true" >> "$GITHUB_OUTPUT"
-          kubectl apply -f /tmp/rendered-k8s-production.yaml
-          kubectl rollout status deployment/research-api -n production --timeout=10m
+          kubectl apply -f "$RENDERED_MANIFEST"
+          kubectl rollout status deployment/research-api -n "$TARGET_NAMESPACE" --timeout=10m
 
       - name: Verify production deployment
+        id: verify
         run: |
+          set -euo pipefail
           PROD_URL=$(kubectl get ingress research-platform-ingress -n production -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+          if [[ -z "$PROD_URL" ]]; then
+            echo "ERROR: ingress/research-platform-ingress in production has no LoadBalancer IP." >&2
+            exit 1
+          fi
+          curl -f "http://${PROD_URL}/health"
+          curl -f "http://${PROD_URL}/ready"
+          echo "health_verified=true" >> "$GITHUB_OUTPUT"
 
-          curl -f "http://$PROD_URL/health" || exit 1
-          curl -f "http://$PROD_URL/ready" || exit 1
+  publish-release:
+    name: Publish GitHub Release
+    needs: deploy-production
+    if: success() && needs.deploy-production.outputs.health_verified == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
-      - name: Create GitHub Release
-        if: success()
+    steps:
+      - name: Create or confirm GitHub Release
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         uses: actions/github-script@v9
         with:
           script: |
-            const release = await github.rest.repos.createRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              tag_name: '${{ github.ref_name }}',
-              name: 'Release ${{ github.ref_name }}',
-              body: 'Production deployment of Research Platform ${{ github.ref_name }}',
-              draft: false,
-              prerelease: false
-            });
-            
-            console.log(`Created release: ${release.data.html_url}`);
+            const tag = process.env.RELEASE_TAG;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            try {
+              const existing = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+              console.log(`Release already exists: ${existing.data.html_url}`);
+              return;
+            } catch (err) {
+              if (err.status !== 404) {
+                throw err;
+              }
+            }
+            try {
+              const release = await github.rest.repos.createRelease({
+                owner,
+                repo,
+                tag_name: tag,
+                name: `Release ${tag}`,
+                body: `Production deployment of Research Platform ${tag}`,
+                draft: false,
+                prerelease: false,
+              });
+              console.log(`Created release: ${release.data.html_url}`);
+            } catch (err) {
+              const alreadyExists =
+                err.status === 422 &&
+                Array.isArray(err.response?.data?.errors) &&
+                err.response.data.errors.some((e) => e.code === 'already_exists');
+              if (alreadyExists) {
+                const existing = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+                console.log(`Release created concurrently: ${existing.data.html_url}`);
+                return;
+              }
+              throw err;
+            }
 
   rollback:
     name: Rollback Production
     runs-on: ubuntu-latest
     environment: production
-    if: failure() && needs.deploy-production.result == 'failure' && needs.deploy-production.outputs.deployment_applied == 'true'
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+      GKE_CLUSTER_NAME: ${{ secrets.GKE_CLUSTER_NAME }}
+      GKE_ZONE: ${{ secrets.GKE_ZONE }}
+      REGISTRY: gcr.io
+    if: failure() && needs.deploy-production.result == 'failure' && needs.deploy-production.outputs.deployment_applied == 'true' && needs.deploy-production.outputs.health_verified != 'true'
     needs: deploy-production
-    
+
     steps:
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
           credentials_json: ${{ secrets.GCP_SA_KEY }}
-      
+
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v3
-      
+
       - name: Configure kubectl
         run: |
-          gcloud container clusters get-credentials ${{ env.GKE_CLUSTER_NAME }} \
-            --zone ${{ env.GKE_ZONE }} \
-            --project ${{ env.GCP_PROJECT_ID }}
-      
+          gcloud container clusters get-credentials "$GKE_CLUSTER_NAME" \
+            --zone "$GKE_ZONE" \
+            --project "$GCP_PROJECT_ID"
+
       - name: Halt production API (fail-closed rollback gate)
         run: |
+          set -euo pipefail
           # Automatic rollback is intentionally blocked: reverting across boundary
           # generations without draining/fencing active attempts can double-dispatch
-          # redacted tool calls. Halt at 0 replicas and require manual drained rollback.
+          # redacted tool calls, and rolling back to a legacy image after Alembic
+          # revision b2c3d4e5f6a7 fails entrypoint startup on unknown revision.
+          # Halt at 0 replicas fail-closed and require manual drained rollback.
           kubectl delete hpa/research-api-hpa -n production --ignore-not-found
-          if kubectl get deployment/research-api -n production >/dev/null 2>&1; then
-            kubectl scale deployment/research-api -n production --replicas=0
-          fi
-          if [[ -n "$(kubectl get pods -n production -l app=research-api -o name)" ]]; then
-            kubectl wait --for=delete pod -l app=research-api -n production --timeout=5m
-          fi
+          python3 - <<'PY'
+          import json
+          import subprocess
+
+          def kubectl_json(*args: str) -> dict:
+              proc = subprocess.run(
+                  ["kubectl", *args, "-o", "json"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  raise SystemExit(f"ERROR: kubectl {' '.join(args)} failed (exit {proc.returncode}): {proc.stderr.strip()}")
+              parsed = json.loads(proc.stdout)
+              if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
+                  raise SystemExit(f"ERROR: kubectl {' '.join(args)} returned unexpected JSON shape")
+              return parsed
+
+          for hpa in kubectl_json("get", "hpa", "-n", "production")["items"]:
+              meta = hpa.get("metadata") or {}
+              ref = (hpa.get("spec") or {}).get("scaleTargetRef") or {}
+              if meta.get("name") == "research-api-hpa" or (
+                  ref.get("kind") == "Deployment" and ref.get("name") == "research-api"
+              ):
+                  del_proc = subprocess.run(
+                      ["kubectl", "delete", f"hpa/{meta['name']}", "-n", "production", "--ignore-not-found"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  if del_proc.returncode != 0:
+                      raise SystemExit(f"ERROR: failed deleting HPA/{meta['name']}: {del_proc.stderr.strip()}")
+
+          deps = kubectl_json("get", "deployments", "-n", "production")["items"]
+          if any((d.get("metadata") or {}).get("name") == "research-api" for d in deps):
+              scale_proc = subprocess.run(
+                  ["kubectl", "scale", "deployment/research-api", "-n", "production", "--replicas=0"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if scale_proc.returncode != 0:
+                  raise SystemExit(f"ERROR: failed scaling deployment/research-api to 0: {scale_proc.stderr.strip()}")
+
+          pods = kubectl_json("get", "pods", "-n", "production", "-l", "app=research-api")["items"]
+          if pods:
+              wait_proc = subprocess.run(
+                  ["kubectl", "wait", "--for=delete", "pod", "-l", "app=research-api", "-n", "production", "--timeout=5m"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if wait_proc.returncode != 0:
+                  raise SystemExit(f"ERROR: waiting for pod termination failed: {wait_proc.stderr.strip()}")
+
+          remaining = kubectl_json("get", "pods", "-n", "production", "-l", "app=research-api")["items"]
+          if remaining:
+              names = [(p.get("metadata") or {}).get("name") for p in remaining]
+              raise SystemExit(f"ERROR: research-api pods still running after halt: {names}")
+          PY
 
       - name: Notify manual rollback required
         uses: actions/github-script@v9
@@ -430,9 +1605,12 @@ jobs:
               owner: context.repo.owner,
               repo: context.repo.repo,
               title: 'Production deployment failed - API halted for manual drained rollback',
-              body: `The production deployment for ${context.ref} failed. To avoid overlapping boundary generations or double-dispatching redacted tool calls, automatic rollback is disabled and deployment/research-api has been halted at 0 replicas (HPA removed).
+              body: `The production deployment for ${context.ref} failed during apply or health verification. To avoid overlapping boundary generations or double-dispatching redacted tool calls, automatic rollback is disabled and deployment/research-api has been halted at 0 replicas (HPA removed).
 
-              Before rolling back to a previous release, verify zero live research-api pods and drain/fence any affected attempts per docs/deployment-monitoring-guide.md.
+              Before rolling back to a previous release:
+              1. Verify zero live research-api pods and fence every namespace sharing PostgreSQL/Redis.
+              2. Drain/fence any non-terminal attempts and pending tool invocations per docs/deployment-monitoring-guide.md.
+              3. Account for N13 Alembic revision b2c3d4e5f6a7 (unknown to origin/main images): either use SKIP_MIGRATIONS=1 ONLY after explicitly verifying alembic_version is strictly additive above a1f4c8e2d9b7, or run a fenced controlled \`alembic downgrade a1f4c8e2d9b7\` from an N13 image before starting legacy pods.
 
               Workflow run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
               labels: ['deployment', 'production', 'incident']
