@@ -3965,3 +3965,228 @@ class TestCitationAgentCrossrefVerification:
             )
         finally:
             await engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_resolve_doi_record_streams_and_aborts_before_second_chunk_for_oversized_200_and_404(
+        self,
+    ) -> None:
+        """Sol review MEDIUM: resolve_doi_record must stream responses, enforce 2 MiB during read, close stream, and never consume a second chunk for oversized 200 or 404."""
+        limit = 2 * 1024 * 1024
+        prefix = b'{"message":{"DOI":"10.1234/exact-stream","title":["'
+        suffix = b'"]}}'
+        exact_payload = prefix + (b"a" * (limit - len(prefix) - len(suffix))) + suffix
+        assert len(exact_payload) == limit
+        mid = len(exact_payload) // 2
+
+        routes: dict[str, tuple[int, list[bytes], dict[str, str]]] = {
+            "/works/10.1234/oversized-200-first-chunk": (
+                200,
+                [b"a" * (limit + 1), b"second-chunk-forbidden"],
+                {},
+            ),
+            "/works/10.1234/oversized-404-first-chunk": (
+                404,
+                [b"x" * (limit + 1), b"second-chunk-forbidden"],
+                {},
+            ),
+            "/works/10.1234/oversized-200-multi-chunk": (
+                200,
+                [b"a" * (1024 * 1024), b"b" * (1024 * 1024 + 1), b"third-forbidden"],
+                {},
+            ),
+            "/works/10.1234/oversized-404-multi-chunk": (
+                404,
+                [b"x" * (1024 * 1024), b"y" * (1024 * 1024 + 1), b"third-forbidden"],
+                {},
+            ),
+            "/works/10.1234/oversized-cl-200": (
+                200,
+                [b"a" * (limit + 1), b"second-forbidden"],
+                {"Content-Length": str(limit + 1)},
+            ),
+            "/works/10.1234/oversized-cl-404": (
+                404,
+                [b"x" * (limit + 1), b"second-forbidden"],
+                {"Content-Length": str(limit + 1)},
+            ),
+            "/works/10.1234/exact-200-stream": (
+                200,
+                [exact_payload[:mid], exact_payload[mid:]],
+                {},
+            ),
+            "/works/10.1234/exact-404-stream": (
+                404,
+                [b"x" * (1024 * 1024), b"y" * (1024 * 1024)],
+                {},
+            ),
+        }
+
+        streams: dict[str, _TrackingByteStream] = {}
+        decode_calls: list[str] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            spec = routes.get(req.url.path)
+            if spec is None:
+                return httpx.Response(404)
+            status_code, chunks, headers = spec
+            stream = _TrackingByteStream(chunks)
+            streams[req.url.path] = stream
+            return _InstrumentedStreamResponse(
+                status_code,
+                headers=headers,
+                stream=stream,
+                tag=req.url.path,
+                decode_calls=decode_calls,
+            )
+
+        tool = _crossref_citation_tool(handler)
+
+        oversized_expectations = [
+            ("10.1234/oversized-200-first-chunk", 1),
+            ("10.1234/oversized-404-first-chunk", 1),
+            ("10.1234/oversized-200-multi-chunk", 2),
+            ("10.1234/oversized-404-multi-chunk", 2),
+            ("10.1234/oversized-cl-200", 0),
+            ("10.1234/oversized-cl-404", 0),
+        ]
+        for doi, expected_chunks in oversized_expectations:
+            with pytest.raises(ValueError, match="byte limit"):
+                await tool.resolve_doi_record(doi, allowed_hosts=(CROSSREF_HOST,))
+            stream = streams[f"/works/{doi}"]
+            assert stream.chunks_yielded == expected_chunks
+            assert stream.closed is True
+
+        assert decode_calls == []
+
+        exact_ok = await tool.resolve_doi_record(
+            "10.1234/exact-200-stream", allowed_hosts=(CROSSREF_HOST,)
+        )
+        assert exact_ok["resolved"] is True
+        assert exact_ok["record"]["crossref_doi"] == "10.1234/exact-stream"
+        assert streams["/works/10.1234/exact-200-stream"].chunks_yielded == 2
+        assert streams["/works/10.1234/exact-200-stream"].closed is True
+        assert decode_calls == ["/works/10.1234/exact-200-stream"]
+
+        exact_404 = await tool.resolve_doi_record(
+            "10.1234/exact-404-stream", allowed_hosts=(CROSSREF_HOST,)
+        )
+        assert exact_404 == {"resolved": False, "reason": "not_found", "record": None}
+        assert streams["/works/10.1234/exact-404-stream"].chunks_yielded == 2
+        assert streams["/works/10.1234/exact-404-stream"].closed is True
+
+    @pytest.mark.asyncio
+    async def test_resolve_doi_record_streaming_enforces_host_allowlist_disables_redirects_and_preserves_errors(
+        self,
+    ) -> None:
+        """Streamed Crossref calls enforce host allowlist, refuse redirects even if client allows them, and preserve error semantics."""
+        captured_urls: list[str] = []
+        streams: dict[str, _TrackingByteStream] = {}
+        stream_routes: dict[str, tuple[int, list[bytes], dict[str, str]]] = {
+            "/works/10.1234/redirect": (
+                302,
+                [b"redirect-body"],
+                {"Location": "https://evil.attacker.example/leak"},
+            ),
+            "/works/10.1234/server-500": (
+                500,
+                [b"error-body-chunk-1", b"chunk-2"],
+                {},
+            ),
+            "/works/10.1234/bad-json": (200, [b"{not-valid-json"], {}),
+            "/works/10.1234/missing-message": (200, [b'{"status":"ok"}'], {}),
+        }
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            captured_urls.append(str(req.url))
+            if req.url.path == "/works/10.1234/connect-err":
+                raise httpx.ConnectError("connection refused")
+            spec = stream_routes.get(req.url.path)
+            if spec is None:
+                return httpx.Response(404)
+            status_code, chunks, headers = spec
+            stream = _TrackingByteStream(chunks)
+            streams[req.url.path] = stream
+            return httpx.Response(status_code, headers=headers, stream=stream)
+
+        tool = CitationTool()
+        tool.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=True,
+        )
+
+        with pytest.raises(OutboundHostNotAllowedError):
+            await tool.resolve_doi_record("10.1234/blocked", allowed_hosts=())
+        assert captured_urls == []
+
+        bad_host_tool = CitationTool()
+        bad_host_tool.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        bad_host_tool.crossref_base = "https://evil.attacker.example/works"
+        with pytest.raises(OutboundHostNotAllowedError):
+            await bad_host_tool.resolve_doi_record(
+                "10.1234/blocked", allowed_hosts=("evil.attacker.example",)
+            )
+        assert captured_urls == []
+
+        with pytest.raises(RuntimeError, match="HTTP 302"):
+            await tool.resolve_doi_record(
+                "10.1234/redirect", allowed_hosts=(CROSSREF_HOST,)
+            )
+        assert captured_urls == ["https://api.crossref.org/works/10.1234/redirect"]
+        assert streams["/works/10.1234/redirect"].chunks_yielded == 0
+        assert streams["/works/10.1234/redirect"].closed is True
+
+        with pytest.raises(RuntimeError, match="HTTP 500"):
+            await tool.resolve_doi_record(
+                "10.1234/server-500", allowed_hosts=(CROSSREF_HOST,)
+            )
+        assert streams["/works/10.1234/server-500"].chunks_yielded == 0
+        assert streams["/works/10.1234/server-500"].closed is True
+
+        with pytest.raises(json.JSONDecodeError):
+            await tool.resolve_doi_record(
+                "10.1234/bad-json", allowed_hosts=(CROSSREF_HOST,)
+            )
+        assert streams["/works/10.1234/bad-json"].closed is True
+
+        with pytest.raises(TypeError, match="missing message object"):
+            await tool.resolve_doi_record(
+                "10.1234/missing-message", allowed_hosts=(CROSSREF_HOST,)
+            )
+        assert streams["/works/10.1234/missing-message"].closed is True
+
+        with pytest.raises(httpx.ConnectError):
+            await tool.resolve_doi_record(
+                "10.1234/connect-err", allowed_hosts=(CROSSREF_HOST,)
+            )
+
+
+class _TrackingByteStream(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self.chunks_yielded = 0
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self._chunks:
+            self.chunks_yielded += 1
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _InstrumentedStreamResponse(httpx.Response):
+    def __init__(
+        self,
+        *args: Any,
+        tag: str,
+        decode_calls: list[str],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._tag = tag
+        self._decode_calls = decode_calls
+
+    def json(self, **kwargs: Any) -> Any:
+        self._decode_calls.append(self._tag)
+        return super().json(**kwargs)

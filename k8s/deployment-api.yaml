@@ -8,6 +8,8 @@ metadata:
     component: api
 spec:
   replicas: 3
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: research-api

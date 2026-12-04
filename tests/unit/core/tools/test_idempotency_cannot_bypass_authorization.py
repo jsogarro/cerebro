@@ -4342,6 +4342,331 @@ class TestAKeyIdentifiesOneRequestsContent:
         finally:
             await engine.dispose()
 
+    async def test_origin_main_and_n13_boundary_generations_against_same_attempt_prove_overlap_risk_and_drained_cutover_safety(
+        self,
+        tmp_path: Any,
+        monkeypatch: Any,
+    ) -> None:
+        """Sol review HIGH: test both origin/main and N13 boundary generations against the same attempt.
+
+        Proves:
+        1. Overlap or unfenced rollback (N13 writes redacted call, then origin/main
+           handles the same redacted call on the same attempt) double-dispatches
+           because origin/main only knows the legacy derived key.
+        2. Non-overlapping upgrade (origin/main wrote a legacy redacted row before
+           cutover, then N13 runs alone on that attempt) fails closed with
+           IdempotencyConflictError and zero duplicate dispatch.
+        3. Drained/fenced non-overlapping cutover to N13 on a fresh attempt
+           dispatches each distinct redacted request once and replays cleanly.
+        """
+        import uuid
+
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from src.agents.tools.durable_audit import SessionToolAuditStore
+        from src.core.contracts import Attempt, AttemptStatus
+        from src.core.contracts.capabilities import (
+            CapabilityDecision,
+            CapabilityDecisionEffect,
+            CapabilityRequest,
+        )
+        from src.core.contracts.provenance import ToolInvocation, ToolInvocationStatus
+        from src.core.contracts.redaction import boundary_digest, redact
+        from src.core.contracts.trust import TrustClassification
+        from src.core.tools import (
+            NullEventPublisher,
+            NullSecretProvider,
+            ToolBoundary,
+            ToolSpec,
+        )
+        from src.core.tools.audit import EVENT_COMPLETED, ToolAuditEvent
+        from src.models.db.base import Base
+        from src.repositories.capability_repository import CapabilityRepository
+        from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+        from tests.integration.wave4_helpers import seed_run_task_attempt
+
+        from .conftest import NOW, TASK_ID
+
+        org_id = uuid.UUID("00000000-0000-0000-0000-000000000991")
+        grant = make_grant()
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / 'both_boundary_generations.db'}"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(
+                engine, class_=AsyncSession, expire_on_commit=False
+            )
+
+            attempt_overlap = "att-gen-overlap"
+            attempt_legacy_first = "att-gen-legacy-first"
+            attempt_drained_n13 = "att-gen-drained-n13"
+            async with session_factory() as session:
+                await seed_run_task_attempt(
+                    session,
+                    organization_id=org_id,
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=attempt_overlap,
+                )
+                run_repo = RunLifecycleRepository(session)
+                for ordinal, att_id in (
+                    (2, attempt_legacy_first),
+                    (3, attempt_drained_n13),
+                ):
+                    await run_repo.create_attempt(
+                        Attempt(
+                            attempt_id=att_id,
+                            task_id=TASK_ID,
+                            ordinal=ordinal,
+                            idempotency_key=f"attempt-key-{att_id}",
+                            status=AttemptStatus.CREATED,
+                            created_at=NOW,
+                            updated_at=NOW,
+                        ),
+                        run_id=RUN_ID,
+                        organization_id=org_id,
+                    )
+                await CapabilityRepository(session).create_grant(
+                    grant, organization_id=org_id
+                )
+                await session.commit()
+
+            runs: list[tuple[str, str]] = []
+
+            async def counting(
+                args: EchoInput, context: ToolCallContext
+            ) -> dict[str, str]:
+                runs.append((context.attempt_id, args.query))
+                return {"echoed": args.query}
+
+            def _make_n13_boundary() -> ToolBoundary:
+                b = ToolBoundary(
+                    secret_provider=NullSecretProvider(),
+                    audit_store=SessionToolAuditStore(
+                        session_factory, clock=lambda: NOW
+                    ),
+                    event_publisher=NullEventPublisher(),
+                    clock=lambda: NOW,
+                )
+                b.register(
+                    ToolSpec(
+                        name="echo",
+                        version="1.0.0",
+                        sensitivity=SensitivityClass.READ_ONLY,
+                        input_model=EchoInput,
+                        output_model=EchoOutput,
+                        timeout_seconds=5.0,
+                        handler=counting,
+                    )
+                )
+                return b
+
+            async def _invoke_origin_main_boundary(
+                *,
+                attempt_id: str,
+                worker_scope: str | None,
+                arguments: dict[str, Any],
+                inv_id: str,
+            ) -> ToolInvocation:
+                """Exact origin/main derived-key lookup and persistence behavior (no raw_input_tag, replay_scope_tag=None)."""
+                store = SessionToolAuditStore(session_factory, clock=lambda: NOW)
+                redacted_input = redact(arguments, known_secret_values=frozenset())
+                input_sha = boundary_digest(redacted_input)
+                key_material: dict[str, Any] = {
+                    "tool_name": "echo",
+                    "tool_version": "1.0.0",
+                    "run_id": RUN_ID,
+                    "task_id": TASK_ID,
+                    "attempt_id": attempt_id,
+                    "capability_scope": grant.capability_scope,
+                    "input_sha256": input_sha,
+                }
+                if worker_scope is not None:
+                    key_material["worker_scope"] = worker_scope
+                legacy_key = boundary_digest(key_material)
+
+                existing = await store.reconcile_pending_invocation(
+                    run_id=RUN_ID,
+                    attempt_id=attempt_id,
+                    organization_id=str(org_id),
+                    idempotency_key=legacy_key,
+                    now=NOW,
+                )
+                if existing is not None:
+                    return existing
+
+                # origin/main missed any N13-keyed row and dispatches the handler.
+                runs.append((attempt_id, arguments["query"]))
+                output = redact(
+                    {"echoed": arguments["query"]}, known_secret_values=frozenset()
+                )
+                inv = ToolInvocation(
+                    tool_invocation_id=inv_id,
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=attempt_id,
+                    tool_name="echo",
+                    tool_version="1.0.0",
+                    status=ToolInvocationStatus.SUCCEEDED,
+                    capability_scope=grant.capability_scope,
+                    idempotency_key=legacy_key,
+                    input=redacted_input,
+                    input_trust=TrustClassification.USER_SUPPLIED,
+                    output=output,
+                    output_trust=TrustClassification.USER_SUPPLIED,
+                    requested_at=NOW,
+                    completed_at=NOW,
+                    replay_scope_tag=None,
+                )
+                req = CapabilityRequest(
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=attempt_id,
+                    tool_name="echo",
+                    tool_version="1.0.0",
+                    capability_scope=grant.capability_scope,
+                    sensitivity=SensitivityClass.READ_ONLY,
+                    input_trust=TrustClassification.USER_SUPPLIED,
+                    input_sha256=input_sha,
+                    requested_at=NOW,
+                )
+                decision = CapabilityDecision(
+                    effect=CapabilityDecisionEffect.ALLOW,
+                    grant_id=grant.grant_id,
+                    request_fingerprint=req.fingerprint(),
+                    decided_at=NOW,
+                )
+                event = ToolAuditEvent(
+                    event_id=f"ev-{inv_id}",
+                    run_id=RUN_ID,
+                    task_id=TASK_ID,
+                    attempt_id=attempt_id,
+                    aggregate_id=inv_id,
+                    event_type=EVENT_COMPLETED,
+                    occurred_at=NOW,
+                    producer="tool_boundary",
+                    deduplication_key=f"{inv_id}:{EVENT_COMPLETED}:succeeded",
+                    payload={"tool_name": "echo", "outcome": "succeeded"},
+                    destinations=(),
+                    correlation_id=RUN_ID,
+                )
+                await store.persist(
+                    invocation=inv,
+                    events=(event,),
+                    organization_id=str(org_id),
+                    capability_decision=decision,
+                )
+                return inv
+
+            monkeypatch.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", "r" * 32)
+            monkeypatch.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
+
+            redacted_args = {"query": "doi:sk-overlap11111"}
+            common = {
+                "run_id": RUN_ID,
+                "task_id": TASK_ID,
+                "organization_id": str(org_id),
+                "grants": [grant],
+            }
+
+            # 1. Mixed-generation overlap or unfenced rollback on the same attempt double-dispatches:
+            n13_out = await _make_n13_boundary().invoke(
+                **invoke_kwargs(
+                    **common,
+                    attempt_id=attempt_overlap,
+                    worker_scope="w-cutover",
+                    arguments=redacted_args,
+                )
+            )
+            assert n13_out.succeeded
+            assert n13_out.invocation.replay_scope_tag is not None
+            assert runs == [(attempt_overlap, "doi:sk-overlap11111")]
+
+            legacy_dup = await _invoke_origin_main_boundary(
+                attempt_id=attempt_overlap,
+                worker_scope="w-cutover",
+                arguments=redacted_args,
+                inv_id="legacy-overlap-dup",
+            )
+            assert legacy_dup.idempotency_key != n13_out.invocation.idempotency_key
+            assert runs == [
+                (attempt_overlap, "doi:sk-overlap11111"),
+                (attempt_overlap, "doi:sk-overlap11111"),
+            ]
+
+            # 2. Non-overlapping upgrade (origin/main ran first, stopped, then N13 runs on same attempt):
+            #    N13 atomically detects the tagless legacy redacted row and fails closed with zero extra dispatch.
+            legacy_first = await _invoke_origin_main_boundary(
+                attempt_id=attempt_legacy_first,
+                worker_scope="w-cutover",
+                arguments={"query": "doi:sk-legacy22222"},
+                inv_id="legacy-first-row",
+            )
+            assert legacy_first.replay_scope_tag is None
+            runs_before_n13 = list(runs)
+            with pytest.raises(IdempotencyConflictError):
+                await _make_n13_boundary().invoke(
+                    **invoke_kwargs(
+                        **common,
+                        attempt_id=attempt_legacy_first,
+                        worker_scope="w-cutover",
+                        arguments={"query": "doi:sk-legacy22222"},
+                    )
+                )
+            assert runs == runs_before_n13
+
+            # 3. Drained/fenced non-overlapping cutover: fresh attempt exclusively on N13 replays cleanly
+            #    and isolates distinct redacted inputs without duplicate dispatch.
+            drained_1 = await _make_n13_boundary().invoke(
+                **invoke_kwargs(
+                    **common,
+                    attempt_id=attempt_drained_n13,
+                    worker_scope="w-cutover",
+                    arguments={"query": "doi:sk-drainedA333"},
+                )
+            )
+            drained_1_replay = await _make_n13_boundary().invoke(
+                **invoke_kwargs(
+                    **common,
+                    attempt_id=attempt_drained_n13,
+                    worker_scope="w-cutover",
+                    arguments={"query": "doi:sk-drainedA333"},
+                )
+            )
+            drained_2 = await _make_n13_boundary().invoke(
+                **invoke_kwargs(
+                    **common,
+                    attempt_id=attempt_drained_n13,
+                    worker_scope="w-cutover",
+                    arguments={"query": "doi:sk-drainedB444"},
+                )
+            )
+            assert (
+                drained_1.succeeded
+                and drained_1_replay.succeeded
+                and drained_2.succeeded
+            )
+            assert (
+                drained_1_replay.invocation.tool_invocation_id
+                == drained_1.invocation.tool_invocation_id
+            )
+            assert (
+                drained_2.invocation.tool_invocation_id
+                != drained_1.invocation.tool_invocation_id
+            )
+            assert [q for att, q in runs if att == attempt_drained_n13] == [
+                "doi:sk-drainedA333",
+                "doi:sk-drainedB444",
+            ]
+        finally:
+            await engine.dispose()
+
 
 def _assert_revision_in_head_ancestry(
     script: Any, *, revision: str, expected_parent: str

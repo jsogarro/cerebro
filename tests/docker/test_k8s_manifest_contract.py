@@ -241,13 +241,13 @@ async def test_k8s_api_secret_wires_replay_hmac_keys_through_secret_key_rotation
         item["secretKey"]: item["remoteRef"]["key"]
         for item in app_external["spec"]["data"]
     }
-    assert "TOOL_BOUNDARY_REPLAY_HMAC_KEY" in remote_by_key
-    assert "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS" in remote_by_key
-    assert remote_by_key["TOOL_BOUNDARY_REPLAY_HMAC_KEY"]
-    assert remote_by_key["TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS"]
     assert (
         remote_by_key["TOOL_BOUNDARY_REPLAY_HMAC_KEY"]
-        != remote_by_key["TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS"]
+        == "research-platform/tool-boundary-replay-hmac-key"
+    )
+    assert (
+        remote_by_key["TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS"]
+        == "research-platform/tool-boundary-replay-hmac-previous-keys"
     )
 
     def _project_k8s_env(secret_values: dict[str, str]) -> dict[str, str]:
@@ -407,3 +407,161 @@ async def test_k8s_api_secret_wires_replay_hmac_keys_through_secret_key_rotation
         )
     finally:
         await engine.dispose()
+
+
+def _cd_workflow() -> dict:
+    return yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "cd.yml").read_text(encoding="utf-8")
+    )
+
+
+def _job_run_scripts(cd: dict, job_name: str) -> str:
+    return "\n".join(
+        step.get("run", "") for step in cd["jobs"][job_name]["steps"] if "run" in step
+    )
+
+
+def test_external_secret_remote_ref_paths_documented_and_gated_before_rollout() -> None:
+    """Both replay HMAC ExternalSecret remoteRef paths must be exact, documented, and reconciled before rollout."""
+    (app_external,) = [
+        d
+        for d in _docs(K8S / "external-secrets.yaml")
+        if d["metadata"]["name"] == "research-platform-secrets"
+    ]
+    remote_by_key = {
+        item["secretKey"]: item["remoteRef"]["key"]
+        for item in app_external["spec"]["data"]
+    }
+    expected_paths = {
+        "TOOL_BOUNDARY_REPLAY_HMAC_KEY": "research-platform/tool-boundary-replay-hmac-key",
+        "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS": (
+            "research-platform/tool-boundary-replay-hmac-previous-keys"
+        ),
+    }
+    for secret_key, expected_remote_path in expected_paths.items():
+        assert remote_by_key[secret_key] == expected_remote_path
+
+    guide = (REPO_ROOT / "docs" / "deployment-monitoring-guide.md").read_text(
+        encoding="utf-8"
+    )
+    for secret_key, expected_remote_path in expected_paths.items():
+        assert secret_key in guide
+        assert expected_remote_path in guide
+    assert "externalsecret/research-platform-secrets" in guide
+    assert "condition=Ready" in guide
+
+    cd = _cd_workflow()
+    for job_name in ("deploy-staging", "deploy-production"):
+        script = _job_run_scripts(cd, job_name)
+        wait_idx = script.find(
+            "kubectl wait --for=condition=Ready externalsecret/research-platform-secrets"
+        )
+        assert wait_idx != -1, f"{job_name} must wait for ExternalSecret reconciliation"
+        key_check_idx = script.find("TOOL_BOUNDARY_REPLAY_HMAC_KEY")
+        prev_check_idx = script.find("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS")
+        rollout_idx = script.find("kubectl rollout status deployment/research-api")
+        assert key_check_idx != -1 and prev_check_idx != -1, (
+            f"{job_name} must verify both replay HMAC keys in materialized Secret"
+        )
+        assert rollout_idx != -1
+        assert wait_idx < rollout_idx
+        assert key_check_idx < rollout_idx
+        assert prev_check_idx < rollout_idx
+        # ExternalSecret reconciliation must happen BEFORE applying the Deployment manifest.
+        apply_all_idx = script.rfind("kubectl apply -f")
+        assert apply_all_idx != -1
+        assert wait_idx < apply_all_idx, (
+            f"{job_name} must reconcile ExternalSecret before applying Deployment"
+        )
+
+
+def test_production_deployment_and_rollback_require_non_overlapping_drained_cutover() -> (
+    None
+):
+    """Initial origin/main->N13 upgrade and rollback must enforce non-overlap and fail-closed drain/fence gate."""
+    (deployment,) = _docs(K8S / "deployment-api.yaml")
+    assert deployment["spec"].get("strategy") == {"type": "Recreate"}, (
+        "deployment-api.yaml must set strategy.type=Recreate so old and new pods never overlap"
+    )
+
+    cd = _cd_workflow()
+    # PyYAML 1.1 loads bare `on:` as boolean True.
+    triggers = cd.get("on", cd.get(True))
+    dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
+    assert "confirm_drained_cutover" in dispatch_inputs
+    assert dispatch_inputs["confirm_drained_cutover"]["type"] == "boolean"
+    assert dispatch_inputs["confirm_drained_cutover"]["default"] is False
+
+    prod_steps = cd["jobs"]["deploy-production"]["steps"]
+    prod_script = _job_run_scripts(cd, "deploy-production")
+    assert "rolls pods gradually" not in prod_script
+    assert "CONFIRM_DRAINED_CUTOVER" in prod_script
+    assert any(
+        "confirm_drained_cutover" in str(step.get("env", {})) for step in prod_steps
+    ), (
+        "deploy-production must wire workflow_dispatch confirm_drained_cutover into the gate"
+    )
+
+    # Must fail closed if existing deployment replicas != 0 or any research-api pod is still present.
+    gate_idx = prod_script.find("CONFIRM_DRAINED_CUTOVER")
+    pods_check_idx = prod_script.find(
+        "kubectl get pods -n production -l app=research-api"
+    )
+    recreate_check_idx = prod_script.find("Recreate")
+    apply_all_idx = prod_script.rfind("kubectl apply -f")
+    assert gate_idx != -1 and pods_check_idx != -1 and recreate_check_idx != -1
+    assert gate_idx < apply_all_idx
+    assert pods_check_idx < apply_all_idx
+    assert recreate_check_idx < apply_all_idx
+
+    # Rollback must NEVER run automatic `kubectl rollout undo`; it must halt at 0 replicas fail-closed
+    # and only trigger when deploy-production actually applied the Deployment (never on a pre-apply gate refusal).
+    rollback_job = cd["jobs"]["rollback"]
+    assert "deployment_applied == 'true'" in str(rollback_job["if"])
+    assert "deployment_applied=true" in prod_script
+    rollback_script = _job_run_scripts(cd, "rollback")
+    assert "rollout undo" not in rollback_script
+    assert (
+        "kubectl scale deployment/research-api -n production --replicas=0"
+        in rollback_script
+    )
+    assert "hpa/research-api-hpa" in rollback_script
+    assert (
+        "kubectl wait --for=delete pod -l app=research-api -n production"
+        in rollback_script
+    )
+
+    guide = (REPO_ROOT / "docs" / "deployment-monitoring-guide.md").read_text(
+        encoding="utf-8"
+    )
+    assert "Recreate" in guide
+    assert "confirm_drained_cutover" in guide
+    assert "agent_runs" in guide
+    assert "agent_task_attempts" in guide
+    assert "agent_tool_invocations" in guide
+    assert "replay_scope_tag" in guide
+    assert (
+        "not safe" in guide.lower()
+        or "never safe" in guide.lower()
+        or "unsafe" in guide.lower()
+    )
+
+
+def test_tool_boundary_reference_documents_explicit_key_replay_scope_tag_and_null_tag_fail_closed() -> (
+    None
+):
+    """Tool boundary reference must accurately describe replay_scope_tag for explicit keys and historical NULL-tag rules."""
+    doc = (
+        REPO_ROOT / "docs" / "reference" / "09-tool-boundary-and-evidence.md"
+    ).read_text(encoding="utf-8")
+    assert (
+        "A caller-supplied `idempotency_key` bypasses derivation and carries no scope."
+        not in doc
+    )
+    assert "The scope is persisted only through the idempotency key digest" not in doc
+    assert "replay_scope_tag" in doc
+    assert "NULL" in doc
+    assert (
+        "legacy_derived_idempotency_key" in doc or "legacy derived key" in doc.lower()
+    )
+    assert "IdempotencyConflictError" in doc

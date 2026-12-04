@@ -21,6 +21,11 @@ on:
         required: false
         default: false
         type: boolean
+      confirm_drained_cutover:
+        description: 'Confirm active attempts are drained/fenced and research-api is scaled to 0 before non-overlapping production cutover'
+        required: false
+        default: false
+        type: boolean
 
 env:
   GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
@@ -192,7 +197,24 @@ jobs:
       
       - name: Deploy to staging
         run: |
-          kustomize build k8s/ | kubectl apply -f -
+          kustomize build k8s/ > /tmp/rendered-k8s-staging.yaml
+          python -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(open("/tmp/rendered-k8s-staging.yaml")) if d and d.get("kind") == "ExternalSecret"]
+          sys.stdout.write(yaml.safe_dump_all(docs))
+          ' | kubectl apply -f -
+          kubectl wait --for=condition=Ready externalsecret/research-platform-secrets -n staging --timeout=2m
+          kubectl wait --for=condition=Ready externalsecret/research-platform-jwt-keys -n staging --timeout=2m
+          kubectl wait --for=condition=Ready externalsecret/research-platform-metrics-token -n staging --timeout=2m
+          kubectl get secret research-platform-secrets -n staging -o json | python -c '
+          import json, sys
+          data = json.load(sys.stdin).get("data") or {}
+          required = ("TOOL_BOUNDARY_REPLAY_HMAC_KEY", "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS")
+          missing = [k for k in required if k not in data]
+          if missing:
+              raise SystemExit(f"Secret/research-platform-secrets missing reconciled keys: {missing}")
+          '
+          kubectl apply -f /tmp/rendered-k8s-staging.yaml
           kubectl rollout status deployment/research-api -n staging --timeout=5m
       
       - name: Run smoke tests
@@ -233,6 +255,8 @@ jobs:
     if: needs.determine-environment.outputs.environment == 'production' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: production
+    outputs:
+      deployment_applied: ${{ steps.deploy.outputs.deployment_applied }}
     
     steps:
       - name: Checkout code
@@ -269,7 +293,29 @@ jobs:
       - name: Install manifest validator dependency
         run: pip install pyyaml==6.0.4
 
+      - name: Fail-closed cutover gate (non-overlap and drained/fenced attempts)
+        env:
+          CONFIRM_DRAINED_CUTOVER: ${{ github.event.inputs.confirm_drained_cutover }}
+        run: |
+          if [[ "$CONFIRM_DRAINED_CUTOVER" != "true" ]]; then
+            echo "ERROR: Production cutover requires workflow_dispatch with confirm_drained_cutover=true after draining/fencing active attempts and scaling deployment/research-api to 0. See docs/deployment-monitoring-guide.md." >&2
+            exit 1
+          fi
+          if kubectl get deployment/research-api -n production >/dev/null 2>&1; then
+            CURRENT_REPLICAS=$(kubectl get deployment/research-api -n production -o jsonpath='{.spec.replicas}')
+            if [[ "${CURRENT_REPLICAS:-0}" != "0" ]]; then
+              echo "ERROR: deployment/research-api in production has spec.replicas=${CURRENT_REPLICAS}; remove HPA, scale to 0, and drain/fence active attempts before cutover." >&2
+              exit 1
+            fi
+          fi
+          LIVE_PODS=$(kubectl get pods -n production -l app=research-api -o name)
+          if [[ -n "$LIVE_PODS" ]]; then
+            echo "ERROR: research-api pods are still present in production (${LIVE_PODS}); wait for full termination to prove non-overlap before cutover." >&2
+            exit 1
+          fi
+
       - name: Deploy new version
+        id: deploy
         env:
           IMAGE_DIGEST: ${{ needs.build-image.outputs.digest }}
         run: |
@@ -284,10 +330,37 @@ jobs:
           # The edited overlay must carry a real digest, not the placeholder.
           python ../scripts/verify_deployment_assets.py .
 
-          kustomize build . | kubectl apply -f -
+          kustomize build . > /tmp/rendered-k8s-production.yaml
 
-          # The Deployment rolls pods gradually and keeps the previous
-          # ReplicaSet, which the rollback job restores with `rollout undo`.
+          # Enforce non-overlapping Recreate strategy on the rendered API Deployment.
+          python -c '
+          import yaml
+          docs = [d for d in yaml.safe_load_all(open("/tmp/rendered-k8s-production.yaml")) if d]
+          deps = [d for d in docs if d.get("kind") == "Deployment" and d.get("metadata", {}).get("name") == "research-api"]
+          if len(deps) != 1 or deps[0].get("spec", {}).get("strategy", {}).get("type") != "Recreate":
+              raise SystemExit("Deployment/research-api must specify strategy.type=Recreate for non-overlapping cutover")
+          '
+
+          # Apply ExternalSecrets and gate successful reconciliation before starting API pods.
+          python -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(open("/tmp/rendered-k8s-production.yaml")) if d and d.get("kind") == "ExternalSecret"]
+          sys.stdout.write(yaml.safe_dump_all(docs))
+          ' | kubectl apply -f -
+          kubectl wait --for=condition=Ready externalsecret/research-platform-secrets -n production --timeout=2m
+          kubectl wait --for=condition=Ready externalsecret/research-platform-jwt-keys -n production --timeout=2m
+          kubectl wait --for=condition=Ready externalsecret/research-platform-metrics-token -n production --timeout=2m
+          kubectl get secret research-platform-secrets -n production -o json | python -c '
+          import json, sys
+          data = json.load(sys.stdin).get("data") or {}
+          required = ("TOOL_BOUNDARY_REPLAY_HMAC_KEY", "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS")
+          missing = [k for k in required if k not in data]
+          if missing:
+              raise SystemExit(f"Secret/research-platform-secrets missing reconciled keys: {missing}")
+          '
+
+          echo "deployment_applied=true" >> "$GITHUB_OUTPUT"
+          kubectl apply -f /tmp/rendered-k8s-production.yaml
           kubectl rollout status deployment/research-api -n production --timeout=10m
 
       - name: Verify production deployment
@@ -318,7 +391,7 @@ jobs:
     name: Rollback Production
     runs-on: ubuntu-latest
     environment: production
-    if: failure() && needs.deploy-production.result == 'failure'
+    if: failure() && needs.deploy-production.result == 'failure' && needs.deploy-production.outputs.deployment_applied == 'true'
     needs: deploy-production
     
     steps:
@@ -336,23 +409,31 @@ jobs:
             --zone ${{ env.GKE_ZONE }} \
             --project ${{ env.GCP_PROJECT_ID }}
       
-      - name: Perform rollback
+      - name: Halt production API (fail-closed rollback gate)
         run: |
-          kubectl rollout undo deployment/research-api -n production
-          kubectl rollout status deployment/research-api -n production --timeout=10m
+          # Automatic rollback is intentionally blocked: reverting across boundary
+          # generations without draining/fencing active attempts can double-dispatch
+          # redacted tool calls. Halt at 0 replicas and require manual drained rollback.
+          kubectl delete hpa/research-api-hpa -n production --ignore-not-found
+          if kubectl get deployment/research-api -n production >/dev/null 2>&1; then
+            kubectl scale deployment/research-api -n production --replicas=0
+          fi
+          if [[ -n "$(kubectl get pods -n production -l app=research-api -o name)" ]]; then
+            kubectl wait --for=delete pod -l app=research-api -n production --timeout=5m
+          fi
 
-      - name: Notify rollback
+      - name: Notify manual rollback required
         uses: actions/github-script@v9
         with:
           script: |
             await github.rest.issues.create({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              title: 'Production deployment failed - Rollback executed',
-              body: `The production deployment for ${context.ref} failed and was automatically rolled back.
-              
-              Please investigate the failure before attempting another deployment.
-              
+              title: 'Production deployment failed - API halted for manual drained rollback',
+              body: `The production deployment for ${context.ref} failed. To avoid overlapping boundary generations or double-dispatching redacted tool calls, automatic rollback is disabled and deployment/research-api has been halted at 0 replicas (HPA removed).
+
+              Before rolling back to a previous release, verify zero live research-api pods and drain/fence any affected attempts per docs/deployment-monitoring-guide.md.
+
               Workflow run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
               labels: ['deployment', 'production', 'incident']
             });

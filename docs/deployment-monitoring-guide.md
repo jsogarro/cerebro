@@ -71,10 +71,10 @@ Run a disposable backup and restore drill without modifying live volumes with `.
 | `namespace.yaml` | The `research-platform` namespace |
 | `serviceaccount.yaml` | Service account `research-platform-sa` (with a GKE workload-identity annotation) and a read-only `Role` and `RoleBinding` |
 | `configmap.yaml` | `research-platform-config`: `ENVIRONMENT`, `LOG_LEVEL`, `MAX_REQUESTS_PER_MINUTE`, `ENABLE_RATE_LIMITING` and related values the API container loads with `envFrom` |
-| `external-secrets.yaml` | Three `ExternalSecret` resources (including `research-platform-metrics-token`, a bearer token for the `/metrics` scraper) that build `research-platform-secrets` (`GEMINI_API_KEY`, `SECRET_KEY`, `DATABASE_URL`, `REDIS_URL`) and `research-platform-jwt-keys` (`jwt_private.pem`, `jwt_public.pem`) from a `ClusterSecretStore` named `research-platform-secret-store` |
+| `external-secrets.yaml` | Three `ExternalSecret` resources (including `research-platform-metrics-token`, a bearer token for the `/metrics` scraper) that build `research-platform-secrets` (`GEMINI_API_KEY`, `SECRET_KEY`, `DATABASE_URL`, `REDIS_URL`, `MEMORY_ENCRYPTION_KEY`, `TOOL_BOUNDARY_REPLAY_HMAC_KEY`, `TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS`) and `research-platform-jwt-keys` (`jwt_private.pem`, `jwt_public.pem`) from a `ClusterSecretStore` named `research-platform-secret-store` |
 | `pvc-source-snapshots.yaml` | ReadWriteMany `PersistentVolumeClaim` `research-platform-source-snapshots` (`10Gi`) mounted across API replicas at `/var/lib/cerebro/source_snapshots` |
 | `pvc-qdrant.yaml` | ReadWriteOnce `PersistentVolumeClaim` `research-platform-qdrant-data` (`10Gi`) for Qdrant semantic-memory storage |
-| `deployment-api.yaml` | Deployment `research-api`: 3 replicas, non-root user 1000, read-only root filesystem, `/tmp` as an `emptyDir`, JWT keys mounted read-only at `/secrets`, resource requests 512Mi/250m and limits 2Gi/1000m |
+| `deployment-api.yaml` | Deployment `research-api`: 3 replicas, `strategy.type: Recreate` (non-overlapping pod replacement), non-root user 1000, read-only root filesystem, `/tmp` as an `emptyDir`, JWT keys mounted read-only at `/secrets`, resource requests 512Mi/250m and limits 2Gi/1000m |
 | `deployment-languagetool.yaml` | Deployment `languagetool`: 1 replica, non-root user 783, read-only root filesystem with `/tmp` `emptyDir`, resource requests 768Mi/250m and limits 1536Mi/1 CPU, 60s liveness and readiness probes on `/v2/languages:8010`, pinned by immutable digest in `kustomization.yaml` |
 | `statefulset-qdrant.yaml` | StatefulSet `qdrant`: 1 replica, non-root user 1000, read-only root filesystem, port 6333, pinned by immutable digest in `kustomization.yaml` |
 | `service.yaml` | `ClusterIP` services `research-api-service` (port 80 to 8000) and `languagetool` (port 8010 to 8010) |
@@ -89,15 +89,81 @@ The image reference in `deployment-api.yaml` is `gcr.io/PROJECT_ID/research-plat
 
 Make targets `k8s-namespace`, `k8s-config`, `k8s-deploy` and `k8s-clean` apply or delete files that exist, and `k8s-status` and `k8s-logs` use the namespace `research-platform` and `deployment/research-api`. `kubectl kustomize k8s` builds; CI runs it.
 
+### Pre-rollout ExternalSecret provisioning and reconciliation
+
+Before applying `k8s/external-secrets.yaml` or deploying `research-api`, provision both replay HMAC secret paths in the cloud secret store backing `ClusterSecretStore/research-platform-secret-store`:
+
+| Secret key | Cloud `remoteRef.key` path | Initial / steady-state value |
+|---|---|---|
+| `TOOL_BOUNDARY_REPLAY_HMAC_KEY` | `research-platform/tool-boundary-replay-hmac-key` | Pinned `>= 32`-character key (set to exact current `SECRET_KEY` UTF-8 bytes before rotating `SECRET_KEY`), or empty string `""` to default to `SECRET_KEY` |
+| `TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS` | `research-platform/tool-boundary-replay-hmac-previous-keys` | JSON array of retained prior `>= 32`-character keys ordered newest-to-oldest, or `[]` / `""` when no prior generation is retained |
+
+If either remote path is missing, `ExternalSecret/research-platform-secrets` fails to reconcile. Both `deploy-staging` and `deploy-production` in `.github/workflows/cd.yml` apply the `ExternalSecret` manifests first and fail closed unless reconciliation succeeds before `deployment/research-api` is applied:
+
+```bash
+kubectl wait --for=condition=Ready externalsecret/research-platform-secrets -n <namespace> --timeout=2m
+kubectl get secret research-platform-secrets -n <namespace> \
+  -o jsonpath='{.data.TOOL_BOUNDARY_REPLAY_HMAC_KEY}{"\n"}{.data.TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS}{"\n"}'
+```
+
 ## Continuous deployment
 
-`.github/workflows/cd.yml` runs on tags matching `v*`, pushes to `develop` and manual dispatch (inputs `environment`, `skip_tests`). The `determine-environment` job maps a manual dispatch to its input, `develop` to `staging` and a `v*` tag to `production`.
+`.github/workflows/cd.yml` runs on tags matching `v*`, pushes to `develop` and manual dispatch (inputs `environment`, `skip_tests`, `confirm_drained_cutover`). The `determine-environment` job maps a manual dispatch to its input, `develop` to `staging` and a `v*` tag to `production`.
 
 1. `pre-deployment-checks` (skipped when `skip_tests` is `true`) installs the project, runs `pytest tests/test_api.py::TestHealthEndpoints` and runs `python scripts/verify_deployment_assets.py --allow-placeholder-digest k8s`, which renders `k8s/` and checks that Services, the Ingress, the HPA, volumes and Secrets reference rendered objects that every image is pinned by a well-formed `@sha256:<64 hex>` digest (the flag admits only the base's all-zero placeholder) and that no Ingress path or default backend reaches `/metrics` or a subpath.
 2. `build-image` builds the `production` target of the `Dockerfile` and pushes it to `gcr.io/<GCP_PROJECT_ID>/research-platform-api`, tagged with the Git tag (or the commit SHA outside a tag), and exports the pushed image digest. The deploy jobs fail unless that digest is `sha256:<64 hex>` (an empty digest would make `kustomize edit set image` drop it and deploy `:latest`), then re-run the validator without the flag on the edited overlay before applying it.
-3. `deploy-staging` authenticates to Google Cloud with `GCP_SA_KEY`, fetches GKE credentials, runs `kustomize edit set image` for `research-platform-api`, applies the result, waits for `deployment/research-api` to roll out, then requests `/health` and `/ready` through the ingress address.
-4. `deploy-production` runs only for a `refs/tags/v*` ref. It applies the same way, waits for the rollout, requests `/health` and `/ready` through the ingress address and creates a GitHub release.
-5. `rollback` runs when `deploy-production` fails and runs `kubectl rollout undo deployment/research-api`.
+3. `deploy-staging` authenticates to Google Cloud with `GCP_SA_KEY`, fetches GKE credentials, runs `kustomize edit set image` for `research-platform-api`, applies the `ExternalSecret` objects and gates `externalsecret/research-platform-secrets` (`Ready=True` and both replay HMAC keys present in `Secret/research-platform-secrets`), then applies the full manifests, waits for `deployment/research-api`, and requests `/health` and `/ready` through the ingress address.
+4. `deploy-production` runs only for a `refs/tags/v*` ref and enforces a **fail-closed operator cutover gate** before touching the cluster: it refuses to deploy unless triggered via `workflow_dispatch` with `confirm_drained_cutover=true`, `deployment/research-api` is already scaled to `0`, zero `app=research-api` pods exist, the rendered Deployment specifies `strategy.type: Recreate`, and all `ExternalSecret` resources reconcile (`Ready=True` with both replay HMAC keys present in `Secret/research-platform-secrets`). Only then does it apply the full manifests, wait for readiness, check `/health` and `/ready`, and create a GitHub release.
+5. `rollback` runs when `deploy-production` fails. It **never** executes automatic `kubectl rollout undo`: instead it removes `hpa/research-api-hpa`, scales `deployment/research-api` to `0`, waits until zero `app=research-api` pods remain, and opens an incident issue requiring manual drained rollback.
+
+### Non-overlapping upgrade and rollback procedure (`origin/main` ↔ N13)
+
+A rolling upgrade or automatic `kubectl rollout undo` is **not safe** across the `origin/main` ↔ N13 tool-boundary transition (or when retiring a replay HMAC key). There is no automated attempt drain/fence mechanism: an `origin/main` worker computes legacy derived idempotency keys without `replay_scope_tag` or raw-input tags, so if an `origin/main` worker and an N13 worker both serve the same attempt (during rolling overlap or after rolling back an unfenced attempt), the legacy worker misses N13's redacted derived key and can double-dispatch the redacted tool call.
+
+#### Initial `origin/main` → N13 production upgrade
+
+1. Provision `research-platform/tool-boundary-replay-hmac-key` and `research-platform/tool-boundary-replay-hmac-previous-keys` in the cloud secret store (see [Pre-rollout ExternalSecret provisioning and reconciliation](#pre-rollout-externalsecret-provisioning-and-reconciliation)).
+2. Stop autoscaling and halt legacy pods to prove non-overlap:
+
+   ```bash
+   kubectl delete hpa/research-api-hpa -n production --ignore-not-found
+   kubectl scale deployment/research-api -n production --replicas=0
+   kubectl wait --for=delete pod -l app=research-api -n production --timeout=5m
+   kubectl get pods -n production -l app=research-api
+   ```
+
+3. Verify in PostgreSQL that zero non-terminal runs, attempts, or pending tool invocations remain (or cancel/terminalize and fence affected attempts before proceeding):
+
+   ```sql
+   SELECT count(*) FROM agent_runs
+   WHERE status IN ('created', 'queued', 'running', 'cancelling');
+
+   SELECT count(*) FROM agent_task_attempts
+   WHERE status IN ('created', 'running', 'cancelling');
+
+   SELECT count(*) FROM agent_tool_invocations
+   WHERE status IN ('requested', 'running');
+   ```
+
+   Every count must be `0` before starting N13 workers.
+4. Dispatch `.github/workflows/cd.yml` via `workflow_dispatch` on the `v*` release tag with `environment=production` and `confirm_drained_cutover=true`. Automatic tag pushes fail closed at the cutover gate.
+
+#### Production rollback (N13 → `origin/main`)
+
+1. Confirm `deployment/research-api` is halted at `0` replicas, `hpa/research-api-hpa` is absent, and zero `app=research-api` pods exist (`kubectl get pods -n production -l app=research-api`).
+2. Verify in PostgreSQL that zero non-terminal attempts exist and that no non-terminal attempt holds N13-tagged invocations (`replay_scope_tag IS NOT NULL`); fence/terminalize any affected attempt before starting `origin/main` pods so a legacy worker cannot retry an attempt that already wrote under N13:
+
+   ```sql
+   SELECT a.attempt_id, a.status, count(i.tool_invocation_id) AS n13_invocations
+   FROM agent_task_attempts a
+   LEFT JOIN agent_tool_invocations i
+     ON i.attempt_id = a.attempt_id AND i.replay_scope_tag IS NOT NULL
+   WHERE a.status IN ('created', 'running', 'cancelling')
+   GROUP BY a.attempt_id, a.status;
+   ```
+
+   This query must return `0` rows (and pending `agent_tool_invocations` count must be `0`).
+3. Only after confirming zero live pods and zero unfenced attempts, manually restore the prior release manifest/image (keeping non-overlapping `strategy.type: Recreate` until pods are down) and restore replicas/HPA.
 
 No manifest in `k8s/` deploys a web image, so the workflow builds none. The verification steps do not request `/metrics`, which needs the metrics credential (see [monitoring](#monitoring)).
 

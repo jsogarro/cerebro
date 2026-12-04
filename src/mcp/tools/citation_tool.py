@@ -15,6 +15,7 @@ from src.core.tools.outbound import (
     CITATION_OUTBOUND_HOSTS,
     CROSSREF_HOST,
     checked_get,
+    checked_stream_get,
 )
 
 logger = get_logger()
@@ -125,6 +126,35 @@ def _build_crossref_record(
         "references_truncated": references_truncated,
         "is_preprint_of": _extract_preprint_relations(message),
     }
+
+
+async def _read_bounded_crossref_body(
+    response: httpx.Response,
+    *,
+    max_bytes: int,
+    collect: bool,
+) -> bytes | None:
+    """Stream ``response`` while enforcing ``max_bytes`` before reading further chunks."""
+    content_encoding = response.headers.get("content-encoding", "").strip().lower()
+    if content_encoding in {"", "identity"}:
+        content_length_raw = response.headers.get("content-length")
+        if content_length_raw is not None:
+            try:
+                content_length = int(content_length_raw.strip())
+            except ValueError:
+                content_length = -1
+            if content_length > max_bytes:
+                raise ValueError(f"Crossref response exceeded {max_bytes} byte limit")
+
+    total_bytes = 0
+    buf = bytearray() if collect else None
+    async for chunk in response.aiter_bytes():
+        total_bytes += len(chunk)
+        if total_bytes > max_bytes:
+            raise ValueError(f"Crossref response exceeded {max_bytes} byte limit")
+        if buf is not None:
+            buf.extend(chunk)
+    return bytes(buf) if buf is not None else None
 
 
 class CitationTool:
@@ -360,22 +390,25 @@ class CitationTool:
         raises so the tool boundary records the call as failed.
         """
         url = f"{self.crossref_base}/{encode_doi_path(doi)}"
-        response = await checked_get(
+        async with checked_stream_get(
             self.client,
             url,
             declared_hosts=(CROSSREF_HOST,),
             allowed_hosts=allowed_hosts,
-        )
-        raw_body = response.content
-        if len(raw_body) > MAX_CROSSREF_RESPONSE_BYTES:
-            raise ValueError(
-                f"Crossref response exceeded {MAX_CROSSREF_RESPONSE_BYTES} byte limit"
+        ) as response:
+            status_code = response.status_code
+            if status_code not in {200, 404}:
+                raise RuntimeError(f"Crossref returned HTTP {status_code}")
+            raw_body = await _read_bounded_crossref_body(
+                response,
+                max_bytes=MAX_CROSSREF_RESPONSE_BYTES,
+                collect=status_code == 200,
             )
-        if response.status_code == 404:
-            return {"resolved": False, "reason": "not_found", "record": None}
-        if response.status_code != 200:
-            raise RuntimeError(f"Crossref returned HTTP {response.status_code}")
-        data = response.json()
+            if status_code == 404:
+                return {"resolved": False, "reason": "not_found", "record": None}
+            if raw_body is not None and not hasattr(response, "_content"):
+                response._content = raw_body
+            data = response.json()
         if not isinstance(data, dict) or not isinstance(data.get("message"), dict):
             raise TypeError("Crossref response missing message object")
         return {
