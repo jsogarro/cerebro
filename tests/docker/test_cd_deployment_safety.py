@@ -4549,3 +4549,421 @@ def test_post_migration_recheck_allows_completed_target_migration_pod_when_peer_
     assert post_wait_peer_checks, (
         f"{job_name} must re-query cluster-wide peer resources AFTER migration wait and BEFORE API Deployment apply"
     )
+
+
+# ---------------------------------------------------------------------------
+# Wave A (N13 deployment remediation):
+# 1. GitHub Actions 21,000-char per-step `run` limit & checked-in script entrypoints
+# 2. SQLAlchemy asyncpg `?database=` / routing query key parity rejection
+# ---------------------------------------------------------------------------
+
+GITHUB_ACTIONS_MAX_STEP_RUN_CHARS = 21_000
+GATE_SCRIPT_PATH = REPO_ROOT / "scripts" / "cd_cutover_gate.py"
+DEPLOY_SCRIPT_PATH = REPO_ROOT / "scripts" / "cd_deploy.py"
+
+
+def test_cd_workflow_run_steps_stay_within_github_actions_21000_char_limit() -> None:
+    """Every GitHub Actions `run` block in cd.yml must stay within the documented 21,000-character per-step limit and delegate gate/deploy logic to checked-in scripts."""
+    cd = _load_cd()
+    oversized: list[tuple[str, str, int]] = []
+    for job_id, job in cd.get("jobs", {}).items():
+        for idx, step in enumerate(job.get("steps", [])):
+            run_block = step.get("run")
+            if isinstance(run_block, str) and len(run_block) > GITHUB_ACTIONS_MAX_STEP_RUN_CHARS:
+                oversized.append(
+                    (job_id, str(step.get("name", f"step[{idx}]")), len(run_block))
+                )
+    assert not oversized, (
+        f"GitHub Actions run steps exceed {GITHUB_ACTIONS_MAX_STEP_RUN_CHARS} chars: {oversized}"
+    )
+
+    assert GATE_SCRIPT_PATH.is_file(), (
+        "Shared cutover gate script scripts/cd_cutover_gate.py must be checked in"
+    )
+    assert DEPLOY_SCRIPT_PATH.is_file(), (
+        "Shared deployment script scripts/cd_deploy.py must be checked in"
+    )
+
+    for job_id, gate_sub, deploy_sub, expected_timeout, expect_applied_flag in (
+        (
+            "deploy-staging",
+            "Fail-closed staging cutover",
+            "Deploy to staging",
+            "5m",
+            False,
+        ),
+        (
+            "deploy-production",
+            "Fail-closed cutover gate",
+            "Deploy new version",
+            "10m",
+            True,
+        ),
+    ):
+        gate_run = _step_by_name(cd, job_id, gate_sub)["run"]
+        deploy_run = _step_by_name(cd, job_id, deploy_sub)["run"]
+        assert "scripts/cd_cutover_gate.py" in gate_run
+        assert "scripts/cd_deploy.py" in deploy_run
+        assert f"--rollout-timeout {expected_timeout}" in deploy_run
+        if expect_applied_flag:
+            assert "--emit-deployment-applied" in deploy_run
+        else:
+            assert "--emit-deployment-applied" not in deploy_run
+
+
+@pytest.mark.parametrize(
+    ("namespace", "rollout_timeout", "emit_applied"),
+    [
+        ("staging", "5m", False),
+        ("production", "10m", True),
+    ],
+)
+def test_checked_in_cd_script_entrypoints_work_directly_for_staging_and_production(
+    tmp_path: Path,
+    namespace: str,
+    rollout_timeout: str,
+    emit_applied: bool,
+) -> None:
+    """Checked-in scripts/cd_cutover_gate.py and scripts/cd_deploy.py must work when invoked directly as CLI entrypoints."""
+    assert GATE_SCRIPT_PATH.is_file()
+    assert DEPLOY_SCRIPT_PATH.is_file()
+
+    rendered = _render_k8s_manifest(tmp_path, namespace)
+    state = {
+        "namespaces": [namespace],
+        "deployments": [
+            _make_deployment(
+                namespace,
+                replicas=0,
+                extra_env=[{"name": "SKIP_MIGRATIONS", "value": "1"}],
+            )
+        ],
+        "pods": [],
+        "hpas": [],
+        "jobs": [],
+        "services": [],
+        "externalsecrets": _default_external_secrets_bundle(
+            namespace, refresh_time="2026-12-03T10:00:00Z"
+        ),
+        "secrets": _default_secrets_bundle(namespace),
+        "refresh_behavior": "advance",
+        "job_behavior": "complete",
+    }
+
+    base_env = {
+        "TARGET_NAMESPACE": namespace,
+        "RENDERED_MANIFEST": str(rendered),
+        "CONFIRM_DRAINED_CUTOVER": "true",
+        "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+        "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true"
+        if namespace == "staging"
+        else "false",
+        "REQUIRE_SECRET_DIGEST_PROOF": "0",
+    }
+
+    # 1. Direct gate entrypoint fails closed when confirm_drained_cutover != true.
+    gate_fail_dir = tmp_path / f"{namespace}-gate-fail"
+    bin_dir, _, _ = _write_stub_kubectl(gate_fail_dir, state)
+    proc_fail, _ = _run_bash_step(
+        "python3 scripts/cd_cutover_gate.py",
+        bin_dir,
+        gate_fail_dir,
+        {**base_env, "CONFIRM_DRAINED_CUTOVER": "false"},
+    )
+    assert proc_fail.returncode != 0
+    assert "confirm_drained_cutover" in (proc_fail.stdout + proc_fail.stderr).lower()
+
+    # 2. Direct gate entrypoint passes when fenced and confirmed.
+    gate_ok_dir = tmp_path / f"{namespace}-gate-ok"
+    bin_dir, _, _ = _write_stub_kubectl(gate_ok_dir, state)
+    proc_ok, _ = _run_bash_step(
+        "python3 scripts/cd_cutover_gate.py",
+        bin_dir,
+        gate_ok_dir,
+        base_env,
+    )
+    assert proc_ok.returncode == 0, (
+        f"Direct gate script failed for {namespace}:\nstdout={proc_ok.stdout}\nstderr={proc_ok.stderr}"
+    )
+
+    # 3. Direct deploy entrypoint enforces ordering, rollout timeout, and deployment_applied output flag.
+    deploy_dir = tmp_path / f"{namespace}-deploy-ok"
+    bin_dir, _, log_file = _write_stub_kubectl(deploy_dir, state)
+    deploy_cmd = f"python3 scripts/cd_deploy.py --rollout-timeout {rollout_timeout}"
+    if emit_applied:
+        deploy_cmd += " --emit-deployment-applied"
+    proc_dep, outputs = _run_bash_step(
+        deploy_cmd,
+        bin_dir,
+        deploy_dir,
+        base_env,
+    )
+    assert proc_dep.returncode == 0, (
+        f"Direct deploy script failed for {namespace}:\nstdout={proc_dep.stdout}\nstderr={proc_dep.stderr}"
+    )
+    if emit_applied:
+        assert outputs.get("deployment_applied") == "true"
+    else:
+        assert "deployment_applied" not in outputs
+
+    calls = _read_calls(log_file)
+    rollout_calls = [c for c in calls if c["cmd"] == "rollout"]
+    assert len(rollout_calls) == 1
+    assert f"--timeout={rollout_timeout}" in rollout_calls[0]["argv"]
+
+
+def test_sqlalchemy_asyncpg_driver_targets_query_database_override() -> None:
+    """Prove via real SQLAlchemy PGDialect_asyncpg that /research vs /research?database=archive targets different databases."""
+    from sqlalchemy.dialects.postgresql import asyncpg as sa_asyncpg
+    from sqlalchemy.engine import make_url
+
+    runtime_raw = "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research"
+    migration_raw = "postgresql://cerebro_migrator:p2@prod-db:5432/research?database=archive"
+    # Match alembic/env.py normalization of postgresql:// -> postgresql+asyncpg://.
+    migration_effective = migration_raw.replace("postgresql://", "postgresql+asyncpg://", 1)
+
+    dialect = sa_asyncpg.PGDialect_asyncpg()
+    _, runtime_params = dialect.create_connect_args(make_url(runtime_raw))
+    _, migration_params = dialect.create_connect_args(make_url(migration_effective))
+    assert runtime_params["database"] == "research"
+    assert migration_params["database"] == "archive"
+    assert runtime_params["database"] != migration_params["database"]
+
+
+@pytest.mark.parametrize(
+    "target_spec",
+    [
+        ("deploy-staging", "Deploy to staging", "Fail-closed staging cutover", "staging"),
+        ("deploy-production", "Deploy new version", "Fail-closed cutover gate", "production"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("case_name", "app_db", "mig_db"),
+    [
+        (
+            "migration_query_database_override",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/research?database=archive",
+        ),
+        (
+            "migration_asyncpg_query_database_override",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql+asyncpg://cerebro_migrator:p2@prod-db:5432/research?database=archive",
+        ),
+        (
+            "runtime_query_database_override",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research?database=archive",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/research",
+        ),
+        (
+            "migration_query_database_same_name_ambiguous_across_drivers",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/research?database=research",
+        ),
+        (
+            "migration_query_database_uppercase_key",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/research?DATABASE=archive",
+        ),
+        (
+            "migration_query_dsn_override",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/research?dsn=postgresql://u:p@other-db:5432/archive",
+        ),
+        (
+            "migration_query_service_override",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/research?service=archive_pg",
+        ),
+        (
+            "migration_query_servicefile_override",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/research?servicefile=/etc/pg_service.conf",
+        ),
+        (
+            "migration_query_port_override_with_netloc",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/research?port=6432",
+        ),
+        (
+            "migration_query_host_override_with_netloc",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/research?host=prod-db",
+        ),
+        (
+            "migration_query_server_settings_override",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/research?server_settings=search_path=archive",
+        ),
+        (
+            "migration_query_target_session_attrs",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/research?target_session_attrs=read-only",
+        ),
+        (
+            "migration_duplicate_dbname_query_param",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/?dbname=research&dbname=archive",
+        ),
+        (
+            "migration_duplicate_dbname_query_param_last_matches",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/?dbname=archive&dbname=research",
+        ),
+        (
+            "migration_url_fragment_rejected",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/research#archive",
+        ),
+    ],
+)
+def test_migrator_parity_gate_rejects_asyncpg_database_override_and_routing_query_keys(
+    tmp_path: Path,
+    target_spec: tuple[str, str, str, str],
+    case_name: str,
+    app_db: str,
+    mig_db: str,
+) -> None:
+    """Parity gate must reject ?database= overrides and unsafe driver routing query keys before Job/research-db-migrate applies."""
+    job_name, deploy_sub, gate_sub, namespace = target_spec
+    cd = _load_cd()
+    deploy_step = _step_by_name(cd, job_name, deploy_sub)
+    gate_step = _step_by_name(cd, job_name, gate_sub)
+    rendered = _render_k8s_manifest(tmp_path, namespace)
+
+    state = {
+        "namespaces": [namespace],
+        "deployments": [
+            _make_deployment(
+                namespace,
+                replicas=0,
+                extra_env=[{"name": "SKIP_MIGRATIONS", "value": "1"}],
+            )
+        ],
+        "pods": [],
+        "hpas": [],
+        "jobs": [],
+        "services": [],
+        "externalsecrets": _default_external_secrets_bundle(
+            namespace, refresh_time="2026-12-03T10:00:00Z"
+        ),
+        "secrets": _default_secrets_bundle(
+            namespace,
+            db_url=app_db,
+            migrator_db_url=mig_db,
+        ),
+        "refresh_behavior": "advance",
+        "job_behavior": "complete",
+    }
+    step_env = {
+        "TARGET_NAMESPACE": namespace,
+        "RENDERED_MANIFEST": str(rendered),
+        "CONFIRM_DRAINED_CUTOVER": "true",
+        "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+        "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true"
+        if namespace == "staging"
+        else "false",
+    }
+
+    # 1. Deploy step MUST fail closed before migration Job or API Deployment applies.
+    deploy_dir = tmp_path / f"{namespace}-{case_name}-deploy"
+    bin_dir, _, log_file = _write_stub_kubectl(deploy_dir, state)
+    proc, outputs = _run_bash_step(deploy_step["run"], bin_dir, deploy_dir, step_env)
+    assert proc.returncode != 0, (
+        f"{job_name} deploy step MUST fail closed on {case_name}!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    combined = (proc.stdout + proc.stderr).lower()
+    assert "migration_database_url" in combined or "database_url" in combined, (
+        f"Expected DATABASE_URL/MIGRATION_DATABASE_URL error for {case_name}; got:\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    assert outputs.get("deployment_applied") != "true"
+    calls = _read_calls(log_file)
+    assert not [
+        c for c in calls if c["cmd"] == "apply" and "Job" in c.get("kinds", [])
+    ], f"{job_name} must NOT apply Job/research-db-migrate on {case_name}"
+    assert not [
+        c for c in calls if c["cmd"] == "apply" and "Deployment" in c.get("kinds", [])
+    ], f"{job_name} must NOT apply Deployment/research-api on {case_name}"
+
+    # 2. Pre-deploy gate step MUST also fail closed when target secrets are already present with an unsafe URL.
+    gate_dir = tmp_path / f"{namespace}-{case_name}-gate"
+    bin_dir_g, _, _ = _write_stub_kubectl(gate_dir, state)
+    proc_gate, _ = _run_bash_step(
+        gate_step["run"],
+        bin_dir_g,
+        gate_dir,
+        {**step_env, "REQUIRE_SECRET_DIGEST_PROOF": "0"},
+    )
+    assert proc_gate.returncode != 0, (
+        f"{job_name} pre-deploy gate MUST also fail closed on {case_name} when secrets exist!\n"
+        f"stdout={proc_gate.stdout}\nstderr={proc_gate.stderr}"
+    )
+
+
+def test_parse_pg_target_unit_accepts_clean_urls_and_rejects_routing_overrides() -> None:
+    """Direct unit checks on scripts/cd_cutover_gate.parse_pg_target edge cases."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("cd_cutover_gate_unit", GATE_SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["cd_cutover_gate_unit"] = mod
+    try:
+        spec.loader.exec_module(mod)
+        cluster = mod.ClusterIndex(
+            known_namespaces=frozenset({"production"}),
+            services_by_key={},
+            services_by_ip={},
+        )
+
+        # Valid canonical forms.
+        ok_netloc = mod.parse_pg_target(
+            "postgresql+asyncpg://u:p@10.0.0.5:5432/research?sslmode=require",
+            "production",
+            cluster,
+        )
+        assert ok_netloc is not None and ok_netloc["dbname"] == "research"
+
+        ok_cloudsql = mod.parse_pg_target(
+            "postgresql+asyncpg://u:p@/research?host=/cloudsql/proj:us-central1:inst",
+            "production",
+            cluster,
+        )
+        assert ok_cloudsql is not None and ok_cloudsql["dbname"] == "research"
+
+        ok_query_host_port = mod.parse_pg_target(
+            "postgresql://u:p@/research?host=10.0.0.5&port=5432",
+            "production",
+            cluster,
+        )
+        assert ok_query_host_port is not None
+        assert ok_query_host_port["primary"] == ok_netloc["primary"]
+
+        # Disallowed routing/override/malformed forms must all return None.
+        rejected_urls = [
+            "postgresql+asyncpg://u:p@10.0.0.5:5432/research?database=archive",
+            "postgresql://u:p@10.0.0.5:5432/research?database=research",
+            "postgresql://u:p@10.0.0.5:5432/research?dsn=postgresql://u:p@10.0.0.9:5432/archive",
+            "postgresql://u:p@10.0.0.5:5432/research?service=archive",
+            "postgresql://u:p@10.0.0.5:5432/research?servicefile=/etc/pg_service.conf",
+            "postgresql://u:p@10.0.0.5:5432/research?target_session_attrs=read-only",
+            "postgresql://u:p@10.0.0.5:5432/research?server_settings=search_path=other",
+            "postgresql://u:p@10.0.0.5:5432/research?load_balance_hosts=random",
+            "postgresql://u:p@10.0.0.5:5432/research?port=6432",
+            "postgresql://u:p@10.0.0.5:5432/research?host=10.0.0.5",
+            "postgresql://u:p@10.0.0.5:5432/research?hostaddr=10.0.0.5",
+            "postgresql://u:p@/research?host=10.0.0.5&port=abc",
+            "postgresql://u:p@/research?host=10.0.0.5&port=5432,6432",
+            "postgresql://u:p@10.0.0.5:5432/?dbname=",
+            "postgresql://u:p@10.0.0.5:5432/?dbname=archive&dbname=research",
+            "postgresql://u:p@10.0.0.5:5432/research?currentSchema=app&currentschema=other",
+            "postgresql://u:p@10.0.0.5:5432/research#archive",
+        ]
+        for bad_url in rejected_urls:
+            assert mod.parse_pg_target(bad_url, "production", cluster) is None, (
+                f"parse_pg_target must reject {bad_url!r}"
+            )
+    finally:
+        sys.modules.pop("cd_cutover_gate_unit", None)

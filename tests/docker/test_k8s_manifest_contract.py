@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -415,9 +416,21 @@ def _cd_workflow() -> dict:
     )
 
 
+def _expand_step_run(run_text: str) -> str:
+    """Expand checked-in scripts/cd_*.py invoked by a workflow step run block."""
+    parts = [run_text]
+    for match in re.finditer(r"scripts/(cd_[a-z0-9_]+\.py)", run_text):
+        script_path = REPO_ROOT / "scripts" / match.group(1)
+        assert script_path.is_file(), f"Referenced CD script missing: {script_path}"
+        parts.append(script_path.read_text(encoding="utf-8"))
+    return "\n".join(parts)
+
+
 def _job_run_scripts(cd: dict, job_name: str) -> str:
     return "\n".join(
-        step.get("run", "") for step in cd["jobs"][job_name]["steps"] if "run" in step
+        _expand_step_run(step.get("run", ""))
+        for step in cd["jobs"][job_name]["steps"]
+        if "run" in step
     )
 
 
@@ -462,13 +475,16 @@ def test_external_secret_remote_ref_paths_documented_and_gated_before_rollout() 
             for step in cd["jobs"][job_name]["steps"]
             if step.get("name") == deploy_step_prefix
         )
-        script = deploy_step["run"]
+        assert "scripts/cd_deploy.py" in deploy_step["run"], (
+            f"{job_name} deploy step must invoke checked-in scripts/cd_deploy.py"
+        )
+        script = _expand_step_run(deploy_step["run"])
         ns_apply_idx = script.find('d.get("kind") == "Namespace"')
         es_apply_idx = script.find('d.get("kind") == "ExternalSecret"')
         refresh_idx = script.find("force-sync=")
         key_check_idx = script.find("TOOL_BOUNDARY_REPLAY_HMAC_KEY")
         prev_check_idx = script.find("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS")
-        rollout_idx = script.find("kubectl rollout status deployment/research-api")
+        rollout_idx = script.find('"deployment/research-api"')
         assert ns_apply_idx != -1 and es_apply_idx != -1, (
             f"{job_name} must apply Namespace before ExternalSecret"
         )
@@ -484,11 +500,26 @@ def test_external_secret_remote_ref_paths_documented_and_gated_before_rollout() 
         assert key_check_idx < rollout_idx
         assert prev_check_idx < rollout_idx
         # ExternalSecret fresh sync must happen BEFORE applying the full workload manifest.
-        apply_all_idx = script.rfind("kubectl apply -f")
-        assert apply_all_idx != -1
-        assert refresh_idx < apply_all_idx, (
-            f"{job_name} must reconcile ExternalSecret before applying Deployment"
-        )
+        run_deploy_idx = script.find("def run_deploy(")
+        assert run_deploy_idx != -1
+        run_deploy_body = script[run_deploy_idx:]
+        ns_call_idx = run_deploy_body.find("_apply_namespace(")
+        es_call_idx = run_deploy_body.find("_apply_and_force_sync_external_secrets(")
+        wait_es_idx = run_deploy_body.find("_wait_for_fresh_external_secret_sync(")
+        pre_mig_idx = run_deploy_body.find('recheck_phase="pre-migration"')
+        mig_job_idx = run_deploy_body.find("_run_migration_job(")
+        post_mig_idx = run_deploy_body.find('recheck_phase="post-migration"')
+        apply_all_idx = run_deploy_body.find("_apply_remaining_manifests_and_wait_rollout(")
+        assert (
+            -1
+            < ns_call_idx
+            < es_call_idx
+            < wait_es_idx
+            < pre_mig_idx
+            < mig_job_idx
+            < post_mig_idx
+            < apply_all_idx
+        ), f"{job_name} deploy pipeline ordering violated in scripts/cd_deploy.py"
 
 
 def test_production_deployment_and_rollback_require_non_overlapping_drained_cutover() -> (
@@ -523,9 +554,9 @@ def test_production_deployment_and_rollback_require_non_overlapping_drained_cuto
     pods_check_idx = prod_script.find(
         '"pods", "-n", target_ns, "-l", "app=research-api"'
     )
-    recheck_idx = prod_script.rfind('"pods", "-n", target_ns, "-l", "app=research-api"')
+    recheck_idx = prod_script.find('recheck_phase="post-migration"')
     recreate_check_idx = prod_script.find("Recreate")
-    apply_all_idx = prod_script.rfind("kubectl apply -f")
+    apply_all_idx = prod_script.rfind("_apply_remaining_manifests_and_wait_rollout(")
     assert gate_idx != -1 and pods_check_idx != -1 and recreate_check_idx != -1
     assert gate_idx < apply_all_idx
     assert pods_check_idx < recheck_idx < apply_all_idx
@@ -537,6 +568,7 @@ def test_production_deployment_and_rollback_require_non_overlapping_drained_cuto
     assert "deployment_applied == 'true'" in str(rollback_job["if"])
     assert "health_verified != 'true'" in str(rollback_job["if"])
     assert "deployment_applied=true" in prod_script
+    assert "--emit-deployment-applied" in prod_script
     rollback_script = _job_run_scripts(cd, "rollback")
     assert "rollout undo" not in rollback_script
     assert (
