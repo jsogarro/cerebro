@@ -105,7 +105,8 @@ def _make_external_secret(
     ready_reason: str = "SecretSynced",
     refresh_time: str = "2026-12-03T10:00:00Z",
     generation: int = 1,
-    observed_generation: int = 1,
+    synced_resource_version: str | None = None,
+    sync_marker: str = "prior-sync-token",
     annotations: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     if name == "research-platform-secrets":
@@ -169,17 +170,34 @@ def _make_external_secret(
     if annotations:
         meta["annotations"] = dict(annotations)
 
+    srv = (
+        synced_resource_version
+        if synced_resource_version is not None
+        else f"{generation}-priorhash"
+    )
     return {
         "apiVersion": "external-secrets.io/v1beta1",
         "kind": "ExternalSecret",
         "metadata": meta,
         "spec": {
             "secretStoreRef": {"kind": store_kind, "name": store_name},
-            "target": {"name": name},
+            "target": {
+                "name": name,
+                "creationPolicy": "Owner",
+                "template": {
+                    "engineVersion": "v2",
+                    "mergePolicy": "Replace",
+                    "metadata": {
+                        "annotations": {
+                            "cerebro.research-platform.io/sync-token": sync_marker,
+                        }
+                    },
+                },
+            },
             "data": data_items,
         },
         "status": {
-            "observedGeneration": observed_generation,
+            "syncedResourceVersion": srv,
             "refreshTime": refresh_time,
             "conditions": [
                 {
@@ -200,11 +218,17 @@ def _make_deployment(
     status_replicas: int = 0,
     extra_env: list[dict[str, Any]] | None = None,
     strategy_type: str = "Recreate",
+    generation: int = 1,
+    observed_generation: int = 1,
+    template_annotations: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    template_meta: dict[str, Any] = {"labels": {"app": "research-api"}}
+    if template_annotations:
+        template_meta["annotations"] = dict(template_annotations)
     spec: dict[str, Any] = {
         "strategy": {"type": strategy_type},
         "template": {
-            "metadata": {"labels": {"app": "research-api"}},
+            "metadata": template_meta,
             "spec": {
                 "containers": [
                     {
@@ -220,9 +244,14 @@ def _make_deployment(
     return {
         "apiVersion": "apps/v1",
         "kind": "Deployment",
-        "metadata": {"name": "research-api", "namespace": namespace},
+        "metadata": {
+            "name": "research-api",
+            "namespace": namespace,
+            "generation": generation,
+        },
         "spec": spec,
         "status": {
+            "observedGeneration": observed_generation,
             "replicas": status_replicas,
             "readyReplicas": status_replicas,
             "availableReplicas": status_replicas,
@@ -251,23 +280,84 @@ def _make_hpa(
     }
 
 
-def _make_pod(namespace: str, name: str = "research-api-abc") -> dict[str, Any]:
-    return {
+def _make_pod(
+    namespace: str,
+    name: str = "research-api-abc",
+    *,
+    annotations: dict[str, str] | None = None,
+    creation_timestamp: str = "2026-12-03T10:05:00Z",
+    labels: dict[str, str] | None = None,
+    phase: str | None = None,
+    containers: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "name": name,
+        "namespace": namespace,
+        "labels": dict(labels) if labels is not None else {"app": "research-api"},
+        "creationTimestamp": creation_timestamp,
+    }
+    if annotations:
+        meta["annotations"] = dict(annotations)
+    pod: dict[str, Any] = {
         "apiVersion": "v1",
         "kind": "Pod",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-            "labels": {"app": "research-api"},
-        },
+        "metadata": meta,
+    }
+    if containers is not None:
+        pod["spec"] = {"containers": containers}
+    if phase is not None:
+        pod["status"] = {"phase": phase}
+    return pod
+
+
+def _make_service(
+    namespace: str,
+    name: str,
+    *,
+    selector: dict[str, str] | None = None,
+    port: int = 5432,
+    target_port: int | None = None,
+    cluster_ip: str = "10.96.0.10",
+    service_type: str = "ClusterIP",
+    external_name: str | None = None,
+) -> dict[str, Any]:
+    spec: dict[str, Any] = {"type": service_type}
+    if service_type == "ExternalName":
+        if external_name is not None:
+            spec["externalName"] = external_name
+    else:
+        if selector is not None:
+            spec["selector"] = dict(selector)
+        spec["clusterIP"] = cluster_ip
+        spec["clusterIPs"] = [cluster_ip] if cluster_ip and cluster_ip != "None" else []
+        spec["ports"] = [{"port": port, "targetPort": target_port or port}]
+    return {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {"name": name, "namespace": namespace},
+        "spec": spec,
     }
 
 
-def _make_secret(namespace: str, name: str, data: dict[str, str]) -> dict[str, Any]:
+def _make_secret(
+    namespace: str,
+    name: str,
+    data: dict[str, str],
+    *,
+    resource_version: str = "100",
+    annotations: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "name": name,
+        "namespace": namespace,
+        "resourceVersion": resource_version,
+    }
+    if annotations:
+        meta["annotations"] = dict(annotations)
     return {
         "apiVersion": "v1",
         "kind": "Secret",
-        "metadata": {"name": name, "namespace": namespace},
+        "metadata": meta,
         "data": {k: _b64(v) for k, v in data.items()},
     }
 
@@ -282,6 +372,8 @@ def _default_secrets_bundle(
     hmac_key: str = "h" * 32,
     prev_keys: str = "[]",
     omit_keys: set[str] | None = None,
+    resource_version: str = "100",
+    sync_marker: str = "prior-sync-token",
 ) -> list[dict[str, Any]]:
     app_data = {
         "DATABASE_URL": db_url,
@@ -298,18 +390,39 @@ def _default_secrets_bundle(
     for key in omit_keys or set():
         app_data.pop(key, None)
         mig_data.pop(key, None)
+    ann = (
+        {"cerebro.research-platform.io/sync-token": sync_marker}
+        if sync_marker
+        else None
+    )
     return [
-        _make_secret(namespace, "research-platform-secrets", app_data),
-        _make_secret(namespace, "research-platform-migration-secrets", mig_data),
+        _make_secret(
+            namespace,
+            "research-platform-secrets",
+            app_data,
+            resource_version=resource_version,
+            annotations=ann,
+        ),
+        _make_secret(
+            namespace,
+            "research-platform-migration-secrets",
+            mig_data,
+            resource_version=resource_version,
+            annotations=ann,
+        ),
         _make_secret(
             namespace,
             "research-platform-jwt-keys",
             {"jwt_private.pem": "PRIVATE", "jwt_public.pem": "PUBLIC"},
+            resource_version=resource_version,
+            annotations=ann,
         ),
         _make_secret(
             namespace,
             "research-platform-metrics-token",
             {"token": "metrics-token-value"},
+            resource_version=resource_version,
+            annotations=ann,
         ),
     ]
 
@@ -403,6 +516,9 @@ def _write_stub_kubectl(
                 "ingress": "ingresses",
                 "ingresses": "ingresses",
                 "ing": "ingresses",
+                "service": "services",
+                "services": "services",
+                "svc": "services",
             }}
             return mapping.get(raw.lower(), raw.lower())
 
@@ -470,7 +586,21 @@ def _write_stub_kubectl(
                 raw_text = sys.stdin.read() if file_arg == "-" else Path(file_arg).read_text(encoding="utf-8")
                 docs = [d for d in yaml.safe_load_all(raw_text) if d]
                 kinds = [d.get("kind") for d in docs]
-                record({{**log_entry, "file": file_arg, "kinds": kinds}})
+                applied_template_annotations = {{
+                    f"{{d.get('kind')}}/{{(d.get('metadata') or {{}}).get('name')}}": (
+                        ((d.get("spec") or {{}}).get("template") or {{}})
+                        .get("metadata", {{}})
+                        .get("annotations", {{}})
+                    )
+                    for d in docs
+                    if d.get("kind") in ("Deployment", "Job")
+                }}
+                record({{
+                    **log_entry,
+                    "file": file_arg,
+                    "kinds": kinds,
+                    "template_annotations": applied_template_annotations,
+                }})
                 for doc in docs:
                     kind = doc.get("kind")
                     if kind == "Namespace":
@@ -498,7 +628,8 @@ def _write_stub_kubectl(
                         merged["metadata"]["namespace"] = es_ns
                         if prev:
                             prev_gen = prev["metadata"].get("generation", 1)
-                            bump = st.get("bump_generation_on_apply", False)
+                            spec_changed = prev.get("spec") != doc.get("spec")
+                            bump = st.get("bump_generation_on_apply", False) or spec_changed
                             merged["metadata"]["generation"] = (
                                 prev_gen + 1 if bump else prev_gen
                             )
@@ -508,7 +639,7 @@ def _write_stub_kubectl(
                         else:
                             merged["metadata"]["generation"] = 1
                             merged["status"] = {{
-                                "observedGeneration": 1,
+                                "syncedResourceVersion": "",
                                 "refreshTime": "",
                                 "conditions": [],
                             }}
@@ -527,6 +658,28 @@ def _write_stub_kubectl(
                         job_behavior = st.get("job_behavior", "complete")
                         if job_behavior == "complete":
                             job_obj["status"] = {{"succeeded": 1, "active": 0, "failed": 0}}
+                            if st.get("create_completed_migration_pod", False):
+                                st.setdefault("pods", []).append(
+                                    {{
+                                        "apiVersion": "v1",
+                                        "kind": "Pod",
+                                        "metadata": {{
+                                            "name": f"{{job_name}}-done-pod",
+                                            "namespace": job_ns,
+                                            "labels": {{
+                                                "app": "research-db-migrate",
+                                                "job-name": job_name,
+                                            }},
+                                            "creationTimestamp": "2026-12-03T12:01:00Z",
+                                        }},
+                                        "status": {{
+                                            "phase": "Succeeded",
+                                            "containerStatuses": [
+                                                {{"state": {{"terminated": {{"exitCode": 0}}}}}}
+                                            ],
+                                        }},
+                                    }}
+                                )
                         elif job_behavior == "fail":
                             job_obj["status"] = {{"succeeded": 0, "active": 0, "failed": 1}}
                         elif job_behavior == "active":
@@ -547,56 +700,80 @@ def _write_stub_kubectl(
                     if es["metadata"]["name"] == name and es["metadata"].get("namespace") == ns:
                         es["metadata"].setdefault("annotations", {{}})[k] = v
                         behavior = st.get("refresh_behavior", "advance")
+                        gen = es["metadata"].get("generation", 1)
+                        tpl_ann = (
+                            ((es.get("spec") or {{}}).get("target") or {{}})
+                            .get("template", {{}})
+                            .get("metadata", {{}})
+                            .get("annotations", {{}})
+                        )
+                        sync_tok = tpl_ann.get("cerebro.research-platform.io/sync-token", v)
+                        def _update_target_secret(update_ann=True, bump_rv=True):
+                            for sec in st.get("secrets", []):
+                                if sec["metadata"]["name"] == name and sec["metadata"].get("namespace") == ns:
+                                    if update_ann:
+                                        sec["metadata"].setdefault("annotations", {{}})[
+                                            "cerebro.research-platform.io/sync-token"
+                                        ] = sync_tok
+                                    if bump_rv:
+                                        cur_rv = str(sec["metadata"].get("resourceVersion", "100"))
+                                        sec["metadata"]["resourceVersion"] = (
+                                            str(int(cur_rv) + 1) if cur_rv.isdigit() else cur_rv + "-new"
+                                        )
                         if behavior == "advance":
-                            gen = es["metadata"].get("generation", 1)
-                            es.setdefault("status", {{}})["refreshTime"] = st.get(
-                                "refreshed_time", "2026-12-03T12:00:00Z"
-                            )
-                            es["status"]["observedGeneration"] = gen
-                            es["status"]["conditions"] = [
-                                {{
-                                    "type": "Ready",
-                                    "status": "True",
-                                    "reason": "SecretSynced",
-                                    "observedGeneration": gen,
-                                }}
-                            ]
-                        elif behavior == "stale_generation":
-                            gen = es["metadata"].get("generation", 1)
-                            es.setdefault("status", {{}})["refreshTime"] = st.get(
-                                "refreshed_time", "2026-12-03T12:00:00Z"
-                            )
-                            es["status"]["observedGeneration"] = max(1, gen - 1)
-                            es["status"]["conditions"] = [
-                                {{
-                                    "type": "Ready",
-                                    "status": "True",
-                                    "reason": "SecretSynced",
-                                    "observedGeneration": max(1, gen - 1),
-                                }}
-                            ]
-                        elif behavior == "missing_observed_generation":
                             es.setdefault("status", {{}})["refreshTime"] = st.get(
                                 "refreshed_time", "2026-12-03T12:00:00Z"
                             )
                             es["status"].pop("observedGeneration", None)
-                            es["status"]["conditions"] = [
-                                {{"type": "Ready", "status": "True", "reason": "SecretSynced"}}
-                            ]
-                        elif behavior == "stale_condition_generation":
-                            gen = es["metadata"].get("generation", 1)
-                            es.setdefault("status", {{}})["refreshTime"] = st.get(
-                                "refreshed_time", "2026-12-03T12:00:00Z"
-                            )
-                            es["status"]["observedGeneration"] = gen
+                            es["status"]["syncedResourceVersion"] = f"{{gen}}-synced-{{v[-8:]}}"
                             es["status"]["conditions"] = [
                                 {{
                                     "type": "Ready",
                                     "status": "True",
                                     "reason": "SecretSynced",
-                                    "observedGeneration": max(1, gen - 1),
                                 }}
                             ]
+                            _update_target_secret(update_ann=True, bump_rv=True)
+                        elif behavior == "stale_synced_resource_version":
+                            es.setdefault("status", {{}})["refreshTime"] = st.get(
+                                "refreshed_time", "2026-12-03T12:00:00Z"
+                            )
+                            es["status"].pop("observedGeneration", None)
+                            es["status"]["syncedResourceVersion"] = f"{{max(1, gen - 1)}}-stalehash"
+                            es["status"]["conditions"] = [
+                                {{"type": "Ready", "status": "True", "reason": "SecretSynced"}}
+                            ]
+                            _update_target_secret(update_ann=True, bump_rv=True)
+                        elif behavior == "missing_synced_resource_version":
+                            es.setdefault("status", {{}})["refreshTime"] = st.get(
+                                "refreshed_time", "2026-12-03T12:00:00Z"
+                            )
+                            es["status"].pop("observedGeneration", None)
+                            es["status"].pop("syncedResourceVersion", None)
+                            es["status"]["conditions"] = [
+                                {{"type": "Ready", "status": "True", "reason": "SecretSynced"}}
+                            ]
+                            _update_target_secret(update_ann=True, bump_rv=True)
+                        elif behavior == "stale_target_secret_annotation":
+                            es.setdefault("status", {{}})["refreshTime"] = st.get(
+                                "refreshed_time", "2026-12-03T12:00:00Z"
+                            )
+                            es["status"].pop("observedGeneration", None)
+                            es["status"]["syncedResourceVersion"] = f"{{gen}}-synced-{{v[-8:]}}"
+                            es["status"]["conditions"] = [
+                                {{"type": "Ready", "status": "True", "reason": "SecretSynced"}}
+                            ]
+                            _update_target_secret(update_ann=False, bump_rv=True)
+                        elif behavior == "stale_target_secret_rv":
+                            es.setdefault("status", {{}})["refreshTime"] = st.get(
+                                "refreshed_time", "2026-12-03T12:00:00Z"
+                            )
+                            es["status"].pop("observedGeneration", None)
+                            es["status"]["syncedResourceVersion"] = f"{{gen}}-synced-{{v[-8:]}}"
+                            es["status"]["conditions"] = [
+                                {{"type": "Ready", "status": "True", "reason": "SecretSynced"}}
+                            ]
+                            _update_target_secret(update_ann=True, bump_rv=False)
                         elif behavior == "stale":
                             # Keep Ready=True with old refreshTime unchanged.
                             pass
@@ -731,6 +908,18 @@ def _write_stub_kubectl(
                     if st.get("job_behavior", "complete") != "complete":
                         sys.stderr.write("error: timed out waiting for the condition on jobs/research-db-migrate\\n")
                         sys.exit(1)
+                    post_mig = st.get("inject_after_migration_wait")
+                    if post_mig:
+                        if post_mig.get("pods"):
+                            st.setdefault("pods", []).extend(post_mig["pods"])
+                        if post_mig.get("hpas"):
+                            st.setdefault("hpas", []).extend(post_mig["hpas"])
+                        if post_mig.get("deployments"):
+                            st["deployments"] = post_mig["deployments"]
+                        if post_mig.get("secrets"):
+                            st["secrets"] = post_mig["secrets"]
+                        st["inject_after_migration_wait"] = None
+                        save_state(st)
                 sys.exit(0)
 
             if cmd == "rollout":
@@ -1239,15 +1428,62 @@ def test_staging_cutover_gate_fails_closed_without_confirmations_or_isolation_pr
     )
     assert proc.returncode == 0, proc.stderr
 
-    # 7. Production is PROVEN isolated (distinct secretStore/remoteRef AND distinct DB & Redis URLs) -> PASSES!
+    # 7. Production is PROVEN isolated (distinct secretStore/remoteRef, verified K8s Services,
+    #    distinct DB & Redis identities, AND running pod matches current Secret generation) -> PASSES!
+    prod_pod_gen_ann = {
+        "cerebro.research-platform.io/secrets-resource-version": "100",
+        "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
+    }
     proven_isolated_state = {
         "namespaces": ["staging", "production"],
         "deployments": [
             _make_deployment("staging", replicas=0),
-            _make_deployment("production", replicas=3, status_replicas=3),
+            _make_deployment(
+                "production",
+                replicas=3,
+                status_replicas=3,
+                template_annotations=prod_pod_gen_ann,
+            ),
         ],
-        "pods": [_make_pod("production", "research-api-prod-1")],
+        "pods": [
+            _make_pod(
+                "production",
+                "research-api-prod-1",
+                annotations=prod_pod_gen_ann,
+                creation_timestamp="2026-12-03T10:05:00Z",
+            )
+        ],
         "hpas": [_make_hpa("production")],
+        "services": [
+            _make_service(
+                "staging",
+                "staging-db",
+                selector={"app": "staging-postgres"},
+                port=5432,
+                cluster_ip="10.96.1.10",
+            ),
+            _make_service(
+                "staging",
+                "staging-redis",
+                selector={"app": "staging-redis"},
+                port=6379,
+                cluster_ip="10.96.1.11",
+            ),
+            _make_service(
+                "production",
+                "prod-db",
+                selector={"app": "prod-postgres"},
+                port=5432,
+                cluster_ip="10.96.2.10",
+            ),
+            _make_service(
+                "production",
+                "prod-redis",
+                selector={"app": "prod-redis"},
+                port=6379,
+                cluster_ip="10.96.2.11",
+            ),
+        ],
         "externalsecrets": (
             _default_external_secrets_bundle("staging")
             + _default_external_secrets_bundle(
@@ -3125,8 +3361,113 @@ def test_legacy_workflow_credential_and_inflight_run_fence_blocks_old_tag_rerun(
 
 
 # ---------------------------------------------------------------------------
-# Astra MEDIUM: Stale or missing ExternalSecret observedGeneration check
+# Wave 3 (Astra at bf159a2d): Five cutover correctness findings
 # ---------------------------------------------------------------------------
+# Finding 1: ESO v1beta1 schema-valid sync (NO observedGeneration) + target Secret proof
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("job_name", "step_match", "namespace"),
+    [
+        ("deploy-staging", "Deploy to staging", "staging"),
+        ("deploy-production", "Deploy new version", "production"),
+    ],
+)
+def test_externalsecret_v1beta1_schema_valid_without_observed_generation_succeeds_and_stamps_workloads(
+    tmp_path: Path,
+    job_name: str,
+    step_match: str,
+    namespace: str,
+) -> None:
+    """Schema-valid ESO v1beta1 (no observedGeneration) with syncedResourceVersion + target Secret sync-token MUST succeed and stamp pod templates."""
+    cd = _load_cd()
+    deploy_step = _step_by_name(cd, job_name, step_match)
+    rendered = _render_k8s_manifest(tmp_path, namespace)
+
+    es_bundle = _default_external_secrets_bundle(
+        namespace, refresh_time="2026-12-03T10:00:00Z"
+    )
+    for es in es_bundle:
+        assert "observedGeneration" not in es["status"]
+        assert all("observedGeneration" not in c for c in es["status"]["conditions"])
+
+    state = {
+        "namespaces": [namespace],
+        "deployments": [
+            _make_deployment(
+                namespace,
+                replicas=0,
+                extra_env=[{"name": "SKIP_MIGRATIONS", "value": "1"}],
+            )
+        ],
+        "pods": [],
+        "hpas": [],
+        "jobs": [],
+        "externalsecrets": es_bundle,
+        "secrets": _default_secrets_bundle(namespace, resource_version="100"),
+        "bump_generation_on_apply": True,
+        "refresh_behavior": "advance",
+    }
+    case_dir = tmp_path / f"{namespace}-schema-valid"
+    bin_dir, state_file, log_file = _write_stub_kubectl(case_dir, state)
+    with _github_actions_mock(
+        {"in_progress": [{"id": 99999, "status": "in_progress"}]}
+    ) as api_url:
+        proc, outputs = _run_bash_step(
+            deploy_step["run"],
+            bin_dir,
+            case_dir,
+            {
+                "TARGET_NAMESPACE": namespace,
+                "RENDERED_MANIFEST": str(rendered),
+                "CONFIRM_DRAINED_CUTOVER": "true",
+                "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+                "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true"
+                if namespace == "staging"
+                else "false",
+                "LEGACY_GCP_SA_KEY_PRESENT": "false",
+                "FENCED_DEPLOY_KEY_PRESENT": "true",
+                "GH_TOKEN": "test-gh-token",
+                "GITHUB_REPOSITORY": "acme/cerebro",
+                "GITHUB_API_URL": api_url,
+            },
+        )
+    assert proc.returncode == 0, (
+        f"{job_name} MUST succeed on schema-valid ESO v1beta1 without observedGeneration!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    if job_name == "deploy-production":
+        assert outputs.get("deployment_applied") == "true"
+
+    final_state = json.loads(state_file.read_text(encoding="utf-8"))
+    for es in final_state["externalsecrets"]:
+        assert "observedGeneration" not in (es.get("status") or {})
+        assert all(
+            "observedGeneration" not in c
+            for c in ((es.get("status") or {}).get("conditions") or [])
+        )
+
+    calls = _read_calls(log_file)
+    job_apply = next(
+        c for c in calls if c["cmd"] == "apply" and "Job" in c.get("kinds", [])
+    )
+    dep_apply = next(
+        c for c in calls if c["cmd"] == "apply" and "Deployment" in c.get("kinds", [])
+    )
+    # Step 7 must NOT re-apply ExternalSecret and clobber the stamped sync-token.
+    assert "ExternalSecret" not in dep_apply.get("kinds", [])
+
+    # Both Job and Deployment templates must carry the freshly reconciled Secret RV + sync-token.
+    mig_ann = job_apply["template_annotations"]["Job/research-db-migrate"]
+    assert (
+        mig_ann.get("cerebro.research-platform.io/migration-secrets-resource-version")
+        == "101"
+    )
+    assert mig_ann.get("cerebro.research-platform.io/migration-secrets-sync-token")
+    api_ann = dep_apply["template_annotations"]["Deployment/research-api"]
+    assert api_ann.get("cerebro.research-platform.io/secrets-resource-version") == "101"
+    assert api_ann.get("cerebro.research-platform.io/secrets-sync-token")
 
 
 @pytest.mark.parametrize(
@@ -3139,19 +3480,20 @@ def test_legacy_workflow_credential_and_inflight_run_fence_blocks_old_tag_rerun(
 @pytest.mark.parametrize(
     "bad_behavior",
     [
-        "stale_generation",
-        "missing_observed_generation",
-        "stale_condition_generation",
+        "stale_synced_resource_version",
+        "missing_synced_resource_version",
+        "stale_target_secret_annotation",
+        "stale_target_secret_rv",
     ],
 )
-def test_externalsecret_sync_rejects_stale_or_missing_observed_generation_even_when_refresh_time_advances(
+def test_externalsecret_sync_rejects_stale_synced_resource_version_or_stale_target_secret(
     tmp_path: Path,
     job_name: str,
     step_match: str,
     namespace: str,
     bad_behavior: str,
 ) -> None:
-    """Advancing refreshTime with stale or missing observedGeneration MUST fail closed before applying workloads."""
+    """Advancing refreshTime with stale/missing syncedResourceVersion or stale target Secret annotation/RV MUST fail closed before workloads."""
     cd = _load_cd()
     deploy_step = _step_by_name(cd, job_name, step_match)
     rendered = _render_k8s_manifest(tmp_path, namespace)
@@ -3171,7 +3513,7 @@ def test_externalsecret_sync_rejects_stale_or_missing_observed_generation_even_w
         "externalsecrets": _default_external_secrets_bundle(
             namespace, refresh_time="2026-12-03T10:00:00Z"
         ),
-        "secrets": _default_secrets_bundle(namespace),
+        "secrets": _default_secrets_bundle(namespace, resource_version="100"),
         "bump_generation_on_apply": True,
         "refresh_behavior": bad_behavior,
     }
@@ -3204,15 +3546,1006 @@ def test_externalsecret_sync_rejects_stale_or_missing_observed_generation_even_w
         f"stdout={proc.stdout}\nstderr={proc.stderr}"
     )
     combined = (proc.stdout + proc.stderr).lower()
-    assert "generation" in combined, (
-        f"{job_name} must fail specifically on ExternalSecret generation acknowledgement "
-        f"for {bad_behavior}; got:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "failed fresh sync verification" in combined, (
+        f"{job_name} must fail inside ExternalSecret fresh sync verification for {bad_behavior}; "
+        f"got:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    if "synced_resource_version" in bad_behavior:
+        assert "syncedresourceversion" in combined, (
+            f"{job_name} must fail specifically on syncedResourceVersion for {bad_behavior}; "
+            f"got:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+        )
+    else:
+        assert "target secret" in combined and (
+            "sync-token" in combined or "resourceversion" in combined
+        ), (
+            f"{job_name} must fail specifically on stale target Secret proof for {bad_behavior}; "
+            f"got:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+        )
+    assert outputs.get("deployment_applied") != "true"
+    calls = _read_calls(log_file)
+    assert not [c for c in calls if c["cmd"] == "get" and c.get("all_ns") is True], (
+        f"{job_name} must stop in Step 3 fresh sync verification before Step 5 cluster-wide recheck on {bad_behavior}"
+    )
+    assert not [
+        c for c in calls if c["cmd"] == "apply" and "Job" in c.get("kinds", [])
+    ], f"{job_name} must stop before migration Job on {bad_behavior}"
+    assert not [
+        c for c in calls if c["cmd"] == "apply" and "Deployment" in c.get("kinds", [])
+    ], f"{job_name} must stop before Deployment on {bad_behavior}"
+
+
+# ---------------------------------------------------------------------------
+# Finding 2: Equivalent IPv6 and Kubernetes Service aliases + unprovable identity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (
+            "compressed_vs_expanded_ipv6_pg",
+            "postgresql+asyncpg://u1:p1@[2001:db8::1]:5432/research",
+            "postgresql+asyncpg://u2:p2@[2001:0db8:0000:0000:0000:0000:0000:0001]:5432/research",
+            "redis://:p1@[2001:db8::11]:6379/0",
+            "redis://:p2@[2001:db8::12]:6379/0",
+            [],
+            True,
+        ),
+        (
+            "ipv4_mapped_ipv6_vs_ipv4_pg",
+            "postgresql+asyncpg://u1:p1@[::ffff:10.20.30.40]:5432/research",
+            "postgresql+asyncpg://u2:p2@10.20.30.40:5432/research",
+            "redis://:p1@10.20.30.51:6379/0",
+            "redis://:p2@10.20.30.52:6379/0",
+            [],
+            True,
+        ),
+        (
+            "compressed_vs_expanded_ipv6_redis",
+            "postgresql+asyncpg://u1:p1@[2001:db8::1]:5432/staging",
+            "postgresql+asyncpg://u2:p2@[2001:db8::2]:5432/prod",
+            "redis://:p1@[2001:db8::a]:6379/0",
+            "rediss://:p2@[2001:0db8:0:0:0:0:0:000a]:6379/1",
+            [],
+            True,
+        ),
+        (
+            "k8s_service_short_vs_fqdn_pg",
+            "postgresql+asyncpg://u1:p1@postgres.production.svc.cluster.local:5432/research",
+            "postgresql+asyncpg://u2:p2@postgres:5432/research",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "production",
+                    "postgres",
+                    selector={"app": "postgres"},
+                    port=5432,
+                    cluster_ip="10.96.0.10",
+                ),
+                _make_service(
+                    "staging",
+                    "staging-redis",
+                    selector={"app": "stg-redis"},
+                    port=6379,
+                    cluster_ip="10.96.1.11",
+                ),
+                _make_service(
+                    "production",
+                    "prod-redis",
+                    selector={"app": "prod-redis"},
+                    port=6379,
+                    cluster_ip="10.96.2.11",
+                ),
+            ],
+            True,
+        ),
+        (
+            "k8s_service_short_vs_svc_alias_pg",
+            "postgresql+asyncpg://u1:p1@postgres.production.svc:5432/research",
+            "postgresql+asyncpg://u2:p2@postgres:5432/research",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "production",
+                    "postgres",
+                    selector={"app": "postgres"},
+                    port=5432,
+                    cluster_ip="10.96.0.10",
+                ),
+                _make_service(
+                    "staging",
+                    "staging-redis",
+                    selector={"app": "stg-redis"},
+                    port=6379,
+                    cluster_ip="10.96.1.11",
+                ),
+                _make_service(
+                    "production",
+                    "prod-redis",
+                    selector={"app": "prod-redis"},
+                    port=6379,
+                    cluster_ip="10.96.2.11",
+                ),
+            ],
+            True,
+        ),
+        (
+            "k8s_service_short_vs_two_label_ns_alias_pg",
+            "postgresql+asyncpg://u1:p1@postgres.production:5432/research",
+            "postgresql+asyncpg://u2:p2@postgres:5432/research",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "production",
+                    "postgres",
+                    selector={"app": "postgres"},
+                    port=5432,
+                    cluster_ip="10.96.0.10",
+                ),
+                _make_service(
+                    "staging",
+                    "staging-redis",
+                    selector={"app": "stg-redis"},
+                    port=6379,
+                    cluster_ip="10.96.1.11",
+                ),
+                _make_service(
+                    "production",
+                    "prod-redis",
+                    selector={"app": "prod-redis"},
+                    port=6379,
+                    cluster_ip="10.96.2.11",
+                ),
+            ],
+            True,
+        ),
+        (
+            "k8s_statefulset_pod_dns_vs_service_short",
+            "postgresql+asyncpg://u1:p1@postgres-0.postgres.production.svc.cluster.local:5432/research",
+            "postgresql+asyncpg://u2:p2@postgres:5432/research",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "production",
+                    "postgres",
+                    selector={"app": "postgres"},
+                    port=5432,
+                    cluster_ip="10.96.0.10",
+                ),
+                _make_service(
+                    "staging",
+                    "staging-redis",
+                    selector={"app": "stg-redis"},
+                    port=6379,
+                    cluster_ip="10.96.1.11",
+                ),
+                _make_service(
+                    "production",
+                    "prod-redis",
+                    selector={"app": "prod-redis"},
+                    port=6379,
+                    cluster_ip="10.96.2.11",
+                ),
+            ],
+            True,
+        ),
+        (
+            "k8s_externalname_service_alias_to_prod",
+            "postgresql+asyncpg://u1:p1@staging-db:5432/research",
+            "postgresql+asyncpg://u2:p2@postgres:5432/research",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "staging",
+                    "staging-db",
+                    service_type="ExternalName",
+                    external_name="postgres.production.svc.cluster.local",
+                ),
+                _make_service(
+                    "production",
+                    "postgres",
+                    selector={"app": "postgres"},
+                    port=5432,
+                    cluster_ip="10.96.0.10",
+                ),
+                _make_service(
+                    "staging",
+                    "staging-redis",
+                    selector={"app": "stg-redis"},
+                    port=6379,
+                    cluster_ip="10.96.1.11",
+                ),
+                _make_service(
+                    "production",
+                    "prod-redis",
+                    selector={"app": "prod-redis"},
+                    port=6379,
+                    cluster_ip="10.96.2.11",
+                ),
+            ],
+            True,
+        ),
+        (
+            "k8s_clusterip_vs_service_name_alias",
+            "postgresql+asyncpg://u1:p1@10.96.0.10:5432/research",
+            "postgresql+asyncpg://u2:p2@postgres:5432/research",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "production",
+                    "postgres",
+                    selector={"app": "postgres"},
+                    port=5432,
+                    cluster_ip="10.96.0.10",
+                ),
+                _make_service(
+                    "staging",
+                    "staging-redis",
+                    selector={"app": "stg-redis"},
+                    port=6379,
+                    cluster_ip="10.96.1.11",
+                ),
+                _make_service(
+                    "production",
+                    "prod-redis",
+                    selector={"app": "prod-redis"},
+                    port=6379,
+                    cluster_ip="10.96.2.11",
+                ),
+            ],
+            True,
+        ),
+        (
+            "k8s_selectorless_service_unprovable",
+            "postgresql+asyncpg://u1:p1@staging-db:5432/staging",
+            "postgresql+asyncpg://u2:p2@prod-db:5432/prod",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "staging",
+                    "staging-db",
+                    selector=None,
+                    port=5432,
+                    cluster_ip="10.96.1.10",
+                ),
+                _make_service(
+                    "production",
+                    "prod-db",
+                    selector={"app": "prod-pg"},
+                    port=5432,
+                    cluster_ip="10.96.2.10",
+                ),
+                _make_service(
+                    "staging",
+                    "staging-redis",
+                    selector={"app": "stg-redis"},
+                    port=6379,
+                    cluster_ip="10.96.1.11",
+                ),
+                _make_service(
+                    "production",
+                    "prod-redis",
+                    selector={"app": "prod-redis"},
+                    port=6379,
+                    cluster_ip="10.96.2.11",
+                ),
+            ],
+            False,
+        ),
+        (
+            "ip_vs_unresolved_external_dns_unprovable",
+            "postgresql+asyncpg://u1:p1@10.20.30.40:5432/staging",
+            "postgresql+asyncpg://u2:p2@prod-db.example.com:5432/prod",
+            "redis://:p1@10.20.30.51:6379/0",
+            "redis://:p2@10.20.30.52:6379/0",
+            [],
+            False,
+        ),
+        (
+            "cloudsql_socket_vs_tcp_ip_unprovable",
+            "postgresql+asyncpg://u1:p1@/staging?host=/cloudsql/proj:us-central1:stg",
+            "postgresql+asyncpg://u2:p2@10.20.30.40:5432/prod",
+            "redis://:p1@10.20.30.51:6379/0",
+            "redis://:p2@10.20.30.52:6379/0",
+            [],
+            False,
+        ),
+        (
+            "distinct_external_dns_aliases_unprovable",
+            "postgresql+asyncpg://u1:p1@staging-db.example.com:5432/staging",
+            "postgresql+asyncpg://u2:p2@prod-db.example.com:5432/prod",
+            "redis://:p1@10.20.30.51:6379/0",
+            "redis://:p2@10.20.30.52:6379/0",
+            [],
+            False,
+        ),
+    ],
+)
+def test_backend_isolation_rejects_ipv6_and_k8s_service_aliases_and_unprovable_identities(
+    tmp_path: Path,
+    case: tuple[str, str, str, str, str, list[dict[str, Any]], bool],
+) -> None:
+    """Equivalent IPv6/Service aliases and unprovable endpoints must NEVER prove isolation against an active peer."""
+    (
+        case_name,
+        staging_db,
+        prod_db,
+        staging_redis,
+        prod_redis,
+        services,
+        expect_shared,
+    ) = case
+    cd = _load_cd()
+    staging_gate = _step_by_name(cd, "deploy-staging", "Fail-closed staging cutover")
+    rendered_staging = _render_k8s_manifest(tmp_path, "staging")
+
+    prod_ann = {
+        "cerebro.research-platform.io/secrets-resource-version": "100",
+        "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
+    }
+    state = {
+        "namespaces": ["staging", "production"],
+        "deployments": [
+            _make_deployment("staging", replicas=0),
+            _make_deployment(
+                "production",
+                replicas=3,
+                status_replicas=3,
+                template_annotations=prod_ann,
+            ),
+        ],
+        "pods": [
+            _make_pod(
+                "production",
+                "research-api-prod-1",
+                annotations=prod_ann,
+                creation_timestamp="2026-12-03T10:05:00Z",
+            )
+        ],
+        "hpas": [_make_hpa("production")],
+        "jobs": [],
+        "services": services,
+        "externalsecrets": (
+            _default_external_secrets_bundle("staging")
+            + _default_external_secrets_bundle(
+                "production",
+                store_name="prod-secret-store",
+                key_prefix="prod-only",
+            )
+        ),
+        "secrets": (
+            _default_secrets_bundle(
+                "staging",
+                db_url=staging_db,
+                migrator_db_url=staging_db,
+                redis_url=staging_redis,
+            )
+            + _default_secrets_bundle(
+                "production",
+                db_url=prod_db,
+                migrator_db_url=prod_db,
+                redis_url=prod_redis,
+            )
+        ),
+    }
+    case_dir = tmp_path / case_name
+    bin_dir, _, _ = _write_stub_kubectl(case_dir, state)
+    proc, _ = _run_bash_step(
+        staging_gate["run"],
+        bin_dir,
+        case_dir,
+        {
+            "TARGET_NAMESPACE": "staging",
+            "RENDERED_MANIFEST": str(rendered_staging),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true",
+            "REQUIRE_SECRET_DIGEST_PROOF": "1",
+        },
+    )
+    assert proc.returncode != 0, (
+        f"Gate MUST fail closed on {case_name}; got exit 0.\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    combined = (proc.stdout + proc.stderr).lower()
+    if expect_shared:
+        assert "shares verified" in combined, (
+            f"Expected shared verified endpoint error for {case_name}, got: {combined}"
+        )
+    else:
+        assert "cannot verify" in combined or "cannot prove" in combined, (
+            f"Expected unprovable identity error for {case_name}, got: {combined}"
+        )
+
+
+def test_backend_isolation_passes_for_distinct_canonical_ipv6_with_pod_generation_proof(
+    tmp_path: Path,
+) -> None:
+    """Positive control: distinct canonical IPv6 backends + valid pod-generation proof MUST pass."""
+    cd = _load_cd()
+    staging_gate = _step_by_name(cd, "deploy-staging", "Fail-closed staging cutover")
+    rendered_staging = _render_k8s_manifest(tmp_path, "staging")
+
+    prod_ann = {
+        "cerebro.research-platform.io/secrets-resource-version": "100",
+        "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
+    }
+    state = {
+        "namespaces": ["staging", "production"],
+        "deployments": [
+            _make_deployment("staging", replicas=0),
+            _make_deployment(
+                "production",
+                replicas=3,
+                status_replicas=3,
+                template_annotations=prod_ann,
+            ),
+        ],
+        "pods": [
+            _make_pod(
+                "production",
+                "research-api-prod-1",
+                annotations=prod_ann,
+                creation_timestamp="2026-12-03T10:05:00Z",
+            )
+        ],
+        "hpas": [_make_hpa("production")],
+        "jobs": [],
+        "services": [],
+        "externalsecrets": (
+            _default_external_secrets_bundle("staging")
+            + _default_external_secrets_bundle(
+                "production",
+                store_name="prod-secret-store",
+                key_prefix="prod-only",
+            )
+        ),
+        "secrets": (
+            _default_secrets_bundle(
+                "staging",
+                db_url="postgresql+asyncpg://u1:p1@[2001:db8::1]:5432/staging",
+                redis_url="redis://:p1@[2001:db8::11]:6379/0",
+            )
+            + _default_secrets_bundle(
+                "production",
+                db_url="postgresql+asyncpg://u2:p2@[2001:db8::2]:5432/prod",
+                redis_url="redis://:p2@[2001:db8::12]:6379/0",
+            )
+        ),
+    }
+    bin_dir, _, _ = _write_stub_kubectl(tmp_path / "distinct_ipv6", state)
+    proc, _ = _run_bash_step(
+        staging_gate["run"],
+        bin_dir,
+        tmp_path / "distinct_ipv6",
+        {
+            "TARGET_NAMESPACE": "staging",
+            "RENDERED_MANIFEST": str(rendered_staging),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true",
+            "REQUIRE_SECRET_DIGEST_PROOF": "1",
+        },
+    )
+    assert proc.returncode == 0, (
+        f"Distinct canonical IPv6 + fresh pod generation should pass:\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Finding 3: Peer Secret freshness does not prove running pods' envFrom values
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (
+            "missing_pod_secret_rv_annotation",
+            {},
+            {"annotations": None},
+            "200",
+            [],
+            [],
+        ),
+        (
+            "stale_pod_secret_rv_after_secret_refresh",
+            {},
+            {
+                "annotations": {
+                    "cerebro.research-platform.io/secrets-resource-version": "199",
+                    "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
+                }
+            },
+            "200",
+            [],
+            [],
+        ),
+        (
+            "pod_created_before_es_refresh_time",
+            {},
+            {"creation_timestamp": "2026-12-03T09:55:00Z"},
+            "200",
+            [],
+            [],
+        ),
+        (
+            "stale_deployment_template_secret_rv",
+            {
+                "template_annotations": {
+                    "cerebro.research-platform.io/secrets-resource-version": "199",
+                    "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
+                }
+            },
+            {},
+            "200",
+            [],
+            [],
+        ),
+        (
+            "deployment_observed_generation_lags_generation",
+            {"generation": 3, "observed_generation": 2},
+            {},
+            "200",
+            [],
+            [],
+        ),
+        (
+            "peer_pod_overrides_database_url_inline",
+            {},
+            {
+                "containers": [
+                    {
+                        "name": "api",
+                        "env": [
+                            {
+                                "name": "DATABASE_URL",
+                                "value": "postgresql+asyncpg://u:p@[2001:db8::1]:5432/staging",
+                            }
+                        ],
+                    }
+                ]
+            },
+            "200",
+            [],
+            [],
+        ),
+        (
+            "peer_active_migration_job_lacks_mig_secret_rv",
+            {},
+            {},
+            "200",
+            [_make_job("production", active=1)],
+            [
+                _make_pod(
+                    "production",
+                    "research-db-migrate-old",
+                    labels={"app": "research-db-migrate"},
+                    annotations=None,
+                )
+            ],
+        ),
+    ],
+)
+def test_peer_isolation_fails_closed_when_running_pods_lack_current_secret_generation_evidence(
+    tmp_path: Path,
+    case: tuple[
+        str,
+        dict[str, Any],
+        dict[str, Any],
+        str,
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+    ],
+) -> None:
+    """A refreshed peer Secret never proves running pods' envFrom values without matching pod-generation evidence."""
+    case_name, dep_override, pod_override, secret_rv, extra_jobs, extra_pods = case
+    cd = _load_cd()
+    staging_gate = _step_by_name(cd, "deploy-staging", "Fail-closed staging cutover")
+    rendered_staging = _render_k8s_manifest(tmp_path, "staging")
+
+    matching_ann = {
+        "cerebro.research-platform.io/secrets-resource-version": secret_rv,
+        "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
+    }
+    dep_kwargs: dict[str, Any] = {
+        "replicas": 3,
+        "status_replicas": 3,
+        "template_annotations": matching_ann,
+        **dep_override,
+    }
+    pod_kwargs: dict[str, Any] = {
+        "annotations": matching_ann,
+        "creation_timestamp": "2026-12-03T10:05:00Z",
+        **pod_override,
+    }
+    state = {
+        "namespaces": ["staging", "production"],
+        "deployments": [
+            _make_deployment("staging", replicas=0),
+            _make_deployment("production", **dep_kwargs),
+        ],
+        "pods": [
+            _make_pod("production", "research-api-prod-1", **pod_kwargs),
+            *extra_pods,
+        ],
+        "hpas": [_make_hpa("production")],
+        "jobs": extra_jobs,
+        "services": [],
+        "externalsecrets": (
+            _default_external_secrets_bundle("staging")
+            + _default_external_secrets_bundle(
+                "production",
+                store_name="prod-secret-store",
+                key_prefix="prod-only",
+                refresh_time="2026-12-03T10:00:00Z",
+            )
+        ),
+        "secrets": (
+            _default_secrets_bundle(
+                "staging",
+                db_url="postgresql+asyncpg://u1:p1@[2001:db8::1]:5432/staging",
+                redis_url="redis://:p1@[2001:db8::11]:6379/0",
+            )
+            + _default_secrets_bundle(
+                "production",
+                db_url="postgresql+asyncpg://u2:p2@[2001:db8::2]:5432/prod",
+                redis_url="redis://:p2@[2001:db8::12]:6379/0",
+                resource_version=secret_rv,
+            )
+        ),
+    }
+    case_dir = tmp_path / case_name
+    bin_dir, _, _ = _write_stub_kubectl(case_dir, state)
+    proc, _ = _run_bash_step(
+        staging_gate["run"],
+        bin_dir,
+        case_dir,
+        {
+            "TARGET_NAMESPACE": "staging",
+            "RENDERED_MANIFEST": str(rendered_staging),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true",
+            "REQUIRE_SECRET_DIGEST_PROOF": "1",
+        },
+    )
+    assert proc.returncode != 0, (
+        f"Gate MUST fail closed on {case_name} when peer running pods lack fresh Secret generation proof!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Finding 4: Runtime DATABASE_URL and MIGRATION_DATABASE_URL must point to same actual DB
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "target_spec",
+    [
+        ("deploy-staging", "Deploy to staging", "staging"),
+        ("deploy-production", "Deploy new version", "production"),
+    ],
+)
+@pytest.mark.parametrize(
+    "db_case",
+    [
+        (
+            "same_host_different_database_name",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research_app",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/research_other",
+            False,
+        ),
+        (
+            "same_host_different_database_case",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/Research",
+            False,
+        ),
+        (
+            "different_host_same_database_name",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db-1:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db-2:5432/research",
+            False,
+        ),
+        (
+            "conflicting_path_and_dbname_query_param",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db:5432/research?dbname=other",
+            False,
+        ),
+        (
+            "same_cloudsql_socket_different_database",
+            "postgresql+asyncpg://cerebro_app:p1@/research_a?host=/cloudsql/proj:us-central1:inst",
+            "postgresql://cerebro_migrator:p2@/research_b?host=/cloudsql/proj:us-central1:inst",
+            False,
+        ),
+        (
+            "same_db_via_k8s_service_alias_and_different_driver",
+            "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research",
+            "postgresql://cerebro_migrator:p2@prod-db.{ns}.svc.cluster.local:5432/research?sslmode=require",
+            True,
+        ),
+        (
+            "same_db_via_compressed_vs_expanded_ipv6",
+            "postgresql+asyncpg://cerebro_app:p1@[2001:db8::1]:5432/research",
+            "postgresql://cerebro_migrator:p2@[2001:0db8:0000:0000:0000:0000:0000:0001]:5432/?dbname=research",
+            True,
+        ),
+    ],
+)
+def test_migrator_gate_requires_runtime_and_migration_urls_to_match_exact_database(
+    tmp_path: Path,
+    target_spec: tuple[str, str, str],
+    db_case: tuple[str, str, str, bool],
+) -> None:
+    """DATABASE_URL and MIGRATION_DATABASE_URL must resolve to the same PostgreSQL server AND exact same database name before running migrations."""
+    job_name, step_match, namespace = target_spec
+    case_name, app_db, mig_db, should_pass = db_case
+    cd = _load_cd()
+    deploy_step = _step_by_name(cd, job_name, step_match)
+    rendered = _render_k8s_manifest(tmp_path, namespace)
+
+    state = {
+        "namespaces": [namespace],
+        "deployments": [
+            _make_deployment(
+                namespace,
+                replicas=0,
+                extra_env=[{"name": "SKIP_MIGRATIONS", "value": "1"}],
+            )
+        ],
+        "pods": [],
+        "hpas": [],
+        "jobs": [],
+        "services": [],
+        "externalsecrets": _default_external_secrets_bundle(
+            namespace, refresh_time="2026-12-03T10:00:00Z"
+        ),
+        "secrets": _default_secrets_bundle(
+            namespace,
+            db_url=app_db.format(ns=namespace),
+            migrator_db_url=mig_db.format(ns=namespace),
+        ),
+        "refresh_behavior": "advance",
+        "job_behavior": "complete",
+    }
+    case_dir = tmp_path / f"{namespace}-{case_name}"
+    bin_dir, _, log_file = _write_stub_kubectl(case_dir, state)
+    proc, outputs = _run_bash_step(
+        deploy_step["run"],
+        bin_dir,
+        case_dir,
+        {
+            "TARGET_NAMESPACE": namespace,
+            "RENDERED_MANIFEST": str(rendered),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true"
+            if namespace == "staging"
+            else "false",
+        },
+    )
+    calls = _read_calls(log_file)
+    if should_pass:
+        assert proc.returncode == 0, (
+            f"{job_name} should pass for matching runtime/migrator DB ({case_name}):\n"
+            f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        )
+    else:
+        assert proc.returncode != 0, (
+            f"{job_name} MUST fail closed when DATABASE_URL and MIGRATION_DATABASE_URL differ ({case_name})!\n"
+            f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        )
+        combined = (proc.stdout + proc.stderr).lower()
+        assert "migration_database_url" in combined or "database_url" in combined, (
+            f"{job_name} must fail specifically on DATABASE_URL vs MIGRATION_DATABASE_URL parity "
+            f"for {case_name}; got:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+        )
+        assert outputs.get("deployment_applied") != "true"
+        assert not [
+            c for c in calls if c["cmd"] == "apply" and "Job" in c.get("kinds", [])
+        ], f"{job_name} must NOT run Job/research-db-migrate on {case_name}"
+        assert not [
+            c
+            for c in calls
+            if c["cmd"] == "apply" and "Deployment" in c.get("kinds", [])
+        ], f"{job_name} must NOT apply Deployment/research-api on {case_name}"
+
+
+# ---------------------------------------------------------------------------
+# Finding 5: Recheck peer and target fence after migration wait immediately before API apply
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "target_spec",
+    [
+        ("deploy-staging", "Deploy to staging", "staging", "production"),
+        ("deploy-production", "Deploy new version", "production", "staging"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("race_label", "injection_builder"),
+    [
+        (
+            "peer_pod_scales_up_during_migration_wait",
+            lambda _t, p: {"pods": [_make_pod(p, f"research-api-{p}-raced")]},
+        ),
+        (
+            "peer_hpa_added_during_migration_wait",
+            lambda _t, p: {"hpas": [_make_hpa(p)]},
+        ),
+        (
+            "target_pod_appears_during_migration_wait",
+            lambda t, _p: {"pods": [_make_pod(t, f"research-api-{t}-raced")]},
+        ),
+    ],
+)
+def test_deploy_rechecks_peer_and_target_fence_after_migration_wait_before_api_apply(
+    tmp_path: Path,
+    target_spec: tuple[str, str, str, str],
+    race_label: str,
+    injection_builder: Any,
+) -> None:
+    """If a peer namespace sharing the backend or target namespace breaks fence during migration wait, API apply MUST fail closed."""
+    job_name, step_match, target_ns, peer_ns = target_spec
+    cd = _load_cd()
+    deploy_step = _step_by_name(cd, job_name, step_match)
+    rendered = _render_k8s_manifest(tmp_path, target_ns)
+
+    state = {
+        "namespaces": [target_ns, peer_ns],
+        "deployments": [
+            _make_deployment(
+                target_ns,
+                replicas=0,
+                extra_env=[{"name": "SKIP_MIGRATIONS", "value": "1"}],
+            ),
+            _make_deployment(peer_ns, replicas=0),
+        ],
+        "pods": [],
+        "hpas": [],
+        "jobs": [],
+        "services": [],
+        "externalsecrets": (
+            _default_external_secrets_bundle(target_ns)
+            + _default_external_secrets_bundle(peer_ns)
+        ),
+        "secrets": (
+            _default_secrets_bundle(target_ns) + _default_secrets_bundle(peer_ns)
+        ),
+        "refresh_behavior": "advance",
+        "job_behavior": "complete",
+        "inject_after_migration_wait": injection_builder(target_ns, peer_ns),
+    }
+    case_dir = tmp_path / f"{target_ns}-{race_label}"
+    bin_dir, _, log_file = _write_stub_kubectl(case_dir, state)
+    proc, outputs = _run_bash_step(
+        deploy_step["run"],
+        bin_dir,
+        case_dir,
+        {
+            "TARGET_NAMESPACE": target_ns,
+            "RENDERED_MANIFEST": str(rendered),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true"
+            if target_ns == "staging"
+            else "false",
+        },
+    )
+    assert proc.returncode != 0, (
+        f"{job_name} MUST fail closed when {race_label} occurs during migration wait!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
     )
     assert outputs.get("deployment_applied") != "true"
     calls = _read_calls(log_file)
-    assert not [c for c in calls if c["cmd"] == "get" and "secret" in c["argv"]], (
-        f"{job_name} must stop during ExternalSecret sync before secret key check on {bad_behavior}"
-    )
+    assert any(
+        c["cmd"] == "wait" and any("--for=condition=complete" in a for a in c["argv"])
+        for c in calls
+    ), "Migration wait must have run before post-migration recheck triggered"
     assert not [
         c for c in calls if c["cmd"] == "apply" and "Deployment" in c.get("kinds", [])
+    ], f"{job_name} must NEVER apply Deployment/research-api when {race_label} occurs"
+
+
+@pytest.mark.parametrize(
+    ("job_name", "step_match", "target_ns", "peer_ns"),
+    [
+        ("deploy-staging", "Deploy to staging", "staging", "production"),
+        ("deploy-production", "Deploy new version", "production", "staging"),
+    ],
+)
+def test_post_migration_recheck_allows_completed_target_migration_pod_when_peer_stays_fenced(
+    tmp_path: Path,
+    job_name: str,
+    step_match: str,
+    target_ns: str,
+    peer_ns: str,
+) -> None:
+    """Positive control: completed Succeeded Job/research-db-migrate pod in target_ns must NOT trip post-migration recheck."""
+    cd = _load_cd()
+    deploy_step = _step_by_name(cd, job_name, step_match)
+    rendered = _render_k8s_manifest(tmp_path, target_ns)
+
+    state = {
+        "namespaces": [target_ns, peer_ns],
+        "deployments": [
+            _make_deployment(
+                target_ns,
+                replicas=0,
+                extra_env=[{"name": "SKIP_MIGRATIONS", "value": "1"}],
+            ),
+            _make_deployment(peer_ns, replicas=0),
+        ],
+        "pods": [],
+        "hpas": [],
+        "jobs": [],
+        "services": [],
+        "externalsecrets": (
+            _default_external_secrets_bundle(target_ns)
+            + _default_external_secrets_bundle(peer_ns)
+        ),
+        "secrets": (
+            _default_secrets_bundle(target_ns) + _default_secrets_bundle(peer_ns)
+        ),
+        "refresh_behavior": "advance",
+        "job_behavior": "complete",
+        "create_completed_migration_pod": True,
+    }
+    case_dir = tmp_path / f"{target_ns}-post-mig-ok"
+    bin_dir, _, log_file = _write_stub_kubectl(case_dir, state)
+    proc, outputs = _run_bash_step(
+        deploy_step["run"],
+        bin_dir,
+        case_dir,
+        {
+            "TARGET_NAMESPACE": target_ns,
+            "RENDERED_MANIFEST": str(rendered),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true"
+            if target_ns == "staging"
+            else "false",
+        },
+    )
+    assert proc.returncode == 0, (
+        f"{job_name} should pass post-migration recheck with completed Succeeded migration pod:\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    if job_name == "deploy-production":
+        assert outputs.get("deployment_applied") == "true"
+    calls = _read_calls(log_file)
+    wait_idx = next(
+        i
+        for i, c in enumerate(calls)
+        if c["cmd"] == "wait"
+        and any("--for=condition=complete" in a for a in c["argv"])
+    )
+    dep_apply_idx = next(
+        i
+        for i, c in enumerate(calls)
+        if c["cmd"] == "apply" and "Deployment" in c.get("kinds", [])
+    )
+    # Prove a cluster-wide peer check actually ran AFTER migration wait and BEFORE Deployment apply!
+    post_wait_peer_checks = [
+        i
+        for i, c in enumerate(calls)
+        if wait_idx < i < dep_apply_idx
+        and c["cmd"] == "get"
+        and c.get("all_ns") is True
     ]
+    assert post_wait_peer_checks, (
+        f"{job_name} must re-query cluster-wide peer resources AFTER migration wait and BEFORE API Deployment apply"
+    )

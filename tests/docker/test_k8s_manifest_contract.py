@@ -685,3 +685,34 @@ def test_api_uses_skip_migrations_and_migrator_runs_in_isolated_job() -> None:
         for p in rule.get("ports", [])
     }
     assert egress_ports == {("TCP", 5432), ("UDP", 53)}
+
+
+def test_external_secrets_declare_v1beta1_target_template_sync_token_annotation() -> (
+    None
+):
+    """All four ESO v1beta1 ExternalSecrets must declare a target template sync-token annotation without overriding spec.data."""
+    es_docs = {d["metadata"]["name"]: d for d in _docs(K8S / "external-secrets.yaml")}
+    expected_names = {
+        "research-platform-secrets",
+        "research-platform-migration-secrets",
+        "research-platform-jwt-keys",
+        "research-platform-metrics-token",
+    }
+    assert set(es_docs) == expected_names
+    for name, doc in es_docs.items():
+        assert doc["apiVersion"] == "external-secrets.io/v1beta1"
+        target = doc["spec"]["target"]
+        assert target["name"] == name
+        assert target["creationPolicy"] == "Owner"
+        template = target.get("template")
+        assert isinstance(template, dict), (
+            f"ExternalSecret/{name} must declare spec.target.template for controller-supported target Secret sync proof"
+        )
+        assert "data" not in template, (
+            f"ExternalSecret/{name} spec.target.template must not override spec.data keys"
+        )
+        annotations = (template.get("metadata") or {}).get("annotations") or {}
+        sync_token = annotations.get("cerebro.research-platform.io/sync-token")
+        assert isinstance(sync_token, str) and sync_token.strip(), (
+            f"ExternalSecret/{name} must declare spec.target.template.metadata.annotations['cerebro.research-platform.io/sync-token']"
+        )
