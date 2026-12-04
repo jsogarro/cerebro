@@ -3777,3 +3777,339 @@ def test_build_run_provenance_encodes_empty_and_nul_node_id_components_distinctl
         build_run_provenance(records, max_nodes=17, max_edges=19)
     with pytest.raises(ProvenanceTooLargeError):
         build_run_provenance(records, max_nodes=18, max_edges=18)
+
+
+def test_build_run_provenance_redacts_secrets_and_tokens_in_claim_id_without_collisions() -> (
+    None
+):
+    import hashlib
+    import re
+    from urllib.parse import quote
+
+    qname_re = re.compile(r"^cerebro:[a-z]+\.[A-Za-z0-9._-]+$")
+    base = _make_fixture_records()
+    secret_a = "CLAIM_ID_SECRET_ALPHA_9988"
+    secret_b = "CLAIM_ID_SECRET_BETA_7766"
+    secret_enc_raw = "claim/secret?alpha=123456"
+    secret_enc = quote(secret_enc_raw, safe="")
+    pat_sample = "_".join(("crb", "pat", "claimidpat", "sample1234"))
+    api_sample = "-".join(("sk", "live", "claimidsample9988"))
+
+    claim_a = f"claim-{secret_a}-v1"
+    claim_b = f"claim-{secret_b}-v1"
+    claim_enc = f"claim-{secret_enc}-v1"
+    claim_pat = f"claim-{pat_sample}-v1"
+    claim_sk = f"claim-{api_sample}-v1"
+    digest_a = hashlib.sha256(claim_a.encode("utf-8")).hexdigest()
+    digest_b = hashlib.sha256(claim_b.encode("utf-8")).hexdigest()
+
+    second_report = AgentArtifact(
+        artifact_id="report-2",
+        run_id="run-1",
+        task_id="task-1",
+        attempt_id="att-1",
+        organization_id=ORG_A,
+        kind="research_report",
+        media_type="application/json",
+        content_sha256="b" * 64,
+        storage_uri="file:///private/report-2.json",
+        status="final",
+        trust="derived_untrusted",
+        producer="synthesis_worker",
+        producer_kind="system",
+        created_at=T0 + timedelta(minutes=2, seconds=30),
+        updated_at=T0 + timedelta(minutes=2, seconds=30),
+    )
+
+    claim_specs = [
+        ("cs-sec-a", "report-1", claim_a, ["ev-1"]),
+        ("cs-sec-b", "report-1", claim_b, ["ev-2"]),
+        ("cs-sec-enc", "report-1", claim_enc, ["ev-1"]),
+        ("cs-sec-pat", "report-1", claim_pat, ["ev-1"]),
+        ("cs-sec-sk", "report-1", claim_sk, ["ev-2"]),
+        ("cs-lit-redacted", "report-1", "claim-[REDACTED]-v1", ["ev-1"]),
+        ("cs-lit-dot", "report-1", f"redacted.{digest_a}", ["ev-1"]),
+        ("cs-lit-dash", "report-1", f"redacted-{digest_a}", ["ev-2"]),
+        ("cs-sec-a-r2", "report-2", claim_a, ["ev-2"]),
+    ]
+    extra_claims = tuple(
+        AgentClaimSupport(
+            claim_support_id=cs_id,
+            run_id="run-1",
+            artifact_id=art_id,
+            claim_id=cid,
+            organization_id=ORG_A,
+            claim_text="Redacted claim body",
+            status="supported",
+            evidence_ids=ev_ids,
+            absent_evidence_reason=None,
+            evaluator_id="eval.claim",
+            evaluator_version="1.0",
+            producer_kind="system",
+            explanation="ok",
+            evaluated_at=T0 + timedelta(minutes=3, seconds=idx),
+            recorded_at=T0 + timedelta(minutes=3, seconds=idx),
+        )
+        for idx, (cs_id, art_id, cid, ev_ids) in enumerate(claim_specs, start=1)
+    )
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=(*base.artifacts, second_report),
+        evidence=base.evidence,
+        claim_supports=(*base.claim_supports, *extra_claims),
+    )
+    # Base: 14 nodes, 12 edges. +1 report node (+1 wgb), +9 claim nodes (+9 hm, +9 wib)
+    # -> 24 nodes, 31 edges.
+    doc = build_run_provenance(
+        records,
+        known_secret_values=frozenset({secret_a, secret_b, secret_enc_raw}),
+        max_nodes=24,
+        max_edges=31,
+    )
+    serialized = json.dumps(doc)
+    for forbidden in (
+        secret_a,
+        secret_b,
+        secret_enc_raw,
+        secret_enc,
+        pat_sample,
+        api_sample,
+    ):
+        assert forbidden not in serialized, f"Leaked in PROV output: {forbidden}"
+
+    claim_entities = {
+        node_id: attrs
+        for node_id, attrs in doc["entity"].items()
+        if attrs["prov:type"] == {"$": "cerebro:Claim", "type": "xsd:QName"}
+    }
+    assert len(claim_entities) == 11
+    for node_id in claim_entities:
+        assert qname_re.match(node_id), f"Invalid claim qname: {node_id}"
+
+    redacted_a_r1 = f"cerebro:claim.redacted.report-1.{digest_a}"
+    redacted_b_r1 = f"cerebro:claim.redacted.report-1.{digest_b}"
+    redacted_a_r2 = f"cerebro:claim.redacted.report-2.{digest_a}"
+    assert redacted_a_r1 in claim_entities
+    assert redacted_b_r1 in claim_entities
+    assert redacted_a_r2 in claim_entities
+    assert claim_entities[redacted_a_r1]["cerebro:claim_id"] == "claim-[REDACTED]-v1"
+    assert claim_entities[redacted_b_r1]["cerebro:claim_id"] == "claim-[REDACTED]-v1"
+    assert claim_entities[redacted_a_r2]["cerebro:claim_id"] == "claim-[REDACTED]-v1"
+
+    had_member_pairs = {
+        (rel["prov:collection"], rel["prov:entity"])
+        for rel in doc["hadMember"].values()
+    }
+    assert len(had_member_pairs) == 11
+    assert ("cerebro:report.report-1", redacted_a_r1) in had_member_pairs
+    assert ("cerebro:report.report-1", redacted_b_r1) in had_member_pairs
+    assert ("cerebro:report.report-2", redacted_a_r2) in had_member_pairs
+
+    wib_pairs = {
+        (rel["prov:influencee"], rel["prov:influencer"])
+        for rel in doc["wasInfluencedBy"].values()
+    }
+    assert (redacted_a_r1, "cerebro:evidence.ev-1") in wib_pairs
+    assert (redacted_b_r1, "cerebro:evidence.ev-2") in wib_pairs
+    assert (redacted_a_r2, "cerebro:evidence.ev-2") in wib_pairs
+    _assert_no_dangling_references(doc)
+
+    with pytest.raises(ProvenanceTooLargeError):
+        build_run_provenance(
+            records,
+            known_secret_values=frozenset({secret_a, secret_b, secret_enc_raw}),
+            max_nodes=23,
+            max_edges=31,
+        )
+    with pytest.raises(ProvenanceTooLargeError):
+        build_run_provenance(
+            records,
+            known_secret_values=frozenset({secret_a, secret_b, secret_enc_raw}),
+            max_nodes=24,
+            max_edges=30,
+        )
+
+
+def test_build_run_provenance_redacts_cerebro_pat_tokens_in_uri_paths_params_and_fields() -> (
+    None
+):
+    from urllib.parse import quote
+
+    base = _make_fixture_records()
+    path_pat = "crb_pat_AbCdEf0123456789_-xyz9876543210_ABCDEFG"
+    enc_path_pat = "crb%5Fpat%5FEncPathToken12345678"
+    partial_enc_pat_tail = "TailSecret998877"
+    partial_enc_pat = f"crb_pat_12345678%5F{partial_enc_pat_tail}"
+    dbl_enc_pat = quote(quote("crb_pat_DblEncPath12345678", safe=""), safe="")
+    upper_pat = "CRB_PAT_UpperPathToken12345678"
+    query_pat = "crb_pat_QueryValToken12345678"
+    nested_pat = quote(
+        "https://api.example.org/mcp/crb_pat_NestedPathTok12345678/runs",
+        safe="",
+    )
+    frag_bare_pat = "crb_pat_FragBareToken12345678"
+    frag_query_pat = "crb_pat_FragQueryTok12345678"
+    matrix_pat = "crb_pat_MatrixTok12345678"
+    noeq_pat = "crb_pat_NoEqQueryTok12345678"
+    doi_pat = "crb_pat_DoiToken12345678"
+    field_pat = "crb_pat_WorkerLocatorFieldTok12345678"
+
+    benign_uri = "https://api.example.org/mcp/crb_pattern/runs?ref=ok&short=crb_pat_123"
+    cases = [
+        ("ev-pat-path", f"https://api.example.org/mcp/{path_pat}/runs"),
+        ("ev-pat-enc-path", f"https://api.example.org/mcp/{enc_path_pat}/runs"),
+        ("ev-pat-partial-enc", f"https://api.example.org/mcp/{partial_enc_pat}/runs"),
+        ("ev-pat-dbl-enc", f"https://api.example.org/mcp/{dbl_enc_pat}/runs"),
+        ("ev-pat-upper-path", f"https://api.example.org/mcp/{upper_pat}/runs"),
+        ("ev-pat-query", f"https://api.example.org/r?item={query_pat}&page=2"),
+        ("ev-pat-nested", f"https://proxy.example.org/r?ref=9&next={nested_pat}"),
+        ("ev-pat-frag-bare", f"https://api.example.org/docs#{frag_bare_pat}"),
+        (
+            "ev-pat-frag-query",
+            f"https://api.example.org/#/cb?item={frag_query_pat}&tab=1",
+        ),
+        ("ev-pat-matrix", f"https://api.example.org/v1;item={matrix_pat}/runs"),
+        ("ev-pat-noeq", f"https://api.example.org/p?{noeq_pat}"),
+        ("ev-pat-doi", f"doi:10.1000/{doi_pat}"),
+        ("ev-pat-benign", benign_uri),
+    ]
+    extra_evidence = tuple(
+        AgentEvidence(
+            evidence_id=ev_id,
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="search_result",
+            source_uri=uri,
+            snapshot_artifact_id="snap-1",
+            content_sha256="c" * 64,
+            locator=f"char:0-10|{field_pat}"
+            if ev_id == "ev-pat-benign"
+            else "char:0-10",
+            locator_scheme="char",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            producer_tool_invocation_id="inv-1",
+            parent_evidence_ids=[],
+            acquired_at=T0 + timedelta(seconds=30 + idx),
+        )
+        for idx, (ev_id, uri) in enumerate(cases)
+    )
+    records = RunProvenanceRecords(
+        run=base.run,
+        config_snapshot=base.config_snapshot,
+        tasks=base.tasks,
+        attempts=base.attempts,
+        tool_invocations=base.tool_invocations,
+        artifacts=base.artifacts,
+        evidence=(*base.evidence, *extra_evidence),
+        claim_supports=base.claim_supports,
+    )
+    doc = build_run_provenance(records)
+    serialized = json.dumps(doc)
+    for forbidden in (
+        path_pat,
+        "AbCdEf0123456789",
+        "EncPathToken12345678",
+        partial_enc_pat_tail,
+        "DblEncPath12345678",
+        "UpperPathToken12345678",
+        "QueryValToken12345678",
+        "NestedPathTok12345678",
+        "FragBareToken12345678",
+        "FragQueryTok12345678",
+        "MatrixTok12345678",
+        "NoEqQueryTok12345678",
+        "DoiToken12345678",
+        "WorkerLocatorFieldTok12345678",
+    ):
+        assert forbidden not in serialized, f"Leaked PAT material: {forbidden}"
+
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    for dropped in (
+        "ev-pat-path",
+        "ev-pat-enc-path",
+        "ev-pat-partial-enc",
+        "ev-pat-dbl-enc",
+        "ev-pat-upper-path",
+        "ev-pat-frag-bare",
+        "ev-pat-noeq",
+        "ev-pat-doi",
+    ):
+        assert "cerebro:source_uri" not in ev_by_id[dropped], dropped
+
+    assert ev_by_id["ev-pat-query"]["cerebro:source_uri"] == (
+        "https://api.example.org/r?item=[REDACTED]&page=2"
+    )
+    assert ev_by_id["ev-pat-nested"]["cerebro:source_uri"] == (
+        "https://proxy.example.org/r?ref=9&next=[REDACTED]"
+    )
+    assert ev_by_id["ev-pat-frag-query"]["cerebro:source_uri"] == (
+        "https://api.example.org/#/cb?item=[REDACTED]&tab=1"
+    )
+    assert ev_by_id["ev-pat-matrix"]["cerebro:source_uri"] == (
+        "https://api.example.org/v1;item=[REDACTED]/runs"
+    )
+    assert ev_by_id["ev-pat-benign"]["cerebro:source_uri"] == benign_uri
+    assert ev_by_id["ev-pat-benign"]["cerebro:locator"] == "char:0-10|[REDACTED]"
+    _assert_no_dangling_references(doc)
+
+
+def test_has_bare_jwt_and_uri_sanitizer_scale_linearly_on_long_benign_paths() -> None:
+    import base64
+    import time
+
+    from src.core.claims.run_provenance import (
+        _has_bare_jwt,
+        _sanitize_external_source_uri,
+        _SecretMatcher,
+    )
+
+    def _b64u(raw: bytes, *, pad: bool = False) -> str:
+        encoded = base64.urlsafe_b64encode(raw).decode("ascii")
+        return encoded if pad else encoded.rstrip("=")
+
+    matcher = _SecretMatcher.build(frozenset())
+
+    # Edge-case correctness for the linear scanner.
+    hdr = _b64u(b'{"alg":"HS256"}')
+    pay = _b64u(b'{"sub":"user123"}')
+    none_hdr = _b64u(b'{"alg":"none"}')
+    dir_hdr = _b64u(b'{"alg":"dir","enc":"A256GCM"}')
+    assert _has_bare_jwt(f"request={hdr}==.{pay}==.sig123==") is True
+    assert _has_bare_jwt(f"==={hdr}.{pay}.sig123") is True
+    assert _has_bare_jwt(f"{hdr}.{pay}.sig123=next") is True
+    assert _has_bare_jwt(f"{hdr}.pay=load.sig123") is False
+    assert _has_bare_jwt(f"{hdr}===.{pay}.sig123") is False
+    assert _has_bare_jwt(f"{none_hdr}.{pay}.") is True
+    assert _has_bare_jwt(f"{dir_hdr}..iv1.ct1.tag") is True
+    assert _has_bare_jwt(f"{hdr}.{pay}.ab") is False
+
+    # Linear-time scaling on benign long URI paths (formerly quadratic O(n^2)).
+    benign_long_uris = [
+        "https://example.org/" + ("a" * 32_000),
+        "https://example.org/" + ("a" * 16_000) + "." + ("b" * 16_000),
+        "https://example.org/" + ("a" * 32_000) + "==",
+        "https://example.org/"
+        + ("a" * 10_000)
+        + "."
+        + ("b" * 10_000)
+        + "."
+        + ("c" * 10_000),
+    ]
+    t0 = time.perf_counter()
+    for uri in benign_long_uris:
+        assert _has_bare_jwt(uri) is False
+        assert _sanitize_external_source_uri(uri, matcher=matcher) == uri
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5, f"Benign long URI JWT scan took {elapsed:.3f}s (quadratic?)"

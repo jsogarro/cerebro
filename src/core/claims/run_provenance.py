@@ -128,9 +128,8 @@ _KEY_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"[\s,]+")
 _EMBEDDED_DOI_RE: Final[re.Pattern[str]] = re.compile(
     r"(?i)(?:https?://(?:[a-z0-9-]+\.)*doi\.org\.?(?::\d+)?/|doi:)"
 )
-_DOTTED_RUN_RE: Final[re.Pattern[str]] = re.compile(
-    r"[A-Za-z0-9_-]+={0,2}(?:\.[A-Za-z0-9_-]*={0,2}){2,}"
-)
+_JWT_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_.=-]+")
+_CEREBRO_PAT_RE: Final[re.Pattern[str]] = re.compile(r"(?i)crb_pat_[A-Za-z0-9_-]{8,}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +171,7 @@ class _SecretMatcher:
             cleaned = cleaned.replace(secret, REDACTION_MARKER)
         for pattern in self.encoded_patterns:
             cleaned = pattern.sub(REDACTION_MARKER, cleaned)
+        cleaned = _CEREBRO_PAT_RE.sub(REDACTION_MARKER, cleaned)
         redacted = redact(cleaned, known_secret_values=frozenset())
         return redacted if isinstance(redacted, str) else cleaned
 
@@ -184,6 +184,11 @@ class _SecretMatcher:
         return any(secret in text for secret in self.raw_longest_first)
 
     def redact_uri(self, uri: str) -> str | None:
+        raw_variants, raw_converged = _decode_variants(uri)
+        if not raw_converged or any(
+            _CEREBRO_PAT_RE.search(variant) for variant in (uri, *raw_variants)
+        ):
+            return None
         cleaned = self.redact_text(uri)
         variants, converged = _decode_variants(cleaned)
         if not converged:
@@ -268,34 +273,62 @@ def _is_jwt_header_segment(segment: str) -> bool:
     return isinstance(parsed, dict) and bool(parsed)
 
 
+def _jwt_header_body(segment: str) -> str | None:
+    stripped = segment.rstrip("=")
+    if len(segment) - len(stripped) > 2:
+        return None
+    body = stripped.rpartition("=")[2] if "=" in stripped else stripped
+    return body or None
+
+
+def _jwt_middle_body(segment: str) -> str | None:
+    stripped = segment.rstrip("=")
+    if len(segment) - len(stripped) > 2 or "=" in stripped:
+        return None
+    return stripped
+
+
+def _is_bare_jwt_at(parts: Sequence[str], idx: int) -> bool:
+    header = _jwt_header_body(parts[idx])
+    if header is None or len(header) < 7 or not _is_jwt_header_segment(header):
+        return False
+    payload = _jwt_middle_body(parts[idx + 1])
+    if payload is None:
+        return False
+    sig_part = parts[idx + 2]
+    if len(payload) >= 3 and len(sig_part.partition("=")[0]) >= 3:
+        return True
+    if len(payload) >= 3 and not sig_part and _is_jwt_header_segment(payload):
+        return True
+    if payload or idx + 4 >= len(parts):
+        return False
+    iv = _jwt_middle_body(parts[idx + 2])
+    ct = _jwt_middle_body(parts[idx + 3])
+    tag = parts[idx + 4].partition("=")[0]
+    return (
+        iv is not None
+        and ct is not None
+        and len(iv) >= 3
+        and len(ct) >= 3
+        and len(tag) >= 3
+    )
+
+
 def _has_bare_jwt(text: str) -> bool:
     if "." not in text:
         return False
-    for match in _DOTTED_RUN_RE.finditer(text):
-        parts = match.group(0).split(".")
-        for idx in range(len(parts) - 2):
-            header, payload, signature = parts[idx], parts[idx + 1], parts[idx + 2]
-            if len(header.rstrip("=")) < 7 or not _is_jwt_header_segment(header):
-                continue
-            payload_len = len(payload.rstrip("="))
-            sig_len = len(signature.rstrip("="))
-            if payload_len >= 3 and sig_len >= 3:
-                return True
-            if payload_len >= 3 and not signature and _is_jwt_header_segment(payload):
-                return True
-            if (
-                not payload
-                and idx + 4 < len(parts)
-                and all(
-                    len(parts[idx + offset].rstrip("=")) >= 3 for offset in (2, 3, 4)
-                )
-            ):
-                return True
+    for match in _JWT_CHARS_RE.finditer(text):
+        run = match.group(0)
+        if run.count(".") < 2:
+            continue
+        parts = run.split(".")
+        if any(_is_bare_jwt_at(parts, idx) for idx in range(len(parts) - 2)):
+            return True
     return False
 
 
 def _has_credential_value_pattern(text: str) -> bool:
-    if _has_bare_jwt(text):
+    if _has_bare_jwt(text) or _CEREBRO_PAT_RE.search(text) is not None:
         return True
     redacted = redact(text, known_secret_values=frozenset())
     return isinstance(redacted, str) and redacted != text
@@ -954,12 +987,17 @@ def _build_claim_entities(
     claim_nodes: dict[tuple[str, str], str] = {}
     for claim in sorted(claims, key=lambda row: (row.artifact_id, row.claim_id)):
         key = (claim.artifact_id, claim.claim_id)
-        node = _node_id("claim", claim.artifact_id, claim.claim_id)
+        safe_claim_id = matcher.redact_text(claim.claim_id)
+        if safe_claim_id == claim.claim_id:
+            node = _node_id("claim", claim.artifact_id, claim.claim_id)
+        else:
+            digest = hashlib.sha256(claim.claim_id.encode("utf-8")).hexdigest()
+            node = _node_id("claim", "redacted", claim.artifact_id, digest)
         claim_nodes[key] = node
         attrs: dict[str, Any] = {
             "prov:type": _qname("cerebro:Claim"),
             "cerebro:artifact_id": claim.artifact_id,
-            "cerebro:claim_id": claim.claim_id,
+            "cerebro:claim_id": safe_claim_id,
             "cerebro:support_status": claim.status,
             "cerebro:evaluator_id": matcher.redact_text(claim.evaluator_id),
             "cerebro:evaluator_version": matcher.redact_text(claim.evaluator_version),

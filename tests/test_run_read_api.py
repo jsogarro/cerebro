@@ -9074,3 +9074,365 @@ async def test_run_provenance_postgres_service_preserves_caller_tx_and_route_use
         doc4["activity"]["cerebro:run.pg-unit-run"]["cerebro:run_id"] == "pg-unit-run"
     )
     assert route_sess.events == []
+
+
+async def test_run_provenance_api_redacts_configured_secret_in_claim_id_and_crb_pat_in_uri(
+    seeded, monkeypatch
+) -> None:
+    import hashlib
+
+    from src.core.claims import run_provenance
+    from src.core.config import settings
+
+    secret_val = "API_CLAIM_ID_SECRET_TOKEN_7654"
+    monkeypatch.setattr(settings, "OPENALEX_API_KEY", secret_val)
+
+    secret_claim = f"claim-{secret_val}"
+    full_digest = hashlib.sha256(secret_claim.encode("utf-8")).hexdigest()
+    literal_redacted = "claim-[REDACTED]"
+    path_pat = "crb_pat_ApiPathTokenSecret_0123456789abcdef"
+    partial_pat_tail = "ApiPartialTail9988"
+    partial_pat = f"crb_pat_12345678%5F{partial_pat_tail}"
+    query_pat = "crb_pat_ApiQueryTokenSecret_0123456789"
+    benign_uri = "https://api.example.org/mcp/crb_pattern/ok?ref=1"
+
+    client, factory = seeded
+    async with factory() as db:
+        await _seed_provenance_run(db, ORG_A, "prov-claim-pat")
+        org_id = uuid.UUID(ORG_A)
+        db.add(
+            AgentClaimSupport(
+                claim_support_id="prov-claim-pat-cs-sec",
+                run_id="prov-claim-pat",
+                artifact_id="prov-claim-pat-report-1",
+                claim_id=secret_claim,
+                organization_id=org_id,
+                claim_text="Hidden claim body",
+                status="supported",
+                evidence_ids=["prov-claim-pat-ev-1"],
+                evidence_count=1,
+                absent_evidence_reason=None,
+                evaluator_id="eval.claim",
+                evaluator_version="1.0",
+                producer_kind="system",
+                explanation="ok",
+                evaluated_at=T0 + timedelta(minutes=3),
+                recorded_at=T0 + timedelta(minutes=3),
+            )
+        )
+        db.add(
+            AgentClaimSupport(
+                claim_support_id="prov-claim-pat-cs-lit",
+                run_id="prov-claim-pat",
+                artifact_id="prov-claim-pat-report-1",
+                claim_id=literal_redacted,
+                organization_id=org_id,
+                claim_text="Hidden claim body",
+                status="supported",
+                evidence_ids=["prov-claim-pat-ev-1"],
+                evidence_count=1,
+                absent_evidence_reason=None,
+                evaluator_id="eval.claim",
+                evaluator_version="1.0",
+                producer_kind="system",
+                explanation="ok",
+                evaluated_at=T0 + timedelta(minutes=3, seconds=1),
+                recorded_at=T0 + timedelta(minutes=3, seconds=1),
+            )
+        )
+        for idx, (ev_id, uri) in enumerate(
+            (
+                (
+                    "prov-claim-pat-ev-path",
+                    f"https://api.example.org/mcp/{path_pat}/runs",
+                ),
+                (
+                    "prov-claim-pat-ev-partial",
+                    f"https://api.example.org/mcp/{partial_pat}/runs",
+                ),
+                (
+                    "prov-claim-pat-ev-query",
+                    f"https://api.example.org/r?item={query_pat}&ref=2",
+                ),
+                ("prov-claim-pat-ev-benign", benign_uri),
+            ),
+            start=1,
+        ):
+            db.add(
+                AgentEvidence(
+                    evidence_id=ev_id,
+                    run_id="prov-claim-pat",
+                    task_id="prov-claim-pat-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri=uri,
+                    snapshot_artifact_id="prov-claim-pat-snap-1",
+                    content_sha256="d" * 64,
+                    locator=f"char:{idx * 10}-{idx * 10 + 9}",
+                    locator_scheme="char",
+                    locator_start=idx * 10,
+                    locator_end=idx * 10 + 9,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id="prov-claim-pat-inv-1",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=30 + idx),
+                )
+            )
+        await db.commit()
+
+    # 14 base nodes + 2 claims + 4 evidence = 20 exact nodes.
+    monkeypatch.setattr(run_provenance, "MAX_PROVENANCE_NODES", 20)
+    resp = await client.get(
+        "/api/v1/runs/prov-claim-pat/provenance", headers=_as(ORG_A)
+    )
+    assert resp.status_code == 200, resp.text
+    for forbidden in (secret_val, path_pat, partial_pat_tail, query_pat):
+        assert forbidden not in resp.text, f"Leaked via HTTP: {forbidden}"
+
+    doc = resp.json()
+    redacted_node = f"cerebro:claim.redacted.prov-claim-pat-report-1.{full_digest}"
+    assert redacted_node in doc["entity"]
+    assert doc["entity"][redacted_node]["cerebro:claim_id"] == "claim-[REDACTED]"
+    hm_entities = {rel["prov:entity"] for rel in doc["hadMember"].values()}
+    wib_influencees = {
+        rel["prov:influencee"] for rel in doc["wasInfluencedBy"].values()
+    }
+    assert redacted_node in hm_entities
+    assert redacted_node in wib_influencees
+
+    ev_by_id = {
+        attrs["cerebro:evidence_id"]: attrs
+        for attrs in doc["entity"].values()
+        if "cerebro:evidence_id" in attrs
+    }
+    assert "cerebro:source_uri" not in ev_by_id["prov-claim-pat-ev-path"]
+    assert "cerebro:source_uri" not in ev_by_id["prov-claim-pat-ev-partial"]
+    assert ev_by_id["prov-claim-pat-ev-query"]["cerebro:source_uri"] == (
+        "https://api.example.org/r?item=[REDACTED]&ref=2"
+    )
+    assert ev_by_id["prov-claim-pat-ev-benign"]["cerebro:source_uri"] == benign_uri
+
+
+class _PgPoolStub:
+    def __init__(self, size_val: int, max_overflow: int) -> None:
+        self._size = size_val
+        self._max_overflow = max_overflow
+
+    def size(self) -> int:
+        return self._size
+
+
+class _PgAsyncEngineStub:
+    def __init__(self, *, pool: Any) -> None:
+        from types import SimpleNamespace
+
+        self.sync_engine = SimpleNamespace(
+            dialect=SimpleNamespace(name="postgresql"),
+            pool=pool,
+        )
+
+
+def _make_pg_engine_stub(*, pool: Any) -> Any:
+    from sqlalchemy.ext.asyncio import AsyncEngine
+
+    class _Engine(AsyncEngine):
+        def __init__(self) -> None:
+            self.sync_engine = _PgAsyncEngineStub(pool=pool).sync_engine
+
+    return _Engine()
+
+
+def _make_pg_conn_stub(*, engine: Any, isolation: str) -> Any:
+    from types import SimpleNamespace
+
+    from sqlalchemy.ext.asyncio import AsyncConnection
+
+    class _Conn(AsyncConnection):
+        def __init__(self) -> None:
+            self._engine = engine
+            self._isolation = isolation
+            self.events: list[tuple[Any, ...]] = []
+
+        @property
+        def engine(self) -> Any:
+            return self._engine
+
+        async def execute(self, stmt: Any, _params: Any = None) -> Any:
+            sql = str(stmt)
+            self.events.append(("conn_execute", sql))
+            val = self._isolation if "transaction_isolation" in sql else None
+            return SimpleNamespace(scalar_one_or_none=lambda: val)
+
+    return _Conn()
+
+
+class _PgCallerSessionStub:
+    def __init__(
+        self,
+        *,
+        bind: Any,
+        in_tx: bool,
+        bind_in_tx: bool = False,
+        isolation: str = "read committed",
+    ) -> None:
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        self.bind = bind
+        self._in_tx = in_tx
+        self._bind_in_tx = bind_in_tx
+        self._isolation = isolation
+        self.events: list[tuple[Any, ...]] = []
+        self.no_autoflush = nullcontext()
+        self._sync_bind = SimpleNamespace(
+            dialect=SimpleNamespace(name="postgresql"),
+            in_transaction=lambda: self._bind_in_tx,
+        )
+
+    def get_bind(self) -> Any:
+        return self._sync_bind
+
+    def in_transaction(self) -> bool:
+        return self._in_tx
+
+    async def rollback(self) -> None:
+        self.events.append(("rollback",))
+        self._in_tx = False
+
+    async def execute(self, stmt: Any, _params: Any = None) -> Any:
+        from types import SimpleNamespace
+
+        sql = str(stmt)
+        self.events.append(("execute", sql))
+        val = self._isolation if "transaction_isolation" in sql else None
+        return SimpleNamespace(scalar_one_or_none=lambda: val)
+
+
+def _make_pg_snapshot_session_cls(snapshot_events: list[tuple[Any, ...]]) -> Any:
+    from types import SimpleNamespace
+
+    class _SnapshotSession:
+        def __init__(self, *, bind: Any, **kwargs: Any) -> None:
+            self.bind = bind
+            self.kwargs = kwargs
+            snapshot_events.append(("open", bind))
+
+        async def __aenter__(self) -> "_SnapshotSession":
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            snapshot_events.append(("close",))
+
+        def get_bind(self) -> Any:
+            return self.bind.sync_engine
+
+        async def connection(
+            self, *, execution_options: dict[str, Any] | None = None
+        ) -> Any:
+            iso = (execution_options or {}).get("isolation_level")
+            snapshot_events.append(("connection", iso))
+            return SimpleNamespace()
+
+        async def execute(self, stmt: Any, params: dict[str, Any] | None = None) -> Any:
+            if "set_config" in str(stmt):
+                snapshot_events.append(
+                    ("set_config", (params or {}).get("organization_id"))
+                )
+            return SimpleNamespace()
+
+    return _SnapshotSession
+
+
+async def test_run_provenance_direct_service_in_caller_pg_read_committed_uses_isolated_repeatable_read_snapshot(
+    monkeypatch,
+) -> None:
+    from src.api.services import run_read_service
+    from src.api.services.run_read_service import RunReadService
+    from src.core.claims._provenance_loader import RunProvenanceRecords
+
+    stub_run = AgentRun(
+        run_id="pg-rc-run",
+        tenant_id=ORG_A,
+        organization_id=uuid.UUID(ORG_A),
+        workflow_definition_id="wf.pg",
+        workflow_definition_version="1.0",
+        routing_policy_id="rp.pg",
+        routing_policy_version="1.0",
+        idempotency_key="pg-rc-run",
+        requested_by="u",
+        status="running",
+        created_at=T0,
+        updated_at=T0,
+    )
+    snapshot_events: list[tuple[Any, ...]] = []
+    loaded_sessions: list[Any] = []
+    snapshot_cls = _make_pg_snapshot_session_cls(snapshot_events)
+
+    async def _fake_load(
+        session: Any, *, run_id: str, organization_id: Any
+    ) -> RunProvenanceRecords:
+        loaded_sessions.append(session)
+        assert run_id == "pg-rc-run"
+        assert str(organization_id) == ORG_A
+        return RunProvenanceRecords(run=stub_run)
+
+    monkeypatch.setattr(run_read_service, "load_run_provenance_records", _fake_load)
+    monkeypatch.setattr(run_read_service, "AsyncSession", snapshot_cls)
+
+    engine = _make_pg_engine_stub(pool=_PgPoolStub(size_val=5, max_overflow=10))
+    expected_snapshot = [
+        ("open", engine),
+        ("connection", "REPEATABLE READ"),
+        ("set_config", ORG_A),
+        ("close",),
+    ]
+
+    # Case 1: Caller active PG READ COMMITTED session -> opens isolated REPEATABLE READ + RLS snapshot.
+    rc_sess = _PgCallerSessionStub(bind=engine, in_tx=True, isolation="read committed")
+    doc = await RunReadService(rc_sess, ORG_A).provenance("pg-rc-run")  # type: ignore[arg-type]
+    assert doc["activity"]["cerebro:run.pg-rc-run"]["cerebro:status"] == "running"
+    assert rc_sess.in_transaction()
+    assert ("rollback",) not in rc_sess.events
+    assert snapshot_events == expected_snapshot
+    assert len(loaded_sessions) == 1 and isinstance(loaded_sessions[0], snapshot_cls)
+
+    # Case 2: Caller active PG REPEATABLE READ session (e.g. route) -> reuses caller session directly.
+    snapshot_events.clear()
+    loaded_sessions.clear()
+    rr_sess = _PgCallerSessionStub(bind=engine, in_tx=True, isolation="repeatable read")
+    doc_rr = await RunReadService(rr_sess, ORG_A).provenance("pg-rc-run")  # type: ignore[arg-type]
+    assert doc_rr["activity"]["cerebro:run.pg-rc-run"]["cerebro:status"] == "running"
+    assert snapshot_events == []
+    assert loaded_sessions == [rr_sess]
+
+    # Case 3: Caller outer AsyncConnection tx in READ COMMITTED -> inspects conn without starting
+    # a session tx, then opens isolated REPEATABLE READ + RLS snapshot on conn.engine.
+    snapshot_events.clear()
+    loaded_sessions.clear()
+    outer_conn = _make_pg_conn_stub(engine=engine, isolation="read committed")
+    outer_sess = _PgCallerSessionStub(
+        bind=outer_conn, in_tx=False, bind_in_tx=True, isolation="read committed"
+    )
+    doc_outer = await RunReadService(outer_sess, ORG_A).provenance("pg-rc-run")  # type: ignore[arg-type]
+    assert doc_outer["activity"]["cerebro:run.pg-rc-run"]["cerebro:status"] == "running"
+    assert not outer_sess.in_transaction()
+    assert outer_sess.events == []
+    assert len(outer_conn.events) == 1
+    assert "transaction_isolation" in outer_conn.events[0][1]
+    assert snapshot_events == expected_snapshot
+    assert len(loaded_sessions) == 1 and isinstance(loaded_sessions[0], snapshot_cls)
+
+    # Case 4: Single-connection pool must not deadlock by opening a second connection.
+    snapshot_events.clear()
+    loaded_sessions.clear()
+    single_engine = _make_pg_engine_stub(pool=_PgPoolStub(size_val=1, max_overflow=0))
+    single_sess = _PgCallerSessionStub(
+        bind=single_engine, in_tx=True, isolation="read committed"
+    )
+    doc_single = await RunReadService(single_sess, ORG_A).provenance("pg-rc-run")  # type: ignore[arg-type]
+    assert (
+        doc_single["activity"]["cerebro:run.pg-rc-run"]["cerebro:status"] == "running"
+    )
+    assert snapshot_events == []
+    assert loaded_sessions == [single_sess]
