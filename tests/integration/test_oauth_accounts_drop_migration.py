@@ -6,19 +6,23 @@ so the downgrade is compared directly against the live parent revision's schema.
 
 from __future__ import annotations
 
+import inspect
 import os
 import subprocess
 import sys
 import uuid
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
 
+import asyncpg
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from tests.integration.container_lifecycle import managed_postgres_container
@@ -30,39 +34,16 @@ ALEMBIC = Path(sys.executable).parent / "alembic"
 ALEMBIC_CONFIG = REPO_ROOT / "alembic.ini"
 PARENT_REVISION = "a1f4c8e2d9b7"
 DROP_REVISION = "e2b4d6f8a1c3"
-_DB_OVERRIDE_QUERY_KEYS = frozenset({"database", "dbname", "dsn"})
+_DB_NAME_QUERY_KEYS = frozenset({"database", "dbname"})
+_DB_OVERRIDE_QUERY_KEYS = _DB_NAME_QUERY_KEYS | frozenset({"dsn"})
 _MIGRATION_CREATED_ROLES: tuple[str, ...] = ("cerebro_app", "cerebro_maint")
-_ROLE_CLEANUP_SQL: dict[str, str] = {
-    "cerebro_app": (
-        "DO $$\n"
-        "BEGIN\n"
-        "    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cerebro_app') THEN\n"
-        '        DROP ROLE "cerebro_app";\n'
-        "    END IF;\n"
-        "EXCEPTION\n"
-        "    WHEN dependent_objects_still_exist\n"
-        "      OR undefined_object\n"
-        "      OR insufficient_privilege THEN\n"
-        "        NULL;\n"
-        "END\n"
-        "$$"
-    ),
-    "cerebro_maint": (
-        "DO $$\n"
-        "BEGIN\n"
-        "    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cerebro_maint') THEN\n"
-        '        DROP ROLE "cerebro_maint";\n'
-        "    END IF;\n"
-        "EXCEPTION\n"
-        "    WHEN dependent_objects_still_exist\n"
-        "      OR undefined_object\n"
-        "      OR insufficient_privilege THEN\n"
-        "        NULL;\n"
-        "END\n"
-        "$$"
-    ),
-}
-_CLUSTER_ROLE_LOCK_ID = 640_911_804_211
+_ASYNCPG_CONNECT_SIGNATURE = inspect.signature(asyncpg.connect)
+
+
+@dataclass(frozen=True)
+class _MigrationServer:
+    url: str
+    is_ephemeral: bool = False
 
 
 @dataclass(frozen=True)
@@ -89,6 +70,63 @@ def _to_async_url(url: str) -> str:
     )
 
 
+def _validate_asyncpg_url(url: str) -> dict[str, object]:
+    parsed = make_url(_to_async_url(url))
+    args, connect_kwargs = parsed.get_dialect()().create_connect_args(parsed)
+    try:
+        _ASYNCPG_CONNECT_SIGNATURE.bind(*args, **connect_kwargs)
+    except TypeError as exc:
+        raise ValueError(
+            f"Unsupported asyncpg connection option in URL: {exc}"
+        ) from exc
+    return dict(connect_kwargs)
+
+
+def _normalize_server_url(raw_url: str) -> str:
+    parsed = make_url(raw_url)
+    backend = parsed.drivername.split("+", 1)[0]
+    if backend not in {"postgres", "postgresql"}:
+        raise ValueError(f"Expected a PostgreSQL URL, got driver {parsed.drivername!r}")
+
+    candidates: list[str] = []
+    if parsed.database:
+        candidates.append(parsed.database)
+
+    for raw_key, raw_val in parse_qsl(urlsplit(raw_url).query, keep_blank_values=True):
+        lowered = raw_key.lower()
+        if lowered == "dsn":
+            raise ValueError(
+                "Ambiguous server URL: query parameter 'dsn' is not allowed"
+            )
+        if lowered in _DB_NAME_QUERY_KEYS:
+            if not raw_val.strip():
+                raise ValueError(
+                    f"Ambiguous server URL: empty database query parameter {raw_key!r}"
+                )
+            candidates.append(raw_val)
+
+    distinct_dbs = dict.fromkeys(candidates)
+    if not distinct_dbs:
+        raise ValueError("Server URL must specify a database name")
+    if len(distinct_dbs) > 1:
+        raise ValueError(
+            f"Ambiguous server URL: conflicting database targets {tuple(distinct_dbs)!r}"
+        )
+
+    resolved_db = next(iter(distinct_dbs))
+    override_keys = tuple(
+        key for key in parsed.query if key.lower() in _DB_OVERRIDE_QUERY_KEYS
+    )
+    if override_keys:
+        parsed = parsed.difference_update_query(override_keys)
+    normalized = parsed.set(
+        drivername="postgresql",
+        database=resolved_db,
+    ).render_as_string(hide_password=False)
+    _validate_asyncpg_url(normalized)
+    return normalized
+
+
 def _with_database(base_url: str, db_name: str) -> str:
     parsed = make_url(base_url)
     override_keys = tuple(
@@ -103,8 +141,7 @@ def _with_database(base_url: str, db_name: str) -> str:
 
 
 def _effective_asyncpg_database(url: str) -> str | None:
-    parsed = make_url(_to_async_url(url))
-    _, connect_kwargs = parsed.get_dialect()().create_connect_args(parsed)
+    connect_kwargs = _validate_asyncpg_url(url)
     database = connect_kwargs.get("database")
     return str(database) if database is not None else None
 
@@ -119,59 +156,46 @@ async def _existing_migration_roles(connection: AsyncConnection) -> set[str]:
     return {str(row[0]) for row in rows}
 
 
-async def _cleanup_created_migration_roles(
-    connection: AsyncConnection,
-    preexisting_roles: set[str],
-) -> None:
-    for role in _MIGRATION_CREATED_ROLES:
-        if role in preexisting_roles:
-            continue
-        await connection.execute(text(_ROLE_CLEANUP_SQL[role]))
-
-
 @asynccontextmanager
-async def _disposable_database(base_url: str) -> AsyncIterator[str]:
+async def _disposable_database(
+    base_url: str,
+    *,
+    allow_role_creation: bool = False,
+) -> AsyncIterator[str]:
+    normalized_base_url = _normalize_server_url(base_url)
+    base_db = make_url(normalized_base_url).database
+    assert base_db is not None
+
     db_name = f"oauth_drop_test_{uuid.uuid4().hex[:12]}"
-    base_dbs = {
-        name
-        for name in (make_url(base_url).database, _effective_asyncpg_database(base_url))
-        if name is not None
-    }
-    disposable_url = _with_database(base_url, db_name)
+    disposable_url = _with_database(normalized_base_url, db_name)
     assert _effective_asyncpg_database(disposable_url) == db_name
-    assert db_name not in base_dbs
+    assert db_name != base_db
+    assert db_name != _effective_asyncpg_database(normalized_base_url)
 
     admin_engine = create_async_engine(
-        _to_async_url(base_url),
+        _to_async_url(normalized_base_url),
         isolation_level="AUTOCOMMIT",
         poolclass=NullPool,
     )
-    created = False
     try:
         async with admin_engine.connect() as admin_conn:
-            await admin_conn.execute(
-                text("SELECT pg_advisory_lock(:lock_id)"),
-                {"lock_id": _CLUSTER_ROLE_LOCK_ID},
-            )
+            if not allow_role_creation:
+                existing_roles = await _existing_migration_roles(admin_conn)
+                missing_roles = sorted(set(_MIGRATION_CREATED_ROLES) - existing_roles)
+                if missing_roles:
+                    missing_list = ", ".join(missing_roles)
+                    raise RuntimeError(
+                        "External migration test server is missing required "
+                        f"cluster roles: {missing_list}. Pre-create them "
+                        "before running against MIGRATION_TEST_DATABASE_URL."
+                    )
+            await admin_conn.execute(text(f'CREATE DATABASE "{db_name}"'))
             try:
-                preexisting_roles = await _existing_migration_roles(admin_conn)
-                await admin_conn.execute(text(f'CREATE DATABASE "{db_name}"'))
-                created = True
                 yield disposable_url
             finally:
-                try:
-                    if created:
-                        await admin_conn.execute(
-                            text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
-                        )
-                        await _cleanup_created_migration_roles(
-                            admin_conn, preexisting_roles
-                        )
-                finally:
-                    await admin_conn.execute(
-                        text("SELECT pg_advisory_unlock(:lock_id)"),
-                        {"lock_id": _CLUSTER_ROLE_LOCK_ID},
-                    )
+                await admin_conn.execute(
+                    text(f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)')
+                )
     finally:
         await admin_engine.dispose()
 
@@ -278,23 +302,37 @@ async def _assert_oauth_schema_absent(connection: AsyncConnection) -> None:
     assert remaining_indexes == []
 
 
-@pytest.fixture(name="server_database_url", scope="module")
-def server_database_url_fixture() -> Iterator[str]:
+@contextmanager
+def _migration_server() -> Iterator[_MigrationServer]:
     url = os.environ.get("MIGRATION_TEST_DATABASE_URL")
     if url:
-        yield url
+        yield _MigrationServer(url=_normalize_server_url(url), is_ephemeral=False)
         return
 
     with managed_postgres_container(image="postgres:16-alpine") as container:
-        yield (
+        raw_url = (
             f"postgresql://{container.username}:{container.password}"
             f"@{container.get_container_host_ip()}:{container.get_exposed_port(5432)}"
             f"/{container.dbname}"
         )
+        yield _MigrationServer(url=_normalize_server_url(raw_url), is_ephemeral=True)
 
 
-async def _run_round_trip(server_database_url: str) -> None:
-    async with _disposable_database(server_database_url) as disposable_url:
+@pytest.fixture(name="migration_server", scope="module")
+def migration_server_fixture() -> Iterator[_MigrationServer]:
+    with _migration_server() as server:
+        yield server
+
+
+async def _run_round_trip(
+    server_database_url: str,
+    *,
+    allow_role_creation: bool = False,
+) -> None:
+    async with _disposable_database(
+        server_database_url,
+        allow_role_creation=allow_role_creation,
+    ) as disposable_url:
         _run_alembic(disposable_url, "upgrade", PARENT_REVISION)
 
         engine = create_async_engine(_to_async_url(disposable_url), poolclass=NullPool)
@@ -376,22 +414,31 @@ async def _run_round_trip(server_database_url: str) -> None:
 
 @pytest.mark.asyncio
 async def test_oauth_accounts_drop_migration_round_trip(
-    server_database_url: str,
+    migration_server: _MigrationServer,
 ) -> None:
-    await _run_round_trip(server_database_url)
+    await _run_round_trip(
+        migration_server.url,
+        allow_role_creation=migration_server.is_ephemeral,
+    )
 
 
 @pytest.mark.asyncio
 async def test_oauth_accounts_drop_migration_is_repeatable_on_reused_server_url(
-    server_database_url: str,
+    migration_server: _MigrationServer,
 ) -> None:
-    await _run_round_trip(server_database_url)
-    await _run_round_trip(server_database_url)
+    await _run_round_trip(
+        migration_server.url,
+        allow_role_creation=migration_server.is_ephemeral,
+    )
+    await _run_round_trip(
+        migration_server.url,
+        allow_role_creation=migration_server.is_ephemeral,
+    )
 
 
 @pytest.mark.asyncio
 async def test_oauth_accounts_drop_migration_ignores_inherited_migration_database_url(
-    server_database_url: str,
+    migration_server: _MigrationServer,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv(
@@ -399,29 +446,81 @@ async def test_oauth_accounts_drop_migration_ignores_inherited_migration_databas
         "postgresql://owner:secret@127.0.0.1:1/owner_never_touch",
     )
     monkeypatch.setenv("ALEMBIC_CONFIG", "/nonexistent/evil-alembic.ini")
-    await _run_round_trip(server_database_url)
+    await _run_round_trip(
+        migration_server.url,
+        allow_role_creation=migration_server.is_ephemeral,
+    )
 
 
 @pytest.mark.asyncio
-async def test_oauth_accounts_drop_migration_preserves_sibling_connection_and_cleans_roles(
-    server_database_url: str,
+async def test_oauth_accounts_drop_migration_force_drops_live_target_and_preserves_sibling(
+    migration_server: _MigrationServer,
 ) -> None:
+    normalized_url = _normalize_server_url(migration_server.url)
     sibling_engine = create_async_engine(
-        _to_async_url(server_database_url),
+        _to_async_url(normalized_url),
         isolation_level="AUTOCOMMIT",
         poolclass=NullPool,
     )
+    target_engine: AsyncEngine | None = None
+    target_conn: AsyncConnection | None = None
     try:
         async with sibling_engine.connect() as sibling_conn:
-            pid_before = await sibling_conn.scalar(text("SELECT pg_backend_pid()"))
-            assert pid_before is not None
+            sibling_pid_before = await sibling_conn.scalar(
+                text("SELECT pg_backend_pid()")
+            )
+            assert sibling_pid_before is not None
             roles_before = await _existing_migration_roles(sibling_conn)
 
-            await _run_round_trip(server_database_url)
+            async with _disposable_database(
+                normalized_url,
+                allow_role_creation=migration_server.is_ephemeral,
+            ) as disposable_url:
+                target_db = make_url(disposable_url).database
+                assert target_db is not None
+                target_engine = create_async_engine(
+                    _to_async_url(disposable_url),
+                    isolation_level="AUTOCOMMIT",
+                    poolclass=NullPool,
+                )
+                target_conn = await target_engine.connect()
+                target_pid = await target_conn.scalar(text("SELECT pg_backend_pid()"))
+                assert target_pid is not None
+                assert target_pid != sibling_pid_before
+                assert (
+                    await target_conn.scalar(text("SELECT current_database()"))
+                    == target_db
+                )
 
-            pid_after = await sibling_conn.scalar(text("SELECT pg_backend_pid()"))
-            assert pid_after == pid_before
+            sibling_pid_after = await sibling_conn.scalar(
+                text("SELECT pg_backend_pid()")
+            )
+            assert sibling_pid_after == sibling_pid_before
+            assert (
+                await sibling_conn.scalar(
+                    text("SELECT count(*) FROM pg_database WHERE datname = :db"),
+                    {"db": target_db},
+                )
+                == 0
+            )
+            assert (
+                await sibling_conn.scalar(
+                    text("SELECT count(*) FROM pg_stat_activity WHERE pid = :pid"),
+                    {"pid": target_pid},
+                )
+                == 0
+            )
+            assert target_conn is not None
+            with pytest.raises((DBAPIError, OSError)):
+                await target_conn.scalar(text("SELECT 1"))
+
             roles_after = await _existing_migration_roles(sibling_conn)
             assert roles_after == roles_before
     finally:
+        if target_conn is not None:
+            with suppress(Exception):
+                await target_conn.close()
+        if target_engine is not None:
+            with suppress(Exception):
+                await target_engine.dispose()
         await sibling_engine.dispose()

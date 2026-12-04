@@ -17,7 +17,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Iterator
-from contextlib import asynccontextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 import asyncpg
 import pytest
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
 
 import src.models.db  # noqa: F401 - register all ORM models on Base.metadata
 from src.models.db.base import Base, BaseModel
@@ -62,19 +63,44 @@ class _FakeAsyncConnection:
         *,
         fail_on_sql: str | None = None,
         existing_roles: set[str] | None = None,
+        dropped_dbs: set[str] | None = None,
+        events: list[tuple[str, str | None, str]] | None = None,
     ) -> None:
         self._url = url
+        self._db_name = make_url(url).database
         self._executed = executed
         self._fail_on_sql = fail_on_sql
-        self._existing_roles = existing_roles or set()
+        self._existing_roles = (
+            set(existing_roles) if existing_roles is not None else set()
+        )
+        self._dropped_dbs = dropped_dbs if dropped_dbs is not None else set()
+        self._events = events
+        self._closed = False
+
+    def _ensure_not_force_dropped(self) -> None:
+        if self._db_name is not None and self._db_name in self._dropped_dbs:
+            raise DBAPIError(
+                "SELECT 1",
+                {},
+                RuntimeError("terminating connection due to administrator command"),
+            )
 
     async def execute(
         self, statement: Any, params: dict[str, Any] | None = None
     ) -> _FakeResult:
+        self._ensure_not_force_dropped()
         sql = str(statement)
         self._executed.append((self._url, sql, params))
+        if self._events is not None:
+            self._events.append(("sql", self._db_name, sql))
         if self._fail_on_sql and self._fail_on_sql in sql:
             raise RuntimeError("injected query failure")
+        drop_match = re.search(
+            r'DROP DATABASE IF EXISTS "([^"]+)" WITH \(FORCE\)',
+            sql,
+        )
+        if drop_match:
+            self._dropped_dbs.add(drop_match.group(1))
         responses: list[tuple[bool, list[tuple[Any, ...]]]] = [
             (
                 "FROM pg_roles" in sql and "rolname" in sql,
@@ -127,14 +153,46 @@ class _FakeAsyncConnection:
                 return _FakeResult(rows)
         return _FakeResult([])
 
-    async def scalar(self, statement: Any) -> Any:
+    async def scalar(self, statement: Any, params: dict[str, Any] | None = None) -> Any:
+        self._ensure_not_force_dropped()
         sql = str(statement)
-        self._executed.append((self._url, sql, None))
+        self._executed.append((self._url, sql, params))
+        if self._events is not None:
+            self._events.append(("sql", self._db_name, sql))
         if "to_regclass('public.oauth_accounts')" in sql:
             return None
         if "pg_backend_pid()" in sql:
-            return 4242
+            return (
+                4242
+                if self._db_name and not self._db_name.startswith("oauth_drop_test_")
+                else 9191
+            )
+        if "current_database()" in sql:
+            return self._db_name
         return 0
+
+    async def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            if self._events is not None:
+                self._events.append(("close", self._db_name, self._url))
+
+
+class _FakeAsyncConnectContext:
+    def __init__(self, conn: _FakeAsyncConnection) -> None:
+        self._conn = conn
+
+    def __await__(self) -> Any:
+        async def _open() -> _FakeAsyncConnection:
+            return self._conn
+
+        return _open().__await__()
+
+    async def __aenter__(self) -> _FakeAsyncConnection:
+        return self._conn
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self._conn.close()
 
 
 class _FakeAsyncEngine:
@@ -147,6 +205,8 @@ class _FakeAsyncEngine:
         *,
         fail_on_sql: str | None = None,
         existing_roles: set[str] | None = None,
+        dropped_dbs: set[str] | None = None,
+        events: list[tuple[str, str | None, str]] | None = None,
     ) -> None:
         self.connect_args = _effective_asyncpg_connect_args(url)
         self.url = url
@@ -155,18 +215,25 @@ class _FakeAsyncEngine:
         self._disposed = disposed
         self._fail_on_sql = fail_on_sql
         self._existing_roles = existing_roles
+        self._dropped_dbs = dropped_dbs
+        self._events = events
 
-    @asynccontextmanager
-    async def connect(self) -> Any:
-        yield _FakeAsyncConnection(
-            self.url,
-            self._executed,
-            fail_on_sql=self._fail_on_sql,
-            existing_roles=self._existing_roles,
+    def connect(self) -> _FakeAsyncConnectContext:
+        return _FakeAsyncConnectContext(
+            _FakeAsyncConnection(
+                self.url,
+                self._executed,
+                fail_on_sql=self._fail_on_sql,
+                existing_roles=self._existing_roles,
+                dropped_dbs=self._dropped_dbs,
+                events=self._events,
+            )
         )
 
     async def dispose(self) -> None:
         self._disposed.append(self.url)
+        if self._events is not None:
+            self._events.append(("dispose", make_url(self.url).database, self.url))
 
 
 def test_run_alembic_sets_both_database_url_and_migration_database_url(
@@ -250,7 +317,13 @@ async def test_disposable_database_creates_fresh_db_and_drops_on_exit_and_error(
     created_engines: list[_FakeAsyncEngine] = []
 
     def fake_engine(url: str, **kwargs: Any) -> _FakeAsyncEngine:
-        eng = _FakeAsyncEngine(url, kwargs, executed, disposed)
+        eng = _FakeAsyncEngine(
+            url,
+            kwargs,
+            executed,
+            disposed,
+            existing_roles={"cerebro_app", "cerebro_maint"},
+        )
         created_engines.append(eng)
         return eng
 
@@ -310,7 +383,13 @@ async def test_round_trip_is_repeatable_against_reused_migration_test_database_u
     alembic_calls: list[tuple[list[str], str, str]] = []
 
     def fake_engine(url: str, **kwargs: Any) -> _FakeAsyncEngine:
-        return _FakeAsyncEngine(url, kwargs, executed, disposed)
+        return _FakeAsyncEngine(
+            url,
+            kwargs,
+            executed,
+            disposed,
+            existing_roles={"cerebro_app", "cerebro_maint"},
+        )
 
     def fake_subprocess_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
         env = kwargs["env"]
@@ -423,16 +502,33 @@ def test_with_database_strips_query_db_overrides_for_effective_asyncpg_target(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server_url",
+    [
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?database=shared_base&ssl=disable",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?DATABASE=shared_base&ssl=disable",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?dbname=shared_base&ssl=disable",
+        "postgresql://tester:pw@127.0.0.1:5432/?dbname=shared_base&ssl=disable",
+    ],
+)
 async def test_round_trip_with_query_database_param_targets_disposable_db_in_alembic(
     monkeypatch: pytest.MonkeyPatch,
+    server_url: str,
 ) -> None:
-    server_url = "postgresql://tester:pw@127.0.0.1:5432/shared_base?database=shared_base&ssl=disable"
     executed: list[tuple[str, str, dict[str, Any] | None]] = []
     disposed: list[str] = []
     alembic_envs: list[dict[str, str]] = []
+    engine_urls: list[str] = []
 
     def fake_engine(url: str, **kwargs: Any) -> _FakeAsyncEngine:
-        return _FakeAsyncEngine(url, kwargs, executed, disposed)
+        engine_urls.append(url)
+        return _FakeAsyncEngine(
+            url,
+            kwargs,
+            executed,
+            disposed,
+            existing_roles={"cerebro_app", "cerebro_maint"},
+        )
 
     def fake_subprocess_run(_cmd: list[str], **kwargs: Any) -> SimpleNamespace:
         alembic_envs.append(dict(kwargs["env"]))
@@ -444,11 +540,97 @@ async def test_round_trip_with_query_database_param_targets_disposable_db_in_ale
         await drop_mod._run_round_trip(server_url)
 
     assert len(alembic_envs) == 4
+    admin_connect_args = _effective_asyncpg_connect_args(engine_urls[0])
+    assert admin_connect_args["database"] == "shared_base"
+    assert admin_connect_args["ssl"] == "disable"
+    assert "dbname" not in admin_connect_args
+    assert "DATABASE" not in admin_connect_args
+
     resolved_url = _resolve_alembic_env_url(alembic_envs[0])
     connect_args = _effective_asyncpg_connect_args(resolved_url)
     assert connect_args["database"].startswith("oauth_drop_test_")
     assert connect_args["database"] != "shared_base"
     assert connect_args["ssl"] == "disable"
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_url"),
+    [
+        (
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?database=shared_base&ssl=disable",
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?ssl=disable",
+        ),
+        (
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?DATABASE=shared_base&ssl=disable",
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?ssl=disable",
+        ),
+        (
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?dbname=shared_base&ssl=disable",
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?ssl=disable",
+        ),
+        (
+            "postgresql://tester:pw@127.0.0.1:5432/?DBNAME=shared_base&ssl=disable",
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?ssl=disable",
+        ),
+        (
+            "postgres://tester:p%40ss@127.0.0.1:5432/base_db",
+            "postgresql://tester:p%40ss@127.0.0.1:5432/base_db",
+        ),
+    ],
+)
+def test_normalize_server_url_normalizes_unambiguous_db_params(
+    raw_url: str,
+    expected_url: str,
+) -> None:
+    normalized = drop_mod._normalize_server_url(raw_url)
+    assert normalized == expected_url
+    connect_args = _effective_asyncpg_connect_args(drop_mod._to_async_url(normalized))
+    assert "dbname" not in connect_args
+    assert "DATABASE" not in connect_args
+    assert "dsn" not in connect_args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "postgresql://tester:pw@127.0.0.1:5432/other_path?database=shared_base",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?DATABASE=other_db",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?dbname=other_db",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?database=shared_base&database=other",
+        "postgresql://tester:pw@127.0.0.1:5432/?database=a&dbname=b",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?dsn=postgresql://owner:pw@127.0.0.1:5432/shared_base",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?DSN=postgresql://owner:pw@127.0.0.1:5432/shared_base",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?dbname=",
+        "postgresql://tester:pw@127.0.0.1:5432",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?sslmode=disable",
+        "sqlite:///tmp/not_postgres.db",
+    ],
+)
+async def test_ambiguous_or_invalid_server_urls_rejected_before_any_connection(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_url: str,
+) -> None:
+    engine_calls: list[str] = []
+
+    def fail_if_called(url: str, **_kwargs: Any) -> Any:
+        engine_calls.append(url)
+        pytest.fail(f"create_async_engine must not be called for invalid URL: {url}")
+
+    monkeypatch.setattr(drop_mod, "create_async_engine", fail_if_called)
+
+    with pytest.raises(ValueError):
+        drop_mod._normalize_server_url(bad_url)
+
+    with pytest.raises(ValueError):
+        async with drop_mod._disposable_database(bad_url):
+            pytest.fail("body must not run for invalid URL")
+
+    monkeypatch.setenv("MIGRATION_TEST_DATABASE_URL", bad_url)
+    with pytest.raises(ValueError), drop_mod._migration_server():
+        pytest.fail("server context must not yield for invalid URL")
+
+    assert engine_calls == []
 
 
 def test_sslmode_query_param_is_rejected_by_asyncpg_connect() -> None:
@@ -535,18 +717,17 @@ def test_migration_created_roles_inventory_matches_alembic_versions() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("existing_roles", "expected_dropped", "expected_preserved"),
+    ("existing_roles", "expected_missing"),
     [
-        (set(), {"cerebro_app", "cerebro_maint"}, set()),
-        ({"cerebro_app"}, {"cerebro_maint"}, {"cerebro_app"}),
-        ({"cerebro_app", "cerebro_maint"}, set(), {"cerebro_app", "cerebro_maint"}),
+        (set(), ("cerebro_app", "cerebro_maint")),
+        ({"cerebro_app"}, ("cerebro_maint",)),
+        ({"cerebro_maint"}, ("cerebro_app",)),
     ],
 )
-async def test_disposable_database_cleans_only_newly_created_cluster_roles_under_advisory_lock(
+async def test_external_disposable_database_requires_both_roles_before_create(
     monkeypatch: pytest.MonkeyPatch,
     existing_roles: set[str],
-    expected_dropped: set[str],
-    expected_preserved: set[str],
+    expected_missing: tuple[str, ...],
 ) -> None:
     base_url = "postgresql://tester:pw@127.0.0.1:5432/shared_base_db?ssl=disable"
     executed: list[tuple[str, str, dict[str, Any] | None]] = []
@@ -559,11 +740,53 @@ async def test_disposable_database_cleans_only_newly_created_cluster_roles_under
 
     monkeypatch.setattr(drop_mod, "create_async_engine", fake_engine)
 
-    async with drop_mod._disposable_database(base_url) as disposable_url:
-        db_name = urlsplit(disposable_url).path.lstrip("/")
+    with pytest.raises(RuntimeError) as exc_info:
+        async with drop_mod._disposable_database(base_url):
+            pytest.fail("body must not run when required external roles are missing")
+
+    message = str(exc_info.value)
+    for role in expected_missing:
+        assert role in message
+    sqls = [sql for _, sql, _ in executed]
+    assert any("FROM pg_roles" in sql for sql in sqls)
+    assert all("CREATE DATABASE" not in sql for sql in sqls)
+    assert all("DROP DATABASE" not in sql for sql in sqls)
+    assert all("DROP ROLE" not in sql for sql in sqls)
+    assert all("pg_advisory_lock" not in sql for sql in sqls)
+    assert len(disposed) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raise_in_body", [False, True])
+async def test_external_disposable_database_never_drops_roles_or_uses_advisory_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    raise_in_body: bool,
+) -> None:
+    base_url = "postgresql://tester:pw@127.0.0.1:5432/shared_base_db?ssl=disable"
+    executed: list[tuple[str, str, dict[str, Any] | None]] = []
+    disposed: list[str] = []
+
+    def fake_engine(url: str, **kwargs: Any) -> _FakeAsyncEngine:
+        return _FakeAsyncEngine(
+            url,
+            kwargs,
+            executed,
+            disposed,
+            existing_roles={"cerebro_app", "cerebro_maint"},
+        )
+
+    monkeypatch.setattr(drop_mod, "create_async_engine", fake_engine)
+
+    if raise_in_body:
+        with pytest.raises(RuntimeError, match="boom"):
+            async with drop_mod._disposable_database(base_url) as disposable_url:
+                db_name = urlsplit(disposable_url).path.lstrip("/")
+                raise RuntimeError("boom")
+    else:
+        async with drop_mod._disposable_database(base_url) as disposable_url:
+            db_name = urlsplit(disposable_url).path.lstrip("/")
 
     sqls = [sql for _, sql, _ in executed]
-    lock_idx = next(i for i, sql in enumerate(sqls) if "pg_advisory_lock" in sql)
     roles_idx = next(i for i, sql in enumerate(sqls) if "FROM pg_roles" in sql)
     create_idx = next(
         i for i, sql in enumerate(sqls) if f'CREATE DATABASE "{db_name}"' in sql
@@ -573,37 +796,20 @@ async def test_disposable_database_cleans_only_newly_created_cluster_roles_under
         for i, sql in enumerate(sqls)
         if f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)' in sql
     )
-    unlock_idx = next(i for i, sql in enumerate(sqls) if "pg_advisory_unlock" in sql)
-
-    assert lock_idx < roles_idx < create_idx < drop_db_idx < unlock_idx
-
-    for role in expected_dropped:
-        role_drop_indices = [
-            i
-            for i, sql in enumerate(sqls)
-            if f'DROP ROLE "{role}"' in sql
-            and "dependent_objects_still_exist" in sql
-            and "undefined_object" in sql
-            and "insufficient_privilege" in sql
-        ]
-        assert len(role_drop_indices) == 1
-        assert drop_db_idx < role_drop_indices[0] < unlock_idx
-
-    for role in expected_preserved:
-        assert all(f'DROP ROLE "{role}"' not in sql for sql in sqls)
-
-    lock_params = [params for _, sql, params in executed if "pg_advisory_lock" in sql]
-    unlock_params = [
-        params for _, sql, params in executed if "pg_advisory_unlock" in sql
-    ]
-    assert lock_params == unlock_params == [{"lock_id": drop_mod._CLUSTER_ROLE_LOCK_ID}]
+    assert roles_idx < create_idx < drop_db_idx
+    assert all("DROP ROLE" not in sql for sql in sqls)
+    assert all("pg_advisory_lock" not in sql for sql in sqls)
+    assert all("pg_advisory_unlock" not in sql for sql in sqls)
+    assert len(disposed) == 1
 
 
 @pytest.mark.asyncio
-async def test_disposable_database_cleans_roles_and_unlocks_on_body_exception(
+@pytest.mark.parametrize("raise_in_body", [False, True])
+async def test_ephemeral_disposable_database_allows_role_creation_without_role_cleanup(
     monkeypatch: pytest.MonkeyPatch,
+    raise_in_body: bool,
 ) -> None:
-    base_url = "postgresql://tester:pw@127.0.0.1:5432/shared_base_db?ssl=disable"
+    base_url = "postgresql://tester:pw@127.0.0.1:5432/ephemeral_base_db"
     executed: list[tuple[str, str, dict[str, Any] | None]] = []
     disposed: list[str] = []
 
@@ -612,22 +818,79 @@ async def test_disposable_database_cleans_roles_and_unlocks_on_body_exception(
 
     monkeypatch.setattr(drop_mod, "create_async_engine", fake_engine)
 
-    with pytest.raises(RuntimeError, match="boom"):
-        async with drop_mod._disposable_database(base_url) as disposable_url:
+    if raise_in_body:
+        with pytest.raises(RuntimeError, match="ephemeral boom"):
+            async with drop_mod._disposable_database(
+                base_url, allow_role_creation=True
+            ) as disposable_url:
+                db_name = urlsplit(disposable_url).path.lstrip("/")
+                raise RuntimeError("ephemeral boom")
+    else:
+        async with drop_mod._disposable_database(
+            base_url, allow_role_creation=True
+        ) as disposable_url:
             db_name = urlsplit(disposable_url).path.lstrip("/")
-            raise RuntimeError("boom")
 
     sqls = [sql for _, sql, _ in executed]
+    create_idx = next(
+        i for i, sql in enumerate(sqls) if f'CREATE DATABASE "{db_name}"' in sql
+    )
     drop_db_idx = next(
         i
         for i, sql in enumerate(sqls)
         if f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)' in sql
     )
-    unlock_idx = next(i for i, sql in enumerate(sqls) if "pg_advisory_unlock" in sql)
-    for role in ("cerebro_app", "cerebro_maint"):
-        role_idx = next(i for i, sql in enumerate(sqls) if f'DROP ROLE "{role}"' in sql)
-        assert drop_db_idx < role_idx < unlock_idx
+    assert create_idx < drop_db_idx
+    assert all("DROP ROLE" not in sql for sql in sqls)
+    assert all("pg_advisory_lock" not in sql for sql in sqls)
+    assert all("pg_advisory_unlock" not in sql for sql in sqls)
     assert len(disposed) == 1
+
+
+def test_migration_server_fixture_distinguishes_external_and_ephemeral_servers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    container_started = False
+
+    class _FakeContainer:
+        username = "pguser"
+        password = "pgpassword"
+        dbname = "testdb"
+
+        def get_container_host_ip(self) -> str:
+            return "127.0.0.1"
+
+        def get_exposed_port(self, _port: int) -> int:
+            return 54321
+
+    @contextmanager
+    def fake_managed_postgres_container(**_kwargs: Any) -> Iterator[_FakeContainer]:
+        nonlocal container_started
+        container_started = True
+        yield _FakeContainer()
+
+    monkeypatch.setattr(
+        drop_mod, "managed_postgres_container", fake_managed_postgres_container
+    )
+
+    monkeypatch.setenv(
+        "MIGRATION_TEST_DATABASE_URL",
+        "postgresql://ext:pw@127.0.0.1:5432/ext_db?dbname=ext_db&ssl=disable",
+    )
+    with drop_mod._migration_server() as external_server:
+        assert external_server == drop_mod._MigrationServer(
+            url="postgresql://ext:pw@127.0.0.1:5432/ext_db?ssl=disable",
+            is_ephemeral=False,
+        )
+    assert not container_started
+
+    monkeypatch.delenv("MIGRATION_TEST_DATABASE_URL", raising=False)
+    with drop_mod._migration_server() as ephemeral_server:
+        assert ephemeral_server == drop_mod._MigrationServer(
+            url="postgresql://pguser:pgpassword@127.0.0.1:54321/testdb",
+            is_ephemeral=True,
+        )
+    assert container_started
 
 
 @pytest.mark.asyncio
@@ -648,7 +911,13 @@ async def test_disposable_database_normalizes_postgres_schemes(
 
     def fake_engine(url: str, **kwargs: Any) -> _FakeAsyncEngine:
         engine_urls.append(url)
-        return _FakeAsyncEngine(url, kwargs, executed, disposed)
+        return _FakeAsyncEngine(
+            url,
+            kwargs,
+            executed,
+            disposed,
+            existing_roles={"cerebro_app", "cerebro_maint"},
+        )
 
     monkeypatch.setattr(drop_mod, "create_async_engine", fake_engine)
 
@@ -671,7 +940,12 @@ async def test_disposable_database_does_not_drop_when_create_fails(
 
     def fake_engine(url: str, **kwargs: Any) -> _FakeAsyncEngine:
         return _FakeAsyncEngine(
-            url, kwargs, executed, disposed, fail_on_sql="CREATE DATABASE"
+            url,
+            kwargs,
+            executed,
+            disposed,
+            fail_on_sql="CREATE DATABASE",
+            existing_roles={"cerebro_app", "cerebro_maint"},
         )
 
     monkeypatch.setattr(drop_mod, "create_async_engine", fake_engine)
@@ -682,26 +956,34 @@ async def test_disposable_database_does_not_drop_when_create_fails(
 
     assert all("DROP DATABASE" not in sql for _, sql, _ in executed)
     assert all("DROP ROLE" not in sql for _, sql, _ in executed)
-    lock_params = [params for _, sql, params in executed if "pg_advisory_lock" in sql]
-    unlock_params = [
-        params for _, sql, params in executed if "pg_advisory_unlock" in sql
-    ]
-    assert lock_params == unlock_params
-    assert len(lock_params) == 1
+    assert all("pg_advisory_lock" not in sql for _, sql, _ in executed)
     assert len(disposed) == 1
 
 
 @pytest.mark.asyncio
-async def test_integration_entrypoints_delegate_with_conflicting_env_and_repeatability(
+async def test_integration_entrypoints_delegate_with_conflicting_env_and_live_force_drop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    server_url = "postgresql://tester:pw@127.0.0.1:5432/reused_server_db"
+    raw_server_url = (
+        "postgresql://tester:pw@127.0.0.1:5432/reused_server_db?dbname=reused_server_db"
+    )
+    server = drop_mod._MigrationServer(url=raw_server_url, is_ephemeral=False)
     executed: list[tuple[str, str, dict[str, Any] | None]] = []
     disposed: list[str] = []
+    dropped_dbs: set[str] = set()
+    events: list[tuple[str, str | None, str]] = []
     alembic_envs: list[dict[str, str]] = []
 
     def fake_engine(url: str, **kwargs: Any) -> _FakeAsyncEngine:
-        return _FakeAsyncEngine(url, kwargs, executed, disposed)
+        return _FakeAsyncEngine(
+            url,
+            kwargs,
+            executed,
+            disposed,
+            existing_roles={"cerebro_app", "cerebro_maint"},
+            dropped_dbs=dropped_dbs,
+            events=events,
+        )
 
     def fake_subprocess_run(_cmd: list[str], **kwargs: Any) -> SimpleNamespace:
         alembic_envs.append(dict(kwargs["env"]))
@@ -711,28 +993,70 @@ async def test_integration_entrypoints_delegate_with_conflicting_env_and_repeata
     monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
 
     await drop_mod.test_oauth_accounts_drop_migration_ignores_inherited_migration_database_url(
-        server_url, monkeypatch
+        server, monkeypatch
     )
     assert len(alembic_envs) == 4
     for env in alembic_envs:
         assert env["DATABASE_URL"] == env["MIGRATION_DATABASE_URL"]
         assert "ALEMBIC_CONFIG" not in env
         assert "owner_never_touch" not in env["MIGRATION_DATABASE_URL"]
-        assert env["DATABASE_URL"] != server_url
+        assert "reused_server_db" not in env["DATABASE_URL"]
 
     await (
         drop_mod.test_oauth_accounts_drop_migration_is_repeatable_on_reused_server_url(
-            server_url
+            server
         )
     )
     assert len(alembic_envs) == 12
-    await drop_mod.test_oauth_accounts_drop_migration_preserves_sibling_connection_and_cleans_roles(
-        server_url
-    )
-    assert len(alembic_envs) == 16
     distinct_dbs = {urlsplit(e["DATABASE_URL"]).path.lstrip("/") for e in alembic_envs}
-    assert len(distinct_dbs) == 4
+    assert len(distinct_dbs) == 3
     assert "reused_server_db" not in distinct_dbs
+
+    # Force-drop live test must keep target backend open while DROP DATABASE ... WITH (FORCE) runs
+    executed.clear()
+    disposed.clear()
+    dropped_dbs.clear()
+    events.clear()
+
+    await drop_mod.test_oauth_accounts_drop_migration_force_drops_live_target_and_preserves_sibling(
+        server
+    )
+
+    assert len(dropped_dbs) == 1
+    target_db = next(iter(dropped_dbs))
+    target_open_idx = next(
+        i
+        for i, (kind, db, detail) in enumerate(events)
+        if kind == "sql" and db == target_db and "pg_backend_pid()" in detail
+    )
+    force_drop_idx = next(
+        i
+        for i, (kind, _db, detail) in enumerate(events)
+        if kind == "sql"
+        and f'DROP DATABASE IF EXISTS "{target_db}" WITH (FORCE)' in detail
+    )
+    target_close_idx = next(
+        i
+        for i, (kind, db, _detail) in enumerate(events)
+        if kind == "close" and db == target_db
+    )
+    target_dispose_idx = next(
+        i
+        for i, (kind, db, _detail) in enumerate(events)
+        if kind == "dispose" and db == target_db
+    )
+    sibling_pid_indices = [
+        i
+        for i, (kind, db, detail) in enumerate(events)
+        if kind == "sql" and db == "reused_server_db" and "pg_backend_pid()" in detail
+    ]
+    assert target_open_idx < force_drop_idx < target_close_idx
+    assert force_drop_idx < target_dispose_idx
+    assert len(sibling_pid_indices) >= 2
+    assert sibling_pid_indices[0] < force_drop_idx < sibling_pid_indices[-1]
+    assert all(
+        "DROP ROLE" not in detail for kind, _db, detail in events if kind == "sql"
+    )
 
 
 def _extract_markdown_section(doc: str, heading: str) -> str:
