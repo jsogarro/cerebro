@@ -43,7 +43,7 @@ _DIALECT_URL_OPTIONS = frozenset({"prepared_statement_cache_size"})
 
 def _effective_asyncpg_connect_args(url: str) -> dict[str, Any]:
     """Return effective SQLAlchemy asyncpg connect kwargs and verify driver args."""
-    parsed = make_url(url)
+    parsed = make_url(url, keep_blank_values=True)
     args, kwargs = parsed.get_dialect()().create_connect_args(parsed)
     assert args == []
     driver_kwargs = dict(kwargs)
@@ -795,6 +795,166 @@ async def test_sqlalchemy_asyncpg_dialect_consumes_prepared_statement_cache_size
     assert captured_driver_kwargs[0]["database"] == "shared_base"
     assert captured_driver_kwargs[0]["ssl"] == "disable"
     assert "prepared_statement_cache_size" not in captured_driver_kwargs[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?database=other",
+        "postgresql://u#1:pw@127.0.0.1:5432/shared_base?database=other",
+        "postgresql://tester:pw@127.0.0.1#alias:5432/shared_base?database=other",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?dbname=other",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?DATABASE=other",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?database=shared_base&database=other",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?dsn=postgresql://owner:pw@127.0.0.1:5432/owner",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?database=",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?dbname",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?database=shared_base#other",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base#?database=other",
+        "postgresql://tester:p?database=other@127.0.0.1:5432/shared_base",
+    ],
+)
+async def test_literal_hash_authority_with_conflicting_routing_keys_rejected_before_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_url: str,
+) -> None:
+    engine_calls: list[str] = []
+
+    def fail_if_called(url: str, **_kwargs: Any) -> Any:
+        engine_calls.append(url)
+        pytest.fail(f"create_async_engine must not be called for invalid URL: {url}")
+
+    monkeypatch.setattr(drop_mod, "create_async_engine", fail_if_called)
+
+    with pytest.raises(ValueError):
+        drop_mod._normalize_server_url(bad_url)
+
+    with pytest.raises(ValueError):
+        async with drop_mod._disposable_database(bad_url):
+            pytest.fail("body must not run for conflicting URL")
+
+    monkeypatch.setenv("MIGRATION_TEST_DATABASE_URL", bad_url)
+    with pytest.raises(ValueError), drop_mod._migration_server():
+        pytest.fail("server context must not yield for conflicting URL")
+
+    assert engine_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?unknown_opt=",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?unknown_opt",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?sslmode=",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?sslmode",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&unknown_opt=",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&unknown_opt",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&prepared_statement_cache_size=",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?ssl=disable&unknown_opt=",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?ssl=disable&unknown_opt",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?ssl=",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?ssl",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?timeout=",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?=",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?=val",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?database=shared_base&database=",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?database=shared_base&database",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?unknown_opt=",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?unknown_opt",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?prepared_statement_cache_size=",
+        "postgresql://tester:p#w@127.0.0.1:5432/shared_base?prepared_statement_cache_size",
+    ],
+)
+async def test_blank_and_bare_query_options_rejected_before_normalization_and_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_url: str,
+) -> None:
+    engine_calls: list[str] = []
+
+    def fail_if_called(url: str, **_kwargs: Any) -> Any:
+        engine_calls.append(url)
+        pytest.fail(f"create_async_engine must not be called for invalid URL: {url}")
+
+    monkeypatch.setattr(drop_mod, "create_async_engine", fail_if_called)
+
+    with pytest.raises(ValueError):
+        drop_mod._normalize_server_url(bad_url)
+
+    with pytest.raises(ValueError):
+        drop_mod._validate_asyncpg_url(bad_url)
+
+    if "database" not in bad_url.lower():
+        disposable = drop_mod._with_database(bad_url, "oauth_drop_test_0123456789ab")
+        with pytest.raises(ValueError):
+            drop_mod._validate_asyncpg_url(disposable)
+
+    with pytest.raises(ValueError):
+        async with drop_mod._disposable_database(bad_url):
+            pytest.fail("body must not run for invalid query option URL")
+
+    monkeypatch.setenv("MIGRATION_TEST_DATABASE_URL", bad_url)
+    with pytest.raises(ValueError), drop_mod._migration_server():
+        pytest.fail("server context must not yield for invalid query option URL")
+
+    assert engine_calls == []
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_url", "expected_kwargs"),
+    [
+        (
+            "postgresql://tester:p#w@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&ssl=disable",
+            "postgresql://tester:p%23w@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&ssl=disable",
+            {"password": "p#w", "prepared_statement_cache_size": 0, "ssl": "disable"},
+        ),
+        (
+            "postgresql://tester:p#w@127.0.0.1:5432/shared_base?database=shared_base&prepared_statement_cache_size=0&ssl=disable&timeout=30",
+            "postgresql://tester:p%23w@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&ssl=disable&timeout=30",
+            {
+                "password": "p#w",
+                "prepared_statement_cache_size": 0,
+                "ssl": "disable",
+                "timeout": "30",
+            },
+        ),
+        (
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&timeout=30&command_timeout=10&statement_cache_size=0&target_session_attrs=read-write&ssl=disable",
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?command_timeout=10&prepared_statement_cache_size=0&ssl=disable&statement_cache_size=0&target_session_attrs=read-write&timeout=30",
+            {
+                "password": "pw",
+                "prepared_statement_cache_size": 0,
+                "timeout": "30",
+                "command_timeout": "10",
+                "statement_cache_size": "0",
+                "target_session_attrs": "read-write",
+                "ssl": "disable",
+            },
+        ),
+    ],
+)
+def test_literal_hash_authority_and_known_asyncpg_options_preserved_when_unambiguous(
+    raw_url: str,
+    expected_url: str,
+    expected_kwargs: dict[str, Any],
+) -> None:
+    normalized = drop_mod._normalize_server_url(raw_url)
+    assert normalized == expected_url
+
+    validated = drop_mod._validate_asyncpg_url(normalized)
+    assert validated["database"] == "shared_base"
+    for key, expected in expected_kwargs.items():
+        assert validated[key] == expected
+
+    disposable = drop_mod._with_database(normalized, "oauth_drop_test_0123456789ab")
+    disposable_args = _effective_asyncpg_connect_args(
+        drop_mod._to_async_url(disposable)
+    )
+    assert disposable_args["database"] == "oauth_drop_test_0123456789ab"
+    for key, expected in expected_kwargs.items():
+        assert disposable_args[key] == expected
 
 
 @pytest.mark.parametrize("config_filename", ["alembic.ini", "pyproject.toml"])

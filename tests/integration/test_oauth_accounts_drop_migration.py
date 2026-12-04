@@ -20,8 +20,8 @@ from urllib.parse import parse_qsl, urlsplit
 import asyncpg
 import pytest
 from sqlalchemy import text
-from sqlalchemy.engine import make_url
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ArgumentError, DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -65,21 +65,37 @@ def _alembic_env(url: str) -> dict[str, str]:
 
 def _to_async_url(url: str) -> str:
     return (
-        make_url(url)
+        make_url(url, keep_blank_values=True)
         .set(drivername="postgresql+asyncpg")
         .render_as_string(hide_password=False)
     )
 
 
-def _validate_dialect_options(
-    url: str,
-    dialect_kwargs: dict[str, object],
-) -> None:
-    for raw_key, raw_val in parse_qsl(urlsplit(url).query, keep_blank_values=True):
-        if raw_key in _SQLALCHEMY_ASYNCPG_URL_OPTIONS and not raw_val.strip():
+def _query_items(raw_url: str, parsed: URL) -> tuple[tuple[str, str], ...]:
+    items: list[tuple[str, str]] = []
+    for key, value in parsed.query.items():
+        if isinstance(value, tuple):
+            items.extend((key, item) for item in value)
+        else:
+            items.append((key, value))
+    seen = set(items)
+    for raw_key, raw_val in parse_qsl(urlsplit(raw_url).query, keep_blank_values=True):
+        pair = (raw_key, raw_val)
+        if pair not in seen:
+            items.append(pair)
+            seen.add(pair)
+    return tuple(items)
+
+
+def _validate_query_items(query_items: tuple[tuple[str, str], ...]) -> None:
+    for raw_key, raw_val in query_items:
+        if not raw_val.strip():
             raise ValueError(
-                f"Invalid SQLAlchemy asyncpg option {raw_key!r}: value cannot be empty"
+                f"Invalid URL query option {raw_key!r}: value cannot be empty"
             )
+
+
+def _validate_dialect_options(dialect_kwargs: dict[str, object]) -> None:
     if "prepared_statement_cache_size" in dialect_kwargs:
         cache_size = dialect_kwargs["prepared_statement_cache_size"]
         if not isinstance(cache_size, int) or cache_size < 0:
@@ -90,10 +106,11 @@ def _validate_dialect_options(
 
 
 def _validate_asyncpg_url(url: str) -> dict[str, object]:
-    parsed = make_url(_to_async_url(url))
+    parsed = make_url(url, keep_blank_values=True).set(drivername="postgresql+asyncpg")
+    _validate_query_items(_query_items(url, parsed))
     try:
         args, connect_kwargs = parsed.get_dialect()().create_connect_args(parsed)
-    except (TypeError, ValueError) as exc:
+    except (ArgumentError, TypeError, ValueError) as exc:
         raise ValueError(
             f"Unsupported asyncpg connection option in URL: {exc}"
         ) from exc
@@ -104,7 +121,7 @@ def _validate_asyncpg_url(url: str) -> dict[str, object]:
         for key in _SQLALCHEMY_ASYNCPG_URL_OPTIONS
         if key in driver_kwargs
     }
-    _validate_dialect_options(url, dialect_kwargs)
+    _validate_dialect_options(dialect_kwargs)
     try:
         _ASYNCPG_CONNECT_SIGNATURE.bind(*args, **driver_kwargs)
     except TypeError as exc:
@@ -115,7 +132,7 @@ def _validate_asyncpg_url(url: str) -> dict[str, object]:
 
 
 def _normalize_server_url(raw_url: str) -> str:
-    parsed = make_url(raw_url)
+    parsed = make_url(raw_url, keep_blank_values=True)
     backend = parsed.drivername.split("+", 1)[0]
     if backend not in {"postgres", "postgresql"}:
         raise ValueError(f"Expected a PostgreSQL URL, got driver {parsed.drivername!r}")
@@ -124,7 +141,8 @@ def _normalize_server_url(raw_url: str) -> str:
     if parsed.database:
         candidates.append(parsed.database)
 
-    for raw_key, raw_val in parse_qsl(urlsplit(raw_url).query, keep_blank_values=True):
+    query_items = _query_items(raw_url, parsed)
+    for raw_key, raw_val in query_items:
         lowered = raw_key.lower()
         if lowered == "dsn":
             raise ValueError(
@@ -151,7 +169,6 @@ def _normalize_server_url(raw_url: str) -> str:
     )
     if override_keys:
         parsed = parsed.difference_update_query(override_keys)
-    _validate_dialect_options(raw_url, {})
     normalized = parsed.set(
         drivername="postgresql",
         database=resolved_db,
@@ -161,7 +178,7 @@ def _normalize_server_url(raw_url: str) -> str:
 
 
 def _with_database(base_url: str, db_name: str) -> str:
-    parsed = make_url(base_url)
+    parsed = make_url(base_url, keep_blank_values=True)
     override_keys = tuple(
         key for key in parsed.query if key.lower() in _DB_OVERRIDE_QUERY_KEYS
     )
