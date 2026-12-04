@@ -1905,17 +1905,27 @@ function nextUploadRevalidateDelayMs(result: EnrichedEvidenceEntry): number | nu
   return result.retryable ? UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS : null;
 }
 
+function isRawExplicitSourcePurged(item: unknown): boolean {
+  return (
+    isRecord(item) &&
+    readString(item, 'source_type') === 'uploaded_document' &&
+    readString(item, 'source_status') === 'source_purged'
+  );
+}
+
 function enrichedEntryVersion(entry: EnrichedEvidenceEntry): UploadVersion {
+  const isExplicitPurged = isRawExplicitSourcePurged(entry.item);
   const isLive =
-    entry.uploadReceipt !== undefined ||
-    (isRecord(entry.item) &&
-      readString(entry.item, 'source_type') === 'uploaded_document' &&
-      readString(entry.item, 'source_status') !== 'source_purged' &&
-      (parseAvailabilityState(entry.item.availability ?? entry.item.availability_status).state ===
-        'available' ||
-        readString(entry.item, 'excerpt') !== null));
+    !isExplicitPurged &&
+    (entry.uploadReceipt !== undefined ||
+      (isRecord(entry.item) &&
+        readString(entry.item, 'source_type') === 'uploaded_document' &&
+        (parseAvailabilityState(entry.item.availability ?? entry.item.availability_status).state ===
+          'available' ||
+          readString(entry.item, 'excerpt') !== null)));
   return {
     isLive,
+    isExplicitSourcePurged: isExplicitPurged,
     dispatchedAt: entry.dispatchedAt ?? entry.uploadReceipt?.receivedAt ?? null,
     sequence: entry.dispatchSequence,
   };
@@ -2785,8 +2795,18 @@ export function expireStaleUploadEvidence(
   );
 }
 
+function isExplicitSourcePurged(item: Evidence): boolean {
+  return (
+    item.sourceType === 'uploaded_document' &&
+    item.availability === 'unavailable' &&
+    item.rawAvailability === 'source_purged' &&
+    item.excerpt === null
+  );
+}
+
 interface UploadVersion {
   isLive: boolean;
+  isExplicitSourcePurged?: boolean;
   dispatchedAt: number | null;
   sequence?: number;
 }
@@ -2806,18 +2826,28 @@ function rejectBySequence(existing: UploadVersion, incoming: UploadVersion): boo
   return !existing.isLive && incoming.isLive;
 }
 
-function shouldRejectUploadUpdate(existing: UploadVersion, incoming: UploadVersion): boolean {
-  if (existing.dispatchedAt === null && existing.sequence === undefined) return false;
-  if (incoming.dispatchedAt === null && incoming.sequence === undefined) {
-    return !existing.isLive && incoming.isLive;
-  }
-  const sequenceDecision = rejectBySequence(existing, incoming);
-  if (sequenceDecision !== null) return sequenceDecision;
+function rejectByExplicitPurge(existing: UploadVersion, incoming: UploadVersion): boolean | null {
+  if (existing.isExplicitSourcePurged && !incoming.isExplicitSourcePurged) return true;
+  if (!existing.isExplicitSourcePurged && incoming.isExplicitSourcePurged) return false;
+  return null;
+}
+
+function rejectByDispatchedAt(existing: UploadVersion, incoming: UploadVersion): boolean {
   if (isOlderDispatchedAt(existing, incoming)) return true;
   if (existing.dispatchedAt !== null && incoming.dispatchedAt === existing.dispatchedAt) {
     return !existing.isLive && incoming.isLive;
   }
   return false;
+}
+
+function shouldRejectUploadUpdate(existing: UploadVersion, incoming: UploadVersion): boolean {
+  const purgeDecision = rejectByExplicitPurge(existing, incoming);
+  if (purgeDecision !== null) return purgeDecision;
+  if (existing.dispatchedAt === null && existing.sequence === undefined) return false;
+  if (incoming.dispatchedAt === null && incoming.sequence === undefined) {
+    return !existing.isLive && incoming.isLive;
+  }
+  return rejectBySequence(existing, incoming) ?? rejectByDispatchedAt(existing, incoming);
 }
 
 function readExistingUploadVersion(
@@ -2827,9 +2857,29 @@ function readExistingUploadVersion(
   const watermark = contract.uploadExcerptWatermarks?.[item.id];
   return {
     isLive: isLiveUploadExcerpt(item),
+    isExplicitSourcePurged: isExplicitSourcePurged(item),
     dispatchedAt: watermark?.dispatchedAt ?? contract.uploadExcerptReceivedAt?.[item.id] ?? null,
     sequence: watermark?.sequence,
   };
+}
+
+function isWatermarkStrictlyNewer(
+  existing: UploadEvidenceWatermark | undefined,
+  candidate: UploadEvidenceWatermark,
+): boolean {
+  if (existing === undefined) return true;
+  if (candidate.sequence !== undefined && existing.sequence !== undefined) {
+    return (
+      candidate.sequence > existing.sequence ||
+      (candidate.sequence === existing.sequence && candidate.dispatchedAt > existing.dispatchedAt)
+    );
+  }
+  if (candidate.dispatchedAt > existing.dispatchedAt) return true;
+  return (
+    candidate.dispatchedAt === existing.dispatchedAt &&
+    existing.sequence === undefined &&
+    candidate.sequence !== undefined
+  );
 }
 
 function updateUploadReceipts(
@@ -2851,11 +2901,24 @@ function updateUploadReceipts(
 
 function updateUploadWatermarks(
   existing: Readonly<Record<string, UploadEvidenceWatermark>> | undefined,
-  entry: { evidenceId: string; dispatchedAt: number | null; sequence?: number },
+  entry: {
+    evidenceId: string;
+    dispatchedAt: number | null;
+    sequence?: number;
+    priorDispatchedAt?: number | null;
+  },
 ): Record<string, UploadEvidenceWatermark> | undefined {
   const nextWatermarks: Record<string, UploadEvidenceWatermark> = existing ? { ...existing } : {};
+  let current = nextWatermarks[entry.evidenceId];
+  if (current === undefined && entry.priorDispatchedAt !== undefined && entry.priorDispatchedAt !== null) {
+    current = buildWatermark(entry.priorDispatchedAt);
+    nextWatermarks[entry.evidenceId] = current;
+  }
   if (entry.dispatchedAt !== null) {
-    nextWatermarks[entry.evidenceId] = buildWatermark(entry.dispatchedAt, entry.sequence);
+    const candidate = buildWatermark(entry.dispatchedAt, entry.sequence);
+    if (isWatermarkStrictlyNewer(current, candidate)) {
+      nextWatermarks[entry.evidenceId] = candidate;
+    }
   }
   return Object.keys(nextWatermarks).length > 0 ? nextWatermarks : undefined;
 }
@@ -2941,9 +3004,11 @@ export function applyUploadEvidenceUpdate(
   const isLive = isLiveUploadExcerpt(update.evidence);
   const nextReceipt = isLive ? update.receivedAt : null;
   const updateTimestamp = update.dispatchedAt ?? nextReceipt;
+  const existingVersion = readExistingUploadVersion(contract, existingItem);
   if (
-    shouldRejectUploadUpdate(readExistingUploadVersion(contract, existingItem), {
+    shouldRejectUploadUpdate(existingVersion, {
       isLive,
+      isExplicitSourcePurged: isExplicitSourcePurged(update.evidence),
       dispatchedAt: updateTimestamp,
       sequence: update.dispatchSequence,
     })
@@ -2969,6 +3034,7 @@ export function applyUploadEvidenceUpdate(
       evidenceId: id,
       dispatchedAt: updateTimestamp,
       sequence: update.dispatchSequence,
+      priorDispatchedAt: existingVersion.dispatchedAt,
     }),
     retryableState: resolveRetryableState(contract, {
       evidenceId: id,
@@ -3020,6 +3086,27 @@ function syncMapEntry<V>(map: Map<string, V>, key: string, value: V | undefined)
   else map.set(key, value);
 }
 
+function readItemWatermark(
+  contract: EvidenceCollectionContract,
+  item: Evidence,
+): UploadEvidenceWatermark | undefined {
+  const watermark = contract.uploadExcerptWatermarks?.[item.id];
+  if (watermark !== undefined) return watermark;
+  const receivedAt = contract.uploadExcerptReceivedAt?.[item.id];
+  return receivedAt === undefined ? undefined : buildWatermark(receivedAt);
+}
+
+function mergeHigherWatermark(
+  watermarks: Map<string, UploadEvidenceWatermark>,
+  evidenceId: string,
+  candidate: UploadEvidenceWatermark | undefined,
+): boolean {
+  if (candidate === undefined) return false;
+  if (!isWatermarkStrictlyNewer(watermarks.get(evidenceId), candidate)) return false;
+  watermarks.set(evidenceId, candidate);
+  return true;
+}
+
 function copyPriorUploadMetadata(
   previous: EvidenceCollectionContract,
   prior: Evidence,
@@ -3032,8 +3119,7 @@ function copyPriorUploadMetadata(
     prior.id,
     isLive ? previous.uploadExcerptWallReceivedAt?.[prior.id] : undefined,
   );
-  const priorWatermark = previous.uploadExcerptWatermarks?.[prior.id];
-  if (priorWatermark !== undefined) acc.watermarks.set(prior.id, priorWatermark);
+  mergeHigherWatermark(acc.watermarks, prior.id, readItemWatermark(previous, prior));
   if (isEvidenceIdRetryable(previous, prior.id)) {
     acc.retryableIds.add(prior.id);
     syncMapEntry(acc.retryReceipts, prior.id, previous.uploadExcerptRetryAt?.[prior.id]);
@@ -3063,6 +3149,15 @@ function finalizeReconciledRetryableState(
   return {};
 }
 
+function isSameRunUploadPair(prior: Evidence | undefined, item: Evidence): prior is Evidence {
+  return (
+    prior !== undefined &&
+    prior.runId === item.runId &&
+    item.sourceType === 'uploaded_document' &&
+    prior.sourceType === 'uploaded_document'
+  );
+}
+
 export function reconcileEvidenceCollection(
   previous: EvidenceCollectionContract | undefined,
   next: EvidenceCollectionContract,
@@ -3080,15 +3175,23 @@ export function reconcileEvidenceCollection(
   let hasRetryableTracking =
     next.retryableUploadEvidenceIds !== undefined ||
     previous.retryableUploadEvidenceIds !== undefined;
-  let keptAnyPrior = false;
+  let reconciledAny = false;
   const items = next.items.map((item) => {
     const pair = { prior: previousById.get(item.id), item };
-    if (!shouldKeepPriorUploadItem(previous, next, pair)) return item;
-    keptAnyPrior = true;
+    if (!shouldKeepPriorUploadItem(previous, next, pair)) {
+      if (
+        isSameRunUploadPair(pair.prior, item) &&
+        mergeHigherWatermark(acc.watermarks, item.id, readItemWatermark(previous, pair.prior))
+      ) {
+        reconciledAny = true;
+      }
+      return item;
+    }
+    reconciledAny = true;
     if (copyPriorUploadMetadata(previous, pair.prior, acc)) hasRetryableTracking = true;
     return pair.prior;
   });
-  if (!keptAnyPrior) return next;
+  if (!reconciledAny) return next;
   return buildUpdatedEvidenceContract(next, {
     items,
     receipts: acc.receipts.size > 0 ? Object.fromEntries(acc.receipts) : undefined,

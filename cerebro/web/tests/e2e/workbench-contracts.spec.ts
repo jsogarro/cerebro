@@ -197,6 +197,28 @@ function buildRawUploadMeta(runId: string, id: string, purged = false): Record<s
   };
 }
 
+async function withAcceleratedRevalidationTimers<T>(run: () => Promise<T>): Promise<T> {
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = ((
+    callback: (...args: unknown[]) => void,
+    delay?: number,
+    ...args: unknown[]
+  ) => {
+    const effectiveDelay =
+      typeof delay === 'number' &&
+      delay >= UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS - 5_000 &&
+      delay <= UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS
+        ? 5
+        : delay;
+    return originalSetTimeout(callback, effectiveDelay, ...args);
+  }) as typeof globalThis.setTimeout;
+  try {
+    return await run();
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+  }
+}
+
 async function runAntiStarvationTrial(
   totalUploads: number,
 ): Promise<{ normalCompleted: number; highCompleted: number; peak: number }> {
@@ -1602,9 +1624,41 @@ test.describe('workbench transport contracts', () => {
     expect(afterTieLive).toBe(afterPurge);
     expect(afterTieLive.items[0]?.excerpt).toBeNull();
 
-    // Genuinely newer live response (dispatchedAt=60s > 30s) IS accepted.
-    const afterNewerLive = applyUploadEvidenceUpdate(
+    // Explicit source_purged is terminal: even a newer live response cannot restore plaintext.
+    const afterNewerLiveOnPurged = applyUploadEvidenceUpdate(
       afterPurge,
+      {
+        evidence: newerLiveEvidence,
+        receivedAt: 60_000,
+        wallReceivedAt: 1_060_000,
+        dispatchedAt: 60_000,
+        retryable: false,
+      },
+      { monotonicMs: 61_000, wallMs: 1_061_000 },
+    );
+    expect(afterNewerLiveOnPurged).toBe(afterPurge);
+    expect(afterNewerLiveOnPurged.items[0]?.excerpt).toBeNull();
+
+    // Non-source_purged unavailable retains dispatch-order rules: genuinely newer live (60s > 30s) IS accepted.
+    const genericUnavailable = adaptEvidence({
+      ...unavailableEvidenceFixture,
+      evidence_id: 'ev-upload-wm',
+      source_type: 'uploaded_document',
+      excerpt: null,
+    }).value;
+    if (!genericUnavailable) throw new Error('Expected generic unavailable fixture');
+    const afterGenericUnavailable = applyUploadEvidenceUpdate(
+      singleUploadCurrent,
+      {
+        evidence: genericUnavailable,
+        receivedAt: null,
+        dispatchedAt: 30_000,
+        retryable: true,
+      },
+      { monotonicMs: 35_000, wallMs: 1_035_000 },
+    );
+    const afterNewerLive = applyUploadEvidenceUpdate(
+      afterGenericUnavailable,
       {
         evidence: newerLiveEvidence,
         receivedAt: 60_000,
@@ -1784,14 +1838,48 @@ test.describe('workbench transport contracts', () => {
     expect(reconciledTie.items[0]?.excerpt).toBeNull();
     expect(reconciledTie.uploadExcerptReceivedAt).toBeUndefined();
 
-    // Strictly newer live collection publication (seq 6 > seq 5) is accepted.
+    // Explicit source_purged is terminal: even a strictly newer live collection (seq 6 > seq 5) stays purged.
     const newerCollection = {
       ...liveInitial,
       uploadExcerptReceivedAt: { 'ev-upload-reconcile': 60_000 },
       uploadExcerptWallReceivedAt: { 'ev-upload-reconcile': 1_060_000 },
       uploadExcerptWatermarks: { 'ev-upload-reconcile': { dispatchedAt: 60_000, sequence: 6 } },
     };
-    const reconciledNewer = reconcileEvidenceCollection(cachedPurged, newerCollection);
+    const reconciledNewerOnPurged = reconcileEvidenceCollection(cachedPurged, newerCollection);
+    expect(reconciledNewerOnPurged.items[0]).toMatchObject({
+      id: 'ev-upload-reconcile',
+      availability: 'unavailable',
+      rawAvailability: 'source_purged',
+      excerpt: null,
+    });
+    expect(reconciledNewerOnPurged.uploadExcerptReceivedAt).toBeUndefined();
+
+    // Non-source_purged unavailable retains watermark ordering: strictly newer live (seq 6 > seq 5) IS accepted.
+    const genericUnavailableEvidence = adaptEvidence({
+      ...unavailableEvidenceFixture,
+      evidence_id: 'ev-upload-reconcile',
+      run_id: 'run-reconcile',
+      source_type: 'uploaded_document',
+      excerpt: null,
+    }).value;
+    if (!genericUnavailableEvidence) throw new Error('Expected generic unavailable evidence');
+    const cachedUnavailable = applyUploadEvidenceUpdate(
+      {
+        ...liveInitial,
+        uploadExcerptReceivedAt: { 'ev-upload-reconcile': 30_000 },
+        uploadExcerptWallReceivedAt: { 'ev-upload-reconcile': 1_030_000 },
+        uploadExcerptWatermarks: { 'ev-upload-reconcile': { dispatchedAt: 30_000, sequence: 2 } },
+      },
+      {
+        evidence: genericUnavailableEvidence,
+        receivedAt: null,
+        dispatchedAt: 30_000,
+        dispatchSequence: 5,
+        retryable: true,
+      },
+      { monotonicMs: 31_000, wallMs: 1_031_000 },
+    );
+    const reconciledNewer = reconcileEvidenceCollection(cachedUnavailable, newerCollection);
     expect(reconciledNewer.items[0]).toMatchObject({
       id: 'ev-upload-reconcile',
       availability: 'available',
@@ -2343,6 +2431,405 @@ test.describe('workbench transport contracts', () => {
       const attempt5 = await fetchRunEvidence(runId);
       expect(attempt5.items).toHaveLength(4);
       expect(peakInFlight).toBe(4);
+    });
+  });
+
+  test('treats explicit source_purged as terminal across incremental updates and final reconciliation while preserving transient-error ordering', () => {
+    const runId = 'run-terminal-purge';
+    const evidenceId = 'ev-terminal-purge';
+    const liveCollection = {
+      ...adaptEvidenceCollection({
+        items: [
+          {
+            ...availableEvidenceFixture,
+            evidence_id: evidenceId,
+            run_id: runId,
+            source_type: 'uploaded_document',
+            excerpt: 'Seeded live plaintext',
+          },
+        ],
+      }),
+      uploadExcerptReceivedAt: { [evidenceId]: 31_000 },
+      uploadExcerptWallReceivedAt: { [evidenceId]: 1_031_000 },
+      uploadExcerptWatermarks: { [evidenceId]: { dispatchedAt: 31_000, sequence: 11 } },
+    };
+    const purgedEvidence = adaptEvidence({
+      ...unavailableEvidenceFixture,
+      evidence_id: evidenceId,
+      run_id: runId,
+      source_type: 'uploaded_document',
+      source_status: 'source_purged',
+      excerpt: null,
+    }).value;
+    const transientUnavailable = adaptEvidence({
+      ...unavailableEvidenceFixture,
+      evidence_id: evidenceId,
+      run_id: runId,
+      source_type: 'uploaded_document',
+      excerpt: null,
+    }).value;
+    const newerLive = adaptEvidence({
+      ...availableEvidenceFixture,
+      evidence_id: evidenceId,
+      run_id: runId,
+      source_type: 'uploaded_document',
+      excerpt: 'Newer live plaintext after purge',
+    }).value;
+    if (!purgedEvidence || !transientUnavailable || !newerLive) {
+      throw new Error('Expected upload evidence fixtures');
+    }
+
+    // Incremental update: older-dispatched explicit source_purged overrides newer live refresh and preserves watermark.
+    const purgedIncremental = applyUploadEvidenceUpdate(
+      liveCollection,
+      {
+        evidence: purgedEvidence,
+        receivedAt: null,
+        dispatchedAt: 30_000,
+        dispatchSequence: 10,
+        retryable: false,
+      },
+      { monotonicMs: 35_000, wallMs: 1_035_000 },
+    );
+    expect(purgedIncremental.items[0]).toMatchObject({
+      id: evidenceId,
+      availability: 'unavailable',
+      rawAvailability: 'source_purged',
+      excerpt: null,
+    });
+    expect(purgedIncremental.uploadExcerptReceivedAt).toBeUndefined();
+    expect(purgedIncremental.uploadExcerptWallReceivedAt).toBeUndefined();
+    expect(purgedIncremental.hasRetryableExcerptErrors).toBeUndefined();
+    expect(purgedIncremental.uploadExcerptWatermarks).toEqual({
+      [evidenceId]: { dispatchedAt: 31_000, sequence: 11 },
+    });
+
+    // Once explicitly source_purged, neither a newer live update nor a newer transient 503 can revert it.
+    expect(
+      applyUploadEvidenceUpdate(
+        purgedIncremental,
+        {
+          evidence: newerLive,
+          receivedAt: 60_000,
+          wallReceivedAt: 1_060_000,
+          dispatchedAt: 60_000,
+          dispatchSequence: 12,
+          retryable: false,
+        },
+        { monotonicMs: 61_000, wallMs: 1_061_000 },
+      ),
+    ).toBe(purgedIncremental);
+    expect(
+      applyUploadEvidenceUpdate(
+        purgedIncremental,
+        {
+          evidence: transientUnavailable,
+          receivedAt: null,
+          dispatchedAt: 60_000,
+          dispatchSequence: 12,
+          retryable: true,
+        },
+        { monotonicMs: 61_000, wallMs: 1_061_000 },
+      ),
+    ).toBe(purgedIncremental);
+
+    // Transient 503 dispatched before the live refresh is still rejected (ordering preserved).
+    expect(
+      applyUploadEvidenceUpdate(
+        liveCollection,
+        {
+          evidence: transientUnavailable,
+          receivedAt: null,
+          dispatchedAt: 30_000,
+          dispatchSequence: 10,
+          retryable: true,
+        },
+        { monotonicMs: 35_000, wallMs: 1_035_000 },
+      ),
+    ).toBe(liveCollection);
+
+    // Final reconciliation: older-dispatched explicit source_purged collection overrides newer cached live collection.
+    const olderPurgedCollection: EvidenceCollectionContract = {
+      ...adaptEvidenceCollection({
+        items: [
+          {
+            ...unavailableEvidenceFixture,
+            evidence_id: evidenceId,
+            run_id: runId,
+            source_type: 'uploaded_document',
+            source_status: 'source_purged',
+            excerpt: null,
+          },
+        ],
+      }),
+      uploadExcerptWatermarks: { [evidenceId]: { dispatchedAt: 30_000, sequence: 10 } },
+    };
+    const reconciledPurge = reconcileEvidenceCollection(liveCollection, olderPurgedCollection);
+    expect(reconciledPurge.items[0]).toMatchObject({
+      id: evidenceId,
+      availability: 'unavailable',
+      rawAvailability: 'source_purged',
+      excerpt: null,
+    });
+    expect(reconciledPurge.uploadExcerptReceivedAt).toBeUndefined();
+    expect(reconciledPurge.hasRetryableExcerptErrors).toBeUndefined();
+    expect(reconciledPurge.uploadExcerptWatermarks).toEqual({
+      [evidenceId]: { dispatchedAt: 31_000, sequence: 11 },
+    });
+
+    // Final reconciliation: cached explicit source_purged rejects a newer live collection for the same run.
+    const newerLiveCollection: EvidenceCollectionContract = {
+      ...liveCollection,
+      uploadExcerptReceivedAt: { [evidenceId]: 60_000 },
+      uploadExcerptWallReceivedAt: { [evidenceId]: 1_060_000 },
+      uploadExcerptWatermarks: { [evidenceId]: { dispatchedAt: 60_000, sequence: 12 } },
+    };
+    const reconciledAfterPurge = reconcileEvidenceCollection(
+      olderPurgedCollection,
+      newerLiveCollection,
+    );
+    expect(reconciledAfterPurge.items[0]).toMatchObject({
+      id: evidenceId,
+      availability: 'unavailable',
+      rawAvailability: 'source_purged',
+      excerpt: null,
+    });
+    expect(reconciledAfterPurge.uploadExcerptReceivedAt).toBeUndefined();
+    expect(reconciledAfterPurge.uploadExcerptWatermarks).toEqual({
+      [evidenceId]: { dispatchedAt: 60_000, sequence: 12 },
+    });
+
+    // Final reconciliation: older transient-error collection still loses to newer cached live collection.
+    const olderTransientCollection: EvidenceCollectionContract = {
+      ...adaptEvidenceCollection({
+        items: [
+          {
+            ...unavailableEvidenceFixture,
+            evidence_id: evidenceId,
+            run_id: runId,
+            source_type: 'uploaded_document',
+            excerpt: null,
+          },
+        ],
+      }),
+      hasRetryableExcerptErrors: true,
+      retryableUploadEvidenceIds: [evidenceId],
+      uploadExcerptRetryAt: { [evidenceId]: 30_000 },
+      uploadExcerptWatermarks: { [evidenceId]: { dispatchedAt: 30_000, sequence: 10 } },
+    };
+    const reconciledTransient = reconcileEvidenceCollection(
+      liveCollection,
+      olderTransientCollection,
+    );
+    expect(reconciledTransient.items[0]).toMatchObject({
+      id: evidenceId,
+      availability: 'available',
+      excerpt: 'Seeded live plaintext',
+    });
+    expect(reconciledTransient.hasRetryableExcerptErrors).toBeUndefined();
+  });
+
+  test('applies explicit source_purged metadata dispatched before a seeded live refresh across incremental update, raw return, and reconciliation', async () => {
+    const runId = 'run-contract-slow-meta-purge';
+    const uploadId = 'ev-slow-meta-purge';
+    const siblingId = 'ev-slow-meta-sibling';
+    const cached = buildSeededLiveCollection(runId, [uploadId]);
+    let cacheState: EvidenceCollectionContract = cached;
+    let liveCacheBeforePurge: EvidenceCollectionContract | null = null;
+    const metaGate = createGate();
+    const siblingGate = createGate();
+    const seededResolved = createGate();
+    const updates: UploadEvidenceUpdate[] = [];
+
+    const adapter: AxiosAdapter = async (config) => {
+      const url = config.url ?? '';
+      if (url === `/runs/${runId}/evidence`) {
+        await awaitGateOrAbort(metaGate.promise, config);
+        return buildAxiosResponse(config, {
+          run_id: runId,
+          items: [
+            buildRawUploadMeta(runId, uploadId, true),
+            {
+              evidence_id: siblingId,
+              run_id: runId,
+              source_type: 'search_result',
+              locator: 'char:0-20',
+              content_sha256: 'e'.repeat(64),
+              source_status: 'available',
+            },
+          ],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      if (url === `/runs/${runId}/evidence/${uploadId}/excerpt`) {
+        return buildAxiosResponse(config, {
+          evidence_id: uploadId,
+          run_id: runId,
+          locator: 'char:0-40',
+          content_sha256: 'c'.repeat(64),
+          availability: 'available',
+          excerpt: 'Seeded live excerpt resolved before slow purge metadata',
+        });
+      }
+      if (url === `/runs/${runId}/evidence/${siblingId}/excerpt`) {
+        await awaitGateOrAbort(siblingGate.promise, config);
+        return buildAxiosResponse(config, {
+          evidence_id: siblingId,
+          run_id: runId,
+          locator: 'char:0-20',
+          content_sha256: 'e'.repeat(64),
+          availability: 'available',
+          excerpt: 'Sibling search excerpt',
+        });
+      }
+      throw buildAxiosStatusError(config, 404);
+    };
+
+    const rawResult = await withMockApiAdapter(adapter, async () => {
+      const fetchPromise = fetchRunEvidence(runId, undefined, {
+        cachedEvidence: cached,
+        onUploadUpdate: (update) => {
+          updates.push(update);
+          cacheState = applyUploadEvidenceUpdate(cacheState, update);
+          if (updates.length === 1) {
+            liveCacheBeforePurge = cacheState;
+            seededResolved.resolve();
+          }
+        },
+      });
+      await seededResolved.promise;
+      expect(cacheState.items[0]?.excerpt).toBe(
+        'Seeded live excerpt resolved before slow purge metadata',
+      );
+      metaGate.resolve();
+      await expect.poll(() => updates.length).toBe(2);
+      expect(cacheState.items[0]).toMatchObject({
+        id: uploadId,
+        availability: 'unavailable',
+        rawAvailability: 'source_purged',
+        excerpt: null,
+      });
+      expect(cacheState.uploadExcerptReceivedAt).toBeUndefined();
+      siblingGate.resolve();
+      return fetchPromise;
+    });
+
+    expect(rawResult.items[0]).toMatchObject({
+      id: uploadId,
+      availability: 'unavailable',
+      rawAvailability: 'source_purged',
+      excerpt: null,
+    });
+    expect(rawResult.uploadExcerptReceivedAt).toBeUndefined();
+    expect(rawResult.hasRetryableExcerptErrors).toBeUndefined();
+
+    // Direct reconciliation against the pre-purge live cache (newer sequence) must also accept explicit source_purged.
+    if (liveCacheBeforePurge === null) throw new Error('Expected pre-purge live cache snapshot');
+    const reconciled = reconcileEvidenceCollection(liveCacheBeforePurge, rawResult);
+    expect(reconciled.items[0]).toMatchObject({
+      id: uploadId,
+      availability: 'unavailable',
+      rawAvailability: 'source_purged',
+      excerpt: null,
+    });
+    expect(reconciled.uploadExcerptReceivedAt).toBeUndefined();
+    expect(evidenceRefetchInterval('completed', reconciled, { failureCount: 0 })).toBe(false);
+  });
+
+  test('records confirmed purge from a claimed in-flight seeded refresh in both incremental onUploadUpdate and the raw fetchRunEvidence return', async () => {
+    const runId = 'run-contract-direct-raw-purge';
+    const uploadId = 'ev-direct-raw-purge';
+    const cached = buildSeededRetryCollection(runId, [uploadId]);
+    const metaGate = createGate();
+    const refresh2Started = createGate();
+    const refresh2Gate = createGate();
+    let excerptCalls = 0;
+    const updates: UploadEvidenceUpdate[] = [];
+
+    const adapter: AxiosAdapter = async (config) => {
+      const url = config.url ?? '';
+      if (url === `/runs/${runId}/evidence`) {
+        await awaitGateOrAbort(metaGate.promise, config);
+        return buildAxiosResponse(config, {
+          run_id: runId,
+          items: [buildRawUploadMeta(runId, uploadId)],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      if (url === `/runs/${runId}/evidence/${uploadId}/excerpt`) {
+        excerptCalls += 1;
+        if (excerptCalls === 1) {
+          return buildAxiosResponse(config, {
+            evidence_id: uploadId,
+            run_id: runId,
+            locator: 'char:0-40',
+            content_sha256: 'c'.repeat(64),
+            availability: 'available',
+            excerpt: 'Recovered live plaintext that must not survive in raw return',
+          });
+        }
+        refresh2Started.resolve();
+        await awaitGateOrAbort(refresh2Gate.promise, config);
+        return buildAxiosResponse(config, {
+          evidence_id: uploadId,
+          run_id: runId,
+          locator: 'char:0-40',
+          content_sha256: 'c'.repeat(64),
+          availability: 'unavailable',
+          excerpt: null,
+        });
+      }
+      throw buildAxiosStatusError(config, 404);
+    };
+
+    const rawFinalCollection = await withAcceleratedRevalidationTimers(() =>
+      withMockApiAdapter(adapter, async () => {
+        const fetchPromise = fetchRunEvidence(runId, undefined, {
+          cachedEvidence: cached,
+          onUploadUpdate: (update) => updates.push(update),
+        });
+        await refresh2Started.promise;
+        expect(updates).toHaveLength(1);
+        expect(updates[0]?.evidence).toMatchObject({
+          id: uploadId,
+          availability: 'available',
+          excerpt: 'Recovered live plaintext that must not survive in raw return',
+        });
+
+        // Metadata arrives while refresh #2 is in flight, claiming it with live retry #1 as fallback.
+        metaGate.resolve();
+        await new Promise<void>((resolve) => setTimeout(resolve, 15));
+        refresh2Gate.resolve();
+        return fetchPromise;
+      }),
+    );
+
+    // 1. Independently assert incremental purge publication.
+    expect(excerptCalls).toBe(2);
+    expect(updates).toHaveLength(2);
+    expect(updates[1]?.evidence).toMatchObject({
+      id: uploadId,
+      availability: 'unavailable',
+      excerpt: null,
+    });
+    expect(updates[1]?.receivedAt).toBeNull();
+    expect(updates[1]?.retryable).toBe(false);
+
+    // 2. Independently assert raw returned fetchRunEvidence collection (no reconcileEvidenceCollection masking).
+    expect(rawFinalCollection.items[0]).toMatchObject({
+      id: uploadId,
+      availability: 'unavailable',
+      excerpt: null,
+    });
+    expect(rawFinalCollection.uploadExcerptReceivedAt).toBeUndefined();
+    expect(rawFinalCollection.uploadExcerptWallReceivedAt).toBeUndefined();
+    expect(rawFinalCollection.hasRetryableExcerptErrors).toBeUndefined();
+    expect(rawFinalCollection.retryableUploadEvidenceIds).toBeUndefined();
+    expect(rawFinalCollection.uploadExcerptWatermarks?.[uploadId]).toEqual({
+      dispatchedAt: updates[1]?.dispatchedAt,
+      sequence: updates[1]?.dispatchSequence,
     });
   });
 });

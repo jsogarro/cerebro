@@ -5421,4 +5421,126 @@ test.describe('inspectable run detail', () => {
     }
   });
 
+  test('clears cached plaintext when slow source_purged metadata dispatched before a seeded live refresh arrives afterward', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-slow-meta-source-purged';
+    const uploadId = 'ev-upload-slow-meta-purged';
+    const siblingId = 'ev-search-slow-meta-sibling';
+    const uploadSha = 'a'.repeat(64);
+    const initialExcerpt = 'Initial upload plaintext before slow source_purged metadata poll.';
+    const seededExcerpt = 'Seeded live refresh plaintext dispatched after slow metadata request.';
+    const poll2MetaRequested = createDeferred();
+    const poll2MetaGate = createDeferred();
+    const siblingPoll2Requested = createDeferred();
+    const siblingPoll2Gate = createDeferred();
+    let evidenceCalls = 0;
+    let uploadExcerptCalls = 0;
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify explicit source_purged metadata dispatched before a seeded live refresh clears plaintext in both incremental update and final reconciliation.',
+      onEvidence: async (route) => {
+        evidenceCalls += 1;
+        const call = evidenceCalls;
+        if (call === 2) {
+          poll2MetaRequested.resolve();
+          await poll2MetaGate.promise;
+        }
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: uploadId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:slow-meta-purged',
+              locator: 'char:0-68',
+              content_sha256: uploadSha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: call >= 2 ? 'source_purged' : 'available',
+            },
+            buildSearchBlockerItem(siblingId, 1, 'a'),
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        if (id === siblingId) {
+          if (evidenceCalls === 2) {
+            siblingPoll2Requested.resolve();
+            await siblingPoll2Gate.promise;
+          }
+          await fulfillJson(route, {
+            evidence_id: siblingId,
+            run_id: runId,
+            locator: 'char:0-20',
+            content_sha256: 'a'.repeat(64),
+            availability: 'unavailable',
+            excerpt: null,
+          });
+          return;
+        }
+        if (id !== uploadId) {
+          await route.fulfill({ status: 404, body: '{}' });
+          return;
+        }
+        uploadExcerptCalls += 1;
+        await fulfillJson(route, {
+          evidence_id: uploadId,
+          run_id: runId,
+          locator: 'char:0-68',
+          content_sha256: uploadSha,
+          availability: 'available',
+          excerpt: uploadExcerptCalls === 1 ? initialExcerpt : seededExcerpt,
+        });
+      },
+    });
+
+    try {
+      await page.clock.install();
+      await page.goto(`/app/runs/${runId}`);
+      await expect(page.getByText(initialExcerpt)).toBeVisible();
+      expect(uploadExcerptCalls).toBe(1);
+
+      // t=31.5s: poll #2 dispatches /evidence first (held slow), then seeded live refresh resolves with newer dispatch.
+      await page.clock.runFor(31_500);
+      await poll2MetaRequested.promise;
+      await expect.poll(() => uploadExcerptCalls).toBe(2);
+      await expect(page.getByText(seededExcerpt)).toBeVisible();
+
+      // Pause clock at t=35s so TTL expiry cannot mask stale plaintext, then release slow source_purged metadata.
+      await page.clock.runFor(3_500);
+      const beforePurge = await page.evaluate(() => Date.now());
+      await page.clock.pauseAt(beforePurge + 100);
+      const poll2MetaResponse = page.waitForResponse((response) =>
+        response.url().includes(`/runs/${runId}/evidence`),
+      );
+      poll2MetaGate.resolve();
+      await poll2MetaResponse;
+      await page.clock.runFor(0);
+
+      // Incremental update must clear plaintext immediately while sibling excerpt is still pending.
+      await expect(page.getByText(seededExcerpt)).toHaveCount(0);
+      await expect(page.getByText('(reported as "source_purged")')).toBeVisible();
+
+      // Release sibling excerpt so final collection reconciliation runs; plaintext must stay cleared and polling must stop.
+      await siblingPoll2Requested.promise;
+      siblingPoll2Gate.resolve();
+      await page.clock.runFor(0);
+      await expect(page.getByText(seededExcerpt)).toHaveCount(0);
+      await expect(page.getByText('(reported as "source_purged")')).toBeVisible();
+
+      await page.clock.resume();
+      await page.clock.runFor(60_000);
+      expect(evidenceCalls).toBe(2);
+      expect(uploadExcerptCalls).toBe(2);
+    } finally {
+      poll2MetaGate.resolve();
+      siblingPoll2Gate.resolve();
+    }
+  });
+
 });
