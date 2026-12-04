@@ -27,6 +27,8 @@ import asyncpg
 import pytest
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
 
 import src.models.db  # noqa: F401 - register all ORM models on Base.metadata
 from src.models.db.base import Base, BaseModel
@@ -36,14 +38,20 @@ from tests.integration import test_oauth_accounts_drop_migration as drop_mod
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PERSISTENCE_DOC = REPO_ROOT / "docs" / "reference" / "14-data-model-and-persistence.md"
 _ASYNCPG_CONNECT_SIG = inspect.signature(asyncpg.connect)
+_DIALECT_URL_OPTIONS = frozenset({"prepared_statement_cache_size"})
 
 
 def _effective_asyncpg_connect_args(url: str) -> dict[str, Any]:
-    """Return effective SQLAlchemy asyncpg connect kwargs and verify asyncpg accepts them."""
+    """Return effective SQLAlchemy asyncpg connect kwargs and verify driver args."""
     parsed = make_url(url)
     args, kwargs = parsed.get_dialect()().create_connect_args(parsed)
     assert args == []
-    _ASYNCPG_CONNECT_SIG.bind(**kwargs)
+    driver_kwargs = dict(kwargs)
+    for key in _DIALECT_URL_OPTIONS:
+        if key in driver_kwargs:
+            val = driver_kwargs.pop(key)
+            assert isinstance(val, int) and val >= 0
+    _ASYNCPG_CONNECT_SIG.bind(**driver_kwargs)
     return dict(kwargs)
 
 
@@ -604,6 +612,15 @@ def test_normalize_server_url_normalizes_unambiguous_db_params(
         "postgresql://tester:pw@127.0.0.1:5432/shared_base?dbname=",
         "postgresql://tester:pw@127.0.0.1:5432",
         "postgresql://tester:pw@127.0.0.1:5432/shared_base?sslmode=disable",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&unknown_opt=1",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&sslmode=disable",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=abc",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=-1",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&prepared_statement_cache_size=10",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?PREPARED_STATEMENT_CACHE_SIZE=0",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?async_creator_fn=foo",
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_name_func=foo",
         "sqlite:///tmp/not_postgres.db",
     ],
 )
@@ -622,6 +639,13 @@ async def test_ambiguous_or_invalid_server_urls_rejected_before_any_connection(
     with pytest.raises(ValueError):
         drop_mod._normalize_server_url(bad_url)
 
+    if (
+        bad_url.startswith("postgresql://")
+        and "prepared_statement_cache_size" in bad_url
+    ):
+        with pytest.raises(ValueError):
+            drop_mod._validate_asyncpg_url(bad_url)
+
     with pytest.raises(ValueError):
         async with drop_mod._disposable_database(bad_url):
             pytest.fail("body must not run for invalid URL")
@@ -637,6 +661,140 @@ def test_sslmode_query_param_is_rejected_by_asyncpg_connect() -> None:
     bad_url = "postgresql+asyncpg://tester:pw@127.0.0.1:5432/db?sslmode=disable"
     with pytest.raises(TypeError, match="sslmode"):
         _effective_asyncpg_connect_args(bad_url)
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected_url", "expected_cache_size"),
+    [
+        (
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0",
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0",
+            0,
+        ),
+        (
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=250&ssl=disable",
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=250&ssl=disable",
+            250,
+        ),
+        (
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?dbname=shared_base&prepared_statement_cache_size=0&ssl=disable",
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0&ssl=disable",
+            0,
+        ),
+        (
+            "postgresql+asyncpg://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0",
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?prepared_statement_cache_size=0",
+            0,
+        ),
+    ],
+)
+def test_normalize_and_with_database_preserve_prepared_statement_cache_size(
+    raw_url: str,
+    expected_url: str,
+    expected_cache_size: int,
+) -> None:
+    normalized = drop_mod._normalize_server_url(raw_url)
+    assert normalized == expected_url
+
+    validated = drop_mod._validate_asyncpg_url(normalized)
+    assert validated["prepared_statement_cache_size"] == expected_cache_size
+    assert validated["database"] == "shared_base"
+
+    disposable = drop_mod._with_database(normalized, "oauth_drop_test_deadbeef1234")
+    disposable_validated = drop_mod._validate_asyncpg_url(disposable)
+    assert disposable_validated["prepared_statement_cache_size"] == expected_cache_size
+    assert disposable_validated["database"] == "oauth_drop_test_deadbeef1234"
+    assert make_url(disposable).query["prepared_statement_cache_size"] == str(
+        expected_cache_size
+    )
+
+
+@pytest.mark.asyncio
+async def test_round_trip_and_migration_server_preserve_prepared_statement_cache_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_server_url = (
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base"
+        "?dbname=shared_base&prepared_statement_cache_size=0&ssl=disable"
+    )
+    executed: list[tuple[str, str, dict[str, Any] | None]] = []
+    disposed: list[str] = []
+    engine_urls: list[str] = []
+    alembic_envs: list[dict[str, str]] = []
+
+    def fake_engine(url: str, **kwargs: Any) -> _FakeAsyncEngine:
+        engine_urls.append(url)
+        return _FakeAsyncEngine(
+            url,
+            kwargs,
+            executed,
+            disposed,
+            existing_roles={"cerebro_app", "cerebro_maint"},
+        )
+
+    def fake_subprocess_run(_cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        alembic_envs.append(dict(kwargs["env"]))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    with monkeypatch.context() as mp:
+        mp.setenv("MIGRATION_TEST_DATABASE_URL", raw_server_url)
+        mp.setattr(drop_mod, "create_async_engine", fake_engine)
+        mp.setattr(subprocess, "run", fake_subprocess_run)
+        with drop_mod._migration_server() as server:
+            assert server.url == (
+                "postgresql://tester:pw@127.0.0.1:5432/shared_base"
+                "?prepared_statement_cache_size=0&ssl=disable"
+            )
+            await drop_mod._run_round_trip(server.url)
+
+    assert len(engine_urls) == 2
+    admin_args = _effective_asyncpg_connect_args(engine_urls[0])
+    disposable_engine_args = _effective_asyncpg_connect_args(engine_urls[1])
+    assert admin_args["database"] == "shared_base"
+    assert admin_args["prepared_statement_cache_size"] == 0
+    assert admin_args["ssl"] == "disable"
+    assert disposable_engine_args["database"].startswith("oauth_drop_test_")
+    assert disposable_engine_args["prepared_statement_cache_size"] == 0
+    assert disposable_engine_args["ssl"] == "disable"
+
+    assert len(alembic_envs) == 4
+    resolved_alembic_url = _resolve_alembic_env_url(alembic_envs[0])
+    alembic_args = _effective_asyncpg_connect_args(resolved_alembic_url)
+    assert alembic_args["database"] == disposable_engine_args["database"]
+    assert alembic_args["prepared_statement_cache_size"] == 0
+    assert alembic_args["ssl"] == "disable"
+
+
+@pytest.mark.asyncio
+async def test_sqlalchemy_asyncpg_dialect_consumes_prepared_statement_cache_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw_url = (
+        "postgresql://tester:pw@127.0.0.1:5432/shared_base"
+        "?prepared_statement_cache_size=0&ssl=disable"
+    )
+    normalized = drop_mod._normalize_server_url(raw_url)
+    captured_driver_kwargs: list[dict[str, Any]] = []
+
+    async def fake_asyncpg_connect(*args: Any, **kwargs: Any) -> Any:
+        assert args == ()
+        _ASYNCPG_CONNECT_SIG.bind(**kwargs)
+        captured_driver_kwargs.append(dict(kwargs))
+        raise RuntimeError("intercepted before network")
+
+    monkeypatch.setattr(asyncpg, "connect", fake_asyncpg_connect)
+    engine = create_async_engine(drop_mod._to_async_url(normalized), poolclass=NullPool)
+    try:
+        with pytest.raises(RuntimeError, match="intercepted before network"):
+            async with engine.connect():
+                pass
+    finally:
+        await engine.dispose()
+
+    assert len(captured_driver_kwargs) == 1
+    assert captured_driver_kwargs[0]["database"] == "shared_base"
+    assert captured_driver_kwargs[0]["ssl"] == "disable"
+    assert "prepared_statement_cache_size" not in captured_driver_kwargs[0]
 
 
 @pytest.mark.parametrize("config_filename", ["alembic.ini", "pyproject.toml"])

@@ -36,6 +36,7 @@ PARENT_REVISION = "a1f4c8e2d9b7"
 DROP_REVISION = "e2b4d6f8a1c3"
 _DB_NAME_QUERY_KEYS = frozenset({"database", "dbname"})
 _DB_OVERRIDE_QUERY_KEYS = _DB_NAME_QUERY_KEYS | frozenset({"dsn"})
+_SQLALCHEMY_ASYNCPG_URL_OPTIONS = frozenset({"prepared_statement_cache_size"})
 _MIGRATION_CREATED_ROLES: tuple[str, ...] = ("cerebro_app", "cerebro_maint")
 _ASYNCPG_CONNECT_SIGNATURE = inspect.signature(asyncpg.connect)
 
@@ -70,11 +71,42 @@ def _to_async_url(url: str) -> str:
     )
 
 
+def _validate_dialect_options(
+    url: str,
+    dialect_kwargs: dict[str, object],
+) -> None:
+    for raw_key, raw_val in parse_qsl(urlsplit(url).query, keep_blank_values=True):
+        if raw_key in _SQLALCHEMY_ASYNCPG_URL_OPTIONS and not raw_val.strip():
+            raise ValueError(
+                f"Invalid SQLAlchemy asyncpg option {raw_key!r}: value cannot be empty"
+            )
+    if "prepared_statement_cache_size" in dialect_kwargs:
+        cache_size = dialect_kwargs["prepared_statement_cache_size"]
+        if not isinstance(cache_size, int) or cache_size < 0:
+            raise ValueError(
+                "Invalid SQLAlchemy asyncpg option "
+                f"'prepared_statement_cache_size': {cache_size!r}"
+            )
+
+
 def _validate_asyncpg_url(url: str) -> dict[str, object]:
     parsed = make_url(_to_async_url(url))
-    args, connect_kwargs = parsed.get_dialect()().create_connect_args(parsed)
     try:
-        _ASYNCPG_CONNECT_SIGNATURE.bind(*args, **connect_kwargs)
+        args, connect_kwargs = parsed.get_dialect()().create_connect_args(parsed)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Unsupported asyncpg connection option in URL: {exc}"
+        ) from exc
+
+    driver_kwargs = dict(connect_kwargs)
+    dialect_kwargs = {
+        key: driver_kwargs.pop(key)
+        for key in _SQLALCHEMY_ASYNCPG_URL_OPTIONS
+        if key in driver_kwargs
+    }
+    _validate_dialect_options(url, dialect_kwargs)
+    try:
+        _ASYNCPG_CONNECT_SIGNATURE.bind(*args, **driver_kwargs)
     except TypeError as exc:
         raise ValueError(
             f"Unsupported asyncpg connection option in URL: {exc}"
@@ -119,6 +151,7 @@ def _normalize_server_url(raw_url: str) -> str:
     )
     if override_keys:
         parsed = parsed.difference_update_query(override_keys)
+    _validate_dialect_options(raw_url, {})
     normalized = parsed.set(
         drivername="postgresql",
         database=resolved_db,
