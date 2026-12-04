@@ -178,3 +178,232 @@ def test_languagetool_k8s_manifests_contract() -> None:
     )
     assert lt_image["digest"].startswith("sha256:")
     assert lt_image["digest"] != "sha256:" + "0" * 64
+
+
+@pytest.mark.asyncio
+async def test_k8s_api_secret_wires_replay_hmac_keys_through_secret_key_rotation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Kubernetes ExternalSecret + Deployment must inject replay HMAC keys so pinning survives SECRET_KEY rotation."""
+
+    import base64
+    import json
+    import uuid
+    from datetime import UTC, datetime, timedelta
+
+    from pydantic import BaseModel
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    import src.core.config as config_mod
+    from src.agents.tools.durable_audit import SessionToolAuditStore
+    from src.core.config import Settings
+    from src.core.contracts.capabilities import CapabilityGrant, SensitivityClass
+    from src.core.contracts.trust import TrustClassification
+    from src.core.tools import (
+        NullEventPublisher,
+        NullSecretProvider,
+        ToolBoundary,
+        ToolCallContext,
+        ToolSpec,
+    )
+    from src.models.db.base import Base
+    from src.repositories.capability_repository import CapabilityRepository
+    from tests.integration.wave4_helpers import seed_run_task_attempt
+
+    class _QueryInput(BaseModel):
+        query: str
+
+    class _QueryOutput(BaseModel):
+        echoed: str
+
+    (deployment,) = _docs(K8S / "deployment-api.yaml")
+    (configmap,) = _docs(K8S / "configmap.yaml")
+    (app_external,) = [
+        d
+        for d in _docs(K8S / "external-secrets.yaml")
+        if d["metadata"]["name"] == "research-platform-secrets"
+    ]
+
+    api_container = deployment["spec"]["template"]["spec"]["containers"][0]
+    secret_refs = [
+        entry["secretRef"]["name"]
+        for entry in api_container.get("envFrom", [])
+        if "secretRef" in entry
+    ]
+    assert app_external["spec"]["target"]["name"] == "research-platform-secrets"
+    assert "research-platform-secrets" in secret_refs
+
+    remote_by_key = {
+        item["secretKey"]: item["remoteRef"]["key"]
+        for item in app_external["spec"]["data"]
+    }
+    assert "TOOL_BOUNDARY_REPLAY_HMAC_KEY" in remote_by_key
+    assert "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS" in remote_by_key
+    assert remote_by_key["TOOL_BOUNDARY_REPLAY_HMAC_KEY"]
+    assert remote_by_key["TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS"]
+    assert (
+        remote_by_key["TOOL_BOUNDARY_REPLAY_HMAC_KEY"]
+        != remote_by_key["TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS"]
+    )
+
+    def _project_k8s_env(secret_values: dict[str, str]) -> dict[str, str]:
+        projected = dict(configmap["data"])
+        for secret_key in remote_by_key:
+            if secret_key in secret_values:
+                projected[secret_key] = secret_values[secret_key]
+        return projected
+
+    secret_v1 = "k" * 31 + " "
+    secret_v2 = "m" * 32
+    prior_v0 = "z" * 32
+    base_secrets = {
+        "GEMINI_API_KEY": "",
+        "DATABASE_URL": "postgresql+asyncpg://cerebro_app:securepass@postgres:5432/research_db",
+        "REDIS_URL": "redis://:redispass@redis:6379/0",
+        "MEMORY_ENCRYPTION_KEY": base64.urlsafe_b64encode(b"0" * 32).decode("ascii"),
+    }
+
+    # Empty projected replay secret keys must boot Settings cleanly without SettingsError.
+    empty_env = _project_k8s_env(
+        {
+            **base_secrets,
+            "SECRET_KEY": secret_v1,
+            "TOOL_BOUNDARY_REPLAY_HMAC_KEY": "",
+            "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS": "",
+        }
+    )
+    with monkeypatch.context() as mp:
+        mp.delenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", raising=False)
+        mp.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
+        for key, value in empty_env.items():
+            mp.setenv(key, value)
+        loaded_empty = Settings(_env_file=None)
+        assert loaded_empty.TOOL_BOUNDARY_REPLAY_HMAC_KEY is None
+        assert loaded_empty.TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS == []
+
+    pre_env = _project_k8s_env(
+        {
+            **base_secrets,
+            "SECRET_KEY": secret_v1,
+            "TOOL_BOUNDARY_REPLAY_HMAC_KEY": secret_v1,
+            "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS": json.dumps([prior_v0]),
+        }
+    )
+    post_env = _project_k8s_env(
+        {
+            **base_secrets,
+            "SECRET_KEY": secret_v2,
+            "TOOL_BOUNDARY_REPLAY_HMAC_KEY": secret_v1,
+            "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS": json.dumps([prior_v0]),
+        }
+    )
+
+    now = datetime(2026, 12, 3, 12, 0, 0, tzinfo=UTC)
+    org_id = uuid.UUID("00000000-0000-0000-0000-000000000982")
+    run_id = "run-k8s-rot"
+    task_id = "task-k8s-rot"
+    attempt_id = "att-k8s-rot"
+    grant = CapabilityGrant(
+        grant_id="grant-k8s-rot",
+        run_id=run_id,
+        task_id=task_id,
+        capability_scope="scope-k8s",
+        tool_name="echo",
+        tool_versions=("1.0.0",),
+        sensitivity=SensitivityClass.READ_ONLY,
+        max_input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+        requires_approval=False,
+        expires_at=now + timedelta(hours=1),
+        issued_at=now,
+    )
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'k8s_replay.db'}")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        session_factory = async_sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+        async with session_factory() as session:
+            await seed_run_task_attempt(
+                session,
+                organization_id=org_id,
+                run_id=run_id,
+                task_id=task_id,
+                attempt_id=attempt_id,
+            )
+            await CapabilityRepository(session).create_grant(
+                grant, organization_id=org_id
+            )
+            await session.commit()
+
+        runs: list[str] = []
+
+        async def _handler(args: _QueryInput, _ctx: ToolCallContext) -> dict[str, str]:
+            runs.append(args.query)
+            return {"echoed": args.query}
+
+        def _make_boundary() -> ToolBoundary:
+            boundary = ToolBoundary(
+                secret_provider=NullSecretProvider(),
+                audit_store=SessionToolAuditStore(session_factory, clock=lambda: now),
+                event_publisher=NullEventPublisher(),
+                clock=lambda: now,
+            )
+            boundary.register(
+                ToolSpec(
+                    name="echo",
+                    version="1.0.0",
+                    sensitivity=SensitivityClass.READ_ONLY,
+                    input_model=_QueryInput,
+                    output_model=_QueryOutput,
+                    timeout_seconds=5.0,
+                    handler=_handler,
+                )
+            )
+            return boundary
+
+        invoke_args = {
+            "tool_name": "echo",
+            "capability_scope": "scope-k8s",
+            "arguments": {"query": "doi:sk-k8sA11111"},
+            "input_trust": TrustClassification.USER_SUPPLIED,
+            "run_id": run_id,
+            "task_id": task_id,
+            "attempt_id": attempt_id,
+            "organization_id": str(org_id),
+            "worker_scope": "w-k8s",
+            "grants": [grant],
+        }
+
+        with monkeypatch.context() as mp:
+            mp.delenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", raising=False)
+            mp.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
+            for key, value in pre_env.items():
+                mp.setenv(key, value)
+            cfg_pre = Settings(_env_file=None)
+            mp.setattr(config_mod, "settings", cfg_pre)
+            first = await _make_boundary().invoke(**invoke_args)
+
+        with monkeypatch.context() as mp:
+            mp.delenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", raising=False)
+            mp.delenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", raising=False)
+            for key, value in post_env.items():
+                mp.setenv(key, value)
+            cfg_post = Settings(_env_file=None)
+            assert secret_v2 == cfg_post.SECRET_KEY
+            assert secret_v1 == cfg_post.TOOL_BOUNDARY_REPLAY_HMAC_KEY
+            assert [prior_v0] == cfg_post.TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS
+            mp.setattr(config_mod, "settings", cfg_post)
+            second = await _make_boundary().invoke(**invoke_args)
+
+        assert first.succeeded and second.succeeded
+        assert runs == ["doi:sk-k8sA11111"]
+        assert (
+            second.invocation.tool_invocation_id == first.invocation.tool_invocation_id
+        )
+    finally:
+        await engine.dispose()

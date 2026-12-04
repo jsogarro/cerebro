@@ -63,6 +63,8 @@ services:
       - ENVIRONMENT=production
       - LOG_LEVEL=INFO
       - SECRET_KEY=${SECRET_KEY}
+      - TOOL_BOUNDARY_REPLAY_HMAC_KEY=${TOOL_BOUNDARY_REPLAY_HMAC_KEY:-}
+      - TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS=${TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS:-[]}
       - CORS_ORIGINS=${CORS_ORIGINS}
       - JWT_PRIVATE_KEY_PATH=/run/secrets/jwt_private.pem
       - JWT_PUBLIC_KEY_PATH=/run/secrets/jwt_public.pem

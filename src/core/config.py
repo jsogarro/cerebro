@@ -8,10 +8,10 @@ foundation model providers, and hierarchical agent management.
 
 from ipaddress import ip_network
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from src.core.environment import load_environment
 
@@ -40,8 +40,12 @@ class Settings(BaseSettings):
     # strings, newest-to-oldest so the last entry is the oldest retained key).
     # While non-empty, new reservations and verification digests write with the
     # oldest retained key so mixed deployments converge atomically while lookups
-    # verify all generations; drain/fence active attempts before retiring a key.
-    TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS: list[str] = Field(default_factory=list)
+    # verify all generations. Before retiring a key, stop new admissions, drain
+    # active attempts, stop every worker still listing the outgoing key, then
+    # start workers without it (no rolling overlap).
+    TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS: Annotated[list[str], NoDecode] = Field(
+        default_factory=list
+    )
 
     # CORS
     CORS_ORIGINS: list[str] = ["http://localhost:3000", "http://localhost:8000"]
