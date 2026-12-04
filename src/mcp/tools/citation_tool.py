@@ -128,27 +128,46 @@ def _build_crossref_record(
     }
 
 
+def _validate_crossref_response_headers(
+    response: httpx.Response, *, max_bytes: int
+) -> None:
+    encodings = [
+        value.strip().lower()
+        for value in response.headers.get_list("content-encoding", split_commas=True)
+        if value.strip()
+    ]
+    if any(encoding != "identity" for encoding in encodings):
+        raise ValueError(
+            f"Crossref response used unsupported Content-Encoding: {', '.join(encodings)}"
+        )
+
+    for raw_length in response.headers.get_list("content-length", split_commas=True):
+        try:
+            content_length = int(raw_length.strip())
+        except ValueError:
+            continue
+        if content_length > max_bytes:
+            raise ValueError(f"Crossref response exceeded {max_bytes} byte limit")
+
+
 async def _read_bounded_crossref_body(
     response: httpx.Response,
     *,
     max_bytes: int,
     collect: bool,
 ) -> bytes | None:
-    """Stream ``response`` while enforcing ``max_bytes`` before reading further chunks."""
-    content_encoding = response.headers.get("content-encoding", "").strip().lower()
-    if content_encoding in {"", "identity"}:
-        content_length_raw = response.headers.get("content-length")
-        if content_length_raw is not None:
-            try:
-                content_length = int(content_length_raw.strip())
-            except ValueError:
-                content_length = -1
-            if content_length > max_bytes:
-                raise ValueError(f"Crossref response exceeded {max_bytes} byte limit")
+    """Stream raw bytes from ``response`` while rejecting compression and enforcing ``max_bytes``."""
+    _validate_crossref_response_headers(response, max_bytes=max_bytes)
+
+    if hasattr(response, "_content"):
+        content = response._content
+        if len(content) > max_bytes:
+            raise ValueError(f"Crossref response exceeded {max_bytes} byte limit")
+        return bytes(content) if collect else None
 
     total_bytes = 0
     buf = bytearray() if collect else None
-    async for chunk in response.aiter_bytes():
+    async for chunk in response.aiter_raw():
         total_bytes += len(chunk)
         if total_bytes > max_bytes:
             raise ValueError(f"Crossref response exceeded {max_bytes} byte limit")
@@ -395,6 +414,7 @@ class CitationTool:
             url,
             declared_hosts=(CROSSREF_HOST,),
             allowed_hosts=allowed_hosts,
+            headers={"Accept-Encoding": "identity"},
         ) as response:
             status_code = response.status_code
             if status_code not in {200, 404}:

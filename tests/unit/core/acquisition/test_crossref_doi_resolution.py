@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gzip
 import json
+import zlib
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -4159,6 +4161,360 @@ class TestCitationAgentCrossrefVerification:
                 "10.1234/connect-err", allowed_hosts=(CROSSREF_HOST,)
             )
 
+    @pytest.mark.asyncio
+    async def test_resolve_doi_record_requests_identity_encoding_and_rejects_compressed_200_and_404(
+        self,
+    ) -> None:
+        """Sol review MEDIUM: Crossref must request identity encoding, reject compressed 200/404 before reading, and stream raw bytes without transparent decompression."""
+        small_json = b'{"message":{"DOI":"10.1234/ok","title":["Identity Paper"]}}'
+        gzip_bomb = gzip.compress(b"A" * (8 * 1024 * 1024))
+        assert len(gzip_bomb) < 64 * 1024
+        gzip_small_200 = gzip.compress(small_json)
+        gzip_small_404 = gzip.compress(b"not found")
+        deflate_small_200 = zlib.compress(small_json)
+
+        seen_accept_encodings: list[list[str]] = []
+        streams: dict[str, _TrackingByteStream] = {}
+        decode_calls: list[str] = []
+
+        stream_routes: dict[str, tuple[int, list[bytes], list[tuple[str, str]]]] = {
+            "/works/10.1234/gzip-bomb-200": (
+                200,
+                [gzip_bomb, b"second-chunk-forbidden"],
+                [
+                    ("Content-Encoding", "gzip"),
+                    ("Content-Length", str(len(gzip_bomb))),
+                ],
+            ),
+            "/works/10.1234/gzip-bomb-404": (
+                404,
+                [gzip_bomb, b"second-chunk-forbidden"],
+                [
+                    ("Content-Encoding", "gzip"),
+                    ("Content-Length", str(len(gzip_bomb))),
+                ],
+            ),
+            "/works/10.1234/gzip-small-200": (
+                200,
+                [gzip_small_200],
+                [("Content-Encoding", "gzip")],
+            ),
+            "/works/10.1234/gzip-small-404": (
+                404,
+                [gzip_small_404],
+                [("Content-Encoding", "gzip")],
+            ),
+            "/works/10.1234/deflate-200": (
+                200,
+                [deflate_small_200],
+                [("Content-Encoding", "deflate")],
+            ),
+            "/works/10.1234/comma-encoding-200": (
+                200,
+                [gzip_small_200],
+                [("Content-Encoding", "identity, GZIP")],
+            ),
+            "/works/10.1234/multi-header-encoding-404": (
+                404,
+                [gzip_small_404],
+                [("Content-Encoding", "identity"), ("Content-Encoding", "gzip")],
+            ),
+            "/works/10.1234/br-404": (
+                404,
+                [b"compressed-br"],
+                [("Content-Encoding", "br")],
+            ),
+            "/works/10.1234/zstd-200": (
+                200,
+                [b"compressed-zstd"],
+                [("Content-Encoding", "zstd")],
+            ),
+            "/works/10.1234/identity-200": (
+                200,
+                [small_json[:20], small_json[20:]],
+                [("Content-Encoding", "IDENTITY")],
+            ),
+            "/works/10.1234/identity-list-200": (
+                200,
+                [small_json],
+                [("Content-Encoding", "identity, identity")],
+            ),
+            "/works/10.1234/identity-404": (
+                404,
+                [b"not found"],
+                [("Content-Encoding", "identity")],
+            ),
+        }
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            seen_accept_encodings.append(req.headers.get_list("accept-encoding"))
+            spec = stream_routes.get(req.url.path)
+            if spec is None:
+                return httpx.Response(404)
+            status_code, chunks, headers = spec
+            stream = _TrackingByteStream(chunks)
+            streams[req.url.path] = stream
+            return _NoDecompressStreamResponse(
+                status_code,
+                headers=headers,
+                stream=stream,
+                tag=req.url.path,
+                decode_calls=decode_calls,
+            )
+
+        tool = CitationTool()
+        tool.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            headers={"accept-encoding": "gzip, deflate, br"},
+            follow_redirects=False,
+        )
+
+        rejected_stream_dois = [
+            "10.1234/gzip-bomb-200",
+            "10.1234/gzip-bomb-404",
+            "10.1234/gzip-small-200",
+            "10.1234/gzip-small-404",
+            "10.1234/deflate-200",
+            "10.1234/comma-encoding-200",
+            "10.1234/multi-header-encoding-404",
+            "10.1234/br-404",
+            "10.1234/zstd-200",
+        ]
+        for doi in rejected_stream_dois:
+            with pytest.raises(ValueError, match="Content-Encoding"):
+                await tool.resolve_doi_record(doi, allowed_hosts=(CROSSREF_HOST,))
+            stream = streams[f"/works/{doi}"]
+            assert stream.chunks_yielded == 0
+            assert stream.closed is True
+
+        assert decode_calls == []
+
+        ok_identity = await tool.resolve_doi_record(
+            "10.1234/identity-200", allowed_hosts=(CROSSREF_HOST,)
+        )
+        assert ok_identity["resolved"] is True
+        assert ok_identity["record"]["crossref_doi"] == "10.1234/ok"
+        assert streams["/works/10.1234/identity-200"].chunks_yielded == 2
+        assert streams["/works/10.1234/identity-200"].closed is True
+
+        ok_identity_list = await tool.resolve_doi_record(
+            "10.1234/identity-list-200", allowed_hosts=(CROSSREF_HOST,)
+        )
+        assert ok_identity_list["resolved"] is True
+        assert streams["/works/10.1234/identity-list-200"].chunks_yielded == 1
+        assert streams["/works/10.1234/identity-list-200"].closed is True
+
+        ok_404 = await tool.resolve_doi_record(
+            "10.1234/identity-404", allowed_hosts=(CROSSREF_HOST,)
+        )
+        assert ok_404 == {"resolved": False, "reason": "not_found", "record": None}
+        assert streams["/works/10.1234/identity-404"].chunks_yielded == 1
+        assert streams["/works/10.1234/identity-404"].closed is True
+
+        assert decode_calls == [
+            "/works/10.1234/identity-200",
+            "/works/10.1234/identity-list-200",
+        ]
+        assert seen_accept_encodings
+        assert all(values == ["identity"] for values in seen_accept_encodings)
+
+    @pytest.mark.asyncio
+    async def test_resolve_doi_record_enforces_headers_and_size_on_preloaded_and_duplicate_content_length(
+        self,
+    ) -> None:
+        """Preloaded responses still reject compression and oversized bodies with lying Content-Length, and duplicate oversized Content-Length fails before reading."""
+        limit = 2 * 1024 * 1024
+        small_json = b'{"message":{"DOI":"10.1234/ok","title":["Identity Paper"]}}'
+        gzip_small_200 = gzip.compress(small_json)
+        gzip_small_404 = gzip.compress(b"not found")
+        streams: dict[str, _TrackingByteStream] = {}
+
+        preloaded_routes: dict[str, tuple[int, bytes, dict[str, str]]] = {
+            "/works/10.1234/preloaded-gzip-200": (
+                200,
+                gzip_small_200,
+                {"Content-Encoding": "gzip"},
+            ),
+            "/works/10.1234/preloaded-gzip-404": (
+                404,
+                gzip_small_404,
+                {"Content-Encoding": "gzip"},
+            ),
+            "/works/10.1234/preloaded-oversized-lying-cl-200": (
+                200,
+                b"a" * (limit + 1),
+                {"Content-Length": "10"},
+            ),
+            "/works/10.1234/preloaded-oversized-lying-cl-404": (
+                404,
+                b"x" * (limit + 1),
+                {"Content-Length": "10"},
+            ),
+            "/works/10.1234/preloaded-exact-lying-cl-404": (
+                404,
+                b"x" * limit,
+                {"Content-Length": "10"},
+            ),
+        }
+        dup_cl_routes: dict[str, tuple[int, list[bytes]]] = {
+            "/works/10.1234/dup-cl-200": (200, [small_json]),
+            "/works/10.1234/dup-cl-404": (404, [b"missing"]),
+        }
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            preloaded = preloaded_routes.get(req.url.path)
+            if preloaded is not None:
+                status_code, content, headers = preloaded
+                return httpx.Response(status_code, content=content, headers=headers)
+            dup = dup_cl_routes.get(req.url.path)
+            if dup is None:
+                return httpx.Response(404)
+            status_code, chunks = dup
+            stream = _TrackingByteStream(chunks)
+            streams[req.url.path] = stream
+            return httpx.Response(
+                status_code,
+                headers=[("Content-Length", "10"), ("Content-Length", str(limit + 1))],
+                stream=stream,
+            )
+
+        tool = _crossref_citation_tool(handler)
+
+        for doi in ("10.1234/preloaded-gzip-200", "10.1234/preloaded-gzip-404"):
+            with pytest.raises(ValueError, match="Content-Encoding"):
+                await tool.resolve_doi_record(doi, allowed_hosts=(CROSSREF_HOST,))
+
+        for doi in (
+            "10.1234/preloaded-oversized-lying-cl-200",
+            "10.1234/preloaded-oversized-lying-cl-404",
+        ):
+            with pytest.raises(ValueError, match="byte limit"):
+                await tool.resolve_doi_record(doi, allowed_hosts=(CROSSREF_HOST,))
+
+        exact_preloaded_404 = await tool.resolve_doi_record(
+            "10.1234/preloaded-exact-lying-cl-404", allowed_hosts=(CROSSREF_HOST,)
+        )
+        assert exact_preloaded_404 == {
+            "resolved": False,
+            "reason": "not_found",
+            "record": None,
+        }
+
+        for doi in ("10.1234/dup-cl-200", "10.1234/dup-cl-404"):
+            with pytest.raises(ValueError, match="byte limit"):
+                await tool.resolve_doi_record(doi, allowed_hosts=(CROSSREF_HOST,))
+            stream = streams[f"/works/{doi}"]
+            assert stream.chunks_yielded == 0
+            assert stream.closed is True
+
+    @pytest.mark.asyncio
+    async def test_compressed_crossref_200_and_404_fail_closed_through_boundary_and_citation_agent(
+        self,
+    ) -> None:
+        """Compressed 200 and 404 Crossref responses record FAILED through the boundary and doi_lookup_failed in CitationAgent without reading chunks."""
+        gzip_bomb = gzip.compress(b"B" * (8 * 1024 * 1024))
+        gzip_small_404 = gzip.compress(b"missing")
+        valid_json = b'{"message":{"DOI":"10.1234/plain-ok","title":["Plain Paper"]}}'
+        streams: dict[str, list[_TrackingByteStream]] = {}
+        seen_accept_encodings: list[list[str]] = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            seen_accept_encodings.append(req.headers.get_list("accept-encoding"))
+            path = req.url.path
+            if path == "/works/10.1234/bomb-200":
+                stream = _TrackingByteStream([gzip_bomb, b"unused"])
+                streams.setdefault(path, []).append(stream)
+                return httpx.Response(
+                    200,
+                    headers={"Content-Encoding": "gzip"},
+                    stream=stream,
+                )
+            if path == "/works/10.1234/bomb-404":
+                stream = _TrackingByteStream([gzip_bomb, b"unused"])
+                streams.setdefault(path, []).append(stream)
+                return httpx.Response(
+                    404,
+                    headers={"Content-Encoding": "gzip"},
+                    stream=stream,
+                )
+            if path == "/works/10.1234/small-gzip-404":
+                stream = _TrackingByteStream([gzip_small_404])
+                streams.setdefault(path, []).append(stream)
+                return httpx.Response(
+                    404,
+                    headers={"Content-Encoding": "gzip"},
+                    stream=stream,
+                )
+            if path == "/works/10.1234/plain-ok":
+                stream = _TrackingByteStream([valid_json])
+                streams.setdefault(path, []).append(stream)
+                return httpx.Response(200, stream=stream)
+            return httpx.Response(404)
+
+        audit_store = InMemoryToolAuditStore()
+        integration = _integration(handler, audit_store=audit_store)
+
+        for doi in (
+            "10.1234/bomb-200",
+            "10.1234/bomb-404",
+            "10.1234/small-gzip-404",
+        ):
+            res = await integration.resolve_doi(doi)
+            assert res["resolved"] is False
+            assert res["reason"] != "not_found"
+
+        ok_res = await integration.resolve_doi("10.1234/plain-ok")
+        assert ok_res["resolved"] is True
+
+        invs_by_doi = {
+            (inv.input or {}).get("doi"): inv for inv in audit_store.invocations
+        }
+        assert invs_by_doi["10.1234/bomb-200"].status is ToolInvocationStatus.FAILED
+        assert invs_by_doi["10.1234/bomb-404"].status is ToolInvocationStatus.FAILED
+        assert (
+            invs_by_doi["10.1234/small-gzip-404"].status is ToolInvocationStatus.FAILED
+        )
+        assert invs_by_doi["10.1234/plain-ok"].status is ToolInvocationStatus.SUCCEEDED
+
+        agent = CitationAgent(config={"mcp_integration": _integration(handler)})
+        for doi in (
+            "10.1234/bomb-200",
+            "10.1234/bomb-404",
+            "10.1234/small-gzip-404",
+        ):
+            entry = await agent._verify_single_source(
+                {
+                    "title": "Compressed Paper",
+                    "authors": ["Ada"],
+                    "year": 2024,
+                    "doi": doi,
+                },
+                f"s-{doi}",
+            )
+            assert entry["doi_status"] == "doi_lookup_failed"
+            assert entry["verified"] is False
+
+        ok_entry = await agent._verify_single_source(
+            {
+                "title": "Plain Paper",
+                "authors": ["Ada"],
+                "year": 2024,
+                "doi": "10.1234/plain-ok",
+            },
+            "s-plain-ok",
+        )
+        assert ok_entry["doi_status"] == "resolved"
+        assert ok_entry["verified"] is True
+
+        for path in (
+            "/works/10.1234/bomb-200",
+            "/works/10.1234/bomb-404",
+            "/works/10.1234/small-gzip-404",
+        ):
+            assert len(streams[path]) == 2
+            assert all(s.chunks_yielded == 0 and s.closed for s in streams[path])
+        assert all(values == ["identity"] for values in seen_accept_encodings)
+
 
 class _TrackingByteStream(httpx.AsyncByteStream):
     def __init__(self, chunks: list[bytes]) -> None:
@@ -4190,3 +4546,11 @@ class _InstrumentedStreamResponse(httpx.Response):
     def json(self, **kwargs: Any) -> Any:
         self._decode_calls.append(self._tag)
         return super().json(**kwargs)
+
+
+class _NoDecompressStreamResponse(_InstrumentedStreamResponse):
+    def aiter_bytes(self, chunk_size: int | None = None) -> Any:
+        raise AssertionError("Crossref reader must not invoke aiter_bytes")
+
+    def _get_content_decoder(self) -> Any:
+        raise AssertionError("Crossref reader must not invoke HTTPX content decoders")

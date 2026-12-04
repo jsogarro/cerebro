@@ -148,7 +148,7 @@ async def checked_stream_get(
     *,
     declared_hosts: Collection[str],
     allowed_hosts: Collection[str] | None,
-    params: Mapping[str, Any] | None = None,
+    headers: Mapping[str, str] | None = None,
 ) -> AsyncIterator[Any]:
     """Validate ``url`` against host allowlists and open a non-redirecting streamed GET."""
     require_allowed_outbound_host(
@@ -157,8 +157,8 @@ async def checked_stream_get(
         allowed_hosts=allowed_hosts,
     )
     kwargs: dict[str, Any] = {}
-    if params is not None:
-        kwargs["params"] = params
+    if headers is not None:
+        kwargs["headers"] = headers
     if isinstance(client, httpx.AsyncClient):
         kwargs["follow_redirects"] = False
     async with client.stream("GET", url, **kwargs) as response:
