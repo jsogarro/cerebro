@@ -2723,6 +2723,19 @@ test.describe('workbench transport contracts', () => {
     });
     expect(rawResult.uploadExcerptReceivedAt).toBeUndefined();
     expect(rawResult.hasRetryableExcerptErrors).toBeUndefined();
+    const seededSeq = updates[0]?.dispatchSequence;
+    const purgeSeq = updates[1]?.dispatchSequence;
+    expect(typeof seededSeq).toBe('number');
+    expect(typeof purgeSeq).toBe('number');
+    expect(seededSeq).toBeGreaterThan(purgeSeq ?? Number.POSITIVE_INFINITY);
+    expect(cacheState.uploadExcerptWatermarks?.[uploadId]).toEqual({
+      dispatchedAt: updates[0]?.dispatchedAt,
+      sequence: seededSeq,
+    });
+    expect(rawResult.uploadExcerptWatermarks?.[uploadId]).toEqual({
+      dispatchedAt: updates[0]?.dispatchedAt,
+      sequence: seededSeq,
+    });
 
     // Direct reconciliation against the pre-purge live cache (newer sequence) must also accept explicit source_purged.
     if (liveCacheBeforePurge === null) throw new Error('Expected pre-purge live cache snapshot');
@@ -2831,5 +2844,230 @@ test.describe('workbench transport contracts', () => {
       dispatchedAt: updates[1]?.dispatchedAt,
       sequence: updates[1]?.dispatchSequence,
     });
+  });
+
+  test('blocks excerpt dispatch, live callbacks, and plaintext raw return when cachedEvidence already has explicit source_purged', async () => {
+    const runId = 'run-contract-cached-terminal-purge';
+    const metaUploadId = 'ev-cached-purged-meta';
+    const inlineUploadId = 'ev-cached-purged-inline';
+    const cachedBase = buildSeededLiveCollection(runId, [], [metaUploadId, inlineUploadId]);
+    const highCachedWatermark = { dispatchedAt: 999_000, sequence: 999_999 };
+    const staleRetryMono = currentMonotonicMs() - UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS;
+    const cached: EvidenceCollectionContract = {
+      ...cachedBase,
+      hasRetryableExcerptErrors: true,
+      uploadExcerptRetryAt: { [metaUploadId]: staleRetryMono },
+      uploadExcerptWallRetryAt: { [metaUploadId]: Date.now() - UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS },
+      uploadExcerptWatermarks: { [metaUploadId]: highCachedWatermark },
+    };
+    const metaGate = createGate();
+    let excerptCalls = 0;
+    const updates: UploadEvidenceUpdate[] = [];
+
+    const adapter: AxiosAdapter = async (config) => {
+      const url = config.url ?? '';
+      if (url === `/runs/${runId}/evidence`) {
+        await awaitGateOrAbort(metaGate.promise, config);
+        return buildAxiosResponse(config, {
+          run_id: runId,
+          items: [
+            buildRawUploadMeta(runId, metaUploadId, false),
+            {
+              ...buildRawUploadMeta(runId, inlineUploadId, false),
+              availability: 'available',
+              excerpt: 'Leaked inline upload plaintext',
+            },
+          ],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      if (url.endsWith('/excerpt')) {
+        excerptCalls += 1;
+        return buildAxiosResponse(config, {
+          evidence_id: metaUploadId,
+          run_id: runId,
+          locator: 'char:0-40',
+          content_sha256: 'c'.repeat(64),
+          availability: 'available',
+          excerpt: 'Leaked fetched upload plaintext',
+        });
+      }
+      throw buildAxiosStatusError(config, 404);
+    };
+
+    const rawResult = await withMockApiAdapter(adapter, async () => {
+      const fetchPromise = fetchRunEvidence(runId, undefined, {
+        cachedEvidence: cached,
+        onUploadUpdate: (update) => updates.push(update),
+      });
+      // Hold metadata past the 1s seeded grace window to confirm cached purges are never seeded either.
+      await new Promise<void>((resolve) => setTimeout(resolve, 1_100));
+      metaGate.resolve();
+      return fetchPromise;
+    });
+
+    expect(excerptCalls).toBe(0);
+    expect(updates).toHaveLength(0);
+    expect(rawResult.items).toHaveLength(2);
+    for (const id of [metaUploadId, inlineUploadId]) {
+      expect(rawResult.items.find((item) => item.id === id)).toMatchObject({
+        id,
+        availability: 'unavailable',
+        rawAvailability: 'source_purged',
+        excerpt: null,
+      });
+    }
+    expect(rawResult.uploadExcerptReceivedAt).toBeUndefined();
+    expect(rawResult.uploadExcerptWallReceivedAt).toBeUndefined();
+    expect(rawResult.hasRetryableExcerptErrors).toBeUndefined();
+    expect(rawResult.retryableUploadEvidenceIds).toBeUndefined();
+    expect(rawResult.uploadExcerptWatermarks?.[metaUploadId]).toEqual(highCachedWatermark);
+
+    // Non-paged payloads must also honor cached terminal source_purged entries and watermarks.
+    const nonPagedAdapter: AxiosAdapter = async (config) => {
+      if (config.url === `/runs/${runId}/evidence`) {
+        return buildAxiosResponse(config, {
+          evidence: [
+            {
+              ...buildRawUploadMeta(runId, metaUploadId, false),
+              availability: 'available',
+              excerpt: 'Leaked non-paged inline plaintext',
+            },
+          ],
+        });
+      }
+      throw buildAxiosStatusError(config, 404);
+    };
+    const nonPagedResult = await withMockApiAdapter(nonPagedAdapter, () =>
+      fetchRunEvidence(runId, undefined, {
+        cachedEvidence: cached,
+        onUploadUpdate: (update) => updates.push(update),
+      }),
+    );
+    expect(updates).toHaveLength(0);
+    expect(nonPagedResult.items[0]).toMatchObject({
+      id: metaUploadId,
+      availability: 'unavailable',
+      rawAvailability: 'source_purged',
+      excerpt: null,
+    });
+    expect(nonPagedResult.uploadExcerptReceivedAt).toBeUndefined();
+    expect(nonPagedResult.uploadExcerptWatermarks?.[metaUploadId]).toEqual(highCachedWatermark);
+  });
+
+  test('scopes cached terminal source_purged to matching runId and still fetches non-purged unavailable uploads', async () => {
+    const purgedRunId = 'run-contract-purged-scope-a';
+    const otherRunId = 'run-contract-purged-scope-b';
+    const sharedUploadId = 'ev-scope-upload';
+    const cachedPurgedOtherRun = buildSeededLiveCollection(purgedRunId, [], [sharedUploadId]);
+    const cachedTransientSameRun = buildSeededRetryCollection(otherRunId, [sharedUploadId]);
+    let excerptCalls = 0;
+
+    const adapter: AxiosAdapter = async (config) => {
+      const url = config.url ?? '';
+      if (url === `/runs/${otherRunId}/evidence`) {
+        return buildAxiosResponse(config, {
+          run_id: otherRunId,
+          items: [buildRawUploadMeta(otherRunId, sharedUploadId, false)],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      if (url === `/runs/${otherRunId}/evidence/${sharedUploadId}/excerpt`) {
+        excerptCalls += 1;
+        return buildAxiosResponse(config, {
+          evidence_id: sharedUploadId,
+          run_id: otherRunId,
+          locator: 'char:0-40',
+          content_sha256: 'c'.repeat(64),
+          availability: 'available',
+          excerpt: `Recovered plaintext #${excerptCalls}`,
+        });
+      }
+      throw buildAxiosStatusError(config, 404);
+    };
+
+    const crossRunResult = await withMockApiAdapter(adapter, () =>
+      fetchRunEvidence(otherRunId, undefined, { cachedEvidence: cachedPurgedOtherRun }),
+    );
+    expect(excerptCalls).toBe(1);
+    expect(crossRunResult.items[0]).toMatchObject({
+      id: sharedUploadId,
+      availability: 'available',
+      excerpt: 'Recovered plaintext #1',
+    });
+
+    const transientResult = await withMockApiAdapter(adapter, () =>
+      fetchRunEvidence(otherRunId, undefined, { cachedEvidence: cachedTransientSameRun }),
+    );
+    expect(excerptCalls).toBe(2);
+    expect(transientResult.items[0]).toMatchObject({
+      id: sharedUploadId,
+      availability: 'available',
+      excerpt: 'Recovered plaintext #2',
+    });
+  });
+
+  test('preserves the higher observed watermark when an in-flight seeded refresh resolves after older source_purged metadata', async () => {
+    const runId = 'run-contract-inflight-seeded-purge-wm';
+    const uploadId = 'ev-inflight-seeded-purge-wm';
+    const cached = buildSeededLiveCollection(runId, [uploadId]);
+    const metaGate = createGate();
+    const seededStarted = createGate();
+    const seededGate = createGate();
+    const updates: UploadEvidenceUpdate[] = [];
+
+    const adapter: AxiosAdapter = async (config) => {
+      const url = config.url ?? '';
+      if (url === `/runs/${runId}/evidence`) {
+        await awaitGateOrAbort(metaGate.promise, config);
+        return buildAxiosResponse(config, {
+          run_id: runId,
+          items: [buildRawUploadMeta(runId, uploadId, true)],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      if (url === `/runs/${runId}/evidence/${uploadId}/excerpt`) {
+        seededStarted.resolve();
+        await awaitGateOrAbort(seededGate.promise, config);
+        return buildAxiosResponse(config, {
+          evidence_id: uploadId,
+          run_id: runId,
+          locator: 'char:0-40',
+          content_sha256: 'c'.repeat(64),
+          availability: 'available',
+          excerpt: 'In-flight seeded live plaintext that must not overwrite purge',
+        });
+      }
+      throw buildAxiosStatusError(config, 404);
+    };
+
+    const rawResult = await withMockApiAdapter(adapter, async () => {
+      const fetchPromise = fetchRunEvidence(runId, undefined, {
+        cachedEvidence: cached,
+        onUploadUpdate: (update) => updates.push(update),
+      });
+      await seededStarted.promise;
+      metaGate.resolve();
+      await expect.poll(() => updates.length).toBe(1);
+      seededGate.resolve();
+      return fetchPromise;
+    });
+
+    expect(updates).toHaveLength(1);
+    const purgeSeq = updates[0]?.dispatchSequence;
+    expect(typeof purgeSeq).toBe('number');
+    expect(rawResult.items[0]).toMatchObject({
+      id: uploadId,
+      availability: 'unavailable',
+      rawAvailability: 'source_purged',
+      excerpt: null,
+    });
+    expect(rawResult.uploadExcerptReceivedAt).toBeUndefined();
+    expect(rawResult.uploadExcerptWatermarks?.[uploadId]?.sequence).toBeGreaterThan(
+      purgeSeq ?? Number.POSITIVE_INFINITY,
+    );
   });
 });

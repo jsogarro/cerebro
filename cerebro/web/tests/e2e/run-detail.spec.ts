@@ -5543,4 +5543,93 @@ test.describe('inspectable run detail', () => {
     }
   });
 
+  test('never dispatches excerpt requests or renders plaintext when cached source_purged receives later available metadata', async ({
+    page,
+  }) => {
+    const runId = 'run-upload-cached-terminal-purged';
+    const purgedUploadId = 'ev-upload-terminal-purged';
+    const liveSiblingId = 'ev-upload-live-sibling';
+    const purgedSha = 'b'.repeat(64);
+    const liveSha = 'c'.repeat(64);
+    const liveExcerpt = 'Live sibling upload keeping revalidation active.';
+    let evidenceCalls = 0;
+    let purgedExcerptCalls = 0;
+
+    await installRunApiRouter(page, {
+      runId,
+      objective:
+        'Verify cached explicit source_purged blocks later excerpt fetches and plaintext rendering when stale available metadata arrives.',
+      onEvidence: async (route) => {
+        evidenceCalls += 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: purgedUploadId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:terminal-purged',
+              locator: 'char:0-48',
+              content_sha256: purgedSha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:10Z',
+              source_status: evidenceCalls === 1 ? 'source_purged' : 'available',
+            },
+            {
+              evidence_id: liveSiblingId,
+              source_type: 'uploaded_document',
+              source_uri: 'urn:cerebro:upload:live-sibling',
+              locator: 'char:0-48',
+              content_sha256: liveSha,
+              trust: 'user_supplied',
+              acquired_at: '2026-12-01T10:00:11Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, id) => {
+        if (id === purgedUploadId) {
+          purgedExcerptCalls += 1;
+          await fulfillJson(route, {
+            evidence_id: purgedUploadId,
+            run_id: runId,
+            locator: 'char:0-48',
+            content_sha256: purgedSha,
+            availability: 'available',
+            excerpt: 'Stale plaintext that must never be fetched or rendered.',
+          });
+          return;
+        }
+        if (id === liveSiblingId) {
+          await fulfillJson(route, {
+            evidence_id: liveSiblingId,
+            run_id: runId,
+            locator: 'char:0-48',
+            content_sha256: liveSha,
+            availability: 'available',
+            excerpt: liveExcerpt,
+          });
+          return;
+        }
+        await route.fulfill({ status: 404, body: '{}' });
+      },
+    });
+
+    await page.clock.install();
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(liveExcerpt)).toBeVisible();
+    await expect(page.getByText('(reported as "source_purged")')).toBeVisible();
+    expect(evidenceCalls).toBe(1);
+    expect(purgedExcerptCalls).toBe(0);
+
+    // Advance past the 30s revalidation interval so poll #2 returns stale source_status: available for the purged upload.
+    await page.clock.runFor(31_500);
+    await expect.poll(() => evidenceCalls).toBeGreaterThanOrEqual(2);
+    expect(purgedExcerptCalls).toBe(0);
+    await expect(page.getByText('Stale plaintext that must never be fetched or rendered.')).toHaveCount(0);
+    await expect(page.getByText('(reported as "source_purged")')).toBeVisible();
+  });
+
 });
