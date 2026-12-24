@@ -327,14 +327,10 @@ class AgentExecutionService:
 
             upstream: dict[str, dict[str, Any]] = {}
             if _upstream_results:
-                upstream = dict(_upstream_results)
-            elif agent_type is AgentType.SYNTHESIS and request.parameters.get(
-                "findings"
-            ):
-                upstream = {
-                    f"finding_{idx}": {"output": item}
-                    for idx, item in enumerate(request.parameters["findings"])
-                }
+                upstream.update(_upstream_results)
+            if agent_type is AgentType.SYNTHESIS and request.parameters.get("findings"):
+                for idx, item in enumerate(request.parameters["findings"]):
+                    upstream[f"finding_{idx}"] = {"output": item}
 
             upstream_bytes = (
                 _upstream_rendered_bytes(upstream) if upstream else 0

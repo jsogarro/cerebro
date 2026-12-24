@@ -1462,6 +1462,75 @@ async def test_8_chain_handoff_keys_step_and_populates_upstream_from(
 
 
 @pytest.mark.asyncio
+async def test_8a_synthesis_merges_caller_findings_with_upstream_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """8a: Synthesis step merges caller parameters.findings alongside upstream step outputs."""
+
+    async def fake_verify(self: VerificationAgent, task: AgentTask) -> AgentResult:
+        return AgentResult(
+            task_id=task.id,
+            status="success",
+            output={"verdict": "PASS", "issues": []},
+            confidence=0.9,
+            execution_time=0.0,
+        )
+
+    prompts_seen: list[str] = []
+
+    async def capture_structured(
+        self: SynthesisAgent, prompt: str, *args: Any, **kwargs: Any
+    ) -> SynthesisSchema:
+        del self, args, kwargs
+        prompts_seen.append(prompt)
+        return _stub_synthesis_schema()
+
+    monkeypatch.setattr(VerificationAgent, "execute", fake_verify)
+    monkeypatch.setattr(
+        SynthesisAgent, "_generate_structured_with_routing", capture_structured
+    )
+
+    service = AgentExecutionService()
+    resp = await service.execute_chain_of_agents(
+        ChainOfAgentsRequest(
+            query="combine verification and caller finding",
+            agent_chain=[AgentType.VERIFICATION, AgentType.SYNTHESIS],
+            parameters={"findings": [{"claim": "Caller supplied finding"}]},
+        )
+    )
+
+    assert resp.status == "completed"
+    assert resp.upstream_from == [[], ["step_0:verification"]]
+    assert len(prompts_seen) == 1
+    assert '<upstream_result worker="step_0:verification">' in prompts_seen[0]
+    assert '<upstream_result worker="finding_0">' in prompts_seen[0]
+    assert "Caller supplied finding" in prompts_seen[0]
+
+    # Combined upstream + caller findings exceeding 64 KiB must fail with UPSTREAM_PAYLOAD_TOO_LARGE
+    # even when each piece alone is below the limit.
+    async def medium_verify(self: VerificationAgent, task: AgentTask) -> AgentResult:
+        return AgentResult(
+            task_id=task.id,
+            status="success",
+            output={"notes": "u" * 40_000},
+            confidence=0.9,
+            execution_time=0.0,
+        )
+
+    monkeypatch.setattr(VerificationAgent, "execute", medium_verify)
+    resp_big = await service.execute_chain_of_agents(
+        ChainOfAgentsRequest(
+            query="combined over 64 KiB",
+            agent_chain=[AgentType.VERIFICATION, AgentType.SYNTHESIS],
+            parameters={"findings": [{"claim": "f" * 40_000}]},
+        )
+    )
+    assert resp_big.status == "partial"
+    assert resp_big.intermediate_results[1].get("reason") == "UPSTREAM_PAYLOAD_TOO_LARGE"
+    assert len(prompts_seen) == 1
+
+
+@pytest.mark.asyncio
 async def test_9_repeated_type_does_not_overwrite_earlier_steps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1491,8 +1560,9 @@ async def test_9_repeated_type_does_not_overwrite_earlier_steps(
 
     assert resp.status == "completed"
     assert len(seen_keys) == 3
-    assert seen_keys[1] == ["step_0:synthesis"]
-    assert seen_keys[2] == ["step_0:synthesis", "step_1:synthesis"]
+    assert seen_keys[0] == ["finding_0"]
+    assert seen_keys[1] == ["step_0:synthesis", "finding_0"]
+    assert seen_keys[2] == ["step_0:synthesis", "step_1:synthesis", "finding_0"]
     assert resp.upstream_from == [
         [],
         ["step_0:synthesis"],
