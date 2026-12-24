@@ -67,6 +67,7 @@ Nineteen tables extend `Base` directly and carry their own columns:
 | `works` | `id`, `PortableUUID` | no |
 | `work_identifiers` | `id`, `PortableUUID` | no |
 | `work_snapshots` | `id`, `PortableUUID` | no |
+| `work_snapshot_unlinks` | `id`, `PortableUUID` | no |
 
 The other 20 tables extend `BaseModel`, so they have soft deletion. `generated_reports` and `report_formats` redeclare `id` as `postgresql.UUID(as_uuid=True)` with `uuid4` as the default instead of `PortableUUID`.
 
@@ -74,7 +75,7 @@ The other 20 tables extend `BaseModel`, so they have soft deletion. `generated_r
 
 ## Tables
 
-The models declare 39 tables.
+The models declare 43 tables.
 
 | Table | Model class | Module | Tenant column | RLS policy | Append-only | Owner subsystem |
 |---|---|---|---|---|---|---|
