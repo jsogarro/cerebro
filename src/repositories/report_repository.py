@@ -145,13 +145,36 @@ class ReportRepository(BaseRepository[GeneratedReport]):
             organization_id=organization_id,
             user_id=user_id,
         ).where(GeneratedReport.project_id == project_id)
-        query = query.order_by(desc(GeneratedReport.created_at))
+        query = query.order_by(
+            desc(GeneratedReport.created_at), desc(GeneratedReport.id)
+        )
 
         if limit:
             query = query.limit(limit)
 
         result = await self.session.execute(query)
         return list(result.scalars().all())
+
+    @staticmethod
+    def _live_formats_option() -> Any:
+        formats_attr = cast(Any, GeneratedReport.formats)
+        return selectinload(
+            formats_attr.and_(ReportFormat.deleted_at.is_(None))
+        ).load_only(
+            ReportFormat.id,
+            ReportFormat.report_id,
+            ReportFormat.format_type,
+        )
+
+    @staticmethod
+    def _live_formats_metadata_option() -> Any:
+        """Load live format metadata without pulling large content blobs."""
+        formats_attr = cast(Any, GeneratedReport.formats)
+        return (
+            selectinload(formats_attr.and_(ReportFormat.deleted_at.is_(None)))
+            .defer(ReportFormat.content_text)
+            .defer(ReportFormat.content_binary)
+        )
 
     async def get_by_user_id(
         self,
@@ -164,7 +187,6 @@ class ReportRepository(BaseRepository[GeneratedReport]):
         report_type: str | None = None,
     ) -> list[GeneratedReport]:
         """Get all reports for a user."""
-        formats_attr = cast(Any, GeneratedReport.formats)
         query = (
             self._user_reports_query(
                 user_id,
@@ -172,16 +194,8 @@ class ReportRepository(BaseRepository[GeneratedReport]):
                 organization_id=organization_id,
                 report_type=report_type,
             )
-            .options(
-                selectinload(
-                    formats_attr.and_(ReportFormat.deleted_at.is_(None))
-                ).load_only(
-                    ReportFormat.id,
-                    ReportFormat.report_id,
-                    ReportFormat.format_type,
-                )
-            )
-            .order_by(desc(GeneratedReport.created_at))
+            .options(self._live_formats_option())
+            .order_by(desc(GeneratedReport.created_at), desc(GeneratedReport.id))
             .offset(offset)
         )
 
@@ -241,7 +255,9 @@ class ReportRepository(BaseRepository[GeneratedReport]):
                 GeneratedReport.generation_status == "completed",
             )
         )
-        query = query.order_by(desc(GeneratedReport.created_at))
+        query = query.order_by(
+            desc(GeneratedReport.created_at), desc(GeneratedReport.id)
+        )
         query = query.offset(offset).limit(limit)
 
         result = await self.session.execute(query)
@@ -296,8 +312,12 @@ class ReportRepository(BaseRepository[GeneratedReport]):
         count_result = await self.session.execute(count_query)
         total_count = count_result.scalar() or 0
 
-        query = query.order_by(desc(GeneratedReport.created_at))
-        query = query.offset(offset).limit(limit)
+        query = (
+            query.options(self._live_formats_option())
+            .order_by(desc(GeneratedReport.created_at), desc(GeneratedReport.id))
+            .offset(offset)
+            .limit(limit)
+        )
 
         result = await self.session.execute(query)
         reports = list(result.scalars().all())
@@ -317,7 +337,9 @@ class ReportRepository(BaseRepository[GeneratedReport]):
             organization_id=organization_id,
             user_id=user_id,
         ).where(GeneratedReport.generation_status == status)
-        query = query.order_by(desc(GeneratedReport.created_at))
+        query = query.order_by(
+            desc(GeneratedReport.created_at), desc(GeneratedReport.id)
+        )
 
         if limit:
             query = query.limit(limit)
@@ -357,7 +379,9 @@ class ReportRepository(BaseRepository[GeneratedReport]):
         if since:
             query = query.filter(GeneratedReport.created_at >= since)
 
-        query = query.order_by(desc(GeneratedReport.created_at))
+        query = query.order_by(
+            desc(GeneratedReport.created_at), desc(GeneratedReport.id)
+        )
         query = query.limit(limit)
 
         result = await self.session.execute(query)
@@ -561,7 +585,12 @@ class ReportRepository(BaseRepository[GeneratedReport]):
 
         report.update_access_stats()
         await self.session.flush()
-        await self.session.refresh(report)
+        # Refresh only the modified scalar columns so a filtered formats collection
+        # loaded earlier in the same session is not overwritten with soft-deleted rows.
+        await self.session.refresh(
+            report,
+            attribute_names=["access_count", "last_accessed_at", "updated_at"],
+        )
         return report
 
     async def cleanup_old_reports(
@@ -635,14 +664,13 @@ class ReportRepository(BaseRepository[GeneratedReport]):
         organization_id: UUID | str,
         user_id: UUID | str | None = None,
     ) -> GeneratedReport | None:
-        """Get report with all format files loaded."""
-        formats_attr = cast(Any, GeneratedReport.formats)
+        """Get report with live format metadata loaded."""
         query = (
             self._scoped_query(
                 organization_id=organization_id,
                 user_id=user_id,
             )
-            .options(selectinload(formats_attr))
+            .options(self._live_formats_metadata_option())
             .where(GeneratedReport.id == _normalize_uuid(report_id, "report_id"))
         )
 

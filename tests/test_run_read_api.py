@@ -1681,7 +1681,7 @@ async def test_uploaded_document_evidence_excerpt_returns_404_for_wrong_run_or_o
     assert ev_list.headers.get("cache-control") == "no-store"
 
 
-async def test_uploaded_document_evidence_excerpt_returns_unavailable_when_encryption_key_missing(
+async def test_uploaded_document_evidence_excerpt_returns_503_when_encryption_key_missing(
     seeded, tmp_path, monkeypatch
 ) -> None:
     from cryptography.fernet import Fernet
@@ -1714,9 +1714,17 @@ async def test_uploaded_document_evidence_excerpt_returns_unavailable_when_encry
         f"/api/v1/runs/run-upload-nokey/evidence/{attached.evidence_id}/excerpt",
         headers=_as(ORG_A),
     )
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["availability"] == "unavailable"
-    assert resp.json()["excerpt"] is None
+    assert resp.status_code == 503, resp.text
+    assert resp.headers.get("cache-control") == "no-store"
+    assert "document_storage_unavailable" in resp.text
+
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", key)
+    recovered = await client.get(
+        f"/api/v1/runs/run-upload-nokey/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["availability"] == "available"
 
 
 async def test_uploaded_document_evidence_excerpt_redacts_rotated_keys_and_configured_provider_keys(
@@ -1802,7 +1810,7 @@ async def test_uploaded_document_evidence_excerpt_redacts_before_truncating_boun
     assert "opaque" not in body["excerpt"]
 
 
-async def test_uploaded_document_evidence_excerpt_returns_unavailable_on_malformed_or_wrong_key(
+async def test_uploaded_document_evidence_excerpt_returns_503_on_malformed_key_and_unavailable_on_wrong_key(
     seeded, tmp_path, monkeypatch
 ) -> None:
     from cryptography.fernet import Fernet
@@ -1824,15 +1832,23 @@ async def test_uploaded_document_evidence_excerpt_returns_unavailable_on_malform
             key=key,
         )
 
-    for bad_key in ("not-a-valid-fernet-key", unrelated_key):
-        monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", bad_key)
-        resp = await client.get(
-            f"/api/v1/runs/run-upload-badkey/evidence/{attached.evidence_id}/excerpt",
-            headers=_as(ORG_A),
-        )
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["availability"] == "unavailable"
-        assert resp.json()["excerpt"] is None
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", "not-a-valid-fernet-key")
+    malformed_resp = await client.get(
+        f"/api/v1/runs/run-upload-badkey/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert malformed_resp.status_code == 503, malformed_resp.text
+    assert malformed_resp.headers.get("cache-control") == "no-store"
+    assert "document_storage_unavailable" in malformed_resp.text
+
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", unrelated_key)
+    wrong_key_resp = await client.get(
+        f"/api/v1/runs/run-upload-badkey/evidence/{attached.evidence_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert wrong_key_resp.status_code == 200, wrong_key_resp.text
+    assert wrong_key_resp.json()["availability"] == "unavailable"
+    assert wrong_key_resp.json()["excerpt"] is None
 
 
 async def test_uploaded_document_evidence_excerpt_blocks_cross_org_upload_uri(

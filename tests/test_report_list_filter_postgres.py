@@ -538,6 +538,14 @@ async def test_list_reports_excludes_soft_deleted_formats_and_advertises_only_li
             "markdown": f"/api/v1/reports/{report.id}/download/markdown",
         }
 
+        detail_response = await client.get(f"/api/v1/reports/{report.id}")
+        assert detail_response.status_code == 200, detail_response.text
+        detail_body = detail_response.json()
+        assert detail_body["formats_generated"] == ["markdown"]
+        assert detail_body["download_urls"] == {
+            "markdown": f"/api/v1/reports/{report.id}/download/markdown",
+        }
+
         async with factory() as session:
             reports = await ReportRepository(session).get_by_user_id(
                 user_id, organization_id=org_id
@@ -549,6 +557,18 @@ async def test_list_reports_excludes_soft_deleted_formats_and_advertises_only_li
             assert "format_type" not in unloaded
             assert "content_text" in unloaded
             assert "content_binary" in unloaded
+
+        async with factory() as session:
+            detail_report = await ReportRepository(session).get_report_with_formats(
+                report.id, organization_id=org_id, user_id=user_id
+            )
+            assert detail_report is not None
+            detail_formats = detail_report.formats
+            assert [fmt.format_type for fmt in detail_formats] == ["markdown"]
+            detail_unloaded = sa_inspect(detail_formats[0]).unloaded
+            assert "format_type" not in detail_unloaded
+            assert "content_text" in detail_unloaded
+            assert "content_binary" in detail_unloaded
     finally:
         event.remove(pg_engine.sync_engine, "before_cursor_execute", _capture_sql)
 
@@ -603,3 +623,113 @@ async def test_list_reports_report_type_filter_uses_exact_case_sensitive_match(
     assert uppercase_body["reports"] == []
     assert uppercase_body["total_count"] == 0
     assert uppercase_body["has_more"] is False
+
+
+async def test_search_reports_returns_matching_report_with_live_formats(
+    pg_reports_env: tuple[AsyncClient, async_sessionmaker[AsyncSession], UUID, UUID],
+) -> None:
+    client, factory, user_id, org_id = pg_reports_env
+
+    async with factory() as session:
+        repo = ReportRepository(session)
+        format_repo = ReportFormatRepository(session)
+        report = await repo.create_report(
+            title="Quantum Computing Outlook",
+            report_type="comprehensive",
+            query="Summarize quantum advances",
+            user_id=user_id,
+            organization_id=org_id,
+            generation_status="completed",
+        )
+        await format_repo.create_format(
+            report.id,
+            "markdown",
+            "text/markdown",
+            b"# Quantum Outlook\n",
+            organization_id=org_id,
+            user_id=user_id,
+            file_extension=".md",
+        )
+        deleted_json = await format_repo.create_format(
+            report.id,
+            "json",
+            "application/json",
+            b'{"deleted": true}',
+            organization_id=org_id,
+            user_id=user_id,
+            file_extension=".json",
+        )
+        deleted_json.soft_delete()
+        await session.commit()
+
+    response = await client.post(
+        "/api/v1/reports/search",
+        json={"search_term": "Quantum"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["total_count"] == 1
+    item = body["reports"][0]
+    assert item["id"] == str(report.id)
+    assert item["formats_generated"] == ["markdown"]
+    assert item["download_urls"] == {
+        "markdown": f"/api/v1/reports/{report.id}/download/markdown",
+    }
+
+
+async def test_list_and_search_reports_paginate_deterministically_when_created_at_ties(
+    pg_reports_env: tuple[AsyncClient, async_sessionmaker[AsyncSession], UUID, UUID],
+) -> None:
+    client, factory, user_id, org_id = pg_reports_env
+    tied_time = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    low_id = UUID("10000000-0000-0000-0000-00000000000a")
+    mid_id = UUID("20000000-0000-0000-0000-00000000000b")
+    high_id = UUID("30000000-0000-0000-0000-00000000000c")
+
+    async with factory() as session:
+        repo = ReportRepository(session)
+        # Insert out of ID order with identical timestamps so physical heap order
+        # differs from deterministic (created_at DESC, id DESC) order.
+        for report_id, label in (
+            (mid_id, "Tied Report Mid"),
+            (low_id, "Tied Report Low"),
+            (high_id, "Tied Report High"),
+        ):
+            await repo.create_report(
+                id=report_id,
+                title=label,
+                report_type="comprehensive",
+                query="Tied timestamp pagination",
+                user_id=user_id,
+                organization_id=org_id,
+                generation_status="completed",
+                created_at=tied_time,
+            )
+        await session.commit()
+
+    expected_ids = [str(high_id), str(mid_id), str(low_id)]
+
+    list_ids: list[str] = []
+    for page in (1, 2, 3):
+        resp = await client.get(
+            "/api/v1/reports", params={"page": page, "page_size": 1}
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["total_count"] == 3
+        assert len(body["reports"]) == 1
+        list_ids.append(body["reports"][0]["id"])
+    assert list_ids == expected_ids
+
+    search_ids: list[str] = []
+    for offset in (0, 1, 2):
+        resp = await client.post(
+            "/api/v1/reports/search",
+            json={"search_term": "Tied Report", "limit": 1, "offset": offset},
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["total_count"] == 3
+        assert len(body["reports"]) == 1
+        search_ids.append(body["reports"][0]["id"])
+    assert search_ids == expected_ids

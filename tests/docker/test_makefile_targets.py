@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -49,9 +51,108 @@ def test_makefile_has_no_test_docker_target_or_reference() -> None:
     assert "test-docker" not in makefile
 
 
-def test_ci_workflow_runs_exactly_quality_and_test() -> None:
+def test_ci_workflow_runs_check_only_commands_matching_ci() -> None:
     _, recipe_lines = _target_block(_makefile_text(), "ci-workflow")
-    assert recipe_lines == ["make quality test"]
+    assert recipe_lines == [
+        "ruff check --no-fix src tests",
+        "ruff format --check src tests",
+        "mypy src",
+        "make test",
+    ]
+
+
+def _run_ci_workflow_in_sandbox(tmp_path: Path) -> subprocess.CompletedProcess[str]:
+    (tmp_path / "Makefile").write_text(_makefile_text(), encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    venv_bin = str(Path(sys.executable).parent)
+    env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
+    env["PYTHONPATH"] = str(tmp_path)
+    return subprocess.run(
+        ["make", "ci-workflow"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_ci_workflow_exits_nonzero_and_leaves_badly_formatted_file_unchanged(
+    tmp_path: Path,
+) -> None:
+    src_dir = tmp_path / "src"
+    tests_dir = tmp_path / "tests"
+    src_dir.mkdir()
+    tests_dir.mkdir()
+    (src_dir / "__init__.py").write_text("", encoding="utf-8")
+    bad_file = src_dir / "bad_fmt.py"
+    original = "def add(a: int, b: int) -> int:\n    return a+b\n"
+    bad_file.write_text(original, encoding="utf-8")
+    (tests_dir / "test_bad_fmt.py").write_text(
+        "from src.bad_fmt import add\n\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n",
+        encoding="utf-8",
+    )
+
+    result = _run_ci_workflow_in_sandbox(tmp_path)
+    combined_output = f"{result.stdout}\n{result.stderr}"
+
+    assert result.returncode != 0
+    assert "would be reformatted" in combined_output
+    assert "bad_fmt.py" in combined_output
+    assert bad_file.read_text(encoding="utf-8") == original
+
+
+def test_ci_workflow_exits_nonzero_and_does_not_autofix_lint_errors(
+    tmp_path: Path,
+) -> None:
+    src_dir = tmp_path / "src"
+    tests_dir = tmp_path / "tests"
+    src_dir.mkdir()
+    tests_dir.mkdir()
+    (src_dir / "__init__.py").write_text("", encoding="utf-8")
+    bad_file = src_dir / "bad_lint.py"
+    original = "import os\n\nx = 1\n"
+    bad_file.write_text(original, encoding="utf-8")
+    (tests_dir / "test_bad_lint.py").write_text(
+        "from src.bad_lint import x\n\n\ndef test_x() -> None:\n    assert x == 1\n",
+        encoding="utf-8",
+    )
+
+    result = _run_ci_workflow_in_sandbox(tmp_path)
+    combined_output = f"{result.stdout}\n{result.stderr}"
+
+    assert result.returncode != 0
+    assert "F401" in combined_output
+    assert "bad_lint.py" in combined_output
+    assert bad_file.read_text(encoding="utf-8") == original
+
+
+def test_ci_workflow_passes_on_clean_sandbox_with_executable_test(
+    tmp_path: Path,
+) -> None:
+    src_dir = tmp_path / "src"
+    tests_dir = tmp_path / "tests"
+    src_dir.mkdir()
+    tests_dir.mkdir()
+    (src_dir / "__init__.py").write_text("", encoding="utf-8")
+    (src_dir / "clean_mod.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_clean_mod.py").write_text(
+        "from src.clean_mod import add\n\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n",
+        encoding="utf-8",
+    )
+
+    result = _run_ci_workflow_in_sandbox(tmp_path)
+    combined_output = f"{result.stdout}\n{result.stderr}"
+
+    assert result.returncode == 0, combined_output
+    assert "1 passed" in combined_output
 
 
 def test_makefile_has_no_temporal_reference() -> None:

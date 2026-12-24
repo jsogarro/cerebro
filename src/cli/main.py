@@ -78,6 +78,19 @@ def cli(
     ctx.obj["console"] = Console(no_color=no_color)
 
 
+def _display_config_value(key: str, value: Any) -> Any:
+    if key == "auth_token" and isinstance(value, str) and value:
+        if len(value) <= 4:
+            return "***"
+        return f"***{value[-4:]}"
+    return value
+
+
+def _is_public_config_key(cli_config: Any, key: str) -> bool:
+    field = type(cli_config).model_fields.get(key)
+    return field is not None and not field.exclude and key != "api_key_configured"
+
+
 @cli.command(name="config")
 @click.argument("action", type=click.Choice(["show", "set", "save"]))
 @click.argument("key", required=False)
@@ -93,8 +106,9 @@ def config_command(
         # Show configuration
         if key:
             # Show specific key
-            if hasattr(cli_config, key) and key != "api_key_configured":
-                click.echo(f"{key}: {getattr(cli_config, key)}")
+            if _is_public_config_key(cli_config, key):
+                shown = _display_config_value(key, getattr(cli_config, key))
+                click.echo(f"{key}: {shown}")
             else:
                 click.echo(f"Unknown configuration key: {key}")
         else:
@@ -102,7 +116,8 @@ def config_command(
             click.echo("Current Configuration:")
             for field_name, field_value in cli_config.model_dump().items():
                 if field_value is not None:
-                    click.echo(f"  {field_name}: {field_value}")
+                    shown = _display_config_value(field_name, field_value)
+                    click.echo(f"  {field_name}: {shown}")
 
     elif action == "set":
         if not key or not value:
@@ -115,7 +130,7 @@ def config_command(
             )
             raise Exit(1)
 
-        if not hasattr(cli_config, key) or key == "api_key_configured":
+        if not _is_public_config_key(cli_config, key):
             click.echo(f"Unknown configuration key: {key}")
             raise Exit(1)
 
@@ -131,7 +146,7 @@ def config_command(
                 value_to_set = value
 
             setattr(cli_config, key, value_to_set)
-            click.echo(f"Set {key} = {value_to_set}")
+            click.echo(f"Set {key} = {_display_config_value(key, value_to_set)}")
         except Exception as e:
             click.echo(f"Error setting configuration: {e}")
             raise Exit(1) from e

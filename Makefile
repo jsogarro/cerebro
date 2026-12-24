@@ -193,7 +193,10 @@ dev-workflow: ## Complete development workflow (format, lint, test)
 	make format lint type-check test
 
 ci-workflow: ## Simulate CI workflow locally
-	make quality test
+	ruff check --no-fix src tests
+	ruff format --check src tests
+	mypy src
+	make test
 
 setup: ## Initial project setup
 	@echo "Setting up Cerebro AI Brain Platform..."

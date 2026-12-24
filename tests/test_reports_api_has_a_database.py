@@ -1,21 +1,27 @@
 """Regression tests for the mounted reports API database wiring."""
 
 import importlib.util
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
 from fastapi import BackgroundTasks
-from sqlalchemy import inspect
+from sqlalchemy import event, inspect
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
 from src.api.routes.reports import (
     CreateReportRequest,
     ReportResponse,
+    ReportSearchRequest,
+    download_report,
     generate_report,
+    get_report,
     get_report_services,
     get_report_statistics,
+    search_reports,
+    verify_report_integrity,
 )
 from src.middleware.tenant_context import TenantContext
 from src.models.db.base import Base
@@ -424,3 +430,400 @@ def test_report_filter_columns_are_indexed():
         ("organization_id", "user_id", "created_at"),
     } <= index_columns(GeneratedReport)
     assert ("report_id",) in index_columns(ReportFormat)
+
+
+async def test_search_route_eager_loads_live_formats_in_fresh_session(
+    tmp_path, monkeypatch
+):
+    """POST /search must eager-load only live formats so response serialization does not raise MissingGreenlet."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as connection:
+        await connection.run_sync(
+            Base.metadata.create_all,
+            tables=[GeneratedReport.__table__, ReportFormat.__table__],
+        )
+
+    settings = ReportSettings(report_storage_path=str(tmp_path))
+    monkeypatch.setattr(
+        "src.api.routes.reports.create_report_settings", lambda: settings
+    )
+    user_id = uuid4()
+    organization_id = uuid4()
+
+    async with async_session() as seed_session:
+        report_repo = ReportRepository(seed_session)
+        format_repo = ReportFormatRepository(seed_session)
+        report = await report_repo.create_report(
+            title="Quantum Computing Outlook",
+            report_type="comprehensive",
+            query="Summarize quantum advances",
+            user_id=user_id,
+            organization_id=organization_id,
+            generation_status="completed",
+        )
+        await format_repo.create_format(
+            report.id,
+            "markdown",
+            "text/markdown",
+            b"# Quantum Outlook\n",
+            file_extension=".md",
+            organization_id=organization_id,
+            user_id=user_id,
+        )
+        deleted_json = await format_repo.create_format(
+            report.id,
+            "json",
+            "application/json",
+            b'{"deleted": true}',
+            file_extension=".json",
+            organization_id=organization_id,
+            user_id=user_id,
+        )
+        deleted_json.soft_delete()
+        await seed_session.commit()
+
+    async with async_session() as request_session:
+        response = await search_reports(
+            ReportSearchRequest(search_term="Quantum"),
+            session=request_session,
+            tenant_context=TenantContext(str(user_id), str(organization_id)),
+        )
+
+    await engine.dispose()
+
+    assert response.total_count == 1
+    assert len(response.reports) == 1
+    item = response.reports[0]
+    assert item.id == report.id
+    assert item.formats_generated == ["markdown"]
+    assert item.download_urls == {
+        "markdown": f"/api/v1/reports/{report.id}/download/markdown",
+    }
+
+
+async def test_report_detail_excludes_soft_deleted_formats(tmp_path, monkeypatch):
+    """GET /{report_id} must not advertise soft-deleted report formats."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as connection:
+        await connection.run_sync(
+            Base.metadata.create_all,
+            tables=[GeneratedReport.__table__, ReportFormat.__table__],
+        )
+
+    settings = ReportSettings(report_storage_path=str(tmp_path))
+    monkeypatch.setattr(
+        "src.api.routes.reports.create_report_settings", lambda: settings
+    )
+    user_id = uuid4()
+    organization_id = uuid4()
+
+    async with async_session() as seed_session:
+        report_repo = ReportRepository(seed_session)
+        format_repo = ReportFormatRepository(seed_session)
+        report = await report_repo.create_report(
+            title="Report Detail Formats",
+            report_type="comprehensive",
+            query="Detail should exclude soft-deleted formats",
+            user_id=user_id,
+            organization_id=organization_id,
+            generation_status="completed",
+        )
+        await format_repo.create_format(
+            report.id,
+            "markdown",
+            "text/markdown",
+            b"# Live\n",
+            file_extension=".md",
+            organization_id=organization_id,
+            user_id=user_id,
+        )
+        deleted_json = await format_repo.create_format(
+            report.id,
+            "json",
+            "application/json",
+            b'{"deleted": true}',
+            file_extension=".json",
+            organization_id=organization_id,
+            user_id=user_id,
+        )
+        deleted_json.soft_delete()
+        await seed_session.commit()
+
+    async with async_session() as request_session:
+        detail = await get_report(
+            report.id,
+            session=request_session,
+            tenant_context=TenantContext(str(user_id), str(organization_id)),
+        )
+
+    await engine.dispose()
+
+    assert detail.formats_generated == ["markdown"]
+    assert detail.download_urls == {
+        "markdown": f"/api/v1/reports/{report.id}/download/markdown",
+    }
+
+
+async def test_report_queries_order_by_id_as_secondary_sort_key_on_created_at_ties():
+    """Every created_at ordering must break ties with GeneratedReport.id DESC."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as connection:
+        await connection.run_sync(
+            Base.metadata.create_all,
+            tables=[GeneratedReport.__table__, ReportFormat.__table__],
+        )
+
+    user_id = uuid4()
+    organization_id = uuid4()
+    project_id = uuid4()
+    tied_time = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    low_id = UUID("10000000-0000-0000-0000-00000000000a")
+    mid_id = UUID("20000000-0000-0000-0000-00000000000b")
+    high_id = UUID("30000000-0000-0000-0000-00000000000c")
+
+    async with async_session() as seed_session:
+        repo = ReportRepository(seed_session)
+        for report_id, label in (
+            (mid_id, "Tied Mid"),
+            (low_id, "Tied Low"),
+            (high_id, "Tied High"),
+        ):
+            await repo.create_report(
+                id=report_id,
+                project_id=project_id,
+                title=label,
+                report_type="comprehensive",
+                query="Tied timestamp query",
+                user_id=user_id,
+                organization_id=organization_id,
+                generation_status="completed",
+                is_public=True,
+                created_at=tied_time,
+            )
+        await seed_session.commit()
+
+    executed_sql: list[str] = []
+
+    def _capture_sql(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        async with async_session() as session:
+            repo = ReportRepository(session)
+            expected_ids = [high_id, mid_id, low_id]
+
+            paged_ids = [
+                (
+                    await repo.get_by_user_id(
+                        user_id,
+                        limit=1,
+                        offset=offset,
+                        organization_id=organization_id,
+                    )
+                )[0].id
+                for offset in (0, 1, 2)
+            ]
+            assert paged_ids == expected_ids
+
+            search_ids = [
+                (
+                    await repo.search_reports(
+                        "Tied",
+                        user_id=user_id,
+                        limit=1,
+                        offset=offset,
+                        organization_id=organization_id,
+                    )
+                )[0][0].id
+                for offset in (0, 1, 2)
+            ]
+            assert search_ids == expected_ids
+
+            assert [
+                r.id
+                for r in await repo.get_by_project_id(
+                    project_id, organization_id=organization_id, user_id=user_id
+                )
+            ] == expected_ids
+            assert [
+                r.id
+                for r in await repo.get_public_reports(organization_id=organization_id)
+            ] == expected_ids
+            assert [
+                r.id
+                for r in await repo.get_reports_by_status(
+                    "completed", organization_id=organization_id, user_id=user_id
+                )
+            ] == expected_ids
+            await repo.get_failed_reports(
+                organization_id=organization_id, user_id=user_id
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _capture_sql)
+
+    await engine.dispose()
+
+    ordered_queries = [
+        sql
+        for sql in executed_sql
+        if "ORDER BY generated_reports.created_at DESC" in sql
+    ]
+    assert len(ordered_queries) >= 6
+    for sql in ordered_queries:
+        assert (
+            "ORDER BY generated_reports.created_at DESC, generated_reports.id DESC"
+            in sql
+        )
+
+
+async def test_verify_report_integrity_returns_ok_for_valid_markdown_in_fresh_session(
+    tmp_path, monkeypatch
+):
+    """GET /{report_id}/integrity must load file_path/file_hash without MissingGreenlet."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as connection:
+        await connection.run_sync(
+            Base.metadata.create_all,
+            tables=[GeneratedReport.__table__, ReportFormat.__table__],
+        )
+
+    settings = ReportSettings(report_storage_path=str(tmp_path))
+    monkeypatch.setattr(
+        "src.api.routes.reports.create_report_settings", lambda: settings
+    )
+    user_id = uuid4()
+    organization_id = uuid4()
+    markdown_bytes = b"# Integrity Report\n\nAll sections verified.\n"
+    markdown_file = tmp_path / "integrity.md"
+    markdown_file.write_bytes(markdown_bytes)
+
+    async with async_session() as seed_session:
+        report_repo = ReportRepository(seed_session)
+        format_repo = ReportFormatRepository(seed_session)
+        report = await report_repo.create_report(
+            title="Integrity Check Report",
+            report_type="comprehensive",
+            query="Verify markdown report integrity",
+            user_id=user_id,
+            organization_id=organization_id,
+            generation_status="completed",
+        )
+        await format_repo.create_format(
+            report.id,
+            "markdown",
+            "text/markdown",
+            markdown_bytes,
+            file_path=str(markdown_file),
+            file_extension=".md",
+            organization_id=organization_id,
+            user_id=user_id,
+        )
+        deleted_json = await format_repo.create_format(
+            report.id,
+            "json",
+            "application/json",
+            b'{"deleted": true}',
+            file_path=str(tmp_path / "missing-deleted.json"),
+            file_extension=".json",
+            organization_id=organization_id,
+            user_id=user_id,
+        )
+        deleted_json.soft_delete()
+        await seed_session.commit()
+
+    async with async_session() as request_session:
+        integrity = await verify_report_integrity(
+            report.id,
+            session=request_session,
+            tenant_context=TenantContext(str(user_id), str(organization_id)),
+        )
+
+    await engine.dispose()
+
+    assert integrity["status"] == "ok", integrity
+    assert integrity["formats_checked"] == 1
+    assert integrity["formats_valid"] == 1
+    assert integrity["formats_invalid"] == []
+    assert integrity["missing_files"] == []
+    assert integrity["errors"] == []
+
+
+async def test_download_report_reads_file_path_in_fresh_session(tmp_path, monkeypatch):
+    """Disk-backed report formats expose file_path on detail load and stream via download."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as connection:
+        await connection.run_sync(
+            Base.metadata.create_all,
+            tables=[GeneratedReport.__table__, ReportFormat.__table__],
+        )
+
+    settings = ReportSettings(report_storage_path=str(tmp_path))
+    monkeypatch.setattr(
+        "src.api.routes.reports.create_report_settings", lambda: settings
+    )
+    user_id = uuid4()
+    organization_id = uuid4()
+    markdown_bytes = b"# Disk-backed Report\n\nServed from file_path.\n"
+    markdown_file = tmp_path / "disk_report.md"
+    markdown_file.write_bytes(markdown_bytes)
+
+    async with async_session() as seed_session:
+        report_repo = ReportRepository(seed_session)
+        format_repo = ReportFormatRepository(seed_session)
+        report = await report_repo.create_report(
+            title="Disk Download Report",
+            report_type="comprehensive",
+            query="Download markdown from file_path",
+            user_id=user_id,
+            organization_id=organization_id,
+            generation_status="completed",
+        )
+        fmt = await format_repo.create_format(
+            report.id,
+            "markdown",
+            "text/markdown",
+            markdown_bytes,
+            file_path=str(markdown_file),
+            file_extension=".md",
+            organization_id=organization_id,
+            user_id=user_id,
+        )
+        fmt.content_text = None
+        fmt.content_binary = None
+        await seed_session.commit()
+
+    async with async_session() as request_session:
+        loaded = await ReportRepository(request_session).get_report_with_formats(
+            report.id,
+            organization_id=organization_id,
+            user_id=user_id,
+        )
+        assert loaded is not None
+        assert len(loaded.formats) == 1
+        assert loaded.formats[0].file_path == str(markdown_file)
+
+        response = await download_report(
+            report.id,
+            "markdown",
+            session=request_session,
+            tenant_context=TenantContext(str(user_id), str(organization_id)),
+        )
+        body = b"".join([chunk async for chunk in response.body_iterator])
+
+    await engine.dispose()
+
+    assert response.status_code == 200
+    assert body == markdown_bytes
