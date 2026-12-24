@@ -124,12 +124,25 @@ def test_oauth_drop_migration_offline_upgrade_drops_only_oauth_accounts_and_enum
     output = result.stdout + result.stderr
 
     assert result.returncode == 0, output
-    assert "DROP TABLE oauth_accounts" in output
-    assert "DROP TYPE oauth_provider" in output
-    assert "SELECT" not in output.upper()
+    sql = result.stdout
+    guard_match = re.search(
+        r"DO\s+\$\$.*?SELECT\s+count\(\*\).*?FROM\s+oauth_accounts.*?RAISE\s+EXCEPTION.*?\$\$",
+        sql,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    assert guard_match is not None, sql
+    first_drop_match = re.search(
+        r"^\s*DROP\s+(?:INDEX|TABLE|TYPE)\b",
+        sql,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    assert first_drop_match is not None, sql
+    assert guard_match.end() < first_drop_match.start(), sql
+    assert "DROP TABLE oauth_accounts" in sql
+    assert "DROP TYPE oauth_provider" in sql
     dropped_tables = re.findall(
         r"DROP TABLE\s+(?:IF EXISTS\s+)?([^\s;(]+)",
-        output,
+        sql,
         flags=re.IGNORECASE,
     )
     assert dropped_tables == ["oauth_accounts"]

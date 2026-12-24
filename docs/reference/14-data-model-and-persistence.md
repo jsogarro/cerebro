@@ -253,7 +253,7 @@ Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DA
 | `a1f4c8e2d9b7` | extends `uploaded_documents.media_type` CHECK constraint (`ck_uploaded_documents_media_type`) to allow `'csv'` |
 | `b2c3d4e5f6a7` | adds nullable `replay_scope_tag` column to `agent_tool_invocations` |
 | `c7e4f1a2b9d0` | replaces the `agent_evidence` append-only trigger function with `reject_agent_evidence_mutation()` so clearing upload locator annotations to the stored canonical span is permitted, and converts `uq_agent_evidence_span` to a partial unique index excluding canonicalized `uploaded_document` rows (plus plain lookup index `ix_agent_evidence_span_lookup`) |
-| `e2b4d6f8a1c3` | drops `oauth_accounts`, its seven indexes and the `oauth_provider` enum; online `upgrade()` refuses with `RuntimeError` naming `oauth_accounts` and the row count if any rows exist (offline `--sql` mode emits no data check, so operators must run `SELECT count(*) FROM oauth_accounts` first) |
+| `e2b4d6f8a1c3` | drops `oauth_accounts`, its seven indexes and the `oauth_provider` enum; online `upgrade()` refuses with `RuntimeError` naming `oauth_accounts` and the row count if any rows exist, and offline `--sql` mode emits a PostgreSQL `DO $$ ... RAISE EXCEPTION ... $$` guard before the first drop |
 
 Migrations that create row-level security or triggers do so inside an `_is_postgresql()` guard; on another dialect they create tables and indexes only.
 

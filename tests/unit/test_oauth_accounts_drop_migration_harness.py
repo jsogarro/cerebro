@@ -2298,7 +2298,9 @@ def test_upgrade_drops_empty_oauth_accounts_in_online_mode(
         engine.dispose()
 
 
-def test_upgrade_in_offline_sql_mode_emits_no_row_count_check() -> None:
+def test_upgrade_in_offline_sql_mode_emits_postgres_empty_guard_before_first_drop() -> (
+    None
+):
     migration = _load_oauth_drop_migration_module()
     buffer = io.StringIO()
     ctx = MigrationContext.configure(
@@ -2309,10 +2311,33 @@ def test_upgrade_in_offline_sql_mode_emits_no_row_count_check() -> None:
         migration.upgrade()
 
     sql = buffer.getvalue()
+    guard_match = re.search(
+        r"DO\s+\$\$.*?SELECT\s+count\(\*\).*?FROM\s+oauth_accounts.*?RAISE\s+EXCEPTION.*?\$\$",
+        sql,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    assert guard_match is not None, sql
+    first_drop_match = re.search(
+        r"^\s*DROP\s+(?:INDEX|TABLE|TYPE)\b",
+        sql,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    assert first_drop_match is not None, sql
+    assert guard_match.end() < first_drop_match.start(), sql
+    assert "e2b4d6f8a1c3" in guard_match.group(0)
     assert "DROP TABLE oauth_accounts" in sql
     assert "DROP TYPE oauth_provider" in sql
-    assert "SELECT" not in sql.upper()
-    assert "COUNT(" not in sql.upper()
+
+
+def test_upgrade_in_offline_sql_mode_rejects_non_postgresql_dialect() -> None:
+    migration = _load_oauth_drop_migration_module()
+    buffer = io.StringIO()
+    ctx = MigrationContext.configure(
+        dialect_name="sqlite",
+        opts={"as_sql": True, "output_buffer": buffer},
+    )
+    with Operations.context(ctx), pytest.raises(RuntimeError, match="postgresql"):
+        migration.upgrade()
 
 
 def test_persistence_doc_documents_oauth_drop_row_count_guard() -> None:
@@ -2320,8 +2345,9 @@ def test_persistence_doc_documents_oauth_drop_row_count_guard() -> None:
     migrations_section = _extract_markdown_section(doc, "Migrations")
     assert "e2b4d6f8a1c3" in migrations_section
     assert "RuntimeError" in migrations_section
-    assert "SELECT count(*) FROM oauth_accounts" in migrations_section
+    assert "RAISE EXCEPTION" in migrations_section
     assert "--sql" in migrations_section
+    assert "emits no data check" not in migrations_section
 
 
 def test_persistence_doc_migration_inventory_chains_oauth_drop_after_parent() -> None:

@@ -7,11 +7,12 @@ Create Date: 2026-12-03
 No route or service reads or writes ``oauth_accounts``. In online mode,
 ``upgrade()`` verifies ``SELECT count(*) FROM oauth_accounts`` is 0 before
 dropping anything and raises ``RuntimeError`` naming the table and row count if
-rows exist. Offline (``--sql``) mode emits no data check; operators generating
-offline SQL must run ``SELECT count(*) FROM oauth_accounts`` before applying
-the script. The downgrade restores the exact parent schema (including the
-``first_connected_at`` ``now()`` default from ``a9c3e5f7b1d2``); rows dropped
-on upgrade are not recovered by downgrade.
+rows exist. In offline (``--sql``) mode on PostgreSQL, ``upgrade()`` emits a
+``DO $$ ... RAISE EXCEPTION ... $$`` guard before the first drop so applying
+the script to a populated table aborts the transaction and preserves both rows
+and the parent revision. The downgrade restores the exact parent schema
+(including the ``first_connected_at`` ``now()`` default from ``a9c3e5f7b1d2``);
+rows dropped on upgrade are not recovered by downgrade.
 """
 
 from collections.abc import Sequence
@@ -26,9 +27,35 @@ down_revision: str | Sequence[str] | None = "c7e4f1a2b9d0"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
+_OFFLINE_POSTGRES_EMPTY_GUARD_SQL = """
+DO $$
+DECLARE
+    row_count BIGINT;
+BEGIN
+    SELECT count(*) INTO row_count FROM oauth_accounts;
+    IF row_count > 0 THEN
+        RAISE EXCEPTION USING MESSAGE =
+            'Refusing to drop oauth_accounts: table contains '
+            || row_count::text
+            || ' row(s). Export or delete remaining rows before applying migration e2b4d6f8a1c3.';
+    END IF;
+END
+$$
+""".strip()
+
+
+def _is_postgresql() -> bool:
+    return op.get_context().dialect.name == "postgresql"
+
 
 def _assert_oauth_accounts_empty() -> None:
     if op.get_context().as_sql:
+        if not _is_postgresql():
+            raise RuntimeError(
+                "Offline SQL generation for migration e2b4d6f8a1c3 requires the "
+                "postgresql dialect so the non-empty oauth_accounts guard can be emitted."
+            )
+        op.execute(_OFFLINE_POSTGRES_EMPTY_GUARD_SQL)
         return
     row_count = int(
         op.get_bind()

@@ -792,3 +792,112 @@ async def test_oauth_accounts_drop_migration_refuses_non_empty_table(
                 await _assert_oauth_schema_absent(conn)
         finally:
             await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_oauth_accounts_drop_migration_offline_sql_preserves_populated_table(
+    migration_server: _MigrationServer,
+) -> None:
+    async with _disposable_database(
+        migration_server.url,
+        allow_role_creation=migration_server.is_ephemeral,
+    ) as disposable_url:
+        _run_alembic(disposable_url, "upgrade", PARENT_REVISION)
+        offline_sql = _run_alembic(
+            disposable_url,
+            "upgrade",
+            f"{PARENT_REVISION}:{DROP_REVISION}",
+            "--sql",
+        )
+
+        engine = create_async_engine(_to_async_url(disposable_url), poolclass=NullPool)
+        try:
+            user_id = uuid.uuid4()
+            oauth_id = uuid.uuid4()
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO users "
+                        "(id, email, username, hashed_password, is_active, "
+                        "is_superuser, is_verified, login_count) "
+                        "VALUES (:id, :email, :username, :pw, true, false, true, 0)"
+                    ),
+                    {
+                        "id": user_id,
+                        "email": "oauth-offline-guard@example.test",
+                        "username": "oauth_offline_guard_user",
+                        "pw": "not-a-real-hash",
+                    },
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO oauth_accounts "
+                        "(id, user_id, provider, provider_user_id, access_token, "
+                        "is_primary, is_active, is_verified, connection_count, error_count) "
+                        "VALUES (:id, :user_id, CAST('google' AS oauth_provider), "
+                        ":provider_user_id, :token, true, true, true, 1, 0)"
+                    ),
+                    {
+                        "id": oauth_id,
+                        "user_id": user_id,
+                        "provider_user_id": "google-offline-sub-1",
+                        "token": "offline-placeholder-token",
+                    },
+                )
+
+            raw_conn = await asyncpg.connect(disposable_url)
+            try:
+                with pytest.raises(asyncpg.RaiseError) as exc_info:
+                    await raw_conn.execute(offline_sql)
+            finally:
+                await raw_conn.close()
+
+            exc_message = str(exc_info.value)
+            assert "oauth_accounts" in exc_message
+            assert re.search(r"\b1\s+row", exc_message), exc_message
+
+            async with engine.connect() as conn:
+                assert (
+                    await conn.scalar(text("SELECT version_num FROM alembic_version"))
+                    == PARENT_REVISION
+                )
+                assert (
+                    await conn.scalar(
+                        text("SELECT to_regclass('public.oauth_accounts')")
+                    )
+                    is not None
+                )
+                saved_rows = (
+                    await conn.execute(
+                        text(
+                            "SELECT id, provider_user_id FROM oauth_accounts"
+                        )
+                    )
+                ).all()
+                assert saved_rows == [(oauth_id, "google-offline-sub-1")]
+                assert (
+                    await conn.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_type WHERE typname = 'oauth_provider'"
+                        )
+                    )
+                    == 1
+                )
+
+            async with engine.begin() as conn:
+                await conn.execute(text("DELETE FROM oauth_accounts"))
+
+            raw_conn_empty = await asyncpg.connect(disposable_url)
+            try:
+                await raw_conn_empty.execute(offline_sql)
+            finally:
+                await raw_conn_empty.close()
+
+            async with engine.connect() as conn:
+                assert (
+                    await conn.scalar(text("SELECT version_num FROM alembic_version"))
+                    == DROP_REVISION
+                )
+                await _assert_oauth_schema_absent(conn)
+        finally:
+            await engine.dispose()
