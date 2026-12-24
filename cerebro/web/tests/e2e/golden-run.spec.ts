@@ -1,7 +1,12 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import { existsSync } from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
 import process from 'node:process';
+import { fileURLToPath } from 'node:url';
 import { expect, test } from '@playwright/test';
+import { assertFixtureProviderBackend } from './helpers/fixture-backend-guard';
 import { observeRuntime } from './helpers/runtime-observer';
 
 const realBackendEnabled = process.env.PLAYWRIGHT_REAL_BACKEND === '1';
@@ -88,6 +93,9 @@ test.describe('real-backend Golden Run', () => {
 
     const backend = await playwright.request.newContext({ baseURL: backendUrl });
     try {
+      // 0. Fail closed unless the target backend proves fixture-provider mode before any write or launch.
+      await assertFixtureProviderBackend(backend, backendUrl);
+
       // 1. Register a fresh tenant account via real /api/v1/auth/register.
       const registerResponse = await backend.post('/api/v1/auth/register', {
         data: {
@@ -154,14 +162,18 @@ test.describe('real-backend Golden Run', () => {
         `Backend OpenAPI handoff is incomplete. Missing workbench schema families: ${missingSchemaFamilies.join(', ')}`,
       ).toEqual([]);
 
-      // 4. Launch a controlled dry-run workflow from /app/workflows.
+      // 4. Re-verify fixture-provider mode, then launch a live-mode workflow from /app/workflows.
+      await assertFixtureProviderBackend(backend, backendUrl);
       await expect(
         page.getByRole('heading', { name: 'Workflow catalog', exact: true }),
       ).toBeVisible();
-      const startButton = page.getByRole('button', { name: 'Start controlled run' });
+      const startButton = page.getByRole('button', { name: 'Start live run' });
       await expect(startButton).toBeEnabled({ timeout: 15_000 });
       await startButton.click();
       await expect(page).toHaveURL(/\/app\/runs\/[^/]+$/, { timeout: 15_000 });
+      await expect(page.getByText('Live', { exact: true }).first()).toBeVisible({
+        timeout: 15_000,
+      });
       const runId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop() ?? '');
       expect(runId).toBeTruthy();
 
@@ -258,12 +270,13 @@ test.describe('real-backend Golden Run', () => {
         page.getByRole('definition').getByText(boundEvidence!.locator, { exact: true }),
       ).toBeVisible();
 
-      // 7. Launch a held fixture run and verify cancellation transitions cleanly to cancelled.
+      // 7. Re-verify fixture-provider mode (especially after restart) before launching the held live run.
+      await assertFixtureProviderBackend(backend, backendUrl);
       await page.goto('/app/workflows');
       await expect(
         page.getByRole('heading', { name: 'Workflow catalog', exact: true }),
       ).toBeVisible();
-      const holdStartButton = page.getByRole('button', { name: 'Start controlled run' });
+      const holdStartButton = page.getByRole('button', { name: 'Start live run' });
       await expect(holdStartButton).toBeEnabled({ timeout: 15_000 });
       await page.getByLabel('Research objective').fill(FIXTURE_HOLD_OBJECTIVE);
       await holdStartButton.click();
@@ -290,5 +303,154 @@ test.describe('real-backend Golden Run', () => {
       unexpectedHttpFailures: [],
       expectedHttpFailures: [],
     });
+  });
+});
+
+async function allocateFreePort(): Promise<number> {
+  return await new Promise<number>((resolve, reject) => {
+    const server = net.createServer();
+    server.unref();
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      if (address === null || typeof address === 'string') {
+        server.close(() => reject(new Error('Could not allocate ephemeral port')));
+        return;
+      }
+      const { port } = address;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+function resolveRepoPython(repoRoot: string): string {
+  if (process.env.PYTHON_BIN) return process.env.PYTHON_BIN;
+  const venvPython = path.join(repoRoot, '.venv', 'bin', 'python');
+  if (existsSync(venvPython)) return venvPython;
+  return 'python3';
+}
+
+test.describe('real-backend Golden Run: form to priced provider', () => {
+  test('submits the browser form default fractional-cent ceiling to a positive-priced recording provider', async ({
+    page,
+    playwright,
+  }) => {
+    test.setTimeout(90_000);
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
+    const port = await allocateFreePort();
+    const stackUrl = `http://127.0.0.1:${port}`;
+    const expectedCeiling = '0.124999999999999999';
+    const serverLogs: string[] = [];
+
+    const child = spawn(resolveRepoPython(repoRoot), ['-m', 'tests.e2e.priced_provider_stack'], {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        PYTHONPATH: repoRoot,
+        PRICED_STACK_PORT: String(port),
+        PRICED_WORKFLOW_CEILING: expectedCeiling,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout?.on('data', (chunk: Buffer) => serverLogs.push(chunk.toString()));
+    child.stderr?.on('data', (chunk: Buffer) => serverLogs.push(chunk.toString()));
+
+    const api = await playwright.request.newContext({ baseURL: stackUrl });
+    try {
+      await expect
+        .poll(
+          async () => {
+            if (child.exitCode !== null) {
+              throw new Error(
+                `priced_provider_stack exited early (${child.exitCode}):\n${serverLogs.join('')}`,
+              );
+            }
+            try {
+              const resp = await api.get('/health', { timeout: 1_000 });
+              return resp.status();
+            } catch {
+              return 0;
+            }
+          },
+          { timeout: 30_000, intervals: [200, 500] },
+        )
+        .toBe(200);
+
+      // Forward every /api/v1 request verbatim to the real FastAPI stack (no mocked responses).
+      await page.route('**/api/v1/**', async (route) => {
+        const reqUrl = new URL(route.request().url());
+        const targetUrl = `${stackUrl}${reqUrl.pathname}${reqUrl.search}`;
+        const response = await route.fetch({ url: targetUrl });
+        await route.fulfill({ response });
+      });
+
+      await page.goto('/app/workflows');
+      const costInput = page.getByLabel('Cost limit');
+      await expect(costInput).toHaveValue(expectedCeiling, { timeout: 15_000 });
+
+      const createResponsePromise = page.waitForResponse(
+        (resp) =>
+          resp.request().method() === 'POST' &&
+          new URL(resp.url()).pathname === '/api/v1/runs',
+      );
+      await page.getByRole('button', { name: 'Start live run' }).click();
+      const createResponse = await createResponsePromise;
+      expect(
+        createResponse.status(),
+        `Expected 201 from real POST /api/v1/runs, got ${createResponse.status()}: ${await createResponse.text()}`,
+      ).toBe(201);
+
+      await expect(page).toHaveURL(/\/app\/runs\/[^/]+$/, { timeout: 15_000 });
+      await expect(page.getByText('Live', { exact: true }).first()).toBeVisible({
+        timeout: 15_000,
+      });
+      const runId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop() ?? '');
+      expect(runId).toBeTruthy();
+
+      await expect
+        .poll(
+          async () => {
+            const resp = await api.get('/_test/recorded-calls');
+            expect(resp.status()).toBe(200);
+            const body = (await resp.json()) as {
+              count: number;
+              calls: { provider: string; model: string }[];
+            };
+            return body.count;
+          },
+          { timeout: 30_000, intervals: [200, 500] },
+        )
+        .toBeGreaterThanOrEqual(1);
+
+      await expect
+        .poll(
+          async () => {
+            const resp = await api.get(`/api/v1/runs/${encodeURIComponent(runId)}`, {
+              headers: { Authorization: 'Bearer e2e.signed-in.token' },
+            });
+            expect(resp.status()).toBe(200);
+            const body = (await resp.json()) as { status: string; dry_run: boolean };
+            expect(body.dry_run).toBe(false);
+            return body.status;
+          },
+          { timeout: 30_000, intervals: [200, 500] },
+        )
+        .toBe('succeeded');
+    } finally {
+      await api.dispose();
+      if (child.exitCode === null) {
+        child.kill('SIGTERM');
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            if (child.exitCode === null) child.kill('SIGKILL');
+            resolve();
+          }, 5_000);
+          child.once('exit', () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+    }
   });
 });

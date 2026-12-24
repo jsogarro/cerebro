@@ -471,7 +471,7 @@ async def test_launch_refused_at_daily_cap_and_costs_endpoint_is_tenant_isolated
         json={
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Summarize recent developments in causal inference",
-            "dry_run": True,
+            "dry_run": False,
         },
     )
     assert refused.status_code == 429, refused.text
@@ -496,7 +496,7 @@ async def test_launch_refused_at_daily_cap_and_costs_endpoint_is_tenant_isolated
         json={
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Summarize recent developments in causal inference",
-            "dry_run": True,
+            "dry_run": False,
         },
     )
     assert allowed.status_code == 201, allowed.text
@@ -599,7 +599,7 @@ async def test_raising_alert_sink_does_not_abort_admission_or_journal_reserve(
         json={
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Verify resilient alert sink during run admission",
-            "dry_run": True,
+            "dry_run": False,
         },
     )
     assert resp.status_code == 201, resp.text

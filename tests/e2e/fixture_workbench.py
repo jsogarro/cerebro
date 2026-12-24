@@ -156,17 +156,30 @@ class FixtureDeepSeekProvider(BaseProvider):
         return await self._postprocess_response(response, request)
 
 
+def _fixture_academic_search(self: mcp_tool_specs.ResearchToolSet) -> Any:
+    if self._academic_search is None:
+        self._academic_search = FixtureAcademicSearchTool()
+    return self._academic_search
+
+
+_FIXTURE_ACADEMIC_SEARCH_PROPERTY = property(_fixture_academic_search)
+
+
 def install_fixture_workbench_adapters() -> None:
     """Register the deterministic provider and search seams for fixture runs."""
     component_catalog._PROVIDER_COMPONENTS["deepseek"] = FixtureDeepSeekProvider
     component_catalog.get_default_component_registry.cache_clear()
     llm_worker_base._PLAN_ROUTERS.clear()
+    mcp_tool_specs.ResearchToolSet.academic_search = (  # type: ignore[assignment]
+        _FIXTURE_ACADEMIC_SEARCH_PROPERTY
+    )
 
-    def _fixture_academic_search(self: mcp_tool_specs.ResearchToolSet) -> Any:
-        if self._academic_search is None:
-            self._academic_search = FixtureAcademicSearchTool()
-        return self._academic_search
 
-    mcp_tool_specs.ResearchToolSet.academic_search = property(  # type: ignore[assignment]
-        _fixture_academic_search
+def is_fixture_workbench_installed() -> bool:
+    """Return True only while both deterministic fixture adapters are active."""
+    return (
+        component_catalog._PROVIDER_COMPONENTS.get("deepseek")
+        is FixtureDeepSeekProvider
+        and mcp_tool_specs.ResearchToolSet.academic_search
+        is _FIXTURE_ACADEMIC_SEARCH_PROPERTY
     )
