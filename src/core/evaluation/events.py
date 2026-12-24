@@ -7,6 +7,7 @@ EVALUATION_DESTINATION: Final = "evaluation"
 EVALUATION_TRIGGER_EVENT: Final = "run.succeeded"
 ADAPTIVE_OUTCOME_DESTINATION: Final = "adaptive_outcome"
 EXPERIMENT_OUTCOME_DESTINATION: Final = "experiment_outcome"
+LIBRARY_INGESTION_DESTINATION: Final = "library_ingestion"
 TERMINAL_RUN_EVENTS: Final[frozenset[str]] = frozenset(
     {
         "run.succeeded",
