@@ -589,3 +589,61 @@ async def test_migration_upgrade_downgrade_restores_original_trigger(
         )
     finally:
         await admin_engine.dispose()
+
+
+async def test_colliding_span_annotations_clear_cleanly_on_postgres(
+    app_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", KEY)
+    cipher = MemoryEncryption(KEY, env_fallback=False)
+    app_factory = async_sessionmaker(app_engine, expire_on_commit=False)
+
+    run_id = f"run-r5-dup-pg-{uuid.uuid4().hex[:8]}"
+    doc_id = await _seed_run_and_doc(app_factory, run_id=run_id, cipher=cipher)
+
+    async with tenant_session(app_factory, ORG_A) as session:
+        att_canon = await attach_document_as_evidence(
+            session,
+            cipher=cipher,
+            organization_id=ORG_A,
+            user_id=USER_A,
+            document_id=doc_id,
+            run_id=run_id,
+            locator="char:0-5",
+        )
+        att_ann_a = await attach_document_as_evidence(
+            session,
+            cipher=cipher,
+            organization_id=ORG_A,
+            user_id=USER_A,
+            document_id=doc_id,
+            run_id=run_id,
+            locator="char:0-5|heading:Sentinel-PG-A",
+        )
+        att_ann_b = await attach_document_as_evidence(
+            session,
+            cipher=cipher,
+            organization_id=ORG_A,
+            user_id=USER_A,
+            document_id=doc_id,
+            run_id=run_id,
+            locator="char:0-5|heading:Sentinel-PG-B",
+        )
+        await session.commit()
+
+    async with tenant_session(app_factory, ORG_A) as session:
+        cleared = await EvidenceRepository(session).clear_upload_locator_annotations(
+            ORG_A, [doc_id]
+        )
+        await session.commit()
+    assert cleared == 2
+
+    async with tenant_session(app_factory, ORG_A) as session:
+        repo = EvidenceRepository(session)
+        ev_c = await repo.get_evidence(att_canon.evidence_id, organization_id=ORG_A)
+        ev_a = await repo.get_evidence(att_ann_a.evidence_id, organization_id=ORG_A)
+        ev_b = await repo.get_evidence(att_ann_b.evidence_id, organization_id=ORG_A)
+    assert ev_c is not None and ev_c.locator == "char:0-5"
+    assert ev_a is not None and ev_a.locator == "char:0-5"
+    assert ev_b is not None and ev_b.locator == "char:0-5"

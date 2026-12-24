@@ -249,7 +249,7 @@ Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DA
 | `d8f2a9c4b6e1` | `organization_id` and FORCE row-level security on the five experiment tables, tenant-scoped `uq_experiments_org_name`, `experiment_results.run_id`, and partial unique index `uq_experiment_result_exp_metric_run` |
 | `a1f4c8e2d9b7` | extends `uploaded_documents.media_type` CHECK constraint (`ck_uploaded_documents_media_type`) to allow `'csv'` |
 | `b2c3d4e5f6a7` | adds nullable `replay_scope_tag` column to `agent_tool_invocations` |
-| `c7e4f1a2b9d0` | replaces the `agent_evidence` append-only trigger function with `reject_agent_evidence_mutation()` so clearing upload locator annotations to the stored canonical span is permitted |
+| `c7e4f1a2b9d0` | replaces the `agent_evidence` append-only trigger function with `reject_agent_evidence_mutation()` so clearing upload locator annotations to the stored canonical span is permitted, and converts `uq_agent_evidence_span` to a partial unique index excluding canonicalized `uploaded_document` rows (plus plain lookup index `ix_agent_evidence_span_lookup`) |
 
 Migrations that create row-level security or triggers do so inside an `_is_postgresql()` guard; on another dialect they create tables and indexes only.
 

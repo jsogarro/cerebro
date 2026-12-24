@@ -746,3 +746,93 @@ async def test_user_delete_rollback_preserves_annotation(
         )
     assert ev is not None
     assert ev.locator == ANNOTATED_LOCATOR
+
+
+@pytest.mark.parametrize(
+    ("first_locator", "second_locator"),
+    [
+        (CANONICAL_LOCATOR, ANNOTATED_LOCATOR),
+        (ANNOTATED_LOCATOR, "char:0-5|heading:Sentinel-Heading-9b1c"),
+    ],
+    ids=["canonical_and_annotated", "two_different_annotations"],
+)
+@pytest.mark.parametrize("path", ["user_delete", "gdpr_erasure", "retention_purge"])
+async def test_duplicate_span_annotations_do_not_block_deletion(
+    client: httpx.AsyncClient,
+    factory: async_sessionmaker[AsyncSession],
+    first_locator: str,
+    second_locator: str,
+    path: str,
+) -> None:
+    run_id = f"run-r5-dup-{path}-{uuid.uuid4().hex[:8]}"
+    if path == "gdpr_erasure":
+        async with factory() as session:
+            session.add(
+                User(
+                    id=USER_A,
+                    email="dup-erasure@example.com",
+                    username="dup-erasure-user",
+                    hashed_password="x",
+                    organization_id=ORG_A,
+                )
+            )
+            await session.commit()
+    await _seed_run(factory, run_id=run_id)
+    doc_id = await _upload(client)
+
+    first = await _attach(client, doc_id, run_id, locator=first_locator)
+    second = await _attach(client, doc_id, run_id, locator=second_locator)
+    assert first["evidence_id"] != second["evidence_id"]
+
+    # Attachment idempotency still returns the original row without duplicating it.
+    replay = await client.post(
+        f"/api/v1/documents/{doc_id}/evidence",
+        json={"run_id": run_id, "locator": first_locator},
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["evidence_id"] == first["evidence_id"]
+
+    if path == "user_delete":
+        resp = await client.delete(f"/api/v1/documents/{doc_id}")
+        assert resp.status_code == 204
+    elif path == "gdpr_erasure":
+
+        class _Jwt:
+            async def revoke_all_user_tokens(self, user_id: str) -> None:
+                return None
+
+        async with factory() as session:
+            erasure = await users_routes.delete_user_gdpr(
+                USER_A,
+                db=session,
+                memory_system=None,
+                audit_logger=None,
+                current_user=SimpleNamespace(id=USER_A, is_superuser=False),  # type: ignore[arg-type]
+                jwt_service=_Jwt(),  # type: ignore[arg-type]
+            )
+        assert erasure["deleted"]["uploaded_documents"] == 1
+    else:
+        async with factory() as session:
+            await session.execute(
+                update(UploadedDocument)
+                .where(UploadedDocument.id == doc_id)
+                .values(expires_at=datetime.now(UTC) - timedelta(seconds=10))
+            )
+            await session.commit()
+        await _run_single_sweep(factory, app_session_factory=factory)
+
+    async with factory() as session:
+        remaining = (await session.execute(select(UploadedDocument.id))).scalars().all()
+        repo = EvidenceRepository(session)
+        ev_first = await repo.get_evidence(
+            first["evidence_id"], organization_id=ORG_A
+        )
+        ev_second = await repo.get_evidence(
+            second["evidence_id"], organization_id=ORG_A
+        )
+    assert remaining == []
+    assert ev_first is not None and ev_first.locator == CANONICAL_LOCATOR
+    assert ev_second is not None and ev_second.locator == CANONICAL_LOCATOR
+    dump = await _dump_agent_evidence(factory)
+    assert SENTINEL not in dump
+    assert "Sentinel-Heading-9b1c" not in dump
