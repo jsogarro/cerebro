@@ -38,7 +38,10 @@ from src.agents.tools.mediation import WORKER_SCOPE_CONTEXT_KEY, ToolCallIdentit
 from src.core.acquisition.search_evidence import SearchEvidenceRecorder
 from src.core.acquisition.snapshots import FilesystemSnapshotStore
 from src.core.budget import BUDGET_LEDGER_CONTEXT_KEY, BudgetExceededError
-from src.core.capabilities import CAPABILITY_GRANTS_CONTEXT_KEY
+from src.core.capabilities import (
+    CAPABILITY_GRANTS_CONTEXT_KEY,
+    PINNED_VERSIONS_CONTEXT_KEY,
+)
 from src.core.config import settings
 from src.core.kernel import TypedRegistry
 from src.core.kernel.component_keys import (
@@ -721,6 +724,7 @@ class MASRSupervisorBridge:
                 identity=ToolCallIdentity.from_agent_task(task),
                 grants=grants,
                 budget=task.context.get(BUDGET_LEDGER_CONTEXT_KEY),
+                pinned_versions=task.context.get(PINNED_VERSIONS_CONTEXT_KEY),
             )
         worker_instance = worker_class(
             gemini_service=self.gemini_service,
