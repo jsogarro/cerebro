@@ -14,6 +14,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
@@ -10118,6 +10119,388 @@ async def test_run_provenance_api_omits_long_jose_source_uris_and_redacts_double
     assert ("cerebro:claim.prov-l5-remed-report-1.char_3a60-90", dbl_node) in wib_pairs
 
 
+async def test_run_provenance_api_redacts_mixed_form_percent_secret_ids_and_fails_closed_on_deep_jose_recursion(
+    seeded, monkeypatch
+) -> None:
+    import base64
+    import hashlib
+    from urllib.parse import quote, quote_plus
+
+    from src.core.config import settings
+
+    def _b64u(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    secret_val = "API MIX+SEC/RET=88"
+    monkeypatch.setattr(settings, "OPENALEX_API_KEY", secret_val)
+    mixed_enc = quote_plus(quote(secret_val, safe=" +"))
+    mixed_ev_id = f"prov-mix-{mixed_enc}"
+    mixed_ev_digest = hashlib.sha256(mixed_ev_id.encode("utf-8")).hexdigest()
+
+    depth = 10_000
+    deep_eyj_hdr = _b64u(
+        b'{"alg":"HS256","a":' + (b"[" * depth) + (b"]" * depth) + b"}"
+    )
+    deep_ws_hdr = _b64u(
+        b' {"alg":"HS256","a":' + (b"[" * depth) + (b"]" * depth) + b"}"
+    )
+    pay = _b64u(b'{"sub":"API_DEEP_JOSE_SUB"}')
+    sig = "API_DEEP_JOSE_SIG_321"
+    benign_uri = "https://papers.example.org/clean-deep-sibling.pdf"
+
+    client, factory = seeded
+    org_id = uuid.UUID(ORG_A)
+    async with factory() as db:
+        await _seed_provenance_run(
+            db,
+            ORG_A,
+            "prov-l5-mix-deep",
+            upload_uri="uploaded-document://16161616-1616-1616-1616-161616161616",
+        )
+        db.add_all(
+            [
+                AgentEvidence(
+                    evidence_id=mixed_ev_id,
+                    run_id="prov-l5-mix-deep",
+                    task_id="prov-l5-mix-deep-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri="https://papers.example.org/mixed-ev",
+                    snapshot_artifact_id="prov-l5-mix-deep-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:0-10",
+                    locator_scheme="bytes",
+                    locator_start=0,
+                    locator_end=10,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id="prov-l5-mix-deep-inv-1",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=20),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-mix-child",
+                    run_id="prov-l5-mix-deep",
+                    task_id="prov-l5-mix-deep-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri=f"https://papers.example.org/items/{mixed_enc}",
+                    snapshot_artifact_id="prov-l5-mix-deep-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:10-20",
+                    locator_scheme="bytes",
+                    locator_start=10,
+                    locator_end=20,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id="prov-l5-mix-deep-inv-1",
+                    parent_evidence_ids=[mixed_ev_id],
+                    acquired_at=T0 + timedelta(seconds=21),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-deep-eyj-uri",
+                    run_id="prov-l5-mix-deep",
+                    task_id="prov-l5-mix-deep-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri=f"https://papers.example.org/runs/{deep_eyj_hdr}.{pay}.{sig}",
+                    snapshot_artifact_id="prov-l5-mix-deep-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:20-30",
+                    locator_scheme="bytes",
+                    locator_start=20,
+                    locator_end=30,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id="prov-l5-mix-deep-inv-1",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=22),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-deep-ws-uri",
+                    run_id="prov-l5-mix-deep",
+                    task_id="prov-l5-mix-deep-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri=f"https://papers.example.org/runs/{deep_ws_hdr}.{pay}.{sig}",
+                    snapshot_artifact_id="prov-l5-mix-deep-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:30-40",
+                    locator_scheme="bytes",
+                    locator_start=30,
+                    locator_end=40,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id="prov-l5-mix-deep-inv-1",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=23),
+                ),
+                AgentEvidence(
+                    evidence_id="prov-deep-benign",
+                    run_id="prov-l5-mix-deep",
+                    task_id="prov-l5-mix-deep-task",
+                    organization_id=org_id,
+                    source_type="search_result",
+                    source_uri=benign_uri,
+                    snapshot_artifact_id="prov-l5-mix-deep-snap-2",
+                    content_sha256="22" * 32,
+                    locator="bytes:40-50",
+                    locator_scheme="bytes",
+                    locator_start=40,
+                    locator_end=50,
+                    trust="external_untrusted",
+                    producer_kind="system",
+                    producer_tool_invocation_id="prov-l5-mix-deep-inv-1",
+                    parent_evidence_ids=[],
+                    acquired_at=T0 + timedelta(seconds=24),
+                ),
+            ]
+        )
+        db.add(
+            AgentClaimSupport(
+                claim_support_id="prov-l5-mix-deep-cs",
+                run_id="prov-l5-mix-deep",
+                artifact_id="prov-l5-mix-deep-report-1",
+                claim_id="char:60-90",
+                organization_id=org_id,
+                claim_text="Hidden claim body",
+                status="supported",
+                evidence_ids=[mixed_ev_id],
+                evidence_count=1,
+                absent_evidence_reason=None,
+                evaluator_id="eval.claim",
+                evaluator_version="1.0",
+                producer_kind="system",
+                explanation="ok",
+                evaluated_at=T0 + timedelta(minutes=3),
+                recorded_at=T0 + timedelta(minutes=3),
+            )
+        )
+        await db.commit()
+
+    resp = await client.get(
+        "/api/v1/runs/prov-l5-mix-deep/provenance", headers=_as(ORG_A)
+    )
+    assert resp.status_code == 200, resp.text
+    for forbidden in (secret_val, mixed_enc, deep_eyj_hdr, deep_ws_hdr, pay, sig):
+        assert forbidden not in resp.text, f"Leaked via HTTP: {forbidden[:40]}"
+
+    doc = resp.json()
+    mixed_node = f"cerebro:evidence.redacted.{mixed_ev_digest}"
+    assert mixed_node in doc["entity"]
+    assert doc["entity"][mixed_node]["cerebro:evidence_id"] == "[REDACTED]"
+    assert "cerebro:source_uri" not in doc["entity"]["cerebro:evidence.prov-mix-child"]
+    assert "cerebro:source_uri" not in doc["entity"]["cerebro:evidence.prov-deep-eyj-uri"]
+    assert "cerebro:source_uri" not in doc["entity"]["cerebro:evidence.prov-deep-ws-uri"]
+    assert (
+        doc["entity"]["cerebro:evidence.prov-deep-benign"]["cerebro:source_uri"]
+        == benign_uri
+    )
+
+    wgb_pairs = {
+        (rel["prov:entity"], rel["prov:activity"])
+        for rel in doc["wasGeneratedBy"].values()
+    }
+    assert (mixed_node, "cerebro:invocation.prov-l5-mix-deep-inv-1") in wgb_pairs
+    wdf_pairs = {
+        (rel["prov:generatedEntity"], rel["prov:usedEntity"])
+        for rel in doc["wasDerivedFrom"].values()
+    }
+    assert ("cerebro:evidence.prov-mix-child", mixed_node) in wdf_pairs
+    wib_pairs = {
+        (rel["prov:influencee"], rel["prov:influencer"])
+        for rel in doc["wasInfluencedBy"].values()
+    }
+    assert (
+        "cerebro:claim.prov-l5-mix-deep-report-1.char_3a60-90",
+        mixed_node,
+    ) in wib_pairs
+
+
+class _BoundPgConnStub(AsyncConnection):
+    def __init__(
+        self,
+        *,
+        prior_opt_iso: str | None = None,
+        live_iso: str = "READ COMMITTED",
+        on_connect_iso: str | None = None,
+    ) -> None:
+        from types import SimpleNamespace
+
+        self._exec_opts: dict[str, Any] = (
+            {"isolation_level": prior_opt_iso} if prior_opt_iso is not None else {}
+        )
+        self._live_iso = live_iso
+        self._in_tx = False
+        self._sync_connection = SimpleNamespace(
+            engine=SimpleNamespace(
+                dialect=SimpleNamespace(
+                    name="postgresql",
+                    _on_connect_isolation_level=on_connect_iso,
+                )
+            )
+        )
+        self.iso_changes: list[str] = []
+
+    @property
+    def closed(self) -> bool:
+        return False
+
+    @property
+    def invalidated(self) -> bool:
+        return False
+
+    @property
+    def sync_connection(self) -> Any:
+        return self._sync_connection
+
+    def in_transaction(self) -> bool:
+        return self._in_tx
+
+    def get_execution_options(self) -> dict[str, Any]:
+        return dict(self._exec_opts)
+
+    async def get_isolation_level(self) -> str:
+        return self._live_iso
+
+    async def execution_options(self, **opt: Any) -> Any:
+        if "isolation_level" in opt:
+            iso = str(opt["isolation_level"])
+            assert not self._in_tx, "Cannot change isolation while tx is open"
+            self._exec_opts["isolation_level"] = iso
+            if iso != "AUTOCOMMIT":
+                self._live_iso = iso
+            self.iso_changes.append(iso)
+        return self
+
+    async def rollback(self) -> None:
+        self._in_tx = False
+
+
+class _BoundPgSessionStub:
+    def __init__(self, conn: Any) -> None:
+        from types import SimpleNamespace
+
+        self.bind = conn
+        self._in_tx = False
+        self._sync_bind = SimpleNamespace(
+            dialect=SimpleNamespace(name="postgresql"),
+            in_transaction=conn.in_transaction,
+        )
+
+    def get_bind(self) -> Any:
+        return self._sync_bind
+
+    def in_transaction(self) -> bool:
+        return self._in_tx
+
+    async def connection(
+        self, *, execution_options: dict[str, Any] | None = None
+    ) -> Any:
+        iso = (execution_options or {}).get("isolation_level")
+        if iso is not None:
+            await self.bind.execution_options(isolation_level=iso)
+        self._in_tx = True
+        self.bind._in_tx = True
+        return self.bind
+
+    async def rollback(self) -> None:
+        self._in_tx = False
+        self.bind._in_tx = False
+
+
+async def test_run_provenance_clean_postgres_bound_connection_restores_prior_isolation_on_success_and_failure(
+    monkeypatch,
+) -> None:
+    from src.core.claims import _provenance_loader
+    from src.core.claims._provenance_loader import (
+        ProvenanceTooLargeError,
+        RunProvenanceRecords,
+        load_run_provenance_records_with_limit,
+    )
+
+    org_a_uuid = uuid.UUID(ORG_A)
+    stub_run = AgentRun(
+        run_id="pg-bound-iso-run",
+        tenant_id=ORG_A,
+        organization_id=org_a_uuid,
+        workflow_definition_id="wf.pg",
+        workflow_definition_version="1.0",
+        routing_policy_id="rp.pg",
+        routing_policy_version="1.0",
+        idempotency_key="pg-bound-iso-run",
+        requested_by="u",
+        status="succeeded",
+        created_at=T0,
+        updated_at=T0,
+    )
+
+    fail_load = False
+
+    async def _fake_load(conn: Any, _spec: Any) -> RunProvenanceRecords:
+        assert conn.get_execution_options().get("isolation_level") == "REPEATABLE READ"
+        if fail_load:
+            raise ProvenanceTooLargeError(
+                limit=1, total_nodes=2, counts={"runs": 1, "total": 2}
+            )
+        return RunProvenanceRecords(run=stub_run)
+
+    monkeypatch.setattr(_provenance_loader, "_load_records_on_connection", _fake_load)
+
+    # 1. Success on default READ COMMITTED caller AsyncConnection restores READ COMMITTED.
+    conn_rc = _BoundPgConnStub(prior_opt_iso=None, live_iso="READ COMMITTED")
+    sess_rc = _BoundPgSessionStub(conn_rc)
+    loaded = await load_run_provenance_records_with_limit(
+        sess_rc,  # type: ignore[arg-type]
+        run_id="pg-bound-iso-run",
+        organization_id=ORG_A,
+        limit=100,
+        edge_limit=100,
+    )
+    assert loaded is not None
+    assert not sess_rc.in_transaction()
+    assert not conn_rc.in_transaction()
+    assert conn_rc.iso_changes == ["REPEATABLE READ", "READ COMMITTED"]
+    assert await conn_rc.get_isolation_level() == "READ COMMITTED"
+
+    # 2. Failure on SERIALIZABLE caller AsyncConnection restores SERIALIZABLE.
+    fail_load = True
+    conn_ser = _BoundPgConnStub(
+        prior_opt_iso="SERIALIZABLE", live_iso="SERIALIZABLE"
+    )
+    sess_ser = _BoundPgSessionStub(conn_ser)
+    with pytest.raises(ProvenanceTooLargeError):
+        await load_run_provenance_records_with_limit(
+            sess_ser,  # type: ignore[arg-type]
+            run_id="pg-bound-iso-run",
+            organization_id=ORG_A,
+            limit=1,
+            edge_limit=100,
+        )
+    assert not sess_ser.in_transaction()
+    assert not conn_ser.in_transaction()
+    assert conn_ser.iso_changes == ["REPEATABLE READ", "SERIALIZABLE"]
+    assert conn_ser.get_execution_options().get("isolation_level") == "SERIALIZABLE"
+
+    # 3. Engine-level AUTOCOMMIT caller AsyncConnection restores AUTOCOMMIT on failure.
+    conn_ac = _BoundPgConnStub(
+        prior_opt_iso=None, live_iso="READ COMMITTED", on_connect_iso="AUTOCOMMIT"
+    )
+    sess_ac = _BoundPgSessionStub(conn_ac)
+    with pytest.raises(ProvenanceTooLargeError):
+        await load_run_provenance_records_with_limit(
+            sess_ac,  # type: ignore[arg-type]
+            run_id="pg-bound-iso-run",
+            organization_id=ORG_A,
+            limit=1,
+            edge_limit=100,
+        )
+    assert not sess_ac.in_transaction()
+    assert not conn_ac.in_transaction()
+    assert conn_ac.iso_changes == ["REPEATABLE READ", "AUTOCOMMIT"]
+    assert conn_ac.get_execution_options().get("isolation_level") == "AUTOCOMMIT"
+
+
 @pytest.mark.integration
 async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_without_touching_caller_tx() -> (
     None
@@ -10332,5 +10715,124 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
                     )
                 assert rc_sess.in_transaction()
                 await rc_sess.rollback()
+
+            # 4. Clean AsyncSession bound to a caller-supplied PostgreSQL AsyncConnection
+            # restores the caller connection's prior isolation level on success and failure.
+            async with engine.connect() as caller_conn:
+                assert not caller_conn.in_transaction()
+                assert await caller_conn.get_isolation_level() == "READ COMMITTED"
+
+                # 4a) Default READ COMMITTED restored after successful snapshot.
+                async with AsyncSession(
+                    bind=caller_conn, expire_on_commit=False
+                ) as bound_sess:
+                    rec_bound = await load_run_provenance_records(
+                        bound_sess, run_id="pg-fresh-run", organization_id=ORG_A
+                    )
+                    assert rec_bound is not None
+                    assert not bound_sess.in_transaction()
+                    assert not caller_conn.in_transaction()
+
+                async with caller_conn.begin():
+                    next_iso = (
+                        await caller_conn.execute(text("SHOW transaction_isolation"))
+                    ).scalar_one()
+                    assert str(next_iso) == "read committed"
+
+                # 4b) Default READ COMMITTED restored after failed snapshot.
+                async with AsyncSession(
+                    bind=caller_conn, expire_on_commit=False
+                ) as bound_sess:
+                    with pytest.raises(ProvenanceTooLargeError):
+                        await load_run_provenance_records(
+                            bound_sess,
+                            run_id="pg-fresh-run",
+                            organization_id=ORG_A,
+                            max_nodes=1,
+                        )
+                    assert not bound_sess.in_transaction()
+                    assert not caller_conn.in_transaction()
+
+                async with caller_conn.begin():
+                    next_iso_err = (
+                        await caller_conn.execute(text("SHOW transaction_isolation"))
+                    ).scalar_one()
+                    assert str(next_iso_err) == "read committed"
+
+                # 4c) Explicit SERIALIZABLE restored on both success and failure.
+                await caller_conn.execution_options(isolation_level="SERIALIZABLE")
+                async with AsyncSession(
+                    bind=caller_conn, expire_on_commit=False
+                ) as bound_sess:
+                    rec_ser = await load_run_provenance_records(
+                        bound_sess, run_id="pg-fresh-run", organization_id=ORG_A
+                    )
+                    assert rec_ser is not None
+                    assert not bound_sess.in_transaction()
+                    assert not caller_conn.in_transaction()
+
+                async with caller_conn.begin():
+                    ser_iso = (
+                        await caller_conn.execute(text("SHOW transaction_isolation"))
+                    ).scalar_one()
+                    assert str(ser_iso) == "serializable"
+
+                async with AsyncSession(
+                    bind=caller_conn, expire_on_commit=False
+                ) as bound_sess:
+                    with pytest.raises(ProvenanceTooLargeError):
+                        await load_run_provenance_records(
+                            bound_sess,
+                            run_id="pg-fresh-run",
+                            organization_id=ORG_A,
+                            max_nodes=1,
+                        )
+                    assert not bound_sess.in_transaction()
+                    assert not caller_conn.in_transaction()
+
+                async with caller_conn.begin():
+                    ser_iso_err = (
+                        await caller_conn.execute(text("SHOW transaction_isolation"))
+                    ).scalar_one()
+                    assert str(ser_iso_err) == "serializable"
+
+                # 4d) Explicit AUTOCOMMIT restored on success and failure.
+                await caller_conn.execution_options(isolation_level="AUTOCOMMIT")
+                async with AsyncSession(
+                    bind=caller_conn, expire_on_commit=False
+                ) as bound_sess:
+                    rec_ac = await load_run_provenance_records(
+                        bound_sess, run_id="pg-fresh-run", organization_id=ORG_A
+                    )
+                    assert rec_ac is not None
+                    assert not bound_sess.in_transaction()
+                    assert not caller_conn.in_transaction()
+
+                assert (
+                    caller_conn.get_execution_options().get("isolation_level")
+                    == "AUTOCOMMIT"
+                )
+                await caller_conn.execute(text("SELECT 1"))
+                assert not caller_conn.in_transaction()
+
+                async with AsyncSession(
+                    bind=caller_conn, expire_on_commit=False
+                ) as bound_sess:
+                    with pytest.raises(ProvenanceTooLargeError):
+                        await load_run_provenance_records(
+                            bound_sess,
+                            run_id="pg-fresh-run",
+                            organization_id=ORG_A,
+                            max_nodes=1,
+                        )
+                    assert not bound_sess.in_transaction()
+                    assert not caller_conn.in_transaction()
+
+                assert (
+                    caller_conn.get_execution_options().get("isolation_level")
+                    == "AUTOCOMMIT"
+                )
+                await caller_conn.execute(text("SELECT 1"))
+                assert not caller_conn.in_transaction()
         finally:
             await engine.dispose()

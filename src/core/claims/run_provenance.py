@@ -299,43 +299,62 @@ def _loaded_metadata(artifact: AgentArtifact | None) -> Mapping[str, Any] | None
 
 
 def _decode_variants(text: str) -> tuple[list[str], bool]:
+    seen: set[str] = {text}
     results: list[str] = []
-    converged = True
-    for decoder in (unquote, unquote_plus):
-        cur = text
-        for _ in range(_MAX_PERCENT_DECODE_ROUNDS):
-            nxt = decoder(cur)
-            if nxt == cur:
-                break
-            results.append(nxt)
-            cur = nxt
-        else:
-            if decoder(cur) != cur:
-                converged = False
+    frontier: list[str] = [text]
+    for _ in range(_MAX_PERCENT_DECODE_ROUNDS):
+        next_frontier: list[str] = []
+        for cur in frontier:
+            for decoder in (unquote, unquote_plus):
+                nxt = decoder(cur)
+                if nxt not in seen:
+                    seen.add(nxt)
+                    results.append(nxt)
+                    next_frontier.append(nxt)
+        if not next_frontier:
+            return results, True
+        frontier = next_frontier
+    converged = all(
+        decoder(cur) in seen
+        for cur in frontier
+        for decoder in (unquote, unquote_plus)
+    )
     return results, converged
 
 
-def _parse_jwt_header_dict(segment: str) -> dict[str, Any] | None:
+def _parse_jwt_header(segment: str) -> tuple[dict[str, Any] | None, bool]:
     stripped = segment.rstrip("=")
     if len(stripped) < 8:
-        return None
+        return None, False
     padded = stripped + "=" * (-len(stripped) % 4)
     try:
         decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
         parsed = json.loads(decoded)
     except (ValueError, UnicodeDecodeError):
-        return None
-    return parsed if isinstance(parsed, dict) and parsed else None
+        return None, False
+    except RecursionError:
+        return None, True
+    return (parsed if isinstance(parsed, dict) and parsed else None), False
+
+
+def _parse_jwt_header_dict(segment: str) -> dict[str, Any] | None:
+    parsed, _ = _parse_jwt_header(segment)
+    return parsed
 
 
 def _is_jwt_header_segment(segment: str) -> bool:
-    return segment.startswith("eyJ") or _parse_jwt_header_dict(segment) is not None
+    if segment.startswith("eyJ"):
+        return True
+    parsed, depth_exceeded = _parse_jwt_header(segment)
+    return depth_exceeded or parsed is not None
 
 
 def _classify_jwt_header_segment(segment: str) -> tuple[bool, bool]:
     if len(segment) < 7:
         return False, False
-    parsed = _parse_jwt_header_dict(segment)
+    parsed, depth_exceeded = _parse_jwt_header(segment)
+    if depth_exceeded:
+        return True, True
     if parsed is not None:
         return True, isinstance(parsed.get("enc"), str) and bool(parsed["enc"])
     if segment.startswith("eyJ"):
@@ -397,7 +416,9 @@ def _find_embedded_jwt_header(body: str) -> tuple[tuple[int, bool] | None, bool]
         if parses > _MAX_EMBEDDED_JWT_HEADER_PARSES:
             exhausted = True
             break
-        parsed = _parse_jwt_header_dict(body[idx:])
+        parsed, depth_exceeded = _parse_jwt_header(body[idx:])
+        if depth_exceeded:
+            return (idx, True), False
         if parsed is not None:
             is_sub_jwe = isinstance(parsed.get("enc"), str) and bool(parsed["enc"])
             return (idx, is_sub_jwe), False
@@ -427,7 +448,9 @@ def _find_prefixed_jwt_header(body: str) -> tuple[tuple[int, bool] | None, bool]
         splits += 1
         if splits > _MAX_PREFIX_HEADER_SPLITS or len(body) - pos - 1 < 8:
             break
-        parsed = _parse_jwt_header_dict(body[pos + 1 :])
+        parsed, depth_exceeded = _parse_jwt_header(body[pos + 1 :])
+        if depth_exceeded:
+            return (pos + 1, True), False
         if parsed is not None:
             is_sub_jwe = isinstance(parsed.get("enc"), str) and bool(parsed["enc"])
             return (pos + 1, is_sub_jwe), False

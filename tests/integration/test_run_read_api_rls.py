@@ -1530,27 +1530,48 @@ async def test_provenance_unscoped_tenant_session_stays_deny_all_and_direct_load
                 ).scalar_one_or_none()
                 assert not (current_org or "").strip()
 
-            # Positive control: tenant_session(factory, ORG_A) reads ORG_A in REPEATABLE READ.
-            async with tenant_session(factory, ORG_A) as scoped_sess:
-                doc_a = await RunReadService(scoped_sess, ORG_A).provenance(
-                    "prov-rls-unscoped-a"
-                )
-                assert (
-                    doc_a["activity"]["cerebro:run.prov-rls-unscoped-a"][
-                        "cerebro:run_id"
-                    ]
-                    == "prov-rls-unscoped-a"
-                )
+            # Positive control: tenant_session(factory, ORG_A) reads ORG_A in REPEATABLE READ
+            # during the actual loader snapshot and leaves no open transaction on exit.
+            observed_snapshot_isolations: list[str] = []
+            orig_get_run = RunLifecycleRepository.get_run
+
+            async def _observe_first_read_isolation(
+                self: RunLifecycleRepository,
+                run_id: str,
+                *,
+                organization_id: object = None,
+            ) -> object:
                 iso = (
-                    await scoped_sess.execute(text("SHOW transaction_isolation"))
+                    await self.session.execute(text("SHOW transaction_isolation"))
                 ).scalar_one()
-                assert str(iso) == "repeatable read"
+                observed_snapshot_isolations.append(str(iso))
+                return await orig_get_run(
+                    self,
+                    run_id,
+                    organization_id=organization_id,  # type: ignore[arg-type]
+                )
+
+            with monkeypatch.context() as obs_mp:
+                obs_mp.setattr(
+                    RunLifecycleRepository, "get_run", _observe_first_read_isolation
+                )
+                async with tenant_session(factory, ORG_A) as scoped_sess:
+                    doc_a = await RunReadService(scoped_sess, ORG_A).provenance(
+                        "prov-rls-unscoped-a"
+                    )
+                    assert (
+                        doc_a["activity"]["cerebro:run.prov-rls-unscoped-a"][
+                            "cerebro:run_id"
+                        ]
+                        == "prov-rls-unscoped-a"
+                    )
+                    assert observed_snapshot_isolations == ["repeatable read"]
+                    assert not scoped_sess.in_transaction()
 
             # 2) MEDIUM: Direct load_run_provenance_records() inside an active PG
             # READ COMMITTED transaction must fail closed BEFORE first data read
             # without rolling back the caller transaction or losing flushed writes.
             data_reads: list[str] = []
-            orig_get_run = RunLifecycleRepository.get_run
 
             async def _spy_get_run(
                 self: RunLifecycleRepository,

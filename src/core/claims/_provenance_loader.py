@@ -152,6 +152,40 @@ async def _postgres_transaction_isolation(session: AsyncSession) -> str | None:
     return str(raw).strip().lower() if raw is not None else None
 
 
+async def _capture_postgres_connection_isolation(
+    conn: AsyncConnection,
+) -> str | None:
+    get_opts = getattr(conn, "get_execution_options", None)
+    if callable(get_opts):
+        opt_iso = get_opts().get("isolation_level")
+        if isinstance(opt_iso, str) and opt_iso:
+            return opt_iso
+    sync_conn = getattr(conn, "sync_connection", None)
+    dialect = getattr(getattr(sync_conn, "engine", None), "dialect", None)
+    if getattr(dialect, "_on_connect_isolation_level", None) == "AUTOCOMMIT":
+        return "AUTOCOMMIT"
+    get_iso = getattr(conn, "get_isolation_level", None)
+    if callable(get_iso):
+        iso = await get_iso()
+        return str(iso) if iso is not None else None
+    return None
+
+
+async def _restore_postgres_connection_isolation(
+    conn: AsyncConnection,
+    prior_isolation: str,
+) -> None:
+    if getattr(conn, "closed", False) or getattr(conn, "invalidated", False):
+        return
+    if _bind_in_transaction(conn):
+        await _await_uninterruptible(conn.rollback())
+    if _bind_in_transaction(conn):
+        return
+    exec_opts = getattr(conn, "execution_options", None)
+    if callable(exec_opts):
+        await _await_uninterruptible(exec_opts(isolation_level=prior_isolation))
+
+
 async def _await_uninterruptible(coro: Any) -> Any:
     """Shield and join an in-flight async driver call across cancellation.
 
@@ -1170,18 +1204,33 @@ async def load_run_provenance_records_with_limit(
             return await _load_records_on_connection(await session.connection(), spec)
 
         preexisting_keys = _identity_map_keys(session)
+        session_bind = getattr(session, "bind", None)
+        caller_conn = (
+            session_bind if isinstance(session_bind, AsyncConnection) else None
+        )
+        prior_isolation = (
+            await _capture_postgres_connection_isolation(caller_conn)
+            if caller_conn is not None
+            else None
+        )
         try:
             pg_conn = await session.connection(
                 execution_options={"isolation_level": "REPEATABLE READ"}
             )
             return await _load_records_on_connection(pg_conn, spec)
         finally:
-            await _cleanup_loader_snapshot(
-                session,
-                caller_owns_tx=False,
-                driver_conn=None,
-                preexisting_keys=preexisting_keys,
-            )
+            try:
+                await _cleanup_loader_snapshot(
+                    session,
+                    caller_owns_tx=False,
+                    driver_conn=None,
+                    preexisting_keys=preexisting_keys,
+                )
+            finally:
+                if caller_conn is not None and prior_isolation is not None:
+                    await _restore_postgres_connection_isolation(
+                        caller_conn, prior_isolation
+                    )
 
     async with _sqlite_read_snapshot(session) as snapshot_conn:
         conn = (

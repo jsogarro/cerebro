@@ -5687,3 +5687,397 @@ def test_build_run_provenance_redacts_doubly_percent_encoded_configured_secret_i
     }
     assert (att_dbl_node, agent_dbl_node) in waw_pairs
     _assert_no_dangling_references(doc)
+
+
+def test_build_run_provenance_redacts_mixed_form_and_percent_encoded_secrets_in_identifiers_and_uris() -> (
+    None
+):
+    import hashlib
+    from dataclasses import replace
+    from urllib.parse import quote, quote_plus
+
+    secret_val = "MIXED KEY+SEC/RET=42"
+    # Space encoded as '+', literal '+' encoded once (%2B), '/' and '=' double-encoded.
+    # Repeated unquote yields "MIXED+KEY+SEC/RET=42" (misses space);
+    # repeated unquote_plus yields "MIXED KEY SEC/RET=42" (turns '+' into space).
+    # Only mixed unquote_plus -> unquote recovers secret_val.
+    mixed_2round = quote_plus(quote(secret_val, safe=" +"))
+    mixed_3round = quote(mixed_2round, safe="")
+    assert mixed_2round == "MIXED+KEY%2BSEC%252FRET%253D42"
+
+    ev_mixed_id = f"ev-{mixed_2round}"
+    ev_mixed_3_id = f"ev-tri-{mixed_3round}"
+    ev_benign_3round_id = "ev-50%252520+ok"
+    ev_nonconv_4round_id = "ev-50%25252520+ok"
+    claim_mixed_id = f"claim:{mixed_2round}"
+    snap_mixed_id = f"snap-{mixed_2round}"
+    rep_mixed_id = f"rep-{mixed_2round}"
+    inv_mixed_id = f"inv-{mixed_2round}"
+    att_mixed_id = f"att-{mixed_2round}"
+    task_mixed_id = f"task-{mixed_2round}"
+    worker_mixed = f"worker-{mixed_2round}"
+
+    base = _make_fixture_records()
+    task_mixed = AgentRunTask(
+        task_id=task_mixed_id,
+        run_id="run-1",
+        organization_id=ORG_A,
+        task_key="mixed_task",
+        task_type="research",
+        objective="Test mixed form/percent secret redaction",
+        idempotency_key="task-mixed-idem",
+        assigned_worker_type=worker_mixed,
+        input={},
+        status="succeeded",
+        started_at=T0,
+        completed_at=T0 + timedelta(minutes=1),
+        created_at=T0,
+        updated_at=T0 + timedelta(minutes=1),
+    )
+    att_mixed = AgentTaskAttempt(
+        attempt_id=att_mixed_id,
+        task_id=task_mixed_id,
+        run_id="run-1",
+        organization_id=ORG_A,
+        ordinal=1,
+        idempotency_key="att-mixed-idem",
+        status="succeeded",
+        started_at=T0,
+        completed_at=T0 + timedelta(minutes=1),
+        created_at=T0,
+        updated_at=T0 + timedelta(minutes=1),
+    )
+    inv_mixed = AgentToolInvocation(
+        tool_invocation_id=inv_mixed_id,
+        run_id="run-1",
+        task_id=task_mixed_id,
+        attempt_id=att_mixed_id,
+        organization_id=ORG_A,
+        tool_name="mcp.search",
+        tool_version="1.0.0",
+        status="succeeded",
+        capability_scope="search",
+        idempotency_key="inv-mixed-idem",
+        input={},
+        input_trust="user_supplied",
+        input_sha256=DIGEST_A,
+        output={},
+        output_trust="external_untrusted",
+        output_sha256=DIGEST_B,
+        capability_decision_effect="allow",
+        capability_grant_id="grant-mixed",
+        request_fingerprint=DIGEST_C,
+        producer_kind="system",
+        requested_at=T0 + timedelta(seconds=5),
+        completed_at=T0 + timedelta(seconds=10),
+    )
+    snap_mixed = AgentArtifact(
+        artifact_id=snap_mixed_id,
+        run_id="run-1",
+        task_id=task_mixed_id,
+        attempt_id=att_mixed_id,
+        organization_id=ORG_A,
+        kind="source_snapshot",
+        media_type="application/ld+json",
+        storage_uri="file:///tmp/snap-mixed",
+        content_sha256=DIGEST_A,
+        status="final",
+        trust="external_untrusted",
+        producer="mcp.search",
+        producer_kind="system",
+        metadata_={},
+        created_at=T0 + timedelta(seconds=11),
+        updated_at=T0 + timedelta(seconds=11),
+    )
+    rep_mixed = AgentArtifact(
+        artifact_id=rep_mixed_id,
+        run_id="run-1",
+        task_id=task_mixed_id,
+        attempt_id=att_mixed_id,
+        organization_id=ORG_A,
+        kind="research_report",
+        media_type="application/json",
+        storage_uri="memory://artifacts/rep-mixed",
+        content_sha256=DIGEST_R2,
+        status="final",
+        trust="derived_untrusted",
+        producer="direct_execution_service",
+        producer_kind="system",
+        metadata_={},
+        created_at=T0 + timedelta(minutes=2),
+        updated_at=T0 + timedelta(minutes=2),
+    )
+
+    def _mk_ev(
+        ev_id: str,
+        *,
+        uri: str = "https://papers.example.org/mixed",
+        parents: list[str] | None = None,
+        sec: int = 25,
+    ) -> AgentEvidence:
+        return AgentEvidence(
+            evidence_id=ev_id,
+            run_id="run-1",
+            task_id=task_mixed_id,
+            organization_id=ORG_A,
+            source_type="search_result",
+            source_uri=uri,
+            snapshot_artifact_id=snap_mixed_id,
+            content_sha256=DIGEST_A,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            producer_tool_invocation_id=inv_mixed_id,
+            parent_evidence_ids=parents or [],
+            acquired_at=T0 + timedelta(seconds=sec),
+        )
+
+    claim_mixed = AgentClaimSupport(
+        claim_support_id="cs-mixed-1",
+        run_id="run-1",
+        artifact_id=rep_mixed_id,
+        claim_id=claim_mixed_id,
+        organization_id=ORG_A,
+        claim_text="Hidden claim body",
+        status="supported",
+        evidence_ids=[ev_mixed_id, ev_mixed_3_id, ev_benign_3round_id],
+        evidence_count=3,
+        absent_evidence_reason=None,
+        evaluator_id="eval.claim",
+        evaluator_version="1.0.0",
+        producer_kind="system",
+        explanation="ok",
+        evaluated_at=T0 + timedelta(minutes=2, seconds=5),
+        recorded_at=T0 + timedelta(minutes=2, seconds=5),
+    )
+
+    records = replace(
+        base,
+        tasks=(*base.tasks, task_mixed),
+        attempts=(*base.attempts, att_mixed),
+        tool_invocations=(*base.tool_invocations, inv_mixed),
+        artifacts=(*base.artifacts, snap_mixed, rep_mixed),
+        evidence=(
+            *base.evidence,
+            _mk_ev(ev_mixed_id, sec=25),
+            _mk_ev(ev_mixed_3_id, parents=[ev_mixed_id], sec=26),
+            _mk_ev(
+                "ev-mixed-uri",
+                uri=f"https://papers.example.org/items/{mixed_2round}",
+                parents=[ev_mixed_id],
+                sec=27,
+            ),
+            _mk_ev(ev_benign_3round_id, sec=28),
+            _mk_ev(ev_nonconv_4round_id, sec=29),
+        ),
+        claim_supports=(*base.claim_supports, claim_mixed),
+    )
+
+    doc = build_run_provenance(records, known_secret_values=frozenset({secret_val}))
+    serialized = json.dumps(doc)
+    for forbidden in (secret_val, mixed_2round, mixed_3round):
+        assert forbidden not in serialized, f"Mixed-encoded secret leaked: {forbidden}"
+
+    def _sha(raw: str) -> str:
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    ev_mixed_node = f"cerebro:evidence.redacted.{_sha(ev_mixed_id)}"
+    ev_mixed_3_node = f"cerebro:evidence.redacted.{_sha(ev_mixed_3_id)}"
+    ev_nonconv_node = f"cerebro:evidence.redacted.{_sha(ev_nonconv_4round_id)}"
+    ev_benign_node = "cerebro:evidence.ev-50_25252520_2bok"
+    snap_mixed_node = f"cerebro:snapshot.redacted.{_sha(snap_mixed_id)}"
+    rep_mixed_node = f"cerebro:report.redacted.{_sha(rep_mixed_id)}"
+    inv_mixed_node = f"cerebro:invocation.redacted.{_sha(inv_mixed_id)}"
+    att_mixed_node = f"cerebro:attempt.redacted.{_sha(att_mixed_id)}"
+    agent_mixed_node = f"cerebro:agent.redacted.{_sha(worker_mixed)}"
+    claim_mixed_node = (
+        f"cerebro:claim.redacted-both.{_sha(rep_mixed_id)}.{_sha(claim_mixed_id)}"
+    )
+
+    assert doc["entity"][ev_mixed_node]["cerebro:evidence_id"] == "[REDACTED]"
+    assert doc["entity"][ev_mixed_3_node]["cerebro:evidence_id"] == "[REDACTED]"
+    assert doc["entity"][ev_nonconv_node]["cerebro:evidence_id"] == "[REDACTED]"
+    assert doc["entity"][ev_benign_node]["cerebro:evidence_id"] == ev_benign_3round_id
+    assert "cerebro:source_uri" not in doc["entity"]["cerebro:evidence.ev-mixed-uri"]
+    assert doc["entity"][snap_mixed_node]["cerebro:artifact_id"] == "[REDACTED]"
+    assert doc["entity"][rep_mixed_node]["cerebro:artifact_id"] == "[REDACTED]"
+    assert doc["entity"][claim_mixed_node]["cerebro:artifact_id"] == "[REDACTED]"
+    assert doc["entity"][claim_mixed_node]["cerebro:claim_id"] == "[REDACTED]"
+    assert doc["activity"][inv_mixed_node]["cerebro:tool_invocation_id"] == "[REDACTED]"
+    assert doc["activity"][inv_mixed_node]["cerebro:task_id"] == "[REDACTED]"
+    assert doc["activity"][att_mixed_node]["cerebro:attempt_id"] == "[REDACTED]"
+    assert doc["agent"][agent_mixed_node]["cerebro:worker_type"] == "[REDACTED]"
+
+    wgb_pairs = {
+        (rel["prov:entity"], rel["prov:activity"])
+        for rel in doc["wasGeneratedBy"].values()
+    }
+    assert (ev_mixed_node, inv_mixed_node) in wgb_pairs
+    assert (ev_mixed_3_node, inv_mixed_node) in wgb_pairs
+
+    wdf_pairs = {
+        (rel["prov:generatedEntity"], rel["prov:usedEntity"])
+        for rel in doc["wasDerivedFrom"].values()
+    }
+    assert (ev_mixed_node, snap_mixed_node) in wdf_pairs
+    assert (ev_mixed_3_node, ev_mixed_node) in wdf_pairs
+    assert ("cerebro:evidence.ev-mixed-uri", ev_mixed_node) in wdf_pairs
+
+    hm_pairs = {
+        (rel["prov:collection"], rel["prov:entity"])
+        for rel in doc["hadMember"].values()
+    }
+    assert (rep_mixed_node, claim_mixed_node) in hm_pairs
+
+    wib_pairs = {
+        (rel["prov:influencee"], rel["prov:influencer"])
+        for rel in doc["wasInfluencedBy"].values()
+    }
+    assert (claim_mixed_node, ev_mixed_node) in wib_pairs
+    assert (claim_mixed_node, ev_mixed_3_node) in wib_pairs
+    assert (claim_mixed_node, ev_benign_node) in wib_pairs
+
+    waw_pairs = {
+        (rel["prov:activity"], rel["prov:agent"])
+        for rel in doc["wasAssociatedWith"].values()
+    }
+    assert (att_mixed_node, agent_mixed_node) in waw_pairs
+    _assert_no_dangling_references(doc)
+
+
+def test_build_run_provenance_fails_closed_on_deeply_nested_jose_header_recursion_error() -> (
+    None
+):
+    import base64
+    import hashlib
+    from dataclasses import replace
+
+    def _b64u(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    depth = 10_000
+    deep_eyj_raw = b'{"alg":"HS256","a":' + (b"[" * depth) + (b"]" * depth) + b"}"
+    deep_ws_raw = b' {"alg":"HS256","a":' + (b"[" * depth) + (b"]" * depth) + b"}"
+    deep_pay_raw = b'{"sub":"u","d":' + (b"[" * depth) + (b"]" * depth) + b"}"
+    with pytest.raises(RecursionError):
+        json.loads(deep_eyj_raw.decode("utf-8"))
+    with pytest.raises(RecursionError):
+        json.loads(deep_ws_raw.decode("utf-8"))
+
+    deep_eyj_hdr = _b64u(deep_eyj_raw)
+    deep_ws_hdr = _b64u(deep_ws_raw)
+    deep_pay = _b64u(deep_pay_raw)
+    assert deep_eyj_hdr.startswith("eyJ")
+    assert deep_ws_hdr.startswith("IHs")
+
+    none_hdr = _b64u(b'{"alg":"none","typ":"JWT"}')
+    pay = _b64u(b'{"sub":"DEEP_JOSE_SUB"}')
+    sig = "DEEP_JOSE_SIG_554433"
+    jwe_iv = "DEEP_JWE_IV_55"
+    jwe_ct = "DEEP_JWE_CT_55"
+    jwe_tag = "DEEP_JWE_TAG_55"
+    benign_uri = "https://papers.example.org/articles/clean.2026.pdf"
+    deep_ws_id = f"{deep_ws_hdr}.{pay}.{sig}"
+    deep_eyj_sep_id = f"ev-{deep_eyj_hdr}.{pay}.{sig}"
+
+    base = _make_fixture_records()
+
+    def _ev(ev_id: str, uri: str, offset_sec: int) -> AgentEvidence:
+        return AgentEvidence(
+            evidence_id=ev_id,
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="search_result",
+            source_uri=uri,
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            producer_tool_invocation_id="inv-1",
+            parent_evidence_ids=[],
+            acquired_at=T0 + timedelta(seconds=offset_sec),
+        )
+
+    extra_evidence = (
+        _ev(
+            "ev-deep-eyj",
+            f"https://example.org/runs/{deep_eyj_hdr}.{pay}.{sig}",
+            30,
+        ),
+        _ev(
+            "ev-deep-ws",
+            f"https://example.org/runs/{deep_ws_hdr}.{pay}.{sig}",
+            31,
+        ),
+        _ev(
+            "ev-deep-prefixed",
+            f"https://example.org/runs/tok{deep_eyj_hdr}.{pay}.{sig}",
+            32,
+        ),
+        _ev(
+            "ev-deep-jwe",
+            f"https://example.org/runs/{deep_ws_hdr}..{jwe_iv}.{jwe_ct}.{jwe_tag}",
+            33,
+        ),
+        _ev(
+            "ev-deep-jwe-kw",
+            f"https://example.org/runs/{deep_ws_hdr}.ek.{jwe_iv}.ct.{jwe_tag}",
+            34,
+        ),
+        _ev(
+            "ev-deep-alg-none",
+            f"https://example.org/runs/{none_hdr}.{deep_pay}.",
+            35,
+        ),
+        _ev(deep_ws_id, benign_uri, 36),
+        _ev(deep_eyj_sep_id, benign_uri, 37),
+        _ev("ev-deep-benign", benign_uri, 38),
+    )
+    records = replace(base, evidence=(*base.evidence, *extra_evidence))
+
+    doc = build_run_provenance(records)
+    serialized = json.dumps(doc)
+    for forbidden in (
+        deep_eyj_hdr,
+        deep_ws_hdr,
+        deep_pay,
+        pay,
+        sig,
+        jwe_iv,
+        jwe_ct,
+        jwe_tag,
+    ):
+        assert forbidden not in serialized, (
+            f"Deeply nested JOSE token leaked: {forbidden[:40]}"
+        )
+
+    for ev_id in (
+        "ev-deep-eyj",
+        "ev-deep-ws",
+        "ev-deep-prefixed",
+        "ev-deep-jwe",
+        "ev-deep-jwe-kw",
+        "ev-deep-alg-none",
+    ):
+        node = f"cerebro:evidence.{ev_id}"
+        assert node in doc["entity"], f"Evidence entity dropped: {node}"
+        assert doc["entity"][node]["cerebro:evidence_id"] == ev_id
+        assert "cerebro:source_uri" not in doc["entity"][node], ev_id
+
+    deep_ws_node = f"cerebro:evidence.redacted.{hashlib.sha256(deep_ws_id.encode('utf-8')).hexdigest()}"
+    deep_eyj_sep_node = f"cerebro:evidence.redacted.{hashlib.sha256(deep_eyj_sep_id.encode('utf-8')).hexdigest()}"
+    assert doc["entity"][deep_ws_node]["cerebro:evidence_id"] == "[REDACTED]"
+    assert doc["entity"][deep_eyj_sep_node]["cerebro:evidence_id"] == "ev-[REDACTED]"
+    assert (
+        doc["entity"]["cerebro:evidence.ev-deep-benign"]["cerebro:source_uri"]
+        == benign_uri
+    )
+    _assert_no_dangling_references(doc)
