@@ -6081,3 +6081,276 @@ def test_build_run_provenance_fails_closed_on_deeply_nested_jose_header_recursio
         == benign_uri
     )
     _assert_no_dangling_references(doc)
+
+
+@pytest.mark.asyncio
+async def test_capture_and_restore_postgres_connection_isolation_real_async_connection() -> (
+    None
+):
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    from src.core.claims._provenance_loader import (
+        _capture_postgres_connection_isolation,
+        _restore_postgres_connection_isolation,
+    )
+
+    # 1. Default engine + explicit connection AUTOCOMMIT must capture AUTOCOMMIT (not SERIALIZABLE).
+    default_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with default_engine.connect() as conn:
+            assert not hasattr(conn, "get_execution_options")
+            assert await _capture_postgres_connection_isolation(conn) == "SERIALIZABLE"
+
+            await conn.execution_options(isolation_level="AUTOCOMMIT")
+            captured_ac = await _capture_postgres_connection_isolation(conn)
+            assert captured_ac == "AUTOCOMMIT"
+
+            await conn.execution_options(isolation_level="SERIALIZABLE")
+            assert (
+                conn.sync_connection.get_execution_options().get("isolation_level")
+                == "SERIALIZABLE"
+            )
+            await _restore_postgres_connection_isolation(conn, captured_ac)
+            assert (
+                conn.sync_connection.get_execution_options().get("isolation_level")
+                == "AUTOCOMMIT"
+            )
+            fairy = conn.sync_connection._dbapi_connection
+            assert fairy is not None
+            assert fairy.dbapi_connection.isolation_level is None
+    finally:
+        await default_engine.dispose()
+
+    # 2. Engine default AUTOCOMMIT + explicit connection SERIALIZABLE must capture SERIALIZABLE
+    # (the reverse error would flip caller writes to autocommit).
+    ac_engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:", isolation_level="AUTOCOMMIT"
+    )
+    try:
+        async with ac_engine.connect() as conn:
+            assert await _capture_postgres_connection_isolation(conn) == "AUTOCOMMIT"
+
+            await conn.execution_options(isolation_level="SERIALIZABLE")
+            captured_ser = await _capture_postgres_connection_isolation(conn)
+            assert captured_ser == "SERIALIZABLE"
+
+            await conn.execution_options(isolation_level="AUTOCOMMIT")
+            await _restore_postgres_connection_isolation(conn, captured_ser)
+            assert (
+                conn.sync_connection.get_execution_options().get("isolation_level")
+                == "SERIALIZABLE"
+            )
+            fairy = conn.sync_connection._dbapi_connection
+            assert fairy is not None
+            assert fairy.dbapi_connection.isolation_level == ""
+    finally:
+        await ac_engine.dispose()
+
+    # 3. Engine created via execution_options(isolation_level="AUTOCOMMIT") preserves
+    # AUTOCOMMIT by default and respects per-connection override to SERIALIZABLE.
+    base_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        opt_ac_engine = base_engine.execution_options(isolation_level="AUTOCOMMIT")
+        async with opt_ac_engine.connect() as conn:
+            assert await _capture_postgres_connection_isolation(conn) == "AUTOCOMMIT"
+            await conn.execution_options(isolation_level="SERIALIZABLE")
+            assert await _capture_postgres_connection_isolation(conn) == "SERIALIZABLE"
+    finally:
+        await base_engine.dispose()
+
+
+class _PgActiveConnStub:
+    def __init__(
+        self,
+        *,
+        isolation: str = "repeatable read",
+        conn_opt_iso: str | None = None,
+        eng_opt_iso: str | None = None,
+        on_connect_iso: str | None = None,
+        dbapi_autocommit: bool = False,
+        dbapi_iso: str | None = None,
+        driver_in_tx: bool | None = True,
+    ) -> None:
+        from types import SimpleNamespace
+
+        self._isolation = isolation
+        self._conn_opts = (
+            {"isolation_level": conn_opt_iso} if conn_opt_iso is not None else {}
+        )
+        self._eng_opts = (
+            {"isolation_level": eng_opt_iso} if eng_opt_iso is not None else {}
+        )
+        self.events: list[tuple[Any, ...]] = []
+        dbapi_conn = SimpleNamespace(
+            autocommit=dbapi_autocommit,
+            isolation_level=dbapi_iso,
+        )
+        driver_conn = (
+            SimpleNamespace(is_in_transaction=lambda: driver_in_tx)
+            if driver_in_tx is not None
+            else None
+        )
+        engine = SimpleNamespace(
+            dialect=SimpleNamespace(
+                name="postgresql",
+                _on_connect_isolation_level=on_connect_iso,
+            ),
+            get_execution_options=lambda: dict(self._eng_opts),
+        )
+        self._sync_connection = SimpleNamespace(
+            engine=engine,
+            dialect=engine.dialect,
+            get_execution_options=lambda: dict(self._conn_opts),
+            _dbapi_connection=SimpleNamespace(
+                dbapi_connection=dbapi_conn,
+                driver_connection=driver_conn,
+            ),
+        )
+
+    @property
+    def dialect(self) -> Any:
+        return self._sync_connection.dialect
+
+    @property
+    def sync_connection(self) -> Any:
+        return self._sync_connection
+
+    def in_transaction(self) -> bool:
+        return True
+
+    async def execute(self, stmt: Any, *_args: Any, **_kwargs: Any) -> Any:
+        from types import SimpleNamespace
+
+        if "transaction_isolation" in str(stmt):
+            self.events.append(("show_iso",))
+            return SimpleNamespace(scalar_one_or_none=lambda: self._isolation)
+        raise AssertionError(f"Unexpected conn SQL: {stmt}")
+
+
+class _PgActiveSessionStub:
+    def __init__(
+        self,
+        *,
+        conn: _PgActiveConnStub,
+        in_tx: bool = True,
+        bind: Any = None,
+    ) -> None:
+        from contextlib import nullcontext
+
+        self._conn = conn
+        self._in_tx = in_tx
+        self.bind = bind if bind is not None else conn.sync_connection.engine
+        self.events: list[tuple[Any, ...]] = []
+        self.no_autoflush = nullcontext()
+
+    def get_bind(self) -> Any:
+        return self.bind
+
+    def in_transaction(self) -> bool:
+        return self._in_tx
+
+    async def rollback(self) -> None:
+        self.events.append(("rollback",))
+        self._in_tx = False
+
+    async def connection(
+        self, *, execution_options: dict[str, Any] | None = None
+    ) -> Any:
+        self.events.append(("connection", execution_options))
+        self._in_tx = True
+        return self._conn
+
+    async def execute(self, stmt: Any, _params: Any = None) -> Any:
+        from types import SimpleNamespace
+
+        if "transaction_isolation" in str(stmt):
+            self.events.append(("show_iso",))
+            return SimpleNamespace(scalar_one_or_none=lambda: self._conn._isolation)
+        raise AssertionError(f"Unexpected session SQL: {stmt}")
+
+
+@pytest.mark.asyncio
+async def test_load_run_provenance_records_rejects_active_pg_autocommit_even_when_show_isolation_is_repeatable_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.ext.asyncio import AsyncConnection
+
+    from src.api.services.run_read_service import ProvenanceSnapshotIsolationError
+    from src.core.claims import _provenance_loader
+    from src.core.claims.run_provenance import load_run_provenance_records
+
+    data_reads: list[str] = []
+
+    async def _record_data_read(_conn: Any, spec: Any) -> Any:
+        data_reads.append(spec.run_id)
+        return _make_fixture_records()
+
+    monkeypatch.setattr(
+        _provenance_loader, "_load_records_on_connection", _record_data_read
+    )
+
+    class _OuterAsyncPgConnStub(_PgActiveConnStub, AsyncConnection):
+        pass
+
+    autocommit_cases: list[tuple[str, dict[str, Any]]] = [
+        ("explicit_conn_opt", {"conn_opt_iso": "AUTOCOMMIT"}),
+        ("engine_on_connect", {"on_connect_iso": "AUTOCOMMIT"}),
+        ("engine_exec_opt", {"eng_opt_iso": "AUTOCOMMIT"}),
+        ("dbapi_autocommit_flag", {"dbapi_autocommit": True}),
+        ("dbapi_isolation_str", {"dbapi_iso": "autocommit"}),
+        ("driver_not_in_tx", {"driver_in_tx": False}),
+    ]
+    for label, kwargs in autocommit_cases:
+        data_reads.clear()
+        conn = _PgActiveConnStub(isolation="repeatable read", **kwargs)
+        sess = _PgActiveSessionStub(conn=conn, in_tx=True)
+        with pytest.raises(ProvenanceSnapshotIsolationError):
+            await load_run_provenance_records(
+                sess,  # type: ignore[arg-type]
+                run_id="run-1",
+                organization_id=ORG_A,
+            )
+        assert sess.in_transaction(), label
+        assert ("rollback",) not in sess.events, label
+        assert data_reads == [], label
+
+    # Outer AsyncConnection in AUTOCOMMIT with role-default REPEATABLE READ fails closed
+    # without starting a session transaction or rolling back.
+    data_reads.clear()
+    outer_conn = _OuterAsyncPgConnStub(
+        isolation="repeatable read",
+        conn_opt_iso="AUTOCOMMIT",
+        dbapi_autocommit=True,
+        driver_in_tx=False,
+    )
+    outer_sess = _PgActiveSessionStub(conn=outer_conn, in_tx=False, bind=outer_conn)
+    with pytest.raises(ProvenanceSnapshotIsolationError):
+        await load_run_provenance_records(
+            outer_sess,  # type: ignore[arg-type]
+            run_id="run-1",
+            organization_id=ORG_A,
+        )
+    assert not outer_sess.in_transaction()
+    assert outer_sess.events == []
+    assert outer_conn.events == [("show_iso",)]
+    assert data_reads == []
+
+    # Positive control: engine defaults to AUTOCOMMIT, but caller explicitly overrode
+    # connection to REPEATABLE READ (non-autocommit DBAPI, active driver tx).
+    data_reads.clear()
+    override_conn = _PgActiveConnStub(
+        isolation="repeatable read",
+        conn_opt_iso="REPEATABLE READ",
+        on_connect_iso="AUTOCOMMIT",
+        dbapi_autocommit=False,
+        dbapi_iso="repeatable_read",
+        driver_in_tx=True,
+    )
+    override_sess = _PgActiveSessionStub(conn=override_conn, in_tx=True)
+    loaded = await load_run_provenance_records(
+        override_sess,  # type: ignore[arg-type]
+        run_id="run-1",
+        organization_id=ORG_A,
+    )
+    assert loaded is not None
+    assert data_reads == ["run-1"]

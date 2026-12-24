@@ -10338,7 +10338,8 @@ class _BoundPgConnStub(AsyncConnection):
                     name="postgresql",
                     _on_connect_isolation_level=on_connect_iso,
                 )
-            )
+            ),
+            get_execution_options=lambda: dict(self._exec_opts),
         )
         self.iso_changes: list[str] = []
 
@@ -10356,9 +10357,6 @@ class _BoundPgConnStub(AsyncConnection):
 
     def in_transaction(self) -> bool:
         return self._in_tx
-
-    def get_execution_options(self) -> dict[str, Any]:
-        return dict(self._exec_opts)
 
     async def get_isolation_level(self) -> str:
         return self._live_iso
@@ -10438,7 +10436,10 @@ async def test_run_provenance_clean_postgres_bound_connection_restores_prior_iso
     fail_load = False
 
     async def _fake_load(conn: Any, _spec: Any) -> RunProvenanceRecords:
-        assert conn.get_execution_options().get("isolation_level") == "REPEATABLE READ"
+        assert (
+            conn.sync_connection.get_execution_options().get("isolation_level")
+            == "REPEATABLE READ"
+        )
         if fail_load:
             raise ProvenanceTooLargeError(
                 limit=1, total_nodes=2, counts={"runs": 1, "total": 2}
@@ -10480,7 +10481,10 @@ async def test_run_provenance_clean_postgres_bound_connection_restores_prior_iso
     assert not sess_ser.in_transaction()
     assert not conn_ser.in_transaction()
     assert conn_ser.iso_changes == ["REPEATABLE READ", "SERIALIZABLE"]
-    assert conn_ser.get_execution_options().get("isolation_level") == "SERIALIZABLE"
+    assert (
+        conn_ser.sync_connection.get_execution_options().get("isolation_level")
+        == "SERIALIZABLE"
+    )
 
     # 3. Engine-level AUTOCOMMIT caller AsyncConnection restores AUTOCOMMIT on failure.
     conn_ac = _BoundPgConnStub(
@@ -10498,7 +10502,33 @@ async def test_run_provenance_clean_postgres_bound_connection_restores_prior_iso
     assert not sess_ac.in_transaction()
     assert not conn_ac.in_transaction()
     assert conn_ac.iso_changes == ["REPEATABLE READ", "AUTOCOMMIT"]
-    assert conn_ac.get_execution_options().get("isolation_level") == "AUTOCOMMIT"
+    assert (
+        conn_ac.sync_connection.get_execution_options().get("isolation_level")
+        == "AUTOCOMMIT"
+    )
+
+    # 4. Engine-level AUTOCOMMIT overridden on connection to SERIALIZABLE restores SERIALIZABLE.
+    conn_override = _BoundPgConnStub(
+        prior_opt_iso="SERIALIZABLE",
+        live_iso="SERIALIZABLE",
+        on_connect_iso="AUTOCOMMIT",
+    )
+    sess_override = _BoundPgSessionStub(conn_override)
+    with pytest.raises(ProvenanceTooLargeError):
+        await load_run_provenance_records_with_limit(
+            sess_override,  # type: ignore[arg-type]
+            run_id="pg-bound-iso-run",
+            organization_id=ORG_A,
+            limit=1,
+            edge_limit=100,
+        )
+    assert not sess_override.in_transaction()
+    assert not conn_override.in_transaction()
+    assert conn_override.iso_changes == ["REPEATABLE READ", "SERIALIZABLE"]
+    assert (
+        conn_override.sync_connection.get_execution_options().get("isolation_level")
+        == "SERIALIZABLE"
+    )
 
 
 @pytest.mark.integration
@@ -10797,6 +10827,14 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
                     assert str(ser_iso_err) == "serializable"
 
                 # 4d) Explicit AUTOCOMMIT restored on success and failure.
+                async with engine.begin() as ddl_conn:
+                    await ddl_conn.execute(
+                        text(
+                            "CREATE TABLE IF NOT EXISTS _pg_autocommit_probe "
+                            "(tag TEXT PRIMARY KEY)"
+                        )
+                    )
+
                 await caller_conn.execution_options(isolation_level="AUTOCOMMIT")
                 async with AsyncSession(
                     bind=caller_conn, expire_on_commit=False
@@ -10809,10 +10847,26 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
                     assert not caller_conn.in_transaction()
 
                 assert (
-                    caller_conn.get_execution_options().get("isolation_level")
+                    caller_conn.sync_connection.get_execution_options().get(
+                        "isolation_level"
+                    )
                     == "AUTOCOMMIT"
                 )
-                await caller_conn.execute(text("SELECT 1"))
+                await caller_conn.execute(
+                    text("INSERT INTO _pg_autocommit_probe (tag) VALUES (:tag)"),
+                    {"tag": "after-success"},
+                )
+                async with engine.connect() as observer_conn:
+                    seen_after_success = (
+                        await observer_conn.execute(
+                            text(
+                                "SELECT tag FROM _pg_autocommit_probe WHERE tag = :tag"
+                            ),
+                            {"tag": "after-success"},
+                        )
+                    ).scalar_one_or_none()
+                    assert seen_after_success == "after-success"
+                await caller_conn.rollback()
                 assert not caller_conn.in_transaction()
 
                 async with AsyncSession(
@@ -10829,10 +10883,118 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
                     assert not caller_conn.in_transaction()
 
                 assert (
-                    caller_conn.get_execution_options().get("isolation_level")
+                    caller_conn.sync_connection.get_execution_options().get(
+                        "isolation_level"
+                    )
                     == "AUTOCOMMIT"
                 )
-                await caller_conn.execute(text("SELECT 1"))
+                await caller_conn.execute(
+                    text("INSERT INTO _pg_autocommit_probe (tag) VALUES (:tag)"),
+                    {"tag": "after-failure"},
+                )
+                async with engine.connect() as observer_conn:
+                    seen_after_failure = (
+                        await observer_conn.execute(
+                            text(
+                                "SELECT tag FROM _pg_autocommit_probe WHERE tag = :tag"
+                            ),
+                            {"tag": "after-failure"},
+                        )
+                    ).scalar_one_or_none()
+                    assert seen_after_failure == "after-failure"
+                await caller_conn.rollback()
                 assert not caller_conn.in_transaction()
+
+            # 5. Active logical transaction under DBAPI AUTOCOMMIT must fail closed even
+            # when PostgreSQL default_transaction_isolation is REPEATABLE READ.
+            async with engine.connect() as ac_rr_conn:
+                await ac_rr_conn.execution_options(isolation_level="AUTOCOMMIT")
+                await ac_rr_conn.execute(
+                    text("SET default_transaction_isolation = 'repeatable read'")
+                )
+                await ac_rr_conn.rollback()
+                async with AsyncSession(
+                    bind=ac_rr_conn, expire_on_commit=False
+                ) as ac_rr_sess:
+                    shown_iso = (
+                        await ac_rr_sess.execute(text("SHOW transaction_isolation"))
+                    ).scalar_one()
+                    assert str(shown_iso) == "repeatable read"
+                    assert ac_rr_sess.in_transaction()
+                    with pytest.raises(ProvenanceSnapshotIsolationError):
+                        await load_run_provenance_records(
+                            ac_rr_sess, run_id="pg-fresh-run", organization_id=ORG_A
+                        )
+                    assert ac_rr_sess.in_transaction()
+                    await ac_rr_sess.rollback()
+
+            # 6. Engine-level AUTOCOMMIT overridden on connection to SERIALIZABLE restores
+            # SERIALIZABLE (not AUTOCOMMIT) and rejects active AUTOCOMMIT + REPEATABLE READ.
+            ac_engine = create_async_engine(
+                pg_url, echo=False, isolation_level="AUTOCOMMIT"
+            )
+            try:
+                async with ac_engine.connect() as eng_ac_conn:
+                    await eng_ac_conn.execute(
+                        text("SET default_transaction_isolation = 'repeatable read'")
+                    )
+                    await eng_ac_conn.rollback()
+                    async with AsyncSession(
+                        bind=eng_ac_conn, expire_on_commit=False
+                    ) as eng_ac_sess:
+                        await eng_ac_sess.execute(text("SELECT 1"))
+                        assert eng_ac_sess.in_transaction()
+                        with pytest.raises(ProvenanceSnapshotIsolationError):
+                            await load_run_provenance_records(
+                                eng_ac_sess,
+                                run_id="pg-fresh-run",
+                                organization_id=ORG_A,
+                            )
+                        await eng_ac_sess.rollback()
+
+                    await eng_ac_conn.execution_options(isolation_level="SERIALIZABLE")
+                    async with AsyncSession(
+                        bind=eng_ac_conn, expire_on_commit=False
+                    ) as override_sess:
+                        rec_ov = await load_run_provenance_records(
+                            override_sess,
+                            run_id="pg-fresh-run",
+                            organization_id=ORG_A,
+                        )
+                        assert rec_ov is not None
+                        assert not override_sess.in_transaction()
+                        assert not eng_ac_conn.in_transaction()
+                    assert (
+                        eng_ac_conn.sync_connection.get_execution_options().get(
+                            "isolation_level"
+                        )
+                        == "SERIALIZABLE"
+                    )
+                    async with eng_ac_conn.begin() as tx:
+                        ov_iso = (
+                            await eng_ac_conn.execute(
+                                text("SHOW transaction_isolation")
+                            )
+                        ).scalar_one()
+                        assert str(ov_iso) == "serializable"
+                        await eng_ac_conn.execute(
+                            text(
+                                "INSERT INTO _pg_autocommit_probe (tag) VALUES (:tag)"
+                            ),
+                            {"tag": "serializable-uncommitted"},
+                        )
+                        async with engine.connect() as observer_conn:
+                            uncommitted_seen = (
+                                await observer_conn.execute(
+                                    text(
+                                        "SELECT tag FROM _pg_autocommit_probe WHERE tag = :tag"
+                                    ),
+                                    {"tag": "serializable-uncommitted"},
+                                )
+                            ).scalar_one_or_none()
+                            assert uncommitted_seen is None
+                        await tx.rollback()
+            finally:
+                await ac_engine.dispose()
         finally:
             await engine.dispose()

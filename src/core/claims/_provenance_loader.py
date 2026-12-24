@@ -152,17 +152,83 @@ async def _postgres_transaction_isolation(session: AsyncSession) -> str | None:
     return str(raw).strip().lower() if raw is not None else None
 
 
+def _connection_explicit_isolation_option(conn: Any) -> str | None:
+    sync_conn = getattr(conn, "sync_connection", None)
+    for target in (sync_conn, conn):
+        get_opts = getattr(target, "get_execution_options", None)
+        if callable(get_opts):
+            opts = get_opts()
+            if isinstance(opts, Mapping):
+                opt_iso = opts.get("isolation_level")
+                if isinstance(opt_iso, str) and opt_iso.strip():
+                    return opt_iso.strip()
+    return None
+
+
+def _connection_dbapi_is_autocommit(
+    conn: Any, *, require_active_dbapi_tx: bool = False
+) -> bool:
+    sync_conn = getattr(conn, "sync_connection", None)
+    fairy = getattr(sync_conn, "_dbapi_connection", None)
+    if fairy is None:
+        fairy = getattr(conn, "_dbapi_connection", None)
+    dbapi_conn = getattr(fairy, "dbapi_connection", None)
+    driver_conn = getattr(fairy, "driver_connection", None)
+    for candidate in (dbapi_conn, driver_conn):
+        if candidate is None:
+            continue
+        if getattr(candidate, "autocommit", None) is True:
+            return True
+        iso = getattr(candidate, "isolation_level", None)
+        if isinstance(iso, str) and iso.strip().upper() == "AUTOCOMMIT":
+            return True
+    if require_active_dbapi_tx and driver_conn is not None:
+        is_in_tx = getattr(driver_conn, "is_in_transaction", None)
+        if callable(is_in_tx) and is_in_tx() is False:
+            return True
+    return False
+
+
+def _postgres_connection_is_autocommit(
+    conn: Any,
+    *,
+    session: AsyncSession | None = None,
+    require_active_dbapi_tx: bool = False,
+) -> bool:
+    if _connection_dbapi_is_autocommit(
+        conn, require_active_dbapi_tx=require_active_dbapi_tx
+    ):
+        return True
+    opt_iso = _connection_explicit_isolation_option(conn)
+    if opt_iso is not None:
+        return opt_iso.upper() == "AUTOCOMMIT"
+    sync_conn = getattr(conn, "sync_connection", None)
+    engine = getattr(sync_conn, "engine", None)
+    if engine is None and session is not None:
+        bind = session.get_bind()
+        engine = getattr(bind, "engine", bind)
+    get_engine_opts = getattr(engine, "get_execution_options", None)
+    if callable(get_engine_opts):
+        eng_opts = get_engine_opts()
+        if isinstance(eng_opts, Mapping):
+            eng_iso = eng_opts.get("isolation_level")
+            if isinstance(eng_iso, str) and eng_iso.strip():
+                return eng_iso.strip().upper() == "AUTOCOMMIT"
+    dialect = getattr(engine, "dialect", None)
+    on_connect_iso = getattr(dialect, "_on_connect_isolation_level", None)
+    return (
+        isinstance(on_connect_iso, str)
+        and on_connect_iso.strip().upper() == "AUTOCOMMIT"
+    )
+
+
 async def _capture_postgres_connection_isolation(
     conn: AsyncConnection,
 ) -> str | None:
-    get_opts = getattr(conn, "get_execution_options", None)
-    if callable(get_opts):
-        opt_iso = get_opts().get("isolation_level")
-        if isinstance(opt_iso, str) and opt_iso:
-            return opt_iso
-    sync_conn = getattr(conn, "sync_connection", None)
-    dialect = getattr(getattr(sync_conn, "engine", None), "dialect", None)
-    if getattr(dialect, "_on_connect_isolation_level", None) == "AUTOCOMMIT":
+    opt_iso = _connection_explicit_isolation_option(conn)
+    if opt_iso is not None:
+        return opt_iso
+    if _postgres_connection_is_autocommit(conn):
         return "AUTOCOMMIT"
     get_iso = getattr(conn, "get_isolation_level", None)
     if callable(get_iso):
@@ -1201,7 +1267,28 @@ async def load_run_provenance_records_with_limit(
                     "or SERIALIZABLE transaction (or a clean session with no active "
                     f"transaction); active transaction isolation is {isolation or 'unknown'!r}"
                 )
-            return await _load_records_on_connection(await session.connection(), spec)
+            session_bind = getattr(session, "bind", None)
+            outer_conn = (
+                session_bind
+                if not session.in_transaction()
+                and isinstance(session_bind, AsyncConnection)
+                else None
+            )
+            checked_conn = (
+                outer_conn if outer_conn is not None else await session.connection()
+            )
+            if _postgres_connection_is_autocommit(
+                checked_conn, session=session, require_active_dbapi_tx=True
+            ):
+                raise ProvenanceSnapshotIsolationError(
+                    "Run provenance export on PostgreSQL requires a REPEATABLE READ "
+                    "or SERIALIZABLE transaction (or a clean session with no active "
+                    "transaction); active connection is in AUTOCOMMIT mode"
+                )
+            pg_conn = (
+                await session.connection() if outer_conn is not None else checked_conn
+            )
+            return await _load_records_on_connection(pg_conn, spec)
 
         preexisting_keys = _identity_map_keys(session)
         session_bind = getattr(session, "bind", None)
