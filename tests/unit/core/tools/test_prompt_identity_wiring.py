@@ -437,6 +437,85 @@ class TestReplayFollowsModelTurn:
         )
         assert next_turn_same_secret.invocation.prompt_binding == turn_two.binding
 
+    async def test_different_templates_with_identical_rendered_text_do_not_share_replay(
+        self, clock: FrozenClock
+    ) -> None:
+        handler_calls = 0
+
+        async def counting_handler(params: EchoInput, _ctx: Any) -> EchoOutput:
+            nonlocal handler_calls
+            handler_calls += 1
+            return EchoOutput(echoed=f"{params.query}#{handler_calls}")
+
+        boundary = build_tool_boundary(
+            audit_store=InMemoryToolAuditStore(), clock=clock
+        )
+        boundary.register(
+            ToolSpec(
+                name=TOOL_NAME,
+                version=TOOL_VERSION,
+                sensitivity=SensitivityClass.READ_ONLY,
+                input_model=EchoInput,
+                output_model=EchoOutput,
+                timeout_seconds=5.0,
+                handler=counting_handler,  # type: ignore[arg-type]
+            )
+        )
+
+        lit_pin = agent_prompts.get_agent_prompt_pin("literature_review")
+        comp_pin = agent_prompts.get_agent_prompt_pin("comparative_analysis")
+        assert lit_pin is not None and comp_pin is not None
+        pins = _pinned_versions(lit_pin, comp_pin)
+
+        shared_text = "Identical rendered prompt text"
+        lit_prompt = agent_prompts.bind_agent_prompt(
+            "literature_review",
+            shared_text,
+            secret_provider=NullSecretProvider(),
+        )
+        comp_prompt = agent_prompts.bind_agent_prompt(
+            "comparative_analysis",
+            shared_text,
+            secret_provider=NullSecretProvider(),
+        )
+        assert (
+            lit_prompt.binding.rendered_sha256 == comp_prompt.binding.rendered_sha256
+        )
+        assert lit_prompt.binding.prompt_id != comp_prompt.binding.prompt_id
+
+        first = await boundary.invoke(
+            **invoke_kwargs(prompt=lit_prompt, pinned_versions=pins)
+        )
+        second = await boundary.invoke(
+            **invoke_kwargs(prompt=comp_prompt, pinned_versions=pins)
+        )
+
+        assert first.succeeded and second.succeeded
+        assert handler_calls == 2
+        assert (
+            second.invocation.tool_invocation_id
+            != first.invocation.tool_invocation_id
+        )
+        assert first.invocation.prompt_binding == lit_prompt.binding
+        assert second.invocation.prompt_binding == comp_prompt.binding
+
+        explicit_first = await boundary.invoke(
+            **invoke_kwargs(
+                prompt=lit_prompt,
+                pinned_versions=pins,
+                idempotency_key="explicit-shared-text-key",
+            )
+        )
+        assert explicit_first.succeeded
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    prompt=comp_prompt,
+                    pinned_versions=pins,
+                    idempotency_key="explicit-shared-text-key",
+                )
+            )
+
 
 class TestAdmittedPinsAndMCPForwarding:
     async def test_mcp_integration_forwards_prompt_and_pinned_versions(self) -> None:
