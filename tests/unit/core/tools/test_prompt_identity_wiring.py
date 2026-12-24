@@ -478,9 +478,7 @@ class TestReplayFollowsModelTurn:
             shared_text,
             secret_provider=NullSecretProvider(),
         )
-        assert (
-            lit_prompt.binding.rendered_sha256 == comp_prompt.binding.rendered_sha256
-        )
+        assert lit_prompt.binding.rendered_sha256 == comp_prompt.binding.rendered_sha256
         assert lit_prompt.binding.prompt_id != comp_prompt.binding.prompt_id
 
         first = await boundary.invoke(
@@ -493,8 +491,7 @@ class TestReplayFollowsModelTurn:
         assert first.succeeded and second.succeeded
         assert handler_calls == 2
         assert (
-            second.invocation.tool_invocation_id
-            != first.invocation.tool_invocation_id
+            second.invocation.tool_invocation_id != first.invocation.tool_invocation_id
         )
         assert first.invocation.prompt_binding == lit_prompt.binding
         assert second.invocation.prompt_binding == comp_prompt.binding

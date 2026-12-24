@@ -813,9 +813,11 @@ class TestWhichCallsCarryPromptBinding:
         assert len(cit_invs) == 1
         assert cit_invs[0].producer_kind is ProducerKind.SYSTEM
         assert cit_invs[0].prompt_binding is None
-        _fallback_text, _conf, tracked_binding = (
-            await agent._generate_tracked_with_routing(task, task.input_data)
-        )
+        (
+            _fallback_text,
+            _conf,
+            tracked_binding,
+        ) = await agent._generate_tracked_with_routing(task, task.input_data)
         assert tracked_binding is None
 
     @pytest.mark.asyncio
@@ -1471,60 +1473,75 @@ class TestPlanPathCompletesWithAdmittedPins:
             lit_pin = agent_prompts.get_agent_prompt_pin("literature_review")
             assert lit_pin is not None
 
-            by_tool = {call.tool_name: call for call in recorded_boundary_calls}
-            assert set(by_tool) == {
-                TOOL_ACADEMIC_SEARCH,
-                TOOL_SOURCE_FETCH,
-                TOOL_BUILD_KNOWLEDGE_GRAPH,
-                TOOL_FORMAT_CITATIONS,
-            }
-            for call in recorded_boundary_calls:
-                assert call.pinned_versions == status.pinned_versions
-            assert by_tool[TOOL_ACADEMIC_SEARCH].prompt is None
-            assert by_tool[TOOL_SOURCE_FETCH].prompt is None
-            for tool in (TOOL_BUILD_KNOWLEDGE_GRAPH, TOOL_FORMAT_CITATIONS):
-                carried = by_tool[tool].prompt
-                assert carried is not None
-                assert carried.binding.prompt_id == lit_pin.component_id
-                assert carried.binding.template_sha256 == lit_pin.content_sha256
-                assert carried.binding.rendered_sha256 == expected_rendered_sha
-
-            async with session_factory() as session:
-                persisted_rows = (
-                    (
-                        await session.execute(
-                            select(AgentToolInvocation).where(
-                                AgentToolInvocation.run_id == run_id
-                            )
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-            persisted = {
-                row.tool_name: row
-                for row in persisted_rows
-                if row.status == "succeeded"
-            }
-            assert set(persisted) == {
-                TOOL_ACADEMIC_SEARCH,
-                TOOL_SOURCE_FETCH,
-                TOOL_BUILD_KNOWLEDGE_GRAPH,
-                TOOL_FORMAT_CITATIONS,
-            }
-            for tool in (TOOL_ACADEMIC_SEARCH, TOOL_SOURCE_FETCH):
-                assert persisted[tool].producer_kind == ProducerKind.SYSTEM.value
-                assert persisted[tool].prompt_id is None
-            for tool in (TOOL_BUILD_KNOWLEDGE_GRAPH, TOOL_FORMAT_CITATIONS):
-                row = persisted[tool]
-                assert row.producer_kind == ProducerKind.MODEL_TURN.value
-                assert row.prompt_id == lit_pin.component_id
-                assert row.prompt_version == lit_pin.version
-                assert row.template_sha256 == lit_pin.content_sha256
-                assert row.rendered_sha256 == expected_rendered_sha
+            await _assert_plan_path_invocations(
+                session_factory=session_factory,
+                run_id=run_id,
+                recorded_boundary_calls=recorded_boundary_calls,
+                admitted_pins=status.pinned_versions,
+                lit_pin=lit_pin,
+                expected_rendered_sha=expected_rendered_sha,
+            )
         finally:
             await service.close()
             await engine.dispose()
+
+
+async def _assert_plan_path_invocations(
+    *,
+    session_factory: async_sessionmaker[Any],
+    run_id: str,
+    recorded_boundary_calls: list[_RecordedCall],
+    admitted_pins: PinnedVersions,
+    lit_pin: PinnedComponentVersion,
+    expected_rendered_sha: str,
+) -> None:
+    expected_tools = {
+        TOOL_ACADEMIC_SEARCH,
+        TOOL_SOURCE_FETCH,
+        TOOL_BUILD_KNOWLEDGE_GRAPH,
+        TOOL_FORMAT_CITATIONS,
+    }
+    by_tool = {call.tool_name: call for call in recorded_boundary_calls}
+    assert set(by_tool) == expected_tools
+    assert all(
+        call.pinned_versions == admitted_pins for call in recorded_boundary_calls
+    )
+    assert by_tool[TOOL_ACADEMIC_SEARCH].prompt is None
+    assert by_tool[TOOL_SOURCE_FETCH].prompt is None
+    for tool in (TOOL_BUILD_KNOWLEDGE_GRAPH, TOOL_FORMAT_CITATIONS):
+        carried = by_tool[tool].prompt
+        assert carried is not None
+        assert carried.binding.prompt_id == lit_pin.component_id
+        assert carried.binding.template_sha256 == lit_pin.content_sha256
+        assert carried.binding.rendered_sha256 == expected_rendered_sha
+
+    async with session_factory() as session:
+        persisted_rows = (
+            (
+                await session.execute(
+                    select(AgentToolInvocation).where(
+                        AgentToolInvocation.run_id == run_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    persisted = {
+        row.tool_name: row for row in persisted_rows if row.status == "succeeded"
+    }
+    assert set(persisted) == expected_tools
+    assert persisted[TOOL_ACADEMIC_SEARCH].producer_kind == ProducerKind.SYSTEM.value
+    assert persisted[TOOL_ACADEMIC_SEARCH].prompt_id is None
+    assert persisted[TOOL_SOURCE_FETCH].producer_kind == ProducerKind.SYSTEM.value
+    assert persisted[TOOL_SOURCE_FETCH].prompt_id is None
+    for tool in (TOOL_BUILD_KNOWLEDGE_GRAPH, TOOL_FORMAT_CITATIONS):
+        row = persisted[tool]
+        assert row.producer_kind == ProducerKind.MODEL_TURN.value
+        assert row.prompt_id == lit_pin.component_id
+        assert row.prompt_version == lit_pin.version
+        assert row.template_sha256 == lit_pin.content_sha256
+        assert row.rendered_sha256 == expected_rendered_sha
 
 
 @dataclass
