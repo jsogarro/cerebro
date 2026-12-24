@@ -829,9 +829,7 @@ async def test_duplicate_span_annotations_do_not_block_deletion(
     async with factory() as session:
         remaining = (await session.execute(select(UploadedDocument.id))).scalars().all()
         repo = EvidenceRepository(session)
-        ev_first = await repo.get_evidence(
-            first["evidence_id"], organization_id=ORG_A
-        )
+        ev_first = await repo.get_evidence(first["evidence_id"], organization_id=ORG_A)
         ev_second = await repo.get_evidence(
             second["evidence_id"], organization_id=ORG_A
         )
@@ -917,9 +915,7 @@ async def test_repeated_clear_in_same_session_with_loaded_row_succeeds(
     async with factory() as session:
         repo = EvidenceRepository(session)
         # Keep the ORM row loaded in the session's identity map across both calls.
-        loaded = await repo.get_evidence(
-            attached["evidence_id"], organization_id=ORG_A
-        )
+        loaded = await repo.get_evidence(attached["evidence_id"], organization_id=ORG_A)
         assert loaded is not None and loaded.locator == ANNOTATED_LOCATOR
 
         first_count = await repo.clear_upload_locator_annotations(ORG_A, [doc_id])

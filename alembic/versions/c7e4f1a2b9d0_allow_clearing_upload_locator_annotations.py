@@ -87,7 +87,9 @@ def upgrade() -> None:
 def downgrade() -> None:
     """Restore ``reject_append_only_mutation()`` and unconditional span uniqueness."""
     if _is_postgresql():
-        op.execute("DROP TRIGGER IF EXISTS agent_evidence_append_only ON agent_evidence")
+        op.execute(
+            "DROP TRIGGER IF EXISTS agent_evidence_append_only ON agent_evidence"
+        )
         op.execute(
             """
             CREATE TRIGGER agent_evidence_append_only
