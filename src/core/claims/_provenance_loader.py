@@ -1288,6 +1288,74 @@ async def _load_records_on_connection(
         await read_session.close()
 
 
+async def _load_postgres_in_caller_transaction(
+    session: AsyncSession,
+    spec: _ProvenanceLoadSpec,
+) -> RunProvenanceRecords | None:
+    isolation = await _postgres_transaction_isolation(session)
+    if isolation not in _SNAPSHOT_ISOLATION_LEVELS:
+        raise ProvenanceSnapshotIsolationError(
+            "Run provenance export on PostgreSQL requires a REPEATABLE READ "
+            "or SERIALIZABLE transaction (or a clean session with no active "
+            f"transaction); active transaction isolation is {isolation or 'unknown'!r}"
+        )
+    session_bind = getattr(session, "bind", None)
+    outer_conn = (
+        session_bind
+        if not session.in_transaction() and isinstance(session_bind, AsyncConnection)
+        else None
+    )
+    checked_conn = outer_conn if outer_conn is not None else await session.connection()
+    if _postgres_connection_is_autocommit(
+        checked_conn, session=session, require_active_dbapi_tx=True
+    ):
+        raise ProvenanceSnapshotIsolationError(
+            "Run provenance export on PostgreSQL requires a REPEATABLE READ "
+            "or SERIALIZABLE transaction (or a clean session with no active "
+            "transaction); active connection is in AUTOCOMMIT mode"
+        )
+    pg_conn = await session.connection() if outer_conn is not None else checked_conn
+    return await _load_records_on_connection(pg_conn, spec)
+
+
+async def _load_postgres_in_loader_snapshot(
+    session: AsyncSession,
+    spec: _ProvenanceLoadSpec,
+) -> RunProvenanceRecords | None:
+    preexisting_keys = _identity_map_keys(session)
+    session_bind = getattr(session, "bind", None)
+    caller_conn = session_bind if isinstance(session_bind, AsyncConnection) else None
+    restore_autocommit = caller_conn is not None and _postgres_connection_is_autocommit(
+        caller_conn, session=session
+    )
+    try:
+        if caller_conn is not None and not restore_autocommit:
+            pg_conn = await _begin_postgres_repeatable_read_on_connection(
+                session, caller_conn
+            )
+        else:
+            pg_conn = await session.connection(
+                execution_options={"isolation_level": "REPEATABLE READ"}
+            )
+        return await _load_records_on_connection(pg_conn, spec)
+    finally:
+        try:
+            await _cleanup_loader_snapshot(
+                session,
+                caller_owns_tx=False,
+                driver_conn=None,
+                preexisting_keys=preexisting_keys,
+            )
+        finally:
+            if caller_conn is not None:
+                if restore_autocommit:
+                    await _restore_postgres_connection_isolation(
+                        caller_conn, "AUTOCOMMIT"
+                    )
+                elif _bind_in_transaction(caller_conn):
+                    await _await_uninterruptible(caller_conn.rollback())
+
+
 async def load_run_provenance_records_with_limit(
     session: AsyncSession,
     *,
@@ -1320,73 +1388,9 @@ async def load_run_provenance_records_with_limit(
             )
 
     if bind is not None and bind.dialect.name == "postgresql":
-        caller_owns_tx = session.in_transaction() or _bind_in_transaction(bind)
-        if caller_owns_tx:
-            isolation = await _postgres_transaction_isolation(session)
-            if isolation not in _SNAPSHOT_ISOLATION_LEVELS:
-                raise ProvenanceSnapshotIsolationError(
-                    "Run provenance export on PostgreSQL requires a REPEATABLE READ "
-                    "or SERIALIZABLE transaction (or a clean session with no active "
-                    f"transaction); active transaction isolation is {isolation or 'unknown'!r}"
-                )
-            session_bind = getattr(session, "bind", None)
-            outer_conn = (
-                session_bind
-                if not session.in_transaction()
-                and isinstance(session_bind, AsyncConnection)
-                else None
-            )
-            checked_conn = (
-                outer_conn if outer_conn is not None else await session.connection()
-            )
-            if _postgres_connection_is_autocommit(
-                checked_conn, session=session, require_active_dbapi_tx=True
-            ):
-                raise ProvenanceSnapshotIsolationError(
-                    "Run provenance export on PostgreSQL requires a REPEATABLE READ "
-                    "or SERIALIZABLE transaction (or a clean session with no active "
-                    "transaction); active connection is in AUTOCOMMIT mode"
-                )
-            pg_conn = (
-                await session.connection() if outer_conn is not None else checked_conn
-            )
-            return await _load_records_on_connection(pg_conn, spec)
-
-        preexisting_keys = _identity_map_keys(session)
-        session_bind = getattr(session, "bind", None)
-        caller_conn = (
-            session_bind if isinstance(session_bind, AsyncConnection) else None
-        )
-        restore_autocommit = (
-            caller_conn is not None
-            and _postgres_connection_is_autocommit(caller_conn, session=session)
-        )
-        try:
-            if caller_conn is not None and not restore_autocommit:
-                pg_conn = await _begin_postgres_repeatable_read_on_connection(
-                    session, caller_conn
-                )
-            else:
-                pg_conn = await session.connection(
-                    execution_options={"isolation_level": "REPEATABLE READ"}
-                )
-            return await _load_records_on_connection(pg_conn, spec)
-        finally:
-            try:
-                await _cleanup_loader_snapshot(
-                    session,
-                    caller_owns_tx=False,
-                    driver_conn=None,
-                    preexisting_keys=preexisting_keys,
-                )
-            finally:
-                if caller_conn is not None:
-                    if restore_autocommit:
-                        await _restore_postgres_connection_isolation(
-                            caller_conn, "AUTOCOMMIT"
-                        )
-                    elif _bind_in_transaction(caller_conn):
-                        await _await_uninterruptible(caller_conn.rollback())
+        if session.in_transaction() or _bind_in_transaction(bind):
+            return await _load_postgres_in_caller_transaction(session, spec)
+        return await _load_postgres_in_loader_snapshot(session, spec)
 
     async with _sqlite_read_snapshot(session) as snapshot_conn:
         conn = (

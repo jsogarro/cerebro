@@ -348,17 +348,15 @@ class _StaticPoolOwnership:
                         "holds another open checkout on the shared StaticPool connection"
                     )
                 return True
-            if checkout_task is not None and not checkout_task.done():
-                return False
-            if self._is_same_task_live_conflict(task):
+            if (
+                checkout_task is None or checkout_task.done()
+            ) and self._is_same_task_live_conflict(task):
                 raise RuntimeError(
                     "Cannot start an isolated SQLite StaticPool scope while this task "
                     "holds another open checkout on the shared StaticPool connection"
                 )
             return False
-        if owner.task is task:
-            return True
-        return self._has_matching_scope_token(owner)
+        return owner.task is task or self._has_matching_scope_token(owner)
 
     def _can_acquire_checkout(
         self, task: asyncio.Task[Any], checkout_session: Any | None

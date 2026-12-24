@@ -8,7 +8,7 @@ import asyncio
 import hashlib
 import json
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1387,32 +1387,13 @@ async def test_research_results_prefers_latest_linked_run_and_skips_invalidated_
     assert after_invalidation.json()["run_id"] == r1_id
 
 
-@pytest_asyncio.fixture
-async def sqlite_pool_stack(
+def _create_sqlite_pool_engine(
     tmp_path: Path,
-    request: pytest.FixtureRequest,
-) -> AsyncIterator[
-    tuple[
-        str,
-        httpx.AsyncClient,
-        AsyncEngine,
-        async_sessionmaker[AsyncSession],
-        DirectExecutionService,
-        _CountingBridge,
-        list[dict[str, int]],
-        dict[str, int],
-    ]
-]:
+    pool_mode: str,
+) -> tuple[AsyncEngine, dict[str, int]]:
     from sqlalchemy import event
     from sqlalchemy.pool import NullPool, StaticPool
 
-    from src.api.main import app
-    from src.models.db.session import (
-        sqlite_static_pool_active_checkouts,
-        sqlite_static_pool_lock,
-    )
-
-    pool_mode: str = request.param
     if pool_mode == "null_pool":
         engine = create_async_engine(
             f"sqlite+aiosqlite:///{tmp_path / 'runs_project_nullpool.db'}",
@@ -1439,6 +1420,63 @@ async def sqlite_pool_stack(
     def _on_checkin(_dbapi_conn: Any, _conn_rec: Any) -> None:
         pool_tracker["active"] -= 1
         pool_tracker["checkins"] += 1
+
+    return engine, pool_tracker
+
+
+def _make_sqlite_pool_session_override(
+    factory: async_sessionmaker[AsyncSession],
+    pool_mode: str,
+) -> Callable[[], AsyncIterator[AsyncSession]]:
+    from src.models.db.session import sqlite_static_pool_lock
+
+    async def session_override() -> AsyncIterator[AsyncSession]:
+        if pool_mode == "static_pool_scoped":
+            session_cm = factory()
+            async with sqlite_static_pool_lock(session_cm), session_cm as db:
+                try:
+                    yield db
+                    await db.commit()
+                except Exception:
+                    await db.rollback()
+                    raise
+                finally:
+                    await db.close()
+        else:
+            async with factory() as db:
+                yield db
+
+    return session_override
+
+
+def _restore_app_state_attr(state: Any, name: str, prev: Any) -> None:
+    if prev is not None:
+        setattr(state, name, prev)
+    elif hasattr(state, name):
+        delattr(state, name)
+
+
+@pytest_asyncio.fixture
+async def sqlite_pool_stack(
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> AsyncIterator[
+    tuple[
+        str,
+        httpx.AsyncClient,
+        AsyncEngine,
+        async_sessionmaker[AsyncSession],
+        DirectExecutionService,
+        _CountingBridge,
+        list[dict[str, int]],
+        dict[str, int],
+    ]
+]:
+    from src.api.main import app
+    from src.models.db.session import sqlite_static_pool_active_checkouts
+
+    pool_mode: str = request.param
+    engine, pool_tracker = _create_sqlite_pool_engine(tmp_path, pool_mode)
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all, tables=_TABLES)
@@ -1482,21 +1520,7 @@ async def sqlite_pool_stack(
 
     launch_service.launch = _observing_launch  # type: ignore[method-assign]
 
-    async def session_override() -> AsyncIterator[AsyncSession]:
-        if pool_mode == "static_pool_scoped":
-            session_cm = factory()
-            async with sqlite_static_pool_lock(session_cm), session_cm as db:
-                try:
-                    yield db
-                    await db.commit()
-                except Exception:
-                    await db.rollback()
-                    raise
-                finally:
-                    await db.close()
-        else:
-            async with factory() as db:
-                yield db
+    session_override = _make_sqlite_pool_session_override(factory, pool_mode)
 
     prev_exec = getattr(app.state, "direct_execution_service", None)
     prev_launch = getattr(app.state, "workflow_launch_service", None)
@@ -1522,16 +1546,8 @@ async def sqlite_pool_stack(
     finally:
         app.dependency_overrides.pop(get_jwt_service, None)
         app.dependency_overrides.pop(get_session, None)
-        if prev_exec is None:
-            if hasattr(app.state, "direct_execution_service"):
-                delattr(app.state, "direct_execution_service")
-        else:
-            app.state.direct_execution_service = prev_exec
-        if prev_launch is None:
-            if hasattr(app.state, "workflow_launch_service"):
-                delattr(app.state, "workflow_launch_service")
-        else:
-            app.state.workflow_launch_service = prev_launch
+        _restore_app_state_attr(app.state, "direct_execution_service", prev_exec)
+        _restore_app_state_attr(app.state, "workflow_launch_service", prev_launch)
         await exec_service.close()
         await engine.dispose()
 
