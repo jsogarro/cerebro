@@ -17,7 +17,6 @@ from sqlalchemy import (
     and_,
     case,
     cast,
-    event,
     exists,
     func,
     literal,
@@ -225,29 +224,20 @@ def _postgres_connection_is_autocommit(
 
 async def _begin_postgres_repeatable_read_on_connection(
     session: AsyncSession,
+    caller_conn: AsyncConnection | None = None,
 ) -> Any:
-    """Set REPEATABLE READ for this export transaction without mutating connection options."""
-    sync_session = getattr(session, "sync_session", None)
-    if sync_session is None:
-        pg_conn = await session.connection()
-        await pg_conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
-        return pg_conn
-
-    applied = False
-
-    def _set_tx_isolation(_sess: Any, _tx: Any, sync_conn: Any) -> None:
-        nonlocal applied
-        if not applied:
-            applied = True
-            sync_conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
-
-    event.listen(sync_session, "after_begin", _set_tx_isolation, insert=True)
-    try:
-        pg_conn = await session.connection()
-    finally:
-        event.remove(sync_session, "after_begin", _set_tx_isolation)
-    if not applied:
-        await pg_conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+    """Set REPEATABLE READ on the caller-bound connection before ORM listeners run."""
+    bound_conn = (
+        caller_conn if caller_conn is not None else getattr(session, "bind", None)
+    )
+    if isinstance(bound_conn, AsyncConnection):
+        await bound_conn.begin()
+        await bound_conn.execute(
+            text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        )
+        return await session.connection()
+    pg_conn = await session.connection()
+    await pg_conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
     return pg_conn
 
 
@@ -1320,7 +1310,9 @@ async def load_run_provenance_records_with_limit(
         )
         try:
             if caller_conn is not None and not restore_autocommit:
-                pg_conn = await _begin_postgres_repeatable_read_on_connection(session)
+                pg_conn = await _begin_postgres_repeatable_read_on_connection(
+                    session, caller_conn
+                )
             else:
                 pg_conn = await session.connection(
                     execution_options={"isolation_level": "REPEATABLE READ"}

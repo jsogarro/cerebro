@@ -6346,6 +6346,7 @@ async def test_begin_postgres_repeatable_read_on_connection_orders_before_existi
 ):
     from sqlalchemy import event, text
     from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from sqlalchemy.orm import Session as SyncSession
 
     from src.core.claims._provenance_loader import (
         _begin_postgres_repeatable_read_on_connection,
@@ -6356,40 +6357,77 @@ async def test_begin_postgres_repeatable_read_on_connection_orders_before_existi
         async with engine.connect() as conn:
             executed: list[str] = []
             orig_execute = conn.sync_connection.execute
+            target_sync_conn = conn.sync_connection
 
             def _recording_execute(stmt: Any, *args: Any, **kwargs: Any) -> Any:
                 sql = str(stmt).strip()
                 executed.append(sql)
                 if sql.upper() == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ":
-                    return None
+                    return orig_execute(text("SELECT 0"))
                 return orig_execute(stmt, *args, **kwargs)
 
             conn.sync_connection.execute = _recording_execute  # type: ignore[method-assign]
 
-            async with AsyncSession(bind=conn, expire_on_commit=False) as sess:
-
-                def _existing_after_begin(_s: Any, _tx: Any, sync_conn: Any) -> None:
+            def _class_after_begin(_s: Any, _tx: Any, sync_conn: Any) -> None:
+                if sync_conn is target_sync_conn:
                     sync_conn.execute(text("SELECT 1"))
 
-                event.listen(sess.sync_session, "after_begin", _existing_after_begin)
-                pg_conn = await _begin_postgres_repeatable_read_on_connection(sess)
-                assert pg_conn is conn
-                assert executed == [
-                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
-                    "SELECT 1",
-                ]
-                assert (
-                    "isolation_level"
-                    not in conn.sync_connection.get_execution_options()
-                )
-                await sess.rollback()
+            event.listen(SyncSession, "after_begin", _class_after_begin)
+            try:
+                for join_mode in ("conditional_savepoint", "create_savepoint"):
+                    executed.clear()
+                    async with AsyncSession(
+                        bind=conn,
+                        expire_on_commit=False,
+                        join_transaction_mode=join_mode,
+                    ) as sess:
 
-                # Temporary after_begin listener must be removed so subsequent
-                # transactions on the same session do not emit SET TRANSACTION.
-                executed.clear()
-                await sess.connection()
-                assert executed == ["SELECT 1"]
-                await sess.rollback()
+                        def _instance_after_begin(
+                            _s: Any, _tx: Any, sync_conn: Any
+                        ) -> None:
+                            sync_conn.execute(text("SELECT 2"))
+
+                        event.listen(
+                            sess.sync_session, "after_begin", _instance_after_begin
+                        )
+                        pg_conn = await _begin_postgres_repeatable_read_on_connection(
+                            sess
+                        )
+                        assert pg_conn is conn
+                        expected = (
+                            [
+                                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+                                "SAVEPOINT sa_savepoint_1",
+                                "SELECT 1",
+                                "SELECT 2",
+                            ]
+                            if join_mode == "create_savepoint"
+                            else [
+                                "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+                                "SELECT 1",
+                                "SELECT 2",
+                            ]
+                        )
+                        assert executed == expected
+                        assert (
+                            "isolation_level"
+                            not in conn.sync_connection.get_execution_options()
+                        )
+                        await sess.rollback()
+                        if conn.in_transaction():
+                            await conn.rollback()
+                        assert not sess.in_transaction()
+                        assert not conn.in_transaction()
+
+                        # Subsequent transactions on the same session must not emit SET TRANSACTION.
+                        executed.clear()
+                        await sess.connection()
+                        assert executed == ["SELECT 1", "SELECT 2"]
+                        await sess.rollback()
+                        if conn.in_transaction():
+                            await conn.rollback()
+            finally:
+                event.remove(SyncSession, "after_begin", _class_after_begin)
     finally:
         await engine.dispose()
 

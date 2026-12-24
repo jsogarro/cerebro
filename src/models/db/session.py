@@ -173,7 +173,6 @@ def _task_holds_any_target(
 @dataclass
 class _ScopeEntry:
     task_ref: weakref.ref[asyncio.Task[Any]]
-    session_ref: weakref.ref[Any] | None = None
 
 
 @dataclass
@@ -198,8 +197,9 @@ class _StaticPoolOwnership:
     pool checkouts (``StaticPool._do_get`` / ``_do_return_conn``) through one
     lock so concurrent callers never interleave transactions on the single
     physical SQLite connection. Child and shielded tasks inherit scope tokens
-    via ``ContextVar`` bound to the exact session or physical checkout, while
-    physical connection creation and checkouts stay serialized across tasks.
+    via ``ContextVar`` so they can acquire the unused connection while an
+    enclosing scope is idle, while physical connection creation and active
+    checkouts stay exclusive across tasks.
     """
 
     def __init__(self, pool: StaticPool) -> None:
@@ -320,26 +320,8 @@ class _StaticPoolOwnership:
             ignore_ids={id(live_fairies), id(live_sessions)},
         )
 
-    def _scope_matches_caller(
-        self,
-        owner: _StaticPoolOwner,
-        caller_session: Any | None,
-        *,
-        allow_raw_checkout: bool = False,
-    ) -> bool:
-        matched_tokens = owner.scopes.keys() & _ACTIVE_STATIC_POOL_SCOPES.get()
-        if not matched_tokens:
-            return False
-        for token in matched_tokens:
-            entry = owner.scopes[token]
-            if entry.session_ref is None:
-                return True
-            if caller_session is None:
-                if allow_raw_checkout:
-                    return True
-            elif entry.session_ref() is caller_session:
-                return True
-        return False
+    def _has_matching_scope_token(self, owner: _StaticPoolOwner) -> bool:
+        return bool(owner.scopes.keys() & _ACTIVE_STATIC_POOL_SCOPES.get())
 
     def _can_acquire_scope(
         self,
@@ -353,23 +335,30 @@ class _StaticPoolOwnership:
         live_fairies, live_sessions = self._prune_live_checkouts()
         if held_fairies and (held_fairies & live_fairies):
             return True
-        if owner.task is task:
-            if live_fairies and (
-                target_session is None or target_session not in live_sessions
-            ):
+        checkout_task = (
+            self._checkout_task_ref() if self._checkout_task_ref is not None else None
+        )
+        if self._checkout_count > 0 or live_fairies:
+            if checkout_task is task:
+                if live_fairies and (
+                    target_session is None or target_session not in live_sessions
+                ):
+                    raise RuntimeError(
+                        "Cannot start an isolated SQLite StaticPool scope while this task "
+                        "holds another open checkout on the shared StaticPool connection"
+                    )
+                return True
+            if checkout_task is not None and not checkout_task.done():
+                return False
+            if self._is_same_task_live_conflict(task):
                 raise RuntimeError(
                     "Cannot start an isolated SQLite StaticPool scope while this task "
                     "holds another open checkout on the shared StaticPool connection"
                 )
+            return False
+        if owner.task is task:
             return True
-        if self._scope_matches_caller(owner, target_session):
-            return True
-        if owner.is_task_done() and self._is_same_task_live_conflict(task):
-            raise RuntimeError(
-                "Cannot start an isolated SQLite StaticPool scope while this task "
-                "holds another open checkout on the shared StaticPool connection"
-            )
-        return False
+        return self._has_matching_scope_token(owner)
 
     def _can_acquire_checkout(
         self, task: asyncio.Task[Any], checkout_session: Any | None
@@ -402,7 +391,7 @@ class _StaticPoolOwnership:
                 )
         if owner.task is task:
             return True
-        if self._scope_matches_caller(owner, checkout_session, allow_raw_checkout=True):
+        if self._has_matching_scope_token(owner):
             return True
         if owner.is_task_done() and self._is_same_task_live_conflict(task):
             raise RuntimeError(
@@ -437,6 +426,7 @@ class _StaticPoolOwnership:
         if not live_fairies:
             self._checkout_count = 0
             self._clear_checkout_task()
+            self._prune_dead_scopes()
             self._wake_all()
 
     def _transfer_to_live_scope(self, owner: _StaticPoolOwner) -> bool:
@@ -498,7 +488,17 @@ class _StaticPoolOwnership:
             return
         self._reclaim_abandoned_owner(done_task=done_task)
 
+    def _prune_dead_scopes(self) -> None:
+        owner = self._owner
+        if owner is None or self._checkout_count > 0 or self._pending_checkouts > 0:
+            return
+        for token, entry in list(owner.scopes.items()):
+            scope_task = entry.task_ref()
+            if scope_task is None or scope_task.done():
+                owner.scopes.pop(token, None)
+
     def _release_if_idle(self) -> None:
+        self._prune_dead_scopes()
         has_scopes = self._owner is not None and bool(self._owner.scopes)
         if (
             not has_scopes
@@ -553,13 +553,7 @@ class _StaticPoolOwnership:
             )
         owner = self._claim_or_adopt(task, held_fairies)
         scope_token = object()
-        session_ref = (
-            weakref.ref(target_session) if target_session is not None else None
-        )
-        owner.scopes[scope_token] = _ScopeEntry(
-            task_ref=weakref.ref(task),
-            session_ref=session_ref,
-        )
+        owner.scopes[scope_token] = _ScopeEntry(task_ref=weakref.ref(task))
         ctx_reset = _ACTIVE_STATIC_POOL_SCOPES.set(
             _ACTIVE_STATIC_POOL_SCOPES.get() | {scope_token}
         )

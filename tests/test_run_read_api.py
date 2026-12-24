@@ -6120,6 +6120,203 @@ async def test_run_provenance_static_pool_child_separate_session_isolated_from_e
         await engine3.dispose()
 
 
+async def test_run_provenance_static_pool_child_tenant_session_finishes_inside_idle_parent_scope() -> (
+    None
+):
+    import asyncio
+
+    import pytest
+    from sqlalchemy import select
+
+    from src.models.db import session as db_session_mod
+
+    engine, factory = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    try:
+        # Part A: Parent tenant_session has issued no SQL -> child opening its own
+        # tenant_session (and raw factory session) must finish INSIDE the parent scope.
+        async with db_session_mod.tenant_session(factory, ORG_A) as parent_sess:
+
+            async def _child_tenant() -> int:
+                async with db_session_mod.tenant_session(factory, ORG_A) as child_sess:
+                    return int((await child_sess.execute(select(1))).scalar_one())
+
+            async def _child_raw() -> int:
+                async with factory() as raw_sess:
+                    return int((await raw_sess.execute(select(2))).scalar_one())
+
+            child_val = await asyncio.wait_for(
+                asyncio.create_task(_child_tenant()), timeout=2.0
+            )
+            assert child_val == 1
+
+            raw_val = await asyncio.wait_for(
+                asyncio.create_task(_child_raw()), timeout=2.0
+            )
+            assert raw_val == 2
+
+            # Parent can still use its own session after the children finish.
+            parent_val = int((await parent_sess.execute(select(3))).scalar_one())
+            assert parent_val == 3
+            await parent_sess.rollback()
+
+        assert db_session_mod.sqlite_static_pool_active_checkouts(engine) == 0
+
+        # Part B: Same-task nested tenant_session inside a child holding a checkout
+        # fails closed with RuntimeError instead of deadlocking.
+        async with db_session_mod.tenant_session(factory, ORG_A):
+
+            async def _same_child_conflict() -> None:
+                async with db_session_mod.tenant_session(factory, ORG_A) as s1:
+                    await s1.execute(select(1))
+                    with pytest.raises(RuntimeError, match="StaticPool"):
+                        async with db_session_mod.tenant_session(factory, ORG_A):
+                            pass
+                    await s1.rollback()
+
+            await asyncio.wait_for(
+                asyncio.create_task(_same_child_conflict()), timeout=2.0
+            )
+
+        # Part C: Child crashing with an unclosed tenant_session inside parent scope
+        # does not strand subsequent unrelated tasks after the parent scope exits.
+        async with db_session_mod.tenant_session(factory, ORG_A):
+
+            async def _leaking_child() -> None:
+                cm = db_session_mod.tenant_session(factory, ORG_A)
+                await cm.__aenter__()
+                raise ValueError("child crashed before exiting tenant_session")
+
+            with pytest.raises(ValueError, match="child crashed"):
+                await asyncio.wait_for(
+                    asyncio.create_task(_leaking_child()), timeout=2.0
+                )
+
+        async def _after_parent_exit() -> int:
+            async with db_session_mod.tenant_session(factory, ORG_A) as s_after:
+                return int((await s_after.execute(select(4))).scalar_one())
+
+        assert (
+            await asyncio.wait_for(
+                asyncio.create_task(_after_parent_exit()), timeout=2.0
+            )
+            == 4
+        )
+        assert db_session_mod.sqlite_static_pool_active_checkouts(engine) == 0
+    finally:
+        await engine.dispose()
+
+
+async def test_run_provenance_static_pool_child_tenant_session_preserves_checkout_exclusivity() -> (
+    None
+):
+    import asyncio
+
+    from sqlalchemy import select, update
+
+    from src.models.db import session as db_session_mod
+
+    engine, factory = await _create_provenance_sqlite_factory(
+        "sqlite+aiosqlite:///:memory:"
+    )
+    try:
+        async with factory() as seed_db:
+            await _seed_provenance_run(seed_db, ORG_A, "prov-child-idle-parent")
+
+        # Part A: Concurrent children inside an idle parent tenant_session remain
+        # mutually exclusive while one holds an active checkout (no dirty read).
+        child1_holding = asyncio.Event()
+        release_child1 = asyncio.Event()
+        child2_started = asyncio.Event()
+        child2_entered_scope = asyncio.Event()
+
+        async with db_session_mod.tenant_session(factory, ORG_A):
+
+            async def _child_writer() -> None:
+                async with db_session_mod.tenant_session(factory, ORG_A) as s1:
+                    await s1.execute(
+                        update(AgentRun)
+                        .where(AgentRun.run_id == "prov-child-idle-parent")
+                        .values(status="failed")
+                    )
+                    child1_holding.set()
+                    await release_child1.wait()
+                    await s1.rollback()
+
+            async def _child_reader() -> str:
+                await child1_holding.wait()
+                child2_started.set()
+                async with db_session_mod.tenant_session(factory, ORG_A) as s2:
+                    child2_entered_scope.set()
+                    return str(
+                        (
+                            await s2.execute(
+                                select(AgentRun.status).where(
+                                    AgentRun.run_id == "prov-child-idle-parent"
+                                )
+                            )
+                        ).scalar_one()
+                    )
+
+            t1 = asyncio.create_task(_child_writer())
+            t2 = asyncio.create_task(_child_reader())
+            await asyncio.wait_for(child2_started.wait(), timeout=2.0)
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not child2_entered_scope.is_set(), (
+                "Second child entered tenant_session while first child held checkout"
+            )
+            assert not t2.done(), (
+                "Second child bypassed StaticPool exclusivity while first child held checkout"
+            )
+            release_child1.set()
+            _, seen_status = await asyncio.wait_for(
+                asyncio.gather(t1, t2), timeout=2.0
+            )
+            assert seen_status == "succeeded"
+
+        # Part B: While parent holds an active checkout, child tenant_session waits;
+        # once parent releases its checkout (still inside parent scope), child finishes.
+        child_entered_scope = asyncio.Event()
+        async with db_session_mod.tenant_session(factory, ORG_A) as ps:
+            await ps.execute(
+                update(AgentRun)
+                .where(AgentRun.run_id == "prov-child-idle-parent")
+                .values(status="failed")
+            )
+
+            async def _child_after_parent_rollback() -> str:
+                async with db_session_mod.tenant_session(factory, ORG_A) as cs:
+                    child_entered_scope.set()
+                    return str(
+                        (
+                            await cs.execute(
+                                select(AgentRun.status).where(
+                                    AgentRun.run_id == "prov-child-idle-parent"
+                                )
+                            )
+                        ).scalar_one()
+                    )
+
+            child_task = asyncio.create_task(_child_after_parent_rollback())
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not child_entered_scope.is_set(), (
+                "Child entered tenant_session while parent held active StaticPool checkout"
+            )
+            assert not child_task.done(), (
+                "Child tenant_session bypassed parent active StaticPool checkout"
+            )
+            await ps.rollback()
+            child_seen = await asyncio.wait_for(child_task, timeout=2.0)
+            assert child_seen == "succeeded"
+
+        assert db_session_mod.sqlite_static_pool_active_checkouts(engine) == 0
+    finally:
+        await engine.dispose()
+
+
 async def test_run_provenance_static_pool_concurrent_cold_child_engine_begin_in_scope() -> (
     None
 ):
@@ -10364,6 +10561,9 @@ class _BoundPgConnStub(AsyncConnection):
     def in_transaction(self) -> bool:
         return self._in_tx
 
+    async def begin(self) -> None:
+        self._in_tx = True
+
     async def get_isolation_level(self) -> str:
         return self._live_iso
 
@@ -11131,6 +11331,9 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
 
                 # 4b-ii) Bound session with an after_begin hook (e.g. RLS tenant scoping)
                 # sets transaction isolation BEFORE after_begin queries and preserves inherited mode.
+                from sqlalchemy import event
+                from sqlalchemy.orm import Session as SyncSession
+
                 from src.models.db.session import scope_to_organization
 
                 async with AsyncSession(
@@ -11143,6 +11346,48 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
                     assert rec_scoped is not None
                     assert not scoped_bound_sess.in_transaction()
                     assert not caller_conn.in_transaction()
+                assert (
+                    "isolation_level"
+                    not in caller_conn.sync_connection.get_execution_options()
+                )
+
+                # 4b-iii) Class-level Session after_begin listener issuing SQL must run
+                # AFTER SET TRANSACTION ISOLATION LEVEL REPEATABLE READ and observe
+                # repeatable read while still preserving inherited connection isolation.
+                class_listener_observed_iso: list[str] = []
+                target_sync_conn = caller_conn.sync_connection
+
+                def _class_after_begin(
+                    _s: Any, _tx: Any, sync_conn: Any
+                ) -> None:
+                    if sync_conn is not target_sync_conn:
+                        return
+                    sync_conn.execute(text("SELECT 1"))
+                    iso_val = sync_conn.execute(
+                        text("SHOW transaction_isolation")
+                    ).scalar_one()
+                    class_listener_observed_iso.append(str(iso_val))
+
+                event.listen(SyncSession, "after_begin", _class_after_begin)
+                try:
+                    async with AsyncSession(
+                        bind=caller_conn, expire_on_commit=False
+                    ) as class_hook_sess:
+                        scope_to_organization(class_hook_sess, ORG_A)
+                        rec_cls = await load_run_provenance_records(
+                            class_hook_sess,
+                            run_id="pg-fresh-run",
+                            organization_id=ORG_A,
+                        )
+                        assert rec_cls is not None
+                        assert not class_hook_sess.in_transaction()
+                        assert not caller_conn.in_transaction()
+                finally:
+                    event.remove(SyncSession, "after_begin", _class_after_begin)
+                assert class_listener_observed_iso
+                assert all(
+                    iso == "repeatable read" for iso in class_listener_observed_iso
+                )
                 assert (
                     "isolation_level"
                     not in caller_conn.sync_connection.get_execution_options()
