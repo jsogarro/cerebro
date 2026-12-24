@@ -147,6 +147,10 @@ async def test_a_cold_start_can_resolve_the_authority_an_admitted_run_pinned(
     assert restored.run.workflow_definition_version == (
         binding.run.workflow_definition_version
     )
+    assert restored.workflow_definition.workflow_version == (
+        binding.workflow_definition.workflow_version
+    )
+    assert restored.run.routing_policy_version == binding.run.routing_policy_version
     assert restored.routing_policy.routing_policy_version == (
         binding.routing_policy.routing_policy_version
     )
