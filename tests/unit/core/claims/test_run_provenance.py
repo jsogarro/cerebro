@@ -1510,11 +1510,9 @@ async def test_run_read_service_provenance_postgres_repeatable_read_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from src.api.routes.runs import _provenance_service
-    from src.api.services.run_read_service import (
-        ProvenanceSnapshotIsolationError,
-        RunReadService,
-    )
+    from src.api.services.run_read_service import RunReadService
     from src.core.claims import _provenance_loader
+    from src.core.claims._provenance_loader import ProvenanceSnapshotIsolationError
     from src.middleware.tenant_context import TenantContext
 
     events: list[str] = []
@@ -4923,8 +4921,8 @@ async def test_load_run_provenance_records_direct_rejects_active_pg_read_committ
 ) -> None:
     from sqlalchemy.ext.asyncio import AsyncConnection
 
-    from src.api.services.run_read_service import ProvenanceSnapshotIsolationError
     from src.core.claims import _provenance_loader
+    from src.core.claims._provenance_loader import ProvenanceSnapshotIsolationError
     from src.core.claims.run_provenance import load_run_provenance_records
 
     data_reads: list[str] = []
@@ -6274,8 +6272,8 @@ async def test_load_run_provenance_records_rejects_active_pg_autocommit_even_whe
 ) -> None:
     from sqlalchemy.ext.asyncio import AsyncConnection
 
-    from src.api.services.run_read_service import ProvenanceSnapshotIsolationError
     from src.core.claims import _provenance_loader
+    from src.core.claims._provenance_loader import ProvenanceSnapshotIsolationError
     from src.core.claims.run_provenance import load_run_provenance_records
 
     data_reads: list[str] = []

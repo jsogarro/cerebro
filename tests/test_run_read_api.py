@@ -6997,12 +6997,12 @@ async def test_run_provenance_postgres_service_fails_closed_on_active_read_commi
     import pytest
 
     from src.api.services import run_read_service
-    from src.api.services.run_read_service import (
-        ProvenanceSnapshotIsolationError,
-        RunReadService,
-    )
+    from src.api.services.run_read_service import RunReadService
     from src.core.claims import _provenance_loader
-    from src.core.claims._provenance_loader import RunProvenanceRecords
+    from src.core.claims._provenance_loader import (
+        ProvenanceSnapshotIsolationError,
+        RunProvenanceRecords,
+    )
 
     stub_run = AgentRun(
         run_id="pg-failclosed-run",
@@ -8268,10 +8268,8 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
     """
     from sqlalchemy import text
 
-    from src.api.services.run_read_service import (
-        ProvenanceSnapshotIsolationError,
-        RunReadService,
-    )
+    from src.api.services.run_read_service import RunReadService
+    from src.core.claims._provenance_loader import ProvenanceSnapshotIsolationError
     from src.core.claims.run_provenance import (
         ProvenanceTooLargeError,
         load_run_provenance_records,

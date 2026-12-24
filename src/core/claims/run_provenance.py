@@ -15,7 +15,6 @@ from src.core.acquisition.service import SNAPSHOT_ARTIFACT_KIND
 from src.core.acquisition.snapshots import UPLOADED_DOCUMENT_URI_PREFIX
 from src.core.acquisition.sources import SourceType
 from src.core.claims._provenance_loader import (
-    ProvenanceSnapshotIsolationError,
     ProvenanceTooLargeError,
     RunProvenanceRecords,
     load_run_provenance_records_with_limit,
@@ -864,7 +863,6 @@ __all__ = [
     "OMITTED_PROVENANCE_FIELDS",
     "PROV_CEREBRO_NS",
     "PROV_JSON_TOP_LEVEL_KEYS",
-    "ProvenanceSnapshotIsolationError",
     "ProvenanceTooLargeError",
     "RunProvenanceRecords",
     "build_run_provenance",

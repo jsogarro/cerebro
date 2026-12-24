@@ -64,7 +64,6 @@ router = APIRouter(prefix="/runs")
 _T = TypeVar("_T")
 Limit = Annotated[int | None, Query(ge=1, le=MAX_PAGE)]
 _IDEMPOTENCY_KEY_HEADER = Header(default=None, alias="Idempotency-Key")
-_HTTP_413_CONTENT_TOO_LARGE = getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413)
 
 
 class CreateRunRequest(BaseModel):
@@ -117,13 +116,21 @@ async def _provenance_service(
     return RunReadService(session, tenant_context.organization_id)
 
 
-async def _read(call: Callable[[], Awaitable[_T]]) -> _T:
+async def _read(
+    call: Callable[[], Awaitable[_T]],
+    *,
+    headers: dict[str, str] | None = None,
+) -> _T:
     try:
         return await call()
     except RunNotFoundError as error:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Run not found") from error
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, "Run not found", headers=headers
+        ) from error
     except InvalidCursorError as error:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid cursor") from error
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, "Invalid cursor", headers=headers
+        ) from error
 
 
 @router.post(
@@ -304,14 +311,10 @@ async def run_provenance(
     no_store = {"Cache-Control": "no-store"}
     response.headers.update(no_store)
     try:
-        return await service.provenance(run_id)
-    except RunNotFoundError as error:
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND, "Run not found", headers=no_store
-        ) from error
+        return await _read(lambda: service.provenance(run_id), headers=no_store)
     except ProvenanceTooLargeError as error:
         raise HTTPException(
-            _HTTP_413_CONTENT_TOO_LARGE,
+            413,
             detail={
                 "code": "PROVENANCE_TOO_LARGE",
                 "message": str(error),

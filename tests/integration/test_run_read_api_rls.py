@@ -959,7 +959,7 @@ async def test_provenance_direct_service_in_caller_read_committed_tx_does_not_mi
                 RunLifecycleRepository, "get_run", _probe_and_concurrently_commit
             )
 
-            from src.api.services.run_read_service import (
+            from src.core.claims._provenance_loader import (
                 ProvenanceSnapshotIsolationError,
             )
 
@@ -1141,10 +1141,10 @@ async def test_provenance_direct_service_pg_same_connection_rls_uncommitted_writ
     from sqlalchemy import select, update
 
     from src.api.services.run_read_service import (
-        ProvenanceSnapshotIsolationError,
         RunNotFoundError,
         RunReadService,
     )
+    from src.core.claims._provenance_loader import ProvenanceSnapshotIsolationError
     from src.middleware.tenant_context import set_postgres_tenant_context
     from src.models.db.run_lifecycle import AgentRun, AgentRunTask
     from src.models.db.session import tenant_session
@@ -1450,10 +1450,10 @@ async def test_provenance_unscoped_tenant_session_stays_deny_all_and_direct_load
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from src.api.services.run_read_service import (
-        ProvenanceSnapshotIsolationError,
         RunNotFoundError,
         RunReadService,
     )
+    from src.core.claims._provenance_loader import ProvenanceSnapshotIsolationError
     from src.core.claims.run_provenance import load_run_provenance_records
     from src.middleware.tenant_context import set_postgres_tenant_context
     from src.models.db.run_lifecycle import AgentRun

@@ -19,7 +19,6 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.claims.run_provenance import (
-    ProvenanceSnapshotIsolationError,
     build_run_provenance,
     load_run_provenance_records,
 )
@@ -655,7 +654,6 @@ __all__ = [
     "EventPage",
     "EventView",
     "InvalidCursorError",
-    "ProvenanceSnapshotIsolationError",
     "RunEventView",
     "RunNotFoundError",
     "RunPage",
