@@ -336,9 +336,7 @@ class AgentExecutionService:
                 _upstream_rendered_bytes(upstream) if upstream else 0
             ) + _handoff_payload_bytes
             if upstream_bytes > UPSTREAM_PAYLOAD_LIMIT_BYTES:
-                detail = (
-                    f"upstream data exceeds {UPSTREAM_PAYLOAD_LIMIT_BYTES} bytes"
-                )
+                detail = f"upstream data exceeds {UPSTREAM_PAYLOAD_LIMIT_BYTES} bytes"
                 response = AgentExecutionResponse(
                     execution_id=execution_id,
                     agent_type=agent_type,

@@ -1526,7 +1526,9 @@ async def test_8a_synthesis_merges_caller_findings_with_upstream_results(
         )
     )
     assert resp_big.status == "partial"
-    assert resp_big.intermediate_results[1].get("reason") == "UPSTREAM_PAYLOAD_TOO_LARGE"
+    assert (
+        resp_big.intermediate_results[1].get("reason") == "UPSTREAM_PAYLOAD_TOO_LARGE"
+    )
     assert len(prompts_seen) == 1
 
 
