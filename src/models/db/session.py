@@ -24,7 +24,6 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool, NullPool
 from structlog import get_logger
 
 from src.core.config import settings
-from src.repositories.tenant_scope import normalize_organization_id
 
 logger = get_logger(__name__)
 
@@ -294,6 +293,9 @@ async def begin_repeatable_read_tenant_transaction(
     transaction (such as one opened by ``get_tenant_context``), it is rolled
     back first so the isolation level takes effect before the snapshot begins.
     """
+    # src.repositories imports this module, so a top-level import is a cycle.
+    from src.repositories.tenant_scope import normalize_organization_id
+
     org_id = normalize_organization_id(organization_id)
     bind = session.get_bind()
     if bind is None or bind.dialect.name != "postgresql":
