@@ -19,7 +19,7 @@ MIGRATIONS_DIR = REPO_ROOT / "alembic" / "versions"
 CLEANUP_REVISION = "f8c9d0e1a2b3"
 PARENT_REVISION = "c4a8d1e2f307"
 DROP_REVISION = "e2b4d6f8a1c3"
-DROP_PARENT_REVISION = "a1f4c8e2d9b7"
+DROP_PARENT_REVISION = "b2c3d4e5f6a7"
 
 REMOVED_TABLES = {
     "api_keys",
@@ -104,9 +104,17 @@ def test_alembic_history_has_single_head() -> None:
     script = ScriptDirectory.from_config(Config(str(REPO_ROOT / "alembic.ini")))
     heads = script.get_heads()
     assert len(heads) == 1
-    assert DROP_REVISION in [
-        rev.revision for rev in script.walk_revisions("base", heads[0])
-    ]
+    chain = [rev.revision for rev in script.walk_revisions("base", heads[0])]
+    assert DROP_REVISION in chain
+    assert DROP_PARENT_REVISION in chain
+    assert chain.index(DROP_REVISION) + 1 == chain.index(DROP_PARENT_REVISION)
+
+
+def test_oauth_drop_migration_chains_directly_after_parent() -> None:
+    script = ScriptDirectory.from_config(Config(str(REPO_ROOT / "alembic.ini")))
+    drop_rev = script.get_revision(DROP_REVISION)
+    assert drop_rev is not None
+    assert drop_rev.down_revision == DROP_PARENT_REVISION
 
 
 def test_oauth_drop_migration_offline_upgrade_drops_only_oauth_accounts_and_enum() -> (
