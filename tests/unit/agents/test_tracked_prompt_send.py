@@ -51,6 +51,7 @@ from src.agents.models import AgentTask
 from src.agents.tools.mediation import (
     RUN_ID_CONTEXT_KEY,
     InMemoryToolAuditStore,
+    ToolCallIdentity,
     build_tool_boundary,
 )
 from src.ai_brain.integration import masr_supervisor_bridge as bridge_module
@@ -62,7 +63,7 @@ from src.api.services.execution_authority_resolver import (
 )
 from src.core.acquisition.fetch_tool import FetchedSource, SourceFetchInput
 from src.core.acquisition.tabular import parse_csv_tabular
-from src.core.capabilities import PINNED_VERSIONS_CONTEXT_KEY
+from src.core.capabilities import PINNED_VERSIONS_CONTEXT_KEY, PlanCapabilityIssuer
 from src.core.config import settings
 from src.core.contracts import (
     ExecutionBudget,
@@ -899,6 +900,165 @@ class TestPinsRequiredOnRun:
         assert result.output.get("error_type") == "PromptBindingRefusedError"
         assert sent == []
         gemini.generate_content.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_durable_bound_mcp_identity_with_empty_context_and_no_pins_is_refused(
+        self,
+    ) -> None:
+        now = datetime.now(UTC)
+        run_id = "run-durable-bound"
+        task_id = "task-durable-bound"
+        outbound_hosts = tuple(
+            sorted(
+                set(MCP_TOOL_OUTBOUND_HOSTS[TOOL_ACADEMIC_SEARCH])
+                | set(MCP_TOOL_OUTBOUND_HOSTS[TOOL_FORMAT_CITATIONS])
+            )
+        )
+        authority = type(
+            "_Authority",
+            (),
+            {
+                "workers": (
+                    WorkerAssignment(
+                        worker_id="lit-worker",
+                        worker_type="literature_review",
+                        objective="Review literature",
+                        output_schema={},
+                        permission_scopes=("research:read",),
+                        tool_allowlist=(
+                            TOOL_ACADEMIC_SEARCH,
+                            TOOL_BUILD_KNOWLEDGE_GRAPH,
+                            TOOL_FORMAT_CITATIONS,
+                        ),
+                        allowed_outbound_hosts=outbound_hosts,
+                    ),
+                ),
+                "budget": ExecutionBudget(
+                    max_cost_usd=1.0,
+                    max_total_tokens=100_000,
+                    max_tool_invocations=10,
+                    max_parallel_tasks=1,
+                    max_attempts_per_task=1,
+                    task_timeout_seconds=60,
+                ),
+                "deadline": now + timedelta(minutes=10),
+            },
+        )()
+        grants = PlanCapabilityIssuer.issue(
+            authority, run_id=run_id, task_id=task_id, issued_at=now
+        )
+        bound_identity = ToolCallIdentity(
+            run_id=run_id,
+            task_id=task_id,
+            attempt_id="attempt-durable-bound",
+            organization_id="org-durable-bound",
+        )
+        gemini, sent = _stub_gemini(LITERATURE_ANALYSIS_JSON)
+        mcp = MCPIntegration(
+            mcp_client=_stub_mcp_client(),
+            enable_fallback=False,
+            identity=bound_identity,
+            grants=grants,
+            source_fetcher=_stub_source_fetcher,
+            pinned_versions=None,
+        )
+        agent = LiteratureReviewAgent(
+            gemini_service=gemini,
+            config={"mcp_integration": mcp},
+        )
+        task = AgentTask(
+            id=task_id,
+            agent_type="literature_review",
+            input_data={"query": "inflation"},
+            context={},
+        )
+
+        result = await agent.execute(task)
+
+        assert result.status == "failed"
+        assert result.output.get("error_type") == "PromptBindingRefusedError"
+        assert sent == []
+        gemini.generate_content.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_durable_bound_mcp_identity_with_admitted_pins_on_integration_succeeds(
+        self,
+    ) -> None:
+        now = datetime.now(UTC)
+        run_id = "run-durable-pinned"
+        task_id = "task-durable-pinned"
+        outbound_hosts = tuple(
+            sorted(
+                set(MCP_TOOL_OUTBOUND_HOSTS[TOOL_ACADEMIC_SEARCH])
+                | set(MCP_TOOL_OUTBOUND_HOSTS[TOOL_FORMAT_CITATIONS])
+            )
+        )
+        authority = type(
+            "_Authority",
+            (),
+            {
+                "workers": (
+                    WorkerAssignment(
+                        worker_id="lit-worker",
+                        worker_type="literature_review",
+                        objective="Review literature",
+                        output_schema={},
+                        permission_scopes=("research:read",),
+                        tool_allowlist=(
+                            TOOL_ACADEMIC_SEARCH,
+                            TOOL_BUILD_KNOWLEDGE_GRAPH,
+                            TOOL_FORMAT_CITATIONS,
+                        ),
+                        allowed_outbound_hosts=outbound_hosts,
+                    ),
+                ),
+                "budget": ExecutionBudget(
+                    max_cost_usd=1.0,
+                    max_total_tokens=100_000,
+                    max_tool_invocations=10,
+                    max_parallel_tasks=1,
+                    max_attempts_per_task=1,
+                    task_timeout_seconds=60,
+                ),
+                "deadline": now + timedelta(minutes=10),
+            },
+        )()
+        grants = PlanCapabilityIssuer.issue(
+            authority, run_id=run_id, task_id=task_id, issued_at=now
+        )
+        bound_identity = ToolCallIdentity(
+            run_id=run_id,
+            task_id=task_id,
+            attempt_id="attempt-durable-pinned",
+            organization_id="org-durable-pinned",
+        )
+        lit_pin = agent_prompts.get_agent_prompt_pin("literature_review")
+        assert lit_pin is not None
+        admitted_pins = _pins(lit_pin)
+        gemini, sent = _stub_gemini(LITERATURE_ANALYSIS_JSON)
+        mcp = MCPIntegration(
+            mcp_client=_stub_mcp_client(),
+            enable_fallback=False,
+            identity=bound_identity,
+            grants=grants,
+            source_fetcher=_stub_source_fetcher,
+            pinned_versions=admitted_pins,
+        )
+        agent = LiteratureReviewAgent(
+            gemini_service=gemini,
+            config={"mcp_integration": mcp},
+        )
+        task = AgentTask(
+            id=task_id,
+            agent_type="literature_review",
+            input_data={"query": "inflation"},
+            context={},
+        )
+
+        result = await agent.execute(task)
+
+        assert result.status == "success"
+        assert len(sent) == 1
 
     @pytest.mark.asyncio
     async def test_task_without_run_id_uses_registry_and_sends(self) -> None:

@@ -243,6 +243,12 @@ class MCPIntegration:
 
         return self._identity
 
+    @property
+    def pinned_versions(self) -> PinnedVersions | None:
+        """Admitted component pins configured on this integration, if any."""
+
+        return self._pinned_versions
+
     async def initialize(self) -> None:
         """Construct and health-check the client, if that has not happened.
 

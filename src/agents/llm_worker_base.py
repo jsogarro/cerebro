@@ -644,6 +644,15 @@ class LLMWorkerAgentBase(BaseAgent):
             return self._tool_registry.boundary.secret_provider
         return NullSecretProvider()
 
+    def _resolved_integration_identity(
+        self, task: AgentTask
+    ) -> ToolCallIdentity | None:
+        mcp = getattr(self, "mcp_integration", None)
+        bound = getattr(mcp, "identity", None)
+        if not isinstance(bound, ToolCallIdentity) or not bound.bound:
+            return None
+        return ToolCallIdentity.from_agent_task(task, bound=bound)
+
     async def _generate_tracked_with_routing(
         self, task: AgentTask, *prompt_args: Any
     ) -> tuple[str | None, float, RenderedPrompt | None]:
@@ -660,9 +669,22 @@ class LLMWorkerAgentBase(BaseAgent):
         context = task.context or {}
         run_id = context.get(RUN_ID_CONTEXT_KEY)
         has_run_id = isinstance(run_id, str) and bool(run_id.strip())
+        resolved_identity = self._resolved_integration_identity(task)
+        bound_durable = resolved_identity is not None and resolved_identity.durable
+        requires_pins = has_run_id or bound_durable
         pinned = context.get(PINNED_VERSIONS_CONTEXT_KEY)
+        if (
+            PINNED_VERSIONS_CONTEXT_KEY not in context
+            and not has_run_id
+            and bound_durable
+        ):
+            mcp_pins = getattr(
+                getattr(self, "mcp_integration", None), "pinned_versions", None
+            )
+            if isinstance(mcp_pins, PinnedVersions):
+                pinned = mcp_pins
 
-        if has_run_id:
+        if requires_pins:
             if not isinstance(pinned, PinnedVersions):
                 raise PromptBindingRefusedError(
                     f"prompt identity verification refused for {rendered.binding.prompt_id!r}: "
