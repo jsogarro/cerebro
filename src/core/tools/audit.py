@@ -218,6 +218,27 @@ class PendingToolAuditStore(Protocol):
 
 
 @runtime_checkable
+class AtomicInvocationLookupStore(Protocol):
+    """Optional read-only atomic lookup across pending and replayable terminal states.
+
+    Used when the boundary must check whether an idempotency key already has a
+    pending or replayable terminal row without racing a pending-to-terminal
+    transition across two transactions and without mutating leases.
+    """
+
+    async def find_non_denied_invocation(
+        self,
+        *,
+        run_id: str,
+        attempt_id: str,
+        organization_id: str | None,
+        idempotency_key: str,
+    ) -> ToolInvocation | None:
+        """Atomically return a pending or replayable terminal invocation without lease mutation."""
+        ...
+
+
+@runtime_checkable
 class LeaseAwareToolAuditStore(PendingToolAuditStore, Protocol):
     """Optional durable recovery and renewal operations for leased tool work.
 
@@ -297,6 +318,7 @@ __all__ = [
     "EVENT_REQUESTED",
     "EVENT_TYPE_VERSION",
     "TOOL_INVOCATION_AGGREGATE",
+    "AtomicInvocationLookupStore",
     "LeaseAwareToolAuditStore",
     "NullEventPublisher",
     "PendingToolAuditStore",

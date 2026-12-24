@@ -47,6 +47,24 @@ def _pending_invocation(
     invocation_id: str = "persisted-request",
     status: ToolInvocationStatus = ToolInvocationStatus.REQUESTED,
 ) -> ToolInvocation:
+    from src.core.contracts.redaction import boundary_digest
+    from src.core.tools.boundary import _build_replay_scope_tag
+
+    payload = {"query": "hello"}
+    scope_tag = _build_replay_scope_tag(
+        {
+            "attempt_id": ATTEMPT_ID,
+            "capability_scope": SCOPE,
+            "organization_id": ORG_ID,
+            "run_id": RUN_ID,
+            "task_id": TASK_ID,
+            "tool_name": TOOL_NAME,
+            "tool_version": TOOL_VERSION,
+            "worker_scope": None,
+        },
+        input_sha256=boundary_digest(payload),
+        raw_input_digest=None,
+    )
     return ToolInvocation(
         tool_invocation_id=invocation_id,
         run_id=RUN_ID,
@@ -57,10 +75,11 @@ def _pending_invocation(
         status=status,
         capability_scope=SCOPE,
         idempotency_key="same-request",
-        input={"query": "hello"},
+        input=payload,
         input_trust=TrustClassification.USER_SUPPLIED,
         producer_kind=ProducerKind.SYSTEM,
         requested_at=NOW,
+        replay_scope_tag=scope_tag,
     )
 
 

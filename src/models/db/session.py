@@ -4,6 +4,8 @@ Database session management.
 Provides utilities for managing database connections and sessions.
 """
 
+import asyncio
+import inspect
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -12,6 +14,7 @@ from typing import Any
 from fastapi import Depends
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
@@ -241,6 +244,91 @@ def scope_to_organization(
     event.listen(session.sync_session, "after_begin", _scope_to(str(organization_id)))
 
 
+def _as_coroutine(awaitable: Any) -> Any:
+    if inspect.iscoroutine(awaitable):
+        return awaitable
+
+    async def _await_target() -> Any:
+        return await awaitable
+
+    return _await_target()
+
+
+async def await_uninterruptible(awaitable: Any) -> Any:
+    """Shield and join an in-flight async driver call across cancellation.
+
+    Running cleanup or caller-owned driver calls in a child task and joining it
+    before propagating ``CancelledError`` ensures rollback and isolation
+    restoration complete cleanly without leaving the connection undefined.
+    """
+    task: asyncio.Task[Any] = asyncio.create_task(_as_coroutine(awaitable))
+    cancelled: asyncio.CancelledError | None = None
+    while True:
+        try:
+            result = await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            if task.done():
+                if not task.cancelled():
+                    task.exception()
+                raise
+            cancelled = exc
+        except BaseException:
+            if cancelled is not None:
+                raise cancelled from None
+            raise
+        else:
+            if cancelled is not None:
+                raise cancelled
+            return result
+
+
+async def begin_repeatable_read_tenant_transaction(
+    session: AsyncSession,
+    organization_id: str | uuid.UUID,
+) -> bool:
+    """Open a PostgreSQL REPEATABLE READ transaction with RLS tenant context set.
+
+    Returns ``True`` when a PostgreSQL snapshot transaction was opened and
+    ``False`` on non-PostgreSQL dialects. If ``session`` already holds an empty
+    transaction (such as one opened by ``get_tenant_context``), it is rolled
+    back first so the isolation level takes effect before the snapshot begins.
+    """
+    # src.repositories imports this module, so a top-level import is a cycle.
+    from src.repositories.tenant_scope import normalize_organization_id
+
+    org_id = normalize_organization_id(organization_id)
+    bind = session.get_bind()
+    if bind is None or bind.dialect.name != "postgresql":
+        return False
+    if isinstance(getattr(session, "bind", None), AsyncConnection):
+        raise TypeError(
+            "begin_repeatable_read_tenant_transaction requires an engine-bound "
+            "AsyncSession, not an AsyncConnection-bound session"
+        )
+    if (
+        getattr(session, "new", None)
+        or getattr(session, "dirty", None)
+        or getattr(session, "deleted", None)
+    ):
+        raise RuntimeError(
+            "Cannot reset a session with pending ORM state into a "
+            "REPEATABLE READ tenant transaction"
+        )
+    if session.in_transaction():
+        await session.rollback()
+    await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    try:
+        await session.execute(
+            text("SELECT set_config('app.current_org_id', :organization_id, true)"),
+            {"organization_id": str(org_id)},
+        )
+    except BaseException:
+        if session.in_transaction():
+            await await_uninterruptible(session.rollback())
+        raise
+    return True
+
+
 def _scope_to(organization_id: str) -> Callable[[Any, Any, Any], None]:
     def apply(_session: Any, _transaction: Any, connection: Any) -> None:
         if connection.dialect.name == "postgresql":
@@ -280,6 +368,8 @@ SessionDep = Depends(get_session, scope="function")
 
 __all__ = [
     "SessionDep",
+    "await_uninterruptible",
+    "begin_repeatable_read_tenant_transaction",
     "close_db",
     "get_maintenance_session_factory",
     "get_session",

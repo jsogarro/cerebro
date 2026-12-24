@@ -45,12 +45,12 @@ from sqlalchemy import event as sa_event
 from structlog import get_logger
 
 from src.core.contracts.redaction import (
-    MIN_REDACTABLE_SECRET_LENGTH,
     REDACTION_MARKER,
     is_credential_key,
     redact,
 )
 from src.core.pii_redactor import redact_pii
+from src.core.secret_settings import configured_secret_values
 
 logger = get_logger(__name__)
 
@@ -110,16 +110,6 @@ _URL_ATTRIBUTE_KEYS: Final[frozenset[str]] = frozenset(
     {"url.full", "http.url", "http.target"}
 )
 
-_SECRET_SETTINGS_FIELDS: Final[tuple[str, ...]] = (
-    "SECRET_KEY",
-    "GEMINI_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "OPENROUTER_API_KEY",
-    "LANGFUSE_SECRET_KEY",
-    "DOCUMENT_ENCRYPTION_KEY",
-    "OPENALEX_API_KEY",
-)
-
 # Private module-level owner state, guarded by _otel_lock.
 _otel_lock = threading.Lock()
 _tracer_provider: TracerProvider | None = None
@@ -162,18 +152,7 @@ def _default_secret_values() -> frozenset[str]:
     settings = _read_settings()
     if settings is None:
         return frozenset()
-    values: set[str] = set()
-    for field_name in _SECRET_SETTINGS_FIELDS:
-        raw = getattr(settings, field_name, None)
-        if not isinstance(raw, str):
-            continue
-        # Comma-separated key lists (e.g. rotated DOCUMENT_ENCRYPTION_KEY) are
-        # split so each individual key is scrubbed.
-        for candidate in raw.split(","):
-            stripped = candidate.strip()
-            if len(stripped) >= MIN_REDACTABLE_SECRET_LENGTH:
-                values.add(stripped)
-    return frozenset(values)
+    return configured_secret_values(settings)
 
 
 def _is_blocked_attribute_key(key: str) -> bool:
