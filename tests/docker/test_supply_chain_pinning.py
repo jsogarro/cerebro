@@ -152,6 +152,7 @@ class TestDockerignorePresent:
             ".git/",
             ".venv/",
             ".env",
+            "gha-creds-*.json",
             ".coverage",
             "htmlcov/",
             ".pytest_cache/",

@@ -14,6 +14,7 @@ resources:
   - external-secrets.yaml
   - pvc-source-snapshots.yaml
   - pvc-qdrant.yaml
+  - job-migrate.yaml
   - deployment-api.yaml
   - deployment-languagetool.yaml
   - statefulset-qdrant.yaml
