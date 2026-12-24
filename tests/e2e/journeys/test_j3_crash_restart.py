@@ -74,7 +74,7 @@ async def test_interrupted_run_restarts_as_a_linked_new_run(client, db, new_acco
     base_payload = {
         "workflow_id": "research.single-worker",
         "objective": "Summarize recent literature on sleep and memory",
-        "dry_run": True,
+        "dry_run": False,
     }
 
     # Restarting an interrupted run creates a linked new run.

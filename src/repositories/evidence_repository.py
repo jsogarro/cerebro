@@ -1,10 +1,12 @@
 """Repository for the append-only ``agent_evidence`` table.
 
 Follows the Wave 3 pattern used for ``agent_run_events``: ``record_evidence``
-is the only write path, nothing here ever updates or deletes a row (the
-append-only trigger installed by this wave's migration enforces that at the
-database level too), and every write copies its tenant boundary from the
-run it belongs to rather than re-deriving it.
+is the only insert path, rows are never deleted, and every write copies its
+tenant boundary from the run it belongs to rather than re-deriving it. The one
+permitted update is ``clear_upload_locator_annotations``, which reduces an
+``uploaded_document`` row's ``locator`` to its stored canonical span with no
+other column changed (enforced at the database level by
+``reject_agent_evidence_mutation()``).
 
 **The digest cross-check.** 4A's contract freeze named this as its own
 non-guarantee: ``Evidence.content_sha256`` is not cross-checked against its
@@ -27,11 +29,15 @@ project the already-validated value onto queryable columns.
 """
 
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import String, and_, cast, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from structlog import get_logger
 
+from src.core.acquisition.snapshots import UPLOADED_DOCUMENT_URI_PREFIX
+from src.core.acquisition.sources import SourceType
 from src.core.contracts import Evidence
 from src.core.contracts.locators import parse_locator
 from src.models.db.artifact import AgentArtifact
@@ -42,6 +48,8 @@ from src.repositories.tenant_scope import (
     normalize_organization_id,
     scope_to_organization,
 )
+
+logger = get_logger()
 
 OrganizationId = uuid.UUID | str | None
 
@@ -199,6 +207,41 @@ class EvidenceRepository:
         )
         result = await self.session.execute(query)
         return list(result.scalars().all())
+
+    async def clear_upload_locator_annotations(
+        self,
+        organization_id: OrganizationId,
+        document_ids: Sequence[uuid.UUID],
+    ) -> int:
+        """Reduce upload-evidence locators to their canonical numeric span."""
+        normalized_organization_id = normalize_organization_id(organization_id)
+        unique_doc_ids = list(dict.fromkeys(document_ids))
+        if not unique_doc_ids:
+            return 0
+
+        uris = [f"{UPLOADED_DOCUMENT_URI_PREFIX}{doc_id}" for doc_id in unique_doc_ids]
+        canonical_locator = (
+            AgentEvidence.locator_scheme
+            + literal(":")
+            + cast(AgentEvidence.locator_start, String)
+            + literal("-")
+            + cast(AgentEvidence.locator_end, String)
+        )
+        stmt = (
+            update(AgentEvidence)
+            .where(
+                AgentEvidence.organization_id == normalized_organization_id,
+                AgentEvidence.source_type == SourceType.UPLOADED_DOCUMENT.value,
+                AgentEvidence.source_uri.in_(uris),
+                AgentEvidence.locator != canonical_locator,
+            )
+            .values(locator=canonical_locator)
+            .execution_options(synchronize_session="fetch")
+        )
+        result = await self.session.execute(stmt)
+        cleared = int(result.rowcount or 0)  # type: ignore[attr-defined]
+        logger.info("upload_locator_annotations_cleared", count=cleared)
+        return cleared
 
     async def _get_artifact_row(
         self, artifact_id: str, *, organization_id: uuid.UUID, run_id: str

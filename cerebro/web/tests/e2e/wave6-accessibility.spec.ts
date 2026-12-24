@@ -141,29 +141,19 @@ test.describe('Wave 6 responsive and accessibility hardening', () => {
     await page.keyboard.press('Enter');
     await expect(page.getByRole('main')).toBeFocused();
 
-    const timeBudget = page.getByLabel('Time limit');
     const costBudget = page.getByLabel('Cost limit');
-    await timeBudget.fill('0');
     await costBudget.fill('-1');
-    await expect(timeBudget).toHaveAttribute('aria-invalid', 'true');
-    await expect(timeBudget).toHaveAttribute(
-      'aria-describedby',
-      'time-budget-unit time-budget-error',
-    );
     await expect(costBudget).toHaveAttribute('aria-invalid', 'true');
     await expect(costBudget).toHaveAttribute(
       'aria-describedby',
       'cost-budget-unit cost-budget-error',
     );
-    await expect(page.getByText('Enter a positive whole number of seconds.')).toBeVisible();
     await expect(page.getByText('Enter a non-negative cost limit.')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Resolve blocked checks' })).toBeDisabled();
 
-    await timeBudget.fill('600');
-    await costBudget.fill('0');
-    await expect(timeBudget).toHaveAttribute('aria-invalid', 'false');
+    await costBudget.fill('1');
     await expect(costBudget).toHaveAttribute('aria-invalid', 'false');
-    await expect(page.getByRole('button', { name: 'Start controlled run' })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Start live run' })).toBeEnabled();
   });
 
   test('uses isolated live regions and announces only a real run lifecycle change', async ({

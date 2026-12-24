@@ -1,7 +1,7 @@
 """Add cross-run paper identity tables: works, work_identifiers, work_snapshots.
 
 Revision ID: c7e1a3b9d4f2
-Revises: b2c3d4e5f6a7
+Revises: c7e4f1a2b9d0
 Create Date: 2026-12-24
 
 Creates ``works``, ``work_identifiers``, and ``work_snapshots`` with
@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "c7e1a3b9d4f2"
-down_revision: str | Sequence[str] | None = "b2c3d4e5f6a7"
+down_revision: str | Sequence[str] | None = "c7e4f1a2b9d0"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

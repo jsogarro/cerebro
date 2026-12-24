@@ -1,4 +1,4 @@
-"""J1: sign in, find a workflow, start a dry run, inspect it, produce a report.
+"""J1: sign in, find a workflow, start a live run against fixture providers, inspect it, produce a report.
 
 Steps that main cannot serve yet are strict defect records, one per step, each
 failing on the assertion that checks the missing feature.
@@ -95,16 +95,16 @@ async def test_workflow_catalogue_is_served(client, new_account):
     workflow = next(
         w for w in body["workflows"] if w["workflow_id"] == "research.single-worker"
     )
-    assert workflow["supports_dry_run"] is True
+    assert workflow["supports_dry_run"] is False
 
 
-async def test_dry_run_can_be_started(client, db, new_account):
+async def test_live_run_can_be_started(client, db, new_account):
     alice = await new_account("alice")
-    idem_key = f"j1-dry-run-{uuid.uuid4().hex[:12]}"
+    idem_key = f"j1-live-run-{uuid.uuid4().hex[:12]}"
     payload = {
         "workflow_id": "research.single-worker",
         "objective": "Summarize recent literature on sleep and memory",
-        "dry_run": True,
+        "dry_run": False,
     }
     headers = {**alice.headers, "Idempotency-Key": idem_key}
 
@@ -113,7 +113,7 @@ async def test_dry_run_can_be_started(client, db, new_account):
     body = response.json()
     run_id = body["run_id"]
     assert body["workflow_id"] == "research.single-worker"
-    assert body["dry_run"] is True
+    assert body["dry_run"] is False
     assert body["replayed"] is False
     assert body["correlation_id"]
 
@@ -132,7 +132,7 @@ async def test_dry_run_can_be_started(client, db, new_account):
         run_id,
     )
     config = json.loads(snap_config) if isinstance(snap_config, str) else snap_config
-    assert config["launch"]["dry_run"] is True
+    assert config["launch"]["dry_run"] is False
 
     replay = await client.post("/api/v1/runs", headers=headers, json=payload)
     assert replay.status_code == 201, replay.text
