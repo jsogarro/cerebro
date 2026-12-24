@@ -5,12 +5,14 @@ the consent text a caller must agree to, the budget reservation, and the plain
 text report rendered on each read.
 """
 
+import asyncio
 import hashlib
 import re
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from decimal import Decimal
+from typing import Any, TypeGuard
 
 from langchain_google_genai import ChatGoogleGenerativeAI
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +20,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.agents.critique import panel
 from src.agents.critique.model import (
     GeminiReviewModel,
+    ModelGovernor,
+    ModelReply,
+    ModelSend,
     ReviewModel,
     TracingEnabledRefusal,
 )
@@ -31,6 +36,7 @@ from src.agents.critique.panel import (
     template_sha256,
 )
 from src.agents.critique.roles import ROLES
+from src.agents.supervisors.verification_loop import MAX_VERIFICATION_REVISION_ROUNDS
 from src.core.config import settings
 from src.core.memory_encryption import document_cipher
 from src.core.untrusted_text import sanitize_model_field
@@ -39,6 +45,10 @@ from src.models.db.session import tenant_session
 from src.repositories.critique_repository import (
     CritiqueRepository,
     CritiqueView,
+)
+from src.repositories.document_job_journal import (
+    DocumentJobJournalOwner,
+    DocumentJobKind,
 )
 from src.repositories.similarity_repository import (
     MAX_REPORT_MATCHES,
@@ -49,11 +59,43 @@ from src.repositories.uploaded_document_repository import UploadedDocumentReposi
 from src.services.document_fence import FencedReviewModel
 from src.services.document_jobs import JobLimits, Outcome, SessionFactory
 from src.services.gemini_limiter import RateLimiter
+from src.services.model_invocation import (
+    CallJournal,
+    CallPrice,
+    ModelInvocationContext,
+    invoke_model,
+    price_digest,
+)
+from src.services.revision.core import GENERATION_ATTEMPTS, REVISION_MAX_FINDINGS
 
 # The API enforces this at admission; the panel refuses anything longer as well.
 CRITIQUE_MAX_CHARS = panel.CRITIQUE_MAX_CHARS
 CRITIQUE_MODEL_ID = "gemini-2.5-flash"
 CRITIQUE_TEMPERATURE = 0.2
+
+
+@dataclass(frozen=True)
+class ModelPricing:
+    """Published per-token rates (USD) and maximum output token allowance."""
+
+    input_usd_per_token: Decimal
+    output_usd_per_token: Decimal
+    max_output_tokens: int
+
+
+# Standard paid-tier Gemini API rates and output limit for gemini-2.5-flash.
+# Input: $0.30 / 1M tokens; Output (including thinking): $2.50 / 1M tokens;
+# Max output tokens: 65,536.
+# Source: https://ai.google.dev/gemini-api/docs/pricing and
+# https://ai.google.dev/gemini-api/docs/models (checked 2026-12-24).
+DOCUMENT_MODEL_PRICING: dict[str, ModelPricing] = {
+    CRITIQUE_MODEL_ID: ModelPricing(
+        input_usd_per_token=Decimal("0.30") / Decimal(1_000_000),
+        output_usd_per_token=Decimal("2.50") / Decimal(1_000_000),
+        max_output_tokens=65_536,
+    ),
+}
+
 CRITIQUE_PER_WORKER_CONCURRENCY = 1
 CRITIQUE_PER_USER_DAILY = 5
 CRITIQUE_PER_ORG_CONCURRENT = 2
@@ -67,6 +109,13 @@ MAX_REUSE_ENTRIES = 30
 MAX_REUSE_QUOTE_CHARS = 600
 MAX_REUSE_TITLE_CHARS = 200
 CALLS_PER_RUN_MAX = 2 * len(ROLES)
+REVISION_CALLS_PER_RUN_MAX = (
+    REVISION_MAX_FINDINGS * MAX_VERIFICATION_REVISION_ROUNDS * (GENERATION_ATTEMPTS + 1)
+)
+_JOB_CALL_BOUNDS: dict[DocumentJobKind, int] = {
+    "critique": CALLS_PER_RUN_MAX,
+    "revision": REVISION_CALLS_PER_RUN_MAX,
+}
 PROVIDER = "google-gemini"
 PROVIDER_HOSTS = ["generativelanguage.googleapis.com"]
 
@@ -186,6 +235,148 @@ def build_reuse_context(text: str, check: CheckView) -> list[ReuseEntry]:
             )
         )
     return entries
+
+
+@dataclass(frozen=True)
+class AdaptedReviewResponse:
+    """Adapter from ``ModelReply`` to the attributes ``normalize_response`` reads."""
+
+    success: bool
+    content: str
+    finish_reason: str | None
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    total_tokens: int | None
+    usage_estimated: bool
+    cost_estimate: Decimal | None
+    provider: str
+    model_name: str
+    request_id: str | None = None
+    error_message: str | None = None
+
+
+def _is_token_count(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def adapt_review_reply(
+    reply: ModelReply, *, model_id: str, pricing: ModelPricing
+) -> AdaptedReviewResponse:
+    """Translate ``ModelReply`` for ``normalize_response``; missing counts settle unknown."""
+    input_tokens = reply.input_tokens
+    output_tokens = reply.output_tokens
+    if _is_token_count(input_tokens) and _is_token_count(output_tokens):
+        prompt_tokens: int | None = input_tokens
+        completion_tokens: int | None = output_tokens
+        total_tokens: int | None = input_tokens + output_tokens
+        cost_estimate: Decimal | None = (
+            Decimal(input_tokens) * pricing.input_usd_per_token
+            + Decimal(output_tokens) * pricing.output_usd_per_token
+        )
+        usage_estimated = False
+    else:
+        prompt_tokens = None
+        completion_tokens = None
+        total_tokens = None
+        cost_estimate = None
+        usage_estimated = True
+    return AdaptedReviewResponse(
+        success=True,
+        content=reply.text,
+        finish_reason=reply.finish_reason or None,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        usage_estimated=usage_estimated,
+        cost_estimate=cost_estimate,
+        provider=PROVIDER,
+        model_name=model_id,
+    )
+
+
+def document_job_ceilings(
+    job_kind: DocumentJobKind, reserved_units_count: int, model_id: str
+) -> tuple[int, Decimal]:
+    """Derive a document job's token and USD ceilings from ``reserved_units`` and call bound."""
+    pricing = DOCUMENT_MODEL_PRICING.get(model_id)
+    if pricing is None:
+        return 0, Decimal(0)
+    max_tokens = (
+        4 * reserved_units_count
+        + _JOB_CALL_BOUNDS[job_kind] * pricing.max_output_tokens
+    )
+    higher_rate = max(pricing.input_usd_per_token, pricing.output_usd_per_token)
+    return max_tokens, Decimal(max_tokens) * higher_rate
+
+
+def make_document_job_owner(
+    job_kind: DocumentJobKind,
+    job_id: uuid.UUID,
+    *,
+    reserved_units: int,
+    model_id: str = CRITIQUE_MODEL_ID,
+) -> DocumentJobJournalOwner:
+    """Build the ``DocumentJobJournalOwner`` with derived token and USD ceilings."""
+    max_tokens, max_cost_usd = document_job_ceilings(job_kind, reserved_units, model_id)
+    return DocumentJobJournalOwner(
+        job_kind,
+        job_id,
+        max_tokens=max_tokens,
+        max_cost_usd=max_cost_usd,
+    )
+
+
+def make_document_job_governor(
+    *,
+    journal: CallJournal,
+    model_id: str,
+    fence_check: Callable[[], Awaitable[bool]] | None = None,
+) -> ModelGovernor:
+    """Wrap one review model send with deletion-fence re-check and ``invoke_model``."""
+
+    async def govern(prompt: str, send: ModelSend) -> ModelReply:
+        if fence_check is not None and not await fence_check():
+            raise asyncio.CancelledError("document deletion fence invalidated")
+        ctx = ModelInvocationContext(journal=journal)
+        pricing = DOCUMENT_MODEL_PRICING.get(model_id)
+        if pricing is None:
+
+            async def _unpriced(_remaining: float | None) -> AdaptedReviewResponse:
+                raise RuntimeError("invoke_model must refuse an unpriced call")
+
+            await invoke_model(ctx, _unpriced, estimated_tokens=0, price=None)
+            raise RuntimeError("invoke_model must refuse an unpriced call")
+
+        input_bound = len(prompt.encode("utf-8"))
+        output_bound = pricing.max_output_tokens
+        estimated_tokens = input_bound + output_bound
+        reserved_cost = (
+            Decimal(input_bound) * pricing.input_usd_per_token
+            + Decimal(output_bound) * pricing.output_usd_per_token
+        )
+        price = CallPrice(
+            cost_usd=reserved_cost,
+            digest=price_digest(
+                PROVIDER,
+                model_id,
+                pricing.input_usd_per_token,
+                pricing.output_usd_per_token,
+                pricing.max_output_tokens,
+            ),
+        )
+        raw_reply: ModelReply | None = None
+
+        async def _call(_remaining: float | None) -> AdaptedReviewResponse:
+            nonlocal raw_reply
+            raw_reply = await send(prompt)
+            return adapt_review_reply(raw_reply, model_id=model_id, pricing=pricing)
+
+        await invoke_model(ctx, _call, estimated_tokens=estimated_tokens, price=price)
+        if raw_reply is None:
+            raise RuntimeError("governed call returned without invoking send")
+        return raw_reply
+
+    return govern
 
 
 def build_review_model() -> ReviewModel:
