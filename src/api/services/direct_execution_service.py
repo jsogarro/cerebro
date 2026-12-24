@@ -2616,9 +2616,7 @@ class DirectExecutionService:
         through :meth:`get_execution_status`
         (``src/api/routes/research.py``'s project status/results/cancel
         endpoints all iterate ``active_executions.values()``). Call once at
-        startup, before the app serves traffic — mirrors
-        ``PersistedExecutionAuthorityResolver.warm_from_snapshots`` for the
-        authority cache.
+        startup, before the app serves traffic.
 
         Scans every tenant (``organization_id=None``) because this runs
         before any authenticated request context exists. Only non-terminal
