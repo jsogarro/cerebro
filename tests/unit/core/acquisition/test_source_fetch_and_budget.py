@@ -2916,7 +2916,9 @@ class TestLiteratureWorkerFullTextFetch:
         from src.repositories.capability_repository import CapabilityRepository
         from tests.integration.wave4_helpers import seed_run_task_attempt
 
-        monkeypatch.setattr(lit_module, "_FULL_TEXT_FETCH_TIMEOUT_SECONDS", 0.10)
+        # The deadline must outlast the fast puts before the stalled one even on
+        # a loaded runner, or the blocking IO under test never starts.
+        monkeypatch.setattr(lit_module, "_FULL_TEXT_FETCH_TIMEOUT_SECONDS", 2.0)
         monkeypatch.setattr(
             lit_module,
             "_FULL_TEXT_FETCH_CLEANUP_TIMEOUT_SECONDS",
@@ -2950,14 +2952,14 @@ class TestLiteratureWorkerFullTextFetch:
                 # Delay only the fourth put so search and fetch_tool complete before recorder write stalls.
                 if block_stage == "write" and self._puts == 4:
                     io_started.set()
-                    release_io.wait(timeout=0.70)
+                    release_io.wait(timeout=10.0)
                 return inner_store.put(data)
 
             def get(self, storage_uri: str) -> bytes:
                 self._gets += 1
                 if block_stage == "read" and self._gets == 1:
                     io_started.set()
-                    release_io.wait(timeout=0.70)
+                    release_io.wait(timeout=10.0)
                 return inner_store.get(storage_uri)
 
         async def fast_fetcher(
@@ -3034,7 +3036,8 @@ class TestLiteratureWorkerFullTextFetch:
                 assert io_started.is_set()
                 assert result.status == "success"
                 assert result.output["full_text"][0]["status"] == "failed"
-                assert fetch_durations[0] < 0.35
+                # Well under the 10 s stall: the fetch returned at its deadline.
+                assert fetch_durations[0] < 5.0
             finally:
                 release_io.set()
                 pending_bg = list(

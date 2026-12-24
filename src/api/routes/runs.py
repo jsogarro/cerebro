@@ -27,7 +27,7 @@ from src.api.services.direct_execution_service import (
     DirectExecutionService,
     get_application_direct_execution_service,
 )
-from src.api.services.launch_errors import raise_launch_http_error
+from src.api.services.launch_errors import raise_launch_http_error, refuse_dry_run
 from src.api.services.run_read_service import (
     MAX_PAGE,
     ArtifactView,
@@ -154,6 +154,7 @@ async def create_run(
 ) -> RunLaunchResponse:
     """Admit and start a governed workflow run through ``WorkflowLaunchService``."""
     try:
+        refuse_dry_run(payload.dry_run)
         resolved_idem_key = (
             idempotency_key if isinstance(idempotency_key, str) else None
         )

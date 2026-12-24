@@ -606,7 +606,21 @@ async def test_expiry_before_and_after_purge_loop_and_gdpr_erasure(
     task = asyncio.create_task(
         run_purge_loop(factory, 10.0, app_session_factory=factory)
     )
-    await asyncio.sleep(0.1)
+
+    # Wait for the first sweep rather than a fixed slice: a loaded runner can
+    # take longer than any short sleep to finish it.
+    async def _swept() -> bool:
+        async with factory() as session:
+            status = await session.scalar(
+                select(AgentArtifact.status).where(
+                    AgentArtifact.artifact_id == exp_att["snapshot_artifact_id"]
+                )
+            )
+            return status == ArtifactStatus.INVALIDATED.value
+
+    async with asyncio.timeout(10):
+        while not await _swept():
+            await asyncio.sleep(0.05)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task

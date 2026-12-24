@@ -132,12 +132,10 @@ export interface CreateRunInput {
   workflowVersion?: string;
   objective: string;
   inputs: Readonly<Record<string, unknown>>;
-  mode?: 'fixture' | 'live';
-  dryRun?: boolean;
   budget?: {
-    maxCostUsd?: number;
+    maxCostUsd?: string | number;
     maxTotalTokens?: number;
-    maxCost?: number;
+    maxCost?: string | number;
   };
   providerPolicyId?: string;
   parentRunId?: string;
@@ -924,7 +922,7 @@ export async function fetchRun(runId: string): Promise<ResourceContract<Run>> {
   return adaptRun(data);
 }
 
-function generateIdempotencyKey(): string {
+export function generateIdempotencyKey(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
   }
@@ -933,10 +931,10 @@ function generateIdempotencyKey(): string {
 
 export async function createRun(input: CreateRunInput): Promise<ResourceContract<Run>> {
   const idempotencyKey = input.idempotencyKey?.trim() || generateIdempotencyKey();
-  const budget: { max_cost_usd?: number; max_total_tokens?: number } = {};
+  const budget: { max_cost_usd?: string | number; max_total_tokens?: number } = {};
   const maxCostUsd = input.budget?.maxCostUsd ?? input.budget?.maxCost;
   if (maxCostUsd !== undefined) {
-    budget.max_cost_usd = maxCostUsd;
+    budget.max_cost_usd = typeof maxCostUsd === 'string' ? maxCostUsd.trim() : maxCostUsd;
   }
   if (input.budget?.maxTotalTokens !== undefined) {
     budget.max_total_tokens = input.budget.maxTotalTokens;
@@ -946,7 +944,7 @@ export async function createRun(input: CreateRunInput): Promise<ResourceContract
     workflow_id: input.workflowId,
     objective: input.objective,
     inputs: input.inputs,
-    dry_run: input.dryRun ?? input.mode === 'fixture',
+    dry_run: false,
   };
   if (input.workflowVersion !== undefined) {
     payload.workflow_version = input.workflowVersion;
