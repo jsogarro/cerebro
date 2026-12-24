@@ -1,5 +1,3 @@
-version: '3.9'
-
 services:
   # One-shot: applies the database roles with the admin credential so the
   # runtime container never holds it.
@@ -103,6 +101,7 @@ services:
         limits:
           memory: 2G
           cpus: "1.0"
+          pids: 256
         reservations:
           memory: 1G
           cpus: "0.5"
@@ -114,7 +113,6 @@ services:
       - source: jwt_public_key
         target: jwt_public.pem
     read_only: true
-    pids_limit: 256
     volumes:
       - source_snapshots_prod:/var/lib/cerebro/source_snapshots
     tmpfs:
