@@ -197,7 +197,7 @@ Parallelism is in-process: workers fan out under an `asyncio.Semaphore` whose si
 
 ### PostgreSQL
 
-Postgres runs from `postgres:16-alpine` with user `research`.
+Postgres runs from `pgvector/pgvector:pg16` with user `research`.
 
 - "FATAL: too many connections": raise `max_connections` (the setting needs a restart) or reduce the pool total:
   ```bash

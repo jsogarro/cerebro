@@ -6,7 +6,7 @@ Two clients talk to the HTTP API: the `research-cli` command-line tool in `src/c
 
 | Feature | Status | Entry point | Source |
 |---|---|---|---|
-| `research-cli` commands (`agents`, `authority`, `projects`, `runs`, `tokens`, `config`, `health`, `completion`) | Active | `research-cli` | `src/cli/main.py` (`cli`) |
+| `research-cli` commands (`agents`, `authority`, `library`, `projects`, `runs`, `tokens`, `config`, `health`, `completion`) | Active | `research-cli` | `src/cli/main.py` (`cli`) |
 | Progress streaming over WebSocket | Active | `research-cli projects progress ID --stream` | `src/cli/websocket_client.py` (`CLIWebSocketClient`) |
 | Web workbench: sign-in and sign-out | Active | `/login`, header sign-out | `cerebro/web/src/pages/Login.tsx`, `cerebro/web/src/api/session.ts` |
 | Web workbench: research projects, agents list, memory | Active | `/app/research`, `/app/agents`, `/app/memory` | `cerebro/web/src/api/research.ts`, `cerebro/web/src/api/agents.ts`, `cerebro/web/src/api/memory.ts` |
@@ -122,6 +122,13 @@ Notes on individual commands:
 | `cancel` | `RUN_ID`; `--force`/`-f` | `POST /api/v1/runs/{id}/cancel` |
 
 `runs detail` and `runs evaluations` report unevaluated dimensions explicitly as `not_attempted`. `runs history --follow` and `runs follow` send the bearer token in the `Authorization` header (never the URL), deduplicate replayed frames by `idempotency_key`, resume using `Last-Event-ID` across bounded reconnects, stop on terminal run events, and exit non-zero with the last cursor when reconnects are exhausted. `runs cancel` prints the server's returned status (`cancelling`, `cancelled`, or terminal state) without claiming a vendor refund.
+
+**`research-cli library`** (operator commands, direct database access for `ingest`)
+
+| Command | Arguments and options | Purpose |
+|---|---|---|
+| `pull-model` | `--model` (default `sentence-transformers/all-MiniLM-L6-v2`); `--revision` (default pinned commit hash) | One-time network download of the pinned embedding model into the local cache (`trust_remote_code=False`) |
+| `ingest` | exactly one of `--run ID`, `--pending`, or `--uploads`; optional `--organization-id`, `--model`, `--revision` | Ingest public evidence for one run, backfill succeeded runs whose evidence has no passages in the active embedding space, or backfill live unexpired uploads with no passages; runs with no deadline |
 
 ### Output formats
 
