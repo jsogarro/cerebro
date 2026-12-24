@@ -11,9 +11,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import select
 from structlog import get_logger
 
-from src.core.acquisition.passages import DEFAULT_OVERLAP_CHARS, DEFAULT_WINDOW_CHARS
+from src.core.acquisition.passages import (
+    DEFAULT_OVERLAP_CHARS,
+    DEFAULT_WINDOW_CHARS,
+    passage_windows,
+)
+from src.core.acquisition.resolution import locate
 from src.core.acquisition.service import SourceAcquisitionService
 from src.core.acquisition.snapshots import (
     UPLOADED_DOCUMENT_URI_PREFIX,
@@ -26,22 +32,28 @@ from src.core.acquisition.snapshots import (
 from src.core.acquisition.sources import SourceType
 from src.core.claims.run_citations import evidence_from_row
 from src.core.config import settings
+from src.core.contracts.redaction import redact_text_span, snapshot_digest
 from src.core.library.embedder import (
     DEFAULT_EMBEDDING_SPACE,
     EmbedderUnavailableError,
     PassageEmbedder,
     default_embedder,
 )
+from src.core.memory_encryption import MemoryEncryption, document_cipher
 from src.core.secret_settings import configured_secret_map
 from src.core.tools.secrets import MappingSecretProvider, SecretProvider
 from src.models.db.session import tenant_session
+from src.models.db.uploaded_document import UploadedDocument
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.evidence_repository import EvidenceRepository
 from src.repositories.library_passage_repository import (
     LibraryPassageRepository,
     PublicPassageRecord,
+    UploadPassageRecord,
 )
 from src.repositories.tenant_scope import normalize_organization_id
+from src.repositories.uploaded_document_repository import UploadedDocumentRepository
+from src.services.document_fence import AsyncHook, lock_documents
 
 logger = get_logger()
 
@@ -59,6 +71,23 @@ class RunIngestionResult:
     embedder_unavailable: int = 0
     incomplete: bool = False
     embedding_space: str = DEFAULT_EMBEDDING_SPACE
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentIngestionResult:
+    """Outcome summary for one uploaded document's passage ingestion."""
+
+    document_id: uuid.UUID
+    passages_stored: int = 0
+    passages_skipped_existing: int = 0
+    skipped_deleted: int = 0
+    digest_mismatch: int = 0
+    embedder_unavailable: int = 0
+    embedding_space: str = DEFAULT_EMBEDDING_SPACE
+
+
+def _aware(moment: datetime) -> datetime:
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
 
 def _default_snapshot_store() -> FilesystemSnapshotStore:
@@ -290,8 +319,231 @@ async def ingest_pending_runs(
     return results
 
 
+async def ingest_document(
+    document_id: uuid.UUID,
+    *,
+    organization_id: uuid.UUID | str,
+    session_factory: SessionFactory,
+    embedder: PassageEmbedder | None = None,
+    cipher: MemoryEncryption | None = None,
+    secret_provider: SecretProvider | None = None,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    max_chars: int = DEFAULT_WINDOW_CHARS,
+    overlap_chars: int = DEFAULT_OVERLAP_CHARS,
+    on_before_lock: AsyncHook | None = None,
+    on_after_lock: AsyncHook | None = None,
+) -> DocumentIngestionResult:
+    """Ingest one live uploaded document under the deletion fence.
+
+    Opens two short tenant-scoped transactions: transaction 1 verifies expiry
+    before decrypting and checks ``text_sha256``; windowing, redaction and
+    embedding run with no transaction open; transaction 2 locks the parent
+    document ``FOR UPDATE``, re-checks existence and expiry, and upserts ``char``
+    locators while holding the lock.
+    """
+    org_id = normalize_organization_id(organization_id)
+    active_embedder = embedder if embedder is not None else default_embedder()
+    secrets = (
+        secret_provider if secret_provider is not None else _default_secret_provider()
+    )
+    space = active_embedder.embedding_space
+
+    # Transaction 1: check expiry before decrypting, decrypt via get_text_for_evidence, verify digest.
+    async with tenant_session(session_factory, org_id) as session:
+        expires_at = await session.scalar(
+            select(UploadedDocument.expires_at).where(
+                UploadedDocument.id == document_id,
+                UploadedDocument.organization_id == org_id,
+            )
+        )
+        if expires_at is None or _aware(expires_at) <= clock():
+            return DocumentIngestionResult(
+                document_id=document_id,
+                skipped_deleted=1,
+                embedding_space=space,
+            )
+
+        active_cipher = cipher if cipher is not None else document_cipher()
+        extracted = await UploadedDocumentRepository(
+            session, active_cipher
+        ).get_text_for_evidence(
+            document_id,
+            organization_id=org_id,
+            include_pages=True,
+        )
+        if extracted is None:
+            return DocumentIngestionResult(
+                document_id=document_id,
+                skipped_deleted=1,
+                embedding_space=space,
+            )
+
+        actual_digest = snapshot_digest(extracted.text.encode("utf-8"))
+        if actual_digest != extracted.text_sha256:
+            logger.warning(
+                "library_upload_digest_mismatch",
+                document_id=str(document_id),
+            )
+            return DocumentIngestionResult(
+                document_id=document_id,
+                digest_mismatch=1,
+                embedding_space=space,
+            )
+
+        existing_locators = await LibraryPassageRepository(
+            session
+        ).existing_upload_locators(
+            organization_id=org_id,
+            document_id=document_id,
+            embedding_space=space,
+        )
+
+    # No transaction open while windowing, redacting, and embedding.
+    windows = passage_windows(
+        extracted.text,
+        pages=extracted.pages,
+        max_chars=max_chars,
+        overlap_chars=overlap_chars,
+    )
+    known_secrets = secrets.secret_values()
+    pending_locators: list[str] = []
+    pending_digests: list[str] = []
+    redacted_texts: list[str] = []
+    skipped_existing = 0
+
+    for window in windows:
+        loc = locate("char", window.start, window.end)
+        if loc in existing_locators:
+            skipped_existing += 1
+            continue
+        pending_locators.append(loc)
+        pending_digests.append(snapshot_digest(window.text.encode("utf-8")))
+        redacted_texts.append(
+            redact_text_span(
+                extracted.text,
+                window.start,
+                window.end,
+                known_secret_values=known_secrets,
+            )
+        )
+
+    if not pending_locators:
+        return DocumentIngestionResult(
+            document_id=document_id,
+            passages_stored=0,
+            passages_skipped_existing=skipped_existing,
+            embedding_space=space,
+        )
+
+    try:
+        vectors = await asyncio.to_thread(active_embedder.embed, redacted_texts)
+    except EmbedderUnavailableError:
+        logger.warning(
+            "library_upload_embedder_unavailable",
+            document_id=str(document_id),
+            embedding_space=space,
+        )
+        return DocumentIngestionResult(
+            document_id=document_id,
+            passages_skipped_existing=skipped_existing,
+            embedder_unavailable=len(pending_locators),
+            embedding_space=space,
+        )
+
+    if on_before_lock is not None:
+        await on_before_lock()
+
+    records = [
+        UploadPassageRecord(
+            content_sha256=extracted.text_sha256,
+            locator=loc,
+            passage_sha256=p_digest,
+            embedding=vec,
+            embedding_space=space,
+        )
+        for loc, p_digest, vec in zip(
+            pending_locators, pending_digests, vectors, strict=True
+        )
+    ]
+
+    # Transaction 2: lock parent document FOR UPDATE, re-check existence and expiry, upsert, commit.
+    async with tenant_session(session_factory, org_id) as session:
+        locked = await lock_documents(session, [document_id])
+        parent = locked.get(document_id)
+        if (
+            parent is None
+            or parent.organization_id != org_id
+            or _aware(parent.expires_at) <= clock()
+        ):
+            await session.rollback()
+            return DocumentIngestionResult(
+                document_id=document_id,
+                passages_skipped_existing=skipped_existing,
+                skipped_deleted=1,
+                embedding_space=space,
+            )
+        if on_after_lock is not None:
+            await on_after_lock()
+        stored = await LibraryPassageRepository(session).upsert_upload_passages(
+            records,
+            organization_id=org_id,
+            document_id=document_id,
+        )
+        await session.commit()
+
+    return DocumentIngestionResult(
+        document_id=document_id,
+        passages_stored=stored,
+        passages_skipped_existing=skipped_existing,
+        embedding_space=space,
+    )
+
+
+async def ingest_pending_uploads(
+    *,
+    organization_id: uuid.UUID | str,
+    session_factory: SessionFactory,
+    embedder: PassageEmbedder | None = None,
+    cipher: MemoryEncryption | None = None,
+    secret_provider: SecretProvider | None = None,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    max_chars: int = DEFAULT_WINDOW_CHARS,
+    overlap_chars: int = DEFAULT_OVERLAP_CHARS,
+) -> list[DocumentIngestionResult]:
+    """Backfill every live, unexpired upload in ``organization_id`` missing passages in the space."""
+    org_id = normalize_organization_id(organization_id)
+    active_embedder = embedder if embedder is not None else default_embedder()
+    async with tenant_session(session_factory, org_id) as session:
+        doc_ids = await LibraryPassageRepository(session).list_pending_upload_ids(
+            organization_id=org_id,
+            embedding_space=active_embedder.embedding_space,
+            now=clock(),
+        )
+
+    results: list[DocumentIngestionResult] = []
+    for doc_id in doc_ids:
+        result = await ingest_document(
+            doc_id,
+            organization_id=org_id,
+            session_factory=session_factory,
+            embedder=active_embedder,
+            cipher=cipher,
+            secret_provider=secret_provider,
+            clock=clock,
+            max_chars=max_chars,
+            overlap_chars=overlap_chars,
+        )
+        results.append(result)
+        if result.embedder_unavailable > 0:
+            break
+    return results
+
+
 __all__ = [
+    "DocumentIngestionResult",
     "RunIngestionResult",
+    "ingest_document",
     "ingest_pending_runs",
+    "ingest_pending_uploads",
     "ingest_run",
 ]
