@@ -153,6 +153,32 @@ class TestCLICommands:
         assert "Set auth_token = ***" in set_short.output
         assert fresh_config.auth_token == short_token
 
+    @pytest.mark.parametrize("key", ["__dict__", "model_dump", "save_to_file"])
+    def test_config_show_rejects_non_field_attributes(
+        self, runner, monkeypatch, key: str
+    ) -> None:
+        token = "secret-bearer-token-9876"
+        fresh_config = CLIConfig(auth_token=token)
+        monkeypatch.setattr("src.cli.main.config", fresh_config)
+
+        result = runner.invoke(cli, ["config", "show", key])
+        assert result.exit_code == 0, result.output
+        assert token not in result.output
+        assert f"Unknown configuration key: {key}" in result.output
+
+    @pytest.mark.parametrize("key", ["save_to_file", "model_dump", "__dict__"])
+    def test_config_set_rejects_non_field_attributes(
+        self, runner, monkeypatch, key: str
+    ) -> None:
+        fresh_config = CLIConfig(auth_token="secret-bearer-token-9876")
+        monkeypatch.setattr("src.cli.main.config", fresh_config)
+
+        result = runner.invoke(cli, ["config", "set", key, "tampered"])
+        assert result.exit_code != 0
+        assert f"Unknown configuration key: {key}" in result.output
+        assert callable(fresh_config.save_to_file)
+        assert callable(fresh_config.model_dump)
+
 
 class TestProjectCommands:
     """Test project-related commands."""

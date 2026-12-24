@@ -86,6 +86,11 @@ def _display_config_value(key: str, value: Any) -> Any:
     return value
 
 
+def _is_public_config_key(cli_config: Any, key: str) -> bool:
+    field = type(cli_config).model_fields.get(key)
+    return field is not None and not field.exclude and key != "api_key_configured"
+
+
 @cli.command(name="config")
 @click.argument("action", type=click.Choice(["show", "set", "save"]))
 @click.argument("key", required=False)
@@ -101,7 +106,7 @@ def config_command(
         # Show configuration
         if key:
             # Show specific key
-            if hasattr(cli_config, key) and key != "api_key_configured":
+            if _is_public_config_key(cli_config, key):
                 shown = _display_config_value(key, getattr(cli_config, key))
                 click.echo(f"{key}: {shown}")
             else:
@@ -125,7 +130,7 @@ def config_command(
             )
             raise Exit(1)
 
-        if not hasattr(cli_config, key) or key == "api_key_configured":
+        if not _is_public_config_key(cli_config, key):
             click.echo(f"Unknown configuration key: {key}")
             raise Exit(1)
 
