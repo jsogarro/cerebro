@@ -1,4 +1,4 @@
-"""Research tools for academic search, citations, statistics, and knowledge graphs.
+"""Research tools for academic search, citations, and statistics.
 
 Exports are resolved lazily so importing the package or a network-calling tool
 submodule does not eagerly import ``scipy`` from ``statistics_tool``.
@@ -9,13 +9,11 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from src.mcp.tools.academic_search_tool import AcademicSearchTool
     from src.mcp.tools.citation_tool import CitationTool
-    from src.mcp.tools.knowledge_graph_tool import KnowledgeGraphTool
     from src.mcp.tools.statistics_tool import StatisticsTool
 
 _MODULES = {
     "AcademicSearchTool": "academic_search_tool",
     "CitationTool": "citation_tool",
-    "KnowledgeGraphTool": "knowledge_graph_tool",
     "StatisticsTool": "statistics_tool",
 }
 
@@ -35,6 +33,5 @@ def __dir__() -> list[str]:
 __all__ = [
     "AcademicSearchTool",
     "CitationTool",
-    "KnowledgeGraphTool",
     "StatisticsTool",
 ]

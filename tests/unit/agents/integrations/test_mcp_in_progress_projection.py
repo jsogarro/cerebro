@@ -68,11 +68,6 @@ def _pending_outcome(tool_name: str) -> ToolOutcome:
             {"analysis": {}, "operation": "", "data_points": 0},
             "analyze_statistics",
         ),
-        (
-            "mcp.build_knowledge_graph",
-            {"graph": {}, "entities": [], "relationships": []},
-            "build_knowledge_graph",
-        ),
     ],
 )
 async def test_in_progress_projection_never_runs_a_fallback(
@@ -100,7 +95,6 @@ async def test_in_progress_projection_never_runs_a_fallback(
         "_fallback_academic_search",
         "_fallback_citation_formatting",
         "_fallback_statistical_analysis",
-        "_fallback_knowledge_graph",
     )
     fallbacks = {
         name: Mock(side_effect=AssertionError(f"unexpected fallback: {name}"))
@@ -117,13 +111,9 @@ async def test_in_progress_projection_never_runs_a_fallback(
         result = await integration.format_citations(
             sources=[{"title": "pending source"}], identity=identity
         )
-    elif call == "analyze_statistics":
+    else:
         result = await integration.analyze_statistics(
             operation="descriptive", data=[1, 2, 3], identity=identity
-        )
-    else:
-        result = await integration.build_knowledge_graph(
-            text="Pending text", entities=[{"id": "1"}], identity=identity
         )
 
     assert result == {

@@ -34,27 +34,6 @@ def test_insight_synthesizer_preserves_trade_off_analysis_shape() -> None:
     }
 
 
-def test_insight_synthesizer_preserves_relationship_enrichment() -> None:
-    synthesizer = ComparativeInsightSynthesizer()
-
-    analysis = synthesizer.analyze_trade_offs_with_relationships(
-        ["Performance favors Tool A", "Cost favors Tool B"],
-        {"Tool A": {"Performance": 1.0}, "Tool B": {"Performance": 0.0}},
-        {
-            "success": True,
-            "entities": [{"text": "Tool A"}, {"text": "Cost"}],
-            "relationships": [{"type": "outperforms"}, {"type": "costs_less"}],
-        },
-    )
-
-    assert analysis["relationship_insights"] == {
-        "entities_identified": 2,
-        "relationships_found": 2,
-        "relationship_types": ["costs_less", "outperforms"],
-    }
-    assert analysis["entity_coverage"] == 1.0
-
-
 def test_insight_synthesizer_preserves_research_summary_and_fallbacks() -> None:
     synthesizer = ComparativeInsightSynthesizer()
 

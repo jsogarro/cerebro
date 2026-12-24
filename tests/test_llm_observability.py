@@ -43,7 +43,6 @@ REPOSITORY_PROMPT_PLATFORM_MODULES = [
 MCP_MODULES = [
     SRC_DIR / "mcp" / "tools" / "academic_search_tool.py",
     SRC_DIR / "mcp" / "tools" / "citation_tool.py",
-    SRC_DIR / "mcp" / "tools" / "knowledge_graph_tool.py",
     SRC_DIR / "mcp" / "tools" / "statistics_tool.py",
 ]
 AI_BRAIN_CONFIG_MODULES = [

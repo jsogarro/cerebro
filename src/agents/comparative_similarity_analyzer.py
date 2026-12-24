@@ -74,8 +74,6 @@ class SimilarityAnalyzer:
             mcp_bonus += 0.05
         if mcp_data_quality.get("statistical_quality"):
             mcp_bonus += 0.05
-        if mcp_data_quality.get("graph_quality"):
-            mcp_bonus += 0.05
 
         return min(confidence + mcp_bonus, 1.0)
 

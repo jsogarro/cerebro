@@ -38,7 +38,6 @@ def test_similarity_analyzer_preserves_mcp_confidence_bonus() -> None:
         mcp_data_quality={
             "research_quality": True,
             "statistical_quality": True,
-            "graph_quality": False,
         },
     )
 

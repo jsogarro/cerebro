@@ -546,12 +546,6 @@ class TestAdmittedPinsAndMCPForwarding:
             "style": "APA",
             "total_sources": 1,
         }
-        client.build_knowledge_graph.return_value = {
-            "success": True,
-            "graph": {"nodes": 0, "edges": 0},
-            "entities": [],
-            "relationships": [],
-        }
 
         store = InMemoryToolAuditStore()
         integration = MCPIntegration(
@@ -566,22 +560,16 @@ class TestAdmittedPinsAndMCPForwarding:
             style="APA",
             prompt=rendered,
         )
-        kg = await integration.build_knowledge_graph(
-            text="Some text",
-            prompt=rendered,
-        )
 
         assert cit["success"] is True
-        assert kg["success"] is True
         bindings = [
             inv.prompt_binding
             for inv in store.invocations
             if inv.status.value == "succeeded"
         ]
-        assert len(bindings) == 2
-        assert all(
-            b is not None and b.template_sha256 == pin.content_sha256 for b in bindings
-        )
+        assert len(bindings) == 1
+        assert bindings[0] is not None
+        assert bindings[0].template_sha256 == pin.content_sha256
 
         stale_integration = MCPIntegration(
             mcp_client=client,

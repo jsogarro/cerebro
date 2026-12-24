@@ -73,7 +73,6 @@ class TestResearchAgentsMigration:
                     "sources": [{"title": "T", "abstract": "A", "doi": "10.1000/t"}],
                 }
             ),
-            build_knowledge_graph=AsyncMock(return_value={}),
             format_citations=AsyncMock(return_value={}),
         )
         analysis = (
