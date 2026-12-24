@@ -346,7 +346,14 @@ async def test_purge_loop_runs_each_interval_and_stops_on_cancel(
     class _Repo:
         def __init__(self, *_: Any) -> None: ...
 
-        async def purge_expired(self, now: datetime) -> int:
+        async def list_expired_documents(
+            self, now: datetime
+        ) -> list[tuple[uuid.UUID, uuid.UUID]]:
+            return []
+
+        async def purge_expired(
+            self, now: datetime, *, document_ids: Any = None
+        ) -> int:
             calls.append(now)
             return 0
 
@@ -535,7 +542,14 @@ async def test_the_purge_loop_needs_no_encryption_key(
     class _Repo:
         def __init__(self, *_: Any) -> None: ...
 
-        async def purge_expired(self, now: datetime) -> int:
+        async def list_expired_documents(
+            self, now: datetime
+        ) -> list[tuple[uuid.UUID, uuid.UUID]]:
+            return []
+
+        async def purge_expired(
+            self, now: datetime, *, document_ids: Any = None
+        ) -> int:
             purged.append(now)
             return 0
 
@@ -700,7 +714,14 @@ async def test_the_purge_loop_sweeps_at_start_and_survives_database_errors(
     class _Repo:
         def __init__(self, *_: Any) -> None: ...
 
-        async def purge_expired(self, now: datetime) -> int:
+        async def list_expired_documents(
+            self, now: datetime
+        ) -> list[tuple[uuid.UUID, uuid.UUID]]:
+            return []
+
+        async def purge_expired(
+            self, now: datetime, *, document_ids: Any = None
+        ) -> int:
             calls.append(1)
             if len(calls) == 1:
                 raise OperationalError("secret-detail", {}, Exception())
@@ -776,7 +797,14 @@ async def test_the_purge_loop_ends_on_an_error_it_does_not_expect(
     class _Repo:
         def __init__(self, *_: Any) -> None: ...
 
-        async def purge_expired(self, now: datetime) -> int:
+        async def list_expired_documents(
+            self, now: datetime
+        ) -> list[tuple[uuid.UUID, uuid.UUID]]:
+            return []
+
+        async def purge_expired(
+            self, now: datetime, *, document_ids: Any = None
+        ) -> int:
             raise RuntimeError("unexpected")
 
     class _Session:
