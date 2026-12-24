@@ -174,3 +174,31 @@ def test_integration_script_keeps_docker_compose_test_file() -> None:
     assert INTEGRATION_COMPOSE_PATH.is_file()
     script_text = INTEGRATION_SCRIPT_PATH.read_text(encoding="utf-8")
     assert "tests/integration/docker-compose.test.yml" in script_text
+
+
+def test_k8s_deploy_target_uses_ordered_deploy_script() -> None:
+    """make k8s-deploy must run ordered Namespace -> ExternalSecret -> Job -> API/HPA deploy, never raw kubectl apply -k."""
+    _, recipe_lines = _target_block(_makefile_text(), "k8s-deploy")
+    operational = _operational_recipe_lines(recipe_lines)
+    assert not any("kubectl apply -k" in line for line in operational), (
+        f"k8s-deploy must not apply Job, API, and HPA together via kubectl apply -k: {operational}"
+    )
+    assert any("scripts/k8s_deploy.py" in line for line in operational), (
+        f"k8s-deploy must invoke scripts/k8s_deploy.py: {operational}"
+    )
+
+    result = subprocess.run(
+        ["make", "-n", "-f", str(MAKEFILE_PATH), "k8s-deploy"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "scripts/k8s_deploy.py" in result.stdout
+
+    deploy_guide = (REPO_ROOT / "docs" / "deployment-monitoring-guide.md").read_text(
+        encoding="utf-8"
+    )
+    assert "`make k8s-deploy` runs `kubectl apply -k k8s/`" not in deploy_guide
+    assert "scripts/k8s_deploy.py" in deploy_guide

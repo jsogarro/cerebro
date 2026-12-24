@@ -16,7 +16,7 @@ This guide covers the deployment artifacts that exist in this repository: one Do
 | CD workflow | `.github/workflows/cd.yml` | Deploys to GKE with Kustomize (see [Kubernetes](#kubernetes)) |
 | Local runner | `start.sh` | Starts Uvicorn and the Vite dev server without containers |
 
-`Makefile` wraps these: `make prod-build`, `make prod-up`, `make prod-down` and `make prod-logs` run `docker-compose.production.yml` through `scripts/compose.sh`, which calls `docker compose` with `.env` and `~/.env` as env files when they exist. `make k8s-deploy` runs `kubectl apply -k k8s/` (see [Kubernetes](#kubernetes)).
+`Makefile` wraps these: `make prod-build`, `make prod-up`, `make prod-down` and `make prod-logs` run `docker-compose.production.yml` through `scripts/compose.sh`, which calls `docker compose` with `.env` and `~/.env` as env files when they exist. `make k8s-deploy` runs `scripts/k8s_deploy.py` to validate digests and apply `Namespace`, `ExternalSecret` reconciliation, the fenced `Job/research-db-migrate` completion wait, and only then `Deployment/research-api` and `HPA` (see [Kubernetes](#kubernetes)).
 
 ## Container image
 

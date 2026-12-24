@@ -8070,3 +8070,177 @@ def test_peer_secret_mutation_or_unhealthy_es_still_fails_closed(
     assert "does not provably source" not in proc.stderr, (
         f"Unexpected env-source fixture error in {case_name}: {proc.stderr}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Wave B Step 4A: Ordered manual `make k8s-deploy` (scripts/k8s_deploy.py)
+# ---------------------------------------------------------------------------
+
+
+def _prepare_pinned_k8s_dir(tmp_path: Path) -> Path:
+    import shutil
+
+    dest = tmp_path / "k8s_pinned"
+    shutil.copytree(REPO_ROOT / "k8s", dest)
+    kust = dest / "kustomization.yaml"
+    real_digest = "sha256:" + "a" * 64
+    kust.write_text(
+        kust.read_text(encoding="utf-8").replace(
+            "sha256:" + "0" * 64,
+            real_digest,
+        ),
+        encoding="utf-8",
+    )
+    return dest
+
+
+def test_make_k8s_deploy_orders_namespace_es_migration_before_api_and_hpa(
+    tmp_path: Path,
+) -> None:
+    """make k8s-deploy must apply Namespace -> ExternalSecrets -> Migration Job (wait complete) -> Deployment/HPA in strict order."""
+    pinned_dir = _prepare_pinned_k8s_dir(tmp_path)
+    state = {
+        "namespaces": [],
+        "deployments": [],
+        "pods": [],
+        "hpas": [],
+        "jobs": [],
+        "services": [],
+        "externalsecrets": [],
+        "secrets": _default_secrets_bundle("research-platform"),
+        "refresh_behavior": "advance",
+        "job_behavior": "complete",
+    }
+    case_dir = tmp_path / "make-k8s-deploy-ordered"
+    bin_dir, _, log_file = _write_stub_kubectl(case_dir, state)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "EXTERNAL_SECRET_SYNC_TIMEOUT_SECONDS": "10",
+        "EXTERNAL_SECRET_POLL_INTERVAL_SECONDS": "0.05",
+    }
+    proc = subprocess.run(
+        [
+            "make",
+            "-f",
+            str(REPO_ROOT / "Makefile"),
+            "k8s-deploy",
+            f"K8S_DIR={pinned_dir}",
+            f"PYTHON={sys.executable}",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"make k8s-deploy failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+
+    calls = _read_calls(log_file)
+    ns_idx = next(
+        i for i, c in enumerate(calls) if c["cmd"] == "apply" and "Namespace" in c.get("kinds", [])
+    )
+    es_idx = next(
+        i for i, c in enumerate(calls) if c["cmd"] == "apply" and "ExternalSecret" in c.get("kinds", [])
+    )
+    job_idx = next(
+        i for i, c in enumerate(calls) if c["cmd"] == "apply" and "Job" in c.get("kinds", [])
+    )
+    wait_job_idx = next(
+        i
+        for i, c in enumerate(calls)
+        if c["cmd"] == "wait" and "job/research-db-migrate" in c.get("argv", [])
+    )
+    dep_idx = next(
+        i for i, c in enumerate(calls) if c["cmd"] == "apply" and "Deployment" in c.get("kinds", [])
+    )
+    hpa_idx = next(
+        i
+        for i, c in enumerate(calls)
+        if c["cmd"] == "apply" and "HorizontalPodAutoscaler" in c.get("kinds", [])
+    )
+    rollout_idx = next(
+        i for i, c in enumerate(calls) if c["cmd"] == "rollout" and "status" in c.get("argv", [])
+    )
+    assert ns_idx < es_idx < job_idx < wait_job_idx < dep_idx <= hpa_idx < rollout_idx, (
+        f"Expected strict Namespace -> ExternalSecret -> Job -> wait -> Deployment/HPA -> rollout ordering, "
+        f"got indices ns={ns_idx}, es={es_idx}, job={job_idx}, wait={wait_job_idx}, dep={dep_idx}, hpa={hpa_idx}, rollout={rollout_idx}"
+    )
+
+
+@pytest.mark.parametrize(
+    "case_name",
+    [
+        "placeholder_digest_rejected_before_apply",
+        "failed_migration_job_blocks_api_and_hpa_apply",
+        "unfenced_running_api_or_hpa_blocks_manual_deploy",
+    ],
+)
+def test_make_k8s_deploy_fails_closed_on_placeholder_failed_migration_or_unfenced_cluster(
+    tmp_path: Path,
+    case_name: str,
+) -> None:
+    """scripts/k8s_deploy.py must refuse placeholder digests, failed migrations, and unfenced target workloads."""
+    k8s_dir = REPO_ROOT / "k8s" if case_name == "placeholder_digest_rejected_before_apply" else _prepare_pinned_k8s_dir(tmp_path)
+    state: dict[str, Any] = {
+        "namespaces": ["research-platform"],
+        "deployments": (
+            [_make_deployment("research-platform", replicas=3, status_replicas=3)]
+            if case_name == "unfenced_running_api_or_hpa_blocks_manual_deploy"
+            else []
+        ),
+        "pods": [],
+        "hpas": (
+            [_make_hpa("research-platform")]
+            if case_name == "unfenced_running_api_or_hpa_blocks_manual_deploy"
+            else []
+        ),
+        "jobs": [],
+        "services": [],
+        "externalsecrets": [],
+        "secrets": _default_secrets_bundle("research-platform"),
+        "refresh_behavior": "advance",
+        "job_behavior": "fail" if case_name == "failed_migration_job_blocks_api_and_hpa_apply" else "complete",
+    }
+    case_dir = tmp_path / case_name
+    bin_dir, _, log_file = _write_stub_kubectl(case_dir, state)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "EXTERNAL_SECRET_SYNC_TIMEOUT_SECONDS": "10",
+        "EXTERNAL_SECRET_POLL_INTERVAL_SECONDS": "0.05",
+    }
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "k8s_deploy.py"), str(k8s_dir)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0, (
+        f"scripts/k8s_deploy.py MUST fail closed on {case_name}!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    expected_err = {
+        "placeholder_digest_rejected_before_apply": "placeholder digest",
+        "failed_migration_job_blocks_api_and_hpa_apply": "research-db-migrate",
+        "unfenced_running_api_or_hpa_blocks_manual_deploy": "not fenced",
+    }[case_name]
+    assert expected_err in proc.stderr.lower(), (
+        f"Expected {expected_err!r} in stderr for {case_name}; got: {proc.stderr!r}"
+    )
+    calls = _read_calls(log_file)
+    assert not [
+        c for c in calls if c["cmd"] == "apply" and "Deployment" in c.get("kinds", [])
+    ], f"Deployment/research-api must never be applied on {case_name}"
+    assert not [
+        c for c in calls if c["cmd"] == "apply" and "HorizontalPodAutoscaler" in c.get("kinds", [])
+    ], f"HPA must never be applied on {case_name}"
+    if case_name != "failed_migration_job_blocks_api_and_hpa_apply":
+        assert not [
+            c for c in calls if c["cmd"] == "apply" and "Job" in c.get("kinds", [])
+        ], f"Job/research-db-migrate must never be applied on {case_name}"
+        assert not [
+            c for c in calls if c["cmd"] == "apply" and "ExternalSecret" in c.get("kinds", [])
+        ], f"ExternalSecret must never be applied on {case_name}"
