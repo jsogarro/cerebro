@@ -208,7 +208,7 @@ async def _run_to_completion(
     # Network edges: no test may reach a real model provider.
     monkeypatch.setattr(ModelRouter, "route_and_generate", _forbidden_provider_call)
     model_call = AsyncMock(return_value=(ANALYSIS_JSON, 0.9))
-    monkeypatch.setattr(LiteratureReviewAgent, "_generate_with_routing", model_call)
+    monkeypatch.setattr(LiteratureReviewAgent, "_send_with_routing", model_call)
     # Non-None, so the run takes the production branch an LLM deployment takes.
     gemini = AsyncMock()
     gemini.generate_structured_content = AsyncMock(
