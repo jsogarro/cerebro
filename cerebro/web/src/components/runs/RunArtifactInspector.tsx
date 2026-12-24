@@ -339,6 +339,15 @@ export function RunArtifactInspector({
                       unusableEvidence.length > 0 ||
                       evidenceWithoutExcerpt.length > 0)) ||
                     (claim.status === 'partially-supported' && !hasUsableEvidence));
+                let emptyCitationMessage =
+                  'Linked evidence has no exact excerpt available, so no citation control is provided.';
+                if (claim.evidenceIds.length === 0) {
+                  emptyCitationMessage =
+                    'No evidence is linked; there is no citation target to inspect.';
+                } else if (unobservedEvidence.length === claim.evidenceIds.length) {
+                  emptyCitationMessage =
+                    'Evidence not loaded within the page limit, so no citation control is provided.';
+                }
                 return (
                   <li key={claim.claimId} className="run-claim">
                     <div className="flex flex-wrap items-start justify-between gap-3">
@@ -388,13 +397,7 @@ export function RunArtifactInspector({
                         })}
                       </div>
                     ) : (
-                      <p className="mt-3 text-sm font-medium">
-                        {claim.evidenceIds.length === 0
-                          ? 'No evidence is linked; there is no citation target to inspect.'
-                          : unobservedEvidence.length === claim.evidenceIds.length
-                            ? 'Evidence not loaded within the page limit, so no citation control is provided.'
-                            : 'Linked evidence has no exact excerpt available, so no citation control is provided.'}
-                      </p>
+                      <p className="mt-3 text-sm font-medium">{emptyCitationMessage}</p>
                     )}
                     {missingEvidence.length > 0 ? (
                       <p className="mt-2 text-xs leading-5 text-muted-foreground">
