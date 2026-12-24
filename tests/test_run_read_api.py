@@ -10331,6 +10331,7 @@ class _BoundPgConnStub(AsyncConnection):
             {"isolation_level": prior_opt_iso} if prior_opt_iso is not None else {}
         )
         self._live_iso = live_iso
+        self._tx_iso: str | None = None
         self._in_tx = False
         self._sync_connection = SimpleNamespace(
             engine=SimpleNamespace(
@@ -10342,6 +10343,7 @@ class _BoundPgConnStub(AsyncConnection):
             get_execution_options=lambda: dict(self._exec_opts),
         )
         self.iso_changes: list[str] = []
+        self.tx_sql: list[str] = []
 
     @property
     def closed(self) -> bool:
@@ -10355,11 +10357,23 @@ class _BoundPgConnStub(AsyncConnection):
     def sync_connection(self) -> Any:
         return self._sync_connection
 
+    @property
+    def active_tx_isolation(self) -> str:
+        return self._tx_iso if self._tx_iso is not None else self._live_iso
+
     def in_transaction(self) -> bool:
         return self._in_tx
 
     async def get_isolation_level(self) -> str:
         return self._live_iso
+
+    async def execute(self, stmt: Any, *_args: Any, **_kwargs: Any) -> Any:
+        sql = str(stmt).strip()
+        self.tx_sql.append(sql)
+        if sql.upper() == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ":
+            assert self._in_tx, "SET TRANSACTION must run inside an active transaction"
+            self._tx_iso = "REPEATABLE READ"
+        return None
 
     async def execution_options(self, **opt: Any) -> Any:
         if "isolation_level" in opt:
@@ -10373,6 +10387,7 @@ class _BoundPgConnStub(AsyncConnection):
 
     async def rollback(self) -> None:
         self._in_tx = False
+        self._tx_iso = None
 
 
 class _BoundPgSessionStub:
@@ -10404,7 +10419,7 @@ class _BoundPgSessionStub:
 
     async def rollback(self) -> None:
         self._in_tx = False
-        self.bind._in_tx = False
+        await self.bind.rollback()
 
 
 async def test_run_provenance_clean_postgres_bound_connection_restores_prior_isolation_on_success_and_failure(
@@ -10436,10 +10451,7 @@ async def test_run_provenance_clean_postgres_bound_connection_restores_prior_iso
     fail_load = False
 
     async def _fake_load(conn: Any, _spec: Any) -> RunProvenanceRecords:
-        assert (
-            conn.sync_connection.get_execution_options().get("isolation_level")
-            == "REPEATABLE READ"
-        )
+        assert conn.active_tx_isolation == "REPEATABLE READ"
         if fail_load:
             raise ProvenanceTooLargeError(
                 limit=1, total_nodes=2, counts={"runs": 1, "total": 2}
@@ -10448,7 +10460,8 @@ async def test_run_provenance_clean_postgres_bound_connection_restores_prior_iso
 
     monkeypatch.setattr(_provenance_loader, "_load_records_on_connection", _fake_load)
 
-    # 1. Success on default READ COMMITTED caller AsyncConnection restores READ COMMITTED.
+    # 1a. Success on inherited-isolation caller AsyncConnection sets tx-only
+    # isolation without pinning isolation_level on the connection.
     conn_rc = _BoundPgConnStub(prior_opt_iso=None, live_iso="READ COMMITTED")
     sess_rc = _BoundPgSessionStub(conn_rc)
     loaded = await load_run_provenance_records_with_limit(
@@ -10461,14 +10474,32 @@ async def test_run_provenance_clean_postgres_bound_connection_restores_prior_iso
     assert loaded is not None
     assert not sess_rc.in_transaction()
     assert not conn_rc.in_transaction()
-    assert conn_rc.iso_changes == ["REPEATABLE READ", "READ COMMITTED"]
-    assert await conn_rc.get_isolation_level() == "READ COMMITTED"
+    assert conn_rc.iso_changes == []
+    assert "isolation_level" not in conn_rc.sync_connection.get_execution_options()
+    assert conn_rc.tx_sql == ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"]
 
-    # 2. Failure on SERIALIZABLE caller AsyncConnection restores SERIALIZABLE.
+    # 1b. Failure on inherited-isolation caller AsyncConnection also preserves
+    # inherited mode without pinning isolation_level on the connection.
     fail_load = True
-    conn_ser = _BoundPgConnStub(
-        prior_opt_iso="SERIALIZABLE", live_iso="SERIALIZABLE"
-    )
+    conn_rc_err = _BoundPgConnStub(prior_opt_iso=None, live_iso="READ COMMITTED")
+    sess_rc_err = _BoundPgSessionStub(conn_rc_err)
+    with pytest.raises(ProvenanceTooLargeError):
+        await load_run_provenance_records_with_limit(
+            sess_rc_err,  # type: ignore[arg-type]
+            run_id="pg-bound-iso-run",
+            organization_id=ORG_A,
+            limit=1,
+            edge_limit=100,
+        )
+    assert not sess_rc_err.in_transaction()
+    assert not conn_rc_err.in_transaction()
+    assert conn_rc_err.iso_changes == []
+    assert "isolation_level" not in conn_rc_err.sync_connection.get_execution_options()
+    assert conn_rc_err.tx_sql == ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"]
+
+    # 2. Failure on explicit SERIALIZABLE caller AsyncConnection keeps SERIALIZABLE
+    # untouched while scoping REPEATABLE READ to the export transaction only.
+    conn_ser = _BoundPgConnStub(prior_opt_iso="SERIALIZABLE", live_iso="SERIALIZABLE")
     sess_ser = _BoundPgSessionStub(conn_ser)
     with pytest.raises(ProvenanceTooLargeError):
         await load_run_provenance_records_with_limit(
@@ -10480,13 +10511,15 @@ async def test_run_provenance_clean_postgres_bound_connection_restores_prior_iso
         )
     assert not sess_ser.in_transaction()
     assert not conn_ser.in_transaction()
-    assert conn_ser.iso_changes == ["REPEATABLE READ", "SERIALIZABLE"]
+    assert conn_ser.iso_changes == []
+    assert conn_ser.tx_sql == ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"]
     assert (
         conn_ser.sync_connection.get_execution_options().get("isolation_level")
         == "SERIALIZABLE"
     )
 
-    # 3. Engine-level AUTOCOMMIT caller AsyncConnection restores AUTOCOMMIT on failure.
+    # 3. Engine-level AUTOCOMMIT caller AsyncConnection temporarily leaves AUTOCOMMIT
+    # for the export transaction and restores AUTOCOMMIT on failure.
     conn_ac = _BoundPgConnStub(
         prior_opt_iso=None, live_iso="READ COMMITTED", on_connect_iso="AUTOCOMMIT"
     )
@@ -10507,7 +10540,8 @@ async def test_run_provenance_clean_postgres_bound_connection_restores_prior_iso
         == "AUTOCOMMIT"
     )
 
-    # 4. Engine-level AUTOCOMMIT overridden on connection to SERIALIZABLE restores SERIALIZABLE.
+    # 4. Engine-level AUTOCOMMIT overridden on connection to SERIALIZABLE keeps
+    # SERIALIZABLE untouched via tx-only isolation.
     conn_override = _BoundPgConnStub(
         prior_opt_iso="SERIALIZABLE",
         live_iso="SERIALIZABLE",
@@ -10524,11 +10558,248 @@ async def test_run_provenance_clean_postgres_bound_connection_restores_prior_iso
         )
     assert not sess_override.in_transaction()
     assert not conn_override.in_transaction()
-    assert conn_override.iso_changes == ["REPEATABLE READ", "SERIALIZABLE"]
+    assert conn_override.iso_changes == []
+    assert conn_override.tx_sql == ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"]
     assert (
         conn_override.sync_connection.get_execution_options().get("isolation_level")
         == "SERIALIZABLE"
     )
+
+
+async def test_load_run_provenance_includes_same_run_invocation_only_tasks_and_excludes_foreign_references() -> (
+    None
+):
+    """Tasks referenced only by same-run tool invocations keep cerebro:task_id,
+    while foreign-run / foreign-org references are excluded on both sides.
+    """
+    from src.core.claims.run_provenance import (
+        build_run_provenance,
+        load_run_provenance_records,
+    )
+    from src.models.db.base import Base
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+
+        org_a_id = uuid.UUID(ORG_A)
+        org_b_id = uuid.UUID(ORG_B)
+        d1 = "11" * 32
+        d2 = "22" * 32
+        d3 = "33" * 32
+
+        async with factory() as db:
+            await _seed_provenance_run(
+                db,
+                ORG_A,
+                "inv-ref-run-a",
+                upload_uri="uploaded-document://16161616-1616-1616-1616-161616161616",
+            )
+            await _seed_provenance_run(
+                db,
+                ORG_A,
+                "inv-ref-run-b",
+                upload_uri="uploaded-document://17171717-1717-1717-1717-171717171717",
+            )
+            await _seed_provenance_run(
+                db,
+                ORG_B,
+                "inv-ref-run-c",
+                upload_uri="uploaded-document://18181818-1818-1818-1818-181818181818",
+            )
+
+            # Same-run tasks with NO attempts and NOT worker-type representatives:
+            # 1) assigned_worker_type=None, referenced only by a Run A invocation.
+            # 2) duplicate assigned_worker_type="literature_review", referenced only by a Run A invocation.
+            # 3) orphan in Run A referenced only by a foreign Run B invocation (must NOT be loaded).
+            # 4) orphan in Run A referenced only by a foreign Org B invocation (must NOT be loaded).
+            db.add_all(
+                [
+                    AgentRunTask(
+                        task_id="inv-ref-run-a-only-none",
+                        run_id="inv-ref-run-a",
+                        organization_id=org_a_id,
+                        task_key="inv-only-none",
+                        task_type="research",
+                        objective="obj",
+                        idempotency_key="inv-ref-run-a-only-none-ik",
+                        assigned_worker_type=None,
+                        input={},
+                        status="succeeded",
+                        created_at=T0 + timedelta(seconds=5),
+                        updated_at=T0 + timedelta(seconds=5),
+                    ),
+                    AgentRunTask(
+                        task_id="inv-ref-run-a-only-dup-worker",
+                        run_id="inv-ref-run-a",
+                        organization_id=org_a_id,
+                        task_key="inv-only-dup",
+                        task_type="research",
+                        objective="obj",
+                        idempotency_key="inv-ref-run-a-only-dup-worker-ik",
+                        assigned_worker_type="literature_review",
+                        input={},
+                        status="succeeded",
+                        created_at=T0 + timedelta(seconds=6),
+                        updated_at=T0 + timedelta(seconds=6),
+                    ),
+                    AgentRunTask(
+                        task_id="inv-ref-run-a-orphan-foreign-run",
+                        run_id="inv-ref-run-a",
+                        organization_id=org_a_id,
+                        task_key="orphan-run-b",
+                        task_type="research",
+                        objective="obj",
+                        idempotency_key="inv-ref-run-a-orphan-foreign-run-ik",
+                        assigned_worker_type=None,
+                        input={},
+                        status="succeeded",
+                        created_at=T0 + timedelta(seconds=7),
+                        updated_at=T0 + timedelta(seconds=7),
+                    ),
+                    AgentRunTask(
+                        task_id="inv-ref-run-a-orphan-foreign-org",
+                        run_id="inv-ref-run-a",
+                        organization_id=org_a_id,
+                        task_key="orphan-org-b",
+                        task_type="research",
+                        objective="obj",
+                        idempotency_key="inv-ref-run-a-orphan-foreign-org-ik",
+                        assigned_worker_type=None,
+                        input={},
+                        status="succeeded",
+                        created_at=T0 + timedelta(seconds=8),
+                        updated_at=T0 + timedelta(seconds=8),
+                    ),
+                ]
+            )
+            await db.flush()
+
+            def _inv(
+                inv_id: str,
+                *,
+                run_id: str,
+                task_id: str,
+                attempt_id: str,
+                org_id: uuid.UUID,
+                offset_s: int,
+            ) -> AgentToolInvocation:
+                return AgentToolInvocation(
+                    tool_invocation_id=inv_id,
+                    run_id=run_id,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    organization_id=org_id,
+                    tool_name="mcp.lookup",
+                    tool_version="1.0.0",
+                    status="succeeded",
+                    capability_scope="plan-issued:mcp.lookup",
+                    idempotency_key=f"{inv_id}-ik",
+                    input={"q": "x"},
+                    input_trust="user_supplied",
+                    input_sha256=d1,
+                    output={"ok": True},
+                    output_trust="external_untrusted",
+                    output_sha256=d2,
+                    capability_decision_effect="allow",
+                    capability_grant_id=f"{inv_id}-grant",
+                    request_fingerprint=d3,
+                    producer_kind="system",
+                    requested_at=T0 + timedelta(seconds=offset_s),
+                    completed_at=T0 + timedelta(seconds=offset_s + 1),
+                )
+
+            db.add_all(
+                [
+                    _inv(
+                        "inv-same-none",
+                        run_id="inv-ref-run-a",
+                        task_id="inv-ref-run-a-only-none",
+                        attempt_id="inv-ref-run-a-att",
+                        org_id=org_a_id,
+                        offset_s=20,
+                    ),
+                    _inv(
+                        "inv-same-dup",
+                        run_id="inv-ref-run-a",
+                        task_id="inv-ref-run-a-only-dup-worker",
+                        attempt_id="inv-ref-run-a-att",
+                        org_id=org_a_id,
+                        offset_s=21,
+                    ),
+                    _inv(
+                        "inv-foreign-run",
+                        run_id="inv-ref-run-a",
+                        task_id="inv-ref-run-b-task",
+                        attempt_id="inv-ref-run-a-att",
+                        org_id=org_a_id,
+                        offset_s=22,
+                    ),
+                    _inv(
+                        "inv-foreign-org",
+                        run_id="inv-ref-run-a",
+                        task_id="inv-ref-run-c-task",
+                        attempt_id="inv-ref-run-a-att",
+                        org_id=org_a_id,
+                        offset_s=23,
+                    ),
+                    _inv(
+                        "inv-from-run-b-to-a-orphan",
+                        run_id="inv-ref-run-b",
+                        task_id="inv-ref-run-a-orphan-foreign-run",
+                        attempt_id="inv-ref-run-b-att",
+                        org_id=org_a_id,
+                        offset_s=24,
+                    ),
+                    _inv(
+                        "inv-from-org-b-to-a-orphan",
+                        run_id="inv-ref-run-a",
+                        task_id="inv-ref-run-a-orphan-foreign-org",
+                        attempt_id="inv-ref-run-c-att",
+                        org_id=org_b_id,
+                        offset_s=25,
+                    ),
+                ]
+            )
+            await db.commit()
+
+        async with factory() as read_db:
+            records = await load_run_provenance_records(
+                read_db, run_id="inv-ref-run-a", organization_id=ORG_A
+            )
+        assert records is not None
+        loaded_task_ids = {t.task_id for t in records.tasks}
+        assert loaded_task_ids == {
+            "inv-ref-run-a-task",
+            "inv-ref-run-a-only-none",
+            "inv-ref-run-a-only-dup-worker",
+        }
+        assert "inv-ref-run-b-task" not in loaded_task_ids
+        assert "inv-ref-run-c-task" not in loaded_task_ids
+        assert "inv-ref-run-a-orphan-foreign-run" not in loaded_task_ids
+        assert "inv-ref-run-a-orphan-foreign-org" not in loaded_task_ids
+
+        doc = build_run_provenance(records)
+        assert (
+            doc["activity"]["cerebro:invocation.inv-same-none"]["cerebro:task_id"]
+            == "inv-ref-run-a-only-none"
+        )
+        assert (
+            doc["activity"]["cerebro:invocation.inv-same-dup"]["cerebro:task_id"]
+            == "inv-ref-run-a-only-dup-worker"
+        )
+        assert (
+            "cerebro:task_id"
+            not in doc["activity"]["cerebro:invocation.inv-foreign-run"]
+        )
+        assert (
+            "cerebro:task_id"
+            not in doc["activity"]["cerebro:invocation.inv-foreign-org"]
+        )
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.integration
@@ -10747,29 +11018,82 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
                 await rc_sess.rollback()
 
             # 4. Clean AsyncSession bound to a caller-supplied PostgreSQL AsyncConnection
-            # restores the caller connection's prior isolation level on success and failure.
+            # preserves inherited isolation (not pinned) and explicit modes on success and failure.
             async with engine.connect() as caller_conn:
                 assert not caller_conn.in_transaction()
-                assert await caller_conn.get_isolation_level() == "READ COMMITTED"
+                assert (
+                    "isolation_level"
+                    not in caller_conn.sync_connection.get_execution_options()
+                )
+                async with caller_conn.begin():
+                    initial_iso = (
+                        await caller_conn.execute(text("SHOW transaction_isolation"))
+                    ).scalar_one()
+                    assert str(initial_iso) == "read committed"
 
-                # 4a) Default READ COMMITTED restored after successful snapshot.
+                # 4a) Inherited mode preserved after successful export: export runs in
+                # REPEATABLE READ, leaves isolation_level unpinned, and changing
+                # session default_transaction_isolation afterward takes effect.
+                from unittest.mock import patch
+
+                from src.repositories.run_lifecycle_repository import (
+                    RunLifecycleRepository,
+                )
+
+                observed_bound_iso: list[str] = []
+                orig_get_run = RunLifecycleRepository.get_run
+
+                async def _observe_bound_iso(
+                    self: Any,
+                    run_id: str,
+                    organization_id: Any = None,
+                ) -> Any:
+                    iso = (
+                        await self.session.execute(text("SHOW transaction_isolation"))
+                    ).scalar_one()
+                    observed_bound_iso.append(str(iso))
+                    return await orig_get_run(
+                        self, run_id, organization_id=organization_id
+                    )
+
                 async with AsyncSession(
                     bind=caller_conn, expire_on_commit=False
                 ) as bound_sess:
-                    rec_bound = await load_run_provenance_records(
-                        bound_sess, run_id="pg-fresh-run", organization_id=ORG_A
-                    )
+                    with patch.object(
+                        RunLifecycleRepository, "get_run", _observe_bound_iso
+                    ):
+                        rec_bound = await load_run_provenance_records(
+                            bound_sess, run_id="pg-fresh-run", organization_id=ORG_A
+                        )
                     assert rec_bound is not None
+                    assert observed_bound_iso == ["repeatable read"]
                     assert not bound_sess.in_transaction()
                     assert not caller_conn.in_transaction()
 
+                assert (
+                    "isolation_level"
+                    not in caller_conn.sync_connection.get_execution_options()
+                )
                 async with caller_conn.begin():
                     next_iso = (
                         await caller_conn.execute(text("SHOW transaction_isolation"))
                     ).scalar_one()
                     assert str(next_iso) == "read committed"
+                    await caller_conn.execute(
+                        text("SET default_transaction_isolation = 'serializable'")
+                    )
 
-                # 4b) Default READ COMMITTED restored after failed snapshot.
+                async with caller_conn.begin():
+                    inherited_after_success = (
+                        await caller_conn.execute(text("SHOW transaction_isolation"))
+                    ).scalar_one()
+                    assert str(inherited_after_success) == "serializable"
+                    await caller_conn.execute(
+                        text("SET default_transaction_isolation = 'read committed'")
+                    )
+
+                # 4b) Inherited mode preserved after failed export: changing
+                # session default_transaction_isolation afterward takes effect.
                 async with AsyncSession(
                     bind=caller_conn, expire_on_commit=False
                 ) as bound_sess:
@@ -10783,11 +11107,46 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
                     assert not bound_sess.in_transaction()
                     assert not caller_conn.in_transaction()
 
+                assert (
+                    "isolation_level"
+                    not in caller_conn.sync_connection.get_execution_options()
+                )
                 async with caller_conn.begin():
                     next_iso_err = (
                         await caller_conn.execute(text("SHOW transaction_isolation"))
                     ).scalar_one()
                     assert str(next_iso_err) == "read committed"
+                    await caller_conn.execute(
+                        text("SET default_transaction_isolation = 'serializable'")
+                    )
+
+                async with caller_conn.begin():
+                    inherited_after_failure = (
+                        await caller_conn.execute(text("SHOW transaction_isolation"))
+                    ).scalar_one()
+                    assert str(inherited_after_failure) == "serializable"
+                    await caller_conn.execute(
+                        text("SET default_transaction_isolation = 'read committed'")
+                    )
+
+                # 4b-ii) Bound session with an after_begin hook (e.g. RLS tenant scoping)
+                # sets transaction isolation BEFORE after_begin queries and preserves inherited mode.
+                from src.models.db.session import scope_to_organization
+
+                async with AsyncSession(
+                    bind=caller_conn, expire_on_commit=False
+                ) as scoped_bound_sess:
+                    scope_to_organization(scoped_bound_sess, ORG_A)
+                    rec_scoped = await load_run_provenance_records(
+                        scoped_bound_sess, run_id="pg-fresh-run", organization_id=ORG_A
+                    )
+                    assert rec_scoped is not None
+                    assert not scoped_bound_sess.in_transaction()
+                    assert not caller_conn.in_transaction()
+                assert (
+                    "isolation_level"
+                    not in caller_conn.sync_connection.get_execution_options()
+                )
 
                 # 4c) Explicit SERIALIZABLE restored on both success and failure.
                 await caller_conn.execution_options(isolation_level="SERIALIZABLE")

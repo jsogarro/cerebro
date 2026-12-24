@@ -17,6 +17,7 @@ from sqlalchemy import (
     and_,
     case,
     cast,
+    event,
     exists,
     func,
     literal,
@@ -222,19 +223,32 @@ def _postgres_connection_is_autocommit(
     )
 
 
-async def _capture_postgres_connection_isolation(
-    conn: AsyncConnection,
-) -> str | None:
-    opt_iso = _connection_explicit_isolation_option(conn)
-    if opt_iso is not None:
-        return opt_iso
-    if _postgres_connection_is_autocommit(conn):
-        return "AUTOCOMMIT"
-    get_iso = getattr(conn, "get_isolation_level", None)
-    if callable(get_iso):
-        iso = await get_iso()
-        return str(iso) if iso is not None else None
-    return None
+async def _begin_postgres_repeatable_read_on_connection(
+    session: AsyncSession,
+) -> Any:
+    """Set REPEATABLE READ for this export transaction without mutating connection options."""
+    sync_session = getattr(session, "sync_session", None)
+    if sync_session is None:
+        pg_conn = await session.connection()
+        await pg_conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+        return pg_conn
+
+    applied = False
+
+    def _set_tx_isolation(_sess: Any, _tx: Any, sync_conn: Any) -> None:
+        nonlocal applied
+        if not applied:
+            applied = True
+            sync_conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+
+    event.listen(sync_session, "after_begin", _set_tx_isolation, insert=True)
+    try:
+        pg_conn = await session.connection()
+    finally:
+        event.remove(sync_session, "after_begin", _set_tx_isolation)
+    if not applied:
+        await pg_conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+    return pg_conn
 
 
 async def _restore_postgres_connection_isolation(
@@ -952,10 +966,14 @@ async def _load_participating_tasks(
     run_id: str,
     organization_id: uuid.UUID,
 ) -> list[AgentRunTask]:
-    """Load only tasks referenced by attempts or one representative per worker type."""
+    """Load only tasks referenced by attempts, tool invocations, or one representative per worker type."""
     attempt_task_ids = select(AgentTaskAttempt.task_id).where(
         AgentTaskAttempt.run_id == run_id,
         AgentTaskAttempt.organization_id == organization_id,
+    )
+    invocation_task_ids = select(AgentToolInvocation.task_id).where(
+        AgentToolInvocation.run_id == run_id,
+        AgentToolInvocation.organization_id == organization_id,
     )
     trimmed_worker = _trimmed_worker_expr(session)
     worker_ranked = (
@@ -981,6 +999,7 @@ async def _load_participating_tasks(
             AgentRunTask.organization_id == organization_id,
             or_(
                 AgentRunTask.task_id.in_(attempt_task_ids),
+                AgentRunTask.task_id.in_(invocation_task_ids),
                 AgentRunTask.id.in_(rep_task_pks),
             ),
         )
@@ -1295,15 +1314,17 @@ async def load_run_provenance_records_with_limit(
         caller_conn = (
             session_bind if isinstance(session_bind, AsyncConnection) else None
         )
-        prior_isolation = (
-            await _capture_postgres_connection_isolation(caller_conn)
-            if caller_conn is not None
-            else None
+        restore_autocommit = (
+            caller_conn is not None
+            and _postgres_connection_is_autocommit(caller_conn, session=session)
         )
         try:
-            pg_conn = await session.connection(
-                execution_options={"isolation_level": "REPEATABLE READ"}
-            )
+            if caller_conn is not None and not restore_autocommit:
+                pg_conn = await _begin_postgres_repeatable_read_on_connection(session)
+            else:
+                pg_conn = await session.connection(
+                    execution_options={"isolation_level": "REPEATABLE READ"}
+                )
             return await _load_records_on_connection(pg_conn, spec)
         finally:
             try:
@@ -1314,10 +1335,13 @@ async def load_run_provenance_records_with_limit(
                     preexisting_keys=preexisting_keys,
                 )
             finally:
-                if caller_conn is not None and prior_isolation is not None:
-                    await _restore_postgres_connection_isolation(
-                        caller_conn, prior_isolation
-                    )
+                if caller_conn is not None:
+                    if restore_autocommit:
+                        await _restore_postgres_connection_isolation(
+                            caller_conn, "AUTOCOMMIT"
+                        )
+                    elif _bind_in_transaction(caller_conn):
+                        await _await_uninterruptible(caller_conn.rollback())
 
     async with _sqlite_read_snapshot(session) as snapshot_conn:
         conn = (

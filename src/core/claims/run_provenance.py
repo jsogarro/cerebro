@@ -628,17 +628,24 @@ def _is_credential_query_param(name: str) -> bool:
 
 
 def _segment_has_credential_param(segment: str) -> bool:
-    cur = segment
-    while "=" in cur:
-        key, _, val = cur.partition("=")
-        if val and val != REDACTION_MARKER:
-            stripped = key.strip()
+    seg_len = len(segment)
+    marker_len = len(REDACTION_MARKER)
+    start = 0
+    while True:
+        eq = segment.find("=", start)
+        if eq == -1:
+            return False
+        val_start = eq + 1
+        val_len = seg_len - val_start
+        if val_len > 0 and not (
+            val_len == marker_len and segment.startswith(REDACTION_MARKER, val_start)
+        ):
+            stripped = segment[start:eq].strip()
             parts = _KEY_SPACE_RE.split(stripped) if stripped else []
             candidates = (stripped, parts[-1]) if len(parts) > 1 else (stripped,)
             if any(cand and _is_credential_query_param(cand) for cand in candidates):
                 return True
-        cur = val
-    return False
+        start = val_start
 
 
 def _text_has_unredacted_credential_param(text: str) -> bool:

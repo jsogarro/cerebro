@@ -6084,33 +6084,29 @@ def test_build_run_provenance_fails_closed_on_deeply_nested_jose_header_recursio
 
 
 @pytest.mark.asyncio
-async def test_capture_and_restore_postgres_connection_isolation_real_async_connection() -> (
+async def test_postgres_autocommit_detection_and_restore_real_async_connection() -> (
     None
 ):
     from sqlalchemy.ext.asyncio import create_async_engine
 
     from src.core.claims._provenance_loader import (
-        _capture_postgres_connection_isolation,
+        _postgres_connection_is_autocommit,
         _restore_postgres_connection_isolation,
     )
 
-    # 1. Default engine + explicit connection AUTOCOMMIT must capture AUTOCOMMIT (not SERIALIZABLE).
+    # 1. Default engine + explicit connection AUTOCOMMIT detects AUTOCOMMIT and restores it.
     default_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         async with default_engine.connect() as conn:
             assert not hasattr(conn, "get_execution_options")
-            assert await _capture_postgres_connection_isolation(conn) == "SERIALIZABLE"
+            assert _postgres_connection_is_autocommit(conn) is False
 
             await conn.execution_options(isolation_level="AUTOCOMMIT")
-            captured_ac = await _capture_postgres_connection_isolation(conn)
-            assert captured_ac == "AUTOCOMMIT"
+            assert _postgres_connection_is_autocommit(conn) is True
 
             await conn.execution_options(isolation_level="SERIALIZABLE")
-            assert (
-                conn.sync_connection.get_execution_options().get("isolation_level")
-                == "SERIALIZABLE"
-            )
-            await _restore_postgres_connection_isolation(conn, captured_ac)
+            assert _postgres_connection_is_autocommit(conn) is False
+            await _restore_postgres_connection_isolation(conn, "AUTOCOMMIT")
             assert (
                 conn.sync_connection.get_execution_options().get("isolation_level")
                 == "AUTOCOMMIT"
@@ -6121,40 +6117,28 @@ async def test_capture_and_restore_postgres_connection_isolation_real_async_conn
     finally:
         await default_engine.dispose()
 
-    # 2. Engine default AUTOCOMMIT + explicit connection SERIALIZABLE must capture SERIALIZABLE
-    # (the reverse error would flip caller writes to autocommit).
+    # 2. Engine default AUTOCOMMIT + explicit connection SERIALIZABLE is NOT autocommit.
     ac_engine = create_async_engine(
         "sqlite+aiosqlite:///:memory:", isolation_level="AUTOCOMMIT"
     )
     try:
         async with ac_engine.connect() as conn:
-            assert await _capture_postgres_connection_isolation(conn) == "AUTOCOMMIT"
+            assert _postgres_connection_is_autocommit(conn) is True
 
             await conn.execution_options(isolation_level="SERIALIZABLE")
-            captured_ser = await _capture_postgres_connection_isolation(conn)
-            assert captured_ser == "SERIALIZABLE"
-
-            await conn.execution_options(isolation_level="AUTOCOMMIT")
-            await _restore_postgres_connection_isolation(conn, captured_ser)
-            assert (
-                conn.sync_connection.get_execution_options().get("isolation_level")
-                == "SERIALIZABLE"
-            )
-            fairy = conn.sync_connection._dbapi_connection
-            assert fairy is not None
-            assert fairy.dbapi_connection.isolation_level == ""
+            assert _postgres_connection_is_autocommit(conn) is False
     finally:
         await ac_engine.dispose()
 
-    # 3. Engine created via execution_options(isolation_level="AUTOCOMMIT") preserves
+    # 3. Engine created via execution_options(isolation_level="AUTOCOMMIT") detects
     # AUTOCOMMIT by default and respects per-connection override to SERIALIZABLE.
     base_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         opt_ac_engine = base_engine.execution_options(isolation_level="AUTOCOMMIT")
         async with opt_ac_engine.connect() as conn:
-            assert await _capture_postgres_connection_isolation(conn) == "AUTOCOMMIT"
+            assert _postgres_connection_is_autocommit(conn) is True
             await conn.execution_options(isolation_level="SERIALIZABLE")
-            assert await _capture_postgres_connection_isolation(conn) == "SERIALIZABLE"
+            assert _postgres_connection_is_autocommit(conn) is False
     finally:
         await base_engine.dispose()
 
@@ -6354,3 +6338,175 @@ async def test_load_run_provenance_records_rejects_active_pg_autocommit_even_whe
     )
     assert loaded is not None
     assert data_reads == ["run-1"]
+
+
+@pytest.mark.asyncio
+async def test_begin_postgres_repeatable_read_on_connection_orders_before_existing_after_begin() -> (
+    None
+):
+    from sqlalchemy import event, text
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    from src.core.claims._provenance_loader import (
+        _begin_postgres_repeatable_read_on_connection,
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            executed: list[str] = []
+            orig_execute = conn.sync_connection.execute
+
+            def _recording_execute(stmt: Any, *args: Any, **kwargs: Any) -> Any:
+                sql = str(stmt).strip()
+                executed.append(sql)
+                if sql.upper() == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ":
+                    return None
+                return orig_execute(stmt, *args, **kwargs)
+
+            conn.sync_connection.execute = _recording_execute  # type: ignore[method-assign]
+
+            async with AsyncSession(bind=conn, expire_on_commit=False) as sess:
+
+                def _existing_after_begin(_s: Any, _tx: Any, sync_conn: Any) -> None:
+                    sync_conn.execute(text("SELECT 1"))
+
+                event.listen(sess.sync_session, "after_begin", _existing_after_begin)
+                pg_conn = await _begin_postgres_repeatable_read_on_connection(sess)
+                assert pg_conn is conn
+                assert executed == [
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+                    "SELECT 1",
+                ]
+                assert (
+                    "isolation_level"
+                    not in conn.sync_connection.get_execution_options()
+                )
+                await sess.rollback()
+
+                # Temporary after_begin listener must be removed so subsequent
+                # transactions on the same session do not emit SET TRANSACTION.
+                executed.clear()
+                await sess.connection()
+                assert executed == ["SELECT 1"]
+                await sess.rollback()
+    finally:
+        await engine.dispose()
+
+
+def test_segment_has_credential_param_scans_linearly_in_equals_count_without_suffix_copying() -> (
+    None
+):
+    from dataclasses import replace
+
+    from src.core.claims.run_provenance import _segment_has_credential_param
+
+    class _CopyTrackingStr(str):
+        copied_chars = 0
+
+        def _track(self, val: str) -> _CopyTrackingStr:
+            type(self).copied_chars += len(val)
+            return _CopyTrackingStr(val)
+
+        def partition(self, sep: str) -> tuple[str, str, str]:
+            head, mid, tail = super().partition(sep)
+            return self._track(head), mid, self._track(tail)
+
+        def rpartition(self, sep: str) -> tuple[str, str, str]:
+            head, mid, tail = super().rpartition(sep)
+            return self._track(head), mid, self._track(tail)
+
+        def split(self, sep: str | None = None, maxsplit: int = -1) -> list[str]:
+            parts = super().split(sep, maxsplit)
+            return [self._track(p) for p in parts]
+
+        def rsplit(self, sep: str | None = None, maxsplit: int = -1) -> list[str]:
+            parts = super().rsplit(sep, maxsplit)
+            return [self._track(p) for p in parts]
+
+        def __getitem__(self, key: Any) -> str:
+            res = super().__getitem__(key)
+            if isinstance(key, slice):
+                return self._track(res)
+            return res
+
+    counts: dict[int, int] = {}
+    for n in (1_000, 4_000):
+        _CopyTrackingStr.copied_chars = 0
+        seg = _CopyTrackingStr("a=" * n + "x")
+        assert _segment_has_credential_param(seg) is False
+        counts[n] = _CopyTrackingStr.copied_chars
+
+    assert counts[4_000] <= len("a=" * 4_000 + "x") * 2
+    assert counts[4_000] / max(counts[1_000], 1) <= 5.0
+
+    # Behavioral parity across edge cases with many '=' characters.
+    assert _segment_has_credential_param("a=" * 2_000 + "token=SECRET_VAL") is True
+    assert _segment_has_credential_param("a=" * 2_000 + "token=[REDACTED]") is False
+    assert _segment_has_credential_param("a=" * 2_000 + "token=[REDACTED]extra") is True
+    assert _segment_has_credential_param("a=" * 2_000 + "token=") is False
+    assert _segment_has_credential_param("=" * 4_000 + "api_key=SECRET_VAL") is True
+    assert _segment_has_credential_param("=" * 4_000 + "api_key=[REDACTED]") is False
+    assert _segment_has_credential_param("foo, api_key = SECRET_VAL") is True
+
+    # End-to-end build_run_provenance preserves benign '='-heavy URI and redacts
+    # credential-bearing '='-heavy URI without leaking secret values.
+    base = _make_fixture_records()
+    benign_uri = "https://papers.example.org/p?k=" + ("a=" * 10_000) + "x"
+    secret_uri = (
+        "https://papers.example.org/p?k="
+        + ("a=" * 10_000)
+        + "token=EQUALS_SCAN_SECRET_9911"
+    )
+    extra_evidence = (
+        AgentEvidence(
+            evidence_id="ev-eq-benign",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="search_result",
+            source_uri=benign_uri,
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            producer_tool_invocation_id="inv-1",
+            parent_evidence_ids=[],
+            acquired_at=T0 + timedelta(seconds=40),
+        ),
+        AgentEvidence(
+            evidence_id="ev-eq-secret",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="search_result",
+            source_uri=secret_uri,
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:10-20",
+            locator_scheme="bytes",
+            locator_start=10,
+            locator_end=20,
+            trust="external_untrusted",
+            producer_kind="system",
+            producer_tool_invocation_id="inv-1",
+            parent_evidence_ids=[],
+            acquired_at=T0 + timedelta(seconds=41),
+        ),
+    )
+    doc = build_run_provenance(
+        replace(base, evidence=(*base.evidence, *extra_evidence))
+    )
+    assert "EQUALS_SCAN_SECRET_9911" not in json.dumps(doc)
+    assert (
+        doc["entity"]["cerebro:evidence.ev-eq-benign"]["cerebro:source_uri"]
+        == benign_uri
+    )
+    assert (
+        doc["entity"]["cerebro:evidence.ev-eq-secret"]["cerebro:source_uri"]
+        == "https://papers.example.org/p?k=[REDACTED]"
+    )
