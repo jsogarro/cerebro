@@ -610,11 +610,44 @@ async def test_step5_recorder_isolation_on_exception_and_real_constraint_error(
     )
 
     # Part A: resolve_work raises RuntimeError after writing a pending Work row.
-    # Savepoint must roll back that Work row, and must run inside a nested tx before commit.
+    # Savepoint must roll back that Work row, and must run inside the same outer
+    # transaction as evidence recording before commit.
+    from src.repositories.evidence_repository import EvidenceRepository
+
     observed_nested: list[bool] = []
+    evidence_txs: list[Any] = []
+    resolve_txs: list[Any] = []
+    events: list[str] = []
+    committed_counts_during_resolve: list[int] = []
+
+    orig_record_evidence = EvidenceRepository.record_evidence
+    orig_commit = AsyncSession.commit
+
+    async def _track_record_evidence(
+        self: EvidenceRepository, *args: Any, **kwargs: Any
+    ) -> Any:
+        result = await orig_record_evidence(self, *args, **kwargs)
+        evidence_txs.append(self.session.get_transaction())
+        events.append("evidence")
+        return result
+
+    async def _track_commit(self: AsyncSession) -> None:
+        events.append("commit")
+        await orig_commit(self)
+
+    monkeypatch.setattr(EvidenceRepository, "record_evidence", _track_record_evidence)
+    monkeypatch.setattr(AsyncSession, "commit", _track_commit)
+
+    async def _count_committed_evidence() -> int:
+        async with session_factory() as reader:
+            rows = (await reader.execute(select(AgentEvidence))).scalars().all()
+            return len(rows)
 
     async def _raise_runtime(self: WorkRepository, **kwargs: Any) -> Any:
         observed_nested.append(self.session.in_nested_transaction())
+        resolve_txs.append(self.session.get_transaction())
+        events.append("resolve")
+        committed_counts_during_resolve.append(await _count_committed_evidence())
         self.session.add(Work(id=uuid.uuid4(), organization_id=ORG_ID, created_at=NOW))
         await self.session.flush()
         raise RuntimeError("boom during work resolution")
@@ -643,10 +676,16 @@ async def test_step5_recorder_isolation_on_exception_and_real_constraint_error(
     assert len(res1["recorded"]) == 1
     assert observed_nested == [True]
     assert after_failures_1 == before_failures + 1
+    assert evidence_txs[0] is not None and evidence_txs[0] is resolve_txs[0]
+    assert committed_counts_during_resolve == [0]
+    assert events == ["evidence", "resolve", "commit"]
 
     # Part B: a real unique-constraint IntegrityError inside resolve_work.
     async def _real_unique_error(self: WorkRepository, **kwargs: Any) -> Any:
         observed_nested.append(self.session.in_nested_transaction())
+        resolve_txs.append(self.session.get_transaction())
+        events.append("resolve")
+        committed_counts_during_resolve.append(await _count_committed_evidence())
         work = Work(id=uuid.uuid4(), organization_id=ORG_ID, created_at=NOW)
         self.session.add(work)
         await self.session.flush()
@@ -696,6 +735,16 @@ async def test_step5_recorder_isolation_on_exception_and_real_constraint_error(
     assert len(res2["recorded"]) == 1
     assert observed_nested == [True, True]
     assert after_failures_2 == after_failures_1 + 1
+    assert evidence_txs[1] is not None and evidence_txs[1] is resolve_txs[1]
+    assert committed_counts_during_resolve == [0, 1]
+    assert events == [
+        "evidence",
+        "resolve",
+        "commit",
+        "evidence",
+        "resolve",
+        "commit",
+    ]
 
     # Both evidence rows committed; neither rolled-back Work row persisted; session usable.
     async with session_factory() as session:
