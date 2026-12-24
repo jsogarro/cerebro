@@ -136,8 +136,9 @@ async def build_harvest_service(
 ) -> AsyncIterator[tuple[DirectExecutionService, PersistedExecutionAuthorityResolver]]:
     """Yield a judging-off service bound to the evaluation database only.
 
-    No dispatcher, relay or event publisher is built, and the resolver is not
-    warmed from snapshots: it resolves only the bindings minted in this process.
+    No dispatcher, relay or event publisher is built. The resolver has no
+    session factory and resolves only bindings cached in this process via
+    ``cache_binding``.
     """
     if not settings.EVAL_RUN_DATABASE_URL:
         raise LiveEnvironmentError("EVAL_RUN_DATABASE_URL is not set")
