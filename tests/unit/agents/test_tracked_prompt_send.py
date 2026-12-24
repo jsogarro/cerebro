@@ -677,9 +677,7 @@ class TestWhichCallsCarryPromptBinding:
         csv_rows = "\n".join(["x,y", *[f"{i},{i * 2}" for i in range(1, 13)]])
         dataset = parse_csv_tabular(csv_rows)
 
-        analysis = await agent.analyze_tabular_correlation(
-            dataset, columns=["x", "y"]
-        )
+        analysis = await agent.analyze_tabular_correlation(dataset, columns=["x", "y"])
 
         assert analysis["method"] == "spearman"
         stat_calls = [c for c in recorded if c.tool_name == "mcp.analyze_statistics"]
@@ -1001,16 +999,16 @@ class TestPlanPathCompletesWithAdmittedPins:
         sent: list[str] = []
 
         class _StubProvider:
-            def estimate_cost(self, _prompt: int, _completion: int, _model: str) -> float:
+            def estimate_cost(
+                self, _prompt: int, _completion: int, _model: str
+            ) -> float:
                 return 0.001
 
             def _get_model_context_window(self, _model: str) -> int:
                 return 100_000
 
         class _StubRouter:
-            registry = type(
-                "_Reg", (), {"providers": {"gemini": _StubProvider()}}
-            )()
+            registry = type("_Reg", (), {"providers": {"gemini": _StubProvider()}})()
 
             async def route_and_generate(
                 self, request: Any, *, routing_decision: dict[str, Any]

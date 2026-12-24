@@ -353,9 +353,7 @@ class TestLiteratureReviewAgent:
                 ]
             )
         )
-        agent._send_with_routing = AsyncMock(
-            side_effect=Exception("Gemini API error")
-        )
+        agent._send_with_routing = AsyncMock(side_effect=Exception("Gemini API error"))
 
         task = AgentTask(
             id="lit-007",

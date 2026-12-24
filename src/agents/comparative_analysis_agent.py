@@ -820,9 +820,11 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
             "statistical_tests": len(statistical_data.get("tests_performed", [])),
         }
 
-        content, _confidence, rendered_prompt = (
-            await self._generate_tracked_with_routing(task, enhanced_input)
-        )
+        (
+            content,
+            _confidence,
+            rendered_prompt,
+        ) = await self._generate_tracked_with_routing(task, enhanced_input)
 
         try:
             if content is None:

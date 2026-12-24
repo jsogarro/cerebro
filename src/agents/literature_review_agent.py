@@ -708,9 +708,11 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         enhanced_input = input_data.copy()
         enhanced_input["found_sources"] = selection.rendered_sources
 
-        content, _confidence, rendered_prompt = (
-            await self._generate_tracked_with_routing(task, enhanced_input)
-        )
+        (
+            content,
+            _confidence,
+            rendered_prompt,
+        ) = await self._generate_tracked_with_routing(task, enhanced_input)
         if content is None:
             raise LiteratureAnalysisError("no_model_output")
         try:

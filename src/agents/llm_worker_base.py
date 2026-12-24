@@ -674,9 +674,7 @@ class LLMWorkerAgentBase(BaseAgent):
                     f"prompt identity verification refused for {rendered.binding.prompt_id!r}: "
                     "admitted pinned_versions has no digest for this prompt"
                 )
-            verified = build_prompt_identity_verifier().verify(
-                rendered, pinned=pinned
-            )
+            verified = build_prompt_identity_verifier().verify(rendered, pinned=pinned)
         else:
             verified = build_prompt_identity_verifier().verify(
                 rendered,

@@ -64,9 +64,7 @@ class TestAgentPromptRegistryAndPinsAgree:
         "agent_type",
         sorted(agent_prompts.AGENT_PROMPT_TEMPLATE_METADATA.keys()),
     )
-    def test_registry_digest_matches_agent_prompt_pin(
-        self, agent_type: str
-    ) -> None:
+    def test_registry_digest_matches_agent_prompt_pin(self, agent_type: str) -> None:
         pin = agent_prompts.get_agent_prompt_pin(agent_type)
         assert pin is not None
         assert pin.content_sha256 is not None
@@ -178,7 +176,9 @@ class TestBuildToolBoundaryVerifiesPrompts:
             ),
         )
 
-        with pytest.raises(PromptBindingRefusedError, match="no template is registered"):
+        with pytest.raises(
+            PromptBindingRefusedError, match="no template is registered"
+        ):
             await boundary.invoke(
                 **invoke_kwargs(
                     prompt=unknown_prompt,
@@ -202,7 +202,9 @@ class TestBuildToolBoundaryVerifiesPrompts:
         unwired = ToolBoundary(**boundary_dependencies)
         unwired.register(echo_spec)
 
-        with pytest.raises(PromptBindingRefusedError, match="no PromptIdentityVerifier"):
+        with pytest.raises(
+            PromptBindingRefusedError, match="no PromptIdentityVerifier"
+        ):
             await unwired.invoke(
                 **invoke_kwargs(
                     prompt=rendered,
@@ -260,8 +262,7 @@ class TestReplayFollowsModelTurn:
         assert handler_calls == 1
         assert first.succeeded and replay.succeeded
         assert (
-            replay.invocation.tool_invocation_id
-            == first.invocation.tool_invocation_id
+            replay.invocation.tool_invocation_id == first.invocation.tool_invocation_id
         )
         assert replay.invocation.prompt_binding == turn_one.binding
 
@@ -365,9 +366,15 @@ class TestAdmittedPinsAndMCPForwarding:
 
         assert cit["success"] is True
         assert kg["success"] is True
-        bindings = [inv.prompt_binding for inv in store.invocations if inv.status.value == "succeeded"]
+        bindings = [
+            inv.prompt_binding
+            for inv in store.invocations
+            if inv.status.value == "succeeded"
+        ]
         assert len(bindings) == 2
-        assert all(b is not None and b.template_sha256 == pin.content_sha256 for b in bindings)
+        assert all(
+            b is not None and b.template_sha256 == pin.content_sha256 for b in bindings
+        )
 
         stale_integration = MCPIntegration(
             mcp_client=client,
@@ -443,4 +450,3 @@ class TestAdmittedPinsAndMCPForwarding:
 
         ctx = DirectExecutionService._durable_agent_task_context(status)
         assert ctx[PINNED_VERSIONS_CONTEXT_KEY] == pins
-
