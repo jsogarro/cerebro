@@ -6,7 +6,7 @@ Two clients talk to the HTTP API: the `research-cli` command-line tool in `src/c
 
 | Feature | Status | Entry point | Source |
 |---|---|---|---|
-| `research-cli` commands (`agents`, `authority`, `projects`, `runs`, `tokens`, `config`, `health`, `completion`) | Active | `research-cli` | `src/cli/main.py` (`cli`) |
+| `research-cli` commands (`agents`, `authority`, `library`, `projects`, `runs`, `tokens`, `config`, `health`, `completion`) | Active | `research-cli` | `src/cli/main.py` (`cli`) |
 | Progress streaming over WebSocket | Active | `research-cli projects progress ID --stream` | `src/cli/websocket_client.py` (`CLIWebSocketClient`) |
 | Web workbench: sign-in and sign-out | Active | `/login`, header sign-out | `cerebro/web/src/pages/Login.tsx`, `cerebro/web/src/api/session.ts` |
 | Web workbench: research projects, agents list, memory | Active | `/app/research`, `/app/agents`, `/app/memory` | `cerebro/web/src/api/research.ts`, `cerebro/web/src/api/agents.ts`, `cerebro/web/src/api/memory.ts` |
@@ -123,6 +123,13 @@ Notes on individual commands:
 
 `runs detail` and `runs evaluations` report unevaluated dimensions explicitly as `not_attempted`. `runs history --follow` and `runs follow` send the bearer token in the `Authorization` header (never the URL), deduplicate replayed frames by `idempotency_key`, resume using `Last-Event-ID` across bounded reconnects, stop on terminal run events, and exit non-zero with the last cursor when reconnects are exhausted. `runs cancel` prints the server's returned status (`cancelling`, `cancelled`, or terminal state) without claiming a vendor refund.
 
+**`research-cli library`** (operator, direct database access via `DATABASE_URL`)
+
+| Command | Arguments and options | Effect |
+|---|---|---|
+| `backfill-works` | `--organization-id` (required UUID) | Walks existing `source_snapshot` artifacts carrying a `bibliography` and resolves works idempotently; prints counts including `identity_conflict`. |
+| `unlink-snapshot` | `CONTENT_SHA256`; `--organization-id` (required UUID) | Removes the snapshot's `work_snapshots` rows and every `work_identifiers` row asserted by that digest. |
+
 ### Output formats
 
 `--format` selects `table`, `json`, `yaml` or `csv` for the `projects` commands that print projects or progress. Project lists and single projects support all four formats, with `csv` rendered by `tabulate`. Progress is rendered as `table` text for both `table` and `csv`. The `agents` commands print with Rich and ignore `--format`.
@@ -178,7 +185,7 @@ The compose `web` service builds `cerebro/web/Dockerfile` (a Node 20 build stage
 
 - `pyproject.toml`: `[project.scripts]` entry `research-cli`
 - `src/cli/main.py`: root group, `config`, `health`, `completion`
-- `src/cli/commands/agents.py`, `src/cli/commands/authority.py`, `src/cli/commands/projects.py`, `src/cli/commands/runs.py`, `src/cli/commands/tokens.py`: command groups
+- `src/cli/commands/agents.py`, `src/cli/commands/authority.py`, `src/cli/commands/library.py`, `src/cli/commands/projects.py`, `src/cli/commands/runs.py`, `src/cli/commands/tokens.py`: command groups
 - `src/cli/client.py`: `ResearchAPIClient`, `APIError`, retry policy, token subject decoding
 - `src/cli/config.py`: `CLIConfig` and the `RESEARCH_*` variables
 - `src/cli/formatters.py`: `OutputFormatter` for table, JSON, YAML and CSV

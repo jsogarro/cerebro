@@ -62,6 +62,9 @@ Seventeen tables extend `Base` directly and carry their own columns:
 | `revision_items` | `id`, `PortableUUID` | no |
 | `agent_evaluation_results` | `id`, `PortableUUID` | yes |
 | `mfa_recovery_codes` | `id`, `PortableUUID` | no |
+| `works` | `id`, `PortableUUID` | no |
+| `work_identifiers` | `id`, `PortableUUID` | no |
+| `work_snapshots` | `id`, `PortableUUID` | no |
 
 The other 21 tables extend `BaseModel`, so they have soft deletion. `generated_reports` and `report_formats` redeclare `id` as `postgresql.UUID(as_uuid=True)` with `uuid4` as the default instead of `PortableUUID`.
 
@@ -112,6 +115,9 @@ The models declare 38 tables.
 | `experiment_assignments` | `ExperimentAssignment` | `experiment.py` | `organization_id`, nullable | `tenant_isolation_experiment_assignments` (FORCE) | no | online A/B experimentation |
 | `experiment_results` | `ExperimentResult` | `experiment.py` | `organization_id`, nullable | `tenant_isolation_experiment_results` (FORCE) | no | online A/B experimentation |
 | `experiment_analyses` | `ExperimentAnalysis` | `experiment.py` | `organization_id`, nullable | `tenant_isolation_experiment_analyses` (FORCE) | no | online A/B experimentation |
+| `works` | `Work` | `work.py` | `organization_id`, not null | `tenant_isolation_works` (FORCE) | no | cross-run paper identity |
+| `work_identifiers` | `WorkIdentifier` | `work.py` | `organization_id`, not null | `tenant_isolation_work_identifiers` (FORCE) | no | cross-run paper identity |
+| `work_snapshots` | `WorkSnapshot` | `work.py` | `organization_id`, not null | `tenant_isolation_work_snapshots` (FORCE) | no | cross-run paper identity |
 
 Authentication tables are described in [authentication and tenancy](04-authentication-and-tenancy.md), audit and alert tables in [security, audit and observability](12-security-audit-observability.md), research and checkpoint tables in [research execution](05-research-execution.md), report tables in [reports](11-reports.md), run and event tables in [durable runs and events](08-durable-runs-and-events.md) and capability, invocation, artifact, evidence and claim tables in [tool boundary and evidence](09-tool-boundary-and-evidence.md).
 
@@ -149,6 +155,7 @@ Columns: `workflow_id`, `project_id` (foreign key to `research_projects.id`), `r
 - `agent_evidence`: citations of snapshot spans, each referencing an artifact and optionally the invocation that produced it.
 - `agent_claim_supports`: one verdict row per material claim of an artifact.
 - `agent_evaluation_results`: one evaluator outcome per row (`passed`, `failed`, `error` or `abstained`), appended on every evaluation. The canonical view of a run is the latest row per `(evaluator_id, evaluator_version, dimension, subject_id)` by the database `recorded_at`. A dimension with no row was not evaluated and is reported as `not_attempted`, never as a pass. `EvaluationResultRepository` requires an organization on every read and write.
+- `works`, `work_identifiers`, `work_snapshots`: cross-run paper identity within an organization. `works` holds one row per paper; `work_identifiers` maps normalized `(organization_id, scheme, value)` pairs (`scheme` constrained to `'doi'`, `'arxiv'`, `'pmid'`) to `work_id` and records `asserted_by_content_sha256` so bad provider assertions can be removed via `WorkRepository.unlink_snapshot`; `work_snapshots` maps `(organization_id, work_id, content_sha256)` so distinct papers with identical snapshot bytes keep separate links. Both child tables enforce a composite foreign key `(work_id, organization_id)` to `works (id, organization_id)`.
 
 ## Tenancy in the data layer
 
@@ -205,12 +212,13 @@ Repository modules:
 | `EvidenceRepository` | `AgentEvidence` | session only | `record_evidence`, `get_evidence`, `list_evidence_for_run`; raises `EvidenceDigestMismatchError` |
 | `ClaimSupportRepository` | `AgentClaimSupport` | session only | `record_claim_support`, `get_claim_support`, `list_claim_supports_for_claim` |
 | `ExperimentRepository` | `Experiment`, `ExperimentVariant`, `ExperimentAssignment`, `ExperimentResult`, `ExperimentAnalysis` | session only | `create_experiment`, `get_experiment`, `list_experiments`, `find_active_experiment`, `assign_subject`, `assign_for_run`, `record_outcome`, `record_analysis` |
+| `WorkRepository` | `Work`, `WorkIdentifier`, `WorkSnapshot` | session only | `resolve_work`, `unlink_snapshot`; module function `backfill_works` |
 
 The "session only" repositories take an `AsyncSession` in the constructor and `organization_id` on every method. They write through the Pydantic contracts in `src/core/contracts/` (`Run`, `Task`, `Attempt`, `ToolInvocation`, `Artifact`, `Evidence`, `ClaimSupport`) and never re-implement the state machines. No module under `src/repositories/` exists for `audit_logs`, `oauth_accounts` or `security_alerts`. `src/repositories/__init__.py` re-exports `BaseRepository`, `CheckpointRepository`, `ResearchRepository`, `ResultRepository`, `RunConfigSnapshotRepository`, `RunEventRepository`, `RunLifecycleRepository`, `UserRepository`, `hash_configuration` and the tenant helpers; the remaining repositories are imported from their own modules.
 
 ## Migrations
 
-Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `a1f4c8e2d9b7`:
+Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `c7e1a3b9d4f2`:
 
 | Revision | Purpose |
 |---|---|
@@ -248,6 +256,8 @@ Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DA
 | `f7b2c8d9e3a4` | partial index `idx_agent_artifact_org_upload_uri` on `agent_artifacts (organization_id, storage_uri)` for `uploaded-document://` evidence artifacts |
 | `d8f2a9c4b6e1` | `organization_id` and FORCE row-level security on the five experiment tables, tenant-scoped `uq_experiments_org_name`, `experiment_results.run_id`, and partial unique index `uq_experiment_result_exp_metric_run` |
 | `a1f4c8e2d9b7` | extends `uploaded_documents.media_type` CHECK constraint (`ck_uploaded_documents_media_type`) to allow `'csv'` |
+| `b2c3d4e5f6a7` | adds nullable `replay_scope_tag` column to `agent_tool_invocations` |
+| `c7e1a3b9d4f2` | `works`, `work_identifiers`, `work_snapshots` with composite tenant FKs, uniqueness and CHECK constraints, and forced `NULLIF` tenant row-level security policies |
 
 Migrations that create row-level security or triggers do so inside an `_is_postgresql()` guard; on another dialect they create tables and indexes only.
 
@@ -287,7 +297,7 @@ When `settings.DATABASE_URL` contains `sqlite`, the API lifespan calls `Base.met
 - `src/models/db/research_project.py`, `research_result.py`, `workflow_checkpoint.py`: research tables
 - `src/models/db/generated_report.py`: report tables
 - `src/models/db/run_lifecycle.py`, `run_config_snapshot.py`, `run_event.py`: durable run tables
-- `src/models/db/capability.py`, `tool_invocation.py`, `artifact.py`, `evidence.py`, `claim_support.py`: tool, evidence and claim tables
+- `src/models/db/capability.py`, `tool_invocation.py`, `artifact.py`, `evidence.py`, `claim_support.py`, `work.py`: tool, evidence, claim and work-identity tables
 - `src/models/db/experiment.py`: experiment tables
 - `src/repositories/base.py`: `BaseRepository`
 - `src/repositories/tenant_scope.py`: tenant filter and identity helpers
