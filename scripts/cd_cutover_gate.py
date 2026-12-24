@@ -192,6 +192,66 @@ def is_pos_int(val: object) -> TypeGuard[int]:
     return isinstance(val, int) and not isinstance(val, bool) and val >= 1
 
 
+def _is_nonneg_int(val: object) -> TypeGuard[int]:
+    """Return True only for non-negative integers (excluding bools)."""
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def _is_migration_job(job: Mapping[str, Any], ns: str) -> bool:
+    meta = job.get("metadata") or {}
+    if not isinstance(meta, dict) or meta.get("namespace") != ns:
+        return False
+    labels = meta.get("labels") or {}
+    tpl_labels = (((job.get("spec") or {}).get("template") or {}).get("metadata") or {}).get(
+        "labels"
+    ) or {}
+    return bool(
+        meta.get("name") == "research-db-migrate"
+        or (isinstance(labels, dict) and labels.get("app") == "research-db-migrate")
+        or (isinstance(tpl_labels, dict) and tpl_labels.get("app") == "research-db-migrate")
+    )
+
+
+def _job_has_terminal_condition(status: Mapping[str, Any]) -> bool:
+    conditions = status.get("conditions")
+    if not isinstance(conditions, list):
+        return False
+    return any(
+        isinstance(c, dict)
+        and c.get("type") in ("Complete", "Failed")
+        and c.get("status") == "True"
+        for c in conditions
+    )
+
+
+def is_job_potentially_active(job: Mapping[str, Any]) -> bool:
+    """Return True unless a batch/v1 Job is provably suspended or terminal with zero live pods."""
+    raw_spec = job.get("spec")
+    raw_status = job.get("status")
+    spec = {} if raw_spec is None else raw_spec
+    status = {} if raw_status is None else raw_status
+    if not isinstance(spec, dict) or not isinstance(status, dict):
+        return True
+    for field in ("active", "terminating", "ready"):
+        val = status.get(field)
+        if val is not None and (not _is_nonneg_int(val) or val != 0):
+            return True
+    if spec.get("suspend") is True:
+        return False
+    if _job_has_terminal_condition(status):
+        return False
+    if "completions" in spec:
+        req_completions = spec["completions"] if is_pos_int(spec["completions"]) else None
+    else:
+        req_completions = 1 if spec.get("parallelism") in (None, 1) else None
+    succeeded = status.get("succeeded")
+    if req_completions is not None and _is_nonneg_int(succeeded) and succeeded >= req_completions:
+        return False
+    backoff_limit = spec.get("backoffLimit")
+    failed = status.get("failed")
+    return not (_is_nonneg_int(backoff_limit) and _is_nonneg_int(failed) and failed > backoff_limit)
+
+
 def _verify_confirmations(
     env: Mapping[str, str],
     target_ns: str,
@@ -376,16 +436,14 @@ def _migration_fence_violations(
 ) -> list[str]:
     violations: list[str] = []
     for job in jobs:
-        meta = job.get("metadata") or {}
-        if meta.get("namespace") != ns:
+        if not _is_migration_job(job, ns):
             continue
-        labels = meta.get("labels") or {}
-        if meta.get("name") == "research-db-migrate" or labels.get("app") == "research-db-migrate":
-            active = (job.get("status") or {}).get("active")
-            if active not in (None, 0):
-                violations.append(
-                    f"Job/{meta.get('name')} in namespace {ns} still active (status.active={active!r})"
-                )
+        if is_job_potentially_active(job):
+            meta = job.get("metadata") or {}
+            violations.append(
+                f"Job/{meta.get('name')} in namespace {ns} is active or non-terminal/unsuspended "
+                f"(status={job.get('status')!r})"
+            )
     live_mig_pods = [
         (p.get("metadata") or {}).get("name", "<unnamed>")
         for p in mig_pods
@@ -1248,7 +1306,7 @@ def namespace_secrets_and_identities(
     fail_on_invalid_present_urls: bool = False,
 ) -> dict[str, Any] | None:
     """Read target Secrets in ``ns`` and canonicalize PG/Redis identities."""
-    secrets = kubectl_json("get", "secrets", "-n", ns)["items"]
+    secrets = kubectl_json("get", "secrets", "-n", ns, "--show-managed-fields")["items"]
     app_sec = next(
         (s for s in secrets if (s.get("metadata") or {}).get("name") == "research-platform-secrets"),
         None,
@@ -1611,11 +1669,96 @@ def _verify_peer_deployments(
         )
 
 
+def _parse_synced_rv(srv: object) -> tuple[int | None, str]:
+    if isinstance(srv, str) and "-" in srv:
+        p0, p1 = srv.split("-", 1)
+        if p0.isdigit() and p1.strip():
+            return int(p0), p1.strip()
+    return None, ""
+
+
+def _verify_peer_external_secret_synced(
+    other_ns: str,
+    es_name: str,
+    es_obj: Mapping[str, Any] | None,
+) -> datetime.datetime:
+    """Verify peer ExternalSecret is Ready=True/SecretSynced for its current generation."""
+    if not isinstance(es_obj, dict):
+        raise SystemExit(
+            f"ERROR: Active peer namespace {other_ns} ExternalSecret/{es_name} "
+            f"missing; drain/fence {other_ns} first"
+        )
+    meta = es_obj.get("metadata") or {}
+    status = es_obj.get("status") or {}
+    refresh_dt = parse_ts(status.get("refreshTime", ""))
+    if refresh_dt is None:
+        raise SystemExit(
+            f"ERROR: Active peer namespace {other_ns} ExternalSecret/{es_name} "
+            f"missing valid refreshTime; drain/fence {other_ns} first"
+        )
+    ready_cond = next(
+        (c for c in (status.get("conditions") or []) if isinstance(c, dict) and c.get("type") == "Ready"),
+        None,
+    )
+    if (
+        ready_cond is None
+        or ready_cond.get("status") != "True"
+        or ready_cond.get("reason") != "SecretSynced"
+    ):
+        raise SystemExit(
+            f"ERROR: Active peer namespace {other_ns} ExternalSecret/{es_name} "
+            f"is not Ready/SecretSynced ({ready_cond!r}); drain/fence {other_ns} first"
+        )
+    gen = meta.get("generation")
+    srv = status.get("syncedResourceVersion")
+    srv_gen, srv_hash = _parse_synced_rv(srv)
+    if not is_pos_int(gen) or srv_gen is None or not srv_hash or srv_gen != gen:
+        raise SystemExit(
+            f"ERROR: Active peer namespace {other_ns} ExternalSecret/{es_name} "
+            f"has stale or invalid syncedResourceVersion ({srv!r} vs generation={gen!r}); "
+            f"drain/fence {other_ns} first"
+        )
+    return refresh_dt
+
+
+def _secret_last_mutated_at(
+    other_ns: str,
+    sec_name: str,
+    sec_obj: Mapping[str, Any] | None,
+    es_refresh_dt: datetime.datetime,
+) -> datetime.datetime:
+    """Return authoritative Secret last-mutation time, falling back to es_refresh_dt if unprovable."""
+    meta = (sec_obj or {}).get("metadata") or {}
+    raw_created = meta.get("creationTimestamp")
+    creation_dt: datetime.datetime | None = None
+    if raw_created is not None:
+        creation_dt = parse_ts(raw_created)
+        if creation_dt is None:
+            raise SystemExit(
+                f"ERROR: Active peer namespace {other_ns} Secret/{sec_name} has invalid "
+                f"creationTimestamp ({raw_created!r}); drain/fence {other_ns} first"
+            )
+    managed_fields = meta.get("managedFields")
+    if isinstance(managed_fields, list) and managed_fields:
+        mf_times: list[datetime.datetime] = []
+        valid_all = True
+        for entry in managed_fields:
+            t = parse_ts(entry.get("time")) if isinstance(entry, dict) else None
+            if t is None:
+                valid_all = False
+                break
+            mf_times.append(t)
+        if valid_all:
+            latest_mf = max(mf_times)
+            return max(latest_mf, creation_dt) if creation_dt is not None else latest_mf
+    return max(es_refresh_dt, creation_dt) if creation_dt is not None else es_refresh_dt
+
+
 def _verify_peer_api_pods(
     other_ns: str,
     sec_rv: str,
     sec_sync_tok: str | None,
-    es_refresh_dt: datetime.datetime,
+    secret_mtime: datetime.datetime,
     pods: list[dict[str, Any]],
     api_policy: EnvSourcePolicy,
 ) -> None:
@@ -1640,11 +1783,11 @@ def _verify_peer_api_pods(
                 f"secrets-sync-token; drain/fence {other_ns} first"
             )
         pcreated = parse_ts(pmeta.get("creationTimestamp", ""))
-        if pcreated is None or pcreated < es_refresh_dt:
+        if pcreated is None or pcreated < secret_mtime:
             raise SystemExit(
                 f"ERROR: Running peer Pod/{pname} in {other_ns} creationTimestamp "
-                f"({pmeta.get('creationTimestamp')!r}) predates ExternalSecret refreshTime "
-                f"({es_refresh_dt.isoformat()}); drain/fence {other_ns} first"
+                f"({pmeta.get('creationTimestamp')!r}) predates Secret last modification time "
+                f"({secret_mtime.isoformat()}); drain/fence {other_ns} first"
             )
         verify_workload_env_sources(
             other_ns,
@@ -1663,12 +1806,7 @@ def _verify_peer_migrations(
     active_jobs = [
         j
         for j in workloads.jobs
-        if (j.get("metadata") or {}).get("namespace") == other_ns
-        and (
-            (j.get("metadata") or {}).get("name") == "research-db-migrate"
-            or ((j.get("metadata") or {}).get("labels") or {}).get("app") == "research-db-migrate"
-        )
-        and (j.get("status") or {}).get("active") not in (None, 0)
+        if _is_migration_job(j, other_ns) and is_job_potentially_active(j)
     ]
     live_pods = [
         p for p in workloads.mig_pods if (p.get("metadata") or {}).get("namespace") == other_ns
@@ -1680,17 +1818,17 @@ def _verify_peer_migrations(
     mig_sync_tok = (mig_meta.get("annotations") or {}).get(
         "cerebro.research-platform.io/sync-token"
     )
-    mig_refresh_dt = parse_ts(((other_mig_es or {}).get("status") or {}).get("refreshTime", ""))
-    if (
-        not isinstance(mig_rv, str)
-        or not mig_rv.strip()
-        or mig_refresh_dt is None
-        or other_info["mig_pg"] is None
-    ):
+    if not isinstance(mig_rv, str) or not mig_rv.strip() or other_info["mig_pg"] is None:
         raise SystemExit(
             f"ERROR: Active peer migration workload in {other_ns} lacks verifiable "
             f"migration Secret/ExternalSecret generation; drain/fence {other_ns} first"
         )
+    mig_refresh_dt = _verify_peer_external_secret_synced(
+        other_ns, "research-platform-migration-secrets", other_mig_es
+    )
+    mig_secret_mtime = _secret_last_mutated_at(
+        other_ns, "research-platform-migration-secrets", other_info["mig_sec"], mig_refresh_dt
+    )
     mig_policy = _mig_env_policy(other_info["mig_sec"])
     for j in active_jobs:
         jname = str((j.get("metadata") or {}).get("name", "<unnamed>"))
@@ -1733,10 +1871,11 @@ def _verify_peer_migrations(
                 f"lacks matching migration-secrets-sync-token; drain/fence {other_ns} first"
             )
         mpcreated = parse_ts(mpmeta.get("creationTimestamp", ""))
-        if mpcreated is None or mpcreated < mig_refresh_dt:
+        if mpcreated is None or mpcreated < mig_secret_mtime:
             raise SystemExit(
                 f"ERROR: Active peer migration Pod/{mpname} in {other_ns} "
-                f"predates migration ExternalSecret refreshTime; drain/fence {other_ns} first"
+                f"predates migration Secret last modification time "
+                f"({mig_secret_mtime.isoformat()}); drain/fence {other_ns} first"
             )
         verify_workload_env_sources(
             other_ns,
@@ -1754,12 +1893,9 @@ def verify_peer_pod_generation(
     workloads: WorkloadResources,
 ) -> None:
     """Require active peer pods/deployments/jobs to attest current Secret generation."""
-    es_refresh_dt = parse_ts((other_es.get("status") or {}).get("refreshTime", ""))
-    if es_refresh_dt is None:
-        raise SystemExit(
-            f"ERROR: Active peer namespace {other_ns} ExternalSecret/research-platform-secrets "
-            f"missing valid refreshTime; drain/fence {other_ns} first"
-        )
+    es_refresh_dt = _verify_peer_external_secret_synced(
+        other_ns, "research-platform-secrets", other_es
+    )
     sec_meta = (other_info["app_sec"] or {}).get("metadata") or {}
     sec_rv = sec_meta.get("resourceVersion")
     if not isinstance(sec_rv, str) or not sec_rv.strip():
@@ -1770,9 +1906,12 @@ def verify_peer_pod_generation(
     sec_sync_tok = (sec_meta.get("annotations") or {}).get(
         "cerebro.research-platform.io/sync-token"
     )
+    secret_mtime = _secret_last_mutated_at(
+        other_ns, "research-platform-secrets", other_info["app_sec"], es_refresh_dt
+    )
     api_policy = _api_env_policy(other_info["app_sec"])
     _verify_peer_deployments(other_ns, sec_rv, sec_sync_tok, workloads, api_policy)
-    _verify_peer_api_pods(other_ns, sec_rv, sec_sync_tok, es_refresh_dt, workloads.pods, api_policy)
+    _verify_peer_api_pods(other_ns, sec_rv, sec_sync_tok, secret_mtime, workloads.pods, api_policy)
     _verify_peer_migrations(other_ns, other_mig_es, other_info, workloads)
 
 

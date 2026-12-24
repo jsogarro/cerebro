@@ -399,6 +399,8 @@ def _make_secret(
     *,
     resource_version: str = "100",
     annotations: dict[str, str] | None = None,
+    creation_timestamp: str | None = None,
+    managed_fields: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     meta: dict[str, Any] = {
         "name": name,
@@ -407,6 +409,10 @@ def _make_secret(
     }
     if annotations:
         meta["annotations"] = dict(annotations)
+    if creation_timestamp is not None:
+        meta["creationTimestamp"] = creation_timestamp
+    if managed_fields is not None:
+        meta["managedFields"] = [dict(entry) for entry in managed_fields]
     return {
         "apiVersion": "v1",
         "kind": "Secret",
@@ -427,6 +433,8 @@ def _default_secrets_bundle(
     omit_keys: set[str] | None = None,
     resource_version: str = "100",
     sync_marker: str = "prior-sync-token",
+    creation_timestamp: str | None = None,
+    managed_fields: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     app_data = {
         "DATABASE_URL": db_url,
@@ -455,6 +463,8 @@ def _default_secrets_bundle(
             app_data,
             resource_version=resource_version,
             annotations=ann,
+            creation_timestamp=creation_timestamp,
+            managed_fields=managed_fields,
         ),
         _make_secret(
             namespace,
@@ -462,6 +472,8 @@ def _default_secrets_bundle(
             mig_data,
             resource_version=resource_version,
             annotations=ann,
+            creation_timestamp=creation_timestamp,
+            managed_fields=managed_fields,
         ),
         _make_secret(
             namespace,
@@ -469,6 +481,8 @@ def _default_secrets_bundle(
             {"jwt_private.pem": "PRIVATE", "jwt_public.pem": "PUBLIC"},
             resource_version=resource_version,
             annotations=ann,
+            creation_timestamp=creation_timestamp,
+            managed_fields=managed_fields,
         ),
         _make_secret(
             namespace,
@@ -476,6 +490,8 @@ def _default_secrets_bundle(
             {"token": "metrics-token-value"},
             resource_version=resource_version,
             annotations=ann,
+            creation_timestamp=creation_timestamp,
+            managed_fields=managed_fields,
         ),
     ]
 
@@ -591,6 +607,7 @@ def _write_stub_kubectl(
             label = None
             file_arg = None
             ignore_not_found = False
+            show_managed_fields = False
             pos = []
             i = 0
             while i < len(args):
@@ -616,6 +633,12 @@ def _write_stub_kubectl(
                 elif a == "--ignore-not-found":
                     ignore_not_found = True
                     i += 1
+                elif a == "--show-managed-fields":
+                    show_managed_fields = True
+                    i += 1
+                elif a.startswith("--show-managed-fields="):
+                    show_managed_fields = a.split("=", 1)[1].lower() == "true"
+                    i += 1
                 elif a.startswith("--"):
                     if "=" not in a and i + 1 < len(args) and a in ("--for", "--timeout", "--replicas"):
                         i += 2
@@ -624,14 +647,27 @@ def _write_stub_kubectl(
                 else:
                     pos.append(a)
                     i += 1
-            return pos, ns, all_ns, output, label, file_arg, ignore_not_found
+            return pos, ns, all_ns, output, label, file_arg, ignore_not_found, show_managed_fields
+
+
+        def strip_managed_fields(obj, keep):
+            if keep or not isinstance(obj, dict):
+                return obj
+            meta = obj.get("metadata")
+            if isinstance(meta, dict) and "managedFields" in meta:
+                cleaned = dict(obj)
+                cleaned_meta = dict(meta)
+                cleaned_meta.pop("managedFields", None)
+                cleaned["metadata"] = cleaned_meta
+                return cleaned
+            return obj
 
 
         def main():
             argv = sys.argv[1:]
             st = load_state()
             cmd = argv[0] if argv else ""
-            pos, ns, all_ns, output, label, file_arg, ignore_not_found = parse_flags(argv[1:])
+            pos, ns, all_ns, output, label, file_arg, ignore_not_found, show_managed_fields = parse_flags(argv[1:])
 
             log_entry = {{"argv": argv, "cmd": cmd, "ns": ns, "all_ns": all_ns}}
 
@@ -875,7 +911,7 @@ def _write_stub_kubectl(
                     sys.stdout.write("not-json")
                     sys.exit(0)
 
-                items = list(st.get(kind_key, []))
+                items = [strip_managed_fields(item, show_managed_fields) for item in st.get(kind_key, [])]
                 if not all_ns and ns is not None:
                     items = [item for item in items if item.get("metadata", {{}}).get("namespace") == ns]
                 if label:
@@ -7165,3 +7201,872 @@ def test_cd_cutover_gate_service_and_env_precedence_unit_edge_cases() -> None:
             )
     finally:
         sys.modules.pop("cd_cutover_gate_wave_b", None)
+
+
+# ---------------------------------------------------------------------------
+# Wave B Step 3:
+# 1. Statusless / unsuspended / non-terminal peer and target migration Jobs
+# 2. Routine ESO refresh attestation (unchanged Secret content vs real Secret mutation)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (
+            "peer_statusless_job_empty_status_sharing_backend",
+            [],
+            [
+                {
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "metadata": {
+                        "name": "research-db-migrate",
+                        "namespace": "production",
+                        "labels": {"app": "research-db-migrate"},
+                    },
+                    "spec": {
+                        "completions": 1,
+                        "parallelism": 1,
+                        "backoffLimit": 0,
+                        "template": {
+                            "metadata": {"labels": {"app": "research-db-migrate"}},
+                            "spec": {"containers": _valid_mig_containers()},
+                        },
+                    },
+                    "status": {},
+                }
+            ],
+            False,
+            False,
+        ),
+        (
+            "peer_statusless_job_missing_status_field_sharing_backend",
+            [],
+            [
+                {
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "metadata": {
+                        "name": "research-db-migrate",
+                        "namespace": "production",
+                        "labels": {"app": "research-db-migrate"},
+                    },
+                    "spec": {
+                        "completions": 1,
+                        "parallelism": 1,
+                        "backoffLimit": 0,
+                        "template": {
+                            "metadata": {"labels": {"app": "research-db-migrate"}},
+                            "spec": {"containers": _valid_mig_containers()},
+                        },
+                    },
+                }
+            ],
+            False,
+            False,
+        ),
+        (
+            "peer_zero_counters_nonterminal_unsuspended_job",
+            [],
+            [
+                {
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "metadata": {
+                        "name": "research-db-migrate",
+                        "namespace": "production",
+                        "labels": {"app": "research-db-migrate"},
+                    },
+                    "spec": {
+                        "completions": 1,
+                        "parallelism": 1,
+                        "backoffLimit": 0,
+                        "template": {
+                            "metadata": {"labels": {"app": "research-db-migrate"}},
+                            "spec": {"containers": _valid_mig_containers()},
+                        },
+                    },
+                    "status": {"active": 0, "succeeded": 0, "failed": 0},
+                }
+            ],
+            False,
+            False,
+        ),
+        (
+            "peer_terminating_migration_job_pods",
+            [],
+            [
+                {
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "metadata": {
+                        "name": "research-db-migrate",
+                        "namespace": "production",
+                        "labels": {"app": "research-db-migrate"},
+                    },
+                    "spec": {"completions": 1, "parallelism": 1, "backoffLimit": 0},
+                    "status": {
+                        "active": 0,
+                        "terminating": 1,
+                        "succeeded": 1,
+                        "conditions": [{"type": "Complete", "status": "True"}],
+                    },
+                }
+            ],
+            False,
+            False,
+        ),
+        (
+            "peer_partial_completions_job_can_still_spawn",
+            [],
+            [
+                {
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "metadata": {
+                        "name": "research-db-migrate",
+                        "namespace": "production",
+                        "labels": {"app": "research-db-migrate"},
+                    },
+                    "spec": {"completions": 2, "parallelism": 1, "backoffLimit": 0},
+                    "status": {"active": 0, "succeeded": 1, "failed": 0},
+                }
+            ],
+            False,
+            False,
+        ),
+        (
+            "peer_failed_job_with_remaining_backoff_retries",
+            [],
+            [
+                {
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "metadata": {
+                        "name": "research-db-migrate",
+                        "namespace": "production",
+                        "labels": {"app": "research-db-migrate"},
+                    },
+                    "spec": {"completions": 1, "parallelism": 1, "backoffLimit": 3},
+                    "status": {"active": 0, "succeeded": 0, "failed": 1},
+                }
+            ],
+            False,
+            False,
+        ),
+        (
+            "peer_template_labeled_custom_job_name_statusless",
+            [],
+            [
+                {
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "metadata": {
+                        "name": "custom-migrate-2026",
+                        "namespace": "production",
+                    },
+                    "spec": {
+                        "completions": 1,
+                        "parallelism": 1,
+                        "template": {
+                            "metadata": {"labels": {"app": "research-db-migrate"}},
+                            "spec": {"containers": _valid_mig_containers()},
+                        },
+                    },
+                    "status": {},
+                }
+            ],
+            False,
+            False,
+        ),
+        (
+            "peer_suspended_job_with_active_pod_still_rejected",
+            [],
+            [
+                {
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "metadata": {
+                        "name": "research-db-migrate",
+                        "namespace": "production",
+                        "labels": {"app": "research-db-migrate"},
+                    },
+                    "spec": {"suspend": True, "completions": 1, "parallelism": 1},
+                    "status": {"active": 1, "succeeded": 0, "failed": 0},
+                }
+            ],
+            False,
+            False,
+        ),
+        (
+            "isolated_peer_statusless_job_missing_mig_secret_stamp",
+            [],
+            [
+                {
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "metadata": {
+                        "name": "research-db-migrate",
+                        "namespace": "production",
+                        "labels": {"app": "research-db-migrate"},
+                    },
+                    "spec": {
+                        "completions": 1,
+                        "parallelism": 1,
+                        "backoffLimit": 0,
+                        "template": {
+                            "metadata": {"labels": {"app": "research-db-migrate"}},
+                            "spec": {"containers": _valid_mig_containers()},
+                        },
+                    },
+                    "status": {},
+                }
+            ],
+            True,
+            True,
+        ),
+        (
+            "target_ns_statusless_unsuspended_migration_job_rejected",
+            [
+                {
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "metadata": {
+                        "name": "research-db-migrate",
+                        "namespace": "staging",
+                        "labels": {"app": "research-db-migrate"},
+                    },
+                    "spec": {
+                        "completions": 1,
+                        "parallelism": 1,
+                        "backoffLimit": 0,
+                        "template": {
+                            "metadata": {"labels": {"app": "research-db-migrate"}},
+                            "spec": {"containers": _valid_mig_containers()},
+                        },
+                    },
+                    "status": {},
+                }
+            ],
+            [],
+            True,
+            False,
+        ),
+    ],
+)
+def test_statusless_or_nonterminal_migration_jobs_fail_closed(
+    tmp_path: Path,
+    case: tuple[str, list[dict[str, Any]], list[dict[str, Any]], bool, bool],
+) -> None:
+    """Statusless, unsuspended, or non-terminal migration Jobs MUST NOT be treated as fenced."""
+    case_name, target_jobs, peer_jobs, peer_isolated, peer_has_api = case
+    cd = _load_cd()
+    staging_gate = _step_by_name(cd, "deploy-staging", "Fail-closed staging cutover")
+    rendered_staging = _render_k8s_manifest(tmp_path, "staging")
+
+    matching_ann = {
+        "cerebro.research-platform.io/secrets-resource-version": "200",
+        "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
+    }
+    deployments = [_make_deployment("staging", replicas=0)]
+    pods: list[dict[str, Any]] = []
+    if peer_has_api:
+        prod_dep = _make_deployment(
+            "production",
+            replicas=3,
+            status_replicas=3,
+            template_annotations=matching_ann,
+        )
+        prod_dep["spec"]["template"]["spec"]["containers"] = _valid_api_containers()
+        deployments.append(prod_dep)
+        pods.append(
+            _make_pod(
+                "production",
+                "research-api-prod-1",
+                annotations=matching_ann,
+                creation_timestamp="2026-12-03T10:05:00Z",
+                containers=_valid_api_containers(),
+            )
+        )
+    else:
+        deployments.append(_make_deployment("production", replicas=0))
+
+    if peer_isolated:
+        prod_es = _default_external_secrets_bundle(
+            "production",
+            store_name="prod-secret-store",
+            key_prefix="prod-only",
+            refresh_time="2026-12-03T10:00:00Z",
+        )
+        prod_sec = _default_secrets_bundle(
+            "production",
+            db_url="postgresql+asyncpg://u2:p2@[2001:db8::2]:5432/prod",
+            redis_url="redis://:p2@[2001:db8::12]:6379/0",
+            resource_version="200",
+        )
+    else:
+        prod_es = _default_external_secrets_bundle(
+            "production",
+            refresh_time="2026-12-03T10:00:00Z",
+        )
+        prod_sec = _default_secrets_bundle(
+            "production",
+            db_url="postgresql+asyncpg://u1:p1@[2001:db8::1]:5432/staging",
+            redis_url="redis://:p1@[2001:db8::11]:6379/0",
+            resource_version="200",
+        )
+
+    state = {
+        "namespaces": ["staging", "production"],
+        "deployments": deployments,
+        "pods": pods,
+        "hpas": [],
+        "jobs": [*target_jobs, *peer_jobs],
+        "services": [],
+        "externalsecrets": _default_external_secrets_bundle("staging") + prod_es,
+        "secrets": (
+            _default_secrets_bundle(
+                "staging",
+                db_url="postgresql+asyncpg://u1:p1@[2001:db8::1]:5432/staging",
+                redis_url="redis://:p1@[2001:db8::11]:6379/0",
+            )
+            + prod_sec
+        ),
+    }
+    case_dir = tmp_path / case_name
+    bin_dir, _, _ = _write_stub_kubectl(case_dir, state)
+    proc, _ = _run_bash_step(
+        staging_gate["run"],
+        bin_dir,
+        case_dir,
+        {
+            "TARGET_NAMESPACE": "staging",
+            "RENDERED_MANIFEST": str(rendered_staging),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true",
+            "REQUIRE_SECRET_DIGEST_PROOF": "1",
+        },
+    )
+    assert proc.returncode != 0, (
+        f"Gate MUST fail closed on {case_name}!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    assert "does not provably source" not in proc.stderr, (
+        f"Unexpected env-source fixture error in {case_name}: {proc.stderr}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("case_name", "peer_job"),
+    [
+        (
+            "peer_suspended_job_with_zero_pods",
+            {
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": "research-db-migrate",
+                    "namespace": "production",
+                    "labels": {"app": "research-db-migrate"},
+                },
+                "spec": {"suspend": True, "completions": 1, "parallelism": 1},
+                "status": {},
+            },
+        ),
+        (
+            "peer_complete_condition_job",
+            {
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": "research-db-migrate",
+                    "namespace": "production",
+                    "labels": {"app": "research-db-migrate"},
+                },
+                "spec": {"completions": 1, "parallelism": 1, "backoffLimit": 0},
+                "status": {
+                    "active": 0,
+                    "succeeded": 1,
+                    "failed": 0,
+                    "conditions": [{"type": "Complete", "status": "True"}],
+                },
+            },
+        ),
+        (
+            "peer_failed_condition_job",
+            {
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": "research-db-migrate",
+                    "namespace": "production",
+                    "labels": {"app": "research-db-migrate"},
+                },
+                "spec": {"completions": 1, "parallelism": 1, "backoffLimit": 0},
+                "status": {
+                    "active": 0,
+                    "succeeded": 0,
+                    "failed": 1,
+                    "conditions": [{"type": "Failed", "status": "True"}],
+                },
+            },
+        ),
+    ],
+)
+def test_provably_suspended_or_terminal_peer_migration_jobs_are_treated_as_fenced(
+    tmp_path: Path,
+    case_name: str,
+    peer_job: dict[str, Any],
+) -> None:
+    """Explicitly suspended (with zero pods) or terminal (Complete/Failed) peer Jobs are fenced."""
+    cd = _load_cd()
+    staging_gate = _step_by_name(cd, "deploy-staging", "Fail-closed staging cutover")
+    rendered_staging = _render_k8s_manifest(tmp_path, "staging")
+
+    state = {
+        "namespaces": ["staging", "production"],
+        "deployments": [
+            _make_deployment("staging", replicas=0),
+            _make_deployment("production", replicas=0),
+        ],
+        "pods": [],
+        "hpas": [],
+        "jobs": [peer_job],
+        "services": [],
+        "externalsecrets": (
+            _default_external_secrets_bundle("staging")
+            + _default_external_secrets_bundle("production")
+        ),
+        "secrets": (
+            _default_secrets_bundle(
+                "staging",
+                db_url="postgresql+asyncpg://u1:p1@[2001:db8::1]:5432/staging",
+                redis_url="redis://:p1@[2001:db8::11]:6379/0",
+            )
+            + _default_secrets_bundle(
+                "production",
+                db_url="postgresql+asyncpg://u1:p1@[2001:db8::1]:5432/staging",
+                redis_url="redis://:p1@[2001:db8::11]:6379/0",
+            )
+        ),
+    }
+    case_dir = tmp_path / case_name
+    bin_dir, _, _ = _write_stub_kubectl(case_dir, state)
+    proc, _ = _run_bash_step(
+        staging_gate["run"],
+        bin_dir,
+        case_dir,
+        {
+            "TARGET_NAMESPACE": "staging",
+            "RENDERED_MANIFEST": str(rendered_staging),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true",
+            "REQUIRE_SECRET_DIGEST_PROOF": "1",
+        },
+    )
+    assert proc.returncode == 0, (
+        f"Provably suspended/terminal peer Job ({case_name}) should be treated as fenced!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+
+def test_healthy_peer_attestation_passes_after_routine_eso_refresh_without_secret_change(
+    tmp_path: Path,
+) -> None:
+    """Routine 1h ESO refresh advancing refreshTime without mutating Secret content MUST NOT break healthy peer API or migration pod attestations."""
+    cd = _load_cd()
+    staging_gate = _step_by_name(cd, "deploy-staging", "Fail-closed staging cutover")
+    rendered_staging = _render_k8s_manifest(tmp_path, "staging")
+
+    matching_ann = {
+        "cerebro.research-platform.io/secrets-resource-version": "200",
+        "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
+    }
+    mig_ann = {
+        "cerebro.research-platform.io/migration-secrets-resource-version": "200",
+        "cerebro.research-platform.io/migration-secrets-sync-token": "prior-sync-token",
+    }
+    unchanged_mf = [
+        {
+            "manager": "external-secrets",
+            "operation": "Update",
+            "time": "2026-12-03T10:00:00Z",
+        }
+    ]
+    prod_dep = _make_deployment(
+        "production",
+        replicas=3,
+        status_replicas=3,
+        template_annotations=matching_ann,
+    )
+    prod_dep["spec"]["template"]["spec"]["containers"] = _valid_api_containers()
+    state = {
+        "namespaces": ["staging", "production"],
+        "deployments": [
+            _make_deployment("staging", replicas=0),
+            prod_dep,
+        ],
+        "pods": [
+            _make_pod(
+                "production",
+                "research-api-prod-1",
+                annotations=matching_ann,
+                creation_timestamp="2026-12-03T10:05:00Z",
+                containers=_valid_api_containers(),
+            ),
+            _make_pod(
+                "production",
+                "research-db-migrate-1",
+                labels={"app": "research-db-migrate"},
+                annotations=mig_ann,
+                creation_timestamp="2026-12-03T10:05:00Z",
+                containers=_valid_mig_containers(),
+            ),
+        ],
+        "hpas": [_make_hpa("production")],
+        "jobs": [
+            _make_job_with_template(
+                "production",
+                active=1,
+                template_annotations=mig_ann,
+                containers=_valid_mig_containers(),
+            )
+        ],
+        "services": [],
+        "externalsecrets": (
+            _default_external_secrets_bundle("staging")
+            + _default_external_secrets_bundle(
+                "production",
+                store_name="prod-secret-store",
+                key_prefix="prod-only",
+                # Routine 1h ESO poll advanced refreshTime to 11:00Z while Secret remained untouched at 10:00Z.
+                refresh_time="2026-12-03T11:00:00Z",
+            )
+        ),
+        "secrets": (
+            _default_secrets_bundle(
+                "staging",
+                db_url="postgresql+asyncpg://u1:p1@[2001:db8::1]:5432/staging",
+                redis_url="redis://:p1@[2001:db8::11]:6379/0",
+            )
+            + _default_secrets_bundle(
+                "production",
+                db_url="postgresql+asyncpg://u2:p2@[2001:db8::2]:5432/prod",
+                redis_url="redis://:p2@[2001:db8::12]:6379/0",
+                resource_version="200",
+                creation_timestamp="2026-12-03T10:00:00Z",
+                managed_fields=unchanged_mf,
+            )
+        ),
+    }
+    case_dir = tmp_path / "routine-eso-refresh-unchanged"
+    bin_dir, _, _ = _write_stub_kubectl(case_dir, state)
+    proc, _ = _run_bash_step(
+        staging_gate["run"],
+        bin_dir,
+        case_dir,
+        {
+            "TARGET_NAMESPACE": "staging",
+            "RENDERED_MANIFEST": str(rendered_staging),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true",
+            "REQUIRE_SECRET_DIGEST_PROOF": "1",
+        },
+    )
+    assert proc.returncode == 0, (
+        "Healthy peer attestation MUST pass after routine ESO refresh with unchanged Secret content!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (
+            "secret_mutated_via_managed_fields_after_pod_start",
+            "2026-12-03T11:00:00Z",
+            "True",
+            "SecretSynced",
+            1,
+            "1-priorhash",
+            "2026-12-03T10:00:00Z",
+            [
+                {
+                    "manager": "external-secrets",
+                    "operation": "Update",
+                    "time": "2026-12-03T11:00:00Z",
+                }
+            ],
+            None,
+            False,
+        ),
+        (
+            "manual_secret_edit_newer_than_pod_even_when_es_refresh_older",
+            "2026-12-03T10:00:00Z",
+            "True",
+            "SecretSynced",
+            1,
+            "1-priorhash",
+            "2026-12-03T10:00:00Z",
+            [
+                {
+                    "manager": "external-secrets",
+                    "operation": "Update",
+                    "time": "2026-12-03T10:00:00Z",
+                },
+                {
+                    "manager": "kubectl-edit",
+                    "operation": "Update",
+                    "time": "2026-12-03T10:08:00Z",
+                },
+            ],
+            None,
+            False,
+        ),
+        (
+            "secret_creation_timestamp_newer_than_pod",
+            "2026-12-03T11:00:00Z",
+            "True",
+            "SecretSynced",
+            1,
+            "1-priorhash",
+            "2026-12-03T10:10:00Z",
+            [
+                {
+                    "manager": "external-secrets",
+                    "operation": "Update",
+                    "time": "2026-12-03T10:00:00Z",
+                }
+            ],
+            None,
+            False,
+        ),
+        (
+            "malformed_managed_fields_entry_missing_time_falls_back_fail_closed",
+            "2026-12-03T11:00:00Z",
+            "True",
+            "SecretSynced",
+            1,
+            "1-priorhash",
+            "2026-12-03T10:00:00Z",
+            [{"manager": "external-secrets", "operation": "Update"}],
+            None,
+            False,
+        ),
+        (
+            "peer_es_not_ready_during_routine_refresh",
+            "2026-12-03T11:00:00Z",
+            "False",
+            "SecretSyncedError",
+            1,
+            "1-priorhash",
+            "2026-12-03T10:00:00Z",
+            [
+                {
+                    "manager": "external-secrets",
+                    "operation": "Update",
+                    "time": "2026-12-03T10:00:00Z",
+                }
+            ],
+            None,
+            False,
+        ),
+        (
+            "peer_es_stale_synced_rv_generation",
+            "2026-12-03T11:00:00Z",
+            "True",
+            "SecretSynced",
+            2,
+            "1-priorhash",
+            "2026-12-03T10:00:00Z",
+            [
+                {
+                    "manager": "external-secrets",
+                    "operation": "Update",
+                    "time": "2026-12-03T10:00:00Z",
+                }
+            ],
+            None,
+            False,
+        ),
+        (
+            "mig_secret_mutated_via_managed_fields_after_mig_pod_start",
+            "2026-12-03T11:00:00Z",
+            "True",
+            "SecretSynced",
+            1,
+            "1-priorhash",
+            "2026-12-03T10:00:00Z",
+            [
+                {
+                    "manager": "external-secrets",
+                    "operation": "Update",
+                    "time": "2026-12-03T10:00:00Z",
+                }
+            ],
+            [
+                {
+                    "manager": "external-secrets",
+                    "operation": "Update",
+                    "time": "2026-12-03T11:00:00Z",
+                }
+            ],
+            True,
+        ),
+    ],
+)
+def test_peer_secret_mutation_or_unhealthy_es_still_fails_closed(
+    tmp_path: Path,
+    case: tuple[
+        str,
+        str,
+        str,
+        str,
+        int,
+        str,
+        str | None,
+        list[dict[str, Any]] | None,
+        list[dict[str, Any]] | None,
+        bool,
+    ],
+) -> None:
+    """Peer Secret mutation after pod start, malformed managedFields, or unhealthy/stale ExternalSecret MUST still fail closed."""
+    (
+        case_name,
+        es_refresh_time,
+        es_ready_status,
+        es_ready_reason,
+        es_generation,
+        es_synced_rv,
+        secret_creation_ts,
+        secret_managed_fields,
+        mig_managed_fields,
+        include_mig_pod,
+    ) = case
+    cd = _load_cd()
+    staging_gate = _step_by_name(cd, "deploy-staging", "Fail-closed staging cutover")
+    rendered_staging = _render_k8s_manifest(tmp_path, "staging")
+
+    matching_ann = {
+        "cerebro.research-platform.io/secrets-resource-version": "200",
+        "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
+    }
+    mig_ann = {
+        "cerebro.research-platform.io/migration-secrets-resource-version": "200",
+        "cerebro.research-platform.io/migration-secrets-sync-token": "prior-sync-token",
+    }
+    prod_es = [
+        _make_external_secret(
+            name,
+            "production",
+            store_name="prod-secret-store",
+            key_prefix="prod-only",
+            refresh_time=es_refresh_time,
+            ready_status=es_ready_status,
+            ready_reason=es_ready_reason,
+            generation=es_generation,
+            synced_resource_version=es_synced_rv,
+        )
+        for name in (
+            "research-platform-secrets",
+            "research-platform-migration-secrets",
+            "research-platform-jwt-keys",
+            "research-platform-metrics-token",
+        )
+    ]
+    prod_secrets = _default_secrets_bundle(
+        "production",
+        db_url="postgresql+asyncpg://u2:p2@[2001:db8::2]:5432/prod",
+        redis_url="redis://:p2@[2001:db8::12]:6379/0",
+        resource_version="200",
+        creation_timestamp=secret_creation_ts,
+        managed_fields=secret_managed_fields,
+    )
+    if mig_managed_fields is not None:
+        for sec in prod_secrets:
+            if sec["metadata"]["name"] == "research-platform-migration-secrets":
+                sec["metadata"]["managedFields"] = mig_managed_fields
+
+    pods = [
+        _make_pod(
+            "production",
+            "research-api-prod-1",
+            annotations=matching_ann,
+            creation_timestamp="2026-12-03T10:05:00Z",
+            containers=_valid_api_containers(),
+        )
+    ]
+    jobs: list[dict[str, Any]] = []
+    if include_mig_pod:
+        jobs.append(
+            _make_job_with_template(
+                "production",
+                active=1,
+                template_annotations=mig_ann,
+                containers=_valid_mig_containers(),
+            )
+        )
+        pods.append(
+            _make_pod(
+                "production",
+                "research-db-migrate-1",
+                labels={"app": "research-db-migrate"},
+                annotations=mig_ann,
+                creation_timestamp="2026-12-03T10:05:00Z",
+                containers=_valid_mig_containers(),
+            )
+        )
+
+    prod_dep = _make_deployment(
+        "production",
+        replicas=3,
+        status_replicas=3,
+        template_annotations=matching_ann,
+    )
+    prod_dep["spec"]["template"]["spec"]["containers"] = _valid_api_containers()
+    state = {
+        "namespaces": ["staging", "production"],
+        "deployments": [
+            _make_deployment("staging", replicas=0),
+            prod_dep,
+        ],
+        "pods": pods,
+        "hpas": [_make_hpa("production")],
+        "jobs": jobs,
+        "services": [],
+        "externalsecrets": _default_external_secrets_bundle("staging") + prod_es,
+        "secrets": (
+            _default_secrets_bundle(
+                "staging",
+                db_url="postgresql+asyncpg://u1:p1@[2001:db8::1]:5432/staging",
+                redis_url="redis://:p1@[2001:db8::11]:6379/0",
+            )
+            + prod_secrets
+        ),
+    }
+    case_dir = tmp_path / case_name
+    bin_dir, _, _ = _write_stub_kubectl(case_dir, state)
+    proc, _ = _run_bash_step(
+        staging_gate["run"],
+        bin_dir,
+        case_dir,
+        {
+            "TARGET_NAMESPACE": "staging",
+            "RENDERED_MANIFEST": str(rendered_staging),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true",
+            "REQUIRE_SECRET_DIGEST_PROOF": "1",
+        },
+    )
+    assert proc.returncode != 0, (
+        f"Gate MUST fail closed on {case_name}!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    assert "does not provably source" not in proc.stderr, (
+        f"Unexpected env-source fixture error in {case_name}: {proc.stderr}"
+    )
