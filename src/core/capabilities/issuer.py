@@ -17,6 +17,9 @@ from src.core.tools.outbound import OUTBOUND_TOOL_HOSTS
 CAPABILITY_GRANTS_CONTEXT_KEY = "capability_grants"
 """Agent-task context key reserved for the admitted grant contracts."""
 
+PINNED_VERSIONS_CONTEXT_KEY = "pinned_versions"
+"""Agent-task context key reserved for the admitted run's version pins."""
+
 CAPABILITY_SCOPE_PREFIX = "plan-issued:"
 """Scope namespace that identifies grants minted from admitted authority."""
 
@@ -141,5 +144,6 @@ __all__ = [
     "CAPABILITY_SCOPE_PREFIX",
     "DEFAULT_TOOL_VERSION",
     "OUTBOUND_TOOL_HOSTS",
+    "PINNED_VERSIONS_CONTEXT_KEY",
     "PlanCapabilityIssuer",
 ]
