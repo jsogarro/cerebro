@@ -1619,3 +1619,120 @@ async def test_doi_resolver_url_query_and_fragment_normalize_to_same_work(
     assert r3.status == WorkResolutionStatus.MATCHED
     assert r1.work_id is not None
     assert r1.work_id == r2.work_id == r3.work_id
+
+
+def test_cli_library_backfill_exits_nonzero_on_errors_while_preserving_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mixed backfill batch commits successful works, prints full counts,
+    and exits nonzero when summary.errors > 0."""
+    db_file = tmp_path / "cli_library_mixed.db"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+    good_digest = _sha("cli-mixed-good")
+    bad_digest = _sha("cli-mixed-bad")
+
+    async def _setup() -> None:
+        engine = create_async_engine(db_url)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all, tables=TABLES)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        await _seed_run_chain(
+            factory,
+            run_id="run-cli-mix",
+            task_id="task-cli-mix",
+            attempt_id="att-cli-mix",
+            invocation_id="inv-cli-mix",
+        )
+        async with factory() as session:
+            session.add_all(
+                [
+                    AgentArtifact(
+                        artifact_id="snap-cli-ok",
+                        run_id="run-cli-mix",
+                        task_id="task-cli-mix",
+                        attempt_id="att-cli-mix",
+                        organization_id=ORG_ID,
+                        kind="source_snapshot",
+                        media_type="text/plain; charset=utf-8",
+                        storage_uri=f"file:///tmp/{good_digest}",
+                        content_sha256=good_digest,
+                        status="final",
+                        trust="external_untrusted",
+                        producer="mcp.academic_search",
+                        producer_kind="system",
+                        metadata_={
+                            "bibliography": {
+                                "provider": "arxiv",
+                                "provider_id": "2401.88882v1",
+                                "title": "Good Mixed Paper",
+                            }
+                        },
+                        created_at=NOW,
+                        updated_at=NOW,
+                    ),
+                    AgentArtifact(
+                        artifact_id="snap-cli-bad",
+                        run_id="run-cli-mix",
+                        task_id="task-cli-mix",
+                        attempt_id="att-cli-mix",
+                        organization_id=ORG_ID,
+                        kind="source_snapshot",
+                        media_type="text/plain; charset=utf-8",
+                        storage_uri=f"file:///tmp/{bad_digest}",
+                        content_sha256=bad_digest,
+                        status="final",
+                        trust="external_untrusted",
+                        producer="mcp.academic_search",
+                        producer_kind="system",
+                        metadata_={
+                            "bibliography": {
+                                "provider": "arxiv",
+                                "provider_id": "2401.88883v1",
+                                "title": "Failing Mixed Paper",
+                            }
+                        },
+                        created_at=NOW,
+                        updated_at=NOW,
+                    ),
+                ]
+            )
+            await session.commit()
+        await engine.dispose()
+
+    asyncio.run(_setup())
+
+    original_resolve = WorkRepository.resolve_work
+
+    async def _fail_one(self: WorkRepository, **kwargs: Any) -> Any:
+        if kwargs.get("content_sha256") == bad_digest:
+            raise RuntimeError("simulated artifact backfill failure")
+        return await original_resolve(self, **kwargs)
+
+    from src.core.config import settings
+
+    monkeypatch.setattr(settings, "DATABASE_URL", db_url)
+    monkeypatch.setattr(WorkRepository, "resolve_work", _fail_one)
+    runner = CliRunner()
+    result = runner.invoke(
+        cli, ["library", "backfill-works", "--organization-id", ORG_STR]
+    )
+    assert result.exit_code != 0, result.output
+    assert "scanned=2" in result.output
+    assert "works_created=1" in result.output
+    assert "errors=1" in result.output
+
+    async def _verify_persisted() -> tuple[int, set[tuple[str, str]]]:
+        engine = create_async_engine(db_url)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        async with factory() as session:
+            works = list((await session.execute(select(Work))).scalars().all())
+            idents = list(
+                (await session.execute(select(WorkIdentifier))).scalars().all()
+            )
+        await engine.dispose()
+        return len(works), {(i.scheme, i.value) for i in idents}
+
+    work_count, ident_set = asyncio.run(_verify_persisted())
+    assert work_count == 1
+    assert ident_set == {("arxiv", "2401.88882")}

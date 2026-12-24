@@ -83,8 +83,8 @@ def backfill_works_command(organization_id: str) -> None:
         raise click.exceptions.Exit(1) from exc
 
     summary = asyncio.run(_run_backfill(organization_id))
-    print_success(
-        f"Backfill complete: scanned={summary.artifacts_scanned} "
+    counts = (
+        f"scanned={summary.artifacts_scanned} "
         f"works_created={summary.works_created} "
         f"works_matched={summary.works_matched} "
         f"snapshots_linked={summary.snapshots_linked} "
@@ -93,6 +93,10 @@ def backfill_works_command(organization_id: str) -> None:
         f"identity_conflict={summary.identity_conflict} "
         f"errors={summary.errors}"
     )
+    if summary.errors > 0:
+        print_error(f"Backfill completed with errors: {counts}")
+        raise click.exceptions.Exit(1)
+    print_success(f"Backfill complete: {counts}")
 
 
 def _parse_unlink_args(content_sha256: str, organization_id: str) -> tuple[str, str]:
