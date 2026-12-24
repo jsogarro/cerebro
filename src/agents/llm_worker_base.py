@@ -15,6 +15,7 @@ model answer.
 import hashlib
 import json
 import math
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
@@ -234,6 +235,9 @@ class PlanProviderUnavailableError(RuntimeError):
 
 
 _PLAN_ROUTERS: dict[tuple[str, str, int], Any] = {}
+_LOCAL_FALLBACK_USED: ContextVar[list[bool] | None] = ContextVar(
+    "_local_fallback_used", default=None
+)
 
 
 @dataclass(frozen=True)
@@ -642,7 +646,7 @@ class LLMWorkerAgentBase(BaseAgent):
 
     async def _generate_tracked_with_routing(
         self, task: AgentTask, *prompt_args: Any
-    ) -> tuple[str | None, float, RenderedPrompt]:
+    ) -> tuple[str | None, float, RenderedPrompt | None]:
         """Render, assemble, bind, verify, and send a tracked worker prompt."""
         agent_type = self.get_agent_type()
         raw_prompt = render_agent_prompt(agent_type, *prompt_args)
@@ -681,8 +685,14 @@ class LLMWorkerAgentBase(BaseAgent):
                 pinned=pinned if isinstance(pinned, PinnedVersions) else None,
             )
 
-        content, confidence = await self._send_with_routing(verified.text, task)
-        return content, confidence, verified
+        local_fallback: list[bool] = []
+        token = _LOCAL_FALLBACK_USED.set(local_fallback)
+        try:
+            content, confidence = await self._send_with_routing(verified.text, task)
+        finally:
+            _LOCAL_FALLBACK_USED.reset(token)
+        binding_out = None if (local_fallback or content is None) else verified
+        return content, confidence, binding_out
 
     async def _generate_with_routing(
         self, prompt: str, task: AgentTask
@@ -789,6 +799,9 @@ class LLMWorkerAgentBase(BaseAgent):
         """
         gemini = self._ensure_gemini_service()
         if gemini is None:
+            fallback_marker = _LOCAL_FALLBACK_USED.get()
+            if fallback_marker is not None:
+                fallback_marker.append(True)
             content = (
                 f"[{self.agent_type}] No language model configured; unable to "
                 f"produce a full {self.agent_type.replace('_', ' ')}."

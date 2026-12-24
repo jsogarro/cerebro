@@ -800,7 +800,7 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
         research_data: dict[str, Any],
         statistical_data: dict[str, Any],
         task: AgentTask,
-    ) -> tuple[dict[str, Any], RenderedPrompt]:
+    ) -> tuple[dict[str, Any], RenderedPrompt | None]:
         """Analyze comparison using tracked prompt verification and return the binding."""
         # Enhance input with MCP data
         enhanced_input = input_data.copy()
@@ -827,12 +827,12 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
         ) = await self._generate_tracked_with_routing(task, enhanced_input)
 
         try:
-            if content is None:
+            if content is None or rendered_prompt is None:
                 return (
                     self._generate_mock_analysis_with_mcp(
                         input_data, research_data, statistical_data
                     ),
-                    rendered_prompt,
+                    None,
                 )
 
             parsed_response = parse_json_response(content)
@@ -857,7 +857,7 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
                 self._generate_mock_analysis_with_mcp(
                     input_data, research_data, statistical_data
                 ),
-                rendered_prompt,
+                None,
             )
 
     async def _analyze_comparison_with_gemini(

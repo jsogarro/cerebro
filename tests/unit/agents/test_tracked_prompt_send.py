@@ -77,6 +77,7 @@ from src.core.contracts.pinning import (
     PinnedComponentVersion,
     PinnedVersions,
 )
+from src.core.contracts.provenance import ProducerKind
 from src.core.tools import (
     MappingSecretProvider,
     RenderedPrompt,
@@ -692,6 +693,109 @@ class TestWhichCallsCarryPromptBinding:
         assert result.status == "success"
         assert [c for c in recorded if c.tool_name == "mcp.format_citations"] == []
         assert all(c.prompt is None for c in recorded)
+
+    @pytest.mark.asyncio
+    async def test_comparative_local_fallback_without_provider_omits_prompt_binding(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pin = agent_prompts.get_agent_prompt_pin("comparative_analysis")
+        assert pin is not None
+        admitted_pins = _pins(pin)
+        boundary, recorded, store = _recording_boundary()
+        mcp = MCPIntegration(
+            mcp_client=_stub_mcp_client(),
+            enable_fallback=False,
+            boundary=boundary,
+            pinned_versions=admitted_pins,
+        )
+        monkeypatch.setattr(settings, "MULTI_PROVIDER_ROUTING_ENABLED", False)
+        agent = ComparativeAnalysisAgent(
+            gemini_service=None,
+            config={"mcp_integration": mcp},
+        )
+        monkeypatch.setattr(agent, "_ensure_gemini_service", lambda: None)
+        task = AgentTask(
+            id="comp-no-provider",
+            agent_type="comparative_analysis",
+            input_data={
+                "items": ["Method A", "Method B"],
+                "criteria": ["accuracy", "speed"],
+            },
+            context={
+                RUN_ID_CONTEXT_KEY: "run-no-provider",
+                PINNED_VERSIONS_CONTEXT_KEY: admitted_pins,
+            },
+        )
+
+        result = await agent.execute(task)
+
+        assert result.status == "success"
+        cit_calls = [c for c in recorded if c.tool_name == "mcp.format_citations"]
+        assert len(cit_calls) == 1
+        assert cit_calls[0].prompt is None
+        cit_invs = [
+            inv
+            for inv in store.invocations
+            if inv.tool_name == "mcp.format_citations"
+            and inv.status.value == "succeeded"
+        ]
+        assert len(cit_invs) == 1
+        assert cit_invs[0].producer_kind is ProducerKind.SYSTEM
+        assert cit_invs[0].prompt_binding is None
+        _fallback_text, _conf, tracked_binding = (
+            await agent._generate_tracked_with_routing(task, task.input_data)
+        )
+        assert tracked_binding is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw_reply", [None, "not-valid-json"])
+    async def test_comparative_mock_fallback_after_failed_or_unparseable_reply_omits_binding(
+        self, raw_reply: str | None
+    ) -> None:
+        pin = agent_prompts.get_agent_prompt_pin("comparative_analysis")
+        assert pin is not None
+        admitted_pins = _pins(pin)
+        boundary, recorded, store = _recording_boundary()
+        mcp = MCPIntegration(
+            mcp_client=_stub_mcp_client(),
+            enable_fallback=False,
+            boundary=boundary,
+            pinned_versions=admitted_pins,
+        )
+        gemini = AsyncMock()
+        gemini.generate_content = AsyncMock(return_value=raw_reply)
+        agent = ComparativeAnalysisAgent(
+            gemini_service=gemini,
+            config={"mcp_integration": mcp},
+        )
+        task = AgentTask(
+            id="comp-mock-fallback",
+            agent_type="comparative_analysis",
+            input_data={
+                "items": ["Method A", "Method B"],
+                "criteria": ["accuracy", "speed"],
+            },
+            context={
+                RUN_ID_CONTEXT_KEY: "run-mock-fallback",
+                PINNED_VERSIONS_CONTEXT_KEY: admitted_pins,
+            },
+        )
+
+        result = await agent.execute(task)
+
+        assert result.status == "success"
+        cit_calls = [c for c in recorded if c.tool_name == "mcp.format_citations"]
+        assert len(cit_calls) == 1
+        assert cit_calls[0].prompt is None
+        cit_invs = [
+            inv
+            for inv in store.invocations
+            if inv.tool_name == "mcp.format_citations"
+            and inv.status.value == "succeeded"
+        ]
+        assert len(cit_invs) == 1
+        assert cit_invs[0].producer_kind is ProducerKind.SYSTEM
+        assert cit_invs[0].prompt_binding is None
 
     @pytest.mark.asyncio
     async def test_document_correlation_statistics_call_has_no_prompt(self) -> None:

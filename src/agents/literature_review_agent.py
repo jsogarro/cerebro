@@ -913,7 +913,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             _confidence,
             rendered_prompt,
         ) = await self._generate_tracked_with_routing(task, enhanced_input)
-        if content is None:
+        if content is None or rendered_prompt is None:
             raise LiteratureAnalysisError("no_model_output")
         try:
             parsed_response = parse_json_response(content)
