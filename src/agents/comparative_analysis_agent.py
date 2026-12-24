@@ -22,6 +22,7 @@ from src.agents.models import AgentResult, AgentTask
 from src.agents.tools.mediation import ToolCallIdentity
 from src.core.acquisition.tabular import TabularDataset
 from src.core.constants import LONG_TERM_CACHE_TTL
+from src.core.tools import RenderedPrompt
 from src.mcp.tools.statistics_tool import (
     CORRELATION_DISCLAIMER,
     MAX_CORRELATION_COLUMNS,
@@ -30,7 +31,6 @@ from src.mcp.tools.statistics_tool import (
     format_correlation_narrative,
 )
 from src.services.parsers.json_parser import parse_json_response
-from src.services.prompts.agent_prompts import generate_comparative_agent_prompt
 
 logger = get_logger()
 
@@ -137,7 +137,7 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
             )
 
             # Step 4: Generate analysis using Gemini with MCP-enhanced data
-            analysis = await self._analyze_comparison_with_gemini(
+            analysis, rendered_prompt = await self._analyze_comparison_with_prompt(
                 task.input_data, comparative_research, statistical_analysis, task
             )
 
@@ -167,7 +167,7 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
 
             # Generate citations for comparative methodologies
             methodology_citations = await self._cite_comparison_methodologies(
-                comparative_research
+                comparative_research, task=task, prompt=rendered_prompt
             )
 
             confidence = self._calculate_confidence_with_mcp(
@@ -794,6 +794,70 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
             "mcp_enhanced": True,
         }
 
+    async def _analyze_comparison_with_prompt(
+        self,
+        input_data: dict[str, Any],
+        research_data: dict[str, Any],
+        statistical_data: dict[str, Any],
+        task: AgentTask,
+    ) -> tuple[dict[str, Any], RenderedPrompt]:
+        """Analyze comparison using tracked prompt verification and return the binding."""
+        # Enhance input with MCP data
+        enhanced_input = input_data.copy()
+        enhanced_input["research_findings"] = self._summarize_research_findings(
+            research_data
+        )
+        enhanced_input["statistical_insights"] = statistical_data.get(
+            "tests_performed", []
+        )
+        correlation_data = statistical_data.get("correlation_analysis")
+        if isinstance(correlation_data, dict) and correlation_data:
+            enhanced_input["statistical_correlation_summary"] = correlation_data.get(
+                "narrative"
+            ) or format_correlation_narrative(correlation_data)
+        enhanced_input["data_quality"] = {
+            "research_sources": research_data.get("total_found", 0),
+            "statistical_tests": len(statistical_data.get("tests_performed", [])),
+        }
+
+        content, _confidence, rendered_prompt = (
+            await self._generate_tracked_with_routing(task, enhanced_input)
+        )
+
+        try:
+            if content is None:
+                return (
+                    self._generate_mock_analysis_with_mcp(
+                        input_data, research_data, statistical_data
+                    ),
+                    rendered_prompt,
+                )
+
+            parsed_response = parse_json_response(content)
+            analysis = (
+                parsed_response.get("comparative_analysis")
+                or parsed_response.get("analysis")
+                or parsed_response
+            )
+
+            # Enhance analysis with MCP insights
+            analysis["mcp_enhanced"] = True
+            analysis["data_sources"] = {
+                "academic_papers": research_data.get("total_found", 0),
+                "statistical_tests": len(statistical_data.get("tests_performed", [])),
+            }
+
+            return dict(analysis), rendered_prompt
+
+        except (ValueError, TypeError) as e:
+            self.log_error(f"Gemini analysis with MCP data failed: {e}")
+            return (
+                self._generate_mock_analysis_with_mcp(
+                    input_data, research_data, statistical_data
+                ),
+                rendered_prompt,
+            )
+
     async def _analyze_comparison_with_gemini(
         self,
         input_data: dict[str, Any],
@@ -813,55 +877,10 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
         Returns:
             Enhanced comparative analysis from Gemini
         """
-        # Enhance input with MCP data
-        enhanced_input = input_data.copy()
-        enhanced_input["research_findings"] = self._summarize_research_findings(
-            research_data
+        analysis, _rendered_prompt = await self._analyze_comparison_with_prompt(
+            input_data, research_data, statistical_data, task
         )
-        enhanced_input["statistical_insights"] = statistical_data.get(
-            "tests_performed", []
-        )
-        correlation_data = statistical_data.get("correlation_analysis")
-        if isinstance(correlation_data, dict) and correlation_data:
-            enhanced_input["statistical_correlation_summary"] = correlation_data.get(
-                "narrative"
-            ) or format_correlation_narrative(correlation_data)
-        enhanced_input["data_quality"] = {
-            "research_sources": research_data.get("total_found", 0),
-            "statistical_tests": len(statistical_data.get("tests_performed", [])),
-        }
-
-        prompt = generate_comparative_agent_prompt(enhanced_input)
-
-        try:
-            # Use routing instead of direct Gemini call
-            content, _confidence = await self._generate_with_routing(prompt, task)
-            if content is None:
-                return self._generate_mock_analysis_with_mcp(
-                    input_data, research_data, statistical_data
-                )
-
-            parsed_response = parse_json_response(content)
-            analysis = (
-                parsed_response.get("comparative_analysis")
-                or parsed_response.get("analysis")
-                or parsed_response
-            )
-
-            # Enhance analysis with MCP insights
-            analysis["mcp_enhanced"] = True
-            analysis["data_sources"] = {
-                "academic_papers": research_data.get("total_found", 0),
-                "statistical_tests": len(statistical_data.get("tests_performed", [])),
-            }
-
-            return dict(analysis)
-
-        except (ValueError, TypeError) as e:
-            self.log_error(f"Gemini analysis with MCP data failed: {e}")
-            return self._generate_mock_analysis_with_mcp(
-                input_data, research_data, statistical_data
-            )
+        return analysis
 
     async def _enhance_matrix_with_statistics(
         self, matrix: dict[str, dict[str, float]], statistical_data: dict[str, Any]
@@ -936,7 +955,11 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
         )
 
     async def _cite_comparison_methodologies(
-        self, research_data: dict[str, Any]
+        self,
+        research_data: dict[str, Any],
+        *,
+        task: AgentTask | None = None,
+        prompt: RenderedPrompt | None = None,
     ) -> dict[str, Any]:
         """
         Generate citations for comparison methodologies using MCP citation tool.
@@ -952,6 +975,10 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
             self.mcp_integration,
             self.log_info,
             self.log_error,
+            identity=ToolCallIdentity.from_agent_task(task)
+            if task is not None
+            else None,
+            prompt=prompt,
         )
 
     def _summarize_research_findings(self, research_data: dict[str, Any]) -> str:

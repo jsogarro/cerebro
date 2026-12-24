@@ -30,7 +30,7 @@ from src.agents.delegation_contract import (
 )
 from src.agents.models import AgentResult, AgentTask
 from src.agents.tools.base_tool import ToolResult
-from src.agents.tools.mediation import ToolCallIdentity
+from src.agents.tools.mediation import RUN_ID_CONTEXT_KEY, ToolCallIdentity
 from src.agents.tools.registry import ToolRegistry
 from src.core.budget import (
     BUDGET_LEDGER_CONTEXT_KEY,
@@ -38,7 +38,18 @@ from src.core.budget import (
     BudgetExceededError,
     estimate_prompt_tokens,
 )
-from src.core.capabilities import CAPABILITY_GRANTS_CONTEXT_KEY
+from src.core.capabilities import (
+    CAPABILITY_GRANTS_CONTEXT_KEY,
+    PINNED_VERSIONS_CONTEXT_KEY,
+)
+from src.core.contracts.pinning import PinnedComponentKind, PinnedVersions
+from src.core.tools import (
+    NullSecretProvider,
+    PromptBindingRefusedError,
+    RenderedPrompt,
+    SecretProvider,
+    ToolBoundary,
+)
 from src.services.model_invocation import (
     MODEL_INVOCATION_CONTEXT_KEY,
     CallPrice,
@@ -49,6 +60,11 @@ from src.services.model_invocation import (
     invoke_model,
     normalize_response,
     price_digest,
+)
+from src.services.prompts.agent_prompts import (
+    bind_agent_prompt,
+    build_prompt_identity_verifier,
+    render_agent_prompt,
 )
 
 if TYPE_CHECKING:
@@ -616,6 +632,60 @@ class LLMWorkerAgentBase(BaseAgent):
             fixture=cost == 0,
         )
 
+    def _prompt_secret_provider(self) -> SecretProvider:
+        boundary = getattr(self.mcp_integration, "boundary", None)
+        if isinstance(boundary, ToolBoundary):
+            return boundary.secret_provider
+        if self._tool_registry is not None:
+            return self._tool_registry.boundary.secret_provider
+        return NullSecretProvider()
+
+    async def _generate_tracked_with_routing(
+        self, task: AgentTask, *prompt_args: Any
+    ) -> tuple[str | None, float, RenderedPrompt]:
+        """Render, assemble, bind, verify, and send a tracked worker prompt."""
+        agent_type = self.get_agent_type()
+        raw_prompt = render_agent_prompt(agent_type, *prompt_args)
+        assembled = self._with_brief(raw_prompt, task)
+        rendered = bind_agent_prompt(
+            agent_type,
+            assembled,
+            secret_provider=self._prompt_secret_provider(),
+        )
+
+        context = task.context or {}
+        run_id = context.get(RUN_ID_CONTEXT_KEY)
+        has_run_id = isinstance(run_id, str) and bool(run_id.strip())
+        pinned = context.get(PINNED_VERSIONS_CONTEXT_KEY)
+
+        if has_run_id:
+            if not isinstance(pinned, PinnedVersions):
+                raise PromptBindingRefusedError(
+                    f"prompt identity verification refused for {rendered.binding.prompt_id!r}: "
+                    "run-bound task carries no admitted pinned_versions"
+                )
+            if (
+                pinned.content_hash_of(
+                    PinnedComponentKind.PROMPT, rendered.binding.prompt_id
+                )
+                is None
+            ):
+                raise PromptBindingRefusedError(
+                    f"prompt identity verification refused for {rendered.binding.prompt_id!r}: "
+                    "admitted pinned_versions has no digest for this prompt"
+                )
+            verified = build_prompt_identity_verifier().verify(
+                rendered, pinned=pinned
+            )
+        else:
+            verified = build_prompt_identity_verifier().verify(
+                rendered,
+                pinned=pinned if isinstance(pinned, PinnedVersions) else None,
+            )
+
+        content, confidence = await self._send_with_routing(verified.text, task)
+        return content, confidence, verified
+
     async def _generate_with_routing(
         self, prompt: str, task: AgentTask
     ) -> tuple[str | None, float]:
@@ -638,6 +708,12 @@ class LLMWorkerAgentBase(BaseAgent):
                 failed and no fallback is permitted.
         """
         prompt = self._with_brief(prompt, task)
+        return await self._send_with_routing(prompt, task)
+
+    async def _send_with_routing(
+        self, prompt: str, task: AgentTask
+    ) -> tuple[str | None, float]:
+        """Dispatch an already-assembled prompt through the resolved route."""
         route = self._select_generation_route(task)
         if route is None:
             return await self._generate_with_gemini(prompt, task)

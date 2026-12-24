@@ -59,7 +59,7 @@ def _agent(grounded, **kwargs):
 
     mcp, reply = grounded
     agent = LiteratureReviewAgent(config={"mcp_integration": mcp}, **kwargs)
-    agent._generate_with_routing = AsyncMock(return_value=(reply, 0.9))
+    agent._send_with_routing = AsyncMock(return_value=(reply, 0.9))
     return agent
 
 
@@ -353,7 +353,7 @@ class TestLiteratureReviewAgent:
                 ]
             )
         )
-        agent._generate_with_routing = AsyncMock(
+        agent._send_with_routing = AsyncMock(
             side_effect=Exception("Gemini API error")
         )
 
@@ -417,7 +417,7 @@ class TestModelNamedSourcesAreNeverEvidence:
 
         gemini = AsyncMock()
         agent = LiteratureReviewAgent(gemini_service=gemini)
-        agent._generate_with_routing = AsyncMock()
+        agent._send_with_routing = AsyncMock()
 
         result = await agent.execute(
             AgentTask(
@@ -433,7 +433,7 @@ class TestModelNamedSourcesAreNeverEvidence:
         assert result.output["sources_found"] == []
         assert result.output["key_findings"] == []
         gemini.generate_structured_content.assert_not_awaited()
-        agent._generate_with_routing.assert_not_awaited()
+        agent._send_with_routing.assert_not_awaited()
 
 
 class TestToolPathSearchesForReal:
@@ -491,7 +491,7 @@ class TestToolPathSearchesForReal:
 
         with patch.object(
             agent,
-            "_generate_with_routing",
+            "_send_with_routing",
             AsyncMock(return_value=(self.ANALYSIS, 0.9)),
         ) as model:
             result = await agent.execute(self._task())
@@ -523,7 +523,7 @@ class TestToolPathSearchesForReal:
             }
         )
 
-        with patch.object(agent, "_generate_with_routing", AsyncMock()) as model:
+        with patch.object(agent, "_send_with_routing", AsyncMock()) as model:
             result = await agent.execute(self._task())
 
         gemini.generate_structured_content.assert_not_awaited()
@@ -538,7 +538,7 @@ class TestToolPathSearchesForReal:
     async def test_a_search_that_raises_is_recorded_as_no_evidence(self):
         agent, _mcp, gemini = self._agent(search_error=ConnectionError("mcp down"))
 
-        with patch.object(agent, "_generate_with_routing", AsyncMock()) as model:
+        with patch.object(agent, "_send_with_routing", AsyncMock()) as model:
             result = await agent.execute(self._task())
 
         gemini.generate_structured_content.assert_not_awaited()
