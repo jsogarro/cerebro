@@ -380,7 +380,10 @@ class TestCitationTool:
             seen_accept_encodings.append(req.headers.get_list("accept-encoding"))
             return httpx.Response(
                 200,
-                headers={"content-encoding": "gzip", "content-type": "application/json"},
+                headers={
+                    "content-encoding": "gzip",
+                    "content-type": "application/json",
+                },
                 stream=stream,
                 request=req,
             )

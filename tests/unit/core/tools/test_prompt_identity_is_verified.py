@@ -182,9 +182,7 @@ class TestThePinOutranksTheRegistry:
         self, prompt_registry: PromptRegistry, renderer: PromptRenderer
     ) -> None:
         prompt_registry.register(
-            PromptTemplate(
-                prompt_id=PROMPT_ID, version="2.0.0", source=PROMPT_TEMPLATE
-            )
+            PromptTemplate(prompt_id=PROMPT_ID, version="2.0.0", source=PROMPT_TEMPLATE)
         )
         rendered_v2 = renderer.render(
             prompt_id=PROMPT_ID, version="2.0.0", variables={"topic": "a"}

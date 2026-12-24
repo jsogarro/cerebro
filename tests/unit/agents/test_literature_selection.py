@@ -91,7 +91,9 @@ def test_duplicate_doi_collapses_once_and_retains_provenance() -> None:
     )
 
 
-def test_select_bounded_sources_preserves_trailing_slash_and_non_ascii_doi_distinctions() -> None:
+def test_select_bounded_sources_preserves_trailing_slash_and_non_ascii_doi_distinctions() -> (
+    None
+):
     from src.agents.integrations.mcp_tool_specs import doi_lookup_key
 
     assert canonical_doi("10.1234/item") == doi_lookup_key("10.1234/item")

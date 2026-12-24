@@ -76,9 +76,7 @@ class TestFailureShapesNeverRaise:
     ) -> None:
         tool = CitationTool()
         tool.client = httpx.AsyncClient(
-            transport=httpx.MockTransport(
-                lambda req: httpx.Response(404, request=req)
-            )
+            transport=httpx.MockTransport(lambda req: httpx.Response(404, request=req))
         )
         result = await tool.execute(doi="10.9999/missing")
 

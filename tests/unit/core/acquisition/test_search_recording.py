@@ -277,9 +277,7 @@ async def test_record_fetched_preserves_recorded_extractor_identity_on_replay(
             "extracted_text_locator": f"bytes:0-{len(extracted_text)}",
             "extracted_text_byte_length": len(extracted_text),
             "extracted_page_count": 1,
-            "extracted_pages": [
-                {"page": 1, "start": 0, "end": len(extracted_text)}
-            ],
+            "extracted_pages": [{"page": 1, "start": 0, "end": len(extracted_text)}],
             **recorded_identity,
         },
         output_trust=TrustClassification.EXTERNAL_UNTRUSTED,
