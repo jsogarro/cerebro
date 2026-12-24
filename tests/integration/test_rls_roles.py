@@ -74,6 +74,7 @@ NO_MAINTENANCE = frozenset(
         "experiment_assignments",
         "experiment_results",
         "experiment_analyses",
+        "library_passages",
     }
 )
 ORG_A = uuid.uuid4()

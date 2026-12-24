@@ -24,6 +24,7 @@ from src.models.db.experiment import (
     ExperimentVariant,
 )
 from src.models.db.generated_report import GeneratedReport, ReportFormat
+from src.models.db.library_passage import LibraryPassage
 from src.models.db.model_call_reservation import ModelCallReservation
 from src.models.db.oauth_account import OAuthAccount, OAuthProvider
 from src.models.db.personal_access_token import PersonalAccessToken
@@ -87,6 +88,7 @@ __all__ = [
     "ExperimentResult",
     "ExperimentVariant",
     "GeneratedReport",
+    "LibraryPassage",
     "ModelCallReservation",
     "OAuthAccount",
     "OAuthProvider",
