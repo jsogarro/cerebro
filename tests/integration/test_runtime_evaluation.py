@@ -1903,19 +1903,39 @@ async def test_disconnected_or_raising_telemetry_changes_zero_workload_outcomes(
     session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
 ) -> None:
+    from types import SimpleNamespace
+
+    from src.services.model_invocation import (
+        MODEL_INVOCATION_CONTEXT_KEY,
+        ModelInvocationContext,
+        invoke_model,
+    )
+
     async def ok_model(self: Any, prompt: str, task: Any) -> tuple[str, float]:
-        with (
-            tracing.trace_masr_routing("qual-trace", prompt) as root_obs,
-            tracing.trace_provider_call(
-                root_obs, provider="gemini", model="gemini-2.5-pro"
-            ) as gen_obs,
-        ):
-            tracing.record_provider_metrics(
-                gen_obs,
+        ctx = task.context.get(MODEL_INVOCATION_CONTEXT_KEY)
+        trace_parent = ctx.trace_parent if ctx is not None else None
+
+        async def fake_provider(_remaining: float | None) -> Any:
+            return SimpleNamespace(
+                success=True,
+                content=GROUNDED_ANALYSIS_JSON,
+                finish_reason="completed",
                 prompt_tokens=50,
                 completion_tokens=20,
-                cost_usd=0.001,
-                latency_ms=10,
+                total_tokens=70,
+                cost_estimate=0.001,
+                provider="gemini",
+                model_name="gemini-2.5-pro",
+                request_id="qual-req",
+                error_message=None,
+            )
+
+        with tracing.trace_masr_routing("qual-trace", prompt):
+            await invoke_model(
+                ModelInvocationContext(trace_parent=trace_parent),
+                fake_provider,
+                estimated_tokens=70,
+                price=None,
             )
         return GROUNDED_ANALYSIS_JSON, 0.9
 
@@ -1990,6 +2010,7 @@ async def test_disconnected_or_raising_telemetry_changes_zero_workload_outcomes(
         tracing.reset_langfuse_state()
 
     assert broken_client.create_trace_id.called
+    assert broken_client.start_observation.called
     assert summary_off == summary_err
 
 

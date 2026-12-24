@@ -14,9 +14,6 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from structlog import get_logger
 
-from src.core.pii_redactor import redact_pii
-from src.core.tracing import record_provider_metrics, trace_provider_call
-
 from .base_provider import (
     BaseProvider,
     ModelCapability,
@@ -316,75 +313,28 @@ class OpenRouterProvider(BaseProvider):
 
         start_time = datetime.now()
 
-        # Extract the parent routing observation from request metadata (threaded
-        # from MASR). None when tracing is disabled or not wired for this call.
-        parent_observation = metadata.get("_langfuse_trace")
+        try:
+            payload = self._build_request_payload(request, selected_model)
 
-        # Trace provider call
-        with trace_provider_call(
-            parent_observation,
-            provider="openrouter",
-            model=selected_model,
-            metadata={
-                "temperature": request.temperature,
-                "max_tokens": request.max_tokens,
-                "tier": metadata.get("tier"),
-            },
-        ) as span:
-            try:
-                payload = self._build_request_payload(request, selected_model)
+            response_data = await self._make_api_request(payload)
 
-                response_data = await self._make_api_request(payload)
+            # Process response
+            model_response = self._process_api_response(
+                response_data, request, selected_model, start_time
+            )
 
-                # Process response
-                model_response = self._process_api_response(
-                    response_data, request, selected_model, start_time
-                )
+            return await self._postprocess_response(model_response, request)
 
-                # Record metrics to trace span
-                record_provider_metrics(
-                    span,
-                    prompt_tokens=model_response.prompt_tokens,
-                    completion_tokens=model_response.completion_tokens,
-                    cost_usd=model_response.cost_estimate,
-                    latency_ms=model_response.latency_ms,
-                )
-
-                return await self._postprocess_response(model_response, request)
-
-            except (
-                httpx.HTTPError,
-                RuntimeError,
-                ValueError,
-                KeyError,
-                IndexError,
-                TypeError,
-            ) as e:
-                logger.error(
-                    "OpenRouter generation failed", error=str(e), exc_info=True
-                )
-                # Update span with error if tracing enabled. Guard in its own
-                # try/except so a tracing failure can never replace the original
-                # provider exception. The observation itself is ended in the
-                # trace_provider_call context manager's finally block.
-                # Exception messages may contain request payloads or PII —
-                # redact before sending to Langfuse (external SaaS).
-                if span is not None:
-                    try:
-                        redacted_err = redact_pii(str(e))[:300]
-                        span.update(
-                            level="ERROR",
-                            status_message=redacted_err,
-                            metadata={
-                                "error": redacted_err,
-                                "error_type": type(e).__name__,
-                            },
-                        )
-                    except Exception as trace_err:
-                        logger.debug(
-                            "provider_span_update_failed", error=str(trace_err)
-                        )
-                return self._create_error_response(request, e, "generation_error")
+        except (
+            httpx.HTTPError,
+            RuntimeError,
+            ValueError,
+            KeyError,
+            IndexError,
+            TypeError,
+        ) as e:
+            logger.error("OpenRouter generation failed", error=str(e), exc_info=True)
+            return self._create_error_response(request, e, "generation_error")
 
     def _build_request_payload(
         self, request: ModelRequest, model_name: str

@@ -24,6 +24,8 @@ A capturing spy stands in for the Langfuse client so no server is required.
 
 from __future__ import annotations
 
+from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -32,11 +34,15 @@ import src.core.tracing as tracing
 from src.core.tracing import (
     flush_langfuse,
     get_langfuse_client,
-    record_provider_metrics,
     reset_langfuse_state,
+    run_trace_id,
     shutdown_langfuse,
     trace_masr_routing,
-    trace_provider_call,
+)
+from src.services.model_invocation import (
+    CallPrice,
+    ModelInvocationContext,
+    invoke_model,
 )
 
 
@@ -74,22 +80,6 @@ class TestDisabledIsNoOp:
         _patch_enabled(monkeypatch, False)
         with trace_masr_routing("qid", "hello", {"strategy": "x"}) as obs:
             assert obs is None
-
-    def test_provider_span_and_metrics_are_noops_when_disabled(self, monkeypatch):
-        _patch_enabled(monkeypatch, False)
-        with (
-            trace_masr_routing("qid", "hello") as routing_obs,
-            trace_provider_call(routing_obs, "openrouter", "m") as gen_obs,
-        ):
-            assert gen_obs is None
-            # Must not raise even though the observation is None.
-            record_provider_metrics(
-                gen_obs,
-                prompt_tokens=1,
-                completion_tokens=2,
-                cost_usd=0.1,
-                latency_ms=3,
-            )
 
     def test_shutdown_is_clean_noop_when_disabled(self, monkeypatch):
         _patch_enabled(monkeypatch, False)
@@ -184,55 +174,6 @@ class TestEnabledEmitsObservations:
         assert "secret@example.com" not in sent
         assert "[EMAIL]" in sent
 
-    def test_provider_generation_created_with_model_metadata(
-        self, spy_client, monkeypatch
-    ):
-        _patch_enabled(monkeypatch, True)
-        client, routing, gen = spy_client
-        with (
-            patch.object(tracing, "get_langfuse_client", return_value=client),
-            trace_masr_routing("qid", "q") as r,
-            trace_provider_call(
-                r,
-                "openrouter",
-                "deepseek/deepseek-chat",
-                {"temperature": 0.7, "tier": "simple"},
-            ) as g,
-        ):
-            assert g is gen
-
-        routing.start_observation.assert_called_once()
-        kwargs = routing.start_observation.call_args.kwargs
-        assert kwargs["name"] == "openrouter_call"
-        assert kwargs["as_type"] == "generation"
-        assert kwargs["model"] == "deepseek/deepseek-chat"
-        assert kwargs["metadata"]["provider"] == "openrouter"
-        assert kwargs["metadata"]["tier"] == "simple"
-        gen.end.assert_called_once()
-
-    def test_metrics_recorded_with_usage_and_cost_details(
-        self, spy_client, monkeypatch
-    ):
-        _patch_enabled(monkeypatch, True)
-        client, _, gen = spy_client
-        with (
-            patch.object(tracing, "get_langfuse_client", return_value=client),
-            trace_masr_routing("qid", "q") as r,
-            trace_provider_call(r, "openrouter", "m") as g,
-        ):
-            record_provider_metrics(
-                g,
-                prompt_tokens=100,
-                completion_tokens=50,
-                cost_usd=0.005,
-                latency_ms=250,
-            )
-        gen.update.assert_called_once()
-        kwargs = gen.update.call_args.kwargs
-        assert kwargs["usage_details"] == {"input": 100, "output": 50, "total": 150}
-        assert kwargs["cost_details"] == {"total": 0.005}
-        assert kwargs["metadata"]["latency_ms"] == 250
-
 
 # --------------------------------------------------------------------------
 # The critical regression class: exception propagation + swallowed SDK errors.
@@ -264,22 +205,6 @@ class TestExceptionSemantics:
             raise ValueError("body boom")
         # Observation still ended despite the body raising.
         routing.end.assert_called_once()
-
-    def test_body_exception_propagates_as_original_type_provider(
-        self, spy_client, monkeypatch
-    ):
-        _patch_enabled(monkeypatch, True)
-        client, _, gen = spy_client
-        # Nested intentionally: the KeyError must propagate through BOTH tracing
-        # context managers unchanged before pytest.raises catches it.
-        with (
-            patch.object(tracing, "get_langfuse_client", return_value=client),
-            pytest.raises(KeyError),
-            trace_masr_routing("qid", "q") as r,
-            trace_provider_call(r, "openrouter", "m"),
-        ):
-            raise KeyError("provider body boom")
-        gen.end.assert_called_once()
 
     def test_body_exception_propagates_when_disabled(self, monkeypatch):
         """No-op path must also let the body exception through unchanged."""
@@ -316,23 +241,65 @@ class TestExceptionSemantics:
             ran = True  # traced work completes normally
         assert ran is True  # no exception escaped from .end() failing
 
-    def test_metrics_update_failure_is_swallowed(self, spy_client, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_model_attempt_update_failure_is_swallowed(self, monkeypatch):
+        """A post-call SDK .update() failure on a model_call generation is isolated."""
         _patch_enabled(monkeypatch, True)
-        client, _, gen = spy_client
+        client = MagicMock(name="LangfuseClient")
+        gen = MagicMock(name="Generation")
         gen.update.side_effect = RuntimeError("update boom")
-        with (
-            patch.object(tracing, "get_langfuse_client", return_value=client),
-            trace_masr_routing("qid", "q") as r,
-            trace_provider_call(r, "openrouter", "m") as g,
-        ):
-            # No raise despite update blowing up.
-            record_provider_metrics(
-                g,
+        client.start_observation.return_value = gen
+
+        async def ok_call(_remaining: float | None) -> SimpleNamespace:
+            return SimpleNamespace(
+                success=True,
+                content="ok",
+                finish_reason="completed",
                 prompt_tokens=1,
                 completion_tokens=1,
-                cost_usd=0.0,
-                latency_ms=1,
+                total_tokens=2,
+                cost_estimate=0.0,
+                provider="openrouter",
+                model_name="m",
+                request_id="req-1",
+                error_message=None,
             )
+
+        ctx = ModelInvocationContext(trace_parent=run_trace_id("run-upd"))
+        with patch.object(tracing, "get_langfuse_client", return_value=client):
+            result = await invoke_model(
+                ctx,
+                ok_call,
+                estimated_tokens=10,
+                price=CallPrice(cost_usd=Decimal("0"), digest="d" * 64, fixture=True),
+            )
+        assert result.succeeded
+        gen.update.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_model_attempt_error_path_guards_span_update(self, monkeypatch):
+        """An SDK .update() error on a failed attempt must not hide the provider error."""
+        _patch_enabled(monkeypatch, True)
+        client = MagicMock(name="LangfuseClient")
+        gen = MagicMock(name="Generation")
+        gen.update.side_effect = RuntimeError("trace update boom")
+        client.start_observation.return_value = gen
+
+        async def failing_call(_remaining: float | None) -> SimpleNamespace:
+            raise ValueError("provider blew up")
+
+        ctx = ModelInvocationContext(trace_parent=run_trace_id("run-err"))
+        with (
+            patch.object(tracing, "get_langfuse_client", return_value=client),
+            pytest.raises(ValueError, match="provider blew up"),
+        ):
+            await invoke_model(
+                ctx,
+                failing_call,
+                estimated_tokens=10,
+                price=CallPrice(cost_usd=Decimal("0"), digest="d" * 64, fixture=True),
+            )
+        gen.update.assert_called_once()
 
 
 # --------------------------------------------------------------------------
@@ -469,12 +436,7 @@ class TestMasrRouteWiring:
 
     @pytest.mark.asyncio
     async def test_route_does_not_mutate_caller_context(self, monkeypatch):
-        """The caller's context dict must never gain the _langfuse_trace key.
-
-        This guards against the confirmed cross-request hazard where the trace
-        handle leaked into the caller's dict (and into cache_decision's stored
-        context).
-        """
+        """The caller's context dict must never be mutated with trace state."""
         from src.ai_brain.router.masr import MASRouter
 
         _patch_enabled(monkeypatch, True)
@@ -491,7 +453,7 @@ class TestMasrRouteWiring:
             for p in patchers:
                 p.stop()
 
-        assert "_langfuse_trace" not in caller_context
+        assert caller_context == {"user_id": "u1"}
 
     @pytest.mark.asyncio
     async def test_route_accepts_strategy_as_raw_string(self, monkeypatch):
@@ -518,166 +480,15 @@ class TestMasrRouteWiring:
 
 
 # --------------------------------------------------------------------------
-# Provider tracing integration (ported intent from the dropped provider tests):
-# a mock observation handle in request.metadata yields a generation that is
-# updated AND ended, and the error path guards the span update.
-# --------------------------------------------------------------------------
-
-
-class TestProviderTracingIntegration:
-    def _make_provider(self):
-        from src.ai_brain.providers.openrouter_provider import OpenRouterProvider
-
-        return OpenRouterProvider(config={"api_key": "test-key"})
-
-    @pytest.mark.asyncio
-    async def test_generation_created_updated_and_ended_on_success(self, monkeypatch):
-        from src.ai_brain.providers.base_provider import ModelRequest, ModelResponse
-
-        _patch_enabled(monkeypatch, True)
-        provider = self._make_provider()
-
-        # Parent routing observation whose start_observation returns a generation.
-        parent = MagicMock(name="RoutingSpan")
-        gen = MagicMock(name="Generation")
-        parent.start_observation.return_value = gen
-
-        client = MagicMock(name="LangfuseClient")
-
-        request = ModelRequest(
-            prompt="hi",
-            max_tokens=10,
-            metadata={"tier": "simple", "_langfuse_trace": parent},
-        )
-
-        fake_response = ModelResponse(
-            request_id=request.request_id,
-            content="hello",
-            model_name="deepseek/deepseek-chat",
-            provider="openrouter",
-            completion_tokens=5,
-            prompt_tokens=3,
-            total_tokens=8,
-            latency_ms=42,
-            processing_time_ms=42,
-            confidence_score=0.9,
-            success=True,
-            cost_estimate=0.001,
-        )
-
-        with (
-            patch.object(tracing, "get_langfuse_client", return_value=client),
-            patch.object(provider, "ensure_configuration_loaded"),
-            patch.object(provider, "validate_request", return_value=True),
-            patch.object(provider, "_make_api_request", return_value={"ok": True}),
-            patch.object(provider, "_process_api_response", return_value=fake_response),
-            patch.object(
-                provider,
-                "_postprocess_response",
-                side_effect=lambda resp, req: resp,
-            ),
-        ):
-            result = await provider.generate(request)
-
-        assert result.success is True
-        parent.start_observation.assert_called_once()
-        assert parent.start_observation.call_args.kwargs["as_type"] == "generation"
-        gen.update.assert_called_once()
-        gen.end.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_error_path_guards_span_update_and_ends_observation(
-        self, monkeypatch
-    ):
-        from src.ai_brain.providers.base_provider import ModelRequest
-
-        _patch_enabled(monkeypatch, True)
-        provider = self._make_provider()
-
-        parent = MagicMock(name="RoutingSpan")
-        gen = MagicMock(name="Generation")
-        # Simulate the span update ITSELF failing on the error path; it must be
-        # guarded so it cannot replace the original provider exception.
-        gen.update.side_effect = RuntimeError("trace update boom")
-        parent.start_observation.return_value = gen
-
-        client = MagicMock(name="LangfuseClient")
-
-        request = ModelRequest(
-            prompt="hi",
-            max_tokens=10,
-            metadata={"tier": "simple", "_langfuse_trace": parent},
-        )
-
-        with (
-            patch.object(tracing, "get_langfuse_client", return_value=client),
-            patch.object(provider, "ensure_configuration_loaded"),
-            patch.object(provider, "validate_request", return_value=True),
-            patch.object(
-                provider,
-                "_make_api_request",
-                side_effect=ValueError("provider blew up"),
-            ),
-        ):
-            # generate() catches the provider error internally and returns an
-            # error response; it must NOT surface the tracing RuntimeError.
-            result = await provider.generate(request)
-
-        assert result.success is False
-        # Observation ended even though the error path update raised.
-        gen.end.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_provider_noop_when_no_observation_in_metadata(self, monkeypatch):
-        from src.ai_brain.providers.base_provider import ModelRequest, ModelResponse
-
-        _patch_enabled(monkeypatch, False)
-        provider = self._make_provider()
-
-        request = ModelRequest(prompt="hi", max_tokens=10, metadata={"tier": "simple"})
-        fake_response = ModelResponse(
-            request_id=request.request_id,
-            content="hello",
-            model_name="deepseek/deepseek-chat",
-            provider="openrouter",
-            completion_tokens=5,
-            prompt_tokens=3,
-            total_tokens=8,
-            latency_ms=42,
-            processing_time_ms=42,
-            confidence_score=0.9,
-            success=True,
-            cost_estimate=0.001,
-        )
-        with (
-            patch.object(provider, "ensure_configuration_loaded"),
-            patch.object(provider, "validate_request", return_value=True),
-            patch.object(provider, "_make_api_request", return_value={"ok": True}),
-            patch.object(provider, "_process_api_response", return_value=fake_response),
-            patch.object(
-                provider,
-                "_postprocess_response",
-                side_effect=lambda resp, req: resp,
-            ),
-        ):
-            # No _langfuse_trace in metadata → trace_provider_call yields None,
-            # nothing raises.
-            result = await provider.generate(request)
-        assert result.success is True
-
-
-# --------------------------------------------------------------------------
-# FIX-1 regression: PII in exception strings must be redacted before being
-# sent to Langfuse (an external SaaS).
+# FIX-1 regression: PII in exception strings must not reach Langfuse.
 # --------------------------------------------------------------------------
 
 
 class TestPIIRedactionInErrorPaths:
     """Regression for adversarial finding: raw str(e) was sent to Langfuse.
 
-    Verifies both the MASR router error path and the OpenRouter provider error
-    path. Neither may forward a raw exception string — they must redact PII
-    (emails, phone numbers, SSNs, credit card numbers) and cap at 300 chars.
+    Verifies both the MASR router error path (redacts PII) and governed
+    model-call attempts (export outcome type only, never exception text or PII).
     """
 
     @pytest.mark.asyncio
@@ -729,68 +540,37 @@ class TestPIIRedactionInErrorPaths:
         assert sent_metadata.get("error_type") == "RuntimeError"
 
     @pytest.mark.asyncio
-    async def test_openrouter_provider_error_redacts_pii_in_span(self, monkeypatch):
-        """Provider error path: raw exception string sent to span must be redacted."""
-        from src.ai_brain.providers.base_provider import ModelRequest
-
+    async def test_model_attempt_error_never_exports_pii_in_span(self, monkeypatch):
+        """Governed model-call errors send only outcome type, never raw error PII."""
         _patch_enabled(monkeypatch, True)
 
-        from src.ai_brain.providers.openrouter_provider import OpenRouterProvider
-
-        provider = OpenRouterProvider(config={"api_key": "test-key"})
-
-        parent = MagicMock(name="RoutingSpan")
-        gen = MagicMock(name="Generation")
-        parent.start_observation.return_value = gen
-
         client = MagicMock(name="LangfuseClient")
+        gen = MagicMock(name="Generation")
+        client.start_observation.return_value = gen
 
         pii_error_msg = "HTTP 401 for user admin@secret-corp.com: token expired"
 
-        request = ModelRequest(
-            prompt="hi",
-            max_tokens=10,
-            metadata={"tier": "simple", "_langfuse_trace": parent},
-        )
+        async def failing_call(_remaining: float | None) -> SimpleNamespace:
+            raise RuntimeError(pii_error_msg)
 
+        ctx = ModelInvocationContext(trace_parent=run_trace_id("run-pii"))
         with (
             patch.object(tracing, "get_langfuse_client", return_value=client),
-            patch.object(provider, "ensure_configuration_loaded"),
-            patch.object(provider, "validate_request", return_value=True),
-            patch.object(
-                provider,
-                "_make_api_request",
-                side_effect=RuntimeError(pii_error_msg),
-            ),
+            pytest.raises(RuntimeError, match="token expired"),
         ):
-            result = await provider.generate(request)
+            await invoke_model(
+                ctx,
+                failing_call,
+                estimated_tokens=10,
+                price=CallPrice(cost_usd=Decimal("0"), digest="d" * 64, fixture=True),
+            )
 
-        # Provider swallows and returns an error response — no crash.
-        assert result.success is False
-
-        # The span.update() on the error path must have been called.
-        assert gen.update.called, (
-            "span.update() should have been called on provider error"
-        )
-        update_kwargs = gen.update.call_args.kwargs
-
-        # status_message and metadata["error"] must both be redacted.
-        status_msg = update_kwargs.get("status_message", "")
-        meta_error = update_kwargs.get("metadata", {}).get("error", "")
-
-        assert "admin@secret-corp.com" not in status_msg, (
-            "PII must be redacted in status_message"
-        )
-        assert "admin@secret-corp.com" not in meta_error, (
-            "PII must be redacted in metadata['error']"
-        )
-        assert "[EMAIL]" in status_msg, (
-            "Redacted placeholder must appear in status_message"
-        )
-        assert "[EMAIL]" in meta_error, (
-            "Redacted placeholder must appear in metadata['error']"
-        )
-        assert update_kwargs.get("metadata", {}).get("error_type") == "RuntimeError"
+        client.start_observation.assert_called_once()
+        gen.update.assert_called_once_with(metadata={"outcome": "RuntimeError"})
+        gen.end.assert_called_once()
+        exported = repr((client.start_observation.call_args, gen.update.call_args))
+        assert "admin@secret-corp.com" not in exported
+        assert "token expired" not in exported
 
 
 # --------------------------------------------------------------------------
