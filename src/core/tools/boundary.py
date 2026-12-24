@@ -84,6 +84,7 @@ from src.core.contracts.capabilities import (
 from src.core.contracts.pinning import PinnedVersions
 from src.core.contracts.provenance import (
     ProducerKind,
+    PromptBinding,
     ToolInvocation,
     ToolInvocationStatus,
 )
@@ -372,6 +373,12 @@ class ToolBoundary:
         self._prompt_verifier = prompt_verifier
         self._specs: dict[str, ToolSpec] = {}
 
+    @property
+    def secret_provider(self) -> SecretProvider:
+        """The secret provider configured on this boundary."""
+
+        return self._secret_provider
+
     # ------------------------------------------------------------------
     # registration
     # ------------------------------------------------------------------
@@ -458,6 +465,7 @@ class ToolBoundary:
             hmac_key=reservation_hmac_key,
             previous_hmac_keys=alternate_hmac_keys,
         )
+        prompt_binding = None if verified_prompt is None else verified_prompt.binding
         scope_fields: dict[str, JsonValue] = {
             "attempt_id": attempt_id,
             "capability_scope": capability_scope,
@@ -467,6 +475,7 @@ class ToolBoundary:
             "tool_name": spec.name,
             "tool_version": spec.version,
             "worker_scope": worker_scope,
+            **_prompt_scope_fields(prompt_binding),
         }
         replay_identity = self._build_replay_identity(
             spec=spec,
@@ -474,6 +483,7 @@ class ToolBoundary:
             prepared=prepared,
             hmac_key=reservation_hmac_key,
             previous_hmac_keys=alternate_hmac_keys,
+            prompt_binding=prompt_binding,
         )
         effective_key = (
             explicit_key
@@ -583,6 +593,7 @@ class ToolBoundary:
                 prepared=prepared,
                 hmac_key=reservation_hmac_key,
                 previous_hmac_keys=alternate_hmac_keys,
+                prompt_binding=prompt_binding,
             )
             effective_key = (
                 explicit_key
@@ -1486,6 +1497,7 @@ class ToolBoundary:
         prepared: _PreparedInput,
         hmac_key: bytes,
         previous_hmac_keys: tuple[bytes, ...],
+        prompt_binding: PromptBinding | None,
     ) -> _ReplayIdentity:
         """Compute active and retained-key scope tags and derived idempotency keys."""
         run_id = cast(str, scope_fields["run_id"])
@@ -1511,6 +1523,7 @@ class ToolBoundary:
             input_sha256=prepared.input_sha256,
             raw_input_digest=prepared.raw_input_digest,
             hmac_key=hmac_key,
+            prompt_binding=prompt_binding,
         )
         legacy_derived_key = self._derive_idempotency_key(
             spec=spec,
@@ -1523,6 +1536,7 @@ class ToolBoundary:
             input_sha256=prepared.input_sha256,
             raw_input_digest=None,
             hmac_key=hmac_key,
+            prompt_binding=prompt_binding,
         )
         prior_raw_map = dict(prepared.prior_raw_input_digests)
         prior_scope_tags = tuple(
@@ -1557,6 +1571,7 @@ class ToolBoundary:
                     input_sha256=prepared.input_sha256,
                     raw_input_digest=prev_raw_digest,
                     hmac_key=prev_key,
+                    prompt_binding=prompt_binding,
                 )
                 if (
                     prior_derived not in {derived_key, legacy_derived_key}
@@ -1632,6 +1647,7 @@ class ToolBoundary:
         input_sha256: str,
         raw_input_digest: str | None = None,
         hmac_key: bytes | None = None,
+        prompt_binding: PromptBinding | None = None,
     ) -> str:
         """Derive a key from everything that determines what a call does.
 
@@ -1646,25 +1662,34 @@ class ToolBoundary:
         from the digest when absent so keys recorded before it existed still
         match.
 
+        ``prompt_binding`` scopes replay to one template and rendered prompt
+        when a binding is carried: a retry with the same template and rendered
+        text replays, while a different template or rendered text executes and
+        records its own binding.
+
         When redaction alters the input, an opaque scope-bound HMAC tag of the
         raw input prevents distinct inputs that redact identically from
         replaying each other without leaking secret material.
         """
 
+        prompt_scope = _prompt_scope_fields(prompt_binding)
         scope: dict[str, JsonValue] = {}
         if worker_scope is not None:
             scope["worker_scope"] = worker_scope
+        scope.update(prompt_scope)
+        tag_scope: dict[str, JsonValue] = {
+            "attempt_id": attempt_id,
+            "capability_scope": capability_scope,
+            "organization_id": organization_id,
+            "run_id": run_id,
+            "task_id": task_id,
+            "tool_name": spec.name,
+            "tool_version": spec.version,
+            "worker_scope": worker_scope,
+            **prompt_scope,
+        }
         raw_input_tag = _build_raw_input_tag(
-            {
-                "attempt_id": attempt_id,
-                "capability_scope": capability_scope,
-                "organization_id": organization_id,
-                "run_id": run_id,
-                "task_id": task_id,
-                "tool_name": spec.name,
-                "tool_version": spec.version,
-                "worker_scope": worker_scope,
-            },
+            tag_scope,
             raw_input_digest,
             hmac_key=hmac_key,
         )
@@ -1801,6 +1826,9 @@ class ToolBoundary:
                 f"capability_scope {recorded.capability_scope!r} != "
                 f"{call.capability_scope!r}"
             )
+        expected_binding = None if call.prompt is None else call.prompt.binding
+        if recorded.prompt_binding != expected_binding:
+            mismatches.append("prompt_binding differs from the recorded request")
         if boundary_digest(recorded.input) != call.input_sha256:
             mismatches.append("input differs from the recorded request")
         elif recorded.replay_scope_tag is not None:
@@ -1871,6 +1899,17 @@ class ToolBoundary:
             decision=decision,
             detail="invocation is already in progress; retry later",
         )
+
+
+def _prompt_scope_fields(binding: PromptBinding | None) -> dict[str, JsonValue]:
+    if binding is None:
+        return {}
+    return {
+        "prompt_id": binding.prompt_id,
+        "prompt_version": binding.prompt_version,
+        "prompt_template_sha256": binding.template_sha256,
+        "prompt_rendered_sha256": binding.rendered_sha256,
+    }
 
 
 def _outcome_status_of(recorded: ToolInvocation) -> ToolOutcomeStatus:

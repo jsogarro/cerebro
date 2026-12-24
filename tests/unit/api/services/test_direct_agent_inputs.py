@@ -322,7 +322,7 @@ async def test_1_direct_literature_search_runs_inside_authority(
     search_tool, _ = _stub_toolset(monkeypatch, search=_StubAcademicSearch([records]))
     monkeypatch.setattr(
         LiteratureReviewAgent,
-        "_generate_with_routing",
+        "_send_with_routing",
         AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
     )
 
@@ -367,7 +367,7 @@ async def test_1_1_direct_search_excludes_source_fetch_when_evidence_disabled(
     search_tool, _ = _stub_toolset(monkeypatch, search=_StubAcademicSearch([[record]]))
     monkeypatch.setattr(
         LiteratureReviewAgent,
-        "_generate_with_routing",
+        "_send_with_routing",
         AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
     )
 
@@ -651,7 +651,7 @@ async def test_3_authority_limits_hosts_to_intersection(
     )
     monkeypatch.setattr(
         LiteratureReviewAgent,
-        "_generate_with_routing",
+        "_send_with_routing",
         AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
     )
     captured_grants: list[tuple[str, ...]] = []
@@ -711,7 +711,7 @@ async def test_3a_grant_does_not_outlive_authority_deadline(
     )
     monkeypatch.setattr(
         LiteratureReviewAgent,
-        "_generate_with_routing",
+        "_send_with_routing",
         AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
     )
     captured_expiry: list[datetime] = []
@@ -866,7 +866,7 @@ async def test_3b_assignment_selection_fails_closed(
     )
     monkeypatch.setattr(
         LiteratureReviewAgent,
-        "_generate_with_routing",
+        "_send_with_routing",
         AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
     )
     service = AgentExecutionService()
@@ -1058,7 +1058,7 @@ async def test_5a_other_worker_types_and_max_sources_bounds(
         captured_prompts.append(prompt)
         return ("VERDICT: PASS\nISSUES: None", 0.9)
 
-    monkeypatch.setattr(VerificationAgent, "_generate_with_routing", fake_verify_gen)
+    monkeypatch.setattr(VerificationAgent, "_send_with_routing", fake_verify_gen)
     v_res = await service.execute_single_agent(
         AgentType.VERIFICATION,
         AgentExecutionRequest(
@@ -1073,7 +1073,7 @@ async def test_5a_other_worker_types_and_max_sources_bounds(
     # FinancialAnalysisAgent still reads nested parameters.values.
     monkeypatch.setattr(
         FinancialAnalysisAgent,
-        "_generate_with_routing",
+        "_send_with_routing",
         AsyncMock(return_value=("Ratios analyzed.", 0.9)),
     )
     fin_res = await service.execute_single_agent(
@@ -1679,7 +1679,7 @@ def test_10_convenience_literature_analysis_workflow_maps_sources_and_synthesize
     )
     monkeypatch.setattr(
         LiteratureReviewAgent,
-        "_generate_with_routing",
+        "_send_with_routing",
         AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
     )
     monkeypatch.setattr(
@@ -1821,7 +1821,7 @@ async def test_10b_no_model_in_mapped_citation_step(
     )
     monkeypatch.setattr(
         LiteratureReviewAgent,
-        "_generate_with_routing",
+        "_send_with_routing",
         AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
     )
     cite_model_stub = AsyncMock(
@@ -1932,7 +1932,7 @@ async def test_10e_caller_sources_merged_first_and_unchanged(
     )
     monkeypatch.setattr(
         LiteratureReviewAgent,
-        "_generate_with_routing",
+        "_send_with_routing",
         AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
     )
 
@@ -2460,7 +2460,7 @@ async def test_10h_mapped_citation_step_makes_one_formatter_call(
     monkeypatch.setattr(MCPIntegration, "format_citations", spy_format)
     monkeypatch.setattr(
         LiteratureReviewAgent,
-        "_generate_with_routing",
+        "_send_with_routing",
         AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
     )
     authority = _binding(
@@ -2518,7 +2518,7 @@ async def test_10i_oversized_mapped_citation_handoff_is_refused(
     )
     monkeypatch.setattr(
         LiteratureReviewAgent,
-        "_generate_with_routing",
+        "_send_with_routing",
         AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
     )
     authority = _binding(
@@ -2577,7 +2577,7 @@ async def test_10i_1_mapped_citation_size_measures_projected_handoff_only(
     )
     monkeypatch.setattr(
         LiteratureReviewAgent,
-        "_generate_with_routing",
+        "_send_with_routing",
         AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
     )
     authority = _binding(
