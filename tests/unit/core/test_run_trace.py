@@ -292,6 +292,79 @@ async def test_model_call_generation_contains_no_prompt_or_response_text(
 
 
 @pytest.mark.asyncio
+async def test_untrusted_openrouter_finish_reason_is_not_exported_to_langfuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from src.agents.llm_worker_base import (
+        LLMWorkerAgentBase,
+        PlanProviderUnavailableError,
+    )
+    from src.ai_brain.providers.openrouter_provider import OpenRouterProvider
+    from src.core.config import settings
+
+    class _Worker(LLMWorkerAgentBase):
+        agent_type = "test_worker"
+
+        def _build_prompt(self, query: str, task: AgentTask) -> str:
+            return query
+
+    monkeypatch.setattr(tracing, "_tracing_enabled", lambda: True)
+    fake_client = _FakeLangfuseClient()
+    monkeypatch.setattr(tracing, "get_langfuse_client", lambda: fake_client)
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setattr(OpenRouterProvider, "ensure_configuration_loaded", AsyncMock())
+    monkeypatch.setattr(
+        OpenRouterProvider,
+        "_make_api_request",
+        AsyncMock(
+            return_value={
+                "choices": [
+                    {
+                        "message": {"content": "answer"},
+                        "finish_reason": "upstream failure for sentinel@example.com",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "total_tokens": 15,
+                },
+            }
+        ),
+    )
+
+    task = AgentTask(
+        id="t-finish",
+        agent_type="test_worker",
+        input_data={
+            "provider_model_policy": {
+                "primary": {
+                    "provider": "openrouter",
+                    "model": "deepseek/deepseek-chat",
+                }
+            }
+        },
+        context={
+            MODEL_INVOCATION_CONTEXT_KEY: ModelInvocationContext(
+                ledger=_ledger(), trace_parent=tracing.run_trace_id("run-finish")
+            )
+        },
+    )
+    with pytest.raises(PlanProviderUnavailableError):
+        await _Worker()._generate_with_routing("private prompt", task)
+
+    (span,) = fake_client.spans
+    merged = {k: v for upd in span.updates for k, v in upd.items()}
+    assert merged["metadata"]["outcome"] == "failed"
+    assert merged["metadata"]["finish_reason"] == "unknown"
+    exported = repr((span.kwargs, span.updates))
+    assert "sentinel@example.com" not in exported
+    assert "upstream failure" not in exported
+
+
+@pytest.mark.asyncio
 async def test_tracing_failure_does_not_fail_model_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -313,3 +313,24 @@ async def test_unexpected_tracing_end_error_after_provider_error_settles_unknown
     assert ledger.unknown_usage_calls == 1
     assert ledger.tokens_used == 500
     assert ledger.remaining_tokens == 99_500
+
+
+@pytest.mark.parametrize(
+    ("raw_finish", "expected_finish"),
+    [
+        ("stop", "stop"),
+        ("length", "length"),
+        ("SAFETY", "SAFETY"),
+        (None, None),
+        (f"provider prose {SECRET}", "unknown"),
+    ],
+)
+async def test_only_recognized_finish_reasons_are_exported(
+    client: _Client, raw_finish: str | None, expected_finish: str | None
+) -> None:
+    ctx = ModelInvocationContext(ledger=_ledger(), trace_parent="a" * 32)
+    await _run(ctx, _call(_response(finish_reason=raw_finish)))
+    (span,) = client.spans
+    merged = {k: v for update in span.updates for k, v in update.items()}
+    assert merged["metadata"]["finish_reason"] == expected_finish
+    assert SECRET not in repr((span.kwargs, span.updates))
