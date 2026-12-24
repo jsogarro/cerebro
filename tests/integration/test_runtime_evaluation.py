@@ -1897,21 +1897,49 @@ async def test_disconnected_or_raising_telemetry_changes_zero_workload_outcomes(
     session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
 ) -> None:
+    from types import SimpleNamespace
+
+    from src.models.db.model_call_reservation import ModelCallReservation
+    from src.services.model_invocation import (
+        MODEL_INVOCATION_CONTEXT_KEY,
+        CallPrice,
+        invoke_model,
+        price_digest,
+    )
+
     async def ok_model(self: Any, prompt: str, task: Any) -> tuple[str, float]:
-        with (
-            tracing.trace_masr_routing("qual-trace", prompt) as root_obs,
-            tracing.trace_provider_call(
-                root_obs, provider="gemini", model="gemini-2.5-pro"
-            ) as gen_obs,
-        ):
-            tracing.record_provider_metrics(
-                gen_obs,
+        ctx = task.context.get(MODEL_INVOCATION_CONTEXT_KEY)
+        assert ctx is not None
+        assert ctx.journal is not None
+        assert ctx.ledger is not None
+
+        async def fake_provider(_remaining: float | None) -> Any:
+            return SimpleNamespace(
+                success=True,
+                content=GROUNDED_ANALYSIS_JSON,
+                finish_reason="completed",
                 prompt_tokens=50,
                 completion_tokens=20,
-                cost_usd=0.001,
-                latency_ms=10,
+                total_tokens=70,
+                cost_estimate=0.001,
+                provider="gemini",
+                model_name="gemini-2.5-pro",
+                request_id="qual-req",
+                error_message=None,
             )
-        return GROUNDED_ANALYSIS_JSON, 0.9
+
+        with tracing.trace_masr_routing("qual-trace", prompt):
+            result = await invoke_model(
+                ctx,
+                fake_provider,
+                estimated_tokens=70,
+                price=CallPrice(
+                    cost_usd=Decimal("0.001"),
+                    digest=price_digest("gemini", "gemini-2.5-pro", "qual"),
+                ),
+            )
+        assert result.succeeded and result.content is not None
+        return result.content, 0.9
 
     store = FilesystemSnapshotStore(root=tmp_path)
 
@@ -1983,7 +2011,35 @@ async def test_disconnected_or_raising_telemetry_changes_zero_workload_outcomes(
         await svc_err.close()
         tracing.reset_langfuse_state()
 
+    expected_err_trace = tracing.run_trace_id(run_err)
+    assert expected_err_trace is not None
     assert broken_client.create_trace_id.called
+    assert broken_client.start_observation.called
+    assert any(
+        call.kwargs.get("name") == "model_call"
+        and call.kwargs.get("trace_context") == {"trace_id": expected_err_trace}
+        for call in broken_client.start_observation.call_args_list
+    )
+    async with session_factory() as session:
+        for tracked_run in (run_off, run_err):
+            rows = (
+                (
+                    await session.execute(
+                        select(ModelCallReservation).where(
+                            ModelCallReservation.owner_id == tracked_run
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert rows
+            assert all(
+                r.settlement_state == "settled_known"
+                and r.actual_tokens == 70
+                and r.actual_cost_usd == Decimal("0.001")
+                for r in rows
+            )
     assert summary_off == summary_err
 
 

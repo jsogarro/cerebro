@@ -2598,7 +2598,7 @@ def test_persistence_doc_migration_inventory_chains_oauth_drop_after_parent() ->
     migrations_section = _extract_markdown_section(doc, "Migrations")
     assert "has a single head, `e2b4d6f8a1c3`:" in migrations_section
     revisions = _extract_first_column_backtick_tables(migrations_section)
-    assert revisions[-2:] == ["c7e4f1a2b9d0", "e2b4d6f8a1c3"]
+    assert revisions[-2:] == ["c7e1a3b9d4f2", "e2b4d6f8a1c3"]
 
 
 class _RefusalFakeConn:

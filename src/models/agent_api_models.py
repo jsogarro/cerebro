@@ -102,6 +102,9 @@ class ChainOfAgentsRequest(BaseModel):
     context: dict[str, Any] = Field(
         default_factory=dict, description="Execution context"
     )
+    parameters: dict[str, Any] = Field(
+        default_factory=dict, description="Agent-specific parameters"
+    )
 
     # Chain configuration
     pass_intermediate_results: bool = Field(
@@ -116,10 +119,10 @@ class ChainOfAgentsRequest(BaseModel):
     timeout_per_agent_seconds: int = Field(
         default=180, ge=30, le=900, description="Timeout per agent"
     )
-    enable_validation: bool = Field(
-        default=True, description="Enable result validation"
-    )
     authority_reference: ExecutionAuthorityReference | None = None
+    # Server-set owner of the execution. The route overwrites whatever a client
+    # sends here with the authenticated tenant.
+    organization_id: str | None = Field(default=None, exclude=True)
 
 
 class MixtureOfAgentsRequest(BaseModel):
@@ -133,6 +136,9 @@ class MixtureOfAgentsRequest(BaseModel):
     )
     context: dict[str, Any] = Field(
         default_factory=dict, description="Execution context"
+    )
+    parameters: dict[str, Any] = Field(
+        default_factory=dict, description="Agent-specific parameters"
     )
 
     # Mixture configuration
@@ -154,6 +160,9 @@ class MixtureOfAgentsRequest(BaseModel):
         default=3, ge=1, le=5, description="Maximum parallel agents"
     )
     authority_reference: ExecutionAuthorityReference | None = None
+    # Server-set owner of the execution. The route overwrites whatever a client
+    # sends here with the authenticated tenant.
+    organization_id: str | None = Field(default=None, exclude=True)
 
 
 class AgentValidationRequest(BaseModel):
@@ -232,6 +241,7 @@ class ChainOfAgentsResponse(BaseModel):
 
     # Chain results
     intermediate_results: list[dict[str, Any]]  # Results from each agent
+    upstream_from: list[list[str]] = Field(default_factory=list)
     final_result: dict[str, Any]
     overall_confidence: float = Field(ge=0.0, le=1.0)
 
