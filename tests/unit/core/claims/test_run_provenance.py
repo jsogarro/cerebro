@@ -6557,9 +6557,7 @@ async def test_begin_postgres_repeatable_read_on_connection_handles_session_leve
 
                     # 2. Failure inside after_begin: session execution_options are
                     # still restored and connection remains unpinned.
-                    event.listen(
-                        sess.sync_session, "after_begin", _raise_after_begin
-                    )
+                    event.listen(sess.sync_session, "after_begin", _raise_after_begin)
                     try:
                         with pytest.raises(RuntimeError, match="boom-after-begin"):
                             await _begin_postgres_repeatable_read_on_connection(sess)
@@ -6875,7 +6873,9 @@ def test_strip_nested_url_userinfo_and_source_uri_scale_linearly_on_delimiter_ru
 
     matcher = _SecretMatcher.build(frozenset())
     assert _sanitize_doi("doi:10.1000/http:user@evil.example", matcher=matcher) is None
-    assert _sanitize_doi("doi:10.1000/%2F%2Fuser%40evil.example", matcher=matcher) is None
+    assert (
+        _sanitize_doi("doi:10.1000/%2F%2Fuser%40evil.example", matcher=matcher) is None
+    )
 
 
 @pytest.mark.asyncio
@@ -7000,7 +7000,9 @@ def test_sanitize_external_source_uri_caps_length_at_2048_chars() -> None:
         ),
     )
     doc = build_run_provenance(replace(base, evidence=(*base.evidence, *extra)))
-    assert doc["entity"]["cerebro:evidence.ev-uri-2048"]["cerebro:source_uri"] == uri_2048
+    assert (
+        doc["entity"]["cerebro:evidence.ev-uri-2048"]["cerebro:source_uri"] == uri_2048
+    )
     assert "cerebro:source_uri" not in doc["entity"]["cerebro:evidence.ev-uri-2049"]
 
 

@@ -3952,7 +3952,9 @@ async def test_run_provenance_sqlite_parent_edge_precount_scales_linearly_with_i
     org_b = uuid.UUID(ORG_B)
 
     async def _measure_sparse_graph(n: int) -> tuple[int, int, list[tuple[Any, ...]]]:
-        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / f'scale_{n}.db'}")
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path / f'scale_{n}.db'}"
+        )
         async with engine.begin() as conn:
             for model in (
                 AgentRun,
@@ -7316,9 +7318,7 @@ async def test_run_provenance_api_omits_long_jose_source_uris_and_redacts_double
     assert len(long_jws_hdr) > 4096 and len(long_jwe_hdr) > 4096
     pay = _b64u(b'{"sub":"API_LONG_JOSE_SUB"}')
     sig = "API_LONG_JOSE_SIG_777"
-    benign_uri = (
-        "https://papers.example.org/archive/" + ("slug-" * 350) + "ok.2026.pdf"
-    )
+    benign_uri = "https://papers.example.org/archive/" + ("slug-" * 350) + "ok.2026.pdf"
 
     dbl_ev_id = f"prov-dbl-{double_enc}"
     dbl_ev_digest = hashlib.sha256(dbl_ev_id.encode("utf-8")).hexdigest()
@@ -7672,8 +7672,12 @@ async def test_run_provenance_api_redacts_mixed_form_percent_secret_ids_and_fail
     assert mixed_node in doc["entity"]
     assert doc["entity"][mixed_node]["cerebro:evidence_id"] == "[REDACTED]"
     assert "cerebro:source_uri" not in doc["entity"]["cerebro:evidence.prov-mix-child"]
-    assert "cerebro:source_uri" not in doc["entity"]["cerebro:evidence.prov-deep-eyj-uri"]
-    assert "cerebro:source_uri" not in doc["entity"]["cerebro:evidence.prov-deep-ws-uri"]
+    assert (
+        "cerebro:source_uri" not in doc["entity"]["cerebro:evidence.prov-deep-eyj-uri"]
+    )
+    assert (
+        "cerebro:source_uri" not in doc["entity"]["cerebro:evidence.prov-deep-ws-uri"]
+    )
     assert (
         doc["entity"]["cerebro:evidence.prov-deep-benign"]["cerebro:source_uri"]
         == benign_uri
@@ -7987,7 +7991,9 @@ async def test_run_provenance_clean_postgres_bound_connection_restores_prior_iso
             "isolation_level"
             not in conn_sess_ok.sync_connection.get_execution_options()
         )
-        assert conn_sess_ok.tx_sql == ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"]
+        assert conn_sess_ok.tx_sql == [
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+        ]
         assert (
             sess_opt_ok.sync_session.execution_options.get("isolation_level")
             == sess_iso
@@ -8622,9 +8628,7 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
                 class_listener_observed_iso: list[str] = []
                 target_sync_conn = caller_conn.sync_connection
 
-                def _class_after_begin(
-                    _s: Any, _tx: Any, sync_conn: Any
-                ) -> None:
+                def _class_after_begin(_s: Any, _tx: Any, sync_conn: Any) -> None:
                     if sync_conn is not target_sync_conn:
                         return
                     sync_conn.execute(text("SELECT 1"))
@@ -8779,9 +8783,7 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
                             SyncSession, "after_begin", _sess_iso_class_after_begin
                         )
                     assert sess_iso_observed
-                    assert all(
-                        iso == "repeatable read" for iso in sess_iso_observed
-                    )
+                    assert all(iso == "repeatable read" for iso in sess_iso_observed)
 
                     # Confirm a subsequent normal session transaction on a fresh
                     # connection honors the restored session-level isolation_level.
@@ -8793,36 +8795,36 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
                             execution_options={"isolation_level": sess_iso},
                         ) as verify_sess,
                     ):
-                            with pytest.raises(ProvenanceTooLargeError):
-                                await load_run_provenance_records(
-                                    verify_sess,
-                                    run_id="pg-fresh-run",
-                                    organization_id=ORG_A,
-                                    max_nodes=1,
-                                )
+                        with pytest.raises(ProvenanceTooLargeError):
+                            await load_run_provenance_records(
+                                verify_sess,
+                                run_id="pg-fresh-run",
+                                organization_id=ORG_A,
+                                max_nodes=1,
+                            )
+                        assert (
+                            verify_sess.sync_session.execution_options.get(
+                                "isolation_level"
+                            )
+                            == sess_iso
+                        )
+                        if expected_next_iso is not None:
+                            async with verify_sess.begin():
+                                next_sess_iso = (
+                                    await verify_sess.execute(
+                                        text("SHOW transaction_isolation")
+                                    )
+                                ).scalar_one()
+                                assert str(next_sess_iso) == expected_next_iso
+                        else:
+                            await verify_sess.execute(text("SELECT 1"))
                             assert (
-                                verify_sess.sync_session.execution_options.get(
+                                verify_conn.sync_connection.get_execution_options().get(
                                     "isolation_level"
                                 )
-                                == sess_iso
+                                == "AUTOCOMMIT"
                             )
-                            if expected_next_iso is not None:
-                                async with verify_sess.begin():
-                                    next_sess_iso = (
-                                        await verify_sess.execute(
-                                            text("SHOW transaction_isolation")
-                                        )
-                                    ).scalar_one()
-                                    assert str(next_sess_iso) == expected_next_iso
-                            else:
-                                await verify_sess.execute(text("SELECT 1"))
-                                assert (
-                                    verify_conn.sync_connection.get_execution_options().get(
-                                        "isolation_level"
-                                    )
-                                    == "AUTOCOMMIT"
-                                )
-                                await verify_sess.rollback()
+                            await verify_sess.rollback()
 
                 # 4c) Explicit SERIALIZABLE restored on both success and failure.
                 await caller_conn.execution_options(isolation_level="SERIALIZABLE")

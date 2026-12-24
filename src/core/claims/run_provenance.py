@@ -62,6 +62,8 @@ PROV_JSON_TOP_LEVEL_KEYS: Final[frozenset[str]] = frozenset(
 )
 _EPOCH: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
 _ASCII_WHITESPACE: Final[str] = " \t\n\r"
+
+
 def _encode_id_part(part: str) -> str:
     if not part:
         return "_"

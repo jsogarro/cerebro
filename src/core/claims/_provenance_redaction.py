@@ -107,6 +107,7 @@ _CEREBRO_PAT_RE: Final[re.Pattern[str]] = re.compile(r"(?i)crb_pat_[A-Za-z0-9_-]
 
 _CONTROL_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
 
+
 @dataclass(frozen=True, slots=True)
 class _SecretMatcher:
     """Pre-sorted, pre-compiled secret matcher built once per provenance export."""
@@ -193,6 +194,7 @@ class _SecretMatcher:
                 return None
         return cleaned
 
+
 @lru_cache(maxsize=4096)
 def _decode_variants_cached(text: str) -> tuple[tuple[str, ...], bool]:
     seen: set[str] = {text}
@@ -211,16 +213,16 @@ def _decode_variants_cached(text: str) -> tuple[tuple[str, ...], bool]:
             return tuple(results), True
         frontier = next_frontier
     converged = all(
-        decoder(cur) in seen
-        for cur in frontier
-        for decoder in (unquote, unquote_plus)
+        decoder(cur) in seen for cur in frontier for decoder in (unquote, unquote_plus)
     )
     return tuple(results), converged
+
 
 def _decode_variants(text: str) -> tuple[tuple[str, ...], bool]:
     if "%" not in text and "+" not in text:
         return (), True
     return _decode_variants_cached(text)
+
 
 def _parse_jwt_header(segment: str) -> tuple[dict[str, Any] | None, bool]:
     stripped = segment.rstrip("=")
@@ -236,15 +238,18 @@ def _parse_jwt_header(segment: str) -> tuple[dict[str, Any] | None, bool]:
         return None, True
     return (parsed if isinstance(parsed, dict) and parsed else None), False
 
+
 def _parse_jwt_header_dict(segment: str) -> dict[str, Any] | None:
     parsed, _ = _parse_jwt_header(segment)
     return parsed
+
 
 def _is_jwt_header_segment(segment: str) -> bool:
     if segment.startswith("eyJ"):
         return True
     parsed, depth_exceeded = _parse_jwt_header(segment)
     return depth_exceeded or parsed is not None
+
 
 def _classify_jwt_header_segment(segment: str) -> tuple[bool, bool]:
     if len(segment) < 7:
@@ -257,6 +262,7 @@ def _classify_jwt_header_segment(segment: str) -> tuple[bool, bool]:
     if segment.startswith("eyJ"):
         return True, False
     return False, False
+
 
 def _has_json_object_b64_tail(body: str, start: int) -> bool:
     length = len(body) - start
@@ -273,6 +279,7 @@ def _has_json_object_b64_tail(body: str, start: int) -> bool:
     stripped = decoded.rstrip(b" \t\r\n")
     return not stripped or stripped.endswith(b"}")
 
+
 def _find_separator_eyj_header(body: str) -> tuple[int, bool] | None:
     search_pos = 1
     while True:
@@ -285,6 +292,7 @@ def _find_separator_eyj_header(body: str) -> tuple[int, bool] | None:
                 return idx, sub_jwe
         search_pos = idx + 3
 
+
 def _has_any_json_object_b64_tail(body: str) -> bool:
     body_len = len(body)
     return any(
@@ -292,6 +300,7 @@ def _has_any_json_object_b64_tail(body: str) -> bool:
         for tail_len in (8, 10, 11)
         if body_len >= tail_len
     )
+
 
 def _find_embedded_jwt_header(body: str) -> tuple[tuple[int, bool] | None, bool]:
     window_start = max(1, len(body) - _MAX_EMBEDDED_JWT_HEADER_LEN)
@@ -326,6 +335,7 @@ def _find_embedded_jwt_header(body: str) -> tuple[tuple[int, bool] | None, bool]
                 break
     return None, exhausted
 
+
 def _find_prefixed_jwt_header(body: str) -> tuple[tuple[int, bool] | None, bool]:
     found = _find_separator_eyj_header(body)
     if found is not None:
@@ -347,6 +357,7 @@ def _find_prefixed_jwt_header(body: str) -> tuple[tuple[int, bool] | None, bool]
             is_sub_jwe = isinstance(parsed.get("enc"), str) and bool(parsed["enc"])
             return (pos + 1, is_sub_jwe), False
     return None, exhausted
+
 
 def _find_jwt_header_in_segment(
     segment: str,
@@ -370,17 +381,20 @@ def _find_jwt_header_in_segment(
         return (offset + prefixed[0], prefixed[1]), False
     return None, exhausted
 
+
 def _jwt_middle_body(segment: str) -> str | None:
     stripped = segment.rstrip("=")
     if len(segment) - len(stripped) > 2 or "=" in stripped:
         return None
     return stripped
 
+
 def _jwt_tail_end(segment: str) -> tuple[int, int]:
     core, sep, rest = segment.partition("=")
     if not sep or not rest or rest == "=":
         return len(core), len(segment)
     return len(core), len(core)
+
 
 def _match_bare_jwt_at(
     parts: Sequence[str],
@@ -418,6 +432,7 @@ def _match_bare_jwt_at(
         return header_start, idx + 2, 0
     return None
 
+
 def _has_bare_jwt(text: str, *, fail_closed_on_exhausted: bool = False) -> bool:
     if "." not in text:
         return False
@@ -435,6 +450,7 @@ def _has_bare_jwt(text: str, *, fail_closed_on_exhausted: bool = False) -> bool:
         ):
             return True
     return False
+
 
 def _redact_jwt_run(run: str) -> str:
     if run.count(".") < 2:
@@ -462,6 +478,7 @@ def _redact_jwt_run(run: str) -> str:
         idx += 1
     return ".".join(out) if changed else run
 
+
 def _redact_percent_encoded_jwt_run(match: re.Match[str]) -> str:
     run = match.group(0)
     if "%" not in run:
@@ -471,12 +488,14 @@ def _redact_percent_encoded_jwt_run(match: re.Match[str]) -> str:
         return REDACTION_MARKER
     return run
 
+
 def _redact_bare_jwts(text: str) -> str:
     if "." in text:
         text = _JWT_CHARS_RE.sub(lambda m: _redact_jwt_run(m.group(0)), text)
     if "%" in text:
         text = _JWT_PCT_RUN_RE.sub(_redact_percent_encoded_jwt_run, text)
     return text
+
 
 def _has_credential_value_pattern(
     text: str, *, fail_closed_on_exhausted: bool = False
@@ -488,6 +507,7 @@ def _has_credential_value_pattern(
         return True
     redacted = redact(text, known_secret_values=frozenset())
     return isinstance(redacted, str) and redacted != text
+
 
 def _is_credential_key_name(name: str) -> bool:
     if is_credential_key(name):
@@ -501,12 +521,14 @@ def _is_credential_key_name(name: str) -> bool:
     tokens = [tok for tok in _KEY_SEP_RE.split(lowered) if tok]
     return bool(tokens) and tokens[-1] in _QUERY_CREDENTIAL_TAIL_TOKENS
 
+
 @lru_cache(maxsize=4096)
 def _is_credential_query_param(name: str) -> bool:
     if _is_credential_key_name(name):
         return True
     variants, converged = _decode_variants(name)
     return not converged or any(_is_credential_key_name(v) for v in variants)
+
 
 def _segment_has_credential_param(segment: str) -> bool:
     seg_len = len(segment)
@@ -528,6 +550,7 @@ def _segment_has_credential_param(segment: str) -> bool:
                 return True
         start = val_start
 
+
 def _text_has_unredacted_credential_param(text: str) -> bool:
     if "=" not in text:
         return False
@@ -536,6 +559,7 @@ def _text_has_unredacted_credential_param(text: str) -> bool:
         for seg in _PARAM_SPLIT_RE.split(text)
         if "=" in seg
     )
+
 
 @lru_cache(maxsize=4096)
 def _value_needs_redaction(raw_val: str) -> bool | None:
@@ -549,6 +573,7 @@ def _value_needs_redaction(raw_val: str) -> bool | None:
         or _text_has_unredacted_credential_param(candidate)
         for candidate in (raw_val, *variants)
     )
+
 
 def _sanitize_query_token(token: str) -> str | None:
     if not token:
@@ -567,6 +592,7 @@ def _sanitize_query_token(token: str) -> str | None:
         return f"{raw_key}={REDACTION_MARKER}"
     return token
 
+
 def _sanitize_query_string(raw: str) -> str | None:
     if not raw:
         return raw
@@ -582,6 +608,7 @@ def _sanitize_query_string(raw: str) -> str | None:
         out.append(cleaned)
     return "".join(out)
 
+
 def _sanitize_path_matrix_params(path: str) -> str | None:
     if not path or ";" not in path:
         return path
@@ -596,6 +623,7 @@ def _sanitize_path_matrix_params(path: str) -> str | None:
             return None
         out.append(f"{head};{cleaned_tail}")
     return "/".join(out)
+
 
 def _sanitize_fragment(fragment: str) -> str | None:
     if not fragment:
@@ -615,6 +643,7 @@ def _sanitize_fragment(fragment: str) -> str | None:
     if cleaned_after is None:
         return None
     return f"{cleaned_before}?{cleaned_after}"
+
 
 def _has_nested_userinfo(text: str) -> bool:
     if "@" not in text:
@@ -654,6 +683,7 @@ def _has_nested_userinfo(text: str) -> bool:
         accept_slashes = False
     return False
 
+
 def _strip_nested_url_userinfo(text: str) -> str | None:
     if not text:
         return text
@@ -686,9 +716,11 @@ def _strip_nested_url_userinfo(text: str) -> str | None:
         return None
     return result
 
+
 def _is_safe_doi(doi: str) -> bool:
     lowered = doi.lower()
     return not any(tok in lowered for tok in ("@", "://", ":/", "%40"))
+
 
 def _strip_http_authority_userinfo(scheme: str, netloc: str) -> tuple[str, str] | None:
     hostport = netloc.rpartition("@")[2] if "@" in netloc else netloc
@@ -703,9 +735,11 @@ def _strip_http_authority_userinfo(scheme: str, netloc: str) -> tuple[str, str] 
         return None
     return hostport, checked.hostname
 
+
 def _is_doi_resolver_host(hostname: str) -> bool:
     normalized = hostname.rstrip(".").lower()
     return normalized == "doi.org" or normalized.endswith(".doi.org")
+
 
 def _has_doi_secret_variant(
     uri: str, *, is_doi_host: bool, matcher: _SecretMatcher
@@ -724,6 +758,7 @@ def _has_doi_secret_variant(
         matcher.has_known_secret(candidate, case_insensitive=True)
         for candidate in candidates
     )
+
 
 def _parse_http_uri(cleaned: str) -> tuple[str, str, str, str, str, str] | None:
     _, raw_converged = _decode_variants(cleaned)
@@ -748,6 +783,7 @@ def _parse_http_uri(cleaned: str) -> tuple[str, str, str, str, str, str] | None:
         parsed.fragment,
     )
 
+
 def _sanitize_http_uri(cleaned: str, *, matcher: _SecretMatcher) -> str | None:
     parsed = _parse_http_uri(cleaned)
     if parsed is None:
@@ -770,6 +806,7 @@ def _sanitize_http_uri(cleaned: str, *, matcher: _SecretMatcher) -> str | None:
         return None
     return matcher.redact_uri(rebuilt)
 
+
 def _has_unsafe_doi_content(text: str, *, matcher: _SecretMatcher) -> bool:
     variants, converged = _decode_variants(text)
     if not converged:
@@ -782,13 +819,10 @@ def _has_unsafe_doi_content(text: str, *, matcher: _SecretMatcher) -> bool:
         for candidate in (text, *variants)
     )
 
+
 def _sanitize_doi(raw: str, *, matcher: _SecretMatcher) -> str | None:
     cleaned = raw.strip()
-    if (
-        not cleaned
-        or "\\" in cleaned
-        or _CONTROL_CHAR_RE.search(cleaned) is not None
-    ):
+    if not cleaned or "\\" in cleaned or _CONTROL_CHAR_RE.search(cleaned) is not None:
         return None
     if _has_unsafe_doi_content(cleaned, matcher=matcher):
         return None
@@ -798,6 +832,7 @@ def _sanitize_doi(raw: str, *, matcher: _SecretMatcher) -> str | None:
     if _has_unsafe_doi_content(doi, matcher=matcher):
         return None
     return doi
+
 
 def _sanitize_external_source_uri(uri: str, *, matcher: _SecretMatcher) -> str | None:
     cleaned = uri.strip()
@@ -815,6 +850,7 @@ def _sanitize_external_source_uri(uri: str, *, matcher: _SecretMatcher) -> str |
     if not lowered.startswith(("http://", "https://")):
         return None
     return _sanitize_http_uri(cleaned, matcher=matcher)
+
 
 __all__ = [
     "_SecretMatcher",
