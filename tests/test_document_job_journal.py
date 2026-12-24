@@ -1118,6 +1118,128 @@ async def test_changing_critique_model_id_alone_does_not_inherit_flash_pricing(
     assert await _reservations(factory, owner_id=f"critique:{critique_id}") == []
 
 
+async def test_revision_route_rejects_mismatched_gemini_verifier_before_scheduling(
+    factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A priced generator paired with an unpriced Gemini verifier must not schedule or send."""
+    from src.agents.critique.panel import KeptIssue
+
+    doc_id = await _seed_document(factory)
+    critique_id = await _seed_critique(factory, doc_id, status="succeeded")
+    async with factory() as session:
+        await CritiqueRepository(session, document_cipher()).add_findings(
+            critique_id=critique_id,
+            organization_id=ORG_A,
+            user_id=USER_A,
+            issues=[
+                KeptIssue(
+                    role="claims_evidence",
+                    category="overclaim",
+                    severity="major",
+                    quote=S_B,
+                    raw_start=TEXT.index(S_B),
+                    raw_end=TEXT.index(S_B) + len(S_B),
+                    page=1,
+                    match_kind="exact",
+                    problem="Too strong",
+                    fix="Soften",
+                )
+            ],
+        )
+        await session.commit()
+
+    limiter = _serial_limiter()
+    gen_chat = _chat(CRITIQUE_MODEL_ID)
+    ver_chat = _chat("unpriced-verifier-model")
+    gen_sends = 0
+    verifier_sends = 0
+
+    async def fake_ainvoke(self: Any, prompt: str, *a: Any, **kw: Any) -> AIMessage:
+        nonlocal gen_sends, verifier_sends
+        if self is gen_chat:
+            gen_sends += 1
+            payload = {
+                "action": "edit",
+                "replacement": B_SOFT,
+                "note": "softened",
+                "complete": True,
+            }
+            return AIMessage(
+                content=json.dumps(payload),
+                response_metadata={"finish_reason": "STOP"},
+                usage_metadata={
+                    "input_tokens": 30,
+                    "output_tokens": 10,
+                    "total_tokens": 40,
+                },
+            )
+        if self is ver_chat:
+            verifier_sends += 1
+            return AIMessage(
+                content="VERDICT: PASS\nISSUES: None",
+                response_metadata={"finish_reason": "STOP"},
+                usage_metadata={
+                    "input_tokens": 20,
+                    "output_tokens": 5,
+                    "total_tokens": 25,
+                },
+            )
+        raise AssertionError("unexpected chat instance")
+
+    monkeypatch.setattr(ChatGoogleGenerativeAI, "ainvoke", fake_ainvoke)
+
+    consent_payload = {
+        "consent": {
+            "model_id": CRITIQUE_MODEL_ID,
+            "hosts": ["generativelanguage.googleapis.com"],
+            "consent_text_version": "revision-consent-v1",
+            "includes_similarity_check": False,
+            "acknowledged": True,
+        }
+    }
+
+    async with _api_client(
+        factory,
+        critique_model_factory=lambda: GeminiReviewModel(_chat(), limiter),
+        revision_models_factory=lambda: (
+            GeminiReviewModel(gen_chat, limiter),
+            GeminiReviewModel(ver_chat, limiter),
+        ),
+    ) as http:
+        resp = await http.post(
+            f"/api/v1/critiques/{critique_id}/revisions", json=consent_payload
+        )
+        await _drain()
+
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["error"]["code"] == "provider_model_mismatch"
+    assert verifier_sends == 0
+    assert gen_sends == 0
+    assert await _reservations(factory) == []
+
+    # Also check the inverse pair: unpriced Gemini generator + priced Gemini verifier.
+    bad_gen_chat = _chat("unpriced-generator-model")
+    good_ver_chat = _chat(CRITIQUE_MODEL_ID)
+    async with _api_client(
+        factory,
+        critique_model_factory=lambda: GeminiReviewModel(_chat(), limiter),
+        revision_models_factory=lambda: (
+            GeminiReviewModel(bad_gen_chat, limiter),
+            GeminiReviewModel(good_ver_chat, limiter),
+        ),
+    ) as http:
+        resp2 = await http.post(
+            f"/api/v1/critiques/{critique_id}/revisions", json=consent_payload
+        )
+        await _drain()
+
+    assert resp2.status_code == 503, resp2.text
+    assert resp2.json()["error"]["code"] == "provider_model_mismatch"
+    assert verifier_sends == 0
+    assert gen_sends == 0
+    assert await _reservations(factory) == []
+
+
 # ---- Test 7: Exact reservation and settlement -----------------------------
 
 

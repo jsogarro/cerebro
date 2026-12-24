@@ -263,6 +263,14 @@ async def start_revision(
     with _queue_slot(state):
         # Built before anything is reserved, so a setup failure leaves no row and no spent quota.
         model, verifier = models_factory()
+        for candidate in (model, verifier):
+            if (
+                isinstance(candidate, GeminiReviewModel)
+                and candidate.model_id != body.consent.model_id
+            ):
+                raise _error(
+                    status.HTTP_503_SERVICE_UNAVAILABLE, "provider_model_mismatch"
+                )
         units = service.reserved_units(n_findings)
         try:
             ledger_id = await admit(
@@ -305,11 +313,7 @@ async def start_revision(
                 "revision",
                 revision_id,
                 reserved_units=row.reserved_units,
-                model_id=(
-                    model.model_id
-                    if isinstance(model, GeminiReviewModel)
-                    else row.model_id
-                ),
+                model_id=row.model_id,
             ),
         )
         if isinstance(model, GeminiReviewModel) or isinstance(
@@ -317,11 +321,7 @@ async def start_revision(
         ):
             govern = critique_service.make_document_job_governor(
                 journal=journal,
-                model_id=(
-                    model.model_id
-                    if isinstance(model, GeminiReviewModel)
-                    else verifier.model_id
-                ),
+                model_id=row.model_id,
                 fence_check=lambda: is_fence_intact(
                     session_factory,
                     document_id=critique.document_id,
