@@ -134,6 +134,7 @@ _RECORDED_CALLS: list[dict[str, Any]] = []
 
 class _PositivePricedRecordingProvider(FixtureDeepSeekProvider):
     def _get_model_cost_legacy(self, model_name: str) -> float:
+        del model_name
         return 0.005
 
     async def generate(

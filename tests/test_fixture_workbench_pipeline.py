@@ -242,7 +242,7 @@ async def test_fixture_workbench_full_pipeline_containment_restart_and_cancel(
     # 1. Launch live-mode run against fixture providers through real POST /api/v1/runs.
     launched = await client.post(
         "/api/v1/runs",
-        headers=_auth(ORG_A, USER_A, idem_key="fixture-golden-1"),
+        headers=_auth(ORG_A, USER_A, idem_key="fixture_golden_one"),
         json={
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Summarize recent literature on sleep and memory.",
@@ -366,7 +366,7 @@ async def test_fixture_workbench_full_pipeline_containment_restart_and_cancel(
     # 5. Held-worker cancellation transitions cleanly to cancelling/cancelled.
     held = await client.post(
         "/api/v1/runs",
-        headers=_auth(ORG_A, USER_A, idem_key="fixture-cancel-1"),
+        headers=_auth(ORG_A, USER_A, idem_key="fixture_cancel_one"),
         json={
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": f"Summarize recent literature on held cancellation {FIXTURE_HOLD_SENTINEL}",

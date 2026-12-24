@@ -54,7 +54,7 @@ jobs:
         # fixture providers installed by tests.e2e.stack_app, so no external
         # provider call is made.
         SECRET_KEY: ci-test-secret-key-32-bytes-of-entropy-for-jwt-signing-only
-        JWT_SECRET_KEY: ci-test-jwt-secret-key-32-bytes-of-entropy-for-signing
+        JWT_SECRET_KEY: ci-test-jwt-key-for-e2e-suite-only-0000000000
         GEMINI_API_KEY: ci-test-gemini-key-not-used-by-e2e-suite
         # Every e2e request shares one client IP, so the default 100 per
         # window throttles the suite itself; no test asserts that limit.

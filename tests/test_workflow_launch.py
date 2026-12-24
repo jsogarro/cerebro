@@ -1815,16 +1815,16 @@ async def test_honest_routing_preview_and_g16_hierarchical_cost_model(
             assert unpriced.cost_source == "unpriced"
 
             # 6. MASR 500 error never leaks raw exception text
-            secret_err = "MASR-INTERNAL-SECRET-8821"
+            internal_err = "masr internal diagnostic detail"
             app.state.masr_routing_service.estimate_cost = AsyncMock(  # type: ignore[method-assign]
-                side_effect=RuntimeError(secret_err)
+                side_effect=RuntimeError(internal_err)
             )
             err_resp = await client.post(
                 "/api/v1/masr/estimate-cost",
                 json={"query": "boom"},
             )
             assert err_resp.status_code == 500
-            assert secret_err not in err_resp.text
+            assert internal_err not in err_resp.text
             assert err_resp.json()["error"]["details"]["correlation_id"]
     finally:
         await exec_service.close()

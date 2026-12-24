@@ -36,6 +36,7 @@ async def _e2e_fixture_status_middleware(
     response: Response = await call_next(request)
     return response
 
+
 _REPLY = json.dumps(
     {
         "issues": [

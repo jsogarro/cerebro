@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import axios from 'axios';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -15,89 +14,21 @@ import {
   parseNonNegativeDecimal,
   type Workflow,
 } from '@/api/workbench';
-import { describeQueryError } from '@/components/runs/format';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-
-const FIXED_OBJECTIVE =
-  'Assess whether spatiotemporal graph neural networks (ST-GNNs) are viable for predicting corporate revenue, using only the approved source corpus.';
-const DEFAULT_CATALOG_OBJECTIVE = 'Summarize recent literature on sleep and memory.';
-const APPROVED_SOURCE_PACK = 'golden-run.corporate-revenue-stgnn-viability.v1';
-const APPROVED_SOURCE_COUNT = 5;
-const CANONICAL_WORKFLOW_ID = 'comparative-research.corporate-revenue-stgnn';
-const CANONICAL_WORKFLOW_VERSION = '1.0.0';
-
-interface PreflightCheck {
-  id: string;
-  label: string;
-  detail: string;
-  passed: boolean;
-}
-
-function isConfirmedRejection(error: unknown): boolean {
-  if (!axios.isAxiosError(error) || error.response === undefined) return false;
-  const { status } = error.response;
-  return status >= 400 && status < 500 && status !== 408 && status !== 409 && status !== 429;
-}
-
-function describeSubmissionError(error: unknown): string {
-  if (axios.isAxiosError(error)) {
-    const data: unknown = error.response?.data;
-    if (typeof data === 'object' && data !== null && 'detail' in data && typeof data.detail === 'string' && data.detail.trim().length > 0) {
-      return data.detail;
-    }
-  }
-  return describeQueryError(error);
-}
-
-function describeBudgetPreflight(params: {
-  maxCost: string;
-  costValid: boolean;
-  costExceedsCeiling: boolean;
-  ceiling: string | null;
-}): string {
-  const { maxCost, costValid, costExceedsCeiling, ceiling } = params;
-  if (costValid) {
-    return `Model-call budget is ${maxCost.trim()} USD. Reported provider costs can exceed this limit if an unpriced call overshoots; deadlines come from catalog policy.`;
-  }
-  if (ceiling !== null && costExceedsCeiling) {
-    return `Model-call budget cannot exceed the workflow ceiling of ${ceiling} USD.`;
-  }
-  return 'Model-call budget must be a non-negative USD amount.';
-}
-
-function buildPreflightChecks(params: {
-  workflow: Workflow;
-  isCanonicalCorpusWorkflow: boolean;
-  isCanonicalWorkflow: boolean;
-  hasObjective: boolean;
-  costValid: boolean;
-  budgetDetail: string;
-}): PreflightCheck[] {
-  const { workflow, isCanonicalCorpusWorkflow, isCanonicalWorkflow, hasObjective, costValid, budgetDetail } = params;
-  let workflowDetail = `Catalog workflow ${workflow.id}@${workflow.version} is selected for a live run.`;
-  if (isCanonicalCorpusWorkflow) {
-    workflowDetail = isCanonicalWorkflow
-      ? 'The selected immutable workflow version matches this controlled corpus.'
-      : `This source pack requires ${CANONICAL_WORKFLOW_ID}@${CANONICAL_WORKFLOW_VERSION}.`;
-  }
-  let objectiveDetail = hasObjective ? 'The research objective will be submitted as a live run.' : 'Enter a non-empty research objective.';
-  if (isCanonicalCorpusWorkflow) {
-    objectiveDetail = 'The bounded objective is locked to this reproducible execution context.';
-  }
-  let sourcePackDetail = 'Evidence is recorded through the server tool boundary.';
-  if (isCanonicalCorpusWorkflow) {
-    sourcePackDetail = isCanonicalWorkflow
-      ? `${APPROVED_SOURCE_COUNT} controlled sources are identified by the pinned corpus manifest.`
-      : 'The pinned corpus is unavailable for the selected workflow version.';
-  }
-  return [
-    { id: 'workflow', label: 'Canonical workflow version', detail: workflowDetail, passed: isCanonicalWorkflow },
-    { id: 'objective', label: isCanonicalCorpusWorkflow ? 'Fixed objective' : 'Research objective', detail: objectiveDetail, passed: hasObjective },
-    { id: 'source-pack', label: isCanonicalCorpusWorkflow ? 'Approved source pack' : 'Evidence boundary', detail: sourcePackDetail, passed: isCanonicalWorkflow },
-    { id: 'budget', label: 'Model-call budget', detail: budgetDetail, passed: costValid },
-  ];
-}
+import {
+  APPROVED_SOURCE_COUNT,
+  APPROVED_SOURCE_PACK,
+  buildPreflightChecks,
+  CANONICAL_WORKFLOW_ID,
+  CANONICAL_WORKFLOW_VERSION,
+  DEFAULT_CATALOG_OBJECTIVE,
+  describeBudgetPreflight,
+  describeSubmissionError,
+  FIXED_OBJECTIVE,
+  isConfirmedRejection,
+  type PreflightCheck,
+} from './runSetupPreflight';
 
 function PreflightRow({ check }: { check: PreflightCheck }) {
   const Icon = check.passed ? CheckCircle2 : XCircle;
@@ -134,9 +65,9 @@ export function ControlledRunSetup({
 
   const normalizedMaxCost = parseNonNegativeDecimal(maxCost);
   const ceilingComparison =
-    normalizedMaxCost !== null && workflow.maxCostUsd !== null
-      ? compareDecimalStrings(normalizedMaxCost, workflow.maxCostUsd)
-      : null;
+    normalizedMaxCost === null || workflow.maxCostUsd === null
+      ? null
+      : compareDecimalStrings(normalizedMaxCost, workflow.maxCostUsd);
   const costExceedsCeiling = ceilingComparison !== null && ceilingComparison > 0;
   const costValid = normalizedMaxCost !== null && !costExceedsCeiling;
   const isCanonicalWorkflow = isCanonicalCorpusWorkflow ? workflow.version === CANONICAL_WORKFLOW_VERSION : true;

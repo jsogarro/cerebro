@@ -414,7 +414,7 @@ test.describe('real-backend Golden Run: form to priced provider', () => {
             expect(resp.status()).toBe(200);
             const body = (await resp.json()) as {
               count: number;
-              calls: Array<{ provider: string; model: string }>;
+              calls: { provider: string; model: string }[];
             };
             return body.count;
           },
