@@ -33,31 +33,6 @@ def _target_namespace(docs: list[dict[str, object]]) -> str:
     return name.strip()
 
 
-def _verify_target_fenced(target_ns: str, *, allow_completed_mig_pod: bool) -> None:
-    target_workloads = cd_cutover_gate.WorkloadResources(
-        deps=cd_cutover_gate.kubectl_json("get", "deployments", "-n", target_ns)["items"],
-        pods=cd_cutover_gate.kubectl_json(
-            "get", "pods", "-n", target_ns, "-l", "app=research-api"
-        )["items"],
-        hpas=cd_cutover_gate.kubectl_json("get", "hpa", "-n", target_ns)["items"],
-        jobs=cd_cutover_gate.kubectl_json("get", "jobs", "-n", target_ns)["items"],
-        mig_pods=cd_cutover_gate.kubectl_json(
-            "get", "pods", "-n", target_ns, "-l", "app=research-db-migrate"
-        )["items"],
-    )
-    violations = cd_cutover_gate.find_fence_violations(
-        target_ns,
-        target_workloads,
-        allow_completed_mig_pod=allow_completed_mig_pod,
-    )
-    if violations:
-        raise SystemExit(
-            f"ERROR: Target namespace {target_ns} is not fenced before manual k8s-deploy "
-            "(halt HPA and scale deployment/research-api to 0 first):\n- "
-            + "\n- ".join(violations)
-        )
-
-
 def run_manual_deploy(
     k8s_dir: Path,
     *,
@@ -86,8 +61,13 @@ def run_manual_deploy(
     # 1. Apply Namespace first so subsequent namespaced checks and ExternalSecrets succeed.
     cd_deploy._apply_namespace(copy.deepcopy(docs))
 
-    # 2. Refuse to proceed if active API pods, HPA, or migration Jobs are unfenced.
-    _verify_target_fenced(target_ns, allow_completed_mig_pod=False)
+    # 2. Enforce target fence, peer isolation, and DB parity before reconciling ExternalSecrets.
+    cd_cutover_gate.verify_cluster_cutover_safety(
+        docs,
+        target_ns,
+        recheck_phase=None,
+        require_digest_proof=False,
+    )
 
     # 3. Sync ExternalSecrets and verify fresh ESO v1beta1 + target Secret proof.
     prior_es_map = cd_deploy._record_prior_external_secrets(target_ns)
@@ -109,8 +89,15 @@ def run_manual_deploy(
         )
     )
 
-    # 4. Recheck fence and run the single fenced migration Job to completion before API/HPA.
-    _verify_target_fenced(target_ns, allow_completed_mig_pod=False)
+    # 4. Run CD pre-migration checks (fence, peer isolation, DB identity parity, Secret drift) before migration Job.
+    cd_cutover_gate.verify_cluster_cutover_safety(
+        docs,
+        target_ns,
+        recheck_phase="pre-migration",
+        expected_sync_token=force_sync_token,
+        reconciled_rvs=reconciled_rvs,
+        require_digest_proof=True,
+    )
     cd_deploy._run_migration_job(
         copy.deepcopy(docs),
         target_ns,
@@ -118,8 +105,15 @@ def run_manual_deploy(
         reconciled_rvs,
     )
 
-    # 5. Recheck fence after migration wait, then apply Deployment/research-api, HPA, and remaining objects.
-    _verify_target_fenced(target_ns, allow_completed_mig_pod=True)
+    # 5. Run CD post-migration checks before applying Deployment/research-api, HPA, and remaining objects.
+    cd_cutover_gate.verify_cluster_cutover_safety(
+        docs,
+        target_ns,
+        recheck_phase="post-migration",
+        expected_sync_token=force_sync_token,
+        reconciled_rvs=reconciled_rvs,
+        require_digest_proof=True,
+    )
     cd_deploy._apply_remaining_manifests_and_wait_rollout(
         copy.deepcopy(docs),
         cd_deploy.RolloutConfig(

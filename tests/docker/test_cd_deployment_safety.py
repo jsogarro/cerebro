@@ -929,6 +929,28 @@ def _write_stub_kubectl(
                         sys.exit(1)
                     if output == "json":
                         sys.stdout.write(json.dumps(matched[0]))
+                        if (
+                            kind_key == "secrets"
+                            and name == "research-platform-metrics-token"
+                            and not show_managed_fields
+                            and not ignore_not_found
+                            and st.get("inject_after_secret_sync_complete")
+                        ):
+                            post_sync = st["inject_after_secret_sync_complete"]
+                            if post_sync.get("pods"):
+                                st.setdefault("pods", []).extend(post_sync["pods"])
+                            if post_sync.get("hpas"):
+                                st.setdefault("hpas", []).extend(post_sync["hpas"])
+                            if post_sync.get("deployments"):
+                                st.setdefault("deployments", []).extend(post_sync["deployments"])
+                            if post_sync.get("secrets"):
+                                st["secrets"] = post_sync["secrets"]
+                            if post_sync.get("bump_secret_rv"):
+                                for sec in st.get("secrets", []):
+                                    if sec["metadata"]["name"] == post_sync["bump_secret_rv"] and sec["metadata"].get("namespace") == ns:
+                                        sec["metadata"]["resourceVersion"] = str(sec["metadata"].get("resourceVersion", "100")) + "-drifted"
+                            st["inject_after_secret_sync_complete"] = None
+                            save_state(st)
                     elif output == "jsonpath={{.spec.replicas}}":
                         val = matched[0].get("spec", {{}}).get("replicas")
                         if val is not None:
@@ -1015,6 +1037,15 @@ def _write_stub_kubectl(
                             st["deployments"] = post_mig["deployments"]
                         if post_mig.get("secrets"):
                             st["secrets"] = post_mig["secrets"]
+                        if post_mig.get("bump_secret_rv"):
+                            for sec in st.get("secrets", []):
+                                if sec["metadata"]["name"] == post_mig["bump_secret_rv"] and sec["metadata"].get("namespace") == ns:
+                                    sec["metadata"]["resourceVersion"] = str(sec["metadata"].get("resourceVersion", "100")) + "-drifted"
+                        if post_mig.get("mutate_secret_data"):
+                            for sec_name, overrides in post_mig["mutate_secret_data"].items():
+                                for sec in st.get("secrets", []):
+                                    if sec["metadata"]["name"] == sec_name and sec["metadata"].get("namespace") == ns:
+                                        sec.setdefault("data", {{}}).update(overrides)
                         st["inject_after_migration_wait"] = None
                         save_state(st)
                 sys.exit(0)
@@ -8257,6 +8288,172 @@ def test_make_k8s_deploy_fails_closed_on_placeholder_failed_migration_or_unfence
         assert not [
             c for c in calls if c["cmd"] == "apply" and "ExternalSecret" in c.get("kinds", [])
         ], f"ExternalSecret must never be applied on {case_name}"
+
+
+@pytest.mark.parametrize(
+    ("case_name", "expected_err", "expect_job_applied"),
+    [
+        ("pre_migration_peer_shared_es_blocks_job", "shares externalsecret", False),
+        ("pre_migration_peer_shared_db_blocks_job", "shares verified", False),
+        ("pre_migration_db_identity_mismatch_blocks_job", "does not match runtime database_url", False),
+        ("pre_migration_secret_drift_blocks_job", "drifted during pre-migration", False),
+        ("post_migration_peer_shared_db_blocks_api", "shares verified", True),
+        ("post_migration_db_identity_mismatch_blocks_api", "does not match runtime database_url", True),
+        ("post_migration_secret_drift_blocks_api", "drifted during post-migration", True),
+    ],
+)
+def test_make_k8s_deploy_reuses_cd_pre_and_post_migration_safety_checks(
+    tmp_path: Path,
+    case_name: str,
+    expected_err: str,
+    expect_job_applied: bool,
+) -> None:
+    """Manual k8s_deploy.py must enforce CD pre/post-migration peer isolation, DB identity parity, and Secret drift checks."""
+    pinned_dir = _prepare_pinned_k8s_dir(tmp_path)
+    target_db = "postgresql+asyncpg://app:p@[2001:db8::1]:5432/research_db"
+    target_redis = "redis://:p@[2001:db8::11]:6379/0"
+    peer_redis = "redis://:p@[2001:db8::22]:6379/0"
+
+    peer_matching_ann = {
+        "cerebro.research-platform.io/secrets-resource-version": "200",
+        "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
+    }
+    peer_dep = _make_deployment(
+        "staging",
+        replicas=2,
+        status_replicas=2,
+        template_annotations=peer_matching_ann,
+    )
+    peer_dep["spec"]["template"]["spec"]["containers"] = _valid_api_containers()
+    peer_pod = _make_pod(
+        "staging",
+        "research-api-staging-1",
+        annotations=peer_matching_ann,
+        creation_timestamp="2026-12-03T10:05:00Z",
+        containers=_valid_api_containers(),
+    )
+
+    state: dict[str, Any] = {
+        "namespaces": ["research-platform", "staging"],
+        "deployments": [],
+        "pods": [],
+        "hpas": [],
+        "jobs": [],
+        "services": [],
+        "externalsecrets": [],
+        "secrets": _default_secrets_bundle(
+            "research-platform",
+            db_url=target_db,
+            migrator_db_url=(
+                "postgresql+asyncpg://migrator:p@[2001:db8::1]:5432/other_db"
+                if case_name == "pre_migration_db_identity_mismatch_blocks_job"
+                else target_db
+            ),
+            redis_url=target_redis,
+        ),
+        "refresh_behavior": "advance",
+        "job_behavior": "complete",
+    }
+
+    if case_name == "pre_migration_peer_shared_es_blocks_job":
+        state["deployments"] = [peer_dep]
+        state["pods"] = [peer_pod]
+        state["externalsecrets"] = _default_external_secrets_bundle("staging")
+        state["secrets"].extend(
+            _default_secrets_bundle(
+                "staging",
+                db_url=target_db,
+                redis_url=peer_redis,
+                resource_version="200",
+            )
+        )
+    elif case_name == "pre_migration_peer_shared_db_blocks_job":
+        state["deployments"] = [peer_dep]
+        state["pods"] = [peer_pod]
+        state["externalsecrets"] = _default_external_secrets_bundle(
+            "staging",
+            store_name="staging-secret-store",
+            key_prefix="staging-only",
+        )
+        state["secrets"].extend(
+            _default_secrets_bundle(
+                "staging",
+                db_url="postgresql+asyncpg://staging_u:staging_p@[2001:db8::1]:5432/research_db",
+                redis_url=peer_redis,
+                resource_version="200",
+            )
+        )
+    elif case_name == "pre_migration_secret_drift_blocks_job":
+        state["inject_after_secret_sync_complete"] = {
+            "bump_secret_rv": "research-platform-migration-secrets",
+        }
+    elif case_name == "post_migration_peer_shared_db_blocks_api":
+        state["externalsecrets"] = _default_external_secrets_bundle(
+            "staging",
+            store_name="staging-secret-store",
+            key_prefix="staging-only",
+        )
+        state["secrets"].extend(
+            _default_secrets_bundle(
+                "staging",
+                db_url="postgresql+asyncpg://staging_u:staging_p@[2001:db8::1]:5432/research_db",
+                redis_url=peer_redis,
+                resource_version="200",
+            )
+        )
+        state["inject_after_migration_wait"] = {
+            "deployments": [peer_dep],
+            "pods": [peer_pod],
+        }
+    elif case_name == "post_migration_db_identity_mismatch_blocks_api":
+        state["inject_after_migration_wait"] = {
+            "mutate_secret_data": {
+                "research-platform-secrets": {
+                    "DATABASE_URL": _b64(
+                        "postgresql+asyncpg://app:p@[2001:db8::1]:5432/different_db"
+                    )
+                }
+            }
+        }
+    elif case_name == "post_migration_secret_drift_blocks_api":
+        state["inject_after_migration_wait"] = {
+            "bump_secret_rv": "research-platform-secrets",
+        }
+
+    case_dir = tmp_path / case_name
+    bin_dir, _, log_file = _write_stub_kubectl(case_dir, state)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "EXTERNAL_SECRET_SYNC_TIMEOUT_SECONDS": "10",
+        "EXTERNAL_SECRET_POLL_INTERVAL_SECONDS": "0.05",
+    }
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "k8s_deploy.py"), str(pinned_dir)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0, (
+        f"scripts/k8s_deploy.py MUST fail closed on {case_name}!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    assert expected_err in proc.stderr.lower(), (
+        f"Expected {expected_err!r} in stderr for {case_name}; got: {proc.stderr!r}"
+    )
+    calls = _read_calls(log_file)
+    job_applied = any(c["cmd"] == "apply" and "Job" in c.get("kinds", []) for c in calls)
+    assert job_applied is expect_job_applied, (
+        f"Expected Job applied={expect_job_applied} for {case_name}, got {job_applied}"
+    )
+    assert not any(
+        c["cmd"] == "apply" and "Deployment" in c.get("kinds", []) for c in calls
+    ), f"Deployment/research-api must never be applied on {case_name}"
+    assert not any(
+        c["cmd"] == "apply" and "HorizontalPodAutoscaler" in c.get("kinds", []) for c in calls
+    ), f"HPA must never be applied on {case_name}"
 
 
 # ---------------------------------------------------------------------------

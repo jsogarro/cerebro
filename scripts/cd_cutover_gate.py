@@ -2259,12 +2259,10 @@ def _verify_rendered_target_workloads(
     )
 
 
-def _load_target_external_secret_refs(
-    manifest_path: str,
+def _extract_target_external_secret_refs(
+    rendered_docs: list[dict[str, Any]],
     target_ns: str,
 ) -> tuple[dict[str, tuple[str, str, str]], dict[str, tuple[str, str, str]]]:
-    with Path(manifest_path).open(encoding="utf-8") as fh:
-        rendered_docs = [d for d in yaml.safe_load_all(fh) if d]
     _verify_rendered_target_workloads(rendered_docs, target_ns)
     rendered_es = next(
         (
@@ -2298,33 +2296,16 @@ def _load_target_external_secret_refs(
     return target_refs, target_mig_refs
 
 
-def run_cutover_gate(
-    env: Mapping[str, str] | None = None,
+def verify_cluster_cutover_safety(
+    rendered_docs: list[dict[str, Any]],
+    target_ns: str,
     *,
     recheck_phase: str | None = None,
     expected_sync_token: str | None = None,
     reconciled_rvs: Mapping[str, str] | None = None,
-    require_digest_proof_override: bool | None = None,
+    require_digest_proof: bool = False,
 ) -> None:
-    """Execute the fail-closed cutover gate or pre/post-migration recheck."""
-    active_env = os.environ if env is None else env
-    target_ns = active_env["TARGET_NAMESPACE"]
-    manifest_path = active_env["RENDERED_MANIFEST"]
-    require_staging_confirm = active_env.get("REQUIRE_STAGING_ISOLATION_CONFIRMATION") == "true"
-    if require_digest_proof_override is not None:
-        require_digest_proof = require_digest_proof_override
-    else:
-        require_digest_proof = (
-            recheck_phase is not None or active_env.get("REQUIRE_SECRET_DIGEST_PROOF") == "1"
-        )
-
-    _verify_confirmations(
-        active_env,
-        target_ns,
-        require_staging_confirm=require_staging_confirm,
-    )
-    verify_no_other_active_cd_runs(active_env, recheck_phase=recheck_phase)
-
+    """Enforce target fence, peer isolation, database identity parity, and Secret drift checks."""
     target_workloads = WorkloadResources(
         deps=kubectl_json("get", "deployments", "-n", target_ns)["items"],
         pods=kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-api")["items"],
@@ -2345,7 +2326,7 @@ def run_cutover_gate(
         )
         raise SystemExit(f"{prefix}:\n- " + "\n- ".join(target_violations))
 
-    target_refs, target_mig_refs = _load_target_external_secret_refs(manifest_path, target_ns)
+    target_refs, target_mig_refs = _extract_target_external_secret_refs(rendered_docs, target_ns)
     snapshot = _snapshot_cluster(target_ns)
 
     target_info = namespace_secrets_and_identities(
@@ -2387,6 +2368,46 @@ def run_cutover_gate(
     _verify_runtime_migration_parity(
         target_ns,
         target_info,
+        require_digest_proof=require_digest_proof,
+    )
+
+
+def run_cutover_gate(
+    env: Mapping[str, str] | None = None,
+    *,
+    recheck_phase: str | None = None,
+    expected_sync_token: str | None = None,
+    reconciled_rvs: Mapping[str, str] | None = None,
+    require_digest_proof_override: bool | None = None,
+) -> None:
+    """Execute the fail-closed cutover gate or pre/post-migration recheck."""
+    active_env = os.environ if env is None else env
+    target_ns = active_env["TARGET_NAMESPACE"]
+    manifest_path = active_env["RENDERED_MANIFEST"]
+    require_staging_confirm = active_env.get("REQUIRE_STAGING_ISOLATION_CONFIRMATION") == "true"
+    if require_digest_proof_override is not None:
+        require_digest_proof = require_digest_proof_override
+    else:
+        require_digest_proof = (
+            recheck_phase is not None or active_env.get("REQUIRE_SECRET_DIGEST_PROOF") == "1"
+        )
+
+    _verify_confirmations(
+        active_env,
+        target_ns,
+        require_staging_confirm=require_staging_confirm,
+    )
+    verify_no_other_active_cd_runs(active_env, recheck_phase=recheck_phase)
+
+    with Path(manifest_path).open(encoding="utf-8") as fh:
+        rendered_docs = [d for d in yaml.safe_load_all(fh) if d]
+
+    verify_cluster_cutover_safety(
+        rendered_docs,
+        target_ns,
+        recheck_phase=recheck_phase,
+        expected_sync_token=expected_sync_token,
+        reconciled_rvs=reconciled_rvs,
         require_digest_proof=require_digest_proof,
     )
 
