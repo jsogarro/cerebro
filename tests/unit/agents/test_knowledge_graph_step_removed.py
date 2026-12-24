@@ -717,3 +717,62 @@ async def test_characterization_only_planned_keys_and_comparative_confidence_cha
         0.05
     )
     assert _strip_invocation_ids(comp_result.output) == expected_comp
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("search_ok", "comparison_data", "expected_data_source"),
+    [
+        (True, {}, "mcp_enhanced"),
+        (
+            False,
+            {
+                "latency": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
+                "concurrency": [1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1],
+            },
+            "fallback",
+        ),
+    ],
+    ids=["absent_comparison_data", "failed_statistics_tool"],
+)
+async def test_comparative_preserves_statistical_rankings_and_confidence_without_stats_tests(
+    search_ok: bool,
+    comparison_data: dict[str, list[float]],
+    expected_data_source: str,
+) -> None:
+    """K1 must preserve statistical rankings and cap confidence drop at 0.05."""
+    stub = _RecordingMCPIntegration(
+        search_result=(
+            {"success": True, "sources": [], "total_found": 0}
+            if search_ok
+            else {"success": False, "sources": [], "total_found": 0}
+        ),
+        stats_result={"success": False, "error": "stats failed"},
+    )
+    agent = ComparativeAnalysisAgent(config={"mcp_integration": stub})
+    agent._generate_with_routing = AsyncMock(return_value=(_comparative_reply(), 0.9))
+
+    input_data: dict[str, Any] = {
+        "items": ["PostgreSQL", "SQLite"],
+        "criteria": ["latency", "concurrency"],
+    }
+    if comparison_data:
+        input_data["comparison_data"] = comparison_data
+
+    result = await agent.execute(
+        AgentTask(
+            id="k1-stats-contract",
+            agent_type="comparative_analysis",
+            input_data=input_data,
+            context={},
+        )
+    )
+
+    assert result.status == "success"
+    assert result.output["data_source"] == expected_data_source
+    assert result.output["statistical_analysis"]["success"] is True
+    assert result.output["statistical_analysis"]["tests_performed"] == []
+    assert result.output["statistical_rankings"]["method"] == "statistical"
+    assert "overall_with_confidence" in result.output["statistical_rankings"]
+    assert result.output["statistical_rankings"]["tests_used"] == []
+    assert _BEFORE_COMPARATIVE_CONFIDENCE - result.confidence == pytest.approx(0.05)

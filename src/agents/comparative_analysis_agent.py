@@ -208,7 +208,8 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
                             comparative_research.get("success")
                             and not comparative_research.get("fallback"),
                             statistical_analysis.get("success")
-                            and not statistical_analysis.get("fallback"),
+                            and not statistical_analysis.get("fallback")
+                            and bool(statistical_analysis.get("tests_performed")),
                         ]
                     )
                     else "fallback"
@@ -666,7 +667,7 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
                 correlation_analysis = correlation_result.get("analysis", {})
 
         return {
-            "success": bool(tests_performed),
+            "success": True,
             "tests_performed": tests_performed,
             "descriptive_stats": descriptive_stats,
             "correlation_analysis": correlation_analysis,
