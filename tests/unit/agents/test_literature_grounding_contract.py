@@ -74,7 +74,7 @@ def _task() -> AgentTask:
 async def test_selected_evidence_reaches_the_model_prompt() -> None:
     agent = _agent(_search_result())
     model = AsyncMock(return_value=(ANALYSIS, 0.9))
-    agent._generate_with_routing = model
+    agent._send_with_routing = model
 
     result = await agent.execute(_task())
 
@@ -104,7 +104,7 @@ async def test_selected_evidence_reaches_the_model_prompt() -> None:
 async def test_a_failed_search_fails_with_no_canned_findings(search: Any) -> None:
     agent = _agent(search)
     model = AsyncMock()
-    agent._generate_with_routing = model
+    agent._send_with_routing = model
 
     result = await agent.execute(_task())
 
@@ -124,7 +124,7 @@ async def test_a_failed_search_fails_with_no_canned_findings(search: Any) -> Non
 async def test_no_search_tool_is_no_evidence_not_model_named_sources() -> None:
     agent = LiteratureReviewAgent()
     model = AsyncMock(return_value=('{"sources": [{"title": "Invented"}]}', 0.8))
-    agent._generate_with_routing = model
+    agent._send_with_routing = model
 
     result = await agent.execute(_task())
 
@@ -145,7 +145,7 @@ async def test_sources_none_of_which_became_evidence_are_insufficient() -> None:
         )
     )
     model = AsyncMock()
-    agent._generate_with_routing = model
+    agent._send_with_routing = model
 
     result = await agent.execute(_task())
 
@@ -167,7 +167,7 @@ async def test_unusable_model_output_fails_keeping_the_retrieved_sources(
     model_result: Any, reason: str
 ) -> None:
     agent = _agent(_search_result())
-    agent._generate_with_routing = AsyncMock(return_value=model_result)
+    agent._send_with_routing = AsyncMock(return_value=model_result)
 
     result = await agent.execute(_task())
 
@@ -182,7 +182,7 @@ async def test_unusable_model_output_fails_keeping_the_retrieved_sources(
 @pytest.mark.asyncio
 async def test_a_raising_model_call_fails_with_no_canned_findings() -> None:
     agent = _agent(_search_result())
-    agent._generate_with_routing = AsyncMock(side_effect=RuntimeError("provider down"))
+    agent._send_with_routing = AsyncMock(side_effect=RuntimeError("provider down"))
 
     result = await agent.execute(_task())
 
@@ -202,7 +202,7 @@ async def test_a_crafted_abstract_cannot_forge_a_source_entry() -> None:
     hostile = {**SOURCE, "abstract": FORGED}
     agent = _agent(_search_result(sources=[hostile]))
     model = AsyncMock(return_value=(ANALYSIS, 0.9))
-    agent._generate_with_routing = model
+    agent._send_with_routing = model
 
     await agent.execute(_task())
 
@@ -224,7 +224,7 @@ async def test_without_a_recorder_sources_are_cited_by_stable_identity() -> None
         _search_result(sources=[doi, web], source_evidence={"enabled": False})
     )
     model = AsyncMock(return_value=(ANALYSIS, 0.9))
-    agent._generate_with_routing = model
+    agent._send_with_routing = model
 
     result = await agent.execute(_task())
 
@@ -241,7 +241,7 @@ async def test_unselected_sources_stay_out_of_every_output() -> None:
     agent = _agent(_search_result(sources=[SOURCE, other]))
     agent.mcp_integration.format_citations = AsyncMock(return_value={"citations": []})
     graph = agent.mcp_integration.build_knowledge_graph
-    agent._generate_with_routing = AsyncMock(return_value=(ANALYSIS, 0.9))
+    agent._send_with_routing = AsyncMock(return_value=(ANALYSIS, 0.9))
 
     result = await agent.execute(_task())
 
@@ -251,7 +251,7 @@ async def test_unselected_sources_stay_out_of_every_output() -> None:
     assert "z" not in graph.await_args.kwargs["text"].split()
     assert result.output["evidence_status"] == "recorded"
 
-    agent._generate_with_routing = AsyncMock(return_value=(None, 0.0))
+    agent._send_with_routing = AsyncMock(return_value=(None, 0.0))
     failed = await _agent_again(agent)
     assert [s["title"] for s in failed.output["sources_found"]] == [TITLE]
 
@@ -269,7 +269,7 @@ async def test_a_budget_refusal_is_not_relabelled_as_a_generic_failure() -> None
     from src.core.budget import BudgetDimension, BudgetExceededError
 
     agent = _agent(_search_result())
-    agent._generate_with_routing = AsyncMock(
+    agent._send_with_routing = AsyncMock(
         side_effect=BudgetExceededError(BudgetDimension.COST, limit=1, used=2)
     )
 
@@ -329,7 +329,7 @@ async def test_duplicate_doi_is_selected_once_and_retains_provenance_end_to_end(
     )
     agent = _agent(search)
     model = AsyncMock(return_value=(ANALYSIS, 0.9))
-    agent._generate_with_routing = model
+    agent._send_with_routing = model
 
     result = await agent.execute(_task())
 
@@ -384,7 +384,7 @@ async def test_deterministic_ranking_promotes_query_relevant_source_in_prompt() 
     )
     agent = _agent(search)
     model = AsyncMock(return_value=(ANALYSIS, 0.9))
-    agent._generate_with_routing = model
+    agent._send_with_routing = model
 
     result = await agent.execute(_task())
 
@@ -432,7 +432,7 @@ async def test_answer_span_after_char_200_survives_under_tight_provider_budget()
     )
     agent._select_generation_route = MagicMock(return_value=stub_route)
     model = AsyncMock(return_value=(ANALYSIS, 0.9))
-    agent._generate_with_routing = model
+    agent._send_with_routing = model
 
     ledger = BudgetLedger(
         ExecutionBudget(
@@ -505,7 +505,7 @@ async def test_omitted_sources_record_metrics_and_never_log_bodies_or_credential
         source_evidence={"enabled": False},
     )
     agent = _agent(search)
-    agent._generate_with_routing = AsyncMock(return_value=(ANALYSIS, 0.9))
+    agent._send_with_routing = AsyncMock(return_value=(ANALYSIS, 0.9))
 
     before_cap = literature_selection_reasons_total.labels(
         reason="source_cap"
@@ -547,7 +547,7 @@ async def test_exhausted_context_budget_fails_honestly_with_insufficient_evidenc
     agent = _agent(_search_result())
     agent.config["context_window"] = 2000  # equals output reserve -> 0 evidence budget
     model = AsyncMock(return_value=(ANALYSIS, 0.9))
-    agent._generate_with_routing = model
+    agent._send_with_routing = model
 
     result = await agent.execute(_task())
 
@@ -585,7 +585,7 @@ async def test_budget_ledger_caps_evidence_budget_and_preserves_context_window()
     agent = _agent(_search_result(sources=[long_source]))
     agent.config["context_window"] = 100_000
     model = AsyncMock(return_value=(ANALYSIS, 0.9))
-    agent._generate_with_routing = model
+    agent._send_with_routing = model
 
     ledger = BudgetLedger(
         ExecutionBudget(
@@ -643,7 +643,7 @@ async def test_budget_ledger_cap_applies_below_min_source_share_and_skips_exhaus
     agent = _agent(search)
     agent.config["context_window"] = 100_000
     model = AsyncMock(return_value=(ANALYSIS, 0.9))
-    agent._generate_with_routing = model
+    agent._send_with_routing = model
 
     probe_task = AgentTask(
         id="lit-probe",
