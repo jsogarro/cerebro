@@ -1,5 +1,6 @@
 """Read-only listing of the trusted workflow catalogue."""
 
+from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -24,7 +25,8 @@ class WorkflowSummary(BaseModel):
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
     routing_policy_id: str
-    supports_dry_run: bool = True
+    supports_dry_run: bool = False
+    max_cost_usd: Decimal
 
 
 class WorkflowCatalogResponse(BaseModel):
@@ -43,6 +45,7 @@ def _to_workflow_summary(entry: WorkflowCatalogEntry) -> WorkflowSummary:
         input_schema=workflow_dump["input_schema"],
         output_schema=workflow_dump["output_schema"],
         routing_policy_id=entry.routing_policy.routing_policy_id,
+        max_cost_usd=entry.budget_ceiling.max_cost_usd,
     )
 
 

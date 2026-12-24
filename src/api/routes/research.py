@@ -22,7 +22,7 @@ from src.api.services.direct_execution_service import (
     get_direct_execution_service,
 )
 from src.api.services.execution_authority_resolver import tenant_owns_authority
-from src.api.services.launch_errors import raise_launch_http_error
+from src.api.services.launch_errors import raise_launch_http_error, refuse_dry_run
 from src.api.services.run_read_service import RunReadService
 from src.api.services.workflow_catalog import DEFAULT_RESEARCH_WORKFLOW_ID
 from src.api.services.workflow_launch_service import (
@@ -286,6 +286,7 @@ async def create_research_project(
 ) -> ResearchProject:
     """Create a research project in explicit draft mode or atomic create-and-start mode."""
     try:
+        refuse_dry_run(request.dry_run)
         if request.user_id is not None and request.user_id != tenant_context.user_id:
             raise HTTPException(
                 status_code=http_status.HTTP_403_FORBIDDEN,
@@ -313,7 +314,7 @@ async def create_research_project(
 
         # 1. Explicit draft creation (default): one idempotent DRAFT project, zero runs.
         if not wants_start:
-            has_launch_options = request.dry_run or any(
+            has_launch_options = any(
                 getattr(request, field_name) is not None
                 for field_name in (
                     "workflow_version",
@@ -665,6 +666,7 @@ async def start_research_project(
     Preserves the existing project untouched if admission or validation fails.
     """
     try:
+        refuse_dry_run(request.dry_run)
         db_project = await repo.get_for_user(
             project_id,
             user_id=tenant_context.user_id,
