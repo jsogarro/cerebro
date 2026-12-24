@@ -6,8 +6,7 @@ policies):
 - ``mint_authority_from_template`` uses ``write_session_factory`` (``cerebro_app``)
   and succeeds with ``tenant_session``, whereas attempting to mint with
   ``cerebro_maint`` fails permission checks.
-- ``warm_from_snapshots`` succeeds as ``cerebro_maint`` and skips minted rows
-  in SQL.
+- ``resolve_async`` succeeds as ``cerebro_maint`` without caching minted rows.
 - ``DirectExecutionService.start_research_execution`` admits runs using a
   minted authority end-to-end under ``cerebro_app``.
 """
@@ -39,6 +38,7 @@ from testcontainers.postgres import PostgresContainer
 
 from src.api.services.direct_execution_service import DirectExecutionService
 from src.api.services.execution_authority_resolver import (
+    ExecutionAuthorityUnavailableError,
     PersistedExecutionAuthorityResolver,
 )
 from src.core.contracts import RunStatus
@@ -162,7 +162,7 @@ async def role_engines_fixture(
 
 
 @pytest.mark.asyncio(loop_scope="module")
-async def test_mint_under_app_role_and_warm_under_maint_role(
+async def test_mint_under_app_role_and_resolve_under_maint_role(
     role_engines: tuple[AsyncEngine, AsyncEngine],
 ) -> None:
     app_engine, maint_engine = role_engines
@@ -218,7 +218,7 @@ async def test_mint_under_app_role_and_warm_under_maint_role(
             now=datetime.now(UTC),
         )
 
-    # Production wiring: maint for reads/warming, app for tenant-scoped writes.
+    # Production wiring: maint for reads, app for tenant-scoped writes.
     resolver = PersistedExecutionAuthorityResolver(
         session_factory=maint_factory,
         write_session_factory=app_factory,
@@ -265,12 +265,18 @@ async def test_mint_under_app_role_and_warm_under_maint_role(
     finally:
         await service.close()
 
-    # Cold restart warming runs as cerebro_maint and must skip the minted snapshot.
+    # A cold resolver wired with cerebro_maint resolves the minted row on demand
+    # without caching it, and rejects foreign organizations.
     cold_resolver = PersistedExecutionAuthorityResolver(
         session_factory=maint_factory,
         write_session_factory=app_factory,
     )
-    async with maint_factory() as warm_session:
-        warmed = await cold_resolver.warm_from_snapshots(warm_session)
-    assert warmed == 0
+    minted_ref = ExecutionAuthorityReference(
+        authority_id=minted.authority_id,
+        authority_version=minted.authority_version,
+    )
+    resolved = await cold_resolver.resolve_async(minted_ref, organization_id=org_id)
+    assert resolved.run.run_id == minted.run.run_id
     assert cold_resolver._bindings == {}
+    with pytest.raises(ExecutionAuthorityUnavailableError):
+        await cold_resolver.resolve_async(minted_ref, organization_id=str(uuid.uuid4()))

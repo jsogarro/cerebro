@@ -597,16 +597,6 @@ async def test_minted_bindings_not_cached(
         )
         assert snap is not None
 
-    # 4. warm_from_snapshots skips minted rows and caches only operator rows
-    cold_resolver = PersistedExecutionAuthorityResolver(
-        session_factory=factory, clock=lambda: MINT_NOW
-    )
-    async with factory() as session:
-        warmed_count = await cold_resolver.warm_from_snapshots(session)
-    assert warmed_count == 1
-    assert minted_key not in cold_resolver._bindings
-    assert (ORG_A, "op-regular", "1") in cold_resolver._bindings
-
 
 @pytest.mark.asyncio
 async def test_foreign_template_unavailable(
@@ -1075,55 +1065,6 @@ async def test_validate_template_binding_forbids_non_created_and_mint_prefix(
 
 
 @pytest.mark.asyncio
-async def test_warm_from_snapshots_limit_skips_minted_in_sql(
-    sqlite_factory: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
-) -> None:
-    _, factory = sqlite_factory
-    template = _make_template_binding(authority_id="tpl-limit", authority_version="1")
-    minted = mint_run_binding(
-        template, user_id="user-1", request_id="req-old", now=MINT_NOW
-    )
-    operator_binding = dataclasses.replace(
-        _make_template_binding(authority_id="op-second", authority_version="1"),
-        run=_make_template_binding(
-            authority_id="op-second", authority_version="1"
-        ).run.model_copy(update={"run_id": "op-run-second", "idempotency_key": "op-2"}),
-    )
-
-    writer = PersistedExecutionAuthorityResolver(session_factory=factory)
-    async with factory() as session:
-        # Insert minted snapshot FIRST (oldest), then operator snapshot SECOND.
-        await RunLifecycleRepository(session).create_run(
-            minted.run, organization_id=ORG_A
-        )
-        await writer.register(
-            session,
-            binding=minted,
-            organization_id=ORG_A,
-            config_snapshot_id=f"{minted.run.run_id}:config",
-            pinned_versions=_pinned_versions(minted),
-        )
-        await RunLifecycleRepository(session).create_run(
-            operator_binding.run, organization_id=ORG_A
-        )
-        await writer.register(
-            session,
-            binding=operator_binding,
-            organization_id=ORG_A,
-            config_snapshot_id=f"{operator_binding.run.run_id}:config",
-            pinned_versions=_pinned_versions(operator_binding),
-        )
-        await session.commit()
-
-    cold = PersistedExecutionAuthorityResolver(session_factory=factory)
-    async with factory() as session:
-        warmed = await cold.warm_from_snapshots(session, limit=1)
-    assert warmed == 1
-    assert (ORG_A, "op-second", "1") in cold._bindings
-    assert (ORG_A, minted.authority_id, minted.authority_version) not in cold._bindings
-
-
-@pytest.mark.asyncio
 async def test_mint_uses_write_session_factory_separate_from_read_factory(
     sqlite_factory: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
 ) -> None:
@@ -1233,12 +1174,6 @@ def test_main_lifespan_wires_durable_write_session_factory(
     monkeypatch.setattr(
         db_session, "get_maintenance_session_factory", lambda: maint_factory
     )
-    warm_mock = AsyncMock(return_value=0)
-    monkeypatch.setattr(
-        PersistedExecutionAuthorityResolver,
-        "warm_from_snapshots",
-        warm_mock,
-    )
     monkeypatch.setattr(
         outbox_relay,
         "OutboxRelay",
@@ -1273,7 +1208,6 @@ def test_main_lifespan_wires_durable_write_session_factory(
         assert isinstance(resolver, PersistedExecutionAuthorityResolver)
         assert resolver._session_factory is maint_factory
         assert resolver._write_session_factory is durable_factory
-        warm_mock.assert_not_awaited()
 
 
 @pytest.mark.asyncio

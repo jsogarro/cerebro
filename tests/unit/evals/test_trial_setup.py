@@ -183,15 +183,7 @@ async def test_harvest_service_requires_the_evaluation_database() -> None:
 
 
 @pytest.mark.asyncio
-async def test_harvest_service_is_isolated_and_closed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def _no_warm(*args: object, **kwargs: object) -> int:
-        raise AssertionError("the evaluation resolver must not warm from snapshots")
-
-    monkeypatch.setattr(
-        PersistedExecutionAuthorityResolver, "warm_from_snapshots", _no_warm
-    )
+async def test_harvest_service_is_isolated_and_closed() -> None:
     settings = get_settings().model_copy(
         update={
             "EVAL_RUN_DATABASE_URL": "postgresql+asyncpg://u:p@127.0.0.1:1/cerebro_pilot"
