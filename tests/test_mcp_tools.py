@@ -295,24 +295,105 @@ class TestCitationTool:
 
     @pytest.mark.asyncio
     async def test_doi_resolution(self):
+        import httpx
+
         from src.mcp.tools.citation_tool import CitationTool
 
         tool = CitationTool()
+        tool.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json={
+                        "message": {
+                            "title": ["Resolved Article"],
+                            "author": [{"given": "John", "family": "Smith"}],
+                            "published-print": {"date-parts": [[2024, 1, 1]]},
+                        }
+                    },
+                    request=req,
+                )
+            )
+        )
 
-        with patch("httpx.AsyncClient.get") as mock_get:
-            mock_response = MagicMock()
-            mock_response.status_code = 200
-            mock_response.json.return_value = {
-                "title": "Resolved Article",
-                "author": [{"given": "John", "family": "Smith"}],
-                "published-print": {"date-parts": [[2024, 1, 1]]},
-            }
-            mock_get.return_value = mock_response
+        result = await tool.execute(doi="10.1234/test", style="APA")
 
-            result = await tool.execute(doi="10.1234/test", style="APA")
+        assert result["success"]
+        assert "citation" in result
 
-            assert result["success"]
-            assert "citation" in result
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"message": {"title": []}},
+            {"message": {"title": ["Paper"], "container-title": []}},
+            {"message": {"title": ["Paper"], "published-print": {"date-parts": []}}},
+            {"message": {"title": ["Paper"], "published-print": {"date-parts": [[]]}}},
+            {"message": {"title": ["Paper"], "author": ["not-a-dict"]}},
+        ],
+    )
+    async def test_doi_resolution_handles_empty_or_malformed_crossref_arrays(
+        self, payload: dict[str, object]
+    ) -> None:
+        import httpx
+
+        from src.mcp.tools.citation_tool import CitationTool
+
+        tool = CitationTool()
+        tool.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, json=payload, request=req)
+            )
+        )
+
+        result = await tool.execute(doi="10.1234/empty-arrays", style="APA")
+
+        assert result["success"] is True
+        assert isinstance(result["citation"], str)
+        assert result["doi"] == "10.1234/empty-arrays"
+
+    @pytest.mark.asyncio
+    async def test_doi_resolution_rejects_compressed_crossref_response(self) -> None:
+        import gzip
+
+        import httpx
+
+        from src.mcp.tools.citation_tool import CitationTool
+
+        gzip_body = gzip.compress(b'{"message": {"title": ["Compressed"]}}')
+        seen_accept_encodings: list[list[str]] = []
+
+        class _SingleChunkStream(httpx.AsyncByteStream):
+            def __init__(self) -> None:
+                self.reads = 0
+
+            async def __aiter__(self):
+                self.reads += 1
+                yield gzip_body
+
+            async def aclose(self) -> None:
+                return None
+
+        stream = _SingleChunkStream()
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            seen_accept_encodings.append(req.headers.get_list("accept-encoding"))
+            return httpx.Response(
+                200,
+                headers={"content-encoding": "gzip", "content-type": "application/json"},
+                stream=stream,
+                request=req,
+            )
+
+        tool = CitationTool()
+        tool.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+        result = await tool.execute(doi="10.1234/gzip-response", style="APA")
+
+        assert result["success"] is False
+        assert "Content-Encoding" in result["error"]
+        assert seen_accept_encodings == [["identity"]]
+        assert stream.reads == 0
 
     @pytest.mark.asyncio
     async def test_bibtex_export(self):
