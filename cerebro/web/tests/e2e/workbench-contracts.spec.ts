@@ -3177,4 +3177,82 @@ test.describe('workbench transport contracts', () => {
       }
     });
   });
+
+  test('surfaces hasMore, nextCursor, and a partial showing-first-N state when evidence pagination hits the 50-page cap on a 51-page response', async () => {
+    const runId = 'run-evidence-51-pages';
+    const totalPages = 51;
+    const pageSize = 200;
+    let pageRequests = 0;
+
+    const adapter: AxiosAdapter = async (config) => {
+      const url = config.url ?? '';
+      if (url === `/runs/${runId}/evidence`) {
+        const params = (config.params ?? {}) as { cursor?: string };
+        const pageIndex =
+          typeof params.cursor === 'string' && params.cursor.startsWith('cursor-')
+            ? Number(params.cursor.slice('cursor-'.length))
+            : 0;
+        pageRequests += 1;
+        const isLastPage = pageIndex === totalPages - 1;
+        const count = isLastPage ? 1 : pageSize;
+        const items = Array.from({ length: count }, (_, idx) => {
+          const globalIdx = pageIndex * pageSize + idx;
+          return {
+            ...availableEvidenceFixture,
+            evidence_id: `ev-${globalIdx}`,
+            run_id: runId,
+            excerpt: `Excerpt ${globalIdx}`,
+          };
+        });
+        return buildAxiosResponse(config, {
+          run_id: runId,
+          items,
+          has_more: !isLastPage,
+          next_cursor: isLastPage ? null : `cursor-${pageIndex + 1}`,
+        });
+      }
+      throw buildAxiosStatusError(config, 404);
+    };
+
+    const result = await withMockApiAdapter(adapter, () => fetchRunEvidence(runId));
+
+    expect(pageRequests).toBe(50);
+    expect(result.items).toHaveLength(10_000);
+    expect(result.hasMore).toBe(true);
+    expect(result.nextCursor).toBe('cursor-50');
+    expect(result.presentation.state).toBe('partial');
+    expect(result.presentation.message).toContain('Showing first 10,000');
+
+    // Negative control: a complete 2-page response stays ready with no truncation metadata.
+    const completeRunId = 'run-evidence-2-pages';
+    const completeAdapter: AxiosAdapter = async (config) => {
+      const url = config.url ?? '';
+      if (url === `/runs/${completeRunId}/evidence`) {
+        const params = (config.params ?? {}) as { cursor?: string };
+        const isSecond = params.cursor === 'cursor-1';
+        return buildAxiosResponse(config, {
+          run_id: completeRunId,
+          items: [
+            {
+              ...availableEvidenceFixture,
+              evidence_id: isSecond ? 'ev-2' : 'ev-1',
+              run_id: completeRunId,
+              excerpt: isSecond ? 'Second' : 'First',
+            },
+          ],
+          has_more: !isSecond,
+          next_cursor: isSecond ? null : 'cursor-1',
+        });
+      }
+      throw buildAxiosStatusError(config, 404);
+    };
+
+    const complete = await withMockApiAdapter(completeAdapter, () =>
+      fetchRunEvidence(completeRunId),
+    );
+    expect(complete.items).toHaveLength(2);
+    expect(complete.hasMore).toBeUndefined();
+    expect(complete.nextCursor).toBeUndefined();
+    expect(complete.presentation.state).toBe('ready');
+  });
 });

@@ -600,6 +600,17 @@ export function RunDetail() {
           {artifactsState === 'partial' ? <IssuesBanner heading="Some artifact fields could not be interpreted." issues={artifactsQuery.data?.presentation.issues ?? []} className="mb-4" /> : null}
           <IssuesBanner heading="Some artifact records failed run-integrity checks." issues={artifactIntegrityIssues} className="mb-4" />
           {evidenceStateNotice ? <div className="mb-4">{evidenceStateNotice}</div> : null}
+          {evidenceQuery.data?.hasMore ? (
+            <IssuesBanner
+              heading={`Showing first ${evidenceQuery.data.items.length.toLocaleString('en-US')} evidence records.`}
+              issues={[
+                evidenceQuery.data.nextCursor
+                  ? `Additional evidence exists beyond the page limit (next cursor: ${evidenceQuery.data.nextCursor}).`
+                  : 'Additional evidence exists beyond the page limit.',
+              ]}
+              className="mb-4"
+            />
+          ) : null}
           {evidenceState === 'partial' ? <IssuesBanner heading="Some evidence fields could not be interpreted." issues={evidenceQuery.data?.presentation.issues ?? []} className="mb-4" /> : null}
           <IssuesBanner heading="Some evidence records failed run-integrity checks." issues={[...evidenceIntegrityIssues, ...claimEvidenceIntegrityIssues]} className="mb-4" />
           {primaryArtifact || inspectableEvidence.length > 0 ? (
@@ -626,6 +637,17 @@ export function RunDetail() {
             <div className="flex items-center gap-2"><History aria-hidden="true" className="h-4 w-4 text-muted-foreground" /><h4 className="font-editorial text-lg">Lifecycle events</h4></div>
             <div className="mt-3">
               {eventStateNotice}
+              {eventsQuery.data?.hasMore ? (
+                <IssuesBanner
+                  heading={`Showing first ${eventsQuery.data.items.length.toLocaleString('en-US')} event records.`}
+                  issues={[
+                    eventsQuery.data.nextCursor
+                      ? `Additional events exist beyond the page limit (next cursor: ${eventsQuery.data.nextCursor}).`
+                      : 'Additional events exist beyond the page limit.',
+                  ]}
+                  className="mb-4"
+                />
+              ) : null}
               {eventsState === 'partial' ? <IssuesBanner heading="Some event fields could not be interpreted." issues={eventsQuery.data?.presentation.issues ?? []} className="mb-4" /> : null}
               <IssuesBanner heading="Some event records failed run-integrity checks." issues={eventIntegrityIssues} className="mb-4" />
               {eventsState === 'ready' || eventsState === 'partial' ? <ol>{orderEvents(inspectableEvents).map((event) => <EventItem key={event.id} event={event} />)}</ol> : null}

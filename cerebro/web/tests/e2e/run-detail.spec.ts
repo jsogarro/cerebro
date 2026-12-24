@@ -5632,4 +5632,54 @@ test.describe('inspectable run detail', () => {
     await expect(page.getByText('(reported as "source_purged")')).toBeVisible();
   });
 
+  test('shows a visible truncation banner when evidence pagination hits the 50-page cap', async ({
+    page,
+  }) => {
+    const runId = 'run-evidence-page-cap-banner';
+    const totalPages = 51;
+    let evidenceCalls = 0;
+
+    await installRunApiRouter(page, {
+      runId,
+      objective: 'Verify visible truncation notice when evidence exceeds 50 pages.',
+      onEvidence: async (route) => {
+        const cursor = new URL(route.request().url()).searchParams.get('cursor');
+        const pageIndex =
+          cursor !== null && cursor.startsWith('cursor-')
+            ? Number(cursor.slice('cursor-'.length))
+            : 0;
+        evidenceCalls += 1;
+        const isLastPage = pageIndex === totalPages - 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: `ev-cap-${pageIndex}`,
+              source_type: 'search_result',
+              source_uri: `https://example.test/doc-${pageIndex}`,
+              locator: 'bytes:0-20',
+              content_sha256: 'd'.repeat(64),
+              trust: 'external_untrusted',
+              acquired_at: '2026-12-01T10:00:10Z',
+              availability: 'available',
+              excerpt: `Evidence excerpt ${pageIndex}`,
+            },
+          ],
+          next_cursor: isLastPage ? null : `cursor-${pageIndex + 1}`,
+          has_more: !isLastPage,
+        });
+      },
+      onExcerpt: async (route) => {
+        await route.fulfill({ status: 404, body: '{}' });
+      },
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText('Showing first 50 evidence records.')).toBeVisible();
+    await expect(
+      page.getByText('Additional evidence exists beyond the page limit (next cursor: cursor-50).'),
+    ).toBeVisible();
+    expect(evidenceCalls).toBe(50);
+  });
+
 });
