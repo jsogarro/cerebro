@@ -371,15 +371,12 @@ class CitationTool:
                     "error": "Crossref response is not a JSON object",
                 }
             raw_message = data.get("message")
-            if raw_message is None:
-                message: dict[str, Any] = {}
-            elif isinstance(raw_message, dict):
-                message = raw_message
-            else:
+            if not isinstance(raw_message, dict):
                 return {
                     "success": False,
                     "error": "Crossref response missing message object",
                 }
+            message: dict[str, Any] = raw_message
 
             _, authors = _extract_authors(message)
             raw_volume = message.get("volume")

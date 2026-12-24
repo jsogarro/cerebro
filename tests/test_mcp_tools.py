@@ -353,6 +353,35 @@ class TestCitationTool:
         assert result["doi"] == "10.1234/empty-arrays"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {},
+            {"message": None},
+            {"message": ["not-a-dict"]},
+        ],
+    )
+    async def test_doi_resolution_rejects_missing_or_non_dict_message(
+        self, payload: dict[str, object]
+    ) -> None:
+        import httpx
+
+        from src.mcp.tools.citation_tool import CitationTool
+
+        tool = CitationTool()
+        tool.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, json=payload, request=req)
+            )
+        )
+
+        result = await tool.execute(doi="10.1234/missing-message", style="APA")
+
+        assert result["success"] is False
+        assert "message" in result["error"]
+        assert "citation" not in result
+
+    @pytest.mark.asyncio
     async def test_doi_resolution_rejects_compressed_crossref_response(self) -> None:
         import gzip
 
