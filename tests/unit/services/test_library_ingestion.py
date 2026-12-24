@@ -989,7 +989,7 @@ async def test_transient_snapshot_oserror_is_not_acknowledged_and_recovers_on_re
             assert row.status != "delivered"
             assert passages == []
 
-            # Make immediately eligible for redelivery.
+            # Skip the retry backoff so the next dispatch picks the row up.
             await s.execute(
                 text(
                     "UPDATE agent_run_event_outbox "

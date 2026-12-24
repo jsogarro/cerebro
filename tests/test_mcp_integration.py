@@ -10,7 +10,7 @@ from src.agents.integrations.mcp_integration import MCPIntegration
 
 
 class TestDirectResearchToolsIntegration:
-    """Exercise all four research tools through MCPIntegration and ToolBoundary."""
+    """Exercise all three research tools through MCPIntegration and ToolBoundary."""
 
     @pytest.mark.asyncio
     async def test_academic_search(self) -> None:
@@ -73,29 +73,6 @@ class TestDirectResearchToolsIntegration:
         assert result["analysis"]["mean"] == 3.0
 
     @pytest.mark.asyncio
-    async def test_knowledge_graph_building_from_entities_and_text(self) -> None:
-        integration = MCPIntegration(enable_fallback=False)
-
-        entities = [
-            {"id": "1", "text": "Node1", "type": "concept"},
-            {"id": "2", "text": "Node2", "type": "concept"},
-        ]
-        relationships = [{"source": "1", "target": "2", "type": "related"}]
-
-        result = await integration.build_knowledge_graph(
-            entities=entities, relationships=relationships
-        )
-        assert result["success"] is True
-        assert result["graph"]["nodes"] == 2
-        assert result["graph"]["edges"] == 1
-
-        from_text = await integration.build_knowledge_graph(
-            text="Apple Inc. was founded by Steve Jobs in California."
-        )
-        assert from_text["success"] is True
-        assert from_text["graph"]["nodes"] >= 1
-
-    @pytest.mark.asyncio
     async def test_tool_status(self) -> None:
         integration = MCPIntegration(enable_fallback=False)
 
@@ -103,4 +80,4 @@ class TestDirectResearchToolsIntegration:
 
         assert status["initialized"] is True
         assert status["client_health"]["status"] == "healthy"
-        assert len(status["available_tools"]) == 4
+        assert len(status["available_tools"]) == 3

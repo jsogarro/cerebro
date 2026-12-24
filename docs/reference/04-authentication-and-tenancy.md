@@ -148,11 +148,11 @@ The API lifespan attaches `app.state.memory_system` via `create_memory_system(se
 
 ## Notes on authentication configuration
 
-MFA is opt-in per account. There are no OAuth login routes, no session-count limit and no session lifetime other than the token lifetimes.
+Sign-in is email and password, with an optional TOTP second factor (`src/api/auth/auth_router.py`). MFA is opt-in per account. There are no session-count limits and no session lifetimes other than the token lifetimes.
 
 `SECRET_KEY` is validated at startup (at least 32 characters; the placeholder value is rejected when `ENVIRONMENT` is `production`) and keys the HMAC-SHA256 of MFA recovery codes; token signing uses the RSA key pair.
 
-The `oauth_accounts` table (migration `5bf6a31d1957`) and its `OAuthAccount` model exist, and no route or service reads or writes them. The tables `mfa_settings` (replaced by the `users.totp_*` columns and `mfa_recovery_codes`, migration `c9d4a7e2b6f1`), `user_sessions`, `password_history` and `api_keys` are dropped by migration `f8c9d0e1a2b3`; password history lives in Redis and sessions are refresh records in Redis. See [configuration](02-configuration.md) for the full settings reference.
+The tables `mfa_settings` (replaced by the `users.totp_*` columns and `mfa_recovery_codes`, migration `c9d4a7e2b6f1`), `user_sessions`, `password_history` and `api_keys` are dropped by migration `f8c9d0e1a2b3`, and `oauth_accounts` is dropped by migration `e2b4d6f8a1c3`; password history lives in Redis and sessions are refresh records in Redis. See [configuration](02-configuration.md) for the full settings reference.
 
 ## Source map
 
@@ -169,5 +169,5 @@ The `oauth_accounts` table (migration `5bf6a31d1957`) and its `OAuthAccount` mod
 - `src/repositories/base.py`: `apply_organization_scope`.
 - `src/repositories/tenant_scope.py`: `scope_to_organization`, `normalize_organization_id`.
 - `src/models/db/user.py`: `User`, password hashing context, `organization_id` column.
-- `alembic/versions/`: tenant columns, policies and the authentication-table removal (`9d8c7b6a5e4f`, `b7a9c2d4e8f1`, `c3f5a1d7b209`, `5d04cec6c232`, `f8c9d0e1a2b3`, `b5d7e9f1a3c2`).
+- `alembic/versions/`: tenant columns, policies and the authentication-table removals (`9d8c7b6a5e4f`, `b7a9c2d4e8f1`, `c3f5a1d7b209`, `5d04cec6c232`, `f8c9d0e1a2b3`, `b5d7e9f1a3c2`, `e2b4d6f8a1c3`).
 - `src/core/config.py`: JWT, password, login lockout and WebSocket development settings.

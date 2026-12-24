@@ -41,7 +41,7 @@ The persistence layer is SQLAlchemy 2.1 over an async engine (`asyncpg` on Postg
 
 `BaseModel` also provides `is_deleted`, `soft_delete()`, `restore()` and `to_dict()`.
 
-Seventeen tables extend `Base` directly and carry their own columns:
+Nineteen tables extend `Base` directly and carry their own columns:
 
 | Table | Primary key | Append-only |
 |---|---|---|
@@ -51,6 +51,7 @@ Seventeen tables extend `Base` directly and carry their own columns:
 | `agent_evidence` | `id`, `PortableUUID` | yes (admits reducing an upload row's locator to its stored span) |
 | `agent_claim_supports` | `id`, `PortableUUID` | yes |
 | `agent_execution_authorities` | `id`, `PortableUUID` | yes (ORM guard only) |
+| `model_call_reservations` | `id`, `PortableUUID` | no |
 | `uploaded_documents` | `id`, `PortableUUID` | no |
 | `usage_ledger` | `id`, `PortableUUID` | no |
 | `document_critiques` | `id`, `PortableUUID` | no |
@@ -62,23 +63,26 @@ Seventeen tables extend `Base` directly and carry their own columns:
 | `revision_items` | `id`, `PortableUUID` | no |
 | `agent_evaluation_results` | `id`, `PortableUUID` | yes |
 | `mfa_recovery_codes` | `id`, `PortableUUID` | no |
+| `personal_access_tokens` | `id`, `PortableUUID` | no |
 | `works` | `id`, `PortableUUID` | no |
 | `work_identifiers` | `id`, `PortableUUID` | no |
 | `work_snapshots` | `id`, `PortableUUID` | no |
+| `work_snapshot_unlinks` | `id`, `PortableUUID` | no |
+| `library_passages` | `id`, `PortableUUID` | no |
 
-The other 21 tables extend `BaseModel`, so they have soft deletion. `generated_reports` and `report_formats` redeclare `id` as `postgresql.UUID(as_uuid=True)` with `uuid4` as the default instead of `PortableUUID`.
+The other 20 tables extend `BaseModel`, so they have soft deletion. `generated_reports` and `report_formats` redeclare `id` as `postgresql.UUID(as_uuid=True)` with `uuid4` as the default instead of `PortableUUID`.
 
 `register_append_only` (`src/models/db/append_only.py`) is a class decorator that registers `before_update` and `before_delete` listeners raising `AppendOnlyViolationError`. It covers ORM unit-of-work writes only. Migration `c3f5a1d7b209` installs the function `reject_append_only_mutation()` and `BEFORE UPDATE OR DELETE` triggers on `agent_run_events` and `agent_run_config_snapshots`; migration `5d04cec6c232` installs the same trigger on `agent_evidence` and `agent_claim_supports`; migration `c5a9e2f7d1b4` installs it on `agent_evaluation_results`; migration `c7e4f1a2b9d0` replaces the `agent_evidence` trigger function with `reject_agent_evidence_mutation()`, which admits one `UPDATE` shape (reducing an `uploaded_document` row's `locator` to its stored span with no other column changed) and rejects every other update and every delete with the same error. The triggers are created on PostgreSQL only. `agent_execution_authorities` is decorated too but has no trigger.
 
 ## Tables
 
-The models declare 39 tables.
+The models declare 44 tables.
 
 | Table | Model class | Module | Tenant column | RLS policy | Append-only | Owner subsystem |
 |---|---|---|---|---|---|---|
 | `users` | `User` | `user.py` | `organization_id`, nullable | no | no | authentication |
 | `mfa_recovery_codes` | `MfaRecoveryCode` | `user.py` | none (cascades from `users`) | no | no | authentication (TOTP MFA) |
-| `oauth_accounts` | `OAuthAccount` | `oauth_account.py` | none | no | no | authentication |
+| `personal_access_tokens` | `PersonalAccessToken` | `personal_access_token.py` | `organization_id`, not null | `tenant_isolation_personal_access_tokens` (FORCE) | no | authentication (personal access tokens) |
 | `audit_logs` | `AuditLog` | `audit_log.py` | none | no | no | security and audit |
 | `security_alerts` | `SecurityAlert` | `security_alert.py` | none | no | no | security and audit |
 | `research_projects` | `ResearchProject` | `research_project.py` | `organization_id`, nullable | `tenant_isolation_research_projects` | no | research execution |
@@ -119,14 +123,15 @@ The models declare 39 tables.
 | `work_identifiers` | `WorkIdentifier` | `work.py` | `organization_id`, not null | `tenant_isolation_work_identifiers` (FORCE) | no | cross-run paper identity |
 | `work_snapshots` | `WorkSnapshot` | `work.py` | `organization_id`, not null | `tenant_isolation_work_snapshots` (FORCE) | no | cross-run paper identity |
 | `work_snapshot_unlinks` | `WorkSnapshotUnlink` | `work.py` | `organization_id`, not null | `tenant_isolation_work_snapshot_unlinks` (FORCE) | no | cross-run paper identity |
+| `library_passages` | `LibraryPassage` | `library_passage.py` | `organization_id`, not null | `tenant_isolation_library_passages` (FORCE) | no | passage library |
 
 Authentication tables are described in [authentication and tenancy](04-authentication-and-tenancy.md), audit and alert tables in [security, audit and observability](12-security-audit-observability.md), research and checkpoint tables in [research execution](05-research-execution.md), report tables in [reports](11-reports.md), run and event tables in [durable runs and events](08-durable-runs-and-events.md) and capability, invocation, artifact, evidence and claim tables in [tool boundary and evidence](09-tool-boundary-and-evidence.md).
 
-Tables dropped by migrations and absent from the models: `api_keys`, `password_history`, `user_sessions` and `mfa_settings` (migration `f8c9d0e1a2b3`), and `agent_tasks` (migration `d2e6f0a4b8c1`).
+Tables dropped by migrations and absent from the models: `api_keys`, `password_history`, `user_sessions` and `mfa_settings` (migration `f8c9d0e1a2b3`), `agent_tasks` (migration `d2e6f0a4b8c1`), and `oauth_accounts` (migration `e2b4d6f8a1c3`).
 
 ### `users`
 
-Columns: `email` (`String(255)`), `username` (`String(100)`), `hashed_password`, `full_name`, `organization` (free text), `organization_id` (UUID, nullable, indexed), `role`, `is_active`, `is_superuser`, `is_verified`, `last_login`, `login_count`, `max_projects`, `api_rate_limit`. Both `email` and `username` carry a unique index. Migration `b5d7e9f1a3c2` adds the functional unique indexes `uq_users_email_lower` and `uq_users_username_lower` on `lower(email)` and `lower(username)`; they cover soft-deleted rows, so a deleted account's email or username is not reusable. Composite indexes: `idx_user_org_active` (`organization_id`, `is_active`), `idx_user_active`, `idx_user_login`. Relationships: `audit_logs`, `oauth_accounts` and `security_alerts` (the last two with `cascade="all, delete-orphan"`).
+Columns: `email` (`String(255)`), `username` (`String(100)`), `hashed_password`, `full_name`, `organization` (free text), `organization_id` (UUID, nullable, indexed), `role`, `is_active`, `is_superuser`, `is_verified`, `last_login`, `login_count`, `max_projects`, `api_rate_limit`. Both `email` and `username` carry a unique index. Migration `b5d7e9f1a3c2` adds the functional unique indexes `uq_users_email_lower` and `uq_users_username_lower` on `lower(email)` and `lower(username)`; they cover soft-deleted rows, so a deleted account's email or username is not reusable. Composite indexes: `idx_user_org_active` (`organization_id`, `is_active`), `idx_user_active`, `idx_user_login`. Relationships: `audit_logs` and `security_alerts` (the latter with `cascade="all, delete-orphan"`).
 
 ### `research_projects`
 
@@ -161,9 +166,9 @@ Columns: `workflow_id`, `project_id` (foreign key to `research_projects.id`), `r
 
 ## Tenancy in the data layer
 
-Twenty-six tables carry an `organization_id` column: `users`, `research_projects`, `generated_reports`, the thirteen `agent_*` run, capability, invocation, artifact, evidence, claim and execution-authority tables, `library_passages`, and the nine document tables (`uploaded_documents`, `usage_ledger`, `document_critiques`, `critique_findings`, `similarity_checks`, `similarity_matches`, `egress_events`, `document_revisions`, `revision_items`). `generated_reports.organization_id` and the `organization_id` of `agent_execution_authorities`, `library_passages` and the nine document tables are not null; every other tenant column is nullable.
+Thirty-eight tables carry an `organization_id` column: `users`, `personal_access_tokens`, `research_projects`, `generated_reports`, `model_call_reservations`, the fourteen `agent_*` run, capability, invocation, artifact, evidence, claim, execution-authority and evaluation tables, the four work tables (`works`, `work_identifiers`, `work_snapshots`, `work_snapshot_unlinks`), `library_passages`, the nine document tables (`uploaded_documents`, `usage_ledger`, `document_critiques`, `critique_findings`, `similarity_checks`, `similarity_matches`, `egress_events`, `document_revisions`, `revision_items`), and the five experiment tables (`experiments`, `experiment_variants`, `experiment_assignments`, `experiment_results`, `experiment_analyses`). The `organization_id` column of `personal_access_tokens`, `generated_reports`, `model_call_reservations`, `agent_execution_authorities`, the four work tables, `library_passages` and the nine document tables is not null; every other tenant column is nullable.
 
-**Row-level security.** Migrations `b7a9c2d4e8f1`, `c3f5a1d7b209`, `5d04cec6c232`, `e4b7c1a9d6f2`, `a7d2e9c4b1f8`, `b5e1c8d3a9f7`, `b8e3f1a5c7d9`, `c4d7a2e9f1b6`, `d3a9c5b7e1f2` and `c3d4e5f6a7b8` enable row-level security and create a policy `tenant_isolation_<table>` on tenant tables. `f1c8a4d7e2b6` adds the same policy to `generated_reports`, drops the `purge_expired_*` policies, rewrites each predicate to `organization_id = NULLIF(current_setting('app.current_org_id', true), '')::uuid`, runs `FORCE ROW LEVEL SECURITY` on all existing tenant tables, and adds `maintenance_<command>_<table>` policies `TO cerebro_maint` on `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_run_config_snapshots`, `agent_execution_authorities` (select), `agent_run_event_outbox` (select, update), `uploaded_documents` (select, delete where expired) and `egress_events` (select, delete where older than a day); `b2d6f9a1c4e8` drops the `cerebro_maint` policies and grants on `agent_run_tasks` and `agent_task_attempts`; `d3a9c5b7e1f2` creates `document_revisions` and `revision_items` with `NULLIF` policies and `FORCE ROW LEVEL SECURITY`; `e8f2a4c6d9b1` adds `maintenance_update_uploaded_documents` and `UPDATE (deletion_generation)` on `uploaded_documents` to `cerebro_maint`; `c3d4e5f6a7b8` creates `library_passages` with a `NULLIF` tenant policy, `FORCE ROW LEVEL SECURITY`, and no privileges for `cerebro_maint` (retention purge reaches upload passage rows solely through `ON DELETE CASCADE`). Policies exist on PostgreSQL only. The setting is written by `set_postgres_tenant_context` and by `tenant_session` (`src/models/db/session.py`); execution-service and document-job sessions use `tenant_session`.
+**Row-level security.** Migrations `b7a9c2d4e8f1`, `c3f5a1d7b209`, `5d04cec6c232`, `e4b7c1a9d6f2`, `a7d2e9c4b1f8`, `b5e1c8d3a9f7`, `b8e3f1a5c7d9`, `c4d7a2e9f1b6`, `e7b2d4f9a1c3`, `d3a9c5b7e1f2`, `d8f2a9c4b6e1` and `c3d4e5f6a7b8` enable row-level security and create a policy `tenant_isolation_<table>` on tenant tables. `f1c8a4d7e2b6` adds the same policy to `generated_reports`, drops the `purge_expired_*` policies, rewrites each predicate to `organization_id = NULLIF(current_setting('app.current_org_id', true), '')::uuid`, runs `FORCE ROW LEVEL SECURITY` on all existing tenant tables, and adds `maintenance_<command>_<table>` policies `TO cerebro_maint` on `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_run_config_snapshots`, `agent_execution_authorities` (select), `agent_run_event_outbox` (select, update), `uploaded_documents` (select, delete where expired) and `egress_events` (select, delete where older than a day); `e7b2d4f9a1c3` creates `personal_access_tokens` with a `NULLIF` policy, `FORCE ROW LEVEL SECURITY`, and `cerebro_maint` select/update policies; `b2d6f9a1c4e8` drops the `cerebro_maint` policies and grants on `agent_run_tasks` and `agent_task_attempts`; `d3a9c5b7e1f2` creates `document_revisions` and `revision_items` with `NULLIF` policies and `FORCE ROW LEVEL SECURITY`; `e8f2a4c6d9b1` adds `maintenance_update_uploaded_documents` and `UPDATE (deletion_generation)` on `uploaded_documents` to `cerebro_maint`; `d8f2a9c4b6e1` adds `organization_id` and `FORCE ROW LEVEL SECURITY` on the five experiment tables; `c3d4e5f6a7b8` creates `library_passages` with a `NULLIF` tenant policy, `FORCE ROW LEVEL SECURITY`, and no privileges for `cerebro_maint` (retention purge reaches upload passage rows solely through `ON DELETE CASCADE`). Policies exist on PostgreSQL only. The setting is written by `set_postgres_tenant_context` and by `tenant_session` (`src/models/db/session.py`); execution-service and document-job sessions use `tenant_session`.
 
 **Repository filter.**
 
@@ -217,11 +222,11 @@ Repository modules:
 | `WorkRepository` | `Work`, `WorkIdentifier`, `WorkSnapshot`, `WorkSnapshotUnlink` | session only | `resolve_work`, `unlink_snapshot`; module function `backfill_works` |
 | `LibraryPassageRepository` | `LibraryPassage` | session only | `upsert_public_passages`, `upsert_upload_passages`, `existing_public_locators`, `existing_upload_locators`, `list_passages`, `list_succeeded_run_ids_with_public_evidence`, `list_pending_upload_ids` |
 
-The "session only" repositories take an `AsyncSession` in the constructor and `organization_id` on every method. They write through the Pydantic contracts in `src/core/contracts/` (`Run`, `Task`, `Attempt`, `ToolInvocation`, `Artifact`, `Evidence`, `ClaimSupport`) and never re-implement the state machines. No module under `src/repositories/` exists for `audit_logs`, `oauth_accounts` or `security_alerts`. `src/repositories/__init__.py` re-exports `BaseRepository`, `CheckpointRepository`, `ResearchRepository`, `ResultRepository`, `RunConfigSnapshotRepository`, `RunEventRepository`, `RunLifecycleRepository`, `UserRepository`, `hash_configuration` and the tenant helpers; the remaining repositories are imported from their own modules.
+The "session only" repositories take an `AsyncSession` in the constructor and `organization_id` on every method. They write through the Pydantic contracts in `src/core/contracts/` (`Run`, `Task`, `Attempt`, `ToolInvocation`, `Artifact`, `Evidence`, `ClaimSupport`) and never re-implement the state machines. No module under `src/repositories/` exists for `audit_logs` or `security_alerts`. `src/repositories/__init__.py` re-exports `BaseRepository`, `CheckpointRepository`, `ResearchRepository`, `ResultRepository`, `RunConfigSnapshotRepository`, `RunEventRepository`, `RunLifecycleRepository`, `UserRepository`, `hash_configuration` and the tenant helpers; the remaining repositories are imported from their own modules.
 
 ## Migrations
 
-Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `c3d4e5f6a7b8`:
+Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `e2b4d6f8a1c3`:
 
 | Revision | Purpose |
 |---|---|
@@ -248,6 +253,7 @@ Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DA
 | `c4d7a2e9f1b6` | `model_call_reservations` with its CHECKs, unique call id per organization and tenant policy |
 | `f1c8a4d7e2b6` | `NULLIF` tenant policies, `FORCE ROW LEVEL SECURITY`, `cerebro_maint` policies and grants |
 | `d5a1c8e2b7f3` | `owner_instance_id`, `lease_expires_at` and `fencing_token` on `agent_runs`, with a non-negative token CHECK, a CHECK that owner and expiry are both set or both null, and an index on the expiry |
+| `e7b2d4f9a1c3` | `personal_access_tokens` with `NULLIF` tenant policy, `FORCE ROW LEVEL SECURITY`, and `cerebro_maint` lookup/update policies |
 | `c9d4a7e2b6f1` | `users.totp_secret_enc`, `totp_enabled`, `totp_last_step`; `mfa_recovery_codes` |
 | `a9c3e5f7b1d2` | `server_default now()` on `created_at` and `updated_at` of `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_capability_grants`, `agent_capability_approvals`, `agent_artifacts` and `agent_tool_invocations`, which the ORM omits from its INSERTs; also `oauth_accounts.first_connected_at`, whose default had been frozen to the migration's own timestamp |
 | `b2d6f9a1c4e8` | drops `cerebro_maint`'s policies and grants on `agent_run_tasks` and `agent_task_attempts`; recovery reads only run rows as that role |
@@ -263,6 +269,7 @@ Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DA
 | `c7e4f1a2b9d0` | replaces the `agent_evidence` append-only trigger function with `reject_agent_evidence_mutation()` so clearing upload locator annotations to the stored canonical span is permitted, and converts `uq_agent_evidence_span` to a partial unique index excluding canonicalized `uploaded_document` rows (plus plain lookup index `ix_agent_evidence_span_lookup`) |
 | `c7e1a3b9d4f2` | `works`, `work_identifiers`, `work_snapshots`, `work_snapshot_unlinks` with composite tenant FKs, uniqueness and CHECK constraints, and forced `NULLIF` tenant row-level security policies |
 | `c3d4e5f6a7b8` | `vector` extension and `library_passages` (`vector(384)`, `ON DELETE CASCADE` from `uploaded_documents`, canonical-locator and source-type CHECKs, dialect-portable partial unique indexes, `NULLIF` tenant policy with `FORCE ROW LEVEL SECURITY`, no `cerebro_maint` grants) |
+| `e2b4d6f8a1c3` | drops `oauth_accounts`, its seven indexes and the `oauth_provider` enum; on PostgreSQL `upgrade()` locks `oauth_accounts` in `ACCESS EXCLUSIVE` mode before counting rows, refusing with `RuntimeError` online (or `RAISE EXCEPTION` in offline `--sql` mode) naming `oauth_accounts` and the row count if any rows exist |
 
 Migrations that create row-level security or triggers do so inside an `_is_postgresql()` guard; on another dialect they create tables and indexes only.
 
@@ -298,7 +305,7 @@ When `settings.DATABASE_URL` contains `sqlite`, the API lifespan calls `Base.met
 - `src/models/db/session.py`: engine, session factories, `get_session`, `tenant_session`
 - `src/models/db/append_only.py`: `register_append_only`, `AppendOnlyViolationError`
 - `src/models/db/provenance_columns.py`: shared prompt-binding columns and CHECK builders
-- `src/models/db/user.py`, `oauth_account.py`, `audit_log.py`, `security_alert.py`: account and audit tables
+- `src/models/db/user.py`, `personal_access_token.py`, `audit_log.py`, `security_alert.py`: account and audit tables
 - `src/models/db/research_project.py`, `research_result.py`, `workflow_checkpoint.py`: research tables
 - `src/models/db/generated_report.py`: report tables
 - `src/models/db/run_lifecycle.py`, `run_config_snapshot.py`, `run_event.py`: durable run tables

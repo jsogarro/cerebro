@@ -202,27 +202,6 @@ class TestAuthenticationFlow:
         # )
         # assert login_response.status_code == 200
 
-    @pytest.mark.asyncio
-    async def test_oauth_authentication_flow(
-        self, async_client: AsyncClient, db_session: AsyncSession
-    ) -> None:
-        # Initiate OAuth flow
-        await async_client.get("/api/v1/auth/oauth/google")
-
-        # Should redirect to OAuth provider
-        # assert oauth_response.status_code == 302
-        # assert "google.com" in oauth_response.headers.get("location", "")
-
-        # Simulate OAuth callback
-        await async_client.get(
-            "/api/v1/auth/oauth/google/callback",
-            params={"code": "mock-oauth-code", "state": "mock-state"},
-        )
-
-        # Note: This would need proper OAuth mock implementation
-        # assert callback_response.status_code == 200
-        # assert "access_token" in callback_response.json()
-
 
 class TestAuthorizationAndRBAC:
     """Test authorization and role-based access control."""

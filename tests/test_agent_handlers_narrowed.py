@@ -121,28 +121,6 @@ class TestMcpCallsAreNotWrapped:
             )
 
     @pytest.mark.asyncio
-    async def test_comparison_graph_propagates_a_raise(self):
-        agent = ComparativeAnalysisAgent()
-        agent.mcp_integration = SimpleNamespace(
-            build_knowledge_graph=AsyncMock(side_effect=RuntimeError("bug"))
-        )
-        with pytest.raises(RuntimeError):
-            await agent._build_comparison_knowledge_graph(
-                {"items": ["a"], "criteria": ["c"]}, {}
-            )
-
-    @pytest.mark.asyncio
-    async def test_comparison_graph_degraded_result_reports_error(self):
-        agent = ComparativeAnalysisAgent()
-        agent.mcp_integration = SimpleNamespace(
-            build_knowledge_graph=AsyncMock(return_value=DEGRADED)
-        )
-        result = await agent._build_comparison_knowledge_graph(
-            {"items": ["a"], "criteria": ["c"]}, {}
-        )
-        assert result == {"success": False, "error": "tool down"}
-
-    @pytest.mark.asyncio
     async def test_methodology_citations_propagate_a_raise(self):
         mcp = SimpleNamespace(
             format_citations=AsyncMock(side_effect=RuntimeError("bug"))
@@ -177,14 +155,11 @@ class TestMcpCallsAreNotWrapped:
         assert result["success"] is not True or result.get("fallback")
 
     @pytest.mark.asyncio
-    async def test_literature_graph_and_citations_propagate_a_raise(self):
+    async def test_literature_citations_propagate_a_raise(self):
         agent = LiteratureReviewAgent()
         agent.mcp_integration = SimpleNamespace(
-            build_knowledge_graph=AsyncMock(side_effect=RuntimeError("bug")),
             format_citations=AsyncMock(side_effect=RuntimeError("bug")),
         )
-        with pytest.raises(RuntimeError):
-            await agent._build_literature_knowledge_graph({"sources": SOURCES}, {})
         with pytest.raises(RuntimeError):
             await agent._format_source_citations({"sources": SOURCES})
 

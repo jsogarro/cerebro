@@ -57,14 +57,14 @@ Every tool call made by an agent goes through one mediator, `ToolBoundary`, whic
 **Prompt identity.** A prompt reaches `invoke` only as a `RenderedPrompt`, which verifies on construction that its digests match its template source and text. `PromptRegistry` is built from the pin table by `build_agent_prompt_registry` (`src/services/prompts/agent_prompts.py`), and `build_tool_boundary` (`src/agents/tools/mediation.py`) configures `PromptIdentityVerifier` via `build_prompt_identity_verifier`. Prompt identity verification is active at two points:
 
 1. **Before tracked model calls.** `LLMWorkerAgentBase._generate_tracked_with_routing` renders the worker's prompt through `render_agent_prompt`, appends revision feedback and the delegation brief (`_with_brief`), binds and redacts the final assembled text through `bind_agent_prompt` using `PromptRenderer.bind` and the worker boundary's secret provider (`NullSecretProvider` by default, so redaction is pattern-based only unless a secret provider holding values is configured), and verifies it before any provider request. Precedence: for a task carrying `RUN_ID_CONTEXT_KEY` or a worker whose resolved integration identity is durable, the admitted run's `PinnedVersions` (`PINNED_VERSIONS_CONTEXT_KEY`, or `MCPIntegration.pinned_versions` when the task context omits both keys) must contain a prompt pin with a digest for that component and match it, or the call is refused with `PromptBindingRefusedError`; for a non-durable task without a run id (such as the direct agent API), the binding is checked against the registry, or refused if unregistered or mismatched. `LiteratureReviewAgent` and `ComparativeAnalysisAgent` use this path. `MethodologyAgent`, `SynthesisAgent` and `CitationAgent` have pinned prompt functions in `AGENT_PROMPT_TEMPLATE_METADATA` that no code in `src/` calls.
-2. **At the tool boundary on post-model tool calls.** Tool calls that follow a tracked model turn carry that turn's `RenderedPrompt` through `MCPIntegration` (`build_knowledge_graph` and `format_citations`), which forwards both `prompt` and `pinned_versions` (from `PINNED_VERSIONS_CONTEXT_KEY` on plan workers) to `ToolBoundary.invoke`. The boundary verifies the binding again with `PromptIdentityVerifier` (pin outranks registry; missing in both is refused) and persists `prompt_binding` with `producer_kind=model_turn`. Because `_derive_idempotency_key` and `replay_scope_tag` include the full prompt binding (`prompt_id`, `prompt_version`, `template_sha256` and `rendered_sha256`) when a prompt is present, and `_require_same_request` verifies `prompt_binding` equality on replay, a call replays only when the template identity and rendered prompt text match; a different template or rendered prompt runs as a new invocation under derived keys (or raises `IdempotencyConflictError` under a reused explicit key).
+2. **At the tool boundary on post-model tool calls.** Tool calls that follow a tracked model turn carry that turn's `RenderedPrompt` through `MCPIntegration` (`format_citations`), which forwards both `prompt` and `pinned_versions` (from `PINNED_VERSIONS_CONTEXT_KEY` on plan workers) to `ToolBoundary.invoke`. The boundary verifies the binding again with `PromptIdentityVerifier` (pin outranks registry; missing in both is refused) and persists `prompt_binding` with `producer_kind=model_turn`. Because `_derive_idempotency_key` and `replay_scope_tag` include the full prompt binding (`prompt_id`, `prompt_version`, `template_sha256` and `rendered_sha256`) when a prompt is present, and `_require_same_request` verifies `prompt_binding` equality on replay, a call replays only when the template identity and rendered prompt text match; a different template or rendered prompt runs as a new invocation under derived keys (or raises `IdempotencyConflictError` under a reused explicit key).
 
 | Call | Carries a `RenderedPrompt` | Reason |
 |---|---|---|
-| `LiteratureReviewAgent`: `build_knowledge_graph`, `format_citations` | yes | Run after the tracked model turn on its grounded output |
+| `LiteratureReviewAgent`: `format_citations` | yes | Run after the tracked model turn on its grounded output |
 | `ComparativeAnalysisAgent`: methodology `format_citations` | yes | Runs after the tracked model turn |
 | `LiteratureReviewAgent`: `search_academic_sources`, `fetch_source` | no | Run before any model turn; recorded as system invocations |
-| `ComparativeAnalysisAgent`: search, statistics and graph calls; document-correlation route (`src/api/routes/documents.py`) | no | Run before any model turn or with no model turn |
+| `ComparativeAnalysisAgent`: search and statistics calls; document-correlation route (`src/api/routes/documents.py`) | no | Run before any model turn or with no model turn |
 | `CitationAgent`, `DataAnalysisAgent` (`ToolRegistry.execute`), `MethodologyAgent`, `SynthesisAgent` | no | No tracked prompt function is rendered before their tool calls |
 
 ## Capability grants
@@ -125,7 +125,7 @@ Idempotency is enforced by the partial unique index `uq_agent_tool_invocation_id
 
 When enabled (the default), `MASRSupervisorBridge._execute_plan_worker` builds, per plan worker, an `MCPIntegration` with `enable_fallback=False`, the worker's grants filtered to its `tool_allowlist`, the task's identity, the run's budget ledger, and (when backed by `SessionToolAuditStore`) the same `SearchEvidenceRecorder` instance for both `evidence_recorder` and `source_recorder`. The audit store is the configured one or `SessionToolAuditStore(session_factory)`.
 
-`MCPIntegration` registers eight tools, each version `1.0.0`, with a 45-second default deadline (`tool_timeout_seconds` in its config). Outbound tools (`mcp.academic_search`, `mcp.format_citations`, `citation.resolve_doi`, `source.fetch`) declare `external_read` sensitivity and pinned outbound host sets; local tools (`mcp.analyze_statistics`, `mcp.build_knowledge_graph`, `datetime_info`, `unit_conversion`) declare `read_only` with no outbound hosts:
+`MCPIntegration` registers seven tools, each version `1.0.0`, with a 45-second default deadline (`tool_timeout_seconds` in its config). Outbound tools (`mcp.academic_search`, `mcp.format_citations`, `citation.resolve_doi`, `source.fetch`) declare `external_read` sensitivity and pinned outbound host sets; local tools (`mcp.analyze_statistics`, `datetime_info`, `unit_conversion`) declare `read_only` with no outbound hosts:
 
 | Boundary tool | Method | Sensitivity | Implementation |
 |---|---|---|---|
@@ -133,7 +133,6 @@ When enabled (the default), `MASRSupervisorBridge._execute_plan_worker` builds, 
 | `mcp.format_citations` | `format_citations` | `external_read` | `CitationTool` |
 | `citation.resolve_doi` | `resolve_doi` | `external_read` | `CitationTool.resolve_doi_record` |
 | `mcp.analyze_statistics` | `analyze_statistics` | `read_only` | `StatisticsTool` |
-| `mcp.build_knowledge_graph` | `build_knowledge_graph` | `read_only` | `KnowledgeGraphTool` |
 | `source.fetch` | `fetch_source` | `external_read` | `hardened_source_fetch_tool` / `HardenedHttpFetcher` |
 | `datetime_info` | `get_datetime_info` | `read_only` | `DatetimeTool` |
 | `unit_conversion` | `convert_units` | `read_only` | `UnitConversionTool` |
@@ -142,7 +141,7 @@ When enabled (the default), `MASRSupervisorBridge._execute_plan_worker` builds, 
 
 Output trust is declared `external_untrusted`. A failed call returns `success=false`, `degraded=true` and the outcome's `error_code` and `retry`; with `enable_fallback=False` the stand-in payload is empty rather than invented. The default input trust is `user_supplied`.
 
-`MCPIntegration` dispatches directly to `AcademicSearchTool`, `CitationTool`, `StatisticsTool` and `KnowledgeGraphTool` through `ResearchToolSet` (constructed lazily inside the boundary handlers). No standalone MCP server process or compose service exists.
+`MCPIntegration` dispatches directly to `AcademicSearchTool`, `CitationTool` and `StatisticsTool` through `ResearchToolSet` (constructed lazily inside the boundary handlers). No standalone MCP server process or compose service exists.
 
 Bridge construction: `DirectExecutionService` creates its bridge with its `session_factory`, so the plan path has a durable store there. On the direct agent API (`/api/v1/agents/{agent_type}/execute`, `/chain`, `/mixture` and convenience routes), when `MCP_TOOL_PATH_ENABLED` is `true` and the resolved `ExecutionAuthorityBinding` names exactly one permission-scoped worker matching the API agent type, `AgentExecutionService` constructs the worker with an `MCPIntegration` (`enable_fallback=False`, in-memory audit store, no evidence recorder, no budget ledger) constrained by `SelfIssueLimits` to that worker assignment's `tool_allowlist` (excluding persisting tools such as `source.fetch`), `allowed_outbound_hosts`, and `authority.deadline`; `ToolBoundary` caps each call's execution timeout at the remaining grant lifetime, and direct search runs through the boundary inside those limits, reports `source_evidence: {"enabled": false}`, and is not budgeted. `TalkHierSessionService`, `MASRRoutingService` and `SupervisorCoordinationService` construct `MASRSupervisorBridge(component_registry=...)` with neither a session factory nor an audit store and never call `execute_execution_plan`, so the supervisor and TalkHier paths stay without search. `AgentFactory.resolve_agent` also builds an `MCPIntegration` when an agent config contains `mcp.enabled`, using an in-memory store; no code under `src/` sets that key.
 
@@ -209,7 +208,7 @@ Trust labels (`TrustClassification`) are ordered `trusted_control`, `application
 
 ## Research tools
 
-The four tool classes in `src/mcp/tools/` are `AcademicSearchTool`, `CitationTool`, `StatisticsTool` and `KnowledgeGraphTool`. `src/agents/integrations/mcp_tool_specs.py` binds them to their boundary `ToolSpec` definitions (`mcp.academic_search`, `mcp.format_citations`, `citation.resolve_doi`, `mcp.analyze_statistics`, `mcp.build_knowledge_graph`), enforcing closed input schemas, capability checks, deadlines, redaction, and audit logging.
+The three tool classes in `src/mcp/tools/` are `AcademicSearchTool`, `CitationTool` and `StatisticsTool`. `src/agents/integrations/mcp_tool_specs.py` binds them to their boundary `ToolSpec` definitions (`mcp.academic_search`, `mcp.format_citations`, `citation.resolve_doi`, `mcp.analyze_statistics`), enforcing closed input schemas, capability checks, deadlines, redaction, and audit logging.
 
 ## MCP server
 

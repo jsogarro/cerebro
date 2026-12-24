@@ -10,14 +10,22 @@ import math
 from collections.abc import Sequence
 from typing import Any
 
+import orjson
 from structlog import get_logger
 
 from src.agents.comparative_insight_synthesizer import ComparativeInsightSynthesizer
 from src.agents.comparative_matrix_builder import ComparisonMatrixBuilder
 from src.agents.comparative_similarity_analyzer import SimilarityAnalyzer
 from src.agents.comparative_theory_extractor import TheoryExtractor
+from src.agents.delegation_contract import (
+    DELEGATION_BRIEF_CONTEXT_KEY,
+    DelegationContract,
+)
 from src.agents.integrations.mcp_integration import MCPIntegration
-from src.agents.llm_worker_base import LLMWorkerAgentBase
+from src.agents.llm_worker_base import (
+    REVISION_FEEDBACK_CONTEXT_KEY,
+    LLMWorkerAgentBase,
+)
 from src.agents.models import AgentResult, AgentTask
 from src.agents.tools.mediation import ToolCallIdentity
 from src.core.acquisition.tabular import TabularDataset
@@ -115,11 +123,15 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
                     task, ValueError("Comparison criteria required")
                 )
 
-            cache_key = self._generate_cache_key(task)
-            cached_result = await self.get_cached_result(cache_key)
-            if cached_result:
-                self.log_info(f"Using cached result for task {task.id}")
-                return cached_result
+            call_identity = self._resolve_call_identity(task)
+
+            cache_key: str | None = None
+            if self._should_use_result_cache(task, identity=call_identity):
+                cache_key = self._generate_cache_key(task, identity=call_identity)
+                cached_result = await self.get_cached_result(cache_key)
+                if cached_result:
+                    self.log_info(f"Using cached result for task {task.id}")
+                    return cached_result
 
             # Step 1: Gather comparative research using MCP tools
             comparative_research = await self._search_comparative_studies(
@@ -131,12 +143,7 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
                 task.input_data, task
             )
 
-            # Step 3: Build knowledge graph for relationship analysis
-            relationship_graph = await self._build_comparison_knowledge_graph(
-                task.input_data, comparative_research, task
-            )
-
-            # Step 4: Generate analysis using Gemini with MCP-enhanced data
+            # Step 3: Generate analysis using Gemini with MCP-enhanced data
             analysis, rendered_prompt = await self._analyze_comparison_with_prompt(
                 task.input_data, comparative_research, statistical_analysis, task
             )
@@ -159,10 +166,10 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
                 )
             )
 
-            # Analyze trade-offs with relationship insights
+            # Analyze trade-offs
             trade_offs = analysis.get("trade_offs", [])
-            trade_off_analysis = self._analyze_trade_offs_with_relationships(
-                trade_offs, normalized_matrix, relationship_graph
+            trade_off_analysis = self.insight_synthesizer.analyze_trade_offs(
+                trade_offs, normalized_matrix
             )
 
             # Generate citations for comparative methodologies
@@ -181,7 +188,6 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
                 mcp_data_quality={
                     "research_quality": comparative_research.get("success", False),
                     "statistical_quality": statistical_analysis.get("success", False),
-                    "graph_quality": relationship_graph.get("success", False),
                 },
             )
 
@@ -196,29 +202,26 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
                 "trade_off_analysis": trade_off_analysis,
                 "statistical_analysis": statistical_analysis,
                 "comparative_research": comparative_research,
-                "relationship_insights": relationship_graph,
                 "methodology_citations": methodology_citations,
                 "data_sources": {
                     "research_papers": comparative_research.get("total_found", 0),
                     "statistical_tests": len(
                         statistical_analysis.get("tests_performed", [])
                     ),
-                    "relationship_entities": len(
-                        relationship_graph.get("entities", [])
-                    ),
                 },
-                # `success` is now the tool boundary's answer rather than a
-                # flag every fallback set to True, so "any of the three
-                # succeeded" finally means what it says. It stays an `any`
-                # because this output genuinely is MCP-enhanced when one of the
-                # three answered, and degraded only when none did.
+                # `success` is the tool boundary's answer rather than a flag
+                # every fallback set to True, so "either succeeded" means what
+                # it says: MCP-enhanced when search or statistics answered,
+                # degraded only when neither did.
                 "data_source": (
                     "mcp_enhanced"
                     if any(
                         [
-                            comparative_research.get("success"),
-                            statistical_analysis.get("success"),
-                            relationship_graph.get("success"),
+                            comparative_research.get("success")
+                            and not comparative_research.get("fallback"),
+                            statistical_analysis.get("success")
+                            and not statistical_analysis.get("fallback")
+                            and bool(statistical_analysis.get("tests_performed")),
                         ]
                     )
                     else "fallback"
@@ -264,10 +267,10 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
                 ),
             )
 
-            # Cache the result
-            await self.cache_result(
-                cache_key, result, ttl=LONG_TERM_CACHE_TTL
-            )  # 24 hours
+            if cache_key is not None:
+                await self.cache_result(
+                    cache_key, result, ttl=LONG_TERM_CACHE_TTL
+                )  # 24 hours
 
             return result
 
@@ -683,70 +686,64 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
             "data_quality": "high" if comparison_data else "limited",
         }
 
-    async def _build_comparison_knowledge_graph(
-        self,
-        input_data: dict[str, Any],
-        research_data: dict[str, Any],
-        task: AgentTask | None = None,
-    ) -> dict[str, Any]:
-        """
-        Build knowledge graph for comparison relationships using MCP tools.
-
-        Args:
-            input_data: Task input data
-            research_data: Research results from academic search
-
-        Returns:
-            Knowledge graph data
-        """
-        if not self.mcp_integration:
-            return {"success": False, "error": "MCP integration not available"}
-
-        # Combine items and criteria for entity extraction
-        items = input_data.get("items", [])
-        criteria = input_data.get("criteria", [])
-
-        text_for_analysis = f"Comparison between {', '.join(items)} using criteria: {', '.join(criteria)}."
-
-        sources = research_data.get("sources", [])
-        for source in sources[:3]:  # Use top 3 sources
-            abstract = source.get("abstract", "")
-            if abstract:
-                text_for_analysis += f" {abstract[:200]}"  # First 200 chars
-
-        result = await self.mcp_integration.build_knowledge_graph(
-            text=text_for_analysis, identity=ToolCallIdentity.from_agent_task(task)
+    def _resolve_call_identity(self, task: AgentTask) -> ToolCallIdentity:
+        """Resolve task identity once against any bound integration scope."""
+        bound = (
+            self.mcp_integration.identity
+            if isinstance(self.mcp_integration, MCPIntegration)
+            else None
         )
+        return ToolCallIdentity.from_agent_task(task, bound=bound)
 
-        if result.get("success"):
-            entities = result.get("entities", [])
-            self.log_info(
-                f"Built comparison knowledge graph with {len(entities)} entities"
-            )
-            return dict(result)
+    def _should_use_result_cache(
+        self, task: AgentTask, *, identity: ToolCallIdentity | None = None
+    ) -> bool:
+        """Disable whole-result caching for mediated or durable scopes."""
+        if not self.cache_client:
+            return False
+        if isinstance(self.mcp_integration, MCPIntegration):
+            return False
+        resolved = (
+            identity if identity is not None else self._resolve_call_identity(task)
+        )
+        return not resolved.durable
 
-        error = result.get("error")
-        self.log_error(f"Comparison knowledge graph building failed: {error}")
-        return {"success": False, "error": str(error)}
-
-    def _generate_cache_key(self, task: AgentTask) -> str:
-        """
-        Generate a cache key for the task.
-
-        Args:
-            task: The task to generate key for
-
-        Returns:
-            Cache key string
-        """
-        key_parts = [
-            self.get_agent_type(),
-            str(sorted(task.input_data.get("items", []))),
-            str(sorted(task.input_data.get("criteria", []))),
-            str(task.input_data.get("generate_visual", False)),
-        ]
-        key_string = "|".join(key_parts)
-        return hashlib.md5(key_string.encode()).hexdigest()
+    def _generate_cache_key(
+        self, task: AgentTask, *, identity: ToolCallIdentity | None = None
+    ) -> str:
+        """Generate a versioned, tenant- and input-isolated cache key."""
+        resolved = (
+            identity if identity is not None else self._resolve_call_identity(task)
+        )
+        context = task.context or {}
+        raw_feedback = context.get(REVISION_FEEDBACK_CONTEXT_KEY)
+        revision_feedback = (
+            raw_feedback
+            if isinstance(raw_feedback, str) and raw_feedback.strip()
+            else None
+        )
+        raw_brief = context.get(DELEGATION_BRIEF_CONTEXT_KEY)
+        delegation_brief = (
+            raw_brief.render()
+            if isinstance(raw_brief, DelegationContract) and not raw_brief.validate()
+            else None
+        )
+        payload = {
+            "v": 2,
+            "agent_type": self.get_agent_type(),
+            "agent_task_id": task.id,
+            "input_data": task.input_data,
+            "revision_feedback": revision_feedback,
+            "delegation_brief": delegation_brief,
+            "organization_id": resolved.organization_id,
+            "run_id": resolved.run_id,
+            "task_id": resolved.task_id,
+            "attempt_id": resolved.attempt_id,
+            "worker_scope": resolved.worker_scope,
+        }
+        return hashlib.sha256(
+            orjson.dumps(payload, option=orjson.OPT_SORT_KEYS, default=str)
+        ).hexdigest()
 
     def _generate_mock_analysis(self, task: AgentTask) -> dict[str, Any]:
         """
@@ -935,27 +932,6 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
             scores, statistical_data
         )
 
-    def _analyze_trade_offs_with_relationships(
-        self,
-        trade_offs: list[str],
-        matrix: dict[str, dict[str, float]],
-        relationship_graph: dict[str, Any],
-    ) -> dict[str, Any]:
-        """
-        Analyze trade-offs enhanced with relationship insights.
-
-        Args:
-            trade_offs: List of identified trade-offs
-            matrix: Comparison matrix
-            relationship_graph: Knowledge graph data
-
-        Returns:
-            Enhanced trade-off analysis
-        """
-        return self.insight_synthesizer.analyze_trade_offs_with_relationships(
-            trade_offs, matrix, relationship_graph
-        )
-
     async def _cite_comparison_methodologies(
         self,
         research_data: dict[str, Any],
@@ -1077,7 +1053,6 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
             "tools_available": [
                 "academic_search",
                 "statistics",
-                "knowledge_graph",
                 "citation",
             ],
             "fallback_enabled": getattr(self.mcp_integration, "enable_fallback", False),

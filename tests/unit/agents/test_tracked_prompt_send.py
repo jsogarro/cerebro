@@ -40,7 +40,6 @@ from src.agents.integrations.mcp_integration import MCPIntegration
 from src.agents.integrations.mcp_tool_specs import (
     MCP_TOOL_OUTBOUND_HOSTS,
     TOOL_ACADEMIC_SEARCH,
-    TOOL_BUILD_KNOWLEDGE_GRAPH,
     TOOL_FORMAT_CITATIONS,
     TOOL_SOURCE_FETCH,
 )
@@ -236,12 +235,6 @@ def _stub_mcp_client(
         "databases_searched": ["arxiv"],
         "search_strategy": "test",
     }
-    client.build_knowledge_graph.return_value = {
-        "success": True,
-        "graph": {"nodes": 1, "edges": 0},
-        "entities": [{"id": "e1", "text": "Forecasting", "type": "concept"}],
-        "relationships": [],
-    }
     client.format_citations.return_value = {
         "success": True,
         "citations": ["Lovelace, A. (2025). Comparative Methodology."],
@@ -414,9 +407,9 @@ class TestDigestCoversExactSentText:
         assert brief.objective in sent_text
         assert secret not in sent_text
 
-        kg_calls = [c for c in recorded if c.tool_name == "mcp.build_knowledge_graph"]
-        assert len(kg_calls) == 1
-        carried = kg_calls[0].prompt
+        cit_calls = [c for c in recorded if c.tool_name == "mcp.format_citations"]
+        assert len(cit_calls) == 1
+        carried = cit_calls[0].prompt
         assert carried is not None
         assert (
             carried.binding.prompt_id
@@ -643,18 +636,14 @@ class TestWhichCallsCarryPromptBinding:
         assert set(by_tool) == {
             "mcp.academic_search",
             "source.fetch",
-            "mcp.build_knowledge_graph",
             "mcp.format_citations",
         }
         assert by_tool["mcp.academic_search"].prompt is None
         assert by_tool["source.fetch"].prompt is None
-        kg_prompt = by_tool["mcp.build_knowledge_graph"].prompt
         cit_prompt = by_tool["mcp.format_citations"].prompt
-        assert kg_prompt is not None
         assert cit_prompt is not None
-        assert kg_prompt == cit_prompt
         assert (
-            kg_prompt.binding.rendered_sha256
+            cit_prompt.binding.rendered_sha256
             == hashlib.sha256(sent[0].encode("utf-8")).hexdigest()
         )
 
@@ -705,10 +694,9 @@ class TestWhichCallsCarryPromptBinding:
             in {
                 "mcp.academic_search",
                 "mcp.analyze_statistics",
-                "mcp.build_knowledge_graph",
             }
         ]
-        assert len(pre_model) >= 3
+        assert len(pre_model) >= 2
         assert all(c.prompt is None for c in pre_model)
 
         cit_calls = [c for c in recorded if c.tool_name == "mcp.format_citations"]
@@ -999,7 +987,6 @@ class TestPinsRequiredOnRun:
                         permission_scopes=("research:read",),
                         tool_allowlist=(
                             TOOL_ACADEMIC_SEARCH,
-                            TOOL_BUILD_KNOWLEDGE_GRAPH,
                             TOOL_FORMAT_CITATIONS,
                         ),
                         allowed_outbound_hosts=outbound_hosts,
@@ -1078,7 +1065,6 @@ class TestPinsRequiredOnRun:
                         permission_scopes=("research:read",),
                         tool_allowlist=(
                             TOOL_ACADEMIC_SEARCH,
-                            TOOL_BUILD_KNOWLEDGE_GRAPH,
                             TOOL_FORMAT_CITATIONS,
                         ),
                         allowed_outbound_hosts=outbound_hosts,
@@ -1299,7 +1285,6 @@ class TestPlanPathCompletesWithAdmittedPins:
                     tool_allowlist=(
                         TOOL_ACADEMIC_SEARCH,
                         TOOL_SOURCE_FETCH,
-                        TOOL_BUILD_KNOWLEDGE_GRAPH,
                         TOOL_FORMAT_CITATIONS,
                     ),
                     allowed_outbound_hosts=outbound_hosts,
@@ -1498,7 +1483,6 @@ async def _assert_plan_path_invocations(
     expected_tools = {
         TOOL_ACADEMIC_SEARCH,
         TOOL_SOURCE_FETCH,
-        TOOL_BUILD_KNOWLEDGE_GRAPH,
         TOOL_FORMAT_CITATIONS,
     }
     by_tool = {call.tool_name: call for call in recorded_boundary_calls}
@@ -1508,7 +1492,7 @@ async def _assert_plan_path_invocations(
     )
     assert by_tool[TOOL_ACADEMIC_SEARCH].prompt is None
     assert by_tool[TOOL_SOURCE_FETCH].prompt is None
-    for tool in (TOOL_BUILD_KNOWLEDGE_GRAPH, TOOL_FORMAT_CITATIONS):
+    for tool in (TOOL_FORMAT_CITATIONS,):
         carried = by_tool[tool].prompt
         assert carried is not None
         assert carried.binding.prompt_id == lit_pin.component_id
@@ -1535,7 +1519,7 @@ async def _assert_plan_path_invocations(
     assert persisted[TOOL_ACADEMIC_SEARCH].prompt_id is None
     assert persisted[TOOL_SOURCE_FETCH].producer_kind == ProducerKind.SYSTEM.value
     assert persisted[TOOL_SOURCE_FETCH].prompt_id is None
-    for tool in (TOOL_BUILD_KNOWLEDGE_GRAPH, TOOL_FORMAT_CITATIONS):
+    for tool in (TOOL_FORMAT_CITATIONS,):
         row = persisted[tool]
         assert row.producer_kind == ProducerKind.MODEL_TURN.value
         assert row.prompt_id == lit_pin.component_id

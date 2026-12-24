@@ -53,7 +53,6 @@ from src.agents.integrations.mcp_tool_specs import (
     DEFAULT_MCP_TIMEOUT_SECONDS,
     TOOL_ACADEMIC_SEARCH,
     TOOL_ANALYZE_STATISTICS,
-    TOOL_BUILD_KNOWLEDGE_GRAPH,
     TOOL_DATETIME_INFO,
     TOOL_FORMAT_CITATIONS,
     TOOL_RESOLVE_DOI,
@@ -141,9 +140,9 @@ MCP_MAX_INPUT_TRUST = TrustClassification.EXTERNAL_UNTRUSTED
 
 `derived_untrusted` is model-rewritten text. Letting it reach these tools means
 a model can put content it generated -- from a poisoned source it just read --
-into an outbound query, or into a graph and a statistics summary that feed the
-next prompt. That is the indirect-injection-to-exfiltration path this wave's
-threat model names. Declared statically here, never read off the call: packet
+into an outbound query, or into a statistics summary that feeds the next
+prompt. That is the indirect-injection-to-exfiltration path this wave's threat
+model names. Declared statically here, never read off the call: packet
 4A demonstrated that a ceiling taken from the invocation allows all five trust
 levels and cannot fail.
 """
@@ -528,47 +527,6 @@ class MCPIntegration:
             },
         )
 
-    async def build_knowledge_graph(
-        self,
-        text: str | None = None,
-        entities: list[Any] | None = None,
-        relationships: list[Any] | None = None,
-        *,
-        identity: ToolCallIdentity | None = None,
-        input_trust: TrustClassification = DEFAULT_MCP_INPUT_TRUST,
-        prompt: RenderedPrompt | None = None,
-    ) -> dict[str, Any]:
-        """Build a knowledge graph through the boundary."""
-
-        outcome, call_identity = await self._invoke(
-            TOOL_BUILD_KNOWLEDGE_GRAPH,
-            {"text": text, "entities": entities, "relationships": relationships},
-            identity=identity,
-            input_trust=input_trust,
-            prompt=prompt,
-        )
-        if outcome is None:
-            return self._capped(
-                call_identity,
-                empty={"graph": {}, "entities": [], "relationships": []},
-            )
-        if outcome.succeeded:
-            return self._succeeded(outcome, call_identity)
-        if outcome.status is ToolOutcomeStatus.IN_PROGRESS:
-            return self._in_progress(
-                outcome,
-                call_identity,
-                empty={"graph": {}, "entities": [], "relationships": []},
-            )
-        return self._degraded(
-            outcome,
-            call_identity,
-            fallback=lambda: self._fallback_knowledge_graph(
-                text, entities, relationships
-            ),
-            empty={"graph": {}, "entities": [], "relationships": []},
-        )
-
     async def fetch_source(
         self,
         source_uri: str,
@@ -714,13 +672,12 @@ class MCPIntegration:
             if isinstance(connected, ResearchToolSet):
                 health: dict[str, Any] = {
                     "status": "healthy",
-                    "tools_available": 4,
+                    "tools_available": 3,
                 }
                 available_tools = [
                     TOOL_ACADEMIC_SEARCH,
                     TOOL_FORMAT_CITATIONS,
                     TOOL_ANALYZE_STATISTICS,
-                    TOOL_BUILD_KNOWLEDGE_GRAPH,
                 ]
             else:
                 health = await connected.health_check()
@@ -744,7 +701,6 @@ class MCPIntegration:
                 TOOL_FORMAT_CITATIONS,
                 TOOL_RESOLVE_DOI,
                 TOOL_ANALYZE_STATISTICS,
-                TOOL_BUILD_KNOWLEDGE_GRAPH,
                 TOOL_SOURCE_FETCH,
                 TOOL_DATETIME_INFO,
                 TOOL_UNIT_CONVERSION,
@@ -1120,34 +1076,6 @@ class MCPIntegration:
             "analysis": result,
             "operation": operation,
             "data_points": len(data) if data else 0,
-        }
-
-    def _fallback_knowledge_graph(
-        self,
-        text: str | None,
-        entities: list[Any] | None,
-        relationships: list[Any] | None,
-    ) -> dict[str, Any]:
-        """Stand-in graph for a degraded build call."""
-        logger.info(
-            "mcp_knowledge_graph_fallback_used",
-            entity_count=len(entities) if entities else 0,
-            relationship_count=len(relationships) if relationships else 0,
-        )
-
-        extracted_entities = []
-        if text:
-            words = text.split()
-            for i, word in enumerate(words):
-                if word[0].isupper() and len(word) > 2:
-                    extracted_entities.append(
-                        {"id": str(i), "text": word, "type": "entity", "position": i},
-                    )
-
-        return {
-            "graph": {"nodes": len(extracted_entities), "edges": 0},
-            "entities": extracted_entities,
-            "relationships": relationships or [],
         }
 
 

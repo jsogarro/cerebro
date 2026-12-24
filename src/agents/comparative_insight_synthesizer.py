@@ -83,45 +83,6 @@ class ComparativeInsightSynthesizer:
             return "moderate"
         return "low"
 
-    def analyze_trade_offs_with_relationships(
-        self,
-        trade_offs: list[str],
-        matrix: dict[str, dict[str, float]],
-        relationship_graph: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Analyze trade-offs enhanced with relationship insights."""
-        analysis = self.analyze_trade_offs(trade_offs, matrix)
-
-        if relationship_graph.get("success"):
-            entities = relationship_graph.get("entities", [])
-            relationships = relationship_graph.get("relationships", [])
-
-            analysis["relationship_insights"] = {
-                "entities_identified": len(entities),
-                "relationships_found": len(relationships),
-                "relationship_types": sorted(
-                    {
-                        relationship.get("type", "unknown")
-                        for relationship in relationships
-                    }
-                ),
-            }
-
-            entity_texts = [entity.get("text", "").lower() for entity in entities]
-            trade_off_coverage = 0
-            for trade_off in trade_offs:
-                trade_off_lower = trade_off.lower()
-                for entity_text in entity_texts:
-                    if entity_text in trade_off_lower:
-                        trade_off_coverage += 1
-                        break
-
-            analysis["entity_coverage"] = (
-                trade_off_coverage / len(trade_offs) if trade_offs else 0
-            )
-
-        return analysis
-
     async def cite_comparison_methodologies(
         self,
         research_data: dict[str, Any],
