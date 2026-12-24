@@ -542,6 +542,55 @@ async def test_every_check_on_the_child_reply_is_load_bearing(
     assert caught.value.code == "malformed_pdf"
 
 
+@pytest.mark.parametrize(
+    ("text", "pages"),
+    [
+        ("abc", [[1, 1, 3]]),
+        ("abc", [[1, 0, 2]]),
+        ("abc", [[1, 1, 2]]),
+        ("ab\ncd", [[1, 0, 1], [2, 3, 5]]),
+        ("axb", [[1, 0, 1], [2, 2, 3]]),
+        ("ab", [[1, 0, 1], [2, 1, 2]]),
+    ],
+    ids=[
+        "leading-gap",
+        "trailing-gap",
+        "leading-and-trailing-gap",
+        "interior-gap",
+        "non-newline-separator",
+        "missing-separator",
+    ],
+)
+def test_page_spans_with_gaps_or_wrong_separator_are_malformed(
+    text: str, pages: list[list[int]]
+) -> None:
+    raw = _reply(
+        text=text,
+        pages=pages,
+        text_sha256=snapshot_digest(text.encode("utf-8")),
+    )
+    with pytest.raises(DocumentIngestionError) as caught:
+        di._parse_reply(raw)
+    assert caught.value.code == "malformed_pdf"
+
+
+def test_contiguous_multi_page_spans_with_newline_separators_are_accepted() -> None:
+    text = "a\n\nb"
+    raw = _reply(
+        text=text,
+        pages=[[1, 0, 1], [2, 2, 2], [3, 3, 4]],
+        text_sha256=snapshot_digest(text.encode("utf-8")),
+    )
+    extracted, removed = di._parse_reply(raw)
+    assert extracted.text == text
+    assert [(s.page, s.start, s.end) for s in extracted.pages] == [
+        (1, 0, 1),
+        (2, 2, 2),
+        (3, 3, 4),
+    ]
+    assert removed == 0
+
+
 async def test_a_known_child_error_code_passes_through(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
