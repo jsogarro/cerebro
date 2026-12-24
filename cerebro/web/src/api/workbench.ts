@@ -318,6 +318,7 @@ export interface Workflow {
   maturity: WorkflowMaturity;
   rawMaturity: string | null;
   supportedModes: readonly ExecutionMode[];
+  maxCostUsd: string | null;
   limitations: readonly string[];
   typicalMetrics: OperationalMetrics;
 }
@@ -624,4 +625,53 @@ export function parseExecutionMode(value: unknown): { mode: ExecutionMode; raw: 
     return { mode: normalized, raw: null };
   }
   return { mode: 'unknown', raw: value };
+}
+
+interface ParsedDecimal {
+  coeff: bigint;
+  scale: number;
+}
+
+const NON_NEGATIVE_DECIMAL_RE = /^\+?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
+const MAX_DECIMAL_EXPONENT = 100;
+
+function parseDecimalParts(raw: string): ParsedDecimal | null {
+  const match = NON_NEGATIVE_DECIMAL_RE.exec(raw.trim());
+  if (match === null) return null;
+  const intPart = match[1] ?? '0';
+  const fracPart = match[2] ?? match[3] ?? '';
+  const expStr = match[4];
+  const exp = expStr === undefined ? 0 : Number.parseInt(expStr, 10);
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > MAX_DECIMAL_EXPONENT) return null;
+  const digits = (intPart + fracPart).replace(/^0+(?=\d)/, '');
+  let coeff = BigInt(digits);
+  let scale = fracPart.length - exp;
+  if (scale < 0) {
+    coeff *= 10n ** BigInt(-scale);
+    scale = 0;
+  }
+  return { coeff, scale };
+}
+
+export function parseNonNegativeDecimal(value: unknown): string | null {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < 0) return null;
+    const text = String(value);
+    return parseDecimalParts(text) === null ? null : text;
+  }
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return parseDecimalParts(trimmed) === null ? null : trimmed;
+}
+
+export function compareDecimalStrings(left: string, right: string): -1 | 0 | 1 | null {
+  const parsedLeft = parseDecimalParts(left);
+  const parsedRight = parseDecimalParts(right);
+  if (parsedLeft === null || parsedRight === null) return null;
+  const maxScale = Math.max(parsedLeft.scale, parsedRight.scale);
+  const scaledLeft = parsedLeft.coeff * 10n ** BigInt(maxScale - parsedLeft.scale);
+  const scaledRight = parsedRight.coeff * 10n ** BigInt(maxScale - parsedRight.scale);
+  if (scaledLeft < scaledRight) return -1;
+  if (scaledLeft > scaledRight) return 1;
+  return 0;
 }

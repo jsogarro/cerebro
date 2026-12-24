@@ -199,17 +199,39 @@ def _code(secret: str, steps_ahead: int = 0) -> str:
     return pyotp.TOTP(secret).at(time.time() + 30 * steps_ahead)
 
 
-async def _enrol(client: _Client) -> tuple[str, str, list[str]]:
-    """Enrol and activate; return (secret, access token, recovery codes)."""
+def _wrong_code(secret: str) -> str:
+    """Return a six-digit code outside ``secret``'s valid TOTP window."""
+    now = time.time()
+    totp = pyotp.TOTP(secret)
+    # Exclude +/-2 steps so a 30s tick mid-test cannot pull the code into +/-1 drift.
+    valid = {totp.at(now + 30 * offset) for offset in range(-2, 3)}
+    return next(
+        code
+        for code in ("123456", "000000", "111111", "222222", "333333", "444444")
+        if code not in valid
+    )
+
+
+async def _enrol_with_activation_code(
+    client: _Client,
+) -> tuple[str, str, list[str], str]:
+    """Enrol and activate; also return the exact code that activated MFA."""
     token = (await client.login()).json()["tokens"]["access_token"]
     enrolled = await client.post("/auth/mfa/enroll", ENROLL, token)
     assert enrolled.status_code == 200, enrolled.text
     secret = enrolled.json()["secret"]
-    activated = await client.post("/auth/mfa/verify", {"code": _code(secret)}, token)
+    activation_code = _code(secret)
+    activated = await client.post("/auth/mfa/verify", {"code": activation_code}, token)
     assert activated.status_code == 200, activated.text
     codes = activated.json()["recovery_codes"]
     # Activation ends every session, this one included; sign in again.
     fresh = (await client.login(codes.pop())).json()["tokens"]["access_token"]
+    return secret, fresh, codes, activation_code
+
+
+async def _enrol(client: _Client) -> tuple[str, str, list[str]]:
+    """Enrol and activate; return (secret, access token, recovery codes)."""
+    secret, fresh, codes, _ = await _enrol_with_activation_code(client)
     return secret, fresh, codes
 
 
@@ -273,9 +295,11 @@ async def test_verify_activates_and_recovery_codes_are_hashed_at_rest(
 
 async def test_verify_with_a_wrong_code_does_not_activate(client: _Client) -> None:
     token = (await client.login()).json()["tokens"]["access_token"]
-    await client.post("/auth/mfa/enroll", ENROLL, token)
+    secret = (await client.post("/auth/mfa/enroll", ENROLL, token)).json()["secret"]
 
-    response = await client.post("/auth/mfa/verify", {"code": "000000"}, token)
+    response = await client.post(
+        "/auth/mfa/verify", {"code": _wrong_code(secret)}, token
+    )
 
     assert response.status_code == 401
     assert (await client.login()).status_code == 200  # still not enrolled
@@ -288,9 +312,9 @@ async def test_enrolled_login_without_a_code_is_401(client: _Client) -> None:
 
 
 async def test_enrolled_login_with_a_wrong_code_is_401(client: _Client) -> None:
-    await _enrol(client)
+    secret, _, _ = await _enrol(client)
 
-    assert (await client.login("123456")).status_code == 401
+    assert (await client.login(_wrong_code(secret))).status_code == 401
 
 
 async def test_enrolled_login_with_a_valid_code_passes(client: _Client) -> None:
@@ -321,9 +345,11 @@ async def test_a_replayed_code_is_rejected(client: _Client) -> None:
 async def test_the_activation_code_cannot_be_replayed_at_login(
     client: _Client,
 ) -> None:
-    secret, _, _ = await _enrol(client)
+    # Replay the code that activated MFA: recomputing it could cross a 30 s
+    # step and yield a fresh, valid code.
+    _, _, _, activation_code = await _enrol_with_activation_code(client)
 
-    assert (await client.login(_code(secret))).status_code == 401
+    assert (await client.login(activation_code)).status_code == 401
 
 
 async def test_a_recovery_code_works_exactly_once(client: _Client) -> None:
@@ -361,7 +387,9 @@ async def test_mfa_session_survives_refresh_and_old_sessions_do_not(
 async def test_disable_requires_a_valid_code(client: _Client) -> None:
     secret, token, _ = await _enrol(client)
 
-    refused = await client.post("/auth/mfa/disable", {"code": "000000"}, token)
+    refused = await client.post(
+        "/auth/mfa/disable", {"code": _wrong_code(secret)}, token
+    )
     assert refused.status_code == 401
     assert (await client.login()).status_code == 401  # still enrolled
 
@@ -375,11 +403,12 @@ async def test_disable_requires_a_valid_code(client: _Client) -> None:
 async def test_failed_codes_are_throttled_and_audited(
     client: _Client, audit: _AuditSpy, user_id: uuid.UUID
 ) -> None:
-    await _enrol(client)
+    secret, _, _ = await _enrol(client)
     audit.events.clear()
+    wrong = _wrong_code(secret)
 
     statuses = [
-        (await client.login("111111")).status_code for _ in range(MAX_FAILURES + 1)
+        (await client.login(wrong)).status_code for _ in range(MAX_FAILURES + 1)
     ]
 
     assert statuses[-1] == 429
@@ -389,10 +418,11 @@ async def test_failed_codes_are_throttled_and_audited(
 
 async def test_failed_activation_codes_are_throttled(client: _Client) -> None:
     token = (await client.login()).json()["tokens"]["access_token"]
-    await client.post("/auth/mfa/enroll", ENROLL, token)
+    secret = (await client.post("/auth/mfa/enroll", ENROLL, token)).json()["secret"]
+    wrong = _wrong_code(secret)
 
     statuses = [
-        (await client.post("/auth/mfa/verify", {"code": "000000"}, token)).status_code
+        (await client.post("/auth/mfa/verify", {"code": wrong}, token)).status_code
         for _ in range(MAX_FAILURES + 1)
     ]
 

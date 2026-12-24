@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -21,7 +23,8 @@ def test_listing_serves_the_golden_run_workflow_and_catalog_hash():
     assert len(body["catalog_hash"]) == 64
     (workflow,) = body["workflows"]
     assert workflow["workflow_id"] == DEFAULT_RESEARCH_WORKFLOW_ID
-    assert workflow["supports_dry_run"] is True
+    assert workflow["supports_dry_run"] is False
+    assert Decimal(str(workflow["max_cost_usd"])) == Decimal("1.00")
 
 
 def test_listing_requires_an_authenticated_caller():
@@ -63,7 +66,8 @@ def test_get_single_workflow_returns_enabled_entry():
     body = response.json()
     assert body["workflow_id"] == DEFAULT_RESEARCH_WORKFLOW_ID
     assert body["workflow_version"] == "1"
-    assert body["supports_dry_run"] is True
+    assert body["supports_dry_run"] is False
+    assert Decimal(str(body["max_cost_usd"])) == Decimal("1.00")
 
 
 def test_get_single_workflow_returns_404_for_unknown_or_disabled(monkeypatch):
