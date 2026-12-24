@@ -21,6 +21,8 @@ these fixes were applied.
 
 from __future__ import annotations
 
+import csv
+import io
 from datetime import UTC, datetime
 
 import pytest
@@ -99,6 +101,33 @@ class TestBibtexExportIsDeleted:
 
         assert exports["text"] == "1. Doe, A. (2024). Title."
         assert "Doe, A." in exports["json"]
+
+    @pytest.mark.asyncio
+    async def test_text_and_csv_exports_use_real_newlines_and_valid_csv_rows(
+        self, agent: CitationAgent
+    ) -> None:
+        citation_result = {
+            "formatted_citations": [
+                {"citation": 'Doe, A. (2024). "Quoted" Title, Vol. 1.'},
+                {"citation": "Roe, B. (2025). Second Title."},
+            ]
+        }
+
+        exports = await agent._export_citations(citation_result, ["text", "csv"])
+
+        assert "\\n" not in exports["text"]
+        assert exports["text"].splitlines() == [
+            '1. Doe, A. (2024). "Quoted" Title, Vol. 1.',
+            "2. Roe, B. (2025). Second Title.",
+        ]
+
+        assert "\\n" not in exports["csv"]
+        rows = list(csv.reader(io.StringIO(exports["csv"])))
+        assert rows == [
+            ["Citation"],
+            ['Doe, A. (2024). "Quoted" Title, Vol. 1.'],
+            ["Roe, B. (2025). Second Title."],
+        ]
 
 
 class TestConfidenceIsCountsBased:
