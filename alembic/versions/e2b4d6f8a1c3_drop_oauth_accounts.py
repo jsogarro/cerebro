@@ -1,7 +1,7 @@
 """Drop unused oauth_accounts table and oauth_provider enum.
 
 Revision ID: e2b4d6f8a1c3
-Revises: b2c3d4e5f6a7
+Revises: c7e4f1a2b9d0
 Create Date: 2026-12-03
 
 No route or service reads or writes ``oauth_accounts``. In online mode,
@@ -22,7 +22,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision: str = "e2b4d6f8a1c3"
-down_revision: str | Sequence[str] | None = "b2c3d4e5f6a7"
+down_revision: str | Sequence[str] | None = "c7e4f1a2b9d0"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

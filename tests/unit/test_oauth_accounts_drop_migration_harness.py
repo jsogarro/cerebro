@@ -2322,3 +2322,11 @@ def test_persistence_doc_documents_oauth_drop_row_count_guard() -> None:
     assert "RuntimeError" in migrations_section
     assert "SELECT count(*) FROM oauth_accounts" in migrations_section
     assert "--sql" in migrations_section
+
+
+def test_persistence_doc_migration_inventory_chains_oauth_drop_after_parent() -> None:
+    doc = PERSISTENCE_DOC.read_text(encoding="utf-8")
+    migrations_section = _extract_markdown_section(doc, "Migrations")
+    assert "has a single head, `e2b4d6f8a1c3`:" in migrations_section
+    revisions = _extract_first_column_backtick_tables(migrations_section)
+    assert revisions[-2:] == ["c7e4f1a2b9d0", "e2b4d6f8a1c3"]
