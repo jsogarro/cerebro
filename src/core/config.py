@@ -8,10 +8,10 @@ foundation model providers, and hierarchical agent management.
 
 from ipaddress import ip_network
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from src.core.environment import load_environment
 
@@ -32,6 +32,20 @@ class Settings(BaseSettings):
 
     # API Configuration
     SECRET_KEY: str = "MUST_SET_IN_ENV"  # Must be set via environment variable
+    # Dedicated HMAC key for durable tool-boundary replay tags/keys and Crossref
+    # DOI/title verification digests. Unset defaults to exact SECRET_KEY bytes;
+    # pin to current SECRET_KEY before rotating SECRET_KEY.
+    TOOL_BOUNDARY_REPLAY_HMAC_KEY: str | None = None
+    # Optional prior replay/verification HMAC keys (JSON array of >=32-char
+    # strings, newest-to-oldest so the last entry is the oldest retained key).
+    # While non-empty, new reservations and verification digests write with the
+    # oldest retained key so mixed deployments converge atomically while lookups
+    # verify all generations. Before retiring a key, stop new admissions, drain
+    # active attempts, stop every worker still listing the outgoing key, then
+    # start workers without it (no rolling overlap).
+    TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS: Annotated[list[str], NoDecode] = Field(
+        default_factory=list
+    )
 
     # CORS
     CORS_ORIGINS: list[str] = ["http://localhost:3000", "http://localhost:8000"]
@@ -75,6 +89,7 @@ class Settings(BaseSettings):
     # Verbatim source snapshots; must be a persistent volume in deployment,
     # since evidence rows cite files here by digest.
     SOURCE_SNAPSHOT_DIR: str = "data/source_snapshots"
+    SOURCE_FETCH_MAX_PER_RUN: int = Field(default=3, ge=0)
 
     # Monitoring
     ENABLE_METRICS: bool = True
@@ -372,6 +387,58 @@ class Settings(BaseSettings):
             )
 
         return v
+
+    @field_validator("TOOL_BOUNDARY_REPLAY_HMAC_KEY")
+    @classmethod
+    def validate_tool_boundary_replay_hmac_key(cls, v: str | None) -> str | None:
+        """Preserve exact replay HMAC key bytes and require at least 32 characters when set."""
+        if v is None or v == "":
+            return None
+        if len(v) < 32:
+            raise ValueError(
+                "TOOL_BOUNDARY_REPLAY_HMAC_KEY must be at least 32 characters. "
+                f"Current length: {len(v)}"
+            )
+        return v
+
+    @field_validator("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", mode="before")
+    @classmethod
+    def validate_tool_boundary_replay_hmac_previous_keys(cls, v: Any) -> list[str]:
+        """Parse and validate prior replay HMAC keys without stripping key bytes."""
+        import json
+
+        if v is None or v == "":
+            return []
+        if isinstance(v, str):
+            try:
+                parsed = json.loads(v)
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS must be a JSON array of strings"
+                ) from error
+            if not isinstance(parsed, list):
+                raise TypeError(
+                    "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS must be a JSON array of strings"
+                )
+            v = parsed
+        if not isinstance(v, list):
+            raise TypeError(
+                "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS must be a list of strings"
+            )
+        validated: list[str] = []
+        for entry in v:
+            if not isinstance(entry, str):
+                raise TypeError(
+                    "Each entry in TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS "
+                    "must be a string"
+                )
+            if len(entry) < 32:
+                raise ValueError(
+                    "Each entry in TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS "
+                    "must be at least 32 characters"
+                )
+            validated.append(entry)
+        return validated
 
     @field_validator("DATABASE_URL")
     @classmethod

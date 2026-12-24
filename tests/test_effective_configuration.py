@@ -520,3 +520,74 @@ def test_model_router_health_check_interval_controls_outage_window(
     )
     assert router_short._is_observed_unhealthy("stub") is False
     assert router_short.health_check_interval == 5
+
+
+def test_tool_boundary_replay_hmac_previous_keys_empty_env_does_not_raise_settings_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS= in the process env must normalize to [] without SettingsError."""
+
+    key_with_trailing_space = "r" * 31 + " "
+
+    with monkeypatch.context() as mp:
+        mp.setenv("SECRET_KEY", "s" * 32)
+        mp.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", "")
+        mp.setenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", "")
+        loaded = Settings(_env_file=None)
+        assert loaded.TOOL_BOUNDARY_REPLAY_HMAC_KEY is None
+        assert loaded.TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS == []
+
+    with monkeypatch.context() as mp:
+        mp.setenv("SECRET_KEY", "s" * 32)
+        mp.setenv("TOOL_BOUNDARY_REPLAY_HMAC_KEY", key_with_trailing_space)
+        mp.setenv(
+            "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS",
+            json.dumps([key_with_trailing_space]),
+        )
+        loaded_populated = Settings(_env_file=None)
+        assert key_with_trailing_space == loaded_populated.TOOL_BOUNDARY_REPLAY_HMAC_KEY
+        assert [
+            key_with_trailing_space
+        ] == loaded_populated.TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS
+
+    for bad_value in ("not-json", "   ", '{"k": "v"}', json.dumps(["short"])):
+        with monkeypatch.context() as mp:
+            mp.setenv("SECRET_KEY", "s" * 32)
+            mp.setenv("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", bad_value)
+            with pytest.raises((ValidationError, TypeError)):
+                Settings(_env_file=None)
+
+
+def test_replay_hmac_retirement_docs_require_full_cutover_without_rolling_overlap() -> (
+    None
+):
+    """Retirement guidance must forbid rolling overlap with any worker still listing the outgoing key."""
+
+    doc = CONFIG_DOC.read_text(encoding="utf-8")
+    row_match = re.search(
+        r"^\|\s*`TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS`\s*\|.*$", doc, re.M
+    )
+    assert row_match is not None
+    row = row_match.group(0).lower()
+
+    assert "verify zero `a`-only workers remain" not in row
+    for required_phrase in (
+        "stop new admissions",
+        "drain",
+        "stop every worker still listing the outgoing key",
+        "start workers without",
+        "no rolling overlap",
+    ):
+        assert required_phrase in row, f"Missing {required_phrase!r} in config doc row"
+
+    env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8").lower()
+    for required_phrase in (
+        "stop new admissions",
+        "drain",
+        "stop every worker still listing the outgoing key",
+        "start workers without",
+        "no rolling overlap",
+    ):
+        assert required_phrase in env_example, (
+            f"Missing {required_phrase!r} in .env.example"
+        )

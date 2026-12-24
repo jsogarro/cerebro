@@ -11,6 +11,7 @@
 # Secrets and environment files
 .env
 .env.*
+gha-creds-*.json
 
 # Coverage reports
 .coverage

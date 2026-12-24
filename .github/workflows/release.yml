@@ -20,6 +20,8 @@ jobs:
   validate-version:
     name: Validate Version
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       is_prerelease: ${{ steps.version.outputs.is_prerelease }}
@@ -32,27 +34,32 @@ jobs:
       
       - name: Determine version
         id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            VERSION="${{ github.event.inputs.version }}"
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            VERSION="$INPUT_VERSION"
           else
-            VERSION="${{ github.ref_name }}"
+            VERSION="$REF_NAME"
           fi
           
           # Validate version format
           if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+)?$ ]]; then
-            echo "Invalid version format: $VERSION"
+            printf 'Invalid version format: %s\n' "$VERSION" >&2
             exit 1
           fi
           
           # Check if prerelease
           if [[ "$VERSION" =~ -[a-zA-Z0-9]+$ ]]; then
-            echo "is_prerelease=true" >> $GITHUB_OUTPUT
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
           else
-            echo "is_prerelease=false" >> $GITHUB_OUTPUT
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
           
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
   generate-changelog:
     name: Generate Changelog
@@ -78,7 +85,7 @@ jobs:
             CHANGELOG="Initial release of Research Platform"
           else
             # Generate changelog from commits
-            CHANGELOG=$(git log ${PREV_TAG}..HEAD --pretty=format:"- %s (%h)" --no-merges)
+            CHANGELOG=$(git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --no-merges)
           fi
           
           # Group changes by type
@@ -102,9 +109,11 @@ jobs:
           } > changelog.md
           
           # Save to output
-          echo "changelog<<EOF" >> $GITHUB_OUTPUT
-          cat changelog.md >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          {
+            echo "changelog<<EOF"
+            cat changelog.md
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
       
       - name: Upload changelog
         uses: actions/upload-artifact@v7
@@ -136,6 +145,7 @@ jobs:
           version: '0.13.7'
       
       - name: Build wheel and sdist
+        if: runner.os == 'Linux'
         run: |
           uv pip install --system build
           python -m build
@@ -179,50 +189,146 @@ jobs:
           path: artifacts/
       
       - name: Create release
+        env:
+          RELEASE_VERSION: ${{ needs.validate-version.outputs.version }}
+          IS_PRERELEASE: ${{ needs.validate-version.outputs.is_prerelease }}
         uses: actions/github-script@v9
         with:
           script: |
             const fs = require('fs');
             const path = require('path');
-            
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const tag = process.env.RELEASE_VERSION;
+            const isPrerelease = process.env.IS_PRERELEASE === 'true';
+
             // Read changelog
             const changelogPath = path.join('artifacts', 'changelog', 'changelog.md');
             const changelog = fs.readFileSync(changelogPath, 'utf8');
-            
-            // Create release
-            const release = await github.rest.repos.createRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              tag_name: '${{ needs.validate-version.outputs.version }}',
-              name: 'Release ${{ needs.validate-version.outputs.version }}',
-              body: changelog,
-              draft: false,
-              prerelease: ${{ needs.validate-version.outputs.is_prerelease }},
-              generate_release_notes: true
-            });
-            
-            console.log(`Created release: ${release.data.html_url}`);
-            
-            // Upload release assets
-            const artifactDirs = fs.readdirSync('artifacts').filter(d => d.startsWith('release-artifacts-'));
-            
-            for (const dir of artifactDirs) {
-              const dirPath = path.join('artifacts', dir);
-              const files = fs.readdirSync(dirPath);
-              
-              for (const file of files) {
-                const filePath = path.join(dirPath, file);
-                const data = fs.readFileSync(filePath);
-                
-                console.log(`Uploading ${file}...`);
-                
-                await github.rest.repos.uploadReleaseAsset({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  release_id: release.data.id,
-                  name: file,
-                  data: data
+
+            const ensureRelease = async () => {
+              try {
+                const existing = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+                const updated = await github.rest.repos.updateRelease({
+                  owner,
+                  repo,
+                  release_id: existing.data.id,
+                  name: `Release ${tag}`,
+                  body: changelog,
+                  draft: false,
+                  prerelease: isPrerelease,
                 });
+                console.log(`Updated existing release: ${updated.data.html_url}`);
+                return updated.data;
+              } catch (err) {
+                if (err.status !== 404) {
+                  throw err;
+                }
+              }
+
+              try {
+                const created = await github.rest.repos.createRelease({
+                  owner,
+                  repo,
+                  tag_name: tag,
+                  name: `Release ${tag}`,
+                  body: changelog,
+                  draft: false,
+                  prerelease: isPrerelease,
+                  generate_release_notes: true,
+                });
+                console.log(`Created release: ${created.data.html_url}`);
+                return created.data;
+              } catch (err) {
+                const alreadyExists =
+                  err.status === 422 &&
+                  Array.isArray(err.response?.data?.errors) &&
+                  err.response.data.errors.some((e) => e.code === 'already_exists');
+                if (!alreadyExists) {
+                  throw err;
+                }
+                const existing = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+                const updated = await github.rest.repos.updateRelease({
+                  owner,
+                  repo,
+                  release_id: existing.data.id,
+                  name: `Release ${tag}`,
+                  body: changelog,
+                  draft: false,
+                  prerelease: isPrerelease,
+                });
+                console.log(`Updated concurrently created release: ${updated.data.html_url}`);
+                return updated.data;
+              }
+            };
+
+            const collectFiles = (dirPath) => {
+              const collected = [];
+              for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+                const fullPath = path.join(dirPath, entry.name);
+                if (entry.isDirectory()) {
+                  collected.push(...collectFiles(fullPath));
+                } else if (entry.isFile()) {
+                  collected.push(fullPath);
+                }
+              }
+              return collected;
+            };
+
+            const release = await ensureRelease();
+            const existingAssets = (
+              await github.rest.repos.listReleaseAssets({
+                owner,
+                repo,
+                release_id: release.id,
+                per_page: 100,
+              })
+            ).data;
+            const assetsByName = new Map(existingAssets.map((a) => [a.name, a.id]));
+
+            // Collect release assets across OS artifact trees and reject duplicate basenames
+            const artifactDirs = fs
+              .readdirSync('artifacts')
+              .filter((d) => d.startsWith('release-artifacts-'))
+              .sort();
+
+            const assetsToUpload = [];
+            const seenAssetNames = new Map();
+            for (const dir of artifactDirs) {
+              for (const filePath of collectFiles(path.join('artifacts', dir)).sort()) {
+                const assetName = path.basename(filePath);
+                if (seenAssetNames.has(assetName)) {
+                  throw new Error(
+                    `Duplicate release asset basename ${assetName}: ${seenAssetNames.get(assetName)} and ${filePath}`
+                  );
+                }
+                seenAssetNames.set(assetName, filePath);
+                assetsToUpload.push({ assetName, filePath });
+              }
+            }
+
+            // Upload release assets (recursing into dist/ and replacing stale duplicates)
+            for (const { assetName, filePath } of assetsToUpload) {
+              if (assetsByName.has(assetName)) {
+                await github.rest.repos.deleteReleaseAsset({
+                  owner,
+                  repo,
+                  asset_id: assetsByName.get(assetName),
+                });
+                assetsByName.delete(assetName);
+              }
+              const data = fs.readFileSync(filePath);
+              console.log(`Uploading ${assetName}...`);
+              const uploaded = await github.rest.repos.uploadReleaseAsset({
+                owner,
+                repo,
+                release_id: release.id,
+                name: assetName,
+                data,
+              });
+              if (uploaded?.data?.id !== undefined) {
+                assetsByName.set(assetName, uploaded.data.id);
               }
             }
 

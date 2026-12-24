@@ -29,7 +29,7 @@ from __future__ import annotations
 import threading
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -43,6 +43,13 @@ from src.core.contracts import ExecutionBudget
 logger = get_logger()
 
 BUDGET_LEDGER_CONTEXT_KEY = "budget_ledger"
+
+# Tool name -> budget class; class -> setting name on Settings.
+# Decided by tool name here so no caller can move a tool to another counter.
+TOOL_BUDGET_CLASSES: Mapping[str, str] = {"source.fetch": "source_fetch"}
+TOOL_CLASS_LIMIT_SETTINGS: Mapping[str, str] = {
+    "source_fetch": "SOURCE_FETCH_MAX_PER_RUN",
+}
 
 # The smallest generation cap any worker call requests; a plan whose token
 # ceiling cannot hold one call per worker cannot complete.
@@ -306,6 +313,7 @@ class BudgetLedger:
         initial_daily_spend: DailySpendSnapshot | None = None,
         organization_id: str | None = None,
         alert_tracker: DailyBudgetAlertTracker | None = None,
+        tool_class_limits: Mapping[str, int] | None = None,
     ) -> None:
         self._max_cost = budget.max_cost_usd
         self._max_tokens = budget.max_total_tokens
@@ -325,6 +333,21 @@ class BudgetLedger:
         self._open: set[str] = set()
         self._max_call_cost = Decimal(0)
         self._cost_unverified = False
+        if tool_class_limits is None:
+            from src.core.config import settings
+
+            self._tool_class_limits: dict[str, int] = {
+                class_name: int(getattr(settings, setting_name))
+                for class_name, setting_name in TOOL_CLASS_LIMIT_SETTINGS.items()
+            }
+        else:
+            self._tool_class_limits = {
+                class_name: int(limit)
+                for class_name, limit in tool_class_limits.items()
+            }
+        self.tool_class_counts: dict[str, int] = dict.fromkeys(
+            self._tool_class_limits, 0
+        )
 
     @property
     def unknown_cost_usd(self) -> Decimal:
@@ -367,6 +390,7 @@ class BudgetLedger:
             "cost_usd": str(self.cost_used),
             "tool_invocations": self.tool_invocations,
             "unknown_usage_calls": self.unknown_usage_calls,
+            "tool_classes": dict(self.tool_class_counts),
         }
 
     @property
@@ -494,6 +518,22 @@ class BudgetLedger:
                 requested=1,
             )
         self.tool_invocations += 1
+
+    def try_charge_tool_class(self, name: str) -> bool:
+        """Count one call in tool class ``name``, returning False at its limit.
+
+        Raises ``BudgetExceededError`` if the ledger is already exceeded on
+        another dimension, and ``KeyError`` if ``name`` has no limit configured.
+        """
+        self.ensure_not_exceeded()
+        if name not in self._tool_class_limits:
+            raise KeyError(name)
+        limit = self._tool_class_limits[name]
+        used = self.tool_class_counts[name]
+        if used >= limit:
+            return False
+        self.tool_class_counts[name] = used + 1
+        return True
 
     def _exceeded(
         self,
