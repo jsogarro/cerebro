@@ -21,10 +21,12 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from src.agents.analytics_agents import DataAnalysisAgent
@@ -40,6 +42,7 @@ from src.agents.integrations.mcp_tool_specs import (
     TOOL_ACADEMIC_SEARCH,
     TOOL_BUILD_KNOWLEDGE_GRAPH,
     TOOL_FORMAT_CITATIONS,
+    TOOL_SOURCE_FETCH,
 )
 from src.agents.literature_review_agent import LiteratureReviewAgent
 from src.agents.llm_worker_base import (
@@ -90,6 +93,7 @@ from src.models.db.artifact import AgentArtifact
 from src.models.db.base import Base
 from src.models.db.capability import AgentCapabilityGrant
 from src.models.db.claim_support import AgentClaimSupport
+from src.models.db.evidence import AgentEvidence
 from src.models.db.experiment import (
     Experiment,
     ExperimentAssignment,
@@ -1235,9 +1239,9 @@ class TestUnchangedCallersPassNoPrompt:
 class TestPlanPathCompletesWithAdmittedPins:
     @pytest.mark.asyncio
     async def test_plan_path_run_succeeds_and_records_prompt_bindings(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'plan_path.db'}")
         tables = [
             AgentRun.__table__,
             AgentRunTask.__table__,
@@ -1248,6 +1252,7 @@ class TestPlanPathCompletesWithAdmittedPins:
             AgentRunEventOutbox.__table__,
             AgentToolInvocation.__table__,
             AgentArtifact.__table__,
+            AgentEvidence.__table__,
             AgentClaimSupport.__table__,
             Experiment.__table__,
             ExperimentVariant.__table__,
@@ -1267,6 +1272,7 @@ class TestPlanPathCompletesWithAdmittedPins:
         outbound_hosts = tuple(
             sorted(
                 set(MCP_TOOL_OUTBOUND_HOSTS[TOOL_ACADEMIC_SEARCH])
+                | set(MCP_TOOL_OUTBOUND_HOSTS[TOOL_SOURCE_FETCH])
                 | set(MCP_TOOL_OUTBOUND_HOSTS[TOOL_FORMAT_CITATIONS])
             )
         )
@@ -1290,6 +1296,7 @@ class TestPlanPathCompletesWithAdmittedPins:
                     permission_scopes=("research:read",),
                     tool_allowlist=(
                         TOOL_ACADEMIC_SEARCH,
+                        TOOL_SOURCE_FETCH,
                         TOOL_BUILD_KNOWLEDGE_GRAPH,
                         TOOL_FORMAT_CITATIONS,
                     ),
@@ -1333,20 +1340,41 @@ class TestPlanPathCompletesWithAdmittedPins:
             ),
         )
 
-        audit_store = InMemoryToolAuditStore()
-        stub_client = _stub_mcp_client()
         monkeypatch.setattr(
-            bridge_module,
-            "MCPIntegration",
-            lambda **kwargs: MCPIntegration(
-                mcp_client=stub_client,
-                **{
-                    **kwargs,
-                    "audit_store": audit_store,
-                    "evidence_recorder": None,
-                },
-            ),
+            bridge_module.settings,
+            "SOURCE_SNAPSHOT_DIR",
+            str(tmp_path / "snaps"),
         )
+        monkeypatch.setattr(
+            settings,
+            "TOOL_BOUNDARY_REPLAY_HMAC_KEY",
+            "test-replay-hmac-key-for-plan-path-0001",
+        )
+        recorded_boundary_calls: list[_RecordedCall] = []
+        stub_client = _stub_mcp_client()
+
+        def _make_plan_mcp(**kwargs: Any) -> MCPIntegration:
+            integration = MCPIntegration(
+                mcp_client=stub_client,
+                source_fetcher=_stub_source_fetcher,
+                **kwargs,
+            )
+            original_invoke = integration.boundary.invoke
+
+            async def _spy_invoke(*args: Any, **call_kwargs: Any) -> ToolOutcome:
+                recorded_boundary_calls.append(
+                    _RecordedCall(
+                        tool_name=str(call_kwargs["tool_name"]),
+                        prompt=call_kwargs.get("prompt"),
+                        pinned_versions=call_kwargs.get("pinned_versions"),
+                    )
+                )
+                return await original_invoke(*args, **call_kwargs)
+
+            object.__setattr__(integration.boundary, "invoke", _spy_invoke)
+            return integration
+
+        monkeypatch.setattr(bridge_module, "MCPIntegration", _make_plan_mcp)
         monkeypatch.setattr(
             ModelRouter,
             "route_and_generate",
@@ -1443,18 +1471,57 @@ class TestPlanPathCompletesWithAdmittedPins:
             lit_pin = agent_prompts.get_agent_prompt_pin("literature_review")
             assert lit_pin is not None
 
-            succeeded = {
-                inv.tool_name: inv
-                for inv in audit_store.invocations
-                if inv.status.value == "succeeded"
+            by_tool = {call.tool_name: call for call in recorded_boundary_calls}
+            assert set(by_tool) == {
+                TOOL_ACADEMIC_SEARCH,
+                TOOL_SOURCE_FETCH,
+                TOOL_BUILD_KNOWLEDGE_GRAPH,
+                TOOL_FORMAT_CITATIONS,
             }
-            assert succeeded["mcp.academic_search"].prompt_binding is None
-            for tool in ("mcp.build_knowledge_graph", "mcp.format_citations"):
-                binding_record = succeeded[tool].prompt_binding
-                assert binding_record is not None
-                assert binding_record.prompt_id == lit_pin.component_id
-                assert binding_record.template_sha256 == lit_pin.content_sha256
-                assert binding_record.rendered_sha256 == expected_rendered_sha
+            for call in recorded_boundary_calls:
+                assert call.pinned_versions == status.pinned_versions
+            assert by_tool[TOOL_ACADEMIC_SEARCH].prompt is None
+            assert by_tool[TOOL_SOURCE_FETCH].prompt is None
+            for tool in (TOOL_BUILD_KNOWLEDGE_GRAPH, TOOL_FORMAT_CITATIONS):
+                carried = by_tool[tool].prompt
+                assert carried is not None
+                assert carried.binding.prompt_id == lit_pin.component_id
+                assert carried.binding.template_sha256 == lit_pin.content_sha256
+                assert carried.binding.rendered_sha256 == expected_rendered_sha
+
+            async with session_factory() as session:
+                persisted_rows = (
+                    (
+                        await session.execute(
+                            select(AgentToolInvocation).where(
+                                AgentToolInvocation.run_id == run_id
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            persisted = {
+                row.tool_name: row
+                for row in persisted_rows
+                if row.status == "succeeded"
+            }
+            assert set(persisted) == {
+                TOOL_ACADEMIC_SEARCH,
+                TOOL_SOURCE_FETCH,
+                TOOL_BUILD_KNOWLEDGE_GRAPH,
+                TOOL_FORMAT_CITATIONS,
+            }
+            for tool in (TOOL_ACADEMIC_SEARCH, TOOL_SOURCE_FETCH):
+                assert persisted[tool].producer_kind == ProducerKind.SYSTEM.value
+                assert persisted[tool].prompt_id is None
+            for tool in (TOOL_BUILD_KNOWLEDGE_GRAPH, TOOL_FORMAT_CITATIONS):
+                row = persisted[tool]
+                assert row.producer_kind == ProducerKind.MODEL_TURN.value
+                assert row.prompt_id == lit_pin.component_id
+                assert row.prompt_version == lit_pin.version
+                assert row.template_sha256 == lit_pin.content_sha256
+                assert row.rendered_sha256 == expected_rendered_sha
         finally:
             await service.close()
             await engine.dispose()
