@@ -453,6 +453,58 @@ async def test_inflight_attach_waits_and_is_cleared_before_retention_purge(
     )
 
     sweep_done = asyncio.Event()
+    clear_started = asyncio.Event()
+    clear_finished = asyncio.Event()
+    purge_entered = asyncio.Event()
+    pre_delete_locator: str | None = None
+    pre_delete_rows_repr: str | None = None
+    attached_evidence_id: str | None = None
+
+    real_clear_step = di._clear_expired_upload_annotations
+    real_purge_expired = UploadedDocumentRepository.purge_expired
+
+    async def _observing_clear(
+        app_session_factory: Any,
+        expired_rows: list[tuple[uuid.UUID, uuid.UUID]],
+    ) -> set[uuid.UUID]:
+        clear_started.set()
+        cleared_ids = await real_clear_step(app_session_factory, expired_rows)
+        clear_finished.set()
+        return cleared_ids
+
+    async def _observing_purge(
+        self: UploadedDocumentRepository,
+        now: datetime,
+        *,
+        document_ids: Any = None,
+        on_fenced: Any = None,
+    ) -> Any:
+        purge_entered.set()
+
+        async def _check_before_delete() -> None:
+            nonlocal pre_delete_locator, pre_delete_rows_repr
+            if on_fenced is not None:
+                await on_fenced()
+            async with tenant_session(app_factory, ORG_A) as check_session:
+                assert attached_evidence_id is not None
+                ev_before = await EvidenceRepository(check_session).get_evidence(
+                    attached_evidence_id, organization_id=ORG_A
+                )
+                rows_before = (
+                    await check_session.execute(text("SELECT * FROM agent_evidence"))
+                ).all()
+            pre_delete_locator = ev_before.locator if ev_before is not None else None
+            pre_delete_rows_repr = repr(rows_before)
+
+        return await real_purge_expired(
+            self,
+            now,
+            document_ids=document_ids,
+            on_fenced=_check_before_delete,
+        )
+
+    monkeypatch.setattr(di, "_clear_expired_upload_annotations", _observing_clear)
+    monkeypatch.setattr(UploadedDocumentRepository, "purge_expired", _observing_purge)
 
     async def _one_sweep() -> None:
         async def _stop(_interval: float) -> None:
@@ -483,6 +535,7 @@ async def test_inflight_attach_waits_and_is_cleared_before_retention_purge(
             locator=f"char:0-5|heading:{sentinel}",
         )
         assert attached.created is True
+        attached_evidence_id = attached.evidence_id
 
         # Wait until both Python clock and Postgres now() are past expires_at.
         while True:
@@ -495,13 +548,25 @@ async def test_inflight_attach_waits_and_is_cleared_before_retention_purge(
             await asyncio.sleep(0.05)
 
         sweep_task = asyncio.create_task(_one_sweep())
+        await asyncio.wait_for(clear_started.wait(), timeout=5.0)
         await asyncio.sleep(0.2)
-        # Step b's lock_documents FOR UPDATE is blocked by attach's FOR SHARE.
+        # Step b's lock_documents FOR UPDATE itself must be blocked by attach's
+        # FOR SHARE, so step b cannot finish and step c cannot start yet.
+        assert not clear_finished.is_set()
+        assert not purge_entered.is_set()
         assert not sweep_done.is_set()
 
         await attach_session.commit()
         await asyncio.wait_for(sweep_task, timeout=10.0)
+        assert clear_finished.is_set()
+        assert purge_entered.is_set()
         assert sweep_done.is_set()
+
+    # Evidence must already be canonical before the maintenance DELETE runs,
+    # independent of post-purge invalidation in step d.
+    assert pre_delete_locator == "char:0-5"
+    assert pre_delete_rows_repr is not None
+    assert sentinel not in pre_delete_rows_repr
 
     async with tenant_session(app_factory, ORG_A) as session:
         remaining = (
