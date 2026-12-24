@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from click.testing import CliRunner
-from sqlalchemy import event, select
+from sqlalchemy import delete, event, select
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import (
 
 from src.cli.main import cli
 from src.core.acquisition.search_evidence import SearchEvidenceRecorder
-from src.core.acquisition.search_result import source_ref
+from src.core.acquisition.search_result import RetrievedSource, source_ref
 from src.core.acquisition.snapshots import FilesystemSnapshotStore
 from src.core.acquisition.work_identity import (
     WorkIdentifierKey,
@@ -1252,3 +1252,143 @@ async def test_redacted_metadata_parity_and_redaction_marker_excluded(
     assert bf.no_identifiers == 2
     assert works_after == []
     assert idents_after == []
+
+
+async def test_preprint_to_journal_preserves_identifiers_through_recorder_and_backfill(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """Journal records carrying doi + arxiv_id/pmid keep those identifiers in
+    RetrievedSource.bibliography() so both SearchEvidenceRecorder and backfill
+    attach to an existing arXiv preprint work instead of creating a second work."""
+    ext_bib = RetrievedSource.from_record(
+        {
+            "source": "semantic_scholar",
+            "id": "s2-ext",
+            "title": "ExternalIds Paper",
+            "abstract": "Abstract text.",
+            "externalIds": {
+                "DOI": "10.1000/ext",
+                "ArXiv": "2401.00012v1",
+                "PubMed": "38000012",
+            },
+        }
+    ).bibliography()
+    assert ext_bib["doi"] == "10.1000/ext"
+    assert ext_bib["arxiv_id"] == "2401.00012v1"
+    assert ext_bib["pmid"] == "38000012"
+
+    await _seed_run_chain(
+        session_factory,
+        run_id="run-pre",
+        task_id="task-pre",
+        attempt_id="att-pre",
+        invocation_id="inv-pre",
+    )
+    await _seed_run_chain(
+        session_factory,
+        run_id="run-pub",
+        task_id="task-pub",
+        attempt_id="att-pub",
+        invocation_id="inv-pub",
+    )
+    recorder = SearchEvidenceRecorder(
+        session_factory=session_factory,
+        store=FilesystemSnapshotStore(root=tmp_path / "snap"),
+        clock=lambda: NOW,
+    )
+
+    pre_res = await recorder(
+        _search_invocation(
+            run_id="run-pre",
+            task_id="task-pre",
+            attempt_id="att-pre",
+            invocation_id="inv-pre",
+            sources=[
+                {
+                    "source": "arxiv",
+                    "id": "2401.00011v1",
+                    "title": "Preprint Title",
+                    "abstract": "Preprint abstract text.",
+                    "url": "https://arxiv.org/abs/2401.00011v1",
+                }
+            ],
+        ),
+        ORG_STR,
+    )
+    pub_res = await recorder(
+        _search_invocation(
+            run_id="run-pub",
+            task_id="task-pub",
+            attempt_id="att-pub",
+            invocation_id="inv-pub",
+            sources=[
+                {
+                    "source": "semantic_scholar",
+                    "id": "s2-journal-11",
+                    "title": "Published Journal Title",
+                    "abstract": "Published journal abstract text.",
+                    "url": "https://www.semanticscholar.org/paper/s2-journal-11",
+                    "doi": "10.1000/journal",
+                    "arxiv_id": "2401.00011v2",
+                    "pmid": "38000011",
+                }
+            ],
+        ),
+        ORG_STR,
+    )
+    assert len(pre_res["recorded"]) == 1
+    assert len(pub_res["recorded"]) == 1
+
+    async with session_factory() as session:
+        artifacts = list((await session.execute(select(AgentArtifact))).scalars().all())
+        works = list((await session.execute(select(Work))).scalars().all())
+        idents = list((await session.execute(select(WorkIdentifier))).scalars().all())
+        snaps = list((await session.execute(select(WorkSnapshot))).scalars().all())
+
+    journal_artifacts = [
+        a
+        for a in artifacts
+        if a.metadata_.get("bibliography", {}).get("provider_id") == "s2-journal-11"
+    ]
+    assert len(journal_artifacts) == 1
+    stored_bib = journal_artifacts[0].metadata_["bibliography"]
+    assert stored_bib["doi"] == "10.1000/journal"
+    assert stored_bib["arxiv_id"] == "2401.00011v2"
+    assert stored_bib["pmid"] == "38000011"
+
+    assert len(works) == 1
+    assert {(i.scheme, i.value) for i in idents} == {
+        ("doi", "10.1000/journal"),
+        ("arxiv", "2401.00011"),
+        ("pmid", "38000011"),
+    }
+    assert len(snaps) == 2
+    assert all(s.work_id == works[0].id for s in snaps)
+
+    # Clear works and replay via backfill_works: must still collapse into one work.
+    async with session_factory() as session:
+        await session.execute(delete(Work))
+        await session.commit()
+
+    async with session_factory() as session:
+        bf = await backfill_works(session, organization_id=ORG_ID)
+        await session.commit()
+        bf_works = list((await session.execute(select(Work))).scalars().all())
+        bf_idents = list(
+            (await session.execute(select(WorkIdentifier))).scalars().all()
+        )
+        bf_snaps = list((await session.execute(select(WorkSnapshot))).scalars().all())
+
+    assert bf.artifacts_scanned == 2
+    assert bf.works_created == 1
+    assert bf.works_matched == 1
+    assert bf.snapshots_linked == 2
+    assert len(bf_works) == 1
+    assert {(i.scheme, i.value) for i in bf_idents} == {
+        ("doi", "10.1000/journal"),
+        ("arxiv", "2401.00011"),
+        ("pmid", "38000011"),
+    }
+    assert len(bf_snaps) == 2
+    assert all(s.work_id == bf_works[0].id for s in bf_snaps)
