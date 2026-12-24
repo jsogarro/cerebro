@@ -378,7 +378,7 @@ class TestDirectExecutionService:
         )
         # This test isolates the lifecycle identity wiring from the existing
         # config-snapshot/event/checkpoint persistence paths.
-        service._persist_config_snapshot = AsyncMock()
+        service._persist_config_snapshot = AsyncMock(return_value=None)
         service._append_event = AsyncMock()
         try:
             execution_id = await service.start_research_execution(
@@ -501,7 +501,7 @@ class TestDirectExecutionService:
             session_factory=session_factory,
             capability_issuer=PlanCapabilityIssuer(),
         )
-        service._persist_config_snapshot = AsyncMock()
+        service._persist_config_snapshot = AsyncMock(return_value=None)
         service._append_event = AsyncMock()
         try:
             await service._admit_run(execution_status, binding, project)
