@@ -206,7 +206,7 @@ Targets whose recipes reference only files and services that exist:
 | `k8s-namespace`, `k8s-config`, `k8s-deploy`, `k8s-status`, `k8s-logs`, `k8s-clean` | `kubectl` against `k8s/namespace.yaml`, `k8s/configmap.yaml`, `k8s/` (kustomize) and namespace `research-platform`; `k8s-logs` follows `deployment/research-api` |
 | `logs-api`, `logs-all` | `./scripts/compose.sh logs -f` for `api` and all services |
 | `clean`, `clean-docker` | delete `__pycache__`, `*.pyc` and tool caches; `docker system prune -f`, `docker volume prune -f`, `docker network prune -f` |
-| `dev-workflow`, `ci-workflow`, `quick-test`, `quick-format` | `make format lint type-check test`; `make quality test`; `pytest tests/unit -x -v`; `black src tests && ruff check --fix src tests` |
+| `dev-workflow`, `ci-workflow`, `quick-test`, `quick-format` | `make format lint type-check test`; `ruff check --no-fix src tests`, `ruff format --check src tests`, `mypy src`, `make test`; `pytest tests/unit -x -v`; `black src tests && ruff check --fix src tests` |
 | `docker-login`, `docker-push-dev`, `docker-push-prod` | `docker login` with `DOCKER_REGISTRY_TOKEN` and `DOCKER_REGISTRY`; `docker compose build` and `push` for the dev and production files |
 | `version` | prints Python, Docker, `docker compose` and `kubectl` versions |
 | `backup-all` | `make db-backup` (to `backups/`), then a Redis RDB dump (`redis-cli --rdb` inside `redis`, copied out with `compose.sh cp` to `backups/<date>/redis_backup.rdb`); database and Redis only (use `scripts/backup_restore.py` for snapshots and report exports) |

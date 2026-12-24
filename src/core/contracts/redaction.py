@@ -288,9 +288,22 @@ def _find_raw_sensitive_spans(
             length,
         )
         pos = 0
+        run_start = -1
+        run_end = -1
         while (idx := text.find(secret, pos)) != -1:
-            spans.append((idx, idx + length))
+            match_end = idx + length
+            if run_end == -1:
+                run_start = idx
+                run_end = match_end
+            elif idx < run_end:
+                run_end = match_end
+            else:
+                spans.append((run_start, run_end))
+                run_start = idx
+                run_end = match_end
             pos = idx + step
+        if run_end != -1:
+            spans.append((run_start, run_end))
     for pattern in _CREDENTIAL_VALUE_PATTERNS:
         spans.extend((match.start(), match.end()) for match in pattern.finditer(text))
     spans.extend(_pem_private_key_spans(text))

@@ -3,6 +3,7 @@ Configuration management for Research Platform CLI.
 """
 
 import os
+import secrets
 from pathlib import Path
 from typing import Any
 
@@ -111,21 +112,36 @@ class CLIConfig(BaseModel):
         return cls(**config_dict)
 
     def save_to_file(self, path: Path | None = None) -> None:
-        """Save configuration to file."""
+        """Save configuration to file with owner-only (0600) permissions.
+
+        The 0600 permission guarantee applies on POSIX platforms (macOS/Linux).
+        """
         if path is None:
             path = Path.home() / ".research-cli.env"
 
-        with open(path, "w") as f:
-            f.write("# Research Platform CLI Configuration\n")
-            f.write(f"RESEARCH_API_URL={self.api_url}\n")
-            f.write(f"RESEARCH_API_TIMEOUT={self.api_timeout}\n")
-            f.write(f"RESEARCH_OUTPUT_FORMAT={self.output_format}\n")
-            f.write(f"RESEARCH_VERBOSE={str(self.verbose).lower()}\n")
-            f.write(f"RESEARCH_COLOR={str(self.color).lower()}\n")
-            f.write(f"RESEARCH_MAX_RETRIES={self.max_retries}\n")
+        target = Path(path)
+        if target.is_symlink():
+            raise ValueError(
+                f"Refusing to save configuration to symlink destination: {target}"
+            )
+        tmp_path = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
+        fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write("# Research Platform CLI Configuration\n")
+                f.write(f"RESEARCH_API_URL={self.api_url}\n")
+                f.write(f"RESEARCH_API_TIMEOUT={self.api_timeout}\n")
+                f.write(f"RESEARCH_OUTPUT_FORMAT={self.output_format}\n")
+                f.write(f"RESEARCH_VERBOSE={str(self.verbose).lower()}\n")
+                f.write(f"RESEARCH_COLOR={str(self.color).lower()}\n")
+                f.write(f"RESEARCH_MAX_RETRIES={self.max_retries}\n")
 
-            if self.auth_token:
-                f.write(f"RESEARCH_AUTH_TOKEN={self.auth_token}\n")
+                if self.auth_token:
+                    f.write(f"RESEARCH_AUTH_TOKEN={self.auth_token}\n")
+            tmp_path.replace(target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
 
 # Global configuration instance

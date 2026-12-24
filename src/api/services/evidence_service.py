@@ -33,7 +33,6 @@ from src.core.contracts.redaction import (
     MIN_REDACTABLE_SECRET_LENGTH,
     snapshot_digest,
 )
-from src.core.memory_encryption import DocumentEncryptionUnavailable
 from src.core.tools.secrets import MappingSecretProvider
 from src.models.db.artifact import AgentArtifact
 from src.models.db.evidence import AgentEvidence
@@ -521,7 +520,7 @@ async def read_run_evidence_excerpt(
                     evidence.locator,
                     frozenset(secrets.values()),
                 )
-        except (OSError, LookupError, ValueError, DocumentEncryptionUnavailable) as exc:
+        except (OSError, LookupError, ValueError) as exc:
             logger.warning(
                 "Evidence excerpt unavailable",
                 extra={"evidence_id": evidence_id, "error_type": type(exc).__name__},
