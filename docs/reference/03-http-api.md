@@ -444,7 +444,7 @@ Message contracts, cursors and delivery guarantees are in [durable runs and even
 | `DAILY_SPEND_CAP_EXCEEDED` | 429 | Run launch admission routes when organization daily spend (including unknown/open reservations) meets or exceeds `COST_DAILY_BUDGET_LIMIT` |
 | `IDEMPOTENCY_KEY_IN_PROGRESS` | 409 | `IdempotencyMiddleware` on `/api/v1/query` |
 | `VALIDATION_ERROR` | 422 | request validation on every route |
-| `DRY_RUN_UNAVAILABLE` | 422 | all six HTTP launch request bodies (`POST /api/v1/runs`, `POST /api/v1/query/research`, `POST /api/v1/query/analyze`, `POST /api/v1/query/synthesize`, `POST /api/v1/research/projects`, `POST /api/v1/research/projects/{project_id}/start`) when `dry_run=true` |
+| `DRY_RUN_UNAVAILABLE` | 422 | all six HTTP launch request bodies (`POST /api/v1/runs`, `POST /api/v1/query/research`, `POST /api/v1/query/analyze`, `POST /api/v1/query/synthesize`, `POST /api/v1/research/projects`, `POST /api/v1/research/projects/{project_id}/start`) when `dry_run=true`; preceded by `IdempotencyMiddleware` cached-response replay (which dispatches no new work) and by required route dependency resolution (such as an absent launch service returning `503`) |
 | `EXECUTION_AUTHORITY_REQUIRED` | 422 | `/api/v1/agents` execution routes; the authority error raised by `/api/v1/query` routes |
 | `EXECUTION_AUTHORITY_UNAVAILABLE` | 404 (query/launch routes), 422 (`/api/v1/agents`) | `/api/v1/query` and project launch routes (`404` via `launch_errors.py`) and `/api/v1/agents` execution routes (`422` via `agent_api.py`); also returned for an authority that belongs to another organization |
 | `AUTHORITY_REFERENCE_INCOMPLETE` | 422 | `/api/v1/agents` convenience routes given only one of `authority_id` and `authority_version` |
