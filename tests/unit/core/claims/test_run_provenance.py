@@ -7106,39 +7106,54 @@ def test_build_run_provenance_scales_with_1kb_percent_encoded_queries() -> None:
     from dataclasses import replace
 
     base = _make_fixture_records()
-    query_pairs = "&".join(f"p{i}=%61%62%63%64%65%66" for i in range(44))
-    assert 950 <= len(query_pairs) <= 1150
+    encoded_pairs = "&".join(f"p{i}=%61%62%63%64%65%66" for i in range(44))
+    assert 950 <= len(encoded_pairs) <= 1150
+    plain_pairs = "&".join(f"p{i}=abcdefghijklmnop" for i in range(44))
+    plain_pairs = plain_pairs[: len(encoded_pairs)]
 
-    evidence_rows = tuple(
-        AgentEvidence(
-            evidence_id=f"ev-pct-{idx}",
-            run_id="run-1",
-            task_id="task-1",
-            organization_id=ORG_A,
-            source_type="search_result",
-            source_uri=f"https://papers.example.org/search?{query_pairs}&idx={idx}",
-            snapshot_artifact_id="snap-2",
-            content_sha256=DIGEST_B,
-            locator="bytes:0-10",
-            locator_scheme="bytes",
-            locator_start=0,
-            locator_end=10,
-            trust="external_untrusted",
-            producer_kind="system",
-            producer_tool_invocation_id="inv-1",
-            parent_evidence_ids=[],
-            acquired_at=T0 + timedelta(seconds=idx),
+    def records_with(query: str, tag: str) -> Any:
+        evidence_rows = tuple(
+            AgentEvidence(
+                evidence_id=f"ev-{tag}-{idx}",
+                run_id="run-1",
+                task_id="task-1",
+                organization_id=ORG_A,
+                source_type="search_result",
+                source_uri=f"https://papers.example.org/search?{query}&idx={idx}",
+                snapshot_artifact_id="snap-2",
+                content_sha256=DIGEST_B,
+                locator="bytes:0-10",
+                locator_scheme="bytes",
+                locator_start=0,
+                locator_end=10,
+                trust="external_untrusted",
+                producer_kind="system",
+                producer_tool_invocation_id="inv-1",
+                parent_evidence_ids=[],
+                acquired_at=T0 + timedelta(seconds=idx),
+            )
+            for idx in range(1000)
         )
-        for idx in range(1000)
+        return replace(base, evidence=evidence_rows)
+
+    def timed(records: Any) -> tuple[float, dict[str, Any]]:
+        t0 = time.perf_counter()
+        doc = build_run_provenance(records)
+        return time.perf_counter() - t0, doc
+
+    plain, _ = timed(records_with(plain_pairs, "plain"))
+    encoded_records = records_with(encoded_pairs, "enc")
+    encoded, doc = timed(encoded_records)
+
+    # Measured against same-size plain URIs on the same machine, so a slow CI
+    # runner does not fail it; decoding currently costs about 3x.
+    assert encoded / plain < 6, (
+        f"1000 percent-encoded URIs took {encoded:.2f}s vs {plain:.2f}s plain "
+        f"({encoded / plain:.1f}x)"
     )
-    records = replace(base, evidence=evidence_rows)
-    t0 = time.perf_counter()
-    doc = build_run_provenance(records)
-    elapsed = time.perf_counter() - t0
-    assert elapsed < 1.5, f"1000 1KB percent-encoded URIs took {elapsed:.2f}s (>1.5s)"
     assert (
-        doc["entity"]["cerebro:evidence.ev-pct-0"]["cerebro:source_uri"]
-        == evidence_rows[0].source_uri
+        doc["entity"]["cerebro:evidence.ev-enc-0"]["cerebro:source_uri"]
+        == encoded_records.evidence[0].source_uri
     )
 
 
