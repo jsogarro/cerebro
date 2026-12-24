@@ -6,7 +6,7 @@ import asyncio
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final
 from weakref import WeakKeyDictionary
 
@@ -90,6 +90,13 @@ class RunProvenanceRecords:
     claim_supports: tuple[AgentClaimSupport, ...] = ()
 
 
+class _ShieldedReadSession(AsyncSession):
+    """AsyncSession whose execute() joins in-flight driver reads across cancellation."""
+
+    async def execute(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+        return await _await_uninterruptible(super().execute(*args, **kwargs))
+
+
 async def _execute_query(session: AsyncSession, stmt: Any) -> Any:
     return await session.execute(stmt)
 
@@ -116,13 +123,17 @@ async def _postgres_transaction_isolation(session: AsyncSession) -> str | None:
     session_bind = getattr(session, "bind", None)
     if not session.in_transaction() and isinstance(session_bind, AsyncConnection):
         raw = (
-            await session_bind.execute(text("SHOW transaction_isolation"))
+            await _await_uninterruptible(
+                session_bind.execute(text("SHOW transaction_isolation"))
+            )
         ).scalar_one_or_none()
     else:
-        with session.no_autoflush:
-            raw = (
-                await session.execute(text("SHOW transaction_isolation"))
-            ).scalar_one_or_none()
+
+        async def _show() -> Any:
+            with session.no_autoflush:
+                return await session.execute(text("SHOW transaction_isolation"))
+
+        raw = (await _await_uninterruptible(_show())).scalar_one_or_none()
     return str(raw).strip().lower() if raw is not None else None
 
 
@@ -414,29 +425,42 @@ class _ProvenanceLoadSpec:
     organization_id: uuid.UUID
     limit: int
     edge_limit: int
+    shield_reads: bool = False
 
 
 @asynccontextmanager
-async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[Any]:
+async def _sqlite_read_snapshot(
+    session: AsyncSession,
+) -> AsyncIterator[tuple[Any, bool]]:
     """Pin one SQLite read snapshot across the load scope."""
     bind = session.get_bind()
     if bind is None or bind.dialect.name != "sqlite":
-        yield None
+        yield None, False
         return
 
+    caller_owns_conn = isinstance(getattr(session, "bind", None), AsyncConnection)
     caller_owns_tx = session.in_transaction() or _bind_in_transaction(bind)
     preexisting_keys = frozenset() if caller_owns_tx else _identity_map_keys(session)
     driver_conn = None
     try:
-        conn = await session.connection()
-        raw = await conn.get_raw_connection()
+        conn = (
+            await _await_uninterruptible(session.connection())
+            if caller_owns_tx or caller_owns_conn
+            else await session.connection()
+        )
+        raw = (
+            await _await_uninterruptible(conn.get_raw_connection())
+            if caller_owns_tx or caller_owns_conn
+            else await conn.get_raw_connection()
+        )
         driver_conn = getattr(raw, "driver_connection", None)
         if not caller_owns_tx and getattr(driver_conn, "in_transaction", False):
             caller_owns_tx = True
+        shield_reads = caller_owns_tx or caller_owns_conn
         if driver_conn is None:
             try:
                 await _begin_sqlite_deferred_snapshot(conn, driver_conn)
-                yield conn
+                yield conn, shield_reads
             finally:
                 await _cleanup_loader_snapshot(
                     session,
@@ -449,7 +473,7 @@ async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[Any]:
         async with _lock_for_sqlite_target(driver_conn):
             try:
                 await _begin_sqlite_deferred_snapshot(conn, driver_conn)
-                yield conn
+                yield conn, shield_reads
             finally:
                 await _cleanup_loader_snapshot(
                     session,
@@ -1088,7 +1112,8 @@ async def _load_records_on_connection(
 ) -> RunProvenanceRecords | None:
     # Hydrate through an ephemeral session bound to the active snapshot
     # connection so cached caller ORM objects are neither reused nor clobbered.
-    read_session = AsyncSession(
+    session_cls = _ShieldedReadSession if spec.shield_reads else AsyncSession
+    read_session = session_cls(
         bind=conn,
         expire_on_commit=False,
         autoflush=False,
@@ -1165,7 +1190,10 @@ async def _load_records_on_connection(
         return records
     finally:
         read_session.expunge_all()
-        await read_session.close()
+        if spec.shield_reads:
+            await _await_uninterruptible(read_session.close())
+        else:
+            await read_session.close()
 
 
 async def _load_postgres_in_caller_transaction(
@@ -1185,7 +1213,11 @@ async def _load_postgres_in_caller_transaction(
         if not session.in_transaction() and isinstance(session_bind, AsyncConnection)
         else None
     )
-    checked_conn = outer_conn if outer_conn is not None else await session.connection()
+    checked_conn = (
+        outer_conn
+        if outer_conn is not None
+        else await _await_uninterruptible(session.connection())
+    )
     if _postgres_connection_is_autocommit(
         checked_conn, session=session, require_active_dbapi_tx=True
     ):
@@ -1194,8 +1226,12 @@ async def _load_postgres_in_caller_transaction(
             "or SERIALIZABLE transaction (or a clean session with no active "
             "transaction); active connection is in AUTOCOMMIT mode"
         )
-    pg_conn = await session.connection() if outer_conn is not None else checked_conn
-    return await _load_records_on_connection(pg_conn, spec)
+    pg_conn = (
+        await _await_uninterruptible(session.connection())
+        if outer_conn is not None
+        else checked_conn
+    )
+    return await _load_records_on_connection(pg_conn, replace(spec, shield_reads=True))
 
 
 async def _load_postgres_in_loader_snapshot(
@@ -1217,7 +1253,10 @@ async def _load_postgres_in_loader_snapshot(
             pg_conn = await session.connection(
                 execution_options={"isolation_level": "REPEATABLE READ"}
             )
-        return await _load_records_on_connection(pg_conn, spec)
+        load_spec = (
+            replace(spec, shield_reads=True) if caller_conn is not None else spec
+        )
+        return await _load_records_on_connection(pg_conn, load_spec)
     finally:
         try:
             await _cleanup_loader_snapshot(
@@ -1257,8 +1296,9 @@ async def load_run_provenance_records_with_limit(
             return await _load_postgres_in_caller_transaction(session, spec)
         return await _load_postgres_in_loader_snapshot(session, spec)
 
-    async with _sqlite_read_snapshot(session) as snapshot_conn:
+    async with _sqlite_read_snapshot(session) as (snapshot_conn, shield_reads):
         conn = (
             snapshot_conn if snapshot_conn is not None else await session.connection()
         )
-        return await _load_records_on_connection(conn, spec)
+        load_spec = replace(spec, shield_reads=True) if shield_reads else spec
+        return await _load_records_on_connection(conn, load_spec)

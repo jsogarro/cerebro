@@ -1851,6 +1851,91 @@ async def test_provenance_cancellation_cleans_up_loader_tx_and_preserves_caller_
                     )
                 ).scalar_one_or_none()
                 assert kept == "prov-rls-cancel-keep"
+
+            # 3) Caller-owned REPEATABLE READ transaction cancelled INSIDE asyncpg
+            # driver execution joins the in-flight read without invalidating the
+            # connection, so follow-up queries and commit succeed cleanly.
+            from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_cursor
+
+            driver_entered = asyncio.Event()
+            driver_release = asyncio.Event()
+            driver_armed = [True]
+            orig_prepare_and_execute = AsyncAdapt_asyncpg_cursor._prepare_and_execute
+
+            async def _paused_prepare_and_execute(
+                self: object, operation: object, parameters: object
+            ) -> object:
+                if driver_armed[0] and "FROM agent_runs" in str(operation):
+                    driver_armed[0] = False
+                    driver_entered.set()
+                    await asyncio.wait_for(driver_release.wait(), timeout=5.0)
+                return await orig_prepare_and_execute(self, operation, parameters)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    AsyncAdapt_asyncpg_cursor,
+                    "_prepare_and_execute",
+                    _paused_prepare_and_execute,
+                )
+
+                async with factory() as rr_sess2:
+                    await rr_sess2.connection(
+                        execution_options={"isolation_level": "REPEATABLE READ"}
+                    )
+                    await set_postgres_tenant_context(rr_sess2, ORG_A)
+                    rr_sess2.add(
+                        AgentRun(
+                            run_id="prov-rls-cancel-driver-keep",
+                            tenant_id=ORG_A,
+                            organization_id=org_a_uuid,
+                            workflow_definition_id="wf.cancel",
+                            workflow_definition_version="1.0",
+                            routing_policy_id="rp.cancel",
+                            routing_policy_version="1.0",
+                            idempotency_key="prov-rls-cancel-driver-keep",
+                            requested_by="caller-driver",
+                            status="running",
+                            created_at=t0,
+                            updated_at=t0,
+                        )
+                    )
+                    await rr_sess2.flush()
+
+                    task_drv = asyncio.create_task(
+                        load_run_provenance_records(
+                            rr_sess2,
+                            run_id="prov-rls-cancel-target",
+                            organization_id=ORG_A,
+                        )
+                    )
+                    await asyncio.wait_for(driver_entered.wait(), timeout=5.0)
+                    task_drv.cancel()
+                    await asyncio.sleep(0.02)
+                    assert not task_drv.done()
+                    driver_release.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task_drv
+
+                    assert rr_sess2.in_transaction()
+                    seen_in_tx = (
+                        await rr_sess2.execute(
+                            select(AgentRun.run_id).where(
+                                AgentRun.run_id == "prov-rls-cancel-driver-keep"
+                            )
+                        )
+                    ).scalar_one()
+                    assert seen_in_tx == "prov-rls-cancel-driver-keep"
+                    await rr_sess2.commit()
+
+            async with tenant_session(factory, ORG_A) as verify_db2:
+                kept_drv = (
+                    await verify_db2.execute(
+                        select(AgentRun.run_id).where(
+                            AgentRun.run_id == "prov-rls-cancel-driver-keep"
+                        )
+                    )
+                ).scalar_one_or_none()
+                assert kept_drv == "prov-rls-cancel-driver-keep"
         finally:
             await app_engine.dispose()
     finally:

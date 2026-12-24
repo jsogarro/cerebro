@@ -5296,6 +5296,212 @@ async def test_run_provenance_sqlite_snapshot_cleans_up_on_sqlite_master_failure
     )
 
 
+async def test_run_provenance_caller_tx_survives_cancellation_inside_driver_read(
+    tmp_path, monkeypatch
+) -> None:
+    import asyncio
+    from datetime import UTC, datetime
+
+    import pytest
+    from sqlalchemy import select
+    from sqlalchemy.dialects.sqlite.aiosqlite import AsyncAdapt_aiosqlite_cursor
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.pool import AsyncAdaptedQueuePool
+
+    from src.core.claims import run_provenance
+    from src.models.db.run_lifecycle import AgentRun
+
+    url = f"sqlite+aiosqlite:///{tmp_path / 'caller_tx_driver_cancel.db'}"
+    engine, factory = await _create_provenance_sqlite_factory(
+        url, wal=True, poolclass=AsyncAdaptedQueuePool
+    )
+    t0 = datetime(2026, 11, 7, tzinfo=UTC)
+    orig_execute_async = AsyncAdapt_aiosqlite_cursor._execute_async
+
+    try:
+        async with factory() as seed:
+            seed.add(
+                AgentRun(
+                    run_id="prov-cancel-driver-target",
+                    tenant_id=ORG_A,
+                    organization_id=uuid.UUID(ORG_A),
+                    workflow_definition_id="wf.cancel",
+                    workflow_definition_version="1.0",
+                    routing_policy_id="rp.cancel",
+                    routing_policy_version="1.0",
+                    idempotency_key="prov-cancel-driver-target",
+                    requested_by="seed",
+                    status="succeeded",
+                    created_at=t0,
+                    updated_at=t0,
+                )
+            )
+            await seed.commit()
+
+        # Case 1: Caller-owned session transaction cancelled inside driver execution.
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        armed = [True]
+        sql_after_cancel: list[str] = []
+        cancelled_yet = [False]
+
+        async def _paused_execute_async(
+            self: Any, operation: Any, parameters: Any
+        ) -> Any:
+            op = str(operation)
+            if cancelled_yet[0]:
+                sql_after_cancel.append(op)
+            if armed[0] and "FROM agent_runs" in op:
+                armed[0] = False
+                entered.set()
+                await asyncio.wait_for(release.wait(), timeout=5.0)
+            return await orig_execute_async(self, operation, parameters)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                AsyncAdapt_aiosqlite_cursor, "_execute_async", _paused_execute_async
+            )
+
+            async with factory() as sess:
+                sess.add(
+                    AgentRun(
+                        run_id="prov-cancel-driver-keep",
+                        tenant_id=ORG_A,
+                        organization_id=uuid.UUID(ORG_A),
+                        workflow_definition_id="wf.cancel",
+                        workflow_definition_version="1.0",
+                        routing_policy_id="rp.cancel",
+                        routing_policy_version="1.0",
+                        idempotency_key="prov-cancel-driver-keep",
+                        requested_by="caller",
+                        status="running",
+                        created_at=t0,
+                        updated_at=t0,
+                    )
+                )
+                await sess.flush()
+
+                task = asyncio.create_task(
+                    run_provenance.load_run_provenance_records(
+                        sess,
+                        run_id="prov-cancel-driver-target",
+                        organization_id=ORG_A,
+                    )
+                )
+                await asyncio.wait_for(entered.wait(), timeout=5.0)
+                cancelled_yet[0] = True
+                task.cancel()
+                await asyncio.sleep(0.02)
+                assert not task.done(), (
+                    "in-flight caller-owned driver read must be joined before propagating cancellation"
+                )
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+                assert sess.in_transaction()
+                assert not any("agent_evidence" in s for s in sql_after_cancel), (
+                    f"later loader queries ran after cancellation: {sql_after_cancel}"
+                )
+                # Next query on the same caller transaction must NOT raise PendingRollbackError.
+                seen = (
+                    await sess.execute(
+                        select(AgentRun.run_id).where(
+                            AgentRun.run_id == "prov-cancel-driver-keep"
+                        )
+                    )
+                ).scalar_one()
+                assert seen == "prov-cancel-driver-keep"
+                await sess.commit()
+
+        async with factory() as verify_sess:
+            persisted = (
+                await verify_sess.execute(
+                    select(AgentRun.run_id).where(
+                        AgentRun.run_id == "prov-cancel-driver-keep"
+                    )
+                )
+            ).scalar_one_or_none()
+            assert persisted == "prov-cancel-driver-keep"
+
+        # Case 2: Caller-owned AsyncConnection with outer transaction cancelled inside driver read.
+        entered.clear()
+        release.clear()
+        armed[0] = True
+        cancelled_yet[0] = False
+        sql_after_cancel.clear()
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                AsyncAdapt_aiosqlite_cursor, "_execute_async", _paused_execute_async
+            )
+
+            async with (
+                engine.begin() as caller_conn,
+                AsyncSession(
+                    bind=caller_conn,
+                    expire_on_commit=False,
+                    join_transaction_mode="conditional_savepoint",
+                ) as bound_sess,
+            ):
+                bound_sess.add(
+                    AgentRun(
+                        run_id="prov-cancel-driver-keep-bound",
+                        tenant_id=ORG_A,
+                        organization_id=uuid.UUID(ORG_A),
+                        workflow_definition_id="wf.cancel",
+                        workflow_definition_version="1.0",
+                        routing_policy_id="rp.cancel",
+                        routing_policy_version="1.0",
+                        idempotency_key="prov-cancel-driver-keep-bound",
+                        requested_by="caller-bound",
+                        status="running",
+                        created_at=t0,
+                        updated_at=t0,
+                    )
+                )
+                await bound_sess.flush()
+
+                task2 = asyncio.create_task(
+                    run_provenance.load_run_provenance_records(
+                        bound_sess,
+                        run_id="prov-cancel-driver-target",
+                        organization_id=ORG_A,
+                    )
+                )
+                await asyncio.wait_for(entered.wait(), timeout=5.0)
+                cancelled_yet[0] = True
+                task2.cancel()
+                await asyncio.sleep(0.02)
+                assert not task2.done()
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task2
+
+                assert bound_sess.in_transaction()
+                assert not caller_conn.invalidated
+                seen2 = (
+                    await bound_sess.execute(
+                        select(AgentRun.run_id).where(
+                            AgentRun.run_id == "prov-cancel-driver-keep-bound"
+                        )
+                    )
+                ).scalar_one()
+                assert seen2 == "prov-cancel-driver-keep-bound"
+
+        async with factory() as verify_sess2:
+            persisted2 = (
+                await verify_sess2.execute(
+                    select(AgentRun.run_id).where(
+                        AgentRun.run_id == "prov-cancel-driver-keep-bound"
+                    )
+                )
+            ).scalar_one_or_none()
+            assert persisted2 == "prov-cancel-driver-keep-bound"
+    finally:
+        await engine.dispose()
+
+
 async def test_run_provenance_fresh_session_bound_to_caller_connection_preserves_outer_transaction(
     tmp_path, monkeypatch
 ) -> None:
