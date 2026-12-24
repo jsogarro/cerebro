@@ -114,6 +114,7 @@ async def test_plan_worker_forwards_persisted_grants(
         identity=ToolCallIdentity.from_agent_task(task),
         grants=grants,
         budget=None,
+        pinned_versions=None,
     )
 
 
