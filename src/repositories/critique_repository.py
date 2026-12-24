@@ -29,6 +29,7 @@ from src.models.db.document_critique import (
 )
 from src.models.db.document_revision import DocumentRevision
 from src.models.db.job_constants import ACTIVE_STATUSES
+from src.repositories.model_call_reservation_repository import reconcile_locked_owners
 from src.repositories.tenant_scope import normalize_organization_id, scope_to_owner
 from src.repositories.uploaded_document_repository import UndecryptableDocumentError
 from src.services.document_fence import lock_documents
@@ -362,6 +363,30 @@ class CritiqueRepository:
         ).scalar_one_or_none()
         if row is None:
             return False
+        revision_ids = list(
+            (
+                await self._session.scalars(
+                    self._owned(
+                        select(DocumentRevision.id)
+                        .where(DocumentRevision.critique_id == critique_id)
+                        .order_by(DocumentRevision.id)
+                        .with_for_update(),
+                        DocumentRevision,
+                        organization_id,
+                        user_id,
+                    )
+                )
+            ).all()
+        )
+        await reconcile_locked_owners(
+            self._session,
+            organization_id=organization_id,
+            owner_kind="document_job",
+            owner_ids=[
+                f"critique:{critique_id}",
+                *(f"revision:{rid}" for rid in revision_ids),
+            ],
+        )
         await self._session.delete(row)
         await self._session.flush()
         return True

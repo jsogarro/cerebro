@@ -1670,7 +1670,9 @@ async def test_exit_path_reconciles_own_job_only(
 ) -> None:
     doc_id = await _seed_document(factory)
 
-    async def seed_open_row(owner_id: str) -> str:
+    async def seed_open_row(
+        owner_id: str, *, dispatch_state: str = "may_have_sent"
+    ) -> str:
         call_id = f"open-{uuid.uuid4().hex}"
         async with factory() as session:
             session.add(
@@ -1682,7 +1684,7 @@ async def test_exit_path_reconciles_own_job_only(
                     price_digest="d" * 64,
                     reserved_tokens=500,
                     reserved_cost_usd=Decimal("0.10"),
-                    dispatch_state="may_have_sent",
+                    dispatch_state=dispatch_state,
                     settlement_state="open",
                 )
             )
@@ -1739,15 +1741,30 @@ async def test_exit_path_reconciles_own_job_only(
     (row_b,) = await _reservations(factory, owner_id=f"critique:{job_b}")
     assert row_b.settlement_state == "open"
 
-    # 10c: Job row deleted mid-run -> runner ends cleanly without raising OwnerLostError.
+    # 10c: Job row deleted mid-run -> deletion transaction reconciles open rows while the
+    # owner exists, and the runner's exit reconcile handles OwnerLostError cleanly.
     job_c = await _seed_critique(factory, doc_id, status="queued")
+    reserved_call = await seed_open_row(
+        f"critique:{job_c}", dispatch_state="reserved"
+    )
+    marked_call = await seed_open_row(
+        f"critique:{job_c}", dispatch_state="may_have_sent"
+    )
+    child_rev = await _seed_revision(factory, job_c, status="running")
+    child_reserved = await seed_open_row(
+        f"revision:{child_rev}", dispatch_state="reserved"
+    )
+    child_marked = await seed_open_row(
+        f"revision:{child_rev}", dispatch_state="may_have_sent"
+    )
     journal_c = _journal(factory, job_kind="critique", job_id=job_c)
 
     async def delete_mid_run() -> str:
         async with factory() as session:
-            await session.execute(
-                delete(DocumentCritique).where(DocumentCritique.id == job_c)
+            deleted = await CritiqueRepository(session, document_cipher()).delete(
+                job_c, organization_id=ORG_A, user_id=USER_A
             )
+            assert deleted is True
             await session.commit()
         return "deleted"
 
@@ -1765,6 +1782,74 @@ async def test_exit_path_reconciles_own_job_only(
         persist=ok_persist,
         journal=journal_c,
     )
+    c_rows = {
+        r.call_id: r.settlement_state
+        for r in await _reservations(factory, owner_id=f"critique:{job_c}")
+    }
+    assert c_rows == {
+        reserved_call: "released_unsent",
+        marked_call: "settled_unknown",
+    }
+    child_rows = {
+        r.call_id: r.settlement_state
+        for r in await _reservations(factory, owner_id=f"revision:{child_rev}")
+    }
+    assert child_rows == {
+        child_reserved: "released_unsent",
+        child_marked: "settled_unknown",
+    }
+
+    # 10d: Deleting a revision directly or deleting the parent document also reconciles open rows.
+    job_d = await _seed_critique(factory, doc_id, status="succeeded")
+    rev_d = await _seed_revision(factory, job_d, status="running")
+    rev_d_reserved = await seed_open_row(
+        f"revision:{rev_d}", dispatch_state="reserved"
+    )
+    rev_d_marked = await seed_open_row(
+        f"revision:{rev_d}", dispatch_state="may_have_sent"
+    )
+    async with factory() as session:
+        assert (
+            await RevisionRepository(session, document_cipher()).delete(
+                rev_d, organization_id=ORG_A, user_id=USER_A
+            )
+            is True
+        )
+        await session.commit()
+    rev_d_rows = {
+        r.call_id: r.settlement_state
+        for r in await _reservations(factory, owner_id=f"revision:{rev_d}")
+    }
+    assert rev_d_rows == {
+        rev_d_reserved: "released_unsent",
+        rev_d_marked: "settled_unknown",
+    }
+
+    doc_e = await _seed_document(factory)
+    critique_e = await _seed_critique(factory, doc_e, status="running")
+    rev_e = await _seed_revision(factory, critique_e, status="running")
+    ce_res = await seed_open_row(f"critique:{critique_e}", dispatch_state="reserved")
+    ce_mark = await seed_open_row(
+        f"critique:{critique_e}", dispatch_state="may_have_sent"
+    )
+    re_res = await seed_open_row(f"revision:{rev_e}", dispatch_state="reserved")
+    re_mark = await seed_open_row(f"revision:{rev_e}", dispatch_state="may_have_sent")
+    async with factory() as session:
+        assert (
+            await UploadedDocumentRepository(session, document_cipher()).delete(
+                doc_e, organization_id=ORG_A, user_id=USER_A
+            )
+            is True
+        )
+        await session.commit()
+    assert {
+        r.call_id: r.settlement_state
+        for r in await _reservations(factory, owner_id=f"critique:{critique_e}")
+    } == {ce_res: "released_unsent", ce_mark: "settled_unknown"}
+    assert {
+        r.call_id: r.settlement_state
+        for r in await _reservations(factory, owner_id=f"revision:{rev_e}")
+    } == {re_res: "released_unsent", re_mark: "settled_unknown"}
 
 
 # ---- Test 11: Cost read model includes document job spend -----------------
