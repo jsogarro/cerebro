@@ -50,10 +50,14 @@ _URL_PASSWORD_QUERY_KEYS: Final[frozenset[str]] = frozenset(
 _REDIS_URL_SCHEMES: Final[frozenset[str]] = frozenset({"redis", "rediss", "unix"})
 
 
+def _is_redactable_password(decoded: str) -> bool:
+    return bool(decoded.strip()) and len(decoded) >= MIN_REDACTABLE_SECRET_LENGTH
+
+
 def _add_password_variants(
     candidates: dict[str, None], decoded: str, *, include_plus: bool = False
 ) -> None:
-    if not decoded:
+    if not _is_redactable_password(decoded):
         return
     candidates[decoded] = None
     candidates[quote(decoded, safe="")] = None
@@ -63,9 +67,10 @@ def _add_password_variants(
 
 
 def _add_raw_query_value_variants(candidates: dict[str, None], raw_value: str) -> None:
-    candidates[raw_value] = None
     decoded = unquote(raw_value)
     decoded_plus = unquote_plus(raw_value)
+    if _is_redactable_password(decoded) or _is_redactable_password(decoded_plus):
+        candidates[raw_value] = None
     _add_password_variants(candidates, decoded, include_plus=True)
     if decoded_plus != decoded:
         _add_password_variants(candidates, decoded_plus, include_plus=True)
@@ -152,8 +157,10 @@ def _collect_urlsplit_passwords(candidates: dict[str, None], stripped: str) -> N
     except ValueError:
         return
     if split_url.password:
-        candidates[split_url.password] = None
-        _add_password_variants(candidates, unquote(split_url.password))
+        decoded_pw = unquote(split_url.password)
+        if _is_redactable_password(decoded_pw):
+            candidates[split_url.password] = None
+            _add_password_variants(candidates, decoded_pw)
     _add_raw_query_password_candidates(candidates, split_url.query)
 
 
@@ -164,7 +171,7 @@ def _collect_sqlalchemy_url_passwords(
         sa_url = make_url(stripped)
     except (ArgumentError, ValueError):
         return False
-    if sa_url.password:
+    if sa_url.password and _is_redactable_password(sa_url.password):
         _add_password_variants(candidates, sa_url.password)
         raw_pw = _raw_sqlalchemy_password(stripped, sa_url.password)
         if raw_pw:

@@ -96,6 +96,7 @@ def test_url_password_with_boundary_whitespace_is_redacted_across_all_paths(
     assert pw_leading in collected
     assert pw_trailing in collected
     assert "        " not in collected
+    assert "%20" * 8 not in collected
 
     # Evidence path
     evidence_secrets = frozenset(_configured_secrets().values())
@@ -127,3 +128,47 @@ def test_url_password_with_boundary_whitespace_is_redacted_across_all_paths(
     assert pw_trailing in otel_secrets
     assert otel._redact_string(pw_leading, otel_secrets) == "[REDACTED]"
     assert otel._redact_string(pw_trailing, otel_secrets) == "[REDACTED]"
+
+
+def test_encoded_blank_and_short_url_passwords_are_not_admitted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from src.core.secret_settings import (
+        SECRET_SETTING_NAMES,
+        SECRET_URL_SETTING_NAMES,
+        configured_secret_map,
+    )
+
+    for env_name in (*SECRET_SETTING_NAMES, *SECRET_URL_SETTING_NAMES):
+        monkeypatch.delenv(env_name, raising=False)
+
+    # Blank percent-encoded and short (< 8 decoded chars) passwords across
+    # SQLAlchemy URLs, Redis URLs, and query parameters must all be rejected.
+    rejected_urls = (
+        ("DATABASE_URL", "postgresql+asyncpg://user:%20%20%20@db.internal/app"),
+        ("DATABASE_URL", "postgresql+asyncpg://user:a/b/@db.internal/app"),
+        ("DATABASE_URL", "postgresql+asyncpg://user:a%2Fb%2F@db.internal/app"),
+        (
+            "DATABASE_URL",
+            "postgresql+asyncpg://user@db.internal/app?password=%20%20%20",
+        ),
+        ("DATABASE_URL", "postgresql+asyncpg://user@db.internal/app?password=a%2Fb%2F"),
+        ("REDIS_URL", "redis://:%20%20%20@redis.internal:6379/0"),
+        ("REDIS_URL", "redis://:a%2Fb%2F@redis.internal:6379/0"),
+        ("REDIS_URL", "redis://redis.internal:6379/0?password=%20%20%20"),
+        ("REDIS_URL", "redis://redis.internal:6379/0?password=a%2Fb%2F"),
+    )
+    for field_name, url in rejected_urls:
+        secret_map = configured_secret_map(SimpleNamespace(**{field_name: url}))
+        assert secret_map == {}, f"Unexpectedly admitted secret for {url}: {secret_map}"
+
+    # Positive control: >= 8-char decoded password with encoded characters is admitted.
+    valid_map = configured_secret_map(
+        SimpleNamespace(
+            DATABASE_URL="postgresql+asyncpg://user:a%2Fb%2Fc%2Fd%2F@db.internal/app"
+        )
+    )
+    assert "a/b/c/d/" in valid_map.values()
+    assert "a%2Fb%2Fc%2Fd%2F" in valid_map.values()
