@@ -371,7 +371,8 @@ async def test_trigger_allows_only_canonical_upload_locator_clear_and_rejects_re
             ),
             {"eid": att_ann.evidence_id},
         )
-        # Changing span columns alongside locator fails (catches comparing NEW span).
+        # Changing span columns alongside locator fails (blocked by both the
+        # canonical-span check and the no-other-column JSON equality guard).
         await _assert_append_only_error(
             session,
             text(
@@ -430,6 +431,37 @@ async def test_trigger_allows_only_canonical_upload_locator_clear_and_rejects_re
     assert ev1 is not None and ev1.locator == "char:0-5"
     assert ev2 is not None and ev2.locator == "char:10-15"
     assert ev_pub is not None and ev_pub.locator == "bytes:0-64|page:7"
+
+    # 3. Verify the installed trigger function compares NEW.locator against OLD
+    # span columns (not NEW); because the JSON equality guard independently
+    # rejects span-column edits, black-box UPDATEs alone cannot distinguish a
+    # NEW-vs-OLD comparison mutation.
+    async with app_engine.connect() as conn:
+        fn_def = (
+            await conn.execute(
+                text(
+                    "SELECT pg_get_functiondef("
+                    "'reject_agent_evidence_mutation()'::regproc)"
+                )
+            )
+        ).scalar_one()
+    _assert_trigger_compares_old_span(fn_def)
+
+
+def _assert_trigger_compares_old_span(function_sql: str) -> None:
+    normalized = " ".join(function_sql.lower().split())
+    assert "old.source_type = 'uploaded_document'" in normalized
+    assert (
+        "new.locator = old.locator_scheme || ':' || old.locator_start || '-' || old.locator_end"
+        in normalized
+    )
+    for forbidden in (
+        "new.source_type",
+        "new.locator_scheme",
+        "new.locator_start",
+        "new.locator_end",
+    ):
+        assert forbidden not in normalized, f"trigger must compare OLD, not {forbidden}"
 
 
 async def test_inflight_attach_waits_and_is_cleared_before_retention_purge(

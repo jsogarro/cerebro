@@ -932,3 +932,34 @@ async def test_repeated_clear_in_same_session_with_loaded_row_succeeds(
     assert first_count == 1
     assert second_count == 0
     assert refreshed is not None and refreshed.locator == CANONICAL_LOCATOR
+
+
+def test_trigger_migration_compares_old_span_columns_not_new() -> None:
+    """Directly kill mutation 8(e): comparing NEW span columns instead of OLD.
+
+    Because the trigger's ``to_jsonb(NEW) - 'locator' = to_jsonb(OLD) - 'locator'``
+    guard independently rejects any edit to ``locator_scheme``, ``locator_start``,
+    or ``locator_end``, a single-row UPDATE cannot distinguish a trigger mutated
+    to compare ``NEW`` span columns from one comparing ``OLD``. Inspect the
+    migration's emitted trigger SQL directly so the mutation fails immediately.
+    """
+    migration_path = (
+        Path(__file__).resolve().parents[3]
+        / "alembic"
+        / "versions"
+        / "c7e4f1a2b9d0_allow_clearing_upload_locator_annotations.py"
+    )
+    source = migration_path.read_text()
+    normalized = " ".join(source.lower().split())
+    assert "old.source_type = 'uploaded_document'" in normalized
+    assert (
+        "new.locator = old.locator_scheme || ':' || old.locator_start || '-' || old.locator_end"
+        in normalized
+    )
+    for forbidden in (
+        "new.source_type",
+        "new.locator_scheme",
+        "new.locator_start",
+        "new.locator_end",
+    ):
+        assert forbidden not in normalized, f"trigger must compare OLD, not {forbidden}"
