@@ -714,6 +714,81 @@ async def test_3a_grant_does_not_outlive_authority_deadline(
 
 
 @pytest.mark.asyncio
+async def test_3a_1_authority_expiry_aborts_in_flight_outbound_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """3a-1: Tool execution deadline is capped at authority expiry so later requests cannot start."""
+    import asyncio
+
+    import httpx
+
+    from src.agents.integrations.mcp_integration import MCPIntegration
+    from src.agents.tools.mediation import SelfIssueLimits, ToolCallIdentity
+    from src.core.tools.outcome import ToolOutcomeStatus
+    from src.mcp.tools.academic_search_tool import AcademicSearchTool
+
+    requested_urls: list[str] = []
+
+    async def slow_get(
+        self: httpx.AsyncClient, url: str, *args: Any, **kwargs: Any
+    ) -> httpx.Response:
+        del self, args, kwargs
+        requested_urls.append(str(url))
+        if "esearch.fcgi" in str(url):
+            await asyncio.sleep(0.25)
+            return httpx.Response(
+                200,
+                json={"esearchresult": {"idlist": ["99999"]}},
+                request=httpx.Request("GET", url),
+            )
+        return httpx.Response(
+            200,
+            json={
+                "result": {
+                    "99999": {
+                        "title": "Late paper",
+                        "authors": [{"name": "Ada"}],
+                        "pubdate": "2024",
+                        "source": "Journal",
+                        "articleids": [],
+                    }
+                }
+            },
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", slow_get)
+
+    tool = AcademicSearchTool()
+    toolset = ResearchToolSet(academic_search=tool)
+    deadline = datetime.now(UTC) + timedelta(milliseconds=80)
+    integration = MCPIntegration(
+        mcp_client=toolset,
+        enable_fallback=False,
+        identity=ToolCallIdentity.unbound(label="expiring-search"),
+        self_issue_limits=SelfIssueLimits(
+            tools=frozenset({TOOL_ACADEMIC_SEARCH}),
+            hosts=frozenset(ACADEMIC_SEARCH_OUTBOUND_HOSTS),
+            not_after=deadline,
+        ),
+    )
+
+    try:
+        result = await integration.search_academic_sources(
+            "neural calibration",
+            databases=["pubmed"],
+            max_results=5,
+        )
+    finally:
+        await tool.client.aclose()
+
+    assert result["success"] is False
+    assert result["tool_outcome"] == ToolOutcomeStatus.TIMED_OUT.value
+    assert any("esearch.fcgi" in url for url in requested_urls)
+    assert not any("esummary.fcgi" in url for url in requested_urls)
+
+
+@pytest.mark.asyncio
 async def test_3b_assignment_selection_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

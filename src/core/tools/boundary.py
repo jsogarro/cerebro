@@ -793,6 +793,7 @@ class ToolBoundary:
                 decision=decision,
                 allowed_hosts=target_hosts,
                 grant_allowed_hosts=grant_allowed_hosts,
+                grant_expires_at=grant.expires_at,
                 cancellation=cancellation,
                 lease_monitor=lease_monitor,
             )
@@ -812,6 +813,7 @@ class ToolBoundary:
         decision: CapabilityDecision,
         allowed_hosts: tuple[str, ...],
         grant_allowed_hosts: tuple[str, ...],
+        grant_expires_at: datetime | None = None,
         cancellation: CancellationToken | None,
         lease_monitor: _LeaseMonitor | None,
     ) -> ToolOutcome:
@@ -834,6 +836,7 @@ class ToolBoundary:
                 context,
                 cancellation,
                 lease_monitor,
+                grant_expires_at=grant_expires_at,
             )
         except asyncio.CancelledError:
             # Give the half-open trial slot back before unwinding. The call is
@@ -930,6 +933,8 @@ class ToolBoundary:
         context: ToolCallContext,
         cancellation: CancellationToken | None,
         lease_monitor: _LeaseMonitor | None,
+        *,
+        grant_expires_at: datetime | None = None,
     ) -> tuple[
         ToolOutcomeStatus, Mapping[str, Any] | None, str | None, BaseException | None
     ]:
@@ -953,6 +958,18 @@ class ToolBoundary:
                 _LeaseRenewalFailureError(detail),
             )
 
+        effective_timeout = spec.timeout_seconds
+        if grant_expires_at is not None:
+            remaining = (grant_expires_at - self._now()).total_seconds()
+            if remaining <= 0:
+                return (
+                    ToolOutcomeStatus.TIMED_OUT,
+                    None,
+                    "grant expired before dispatch",
+                    None,
+                )
+            effective_timeout = min(effective_timeout, remaining)
+
         handler_task: asyncio.Task[Mapping[str, Any]] = asyncio.ensure_future(
             spec.handler(validated_input, context)
         )
@@ -969,7 +986,7 @@ class ToolBoundary:
         try:
             done, _pending = await asyncio.wait(
                 watchers,
-                timeout=spec.timeout_seconds,
+                timeout=effective_timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
         except BaseException:
@@ -1024,7 +1041,7 @@ class ToolBoundary:
         return (
             ToolOutcomeStatus.TIMED_OUT,
             None,
-            f"exceeded {spec.timeout_seconds}s deadline",
+            f"exceeded {effective_timeout}s deadline",
             None,
         )
 
