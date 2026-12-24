@@ -13,9 +13,11 @@ from sqlalchemy.orm import sessionmaker
 from src.api.routes.reports import (
     CreateReportRequest,
     ReportResponse,
+    ReportSearchRequest,
     generate_report,
     get_report_services,
     get_report_statistics,
+    search_reports,
 )
 from src.middleware.tenant_context import TenantContext
 from src.models.db.base import Base
@@ -424,3 +426,73 @@ def test_report_filter_columns_are_indexed():
         ("organization_id", "user_id", "created_at"),
     } <= index_columns(GeneratedReport)
     assert ("report_id",) in index_columns(ReportFormat)
+
+
+async def test_search_route_eager_loads_live_formats_in_fresh_session(
+    tmp_path, monkeypatch
+):
+    """POST /search must eager-load only live formats so response serialization does not raise MissingGreenlet."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as connection:
+        await connection.run_sync(
+            Base.metadata.create_all,
+            tables=[GeneratedReport.__table__, ReportFormat.__table__],
+        )
+
+    settings = ReportSettings(report_storage_path=str(tmp_path))
+    monkeypatch.setattr(
+        "src.api.routes.reports.create_report_settings", lambda: settings
+    )
+    user_id = uuid4()
+    organization_id = uuid4()
+
+    async with async_session() as seed_session:
+        report_repo = ReportRepository(seed_session)
+        format_repo = ReportFormatRepository(seed_session)
+        report = await report_repo.create_report(
+            title="Quantum Computing Outlook",
+            report_type="comprehensive",
+            query="Summarize quantum advances",
+            user_id=user_id,
+            organization_id=organization_id,
+            generation_status="completed",
+        )
+        await format_repo.create_format(
+            report.id,
+            "markdown",
+            "text/markdown",
+            b"# Quantum Outlook\n",
+            file_extension=".md",
+            organization_id=organization_id,
+            user_id=user_id,
+        )
+        deleted_json = await format_repo.create_format(
+            report.id,
+            "json",
+            "application/json",
+            b'{"deleted": true}',
+            file_extension=".json",
+            organization_id=organization_id,
+            user_id=user_id,
+        )
+        deleted_json.soft_delete()
+        await seed_session.commit()
+
+    async with async_session() as request_session:
+        response = await search_reports(
+            ReportSearchRequest(search_term="Quantum"),
+            session=request_session,
+            tenant_context=TenantContext(str(user_id), str(organization_id)),
+        )
+
+    await engine.dispose()
+
+    assert response.total_count == 1
+    assert len(response.reports) == 1
+    item = response.reports[0]
+    assert item.id == report.id
+    assert item.formats_generated == ["markdown"]
+    assert item.download_urls == {
+        "markdown": f"/api/v1/reports/{report.id}/download/markdown",
+    }

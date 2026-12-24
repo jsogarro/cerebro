@@ -153,6 +153,17 @@ class ReportRepository(BaseRepository[GeneratedReport]):
         result = await self.session.execute(query)
         return list(result.scalars().all())
 
+    @staticmethod
+    def _live_formats_option() -> Any:
+        formats_attr = cast(Any, GeneratedReport.formats)
+        return selectinload(
+            formats_attr.and_(ReportFormat.deleted_at.is_(None))
+        ).load_only(
+            ReportFormat.id,
+            ReportFormat.report_id,
+            ReportFormat.format_type,
+        )
+
     async def get_by_user_id(
         self,
         user_id: UUID,
@@ -164,7 +175,6 @@ class ReportRepository(BaseRepository[GeneratedReport]):
         report_type: str | None = None,
     ) -> list[GeneratedReport]:
         """Get all reports for a user."""
-        formats_attr = cast(Any, GeneratedReport.formats)
         query = (
             self._user_reports_query(
                 user_id,
@@ -172,15 +182,7 @@ class ReportRepository(BaseRepository[GeneratedReport]):
                 organization_id=organization_id,
                 report_type=report_type,
             )
-            .options(
-                selectinload(
-                    formats_attr.and_(ReportFormat.deleted_at.is_(None))
-                ).load_only(
-                    ReportFormat.id,
-                    ReportFormat.report_id,
-                    ReportFormat.format_type,
-                )
-            )
+            .options(self._live_formats_option())
             .order_by(desc(GeneratedReport.created_at))
             .offset(offset)
         )
@@ -296,8 +298,12 @@ class ReportRepository(BaseRepository[GeneratedReport]):
         count_result = await self.session.execute(count_query)
         total_count = count_result.scalar() or 0
 
-        query = query.order_by(desc(GeneratedReport.created_at))
-        query = query.offset(offset).limit(limit)
+        query = (
+            query.options(self._live_formats_option())
+            .order_by(desc(GeneratedReport.created_at))
+            .offset(offset)
+            .limit(limit)
+        )
 
         result = await self.session.execute(query)
         reports = list(result.scalars().all())

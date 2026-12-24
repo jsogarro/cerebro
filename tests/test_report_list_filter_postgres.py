@@ -603,3 +603,55 @@ async def test_list_reports_report_type_filter_uses_exact_case_sensitive_match(
     assert uppercase_body["reports"] == []
     assert uppercase_body["total_count"] == 0
     assert uppercase_body["has_more"] is False
+
+
+async def test_search_reports_returns_matching_report_with_live_formats(
+    pg_reports_env: tuple[AsyncClient, async_sessionmaker[AsyncSession], UUID, UUID],
+) -> None:
+    client, factory, user_id, org_id = pg_reports_env
+
+    async with factory() as session:
+        repo = ReportRepository(session)
+        format_repo = ReportFormatRepository(session)
+        report = await repo.create_report(
+            title="Quantum Computing Outlook",
+            report_type="comprehensive",
+            query="Summarize quantum advances",
+            user_id=user_id,
+            organization_id=org_id,
+            generation_status="completed",
+        )
+        await format_repo.create_format(
+            report.id,
+            "markdown",
+            "text/markdown",
+            b"# Quantum Outlook\n",
+            organization_id=org_id,
+            user_id=user_id,
+            file_extension=".md",
+        )
+        deleted_json = await format_repo.create_format(
+            report.id,
+            "json",
+            "application/json",
+            b'{"deleted": true}',
+            organization_id=org_id,
+            user_id=user_id,
+            file_extension=".json",
+        )
+        deleted_json.soft_delete()
+        await session.commit()
+
+    response = await client.post(
+        "/api/v1/reports/search",
+        json={"search_term": "Quantum"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["total_count"] == 1
+    item = body["reports"][0]
+    assert item["id"] == str(report.id)
+    assert item["formats_generated"] == ["markdown"]
+    assert item["download_urls"] == {
+        "markdown": f"/api/v1/reports/{report.id}/download/markdown",
+    }
