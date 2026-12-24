@@ -212,17 +212,26 @@ def _wrong_code(secret: str) -> str:
     )
 
 
-async def _enrol(client: _Client) -> tuple[str, str, list[str]]:
-    """Enrol and activate; return (secret, access token, recovery codes)."""
+async def _enrol_with_activation_code(
+    client: _Client,
+) -> tuple[str, str, list[str], str]:
+    """Enrol and activate; also return the exact code that activated MFA."""
     token = (await client.login()).json()["tokens"]["access_token"]
     enrolled = await client.post("/auth/mfa/enroll", ENROLL, token)
     assert enrolled.status_code == 200, enrolled.text
     secret = enrolled.json()["secret"]
-    activated = await client.post("/auth/mfa/verify", {"code": _code(secret)}, token)
+    activation_code = _code(secret)
+    activated = await client.post("/auth/mfa/verify", {"code": activation_code}, token)
     assert activated.status_code == 200, activated.text
     codes = activated.json()["recovery_codes"]
     # Activation ends every session, this one included; sign in again.
     fresh = (await client.login(codes.pop())).json()["tokens"]["access_token"]
+    return secret, fresh, codes, activation_code
+
+
+async def _enrol(client: _Client) -> tuple[str, str, list[str]]:
+    """Enrol and activate; return (secret, access token, recovery codes)."""
+    secret, fresh, codes, _ = await _enrol_with_activation_code(client)
     return secret, fresh, codes
 
 
@@ -336,9 +345,11 @@ async def test_a_replayed_code_is_rejected(client: _Client) -> None:
 async def test_the_activation_code_cannot_be_replayed_at_login(
     client: _Client,
 ) -> None:
-    secret, _, _ = await _enrol(client)
+    # Replay the code that activated MFA: recomputing it could cross a 30 s
+    # step and yield a fresh, valid code.
+    _, _, _, activation_code = await _enrol_with_activation_code(client)
 
-    assert (await client.login(_code(secret))).status_code == 401
+    assert (await client.login(activation_code)).status_code == 401
 
 
 async def test_a_recovery_code_works_exactly_once(client: _Client) -> None:
