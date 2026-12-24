@@ -6,11 +6,19 @@ This module contains prompts for different research agents.
 
 import hashlib
 import inspect
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import lru_cache
 from typing import Any
 
 from src.core.contracts.pinning import PinnedComponentKind, PinnedComponentVersion
+from src.core.tools.prompts import (
+    PromptIdentityVerifier,
+    PromptRegistry,
+    PromptRenderer,
+    PromptTemplate,
+    RenderedPrompt,
+)
+from src.core.tools.secrets import SecretProvider
 from src.services.prompts.base_prompts import (
     add_output_format,
     compose_prompt,
@@ -50,6 +58,29 @@ def get_agent_prompt_version(agent_type: str) -> str:
     return metadata["version"]
 
 
+def _resolve_agent_prompt_entry(
+    agent_type: str,
+) -> tuple[str, str, Callable[..., str]] | None:
+    metadata = AGENT_PROMPT_TEMPLATE_METADATA.get(agent_type)
+    if metadata is None:
+        return None
+    template_name = metadata["template"]
+    template_fn = globals().get(template_name)
+    if not callable(template_fn):
+        return None
+    return f"{agent_type}:{template_name}", metadata["version"], template_fn
+
+
+def _resolve_agent_prompt_spec(
+    agent_type: str,
+) -> tuple[str, str, Callable[..., str], str] | None:
+    entry = _resolve_agent_prompt_entry(agent_type)
+    if entry is None:
+        return None
+    prompt_id, version, template_fn = entry
+    return prompt_id, version, template_fn, inspect.getsource(template_fn)
+
+
 @lru_cache(maxsize=32)
 def get_agent_prompt_pin(agent_type: str) -> PinnedComponentVersion | None:
     """Return the verifiable prompt pin (version + template digest) for a worker type.
@@ -57,21 +88,68 @@ def get_agent_prompt_pin(agent_type: str) -> PinnedComponentVersion | None:
     Returns ``None`` for worker types with no tracked prompt template rather than
     fabricating a version or digest.
     """
-    metadata = AGENT_PROMPT_TEMPLATE_METADATA.get(agent_type)
-    if metadata is None:
+    spec = _resolve_agent_prompt_spec(agent_type)
+    if spec is None:
         return None
-    template_name = metadata["template"]
-    template_fn = globals().get(template_name)
-    if template_fn is None:
-        return None
-    source = inspect.getsource(template_fn)
+    prompt_id, version, _template_fn, source = spec
     digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
     return PinnedComponentVersion(
         kind=PinnedComponentKind.PROMPT,
-        component_id=f"{agent_type}:{template_name}",
-        version=metadata["version"],
+        component_id=prompt_id,
+        version=version,
         content_sha256=digest,
     )
+
+
+@lru_cache(maxsize=1)
+def build_agent_prompt_registry() -> PromptRegistry:
+    """Build the registry of tracked agent prompt templates from the pin table."""
+    registry = PromptRegistry()
+    for agent_type in AGENT_PROMPT_TEMPLATE_METADATA:
+        spec = _resolve_agent_prompt_spec(agent_type)
+        if spec is None:
+            continue
+        prompt_id, version, _template_fn, source = spec
+        registry.register(
+            PromptTemplate(prompt_id=prompt_id, version=version, source=source)
+        )
+    return registry
+
+
+def render_agent_prompt(agent_type: str, *args: Any, **kwargs: Any) -> str:
+    """Render the tracked prompt template listed for ``agent_type``."""
+    entry = _resolve_agent_prompt_entry(agent_type)
+    if entry is None:
+        raise KeyError(f"no tracked prompt template for agent_type {agent_type!r}")
+    _prompt_id, _version, template_fn = entry
+    return str(template_fn(*args, **kwargs))
+
+
+def bind_agent_prompt(
+    agent_type: str,
+    rendered_text: str,
+    *,
+    secret_provider: SecretProvider,
+) -> RenderedPrompt:
+    """Bind already-rendered text to ``agent_type``'s registered template."""
+    entry = _resolve_agent_prompt_entry(agent_type)
+    if entry is None:
+        raise KeyError(f"no tracked prompt template for agent_type {agent_type!r}")
+    prompt_id, version, _template_fn = entry
+    renderer = PromptRenderer(
+        registry=build_agent_prompt_registry(),
+        secret_provider=secret_provider,
+    )
+    return renderer.bind(
+        prompt_id=prompt_id,
+        version=version,
+        rendered_text=rendered_text,
+    )
+
+
+def build_prompt_identity_verifier() -> PromptIdentityVerifier:
+    """Build a verifier backed by the tracked agent prompt registry."""
+    return PromptIdentityVerifier(registry=build_agent_prompt_registry())
 
 
 def collect_worker_prompt_pins(

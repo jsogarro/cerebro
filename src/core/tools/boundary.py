@@ -328,6 +328,12 @@ class ToolBoundary:
         self._prompt_verifier = prompt_verifier
         self._specs: dict[str, ToolSpec] = {}
 
+    @property
+    def secret_provider(self) -> SecretProvider:
+        """The secret provider configured on this boundary."""
+
+        return self._secret_provider
+
     # ------------------------------------------------------------------
     # registration
     # ------------------------------------------------------------------
@@ -411,6 +417,11 @@ class ToolBoundary:
             worker_scope=worker_scope,
             capability_scope=capability_scope,
             input_sha256=prepared.input_sha256,
+            prompt_rendered_sha256=(
+                None
+                if verified_prompt is None
+                else verified_prompt.binding.rendered_sha256
+            ),
         )
 
         tool_invocation_id = self._id_factory()
@@ -1382,6 +1393,7 @@ class ToolBoundary:
         worker_scope: str | None,
         capability_scope: str,
         input_sha256: str,
+        prompt_rendered_sha256: str | None = None,
     ) -> str:
         """Derive a key from everything that determines what a call does.
 
@@ -1395,12 +1407,22 @@ class ToolBoundary:
         identical call would replay the first worker's result. It is omitted
         from the digest when absent so keys recorded before it existed still
         match.
+
+        ``prompt_rendered_sha256`` scopes replay to one model turn when a
+        prompt binding is carried: a retry of the same turn replays, while a
+        repeat after a different turn executes and records its new binding.
         """
 
         scope = {} if worker_scope is None else {"worker_scope": worker_scope}
+        prompt_scope = (
+            {}
+            if prompt_rendered_sha256 is None
+            else {"prompt_rendered_sha256": prompt_rendered_sha256}
+        )
         return boundary_digest(
             {
                 **scope,
+                **prompt_scope,
                 "tool_name": spec.name,
                 "tool_version": spec.version,
                 "run_id": run_id,
