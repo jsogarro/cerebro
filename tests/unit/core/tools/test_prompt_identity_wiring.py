@@ -304,3 +304,143 @@ class TestReplayFollowsModelTurn:
         assert outcome.invocation.idempotency_key == expected_key
         assert outcome.decision is not None
         assert outcome.decision.grant_id == GRANT_ID
+
+
+class TestAdmittedPinsAndMCPForwarding:
+    async def test_mcp_integration_forwards_prompt_and_pinned_versions(self) -> None:
+        from unittest.mock import AsyncMock
+
+        from src.agents.integrations.mcp_integration import MCPIntegration
+        from src.core.contracts.pinning import PinnedComponentKind
+
+        pin = agent_prompts.get_agent_prompt_pin("literature_review")
+        assert pin is not None
+        pins = _pinned_versions(pin)
+        stale_pins = _pinned_versions(
+            PinnedComponentVersion(
+                kind=PinnedComponentKind.PROMPT,
+                component_id=pin.component_id,
+                version=pin.version,
+                content_sha256="0" * 64,
+            )
+        )
+        rendered = agent_prompts.bind_agent_prompt(
+            "literature_review",
+            "Prompt text for MCP test",
+            secret_provider=NullSecretProvider(),
+        )
+
+        client = AsyncMock()
+        client.health_check.return_value = {"client": "healthy"}
+        client.format_citations.return_value = {
+            "success": True,
+            "formatted_citations": ["Author (2026). Title."],
+            "style": "APA",
+            "total_sources": 1,
+        }
+        client.build_knowledge_graph.return_value = {
+            "success": True,
+            "graph": {"nodes": 0, "edges": 0},
+            "entities": [],
+            "relationships": [],
+        }
+
+        store = InMemoryToolAuditStore()
+        integration = MCPIntegration(
+            mcp_client=client,
+            enable_fallback=False,
+            audit_store=store,
+            pinned_versions=pins,
+        )
+
+        cit = await integration.format_citations(
+            sources=[{"title": "T", "authors": ["A"], "year": 2026}],
+            style="APA",
+            prompt=rendered,
+        )
+        kg = await integration.build_knowledge_graph(
+            text="Some text",
+            prompt=rendered,
+        )
+
+        assert cit["success"] is True
+        assert kg["success"] is True
+        bindings = [inv.prompt_binding for inv in store.invocations if inv.status.value == "succeeded"]
+        assert len(bindings) == 2
+        assert all(b is not None and b.template_sha256 == pin.content_sha256 for b in bindings)
+
+        stale_integration = MCPIntegration(
+            mcp_client=client,
+            enable_fallback=False,
+            audit_store=InMemoryToolAuditStore(),
+            pinned_versions=stale_pins,
+        )
+        with pytest.raises(PromptBindingRefusedError, match="admitted with"):
+            await stale_integration.format_citations(
+                sources=[{"title": "T", "authors": ["A"], "year": 2026}],
+                style="APA",
+                prompt=rendered,
+            )
+
+    def test_durable_agent_task_context_includes_pinned_versions_key(self) -> None:
+        from datetime import UTC, datetime
+
+        from src.api.services.direct_execution_service import (
+            DirectExecutionService,
+            ExecutionStatus,
+        )
+        from src.core.capabilities import PINNED_VERSIONS_CONTEXT_KEY
+        from src.core.contracts import (
+            Attempt,
+            Run,
+            RunStatus,
+            Task,
+            TaskStatus,
+        )
+
+        pin = agent_prompts.get_agent_prompt_pin("literature_review")
+        assert pin is not None
+        pins = _pinned_versions(pin)
+        now = datetime.now(UTC)
+        status = ExecutionStatus(
+            execution_id="exec-1",
+            project_id="proj-1",
+            status="pending",
+            pinned_versions=pins,
+            _run=Run(
+                run_id="run-1",
+                tenant_id="org-1",
+                requested_by="user-1",
+                workflow_definition_id="wf-1",
+                workflow_definition_version="1.0.0",
+                routing_policy_id="rp-1",
+                routing_policy_version="1.0.0",
+                idempotency_key="idem-1",
+                status=RunStatus.QUEUED,
+                created_at=now,
+                updated_at=now,
+            ),
+            _task=Task(
+                task_id="task-1",
+                run_id="run-1",
+                task_key="root",
+                task_type="research",
+                objective="test",
+                idempotency_key="task-idem-1",
+                status=TaskStatus.READY,
+                created_at=now,
+                updated_at=now,
+            ),
+            _attempt=Attempt(
+                attempt_id="attempt-1",
+                task_id="task-1",
+                ordinal=1,
+                idempotency_key="attempt-idem-1",
+                created_at=now,
+                updated_at=now,
+            ),
+        )
+
+        ctx = DirectExecutionService._durable_agent_task_context(status)
+        assert ctx[PINNED_VERSIONS_CONTEXT_KEY] == pins
+

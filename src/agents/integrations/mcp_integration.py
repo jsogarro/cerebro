@@ -71,9 +71,11 @@ from src.core.acquisition.snapshots import SnapshotStore
 from src.core.acquisition.sources import SourceType
 from src.core.budget import BudgetLedger
 from src.core.contracts.capabilities import CapabilityGrant
+from src.core.contracts.pinning import PinnedVersions
 from src.core.contracts.provenance import ToolInvocation
 from src.core.contracts.trust import TrustClassification
 from src.core.tools import (
+    RenderedPrompt,
     ToolAuditStore,
     ToolBoundary,
     ToolOutcome,
@@ -138,6 +140,7 @@ class MCPIntegration:
         budget: BudgetLedger | None = None,
         snapshot_store: SnapshotStore | None = None,
         source_fetcher: SourceFetcher | None = None,
+        pinned_versions: PinnedVersions | None = None,
     ):
         """Initialize MCP integration.
 
@@ -169,6 +172,7 @@ class MCPIntegration:
         self._initialized = False
         self._identity = identity
         self._grants = list(grants) if grants is not None else None
+        self._pinned_versions = pinned_versions
 
         # S3: Content sanitizer for prompt injection defense at external boundaries
         self._content_sanitizer = ContentSanitizer(enable_logging=True)
@@ -299,6 +303,7 @@ class MCPIntegration:
         *,
         identity: ToolCallIdentity | None = None,
         input_trust: TrustClassification = DEFAULT_MCP_INPUT_TRUST,
+        prompt: RenderedPrompt | None = None,
     ) -> dict[str, Any]:
         """Format citations through the boundary."""
 
@@ -307,6 +312,7 @@ class MCPIntegration:
             {"sources": sources, "style": style},
             identity=identity,
             input_trust=input_trust,
+            prompt=prompt,
         )
         if outcome.succeeded:
             return self._succeeded(outcome, call_identity)
@@ -377,6 +383,7 @@ class MCPIntegration:
         *,
         identity: ToolCallIdentity | None = None,
         input_trust: TrustClassification = DEFAULT_MCP_INPUT_TRUST,
+        prompt: RenderedPrompt | None = None,
     ) -> dict[str, Any]:
         """Build a knowledge graph through the boundary."""
 
@@ -385,6 +392,7 @@ class MCPIntegration:
             {"text": text, "entities": entities, "relationships": relationships},
             identity=identity,
             input_trust=input_trust,
+            prompt=prompt,
         )
         if outcome.succeeded:
             return self._succeeded(outcome, call_identity)
@@ -552,6 +560,7 @@ class MCPIntegration:
         *,
         identity: ToolCallIdentity | None,
         input_trust: TrustClassification,
+        prompt: RenderedPrompt | None = None,
     ) -> tuple[ToolOutcome, ToolCallIdentity]:
         """Run one mediated call and return its outcome with the identity used.
 
@@ -612,6 +621,8 @@ class MCPIntegration:
             input_trust=input_trust,
             output_trust=MCP_OUTPUT_TRUST,
             grants=grants,
+            prompt=prompt,
+            pinned_versions=self._pinned_versions,
         )
         return outcome, call_identity
 
