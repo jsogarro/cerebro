@@ -332,6 +332,10 @@ async def execute_chain_of_agents(
         service = _resolved_agent_operations(execution_service)
 
         # Execute chain
+        # Ownership comes from the token, never from the request body.
+        request = request.model_copy(
+            update={"organization_id": tenant_context.organization_id}
+        )
         response = await service.execute_chain_of_agents(request, authority=authority)
 
         logger.info(
@@ -385,6 +389,10 @@ async def execute_mixture_of_agents(
         service = _resolved_agent_operations(execution_service)
 
         # Execute mixture
+        # Ownership comes from the token, never from the request body.
+        request = request.model_copy(
+            update={"organization_id": tenant_context.organization_id}
+        )
         response = await service.execute_mixture_of_agents(request, authority=authority)
 
         logger.info(

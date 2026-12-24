@@ -120,6 +120,9 @@ class ChainOfAgentsRequest(BaseModel):
         default=180, ge=30, le=900, description="Timeout per agent"
     )
     authority_reference: ExecutionAuthorityReference | None = None
+    # Server-set owner of the execution. The route overwrites whatever a client
+    # sends here with the authenticated tenant.
+    organization_id: str | None = Field(default=None, exclude=True)
 
 
 class MixtureOfAgentsRequest(BaseModel):
@@ -157,6 +160,9 @@ class MixtureOfAgentsRequest(BaseModel):
         default=3, ge=1, le=5, description="Maximum parallel agents"
     )
     authority_reference: ExecutionAuthorityReference | None = None
+    # Server-set owner of the execution. The route overwrites whatever a client
+    # sends here with the authenticated tenant.
+    organization_id: str | None = Field(default=None, exclude=True)
 
 
 class AgentValidationRequest(BaseModel):

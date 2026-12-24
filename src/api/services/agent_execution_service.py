@@ -598,6 +598,7 @@ class AgentExecutionService:
                     enable_refinement=False,
                     user_id=None,
                     session_id=None,
+                    organization_id=request.organization_id,
                 )
 
                 single_kwargs: dict[str, Any] = {"authority": authority}
@@ -745,6 +746,7 @@ class AgentExecutionService:
                     enable_refinement=False,
                     user_id=None,
                     session_id=None,
+                    organization_id=request.organization_id,
                 )
 
                 agent_specs.append((agent_type, agent_request))
