@@ -748,3 +748,57 @@ def test_external_secrets_declare_v1beta1_target_template_sync_token_annotation(
         assert isinstance(sync_token, str) and sync_token.strip(), (
             f"ExternalSecret/{name} must declare spec.target.template.metadata.annotations['cerebro.research-platform.io/sync-token']"
         )
+
+
+def test_k8s_workloads_source_database_and_redis_urls_with_provable_secret_precedence() -> (
+    None
+):
+    """Checked-in Deployment/research-api and Job/research-db-migrate must provably source DB/Redis URLs from their expected Secrets."""
+    import importlib.util
+    import sys
+
+    gate_path = REPO_ROOT / "scripts" / "cd_cutover_gate.py"
+    spec = importlib.util.spec_from_file_location("cd_cutover_gate_contract", gate_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["cd_cutover_gate_contract"] = mod
+    try:
+        spec.loader.exec_module(mod)
+        (deployment,) = _docs(K8S / "deployment-api.yaml")
+        (job,) = _docs(K8S / "job-migrate.yaml")
+
+        mod.verify_workload_env_sources(
+            "research-platform",
+            "Deployment/research-api",
+            deployment["spec"]["template"]["spec"],
+            mod.EnvSourcePolicy(
+                expected_ref_name="research-platform-secrets",
+                primary_container_name="api",
+                required_vars=("DATABASE_URL", "REDIS_URL"),
+                forbidden_env_vars=("MIGRATION_DATABASE_URL", "ROLES_ADMIN_DATABASE_URL"),
+                disallow_unverified_vars=("DATABASE_URL", "REDIS_URL"),
+                verified_secret_keys=frozenset({"DATABASE_URL", "REDIS_URL"}),
+                live_secret_keys=frozenset({"DATABASE_URL", "REDIS_URL"}),
+            ),
+        )
+        mod.verify_workload_env_sources(
+            "research-platform",
+            "Job/research-db-migrate",
+            job["spec"]["template"]["spec"],
+            mod.EnvSourcePolicy(
+                expected_ref_name="research-platform-migration-secrets",
+                primary_container_name="migrate",
+                required_vars=("MIGRATION_DATABASE_URL",),
+                forbidden_env_vars=("DATABASE_URL", "REDIS_URL", "ROLES_ADMIN_DATABASE_URL"),
+                disallow_unverified_vars=(
+                    "MIGRATION_DATABASE_URL",
+                    "DATABASE_URL",
+                    "REDIS_URL",
+                    "ROLES_ADMIN_DATABASE_URL",
+                ),
+                verified_secret_keys=frozenset({"MIGRATION_DATABASE_URL"}),
+                live_secret_keys=frozenset({"MIGRATION_DATABASE_URL"}),
+            ),
+        )
+    finally:
+        sys.modules.pop("cd_cutover_gate_contract", None)

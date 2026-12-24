@@ -316,7 +316,8 @@ def _make_service(
     *,
     selector: dict[str, str] | None = None,
     port: int = 5432,
-    target_port: int | None = None,
+    target_port: int | str | None = None,
+    port_name: str | None = None,
     cluster_ip: str = "10.96.0.10",
     service_type: str = "ClusterIP",
     external_name: str | None = None,
@@ -330,12 +331,64 @@ def _make_service(
             spec["selector"] = dict(selector)
         spec["clusterIP"] = cluster_ip
         spec["clusterIPs"] = [cluster_ip] if cluster_ip and cluster_ip != "None" else []
-        spec["ports"] = [{"port": port, "targetPort": target_port or port}]
+        port_entry: dict[str, Any] = {
+            "port": port,
+            "targetPort": target_port if target_port is not None else port,
+        }
+        if port_name is not None:
+            port_entry["name"] = port_name
+        spec["ports"] = [port_entry]
     return {
         "apiVersion": "v1",
         "kind": "Service",
         "metadata": {"name": name, "namespace": namespace},
         "spec": spec,
+    }
+
+
+def _make_endpoints(
+    namespace: str,
+    name: str,
+    *,
+    addresses: list[dict[str, Any]] | None = None,
+    not_ready_addresses: list[dict[str, Any]] | None = None,
+    ports: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    subset: dict[str, Any] = {}
+    if addresses:
+        subset["addresses"] = list(addresses)
+    if not_ready_addresses:
+        subset["notReadyAddresses"] = list(not_ready_addresses)
+    if ports is not None:
+        subset["ports"] = list(ports)
+    return {
+        "apiVersion": "v1",
+        "kind": "Endpoints",
+        "metadata": {"name": name, "namespace": namespace},
+        "subsets": [subset] if subset else [],
+    }
+
+
+def _make_endpoint_slice(
+    namespace: str,
+    name: str,
+    service_name: str,
+    *,
+    endpoints: list[dict[str, Any]] | None = None,
+    ports: list[dict[str, Any]] | None = None,
+    address_type: str = "IPv4",
+) -> dict[str, Any]:
+    return {
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": {"kubernetes.io/service-name": service_name},
+        },
+        "addressType": address_type,
+        "endpoints": list(endpoints or []),
+        "ports": list(ports or []),
     }
 
 
@@ -519,6 +572,14 @@ def _write_stub_kubectl(
                 "service": "services",
                 "services": "services",
                 "svc": "services",
+                "endpoint": "endpoints",
+                "endpoints": "endpoints",
+                "ep": "endpoints",
+                "endpointslice": "endpointslices",
+                "endpointslices": "endpointslices",
+                "configmap": "configmaps",
+                "configmaps": "configmaps",
+                "cm": "configmaps",
             }}
             return mapping.get(raw.lower(), raw.lower())
 
@@ -1434,16 +1495,18 @@ def test_staging_cutover_gate_fails_closed_without_confirmations_or_isolation_pr
         "cerebro.research-platform.io/secrets-resource-version": "100",
         "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
     }
+    prod_isolated_dep = _make_deployment(
+        "production",
+        replicas=3,
+        status_replicas=3,
+        template_annotations=prod_pod_gen_ann,
+    )
+    prod_isolated_dep["spec"]["template"]["spec"]["containers"] = _valid_api_containers()
     proven_isolated_state = {
         "namespaces": ["staging", "production"],
         "deployments": [
             _make_deployment("staging", replicas=0),
-            _make_deployment(
-                "production",
-                replicas=3,
-                status_replicas=3,
-                template_annotations=prod_pod_gen_ann,
-            ),
+            prod_isolated_dep,
         ],
         "pods": [
             _make_pod(
@@ -1451,6 +1514,7 @@ def test_staging_cutover_gate_fails_closed_without_confirmations_or_isolation_pr
                 "research-api-prod-1",
                 annotations=prod_pod_gen_ann,
                 creation_timestamp="2026-12-03T10:05:00Z",
+                containers=_valid_api_containers(),
             )
         ],
         "hpas": [_make_hpa("production")],
@@ -1482,6 +1546,68 @@ def test_staging_cutover_gate_fails_closed_without_confirmations_or_isolation_pr
                 selector={"app": "prod-redis"},
                 port=6379,
                 cluster_ip="10.96.2.11",
+            ),
+        ],
+        "endpoints": [
+            _make_endpoints(
+                "staging",
+                "staging-db",
+                addresses=[
+                    {
+                        "ip": "10.244.1.10",
+                        "targetRef": {
+                            "kind": "Pod",
+                            "namespace": "staging",
+                            "name": "staging-postgres-0",
+                        },
+                    }
+                ],
+                ports=[{"port": 5432, "protocol": "TCP"}],
+            ),
+            _make_endpoints(
+                "staging",
+                "staging-redis",
+                addresses=[
+                    {
+                        "ip": "10.244.1.11",
+                        "targetRef": {
+                            "kind": "Pod",
+                            "namespace": "staging",
+                            "name": "staging-redis-0",
+                        },
+                    }
+                ],
+                ports=[{"port": 6379, "protocol": "TCP"}],
+            ),
+            _make_endpoints(
+                "production",
+                "prod-db",
+                addresses=[
+                    {
+                        "ip": "10.244.2.10",
+                        "targetRef": {
+                            "kind": "Pod",
+                            "namespace": "production",
+                            "name": "prod-postgres-0",
+                        },
+                    }
+                ],
+                ports=[{"port": 5432, "protocol": "TCP"}],
+            ),
+            _make_endpoints(
+                "production",
+                "prod-redis",
+                addresses=[
+                    {
+                        "ip": "10.244.2.11",
+                        "targetRef": {
+                            "kind": "Pod",
+                            "namespace": "production",
+                            "name": "prod-redis-0",
+                        },
+                    }
+                ],
+                ports=[{"port": 6379, "protocol": "TCP"}],
             ),
         ],
         "externalsecrets": (
@@ -3891,16 +4017,18 @@ def test_backend_isolation_rejects_ipv6_and_k8s_service_aliases_and_unprovable_i
         "cerebro.research-platform.io/secrets-resource-version": "100",
         "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
     }
+    prod_dep = _make_deployment(
+        "production",
+        replicas=3,
+        status_replicas=3,
+        template_annotations=prod_ann,
+    )
+    prod_dep["spec"]["template"]["spec"]["containers"] = _valid_api_containers()
     state = {
         "namespaces": ["staging", "production"],
         "deployments": [
             _make_deployment("staging", replicas=0),
-            _make_deployment(
-                "production",
-                replicas=3,
-                status_replicas=3,
-                template_annotations=prod_ann,
-            ),
+            prod_dep,
         ],
         "pods": [
             _make_pod(
@@ -3908,6 +4036,7 @@ def test_backend_isolation_rejects_ipv6_and_k8s_service_aliases_and_unprovable_i
                 "research-api-prod-1",
                 annotations=prod_ann,
                 creation_timestamp="2026-12-03T10:05:00Z",
+                containers=_valid_api_containers(),
             )
         ],
         "hpas": [_make_hpa("production")],
@@ -3978,16 +4107,18 @@ def test_backend_isolation_passes_for_distinct_canonical_ipv6_with_pod_generatio
         "cerebro.research-platform.io/secrets-resource-version": "100",
         "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
     }
+    prod_dep = _make_deployment(
+        "production",
+        replicas=3,
+        status_replicas=3,
+        template_annotations=prod_ann,
+    )
+    prod_dep["spec"]["template"]["spec"]["containers"] = _valid_api_containers()
     state = {
         "namespaces": ["staging", "production"],
         "deployments": [
             _make_deployment("staging", replicas=0),
-            _make_deployment(
-                "production",
-                replicas=3,
-                status_replicas=3,
-                template_annotations=prod_ann,
-            ),
+            prod_dep,
         ],
         "pods": [
             _make_pod(
@@ -3995,6 +4126,7 @@ def test_backend_isolation_passes_for_distinct_canonical_ipv6_with_pod_generatio
                 "research-api-prod-1",
                 annotations=prod_ann,
                 creation_timestamp="2026-12-03T10:05:00Z",
+                containers=_valid_api_containers(),
             )
         ],
         "hpas": [_make_hpa("production")],
@@ -4967,3 +5099,2069 @@ def test_parse_pg_target_unit_accepts_clean_urls_and_rejects_routing_overrides()
             )
     finally:
         sys.modules.pop("cd_cutover_gate_unit", None)
+
+
+# ---------------------------------------------------------------------------
+# Wave B (N13 deployment remediation):
+# 1. Service selector overlap, resolved Endpoints/EndpointSlices, named vs numeric targetPort
+# 2. Effective env-source precedence for DATABASE_URL / REDIS_URL / MIGRATION_DATABASE_URL
+# ---------------------------------------------------------------------------
+
+
+def _valid_api_containers() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "api",
+            "env": [{"name": "SKIP_MIGRATIONS", "value": "1"}],
+            "envFrom": [
+                {"configMapRef": {"name": "research-platform-config"}},
+                {"secretRef": {"name": "research-platform-secrets"}},
+            ],
+        }
+    ]
+
+
+def _valid_mig_containers() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "migrate",
+            "envFrom": [
+                {"secretRef": {"name": "research-platform-migration-secrets"}},
+            ],
+        }
+    ]
+
+
+def _make_backend_pod(
+    namespace: str,
+    name: str,
+    *,
+    labels: dict[str, str],
+    pod_ip: str,
+    ports: list[dict[str, Any]] | None = None,
+    uid: str | None = None,
+    phase: str = "Running",
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "name": name,
+        "namespace": namespace,
+        "labels": dict(labels),
+    }
+    if uid is not None:
+        meta["uid"] = uid
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": meta,
+        "spec": {
+            "containers": [
+                {
+                    "name": "db",
+                    "ports": list(ports or []),
+                }
+            ]
+        },
+        "status": {
+            "phase": phase,
+            "podIP": pod_ip,
+            "podIPs": [{"ip": pod_ip}],
+        },
+    }
+
+
+def _make_job_with_template(
+    namespace: str,
+    *,
+    name: str = "research-db-migrate",
+    active: int = 1,
+    template_annotations: dict[str, str] | None = None,
+    containers: list[dict[str, Any]] | None = None,
+    init_containers: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    tpl_meta: dict[str, Any] = {"labels": {"app": "research-db-migrate"}}
+    if template_annotations is not None:
+        tpl_meta["annotations"] = dict(template_annotations)
+    tpl_spec: dict[str, Any] = {}
+    if containers is not None:
+        tpl_spec["containers"] = containers
+    if init_containers is not None:
+        tpl_spec["initContainers"] = init_containers
+    return {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": {"app": "research-db-migrate"},
+        },
+        "spec": {
+            "template": {
+                "metadata": tpl_meta,
+                "spec": tpl_spec,
+            }
+        },
+        "status": {"active": active, "succeeded": 0, "failed": 0},
+    }
+
+
+def _isolated_redis_services_and_endpoints() -> tuple[
+    list[dict[str, Any]], list[dict[str, Any]]
+]:
+    services = [
+        _make_service(
+            "staging",
+            "staging-redis",
+            selector={"app": "staging-redis"},
+            port=6379,
+            cluster_ip="10.96.1.11",
+        ),
+        _make_service(
+            "production",
+            "prod-redis",
+            selector={"app": "prod-redis"},
+            port=6379,
+            cluster_ip="10.96.2.11",
+        ),
+    ]
+    endpoints = [
+        _make_endpoints(
+            "staging",
+            "staging-redis",
+            addresses=[
+                {
+                    "ip": "10.244.1.11",
+                    "targetRef": {
+                        "kind": "Pod",
+                        "namespace": "staging",
+                        "name": "staging-redis-0",
+                    },
+                }
+            ],
+            ports=[{"port": 6379, "protocol": "TCP"}],
+        ),
+        _make_endpoints(
+            "production",
+            "prod-redis",
+            addresses=[
+                {
+                    "ip": "10.244.2.11",
+                    "targetRef": {
+                        "kind": "Pod",
+                        "namespace": "production",
+                        "name": "prod-redis-0",
+                    },
+                }
+            ],
+            ports=[{"port": 6379, "protocol": "TCP"}],
+        ),
+    ]
+    return services, endpoints
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (
+            "same_ns_subset_selectors_overlapping_pod_via_endpoints",
+            "postgresql+asyncpg://u1:p1@stg-pg.data.svc.cluster.local:5432/staging",
+            "postgresql+asyncpg://u2:p2@prod-pg.data.svc.cluster.local:5432/prod",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "data",
+                    "stg-pg",
+                    selector={"app": "postgres"},
+                    port=5432,
+                    cluster_ip="10.96.10.1",
+                ),
+                _make_service(
+                    "data",
+                    "prod-pg",
+                    selector={"app": "postgres", "role": "primary"},
+                    port=5432,
+                    cluster_ip="10.96.10.2",
+                ),
+            ],
+            [
+                _make_endpoints(
+                    "data",
+                    "stg-pg",
+                    addresses=[
+                        {
+                            "ip": "10.244.0.10",
+                            "targetRef": {
+                                "kind": "Pod",
+                                "namespace": "data",
+                                "name": "postgres-0",
+                                "uid": "uid-pg-0",
+                            },
+                        }
+                    ],
+                    ports=[{"port": 5432, "protocol": "TCP"}],
+                ),
+                _make_endpoints(
+                    "data",
+                    "prod-pg",
+                    addresses=[
+                        {
+                            "ip": "10.244.0.10",
+                            "targetRef": {
+                                "kind": "Pod",
+                                "namespace": "data",
+                                "name": "postgres-0",
+                                "uid": "uid-pg-0",
+                            },
+                        }
+                    ],
+                    ports=[{"port": 5432, "protocol": "TCP"}],
+                ),
+            ],
+            [],
+            [
+                _make_backend_pod(
+                    "data",
+                    "postgres-0",
+                    labels={"app": "postgres", "role": "primary"},
+                    pod_ip="10.244.0.10",
+                    ports=[{"name": "pg", "containerPort": 5432, "protocol": "TCP"}],
+                    uid="uid-pg-0",
+                )
+            ],
+            True,
+        ),
+        (
+            "same_ns_orthogonal_selectors_overlapping_live_pod",
+            "postgresql+asyncpg://u1:p1@stg-pg.data.svc.cluster.local:5432/staging",
+            "postgresql+asyncpg://u2:p2@prod-pg.data.svc.cluster.local:5432/prod",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "data",
+                    "stg-pg",
+                    selector={"app": "postgres"},
+                    port=5432,
+                    cluster_ip="10.96.10.1",
+                ),
+                _make_service(
+                    "data",
+                    "prod-pg",
+                    selector={"tier": "db"},
+                    port=5432,
+                    cluster_ip="10.96.10.2",
+                ),
+            ],
+            [],
+            [],
+            [
+                _make_backend_pod(
+                    "data",
+                    "postgres-0",
+                    labels={"app": "postgres", "tier": "db"},
+                    pod_ip="10.244.0.10",
+                    ports=[{"name": "pg", "containerPort": 5432, "protocol": "TCP"}],
+                )
+            ],
+            True,
+        ),
+        (
+            "same_ns_overlapping_selectors_disjoint_current_endpoints",
+            "postgresql+asyncpg://u1:p1@stg-pg.data.svc.cluster.local:5432/staging",
+            "postgresql+asyncpg://u2:p2@prod-pg.data.svc.cluster.local:5432/prod",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "data",
+                    "stg-pg",
+                    selector={"app": "postgres"},
+                    port=5432,
+                    cluster_ip="10.96.10.1",
+                ),
+                _make_service(
+                    "data",
+                    "prod-pg",
+                    selector={"tier": "db"},
+                    port=5432,
+                    cluster_ip="10.96.10.2",
+                ),
+            ],
+            [
+                _make_endpoints(
+                    "data",
+                    "stg-pg",
+                    addresses=[
+                        {
+                            "ip": "10.244.0.10",
+                            "targetRef": {
+                                "kind": "Pod",
+                                "namespace": "data",
+                                "name": "postgres-a",
+                            },
+                        }
+                    ],
+                    ports=[{"port": 5432, "protocol": "TCP"}],
+                ),
+                _make_endpoints(
+                    "data",
+                    "prod-pg",
+                    addresses=[
+                        {
+                            "ip": "10.244.0.11",
+                            "targetRef": {
+                                "kind": "Pod",
+                                "namespace": "data",
+                                "name": "postgres-b",
+                            },
+                        }
+                    ],
+                    ports=[{"port": 5432, "protocol": "TCP"}],
+                ),
+            ],
+            [],
+            [],
+            False,
+        ),
+        (
+            "same_ns_named_vs_numeric_target_port_same_pod",
+            "postgresql+asyncpg://u1:p1@stg-pg.data.svc.cluster.local:5432/staging",
+            "postgresql+asyncpg://u2:p2@prod-pg.data.svc.cluster.local:5432/prod",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "data",
+                    "stg-pg",
+                    selector={"app": "postgres"},
+                    port=5432,
+                    target_port="pg",
+                    port_name="postgres",
+                    cluster_ip="10.96.10.1",
+                ),
+                _make_service(
+                    "data",
+                    "prod-pg",
+                    selector={"app": "postgres"},
+                    port=5432,
+                    target_port=5432,
+                    port_name="postgres",
+                    cluster_ip="10.96.10.2",
+                ),
+            ],
+            [
+                _make_endpoints(
+                    "data",
+                    "stg-pg",
+                    addresses=[
+                        {
+                            "ip": "10.244.0.10",
+                            "targetRef": {
+                                "kind": "Pod",
+                                "namespace": "data",
+                                "name": "postgres-0",
+                            },
+                        }
+                    ],
+                    ports=[{"name": "postgres", "port": 5432, "protocol": "TCP"}],
+                ),
+                _make_endpoints(
+                    "data",
+                    "prod-pg",
+                    addresses=[
+                        {
+                            "ip": "10.244.0.10",
+                            "targetRef": {
+                                "kind": "Pod",
+                                "namespace": "data",
+                                "name": "postgres-0",
+                            },
+                        }
+                    ],
+                    ports=[{"name": "postgres", "port": 5432, "protocol": "TCP"}],
+                ),
+            ],
+            [],
+            [],
+            True,
+        ),
+        (
+            "same_ns_named_target_port_without_endpoints_unprovable",
+            "postgresql+asyncpg://u1:p1@stg-pg.data.svc.cluster.local:5432/staging",
+            "postgresql+asyncpg://u2:p2@prod-pg.data.svc.cluster.local:5432/prod",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "data",
+                    "stg-pg",
+                    selector={"app": "stg-postgres"},
+                    port=5432,
+                    target_port="pg",
+                    cluster_ip="10.96.10.1",
+                ),
+                _make_service(
+                    "data",
+                    "prod-pg",
+                    selector={"app": "prod-postgres"},
+                    port=5432,
+                    target_port=5432,
+                    cluster_ip="10.96.10.2",
+                ),
+            ],
+            [
+                _make_endpoints(
+                    "data",
+                    "prod-pg",
+                    addresses=[
+                        {
+                            "ip": "10.244.0.11",
+                            "targetRef": {
+                                "kind": "Pod",
+                                "namespace": "data",
+                                "name": "prod-postgres-0",
+                            },
+                        }
+                    ],
+                    ports=[{"port": 5432, "protocol": "TCP"}],
+                ),
+            ],
+            [],
+            [],
+            False,
+        ),
+        (
+            "cross_ns_missing_endpoints_unprovable",
+            "postgresql+asyncpg://u1:p1@staging-db:5432/staging",
+            "postgresql+asyncpg://u2:p2@prod-db:5432/prod",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "staging",
+                    "staging-db",
+                    selector={"app": "staging-postgres"},
+                    port=5432,
+                    cluster_ip="10.96.1.10",
+                ),
+                _make_service(
+                    "production",
+                    "prod-db",
+                    selector={"app": "prod-postgres"},
+                    port=5432,
+                    cluster_ip="10.96.2.10",
+                ),
+            ],
+            [],
+            [],
+            [],
+            False,
+        ),
+        (
+            "cross_ns_services_sharing_endpointslice_backend_ip",
+            "postgresql+asyncpg://u1:p1@staging-db:5432/staging",
+            "postgresql+asyncpg://u2:p2@prod-db:5432/prod",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "staging",
+                    "staging-db",
+                    selector={"app": "staging-postgres"},
+                    port=5432,
+                    cluster_ip="10.96.1.10",
+                ),
+                _make_service(
+                    "production",
+                    "prod-db",
+                    selector={"app": "prod-postgres"},
+                    port=5432,
+                    cluster_ip="10.96.2.10",
+                ),
+            ],
+            [],
+            [
+                _make_endpoint_slice(
+                    "staging",
+                    "staging-db-slice",
+                    "staging-db",
+                    endpoints=[{"addresses": ["10.244.9.5"], "conditions": {"ready": True}}],
+                    ports=[{"port": 5432, "protocol": "TCP"}],
+                ),
+                _make_endpoint_slice(
+                    "production",
+                    "prod-db-slice",
+                    "prod-db",
+                    endpoints=[{"addresses": ["10.244.9.5"], "conditions": {"ready": True}}],
+                    ports=[{"port": 5432, "protocol": "TCP"}],
+                ),
+            ],
+            [],
+            True,
+        ),
+        (
+            "cross_ns_services_sharing_not_ready_endpoint_address",
+            "postgresql+asyncpg://u1:p1@staging-db:5432/staging",
+            "postgresql+asyncpg://u2:p2@prod-db:5432/prod",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "staging",
+                    "staging-db",
+                    selector={"app": "staging-postgres"},
+                    port=5432,
+                    cluster_ip="10.96.1.10",
+                ),
+                _make_service(
+                    "production",
+                    "prod-db",
+                    selector={"app": "prod-postgres"},
+                    port=5432,
+                    cluster_ip="10.96.2.10",
+                ),
+            ],
+            [
+                _make_endpoints(
+                    "staging",
+                    "staging-db",
+                    not_ready_addresses=[{"ip": "10.244.9.5"}],
+                    ports=[{"port": 5432, "protocol": "TCP"}],
+                ),
+                _make_endpoints(
+                    "production",
+                    "prod-db",
+                    addresses=[{"ip": "10.244.9.5"}],
+                    ports=[{"port": 5432, "protocol": "TCP"}],
+                ),
+            ],
+            [],
+            [],
+            True,
+        ),
+        (
+            "same_backend_pod_different_ports_sidecar_pgbouncer",
+            "postgresql+asyncpg://u1:p1@stg-pg.data.svc.cluster.local:6432/staging",
+            "postgresql+asyncpg://u2:p2@prod-pg.data.svc.cluster.local:5432/prod",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "data",
+                    "stg-pg",
+                    selector={"app": "stg-pg"},
+                    port=6432,
+                    cluster_ip="10.96.10.1",
+                ),
+                _make_service(
+                    "data",
+                    "prod-pg",
+                    selector={"app": "prod-pg"},
+                    port=5432,
+                    cluster_ip="10.96.10.2",
+                ),
+            ],
+            [
+                _make_endpoints(
+                    "data",
+                    "stg-pg",
+                    addresses=[
+                        {
+                            "ip": "10.244.0.10",
+                            "targetRef": {
+                                "kind": "Pod",
+                                "namespace": "data",
+                                "name": "postgres-0",
+                            },
+                        }
+                    ],
+                    ports=[{"port": 6432, "protocol": "TCP"}],
+                ),
+                _make_endpoints(
+                    "data",
+                    "prod-pg",
+                    addresses=[
+                        {
+                            "ip": "10.244.0.10",
+                            "targetRef": {
+                                "kind": "Pod",
+                                "namespace": "data",
+                                "name": "postgres-0",
+                            },
+                        }
+                    ],
+                    ports=[{"port": 5432, "protocol": "TCP"}],
+                ),
+            ],
+            [],
+            [],
+            False,
+        ),
+        (
+            "direct_pod_ip_vs_service_resolved_endpoint_ip",
+            "postgresql+asyncpg://u1:p1@10.244.9.5:5432/staging",
+            "postgresql+asyncpg://u2:p2@prod-db:5432/prod",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "production",
+                    "prod-db",
+                    selector={"app": "prod-postgres"},
+                    port=5432,
+                    cluster_ip="10.96.2.10",
+                ),
+            ],
+            [
+                _make_endpoints(
+                    "production",
+                    "prod-db",
+                    addresses=[{"ip": "10.244.9.5"}],
+                    ports=[{"port": 5432, "protocol": "TCP"}],
+                ),
+            ],
+            [],
+            [],
+            True,
+        ),
+        (
+            "endpointslice_wildcard_null_port_unprovable",
+            "postgresql+asyncpg://u1:p1@staging-db:5432/staging",
+            "postgresql+asyncpg://u2:p2@prod-db:5432/prod",
+            "redis://:p1@staging-redis:6379/0",
+            "redis://:p2@prod-redis:6379/0",
+            [
+                _make_service(
+                    "staging",
+                    "staging-db",
+                    selector={"app": "staging-postgres"},
+                    port=5432,
+                    cluster_ip="10.96.1.10",
+                ),
+                _make_service(
+                    "production",
+                    "prod-db",
+                    selector={"app": "prod-postgres"},
+                    port=5432,
+                    cluster_ip="10.96.2.10",
+                ),
+            ],
+            [],
+            [
+                _make_endpoint_slice(
+                    "staging",
+                    "staging-db-slice",
+                    "staging-db",
+                    endpoints=[{"addresses": ["10.244.1.10"], "conditions": {"ready": True}}],
+                    ports=[{"port": None, "protocol": "TCP"}],
+                ),
+                _make_endpoint_slice(
+                    "production",
+                    "prod-db-slice",
+                    "prod-db",
+                    endpoints=[{"addresses": ["10.244.2.10"], "conditions": {"ready": True}}],
+                    ports=[{"port": 5432, "protocol": "TCP"}],
+                ),
+            ],
+            [],
+            False,
+        ),
+        (
+            "redis_overlapping_service_selectors_rejected",
+            "postgresql+asyncpg://u1:p1@staging-db:5432/staging",
+            "postgresql+asyncpg://u2:p2@prod-db:5432/prod",
+            "redis://:p1@stg-redis.data.svc.cluster.local:6379/0",
+            "redis://:p2@prod-redis.data.svc.cluster.local:6379/0",
+            [
+                _make_service(
+                    "staging",
+                    "staging-db",
+                    selector={"app": "staging-postgres"},
+                    port=5432,
+                    cluster_ip="10.96.1.10",
+                ),
+                _make_service(
+                    "production",
+                    "prod-db",
+                    selector={"app": "prod-postgres"},
+                    port=5432,
+                    cluster_ip="10.96.2.10",
+                ),
+                _make_service(
+                    "data",
+                    "stg-redis",
+                    selector={"app": "redis"},
+                    port=6379,
+                    cluster_ip="10.96.10.11",
+                ),
+                _make_service(
+                    "data",
+                    "prod-redis",
+                    selector={"app": "redis", "role": "primary"},
+                    port=6379,
+                    cluster_ip="10.96.10.12",
+                ),
+            ],
+            [
+                _make_endpoints(
+                    "staging",
+                    "staging-db",
+                    addresses=[{"ip": "10.244.1.10"}],
+                    ports=[{"port": 5432, "protocol": "TCP"}],
+                ),
+                _make_endpoints(
+                    "production",
+                    "prod-db",
+                    addresses=[{"ip": "10.244.2.10"}],
+                    ports=[{"port": 5432, "protocol": "TCP"}],
+                ),
+                _make_endpoints(
+                    "data",
+                    "stg-redis",
+                    addresses=[{"ip": "10.244.0.20"}],
+                    ports=[{"port": 6379, "protocol": "TCP"}],
+                ),
+                _make_endpoints(
+                    "data",
+                    "prod-redis",
+                    addresses=[{"ip": "10.244.0.20"}],
+                    ports=[{"port": 6379, "protocol": "TCP"}],
+                ),
+            ],
+            [],
+            [],
+            True,
+        ),
+    ],
+)
+def test_backend_isolation_rejects_overlapping_services_selectors_endpoints_and_target_ports(
+    tmp_path: Path,
+    case: tuple[
+        str,
+        str,
+        str,
+        str,
+        str,
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        bool,
+    ],
+) -> None:
+    """Two Services with distinct ClusterIPs/selectors must fail closed on selector overlap, resolved endpoint overlap, named/numeric port ambiguity, or unprovable endpoints."""
+    (
+        case_name,
+        staging_db,
+        prod_db,
+        staging_redis,
+        prod_redis,
+        services,
+        endpoints,
+        endpointslices,
+        backend_pods,
+        expect_shared,
+    ) = case
+    cd = _load_cd()
+    staging_gate = _step_by_name(cd, "deploy-staging", "Fail-closed staging cutover")
+    rendered_staging = _render_k8s_manifest(tmp_path, "staging")
+
+    redis_svcs, redis_eps = _isolated_redis_services_and_endpoints()
+    all_services = [*services, *redis_svcs]
+    all_endpoints = [*endpoints, *redis_eps]
+
+    prod_ann = {
+        "cerebro.research-platform.io/secrets-resource-version": "100",
+        "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
+    }
+    prod_dep = _make_deployment(
+        "production",
+        replicas=3,
+        status_replicas=3,
+        template_annotations=prod_ann,
+    )
+    prod_dep["spec"]["template"]["spec"]["containers"] = _valid_api_containers()
+    state = {
+        "namespaces": ["staging", "production", "data"],
+        "deployments": [
+            _make_deployment("staging", replicas=0),
+            prod_dep,
+        ],
+        "pods": [
+            _make_pod(
+                "production",
+                "research-api-prod-1",
+                annotations=prod_ann,
+                creation_timestamp="2026-12-03T10:05:00Z",
+                containers=_valid_api_containers(),
+            ),
+            *backend_pods,
+        ],
+        "hpas": [_make_hpa("production")],
+        "jobs": [],
+        "services": all_services,
+        "endpoints": all_endpoints,
+        "endpointslices": endpointslices,
+        "externalsecrets": (
+            _default_external_secrets_bundle("staging")
+            + _default_external_secrets_bundle(
+                "production",
+                store_name="prod-secret-store",
+                key_prefix="prod-only",
+            )
+        ),
+        "secrets": (
+            _default_secrets_bundle(
+                "staging",
+                db_url=staging_db,
+                migrator_db_url=staging_db,
+                redis_url=staging_redis,
+            )
+            + _default_secrets_bundle(
+                "production",
+                db_url=prod_db,
+                migrator_db_url=prod_db,
+                redis_url=prod_redis,
+            )
+        ),
+    }
+    case_dir = tmp_path / case_name
+    bin_dir, _, _ = _write_stub_kubectl(case_dir, state)
+    proc, _ = _run_bash_step(
+        staging_gate["run"],
+        bin_dir,
+        case_dir,
+        {
+            "TARGET_NAMESPACE": "staging",
+            "RENDERED_MANIFEST": str(rendered_staging),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true",
+            "REQUIRE_SECRET_DIGEST_PROOF": "1",
+        },
+    )
+    assert proc.returncode != 0, (
+        f"Gate MUST fail closed on {case_name}; got exit 0.\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    combined = (proc.stdout + proc.stderr).lower()
+    if expect_shared:
+        assert "shares verified" in combined, (
+            f"Expected shared verified endpoint error for {case_name}, got: {combined}"
+        )
+    else:
+        assert "cannot prove" in combined or "cannot verify" in combined, (
+            f"Expected unprovable backend isolation error for {case_name}, got: {combined}"
+        )
+
+
+def test_backend_isolation_passes_for_disjoint_services_with_resolved_endpoints_and_named_target_port(
+    tmp_path: Path,
+) -> None:
+    """Positive control: same-namespace Services with conflicting selectors, resolved disjoint endpoints, and resolved named targetPort MUST pass."""
+    cd = _load_cd()
+    staging_gate = _step_by_name(cd, "deploy-staging", "Fail-closed staging cutover")
+    rendered_staging = _render_k8s_manifest(tmp_path, "staging")
+
+    redis_svcs, redis_eps = _isolated_redis_services_and_endpoints()
+    prod_ann = {
+        "cerebro.research-platform.io/secrets-resource-version": "100",
+        "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
+    }
+    prod_dep = _make_deployment(
+        "production",
+        replicas=3,
+        status_replicas=3,
+        template_annotations=prod_ann,
+    )
+    prod_dep["spec"]["template"]["spec"]["containers"] = _valid_api_containers()
+    state = {
+        "namespaces": ["staging", "production", "data"],
+        "deployments": [
+            _make_deployment("staging", replicas=0),
+            prod_dep,
+        ],
+        "pods": [
+            _make_pod(
+                "production",
+                "research-api-prod-1",
+                annotations=prod_ann,
+                creation_timestamp="2026-12-03T10:05:00Z",
+                containers=_valid_api_containers(),
+            ),
+            _make_backend_pod(
+                "data",
+                "stg-pg-0",
+                labels={"app": "postgres", "env": "staging"},
+                pod_ip="10.244.1.10",
+                ports=[{"name": "pg", "containerPort": 5432, "protocol": "TCP"}],
+                uid="uid-stg-pg",
+            ),
+            _make_backend_pod(
+                "data",
+                "prod-pg-0",
+                labels={"app": "postgres", "env": "production"},
+                pod_ip="10.244.2.10",
+                ports=[{"name": "pg", "containerPort": 5432, "protocol": "TCP"}],
+                uid="uid-prod-pg",
+            ),
+        ],
+        "hpas": [_make_hpa("production")],
+        "jobs": [],
+        "services": [
+            _make_service(
+                "data",
+                "stg-pg",
+                selector={"app": "postgres", "env": "staging"},
+                port=5432,
+                target_port="pg",
+                port_name="postgres",
+                cluster_ip="10.96.10.1",
+            ),
+            _make_service(
+                "data",
+                "prod-pg",
+                selector={"app": "postgres", "env": "production"},
+                port=5432,
+                target_port=5432,
+                port_name="postgres",
+                cluster_ip="10.96.10.2",
+            ),
+            *redis_svcs,
+        ],
+        "endpoints": [
+            _make_endpoints(
+                "data",
+                "stg-pg",
+                addresses=[
+                    {
+                        "ip": "10.244.1.10",
+                        "targetRef": {
+                            "kind": "Pod",
+                            "namespace": "data",
+                            "name": "stg-pg-0",
+                            "uid": "uid-stg-pg",
+                        },
+                    }
+                ],
+                ports=[{"name": "postgres", "port": 5432, "protocol": "TCP"}],
+            ),
+            _make_endpoints(
+                "data",
+                "prod-pg",
+                addresses=[
+                    {
+                        "ip": "10.244.2.10",
+                        "targetRef": {
+                            "kind": "Pod",
+                            "namespace": "data",
+                            "name": "prod-pg-0",
+                            "uid": "uid-prod-pg",
+                        },
+                    }
+                ],
+                ports=[{"name": "postgres", "port": 5432, "protocol": "TCP"}],
+            ),
+            *redis_eps,
+        ],
+        "endpointslices": [],
+        "externalsecrets": (
+            _default_external_secrets_bundle("staging")
+            + _default_external_secrets_bundle(
+                "production",
+                store_name="prod-secret-store",
+                key_prefix="prod-only",
+            )
+        ),
+        "secrets": (
+            _default_secrets_bundle(
+                "staging",
+                db_url="postgresql+asyncpg://u1:p1@stg-pg.data.svc.cluster.local:5432/staging",
+                redis_url="redis://:p1@staging-redis:6379/0",
+            )
+            + _default_secrets_bundle(
+                "production",
+                db_url="postgresql+asyncpg://u2:p2@prod-pg.data.svc.cluster.local:5432/prod",
+                redis_url="redis://:p2@prod-redis:6379/0",
+            )
+        ),
+    }
+    case_dir = tmp_path / "disjoint_services_ok"
+    bin_dir, _, _ = _write_stub_kubectl(case_dir, state)
+    proc, _ = _run_bash_step(
+        staging_gate["run"],
+        bin_dir,
+        case_dir,
+        {
+            "TARGET_NAMESPACE": "staging",
+            "RENDERED_MANIFEST": str(rendered_staging),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true",
+            "REQUIRE_SECRET_DIGEST_PROOF": "1",
+        },
+    )
+    assert proc.returncode == 0, (
+        f"Disjoint conflicting selectors with resolved Endpoints and named targetPort should pass:\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (
+            "api_pod_secret_then_configmap_overrides_database_url",
+            _valid_api_containers(),
+            [
+                {
+                    "name": "api",
+                    "envFrom": [
+                        {"secretRef": {"name": "research-platform-secrets"}},
+                        {"configMapRef": {"name": "research-platform-config"}},
+                    ],
+                }
+            ],
+            None,
+            [],
+            [],
+        ),
+        (
+            "api_deployment_template_secret_then_configmap",
+            [
+                {
+                    "name": "api",
+                    "envFrom": [
+                        {"secretRef": {"name": "research-platform-secrets"}},
+                        {"configMapRef": {"name": "research-platform-config"}},
+                    ],
+                }
+            ],
+            _valid_api_containers(),
+            None,
+            [],
+            [],
+        ),
+        (
+            "api_pod_later_configmap_with_matching_prefix_DATA",
+            _valid_api_containers(),
+            [
+                {
+                    "name": "api",
+                    "envFrom": [
+                        {"secretRef": {"name": "research-platform-secrets"}},
+                        {
+                            "configMapRef": {"name": "override-cm"},
+                            "prefix": "DATA",
+                        },
+                    ],
+                }
+            ],
+            None,
+            [],
+            [],
+        ),
+        (
+            "api_pod_later_configmap_with_matching_prefix_REDIS",
+            _valid_api_containers(),
+            [
+                {
+                    "name": "api",
+                    "envFrom": [
+                        {"secretRef": {"name": "research-platform-secrets"}},
+                        {
+                            "configMapRef": {"name": "override-cm"},
+                            "prefix": "REDIS_",
+                        },
+                    ],
+                }
+            ],
+            None,
+            [],
+            [],
+        ),
+        (
+            "api_pod_expected_secret_with_prefix_hides_database_url",
+            _valid_api_containers(),
+            [
+                {
+                    "name": "api",
+                    "envFrom": [
+                        {
+                            "secretRef": {"name": "research-platform-secrets"},
+                            "prefix": "APP_",
+                        }
+                    ],
+                }
+            ],
+            None,
+            [],
+            [],
+        ),
+        (
+            "api_pod_expected_secret_optional_true",
+            _valid_api_containers(),
+            [
+                {
+                    "name": "api",
+                    "envFrom": [
+                        {"configMapRef": {"name": "research-platform-config"}},
+                        {
+                            "secretRef": {
+                                "name": "research-platform-secrets",
+                                "optional": True,
+                            }
+                        },
+                    ],
+                }
+            ],
+            None,
+            [],
+            [],
+        ),
+        (
+            "api_pod_missing_expected_secret_in_envfrom_and_env",
+            _valid_api_containers(),
+            [
+                {
+                    "name": "api",
+                    "envFrom": [
+                        {"configMapRef": {"name": "research-platform-config"}},
+                    ],
+                }
+            ],
+            None,
+            [],
+            [],
+        ),
+        (
+            "api_pod_missing_spec_containers",
+            _valid_api_containers(),
+            None,
+            None,
+            [],
+            [],
+        ),
+        (
+            "api_pod_explicit_env_configmap_key_ref_overrides_database_url",
+            _valid_api_containers(),
+            [
+                {
+                    "name": "api",
+                    "envFrom": [
+                        {"configMapRef": {"name": "research-platform-config"}},
+                        {"secretRef": {"name": "research-platform-secrets"}},
+                    ],
+                    "env": [
+                        {
+                            "name": "DATABASE_URL",
+                            "valueFrom": {
+                                "configMapKeyRef": {
+                                    "name": "research-platform-config",
+                                    "key": "DATABASE_URL",
+                                }
+                            },
+                        }
+                    ],
+                }
+            ],
+            None,
+            [],
+            [],
+        ),
+        (
+            "api_pod_explicit_env_wrong_secret_key_ref_overrides_redis_url",
+            _valid_api_containers(),
+            [
+                {
+                    "name": "api",
+                    "envFrom": [
+                        {"configMapRef": {"name": "research-platform-config"}},
+                        {"secretRef": {"name": "research-platform-secrets"}},
+                    ],
+                    "env": [
+                        {
+                            "name": "REDIS_URL",
+                            "valueFrom": {
+                                "secretKeyRef": {
+                                    "name": "research-platform-secrets",
+                                    "key": "OTHER_REDIS_URL",
+                                }
+                            },
+                        }
+                    ],
+                }
+            ],
+            None,
+            [],
+            [],
+        ),
+        (
+            "api_pod_explicit_env_optional_secret_key_ref",
+            _valid_api_containers(),
+            [
+                {
+                    "name": "api",
+                    "env": [
+                        {
+                            "name": "DATABASE_URL",
+                            "valueFrom": {
+                                "secretKeyRef": {
+                                    "name": "research-platform-secrets",
+                                    "key": "DATABASE_URL",
+                                    "optional": True,
+                                }
+                            },
+                        },
+                        {
+                            "name": "REDIS_URL",
+                            "valueFrom": {
+                                "secretKeyRef": {
+                                    "name": "research-platform-secrets",
+                                    "key": "REDIS_URL",
+                                }
+                            },
+                        },
+                    ],
+                }
+            ],
+            None,
+            [],
+            [],
+        ),
+        (
+            "api_pod_explicit_env_duplicate_database_url_ambiguous",
+            _valid_api_containers(),
+            [
+                {
+                    "name": "api",
+                    "envFrom": [
+                        {"secretRef": {"name": "research-platform-secrets"}},
+                    ],
+                    "env": [
+                        {
+                            "name": "DATABASE_URL",
+                            "value": "postgresql+asyncpg://u:p@[2001:db8::1]:5432/staging",
+                        },
+                        {
+                            "name": "DATABASE_URL",
+                            "valueFrom": {
+                                "secretKeyRef": {
+                                    "name": "research-platform-secrets",
+                                    "key": "DATABASE_URL",
+                                }
+                            },
+                        },
+                    ],
+                }
+            ],
+            None,
+            [],
+            [],
+        ),
+        (
+            "api_pod_init_container_overrides_database_url",
+            _valid_api_containers(),
+            _valid_api_containers(),
+            [
+                {
+                    "name": "db-init",
+                    "envFrom": [
+                        {"configMapRef": {"name": "research-platform-config"}},
+                    ],
+                }
+            ],
+            [],
+            [],
+        ),
+        (
+            "mig_pod_secret_then_configmap_overrides_migration_url",
+            _valid_api_containers(),
+            _valid_api_containers(),
+            None,
+            [
+                _make_job_with_template(
+                    "production",
+                    active=1,
+                    template_annotations={
+                        "cerebro.research-platform.io/migration-secrets-resource-version": "200",
+                        "cerebro.research-platform.io/migration-secrets-sync-token": "prior-sync-token",
+                    },
+                    containers=_valid_mig_containers(),
+                )
+            ],
+            [
+                _make_pod(
+                    "production",
+                    "research-db-migrate-1",
+                    labels={"app": "research-db-migrate"},
+                    annotations={
+                        "cerebro.research-platform.io/migration-secrets-resource-version": "200",
+                        "cerebro.research-platform.io/migration-secrets-sync-token": "prior-sync-token",
+                    },
+                    creation_timestamp="2026-12-03T10:05:00Z",
+                    containers=[
+                        {
+                            "name": "migrate",
+                            "envFrom": [
+                                {
+                                    "secretRef": {
+                                        "name": "research-platform-migration-secrets"
+                                    }
+                                },
+                                {
+                                    "configMapRef": {
+                                        "name": "research-platform-config"
+                                    }
+                                },
+                            ],
+                        }
+                    ],
+                )
+            ],
+        ),
+        (
+            "mig_job_template_secret_then_configmap",
+            _valid_api_containers(),
+            _valid_api_containers(),
+            None,
+            [
+                _make_job_with_template(
+                    "production",
+                    active=1,
+                    template_annotations={
+                        "cerebro.research-platform.io/migration-secrets-resource-version": "200",
+                        "cerebro.research-platform.io/migration-secrets-sync-token": "prior-sync-token",
+                    },
+                    containers=[
+                        {
+                            "name": "migrate",
+                            "envFrom": [
+                                {
+                                    "secretRef": {
+                                        "name": "research-platform-migration-secrets"
+                                    }
+                                },
+                                {
+                                    "configMapRef": {
+                                        "name": "research-platform-config"
+                                    }
+                                },
+                            ],
+                        }
+                    ],
+                )
+            ],
+            [
+                _make_pod(
+                    "production",
+                    "research-db-migrate-1",
+                    labels={"app": "research-db-migrate"},
+                    annotations={
+                        "cerebro.research-platform.io/migration-secrets-resource-version": "200",
+                        "cerebro.research-platform.io/migration-secrets-sync-token": "prior-sync-token",
+                    },
+                    creation_timestamp="2026-12-03T10:05:00Z",
+                    containers=_valid_mig_containers(),
+                )
+            ],
+        ),
+        (
+            "mig_pod_configmap_before_secret_exposes_database_url",
+            _valid_api_containers(),
+            _valid_api_containers(),
+            None,
+            [
+                _make_job_with_template(
+                    "production",
+                    active=1,
+                    template_annotations={
+                        "cerebro.research-platform.io/migration-secrets-resource-version": "200",
+                        "cerebro.research-platform.io/migration-secrets-sync-token": "prior-sync-token",
+                    },
+                    containers=_valid_mig_containers(),
+                )
+            ],
+            [
+                _make_pod(
+                    "production",
+                    "research-db-migrate-1",
+                    labels={"app": "research-db-migrate"},
+                    annotations={
+                        "cerebro.research-platform.io/migration-secrets-resource-version": "200",
+                        "cerebro.research-platform.io/migration-secrets-sync-token": "prior-sync-token",
+                    },
+                    creation_timestamp="2026-12-03T10:05:00Z",
+                    containers=[
+                        {
+                            "name": "migrate",
+                            "envFrom": [
+                                {
+                                    "configMapRef": {
+                                        "name": "research-platform-config"
+                                    }
+                                },
+                                {
+                                    "secretRef": {
+                                        "name": "research-platform-migration-secrets"
+                                    }
+                                },
+                            ],
+                        }
+                    ],
+                )
+            ],
+        ),
+        (
+            "mig_pod_later_configmap_with_prefix_MIGRATION",
+            _valid_api_containers(),
+            _valid_api_containers(),
+            None,
+            [],
+            [
+                _make_pod(
+                    "production",
+                    "research-db-migrate-1",
+                    labels={"app": "research-db-migrate"},
+                    annotations={
+                        "cerebro.research-platform.io/migration-secrets-resource-version": "200",
+                        "cerebro.research-platform.io/migration-secrets-sync-token": "prior-sync-token",
+                    },
+                    creation_timestamp="2026-12-03T10:05:00Z",
+                    containers=[
+                        {
+                            "name": "migrate",
+                            "envFrom": [
+                                {
+                                    "secretRef": {
+                                        "name": "research-platform-migration-secrets"
+                                    }
+                                },
+                                {
+                                    "configMapRef": {"name": "override-cm"},
+                                    "prefix": "MIGRATION_",
+                                },
+                            ],
+                        }
+                    ],
+                )
+            ],
+        ),
+        (
+            "mig_pod_expected_secret_with_prefix",
+            _valid_api_containers(),
+            _valid_api_containers(),
+            None,
+            [],
+            [
+                _make_pod(
+                    "production",
+                    "research-db-migrate-1",
+                    labels={"app": "research-db-migrate"},
+                    annotations={
+                        "cerebro.research-platform.io/migration-secrets-resource-version": "200",
+                        "cerebro.research-platform.io/migration-secrets-sync-token": "prior-sync-token",
+                    },
+                    creation_timestamp="2026-12-03T10:05:00Z",
+                    containers=[
+                        {
+                            "name": "migrate",
+                            "envFrom": [
+                                {
+                                    "secretRef": {
+                                        "name": "research-platform-migration-secrets"
+                                    },
+                                    "prefix": "DB_",
+                                },
+                            ],
+                        }
+                    ],
+                )
+            ],
+        ),
+        (
+            "mig_pod_explicit_env_inline_migration_database_url",
+            _valid_api_containers(),
+            _valid_api_containers(),
+            None,
+            [],
+            [
+                _make_pod(
+                    "production",
+                    "research-db-migrate-1",
+                    labels={"app": "research-db-migrate"},
+                    annotations={
+                        "cerebro.research-platform.io/migration-secrets-resource-version": "200",
+                        "cerebro.research-platform.io/migration-secrets-sync-token": "prior-sync-token",
+                    },
+                    creation_timestamp="2026-12-03T10:05:00Z",
+                    containers=[
+                        {
+                            "name": "migrate",
+                            "envFrom": [
+                                {
+                                    "secretRef": {
+                                        "name": "research-platform-migration-secrets"
+                                    }
+                                }
+                            ],
+                            "env": [
+                                {
+                                    "name": "MIGRATION_DATABASE_URL",
+                                    "value": "postgresql://u:p@[2001:db8::1]:5432/staging",
+                                }
+                            ],
+                        }
+                    ],
+                )
+            ],
+        ),
+        (
+            "mig_pod_explicit_env_inline_database_url",
+            _valid_api_containers(),
+            _valid_api_containers(),
+            None,
+            [],
+            [
+                _make_pod(
+                    "production",
+                    "research-db-migrate-1",
+                    labels={"app": "research-db-migrate"},
+                    annotations={
+                        "cerebro.research-platform.io/migration-secrets-resource-version": "200",
+                        "cerebro.research-platform.io/migration-secrets-sync-token": "prior-sync-token",
+                    },
+                    creation_timestamp="2026-12-03T10:05:00Z",
+                    containers=[
+                        {
+                            "name": "migrate",
+                            "envFrom": [
+                                {
+                                    "secretRef": {
+                                        "name": "research-platform-migration-secrets"
+                                    }
+                                }
+                            ],
+                            "env": [
+                                {
+                                    "name": "DATABASE_URL",
+                                    "value": "postgresql://u:p@[2001:db8::1]:5432/staging",
+                                }
+                            ],
+                        }
+                    ],
+                )
+            ],
+        ),
+        (
+            "mig_pod_missing_containers_spec",
+            _valid_api_containers(),
+            _valid_api_containers(),
+            None,
+            [],
+            [
+                _make_pod(
+                    "production",
+                    "research-db-migrate-1",
+                    labels={"app": "research-db-migrate"},
+                    annotations={
+                        "cerebro.research-platform.io/migration-secrets-resource-version": "200",
+                        "cerebro.research-platform.io/migration-secrets-sync-token": "prior-sync-token",
+                    },
+                    creation_timestamp="2026-12-03T10:05:00Z",
+                    containers=None,
+                )
+            ],
+        ),
+    ],
+)
+def test_peer_env_source_precedence_rejects_configmap_override_prefixes_and_template_drift(
+    tmp_path: Path,
+    case: tuple[
+        str,
+        list[dict[str, Any]],
+        list[dict[str, Any]] | None,
+        list[dict[str, Any]] | None,
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+    ],
+) -> None:
+    """Peer API and migration templates/pods with matching Secret/token stamps MUST fail closed whenever DATABASE_URL/REDIS_URL/MIGRATION_DATABASE_URL precedence is overridden or unprovable."""
+    (
+        case_name,
+        dep_containers,
+        pod_containers,
+        pod_init_containers,
+        extra_jobs,
+        extra_mig_pods,
+    ) = case
+    cd = _load_cd()
+    staging_gate = _step_by_name(cd, "deploy-staging", "Fail-closed staging cutover")
+    rendered_staging = _render_k8s_manifest(tmp_path, "staging")
+
+    matching_ann = {
+        "cerebro.research-platform.io/secrets-resource-version": "200",
+        "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
+    }
+    prod_dep = _make_deployment(
+        "production",
+        replicas=3,
+        status_replicas=3,
+        template_annotations=matching_ann,
+    )
+    prod_dep["spec"]["template"]["spec"]["containers"] = dep_containers
+    api_pod = _make_pod(
+        "production",
+        "research-api-prod-1",
+        annotations=matching_ann,
+        creation_timestamp="2026-12-03T10:05:00Z",
+        containers=pod_containers,
+    )
+    if pod_init_containers is not None:
+        api_pod.setdefault("spec", {})["initContainers"] = pod_init_containers
+
+    state = {
+        "namespaces": ["staging", "production"],
+        "deployments": [
+            _make_deployment("staging", replicas=0),
+            prod_dep,
+        ],
+        "pods": [api_pod, *extra_mig_pods],
+        "hpas": [_make_hpa("production")],
+        "jobs": extra_jobs,
+        "services": [],
+        "externalsecrets": (
+            _default_external_secrets_bundle("staging")
+            + _default_external_secrets_bundle(
+                "production",
+                store_name="prod-secret-store",
+                key_prefix="prod-only",
+                refresh_time="2026-12-03T10:00:00Z",
+            )
+        ),
+        "secrets": (
+            _default_secrets_bundle(
+                "staging",
+                db_url="postgresql+asyncpg://u1:p1@[2001:db8::1]:5432/staging",
+                redis_url="redis://:p1@[2001:db8::11]:6379/0",
+            )
+            + _default_secrets_bundle(
+                "production",
+                db_url="postgresql+asyncpg://u2:p2@[2001:db8::2]:5432/prod",
+                redis_url="redis://:p2@[2001:db8::12]:6379/0",
+                resource_version="200",
+            )
+        ),
+    }
+    case_dir = tmp_path / case_name
+    bin_dir, _, _ = _write_stub_kubectl(case_dir, state)
+    proc, _ = _run_bash_step(
+        staging_gate["run"],
+        bin_dir,
+        case_dir,
+        {
+            "TARGET_NAMESPACE": "staging",
+            "RENDERED_MANIFEST": str(rendered_staging),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true",
+            "REQUIRE_SECRET_DIGEST_PROOF": "1",
+        },
+    )
+    assert proc.returncode != 0, (
+        f"Gate MUST fail closed on {case_name} when effective env source is overridden or unprovable!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("case_name", "api_containers", "mig_jobs", "mig_pods"),
+    [
+        (
+            "configmap_before_secret_plus_disjoint_prefixed_later_configmap",
+            [
+                {
+                    "name": "api",
+                    "env": [{"name": "SKIP_MIGRATIONS", "value": "1"}],
+                    "envFrom": [
+                        {"configMapRef": {"name": "research-platform-config"}},
+                        {"secretRef": {"name": "research-platform-secrets"}},
+                        {
+                            "configMapRef": {"name": "feature-flags"},
+                            "prefix": "FEATURE_",
+                        },
+                    ],
+                }
+            ],
+            [],
+            [],
+        ),
+        (
+            "secret_then_configmap_restored_by_explicit_non_optional_secret_key_refs",
+            [
+                {
+                    "name": "api",
+                    "envFrom": [
+                        {"secretRef": {"name": "research-platform-secrets"}},
+                        {"configMapRef": {"name": "research-platform-config"}},
+                    ],
+                    "env": [
+                        {
+                            "name": "DATABASE_URL",
+                            "valueFrom": {
+                                "secretKeyRef": {
+                                    "name": "research-platform-secrets",
+                                    "key": "DATABASE_URL",
+                                }
+                            },
+                        },
+                        {
+                            "name": "REDIS_URL",
+                            "valueFrom": {
+                                "secretKeyRef": {
+                                    "name": "research-platform-secrets",
+                                    "key": "REDIS_URL",
+                                }
+                            },
+                        },
+                    ],
+                }
+            ],
+            [],
+            [],
+        ),
+        (
+            "clean_active_peer_migration_job_and_pod",
+            _valid_api_containers(),
+            [
+                _make_job_with_template(
+                    "production",
+                    active=1,
+                    template_annotations={
+                        "cerebro.research-platform.io/migration-secrets-resource-version": "200",
+                        "cerebro.research-platform.io/migration-secrets-sync-token": "prior-sync-token",
+                    },
+                    containers=_valid_mig_containers(),
+                )
+            ],
+            [
+                _make_pod(
+                    "production",
+                    "research-db-migrate-1",
+                    labels={"app": "research-db-migrate"},
+                    annotations={
+                        "cerebro.research-platform.io/migration-secrets-resource-version": "200",
+                        "cerebro.research-platform.io/migration-secrets-sync-token": "prior-sync-token",
+                    },
+                    creation_timestamp="2026-12-03T10:05:00Z",
+                    containers=_valid_mig_containers(),
+                )
+            ],
+        ),
+    ],
+)
+def test_peer_env_source_precedence_allows_provable_safe_configurations(
+    tmp_path: Path,
+    case_name: str,
+    api_containers: list[dict[str, Any]],
+    mig_jobs: list[dict[str, Any]],
+    mig_pods: list[dict[str, Any]],
+) -> None:
+    """Positive control: provably safe Secret precedence configurations on peer API and migration workloads MUST pass."""
+    cd = _load_cd()
+    staging_gate = _step_by_name(cd, "deploy-staging", "Fail-closed staging cutover")
+    rendered_staging = _render_k8s_manifest(tmp_path, "staging")
+
+    matching_ann = {
+        "cerebro.research-platform.io/secrets-resource-version": "200",
+        "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
+    }
+    prod_dep = _make_deployment(
+        "production",
+        replicas=3,
+        status_replicas=3,
+        template_annotations=matching_ann,
+    )
+    prod_dep["spec"]["template"]["spec"]["containers"] = api_containers
+    state = {
+        "namespaces": ["staging", "production"],
+        "deployments": [
+            _make_deployment("staging", replicas=0),
+            prod_dep,
+        ],
+        "pods": [
+            _make_pod(
+                "production",
+                "research-api-prod-1",
+                annotations=matching_ann,
+                creation_timestamp="2026-12-03T10:05:00Z",
+                containers=api_containers,
+            ),
+            *mig_pods,
+        ],
+        "hpas": [_make_hpa("production")],
+        "jobs": mig_jobs,
+        "services": [],
+        "externalsecrets": (
+            _default_external_secrets_bundle("staging")
+            + _default_external_secrets_bundle(
+                "production",
+                store_name="prod-secret-store",
+                key_prefix="prod-only",
+                refresh_time="2026-12-03T10:00:00Z",
+            )
+        ),
+        "secrets": (
+            _default_secrets_bundle(
+                "staging",
+                db_url="postgresql+asyncpg://u1:p1@[2001:db8::1]:5432/staging",
+                redis_url="redis://:p1@[2001:db8::11]:6379/0",
+            )
+            + _default_secrets_bundle(
+                "production",
+                db_url="postgresql+asyncpg://u2:p2@[2001:db8::2]:5432/prod",
+                redis_url="redis://:p2@[2001:db8::12]:6379/0",
+                resource_version="200",
+            )
+        ),
+    }
+    case_dir = tmp_path / case_name
+    bin_dir, _, _ = _write_stub_kubectl(case_dir, state)
+    proc, _ = _run_bash_step(
+        staging_gate["run"],
+        bin_dir,
+        case_dir,
+        {
+            "TARGET_NAMESPACE": "staging",
+            "RENDERED_MANIFEST": str(rendered_staging),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true",
+            "REQUIRE_SECRET_DIGEST_PROOF": "1",
+        },
+    )
+    assert proc.returncode == 0, (
+        f"Provably safe env-source configuration ({case_name}) should pass:\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation_kind",
+    [
+        "flip_api_envfrom_secret_before_configmap",
+        "add_configmap_after_mig_secret",
+    ],
+)
+def test_rendered_target_manifest_rejects_unprovable_env_source_precedence(
+    tmp_path: Path,
+    mutation_kind: str,
+) -> None:
+    """Target rendered Deployment/research-api and Job/research-db-migrate must also satisfy Secret precedence."""
+    rendered = _render_k8s_manifest(tmp_path, "staging")
+    docs = [d for d in yaml.safe_load_all(rendered.read_text(encoding="utf-8")) if d]
+    for doc in docs:
+        if (
+            mutation_kind == "flip_api_envfrom_secret_before_configmap"
+            and doc.get("kind") == "Deployment"
+            and (doc.get("metadata") or {}).get("name") == "research-api"
+        ):
+            doc["spec"]["template"]["spec"]["containers"][0]["envFrom"] = [
+                {"secretRef": {"name": "research-platform-secrets"}},
+                {"configMapRef": {"name": "research-platform-config"}},
+            ]
+        elif (
+            mutation_kind == "add_configmap_after_mig_secret"
+            and doc.get("kind") == "Job"
+            and (doc.get("metadata") or {}).get("name") == "research-db-migrate"
+        ):
+            doc["spec"]["template"]["spec"]["containers"][0]["envFrom"] = [
+                {"secretRef": {"name": "research-platform-migration-secrets"}},
+                {"configMapRef": {"name": "research-platform-config"}},
+            ]
+    mutated = tmp_path / f"mutated-{mutation_kind}.yaml"
+    mutated.write_text(yaml.safe_dump_all(docs), encoding="utf-8")
+
+    state = {
+        "namespaces": ["staging"],
+        "deployments": [_make_deployment("staging", replicas=0)],
+        "pods": [],
+        "hpas": [],
+        "jobs": [],
+        "services": [],
+        "externalsecrets": _default_external_secrets_bundle("staging"),
+        "secrets": _default_secrets_bundle("staging"),
+    }
+    case_dir = tmp_path / mutation_kind
+    bin_dir, _, _ = _write_stub_kubectl(case_dir, state)
+    proc, _ = _run_bash_step(
+        "python3 scripts/cd_cutover_gate.py",
+        bin_dir,
+        case_dir,
+        {
+            "TARGET_NAMESPACE": "staging",
+            "RENDERED_MANIFEST": str(mutated),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true",
+            "REQUIRE_SECRET_DIGEST_PROOF": "0",
+        },
+    )
+    assert proc.returncode != 0, (
+        f"Gate MUST reject mutated rendered manifest ({mutation_kind}); got exit 0.\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+
+
+def test_cd_cutover_gate_service_and_env_precedence_unit_edge_cases() -> None:
+    """Direct unit checks for selector disjointness, ClusterIP Service overlap, FQDN EndpointSlices, and env precedence edge cases."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("cd_cutover_gate_wave_b", GATE_SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["cd_cutover_gate_wave_b"] = mod
+    try:
+        spec.loader.exec_module(mod)
+
+        # 1. Selector disjointness semantics.
+        assert not mod._selectors_provably_disjoint(
+            (("app", "postgres"),),
+            (("app", "postgres"), ("role", "primary")),
+        )
+        assert not mod._selectors_provably_disjoint(
+            (("app", "postgres"),),
+            (("tier", "db"),),
+        )
+        assert not mod._selectors_provably_disjoint((), (("app", "postgres"),))
+        assert mod._selectors_provably_disjoint(
+            (("app", "postgres"), ("env", "staging")),
+            (("app", "postgres"), ("env", "production")),
+        )
+
+        # 2. ClusterIP-only URLs pointing to two overlapping same-ns Services still trigger pairwise check.
+        svc_a = _make_service(
+            "data", "stg-pg", selector={"app": "postgres"}, port=5432, cluster_ip="10.96.10.1"
+        )
+        svc_b = _make_service(
+            "data", "prod-pg", selector={"tier": "db"}, port=5432, cluster_ip="10.96.10.2"
+        )
+        ep_a = _make_endpoints(
+            "data", "stg-pg", addresses=[{"ip": "10.244.1.1"}], ports=[{"port": 5432}]
+        )
+        ep_b = _make_endpoints(
+            "data", "prod-pg", addresses=[{"ip": "10.244.1.2"}], ports=[{"port": 5432}]
+        )
+        idx = mod._build_cluster_index(
+            "staging",
+            [svc_a, svc_b],
+            all_endpoints=[ep_a, ep_b],
+        )
+        t_pg = mod.parse_pg_target("postgresql+asyncpg://u:p@10.96.10.1:5432/stg", "staging", idx)
+        o_pg = mod.parse_pg_target("postgresql+asyncpg://u:p@10.96.10.2:5432/prod", "production", idx)
+        assert t_pg is not None and o_pg is not None
+        ok_redis = {
+            "ids": {("ip", "10.244.9.1", 6379)},
+            "primary": {("ip", "10.244.9.1", 6379)},
+            "families": {"ip"},
+            "provable": True,
+            "services": (),
+        }
+        other_redis = {
+            "ids": {("ip", "10.244.9.2", 6379)},
+            "primary": {("ip", "10.244.9.2", 6379)},
+            "families": {"ip"},
+            "provable": True,
+            "services": (),
+        }
+        with pytest.raises(SystemExit, match="overlapping Service selectors"):
+            mod._verify_peer_backend_isolation(
+                "production",
+                {"pg": t_pg, "redis": ok_redis},
+                {"pg": o_pg, "redis": other_redis},
+                ["active"],
+                "staging",
+            )
+
+        # 3. FQDN EndpointSlice must fail closed (provable=False).
+        fqdn_slice = _make_endpoint_slice(
+            "data",
+            "stg-pg-fqdn",
+            "stg-pg",
+            endpoints=[{"addresses": ["pg.internal.example"]}],
+            ports=[{"port": 5432, "protocol": "TCP"}],
+            address_type="FQDN",
+        )
+        idx_fqdn = mod._build_cluster_index(
+            "staging",
+            [svc_a],
+            all_endpointslices=[fqdn_slice],
+        )
+        res_fqdn = mod.resolve_service(svc_a, 5432, idx_fqdn, 0)
+        assert res_fqdn is not None and res_fqdn["provable"] is False
+
+        # 4. Env precedence edge cases: ephemeralContainers override, unknown envFrom key, non-string prefix.
+        api_policy = mod.EnvSourcePolicy(
+            expected_ref_name="research-platform-secrets",
+            primary_container_name="api",
+            required_vars=("DATABASE_URL", "REDIS_URL"),
+            forbidden_env_vars=("MIGRATION_DATABASE_URL", "ROLES_ADMIN_DATABASE_URL"),
+            disallow_unverified_vars=("DATABASE_URL", "REDIS_URL"),
+            verified_secret_keys=frozenset({"DATABASE_URL", "REDIS_URL"}),
+            live_secret_keys=frozenset({"DATABASE_URL", "REDIS_URL"}),
+        )
+        with pytest.raises(SystemExit, match="overridden or unprovable"):
+            mod.verify_workload_env_sources(
+                "production",
+                "Pod/api-1",
+                {
+                    "containers": _valid_api_containers(),
+                    "ephemeralContainers": [
+                        {
+                            "name": "debug",
+                            "env": [{"name": "DATABASE_URL", "value": "postgresql://bad/db"}],
+                        }
+                    ],
+                },
+                api_policy,
+            )
+        with pytest.raises(SystemExit, match="unsupported envFrom fields"):
+            mod.verify_workload_env_sources(
+                "production",
+                "Pod/api-1",
+                {
+                    "containers": [
+                        {
+                            "name": "api",
+                            "envFrom": [
+                                {
+                                    "secretRef": {"name": "research-platform-secrets"},
+                                    "unexpectedField": True,
+                                }
+                            ],
+                        }
+                    ]
+                },
+                api_policy,
+            )
+        with pytest.raises(SystemExit, match="non-string envFrom prefix"):
+            mod.verify_workload_env_sources(
+                "production",
+                "Pod/api-1",
+                {
+                    "containers": [
+                        {
+                            "name": "api",
+                            "envFrom": [
+                                {
+                                    "secretRef": {"name": "research-platform-secrets"},
+                                    "prefix": 123,
+                                }
+                            ],
+                        }
+                    ]
+                },
+                api_policy,
+            )
+    finally:
+        sys.modules.pop("cd_cutover_gate_wave_b", None)
