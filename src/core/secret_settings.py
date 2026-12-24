@@ -199,10 +199,41 @@ def _resolve_settings(settings_obj: Any | None) -> Any | None:
         return settings_obj
     try:
         from src.core.config import settings
-
-        return settings
     except (ImportError, ValueError, AttributeError):
         return None
+    else:
+        return settings
+
+
+def _add_setting_secrets(secrets: dict[str, str], cfg: Any | None, name: str) -> None:
+    comma_delimited = name in _COMMA_DELIMITED_SECRET_SETTINGS
+    idx = 0
+    cfg_val = getattr(cfg, name, None) if cfg is not None else None
+    for raw in (cfg_val, os.getenv(name)):
+        if not isinstance(raw, str):
+            continue
+        parts = raw.split(",") if comma_delimited else (raw,)
+        for part in parts:
+            candidate = part.strip()
+            if len(candidate) >= MIN_REDACTABLE_SECRET_LENGTH:
+                secrets[name if idx == 0 else f"{name}:{idx}"] = candidate
+                idx += 1
+
+
+def _add_url_password_secrets(
+    secrets: dict[str, str], cfg: Any | None, name: str
+) -> None:
+    idx = 0
+    cfg_val = getattr(cfg, name, None) if cfg is not None else None
+    for raw in (cfg_val, os.getenv(name)):
+        if not isinstance(raw, str):
+            continue
+        for candidate in _url_password_candidates(raw):
+            cleaned = candidate.strip()
+            if len(cleaned) >= MIN_REDACTABLE_SECRET_LENGTH:
+                key = f"{name}:password" if idx == 0 else f"{name}:password:{idx}"
+                secrets[key] = cleaned
+                idx += 1
 
 
 def configured_secret_map(settings_obj: Any | None = None) -> dict[str, str]:
@@ -210,32 +241,9 @@ def configured_secret_map(settings_obj: Any | None = None) -> dict[str, str]:
     cfg = _resolve_settings(settings_obj)
     secrets: dict[str, str] = {}
     for name in SECRET_SETTING_NAMES:
-        comma_delimited = name in _COMMA_DELIMITED_SECRET_SETTINGS
-        idx = 0
-        cfg_val = getattr(cfg, name, None) if cfg is not None else None
-        for raw in (cfg_val, os.getenv(name)):
-            if not isinstance(raw, str):
-                continue
-            parts = raw.split(",") if comma_delimited else (raw,)
-            for part in parts:
-                candidate = part.strip()
-                if len(candidate) >= MIN_REDACTABLE_SECRET_LENGTH:
-                    secrets[name if idx == 0 else f"{name}:{idx}"] = candidate
-                    idx += 1
-
+        _add_setting_secrets(secrets, cfg, name)
     for name in SECRET_URL_SETTING_NAMES:
-        idx = 0
-        cfg_val = getattr(cfg, name, None) if cfg is not None else None
-        for raw in (cfg_val, os.getenv(name)):
-            if not isinstance(raw, str):
-                continue
-            for candidate in _url_password_candidates(raw):
-                cleaned = candidate.strip()
-                if len(cleaned) >= MIN_REDACTABLE_SECRET_LENGTH:
-                    key = f"{name}:password" if idx == 0 else f"{name}:password:{idx}"
-                    secrets[key] = cleaned
-                    idx += 1
-
+        _add_url_password_secrets(secrets, cfg, name)
     return secrets
 
 
