@@ -728,7 +728,7 @@ class TestGeminiReviewModel:
             .governed(self._passthrough)
             .complete("p")
         )
-        assert got == ModelReply("hello", "MAX_TOKENS", 4, 2)
+        assert got == ModelReply("hello", "MAX_TOKENS", 4, 2, 6)
         assert calls == ["p"] and limiter.entered == 1
 
     def test_missing_finish_reason_is_empty(

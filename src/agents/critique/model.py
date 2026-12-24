@@ -41,6 +41,7 @@ class ModelReply:
     finish_reason: str
     input_tokens: int | None
     output_tokens: int | None
+    total_tokens: int | None = None
 
 
 ModelSend = Callable[[str], Awaitable[ModelReply]]
@@ -95,6 +96,7 @@ class GeminiReviewModel:
             str((message.response_metadata or {}).get("finish_reason", "")),
             usage.get("input_tokens"),
             usage.get("output_tokens"),
+            usage.get("total_tokens"),
         )
 
     async def complete(self, prompt: str) -> ModelReply:

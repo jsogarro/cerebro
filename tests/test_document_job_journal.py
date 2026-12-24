@@ -1098,7 +1098,7 @@ async def test_exact_utf8_reservation_and_settlement(
     model = GeminiReviewModel(_chat(), _serial_limiter()).governed(govern)
 
     reply = await model.complete(prompt)
-    assert reply == ModelReply("answer", "STOP", 40, 10)
+    assert reply == ModelReply("answer", "STOP", 40, 10, 50)
 
     (row,) = await _reservations(factory, owner_id=f"critique:{critique_id}")
     expected_reserved_tokens = 300 + pricing.max_output_tokens
@@ -1142,7 +1142,7 @@ async def test_finish_reasons_complete_empty_and_truncated(
         ("MAX_TOKENS", CallStatus.TRUNCATED, "MAX_TOKENS"),
     ):
         adapted = adapt_review_reply(
-            ModelReply("body", raw_reason, 20, 5),
+            ModelReply("body", raw_reason, 20, 5, 25),
             model_id=CRITIQUE_MODEL_ID,
             pricing=pricing,
         )
@@ -1212,6 +1212,130 @@ async def test_missing_output_tokens_settles_unknown_and_blocks_next_call(
         await model.complete("second")
     assert str(exc_info.value) == "BudgetExceededError"
     assert sends == 1
+
+
+async def test_partial_gemini_sdk_usage_report_settles_unknown_and_blocks_next_call(
+    factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Through the real SDK response converter, missing candidate count with a higher total settles unknown."""
+    from google.genai import types
+
+    doc_id = await _seed_document(factory)
+    critique_id = await _seed_critique(factory, doc_id, status="running")
+    sends = 0
+
+    chat = _chat()
+
+    async def fake_generate_content(**kwargs: Any) -> types.GenerateContentResponse:
+        nonlocal sends
+        sends += 1
+        return types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(
+                        role="model", parts=[types.Part(text="hello")]
+                    ),
+                    finish_reason=types.FinishReason.STOP,
+                )
+            ],
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=40,
+                total_token_count=50,
+            ),
+        )
+
+    monkeypatch.setattr(
+        chat.async_client.models, "generate_content", fake_generate_content
+    )
+    journal = _journal(factory, job_kind="critique", job_id=critique_id)
+    model = GeminiReviewModel(chat, _serial_limiter()).governed(
+        make_document_job_governor(journal=journal, model_id=CRITIQUE_MODEL_ID)
+    )
+
+    reply = await model.complete("first")
+    assert reply.input_tokens == 40
+    assert reply.output_tokens == 0
+    assert reply.total_tokens == 50
+
+    (row,) = await _reservations(factory, owner_id=f"critique:{critique_id}")
+    assert row.settlement_state == "settled_unknown"
+    assert row.actual_tokens is None
+    assert row.actual_cost_usd is None
+
+    with pytest.raises(ProviderCallError) as exc_info:
+        await model.complete("second")
+    assert str(exc_info.value) == "BudgetExceededError"
+    assert sends == 1
+
+    # A full, consistent SDK response still settles as known with exact totals.
+    critique_ok = await _seed_critique(factory, doc_id, status="running")
+    chat_ok = _chat()
+
+    async def fake_consistent(**kwargs: Any) -> types.GenerateContentResponse:
+        return types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(
+                        role="model", parts=[types.Part(text="hello")]
+                    ),
+                    finish_reason=types.FinishReason.STOP,
+                )
+            ],
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=40,
+                candidates_token_count=10,
+                total_token_count=50,
+            ),
+        )
+
+    monkeypatch.setattr(
+        chat_ok.async_client.models, "generate_content", fake_consistent
+    )
+    journal_ok = _journal(factory, job_kind="critique", job_id=critique_ok)
+    model_ok = GeminiReviewModel(chat_ok, _serial_limiter()).governed(
+        make_document_job_governor(journal=journal_ok, model_id=CRITIQUE_MODEL_ID)
+    )
+    ok_reply = await model_ok.complete("ok")
+    assert ok_reply.total_tokens == 50
+    (row_ok,) = await _reservations(factory, owner_id=f"critique:{critique_ok}")
+    assert row_ok.settlement_state == "settled_known"
+    assert row_ok.actual_tokens == 50
+
+    # A non-empty text reply reporting 0 output tokens even when total == input settles unknown.
+    critique_zero_out = await _seed_critique(factory, doc_id, status="running")
+    chat_zero_out = _chat()
+
+    async def fake_zero_out(**kwargs: Any) -> types.GenerateContentResponse:
+        return types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(
+                        role="model", parts=[types.Part(text="hello")]
+                    ),
+                    finish_reason=types.FinishReason.STOP,
+                )
+            ],
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=40,
+                candidates_token_count=0,
+                total_token_count=40,
+            ),
+        )
+
+    monkeypatch.setattr(
+        chat_zero_out.async_client.models, "generate_content", fake_zero_out
+    )
+    journal_zero_out = _journal(factory, job_kind="critique", job_id=critique_zero_out)
+    model_zero_out = GeminiReviewModel(chat_zero_out, _serial_limiter()).governed(
+        make_document_job_governor(
+            journal=journal_zero_out, model_id=CRITIQUE_MODEL_ID
+        )
+    )
+    await model_zero_out.complete("zero-out")
+    (row_zero,) = await _reservations(
+        factory, owner_id=f"critique:{critique_zero_out}"
+    )
+    assert row_zero.settlement_state == "settled_unknown"
 
 
 # ---- Test 9: Queue, fence and mark ----------------------------------------

@@ -262,13 +262,20 @@ def _is_token_count(value: object) -> TypeGuard[int]:
 def adapt_review_reply(
     reply: ModelReply, *, model_id: str, pricing: ModelPricing
 ) -> AdaptedReviewResponse:
-    """Translate ``ModelReply`` for ``normalize_response``; missing counts settle unknown."""
+    """Translate ``ModelReply`` for ``normalize_response``; missing or inconsistent counts settle unknown."""
     input_tokens = reply.input_tokens
     output_tokens = reply.output_tokens
-    if _is_token_count(input_tokens) and _is_token_count(output_tokens):
+    reported_total = reply.total_tokens
+    if (
+        _is_token_count(input_tokens)
+        and _is_token_count(output_tokens)
+        and _is_token_count(reported_total)
+        and reported_total == input_tokens + output_tokens
+        and not (reply.text and output_tokens == 0)
+    ):
         prompt_tokens: int | None = input_tokens
         completion_tokens: int | None = output_tokens
-        total_tokens: int | None = input_tokens + output_tokens
+        total_tokens: int | None = reported_total
         cost_estimate: Decimal | None = (
             Decimal(input_tokens) * pricing.input_usd_per_token
             + Decimal(output_tokens) * pricing.output_usd_per_token
