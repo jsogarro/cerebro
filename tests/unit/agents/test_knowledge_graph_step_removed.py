@@ -23,8 +23,11 @@ from src.agents.models import AgentTask
 from src.api.services.workflow_catalog import default_workflow_entries
 from src.core.acquisition.snapshots import SnapshotStore
 from src.core.budget import BudgetLedger, ExecutionBudget
+from src.core.capabilities import PINNED_VERSIONS_CONTEXT_KEY
 from src.core.config import settings
+from src.core.contracts.pinning import PinnedVersions
 from src.security.content_sanitizer import ContentSanitizer
+from src.services.prompts import agent_prompts
 
 
 @pytest.fixture(autouse=True)
@@ -485,7 +488,7 @@ async def test_comparative_data_source_matches_search_and_stats_outcomes(
         ),
     )
     agent = ComparativeAnalysisAgent(config={"mcp_integration": stub})
-    agent._generate_with_routing = AsyncMock(return_value=(_comparative_reply(), 0.9))
+    agent._send_with_routing = AsyncMock(return_value=(_comparative_reply(), 0.9))
 
     task = AgentTask(
         id="k1-label-1",
@@ -533,9 +536,7 @@ async def test_literature_and_comparative_runs_never_call_build_knowledge_graph(
         }
     )
     lit_agent = LiteratureReviewAgent(config={"mcp_integration": lit_stub})
-    lit_agent._generate_with_routing = AsyncMock(
-        return_value=(_literature_reply(), 0.9)
-    )
+    lit_agent._send_with_routing = AsyncMock(return_value=(_literature_reply(), 0.9))
     lit_task = AgentTask(
         id="k1-lit-1",
         agent_type="literature_review",
@@ -565,7 +566,7 @@ async def test_literature_and_comparative_runs_never_call_build_knowledge_graph(
         budget=ledger,
     )
     budgeted_agent = LiteratureReviewAgent(config={"mcp_integration": mediated_mcp})
-    budgeted_agent._generate_with_routing = AsyncMock(
+    budgeted_agent._send_with_routing = AsyncMock(
         return_value=(_literature_reply(), 0.9)
     )
     budgeted_result = await budgeted_agent.execute(lit_task)
@@ -592,9 +593,7 @@ async def test_literature_and_comparative_runs_never_call_build_knowledge_graph(
         stats_result={"success": True, "analysis": {"mean": 0.75}},
     )
     comp_agent = ComparativeAnalysisAgent(config={"mcp_integration": comp_stub})
-    comp_agent._generate_with_routing = AsyncMock(
-        return_value=(_comparative_reply(), 0.9)
-    )
+    comp_agent._send_with_routing = AsyncMock(return_value=(_comparative_reply(), 0.9))
     comp_task = AgentTask(
         id="k1-comp-1",
         agent_type="comparative_analysis",
@@ -692,9 +691,7 @@ async def test_characterization_only_planned_keys_and_comparative_confidence_cha
         mcp_client=_literature_stub_client(), enable_fallback=False
     )
     lit_agent = LiteratureReviewAgent(config={"mcp_integration": lit_mcp})
-    lit_agent._generate_with_routing = AsyncMock(
-        return_value=(_literature_reply(), 0.9)
-    )
+    lit_agent._send_with_routing = AsyncMock(return_value=(_literature_reply(), 0.9))
     lit_task = AgentTask(
         id="char-lit-1",
         agent_type="literature_review",
@@ -715,9 +712,7 @@ async def test_characterization_only_planned_keys_and_comparative_confidence_cha
         mcp_client=_comparative_stub_client(), enable_fallback=False
     )
     comp_agent = ComparativeAnalysisAgent(config={"mcp_integration": comp_mcp})
-    comp_agent._generate_with_routing = AsyncMock(
-        return_value=(_comparative_reply(), 0.9)
-    )
+    comp_agent._send_with_routing = AsyncMock(return_value=(_comparative_reply(), 0.9))
     comp_task = AgentTask(
         id="char-comp-1",
         agent_type="comparative_analysis",
@@ -778,7 +773,7 @@ async def test_comparative_preserves_statistical_rankings_and_confidence_without
         stats_result={"success": False, "error": "stats failed"},
     )
     agent = ComparativeAnalysisAgent(config={"mcp_integration": stub})
-    agent._generate_with_routing = AsyncMock(return_value=(_comparative_reply(), 0.9))
+    agent._send_with_routing = AsyncMock(return_value=(_comparative_reply(), 0.9))
 
     input_data: dict[str, Any] = {
         "items": ["PostgreSQL", "SQLite"],
@@ -854,7 +849,7 @@ async def test_comparative_cache_ignores_pre_k1_entries_and_isolates_tenant_and_
         cache_client=cache,
         config={"mcp_integration": stub},
     )
-    agent._generate_with_routing = AsyncMock(return_value=(_comparative_reply(), 0.9))
+    agent._send_with_routing = AsyncMock(return_value=(_comparative_reply(), 0.9))
 
     task = AgentTask(
         id="k1-cache-legacy",
@@ -961,6 +956,19 @@ async def test_comparative_cache_ignores_pre_k1_entries_and_isolates_tenant_and_
 
 
 @pytest.mark.asyncio
+def _admitted_comparative_pins() -> PinnedVersions:
+    pin = agent_prompts.get_agent_prompt_pin("comparative_analysis")
+    assert pin is not None
+    return PinnedVersions(
+        workflow_definition_id="wf-1",
+        workflow_definition_version="1.0.0",
+        routing_policy_id="rp-1",
+        routing_policy_version="1.0.0",
+        event_envelope_version="1.0",
+        components=(pin,),
+    )
+
+
 async def test_comparative_bypasses_cache_for_mediated_and_durable_tasks() -> None:
     """Mediated MCPIntegration and durable tenant-scoped tasks must bypass result caching."""
     mediated_cache = _InMemoryCache()
@@ -970,7 +978,7 @@ async def test_comparative_bypasses_cache_for_mediated_and_durable_tasks() -> No
         cache_client=mediated_cache,
         config={"mcp_integration": mediated_mcp},
     )
-    mediated_agent._generate_with_routing = AsyncMock(
+    mediated_agent._send_with_routing = AsyncMock(
         return_value=(_comparative_reply(), 0.9)
     )
     mediated_task = AgentTask(
@@ -998,7 +1006,7 @@ async def test_comparative_bypasses_cache_for_mediated_and_durable_tasks() -> No
         cache_client=durable_cache,
         config={"mcp_integration": stub},
     )
-    durable_agent._generate_with_routing = AsyncMock(
+    durable_agent._send_with_routing = AsyncMock(
         return_value=(_comparative_reply(), 0.9)
     )
     durable_task = AgentTask(
@@ -1013,6 +1021,7 @@ async def test_comparative_bypasses_cache_for_mediated_and_durable_tasks() -> No
             "task_id": "task-1",
             "attempt_id": "att-1",
             "organization_id": "org-a",
+            PINNED_VERSIONS_CONTEXT_KEY: _admitted_comparative_pins(),
         },
     )
     durable_first = await durable_agent.execute(durable_task)

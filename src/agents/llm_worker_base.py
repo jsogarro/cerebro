@@ -15,6 +15,7 @@ model answer.
 import hashlib
 import json
 import math
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
@@ -30,7 +31,7 @@ from src.agents.delegation_contract import (
 )
 from src.agents.models import AgentResult, AgentTask
 from src.agents.tools.base_tool import ToolResult
-from src.agents.tools.mediation import ToolCallIdentity
+from src.agents.tools.mediation import RUN_ID_CONTEXT_KEY, ToolCallIdentity
 from src.agents.tools.registry import ToolRegistry
 from src.core.budget import (
     BUDGET_LEDGER_CONTEXT_KEY,
@@ -38,7 +39,18 @@ from src.core.budget import (
     BudgetExceededError,
     estimate_prompt_tokens,
 )
-from src.core.capabilities import CAPABILITY_GRANTS_CONTEXT_KEY
+from src.core.capabilities import (
+    CAPABILITY_GRANTS_CONTEXT_KEY,
+    PINNED_VERSIONS_CONTEXT_KEY,
+)
+from src.core.contracts.pinning import PinnedComponentKind, PinnedVersions
+from src.core.tools import (
+    NullSecretProvider,
+    PromptBindingRefusedError,
+    RenderedPrompt,
+    SecretProvider,
+    ToolBoundary,
+)
 from src.services.model_invocation import (
     MODEL_INVOCATION_CONTEXT_KEY,
     CallPrice,
@@ -49,6 +61,11 @@ from src.services.model_invocation import (
     invoke_model,
     normalize_response,
     price_digest,
+)
+from src.services.prompts.agent_prompts import (
+    bind_agent_prompt,
+    build_prompt_identity_verifier,
+    render_agent_prompt_with_source,
 )
 
 if TYPE_CHECKING:
@@ -218,6 +235,9 @@ class PlanProviderUnavailableError(RuntimeError):
 
 
 _PLAN_ROUTERS: dict[tuple[str, str, int], Any] = {}
+_LOCAL_FALLBACK_USED: ContextVar[list[bool] | None] = ContextVar(
+    "_local_fallback_used", default=None
+)
 
 
 @dataclass(frozen=True)
@@ -616,6 +636,89 @@ class LLMWorkerAgentBase(BaseAgent):
             fixture=cost == 0,
         )
 
+    def _prompt_secret_provider(self) -> SecretProvider:
+        boundary = getattr(self.mcp_integration, "boundary", None)
+        if isinstance(boundary, ToolBoundary):
+            return boundary.secret_provider
+        if self._tool_registry is not None:
+            return self._tool_registry.boundary.secret_provider
+        return NullSecretProvider()
+
+    def _resolved_integration_identity(
+        self, task: AgentTask
+    ) -> ToolCallIdentity | None:
+        mcp = getattr(self, "mcp_integration", None)
+        bound = getattr(mcp, "identity", None)
+        if not isinstance(bound, ToolCallIdentity) or not bound.bound:
+            return None
+        return ToolCallIdentity.from_agent_task(task, bound=bound)
+
+    async def _generate_tracked_with_routing(
+        self, task: AgentTask, *prompt_args: Any
+    ) -> tuple[str | None, float, RenderedPrompt | None]:
+        """Render, assemble, bind, verify, and send a tracked worker prompt."""
+        agent_type = self.get_agent_type()
+        raw_prompt, rendered_template = render_agent_prompt_with_source(
+            agent_type, *prompt_args
+        )
+        assembled = self._with_brief(raw_prompt, task)
+        rendered = bind_agent_prompt(
+            agent_type,
+            assembled,
+            secret_provider=self._prompt_secret_provider(),
+            template=rendered_template,
+        )
+
+        context = task.context or {}
+        run_id = context.get(RUN_ID_CONTEXT_KEY)
+        has_run_id = isinstance(run_id, str) and bool(run_id.strip())
+        resolved_identity = self._resolved_integration_identity(task)
+        bound_durable = resolved_identity is not None and resolved_identity.durable
+        requires_pins = has_run_id or bound_durable
+        pinned = context.get(PINNED_VERSIONS_CONTEXT_KEY)
+        if (
+            PINNED_VERSIONS_CONTEXT_KEY not in context
+            and not has_run_id
+            and bound_durable
+        ):
+            mcp_pins = getattr(
+                getattr(self, "mcp_integration", None), "pinned_versions", None
+            )
+            if isinstance(mcp_pins, PinnedVersions):
+                pinned = mcp_pins
+
+        if requires_pins:
+            if not isinstance(pinned, PinnedVersions):
+                raise PromptBindingRefusedError(
+                    f"prompt identity verification refused for {rendered.binding.prompt_id!r}: "
+                    "run-bound task carries no admitted pinned_versions"
+                )
+            if (
+                pinned.content_hash_of(
+                    PinnedComponentKind.PROMPT, rendered.binding.prompt_id
+                )
+                is None
+            ):
+                raise PromptBindingRefusedError(
+                    f"prompt identity verification refused for {rendered.binding.prompt_id!r}: "
+                    "admitted pinned_versions has no digest for this prompt"
+                )
+            verified = build_prompt_identity_verifier().verify(rendered, pinned=pinned)
+        else:
+            verified = build_prompt_identity_verifier().verify(
+                rendered,
+                pinned=pinned if isinstance(pinned, PinnedVersions) else None,
+            )
+
+        local_fallback: list[bool] = []
+        token = _LOCAL_FALLBACK_USED.set(local_fallback)
+        try:
+            content, confidence = await self._send_with_routing(verified.text, task)
+        finally:
+            _LOCAL_FALLBACK_USED.reset(token)
+        binding_out = None if (local_fallback or content is None) else verified
+        return content, confidence, binding_out
+
     async def _generate_with_routing(
         self, prompt: str, task: AgentTask
     ) -> tuple[str | None, float]:
@@ -638,6 +741,12 @@ class LLMWorkerAgentBase(BaseAgent):
                 failed and no fallback is permitted.
         """
         prompt = self._with_brief(prompt, task)
+        return await self._send_with_routing(prompt, task)
+
+    async def _send_with_routing(
+        self, prompt: str, task: AgentTask
+    ) -> tuple[str | None, float]:
+        """Dispatch an already-assembled prompt through the resolved route."""
         route = self._select_generation_route(task)
         if route is None:
             return await self._generate_with_gemini(prompt, task)
@@ -715,6 +824,9 @@ class LLMWorkerAgentBase(BaseAgent):
         """
         gemini = self._ensure_gemini_service()
         if gemini is None:
+            fallback_marker = _LOCAL_FALLBACK_USED.get()
+            if fallback_marker is not None:
+                fallback_marker.append(True)
             content = (
                 f"[{self.agent_type}] No language model configured; unable to "
                 f"produce a full {self.agent_type.replace('_', ' ')}."

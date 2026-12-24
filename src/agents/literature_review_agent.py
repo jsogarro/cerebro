@@ -47,10 +47,10 @@ from src.core.config import settings
 from src.core.constants import LONG_TERM_CACHE_TTL
 from src.core.contracts.trust import TrustClassification
 from src.core.observability import record_literature_selection
-from src.core.tools import ToolOutcomeStatus
+from src.core.tools import RenderedPrompt, ToolOutcomeStatus
 from src.models.research_project import ResearchDepth
 from src.services.parsers.json_parser import parse_json_response
-from src.services.prompts.agent_prompts import generate_literature_agent_prompt
+from src.services.prompts.agent_prompts import render_agent_prompt
 
 logger = get_logger()
 
@@ -276,13 +276,14 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 grounded = {**academic_sources, "sources": selected}
                 full_text = await self._fetch_full_text_sources(selection, task)
                 try:
-                    literature_analysis_dict = (
-                        await self._analyze_literature_with_gemini(
-                            task.input_data,
-                            academic_sources,
-                            task,
-                            selection=selection,
-                        )
+                    (
+                        literature_analysis_dict,
+                        rendered_prompt,
+                    ) = await self._analyze_literature_with_prompt(
+                        task.input_data,
+                        academic_sources,
+                        task,
+                        selection=selection,
                     )
                 except LiteratureAnalysisError as error:
                     return self._failed_result(
@@ -309,7 +310,9 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
 
                 # Step 3: Format citations properly
                 formatted_citations = await self._format_source_citations(
-                    grounded, task
+                    grounded,
+                    task,
+                    prompt=rendered_prompt,
                 )
             finally:
                 _CURRENT_CALL_IDENTITY.reset(identity_token)
@@ -784,7 +787,9 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         output_reserve = self._resolve_output_reserve()
         # Render with a sentinel space so the <RETRIEVED_SOURCES> wrapper is counted too.
         wrapper_prompt = self._with_brief(
-            generate_literature_agent_prompt({**input_data, "found_sources": " "}),
+            render_agent_prompt(
+                self.get_agent_type(), {**input_data, "found_sources": " "}
+            ),
             task,
         )
         instruction_tokens = estimate_prompt_tokens(wrapper_prompt)
@@ -866,6 +871,36 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         )
         return result
 
+    async def _analyze_literature_with_prompt(
+        self,
+        input_data: dict[str, Any],
+        academic_sources: dict[str, Any],
+        task: AgentTask,
+        *,
+        selection: BoundedSelectionResult | None = None,
+    ) -> tuple[dict[str, Any], RenderedPrompt]:
+        """Analyze literature using tracked prompt verification and return the binding."""
+        if selection is None:
+            selection = self._select_bounded_sources(input_data, academic_sources, task)
+        enhanced_input = input_data.copy()
+        enhanced_input["found_sources"] = selection.rendered_sources
+
+        (
+            content,
+            _confidence,
+            rendered_prompt,
+        ) = await self._generate_tracked_with_routing(task, enhanced_input)
+        if content is None or rendered_prompt is None:
+            raise LiteratureAnalysisError("no_model_output")
+        try:
+            parsed_response = parse_json_response(content)
+        except (ValueError, TypeError) as e:
+            raise LiteratureAnalysisError("unparseable_model_output") from e
+        result = parsed_response.get("literature_analysis")
+        if not isinstance(result, dict):
+            raise LiteratureAnalysisError("unparseable_model_output")
+        return dict(result), rendered_prompt
+
     async def _analyze_literature_with_gemini(
         self,
         input_data: dict[str, Any],
@@ -875,24 +910,10 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         selection: BoundedSelectionResult | None = None,
     ) -> dict[str, Any]:
         """Analyze literature using Gemini with bounded, grounded academic sources."""
-        if selection is None:
-            selection = self._select_bounded_sources(input_data, academic_sources, task)
-        enhanced_input = input_data.copy()
-        enhanced_input["found_sources"] = selection.rendered_sources
-
-        prompt = generate_literature_agent_prompt(enhanced_input)
-
-        content, _confidence = await self._generate_with_routing(prompt, task)
-        if content is None:
-            raise LiteratureAnalysisError("no_model_output")
-        try:
-            parsed_response = parse_json_response(content)
-        except (ValueError, TypeError) as e:
-            raise LiteratureAnalysisError("unparseable_model_output") from e
-        result = parsed_response.get("literature_analysis")
-        if not isinstance(result, dict):
-            raise LiteratureAnalysisError("unparseable_model_output")
-        return dict(result)
+        result, _rendered_prompt = await self._analyze_literature_with_prompt(
+            input_data, academic_sources, task, selection=selection
+        )
+        return result
 
     def _select_sources(self, academic_sources: dict[str, Any]) -> list[dict[str, Any]]:
         """Eligible, deduplicated sources tagged with the ref each is cited by."""
@@ -1192,7 +1213,11 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         return full_text
 
     async def _format_source_citations(
-        self, academic_sources: dict[str, Any], task: AgentTask | None = None
+        self,
+        academic_sources: dict[str, Any],
+        task: AgentTask | None = None,
+        *,
+        prompt: RenderedPrompt | None = None,
     ) -> dict[str, Any]:
         """
         Format citations using MCP citation tool.
@@ -1225,6 +1250,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             sources=citation_sources,
             style="APA",
             identity=self._current_or_task_identity(task),
+            prompt=prompt,
         )
         self.log_info(f"Formatted {len(citation_sources)} citations")
         return dict(result)

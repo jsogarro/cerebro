@@ -1,7 +1,13 @@
 """Insight and trade-off synthesis helpers for comparative analysis."""
 
+from __future__ import annotations
+
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from src.agents.tools.mediation import ToolCallIdentity
+    from src.core.tools import RenderedPrompt
 
 LogCallback = Callable[[str], None]
 
@@ -83,6 +89,9 @@ class ComparativeInsightSynthesizer:
         mcp_integration: Any,
         log_info: LogCallback,
         log_error: LogCallback,
+        *,
+        identity: ToolCallIdentity | None = None,
+        prompt: RenderedPrompt | None = None,
     ) -> dict[str, Any]:
         """Generate citations for comparison methodologies using an MCP service."""
         if not mcp_integration or not research_data.get("success"):
@@ -131,7 +140,15 @@ class ComparativeInsightSynthesizer:
         format_citations: Callable[..., Awaitable[dict[str, Any]]] = (
             mcp_integration.format_citations
         )
-        result = await format_citations(sources=citation_sources, style="APA")
+        call_kwargs: dict[str, Any] = {
+            "sources": citation_sources,
+            "style": "APA",
+        }
+        if identity is not None:
+            call_kwargs["identity"] = identity
+        if prompt is not None:
+            call_kwargs["prompt"] = prompt
+        result = await format_citations(**call_kwargs)
 
         if result.get("success"):
             log_info(f"Generated {len(citation_sources)} methodology citations")

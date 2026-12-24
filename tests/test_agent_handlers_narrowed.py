@@ -183,7 +183,7 @@ class TestModelOutputHandlers:
     @pytest.mark.asyncio
     async def test_analysis_with_unusable_json_falls_back(self):
         agent = ComparativeAnalysisAgent()
-        agent._generate_with_routing = AsyncMock(return_value=("not json", 0.5))
+        agent._send_with_routing = AsyncMock(return_value=("not json", 0.5))
         agent._generate_mock_analysis_with_mcp = lambda *a: {"mock": True}
         result = await agent._analyze_comparison_with_gemini(
             {}, {}, {}, _task("comparative_analysis")
@@ -195,7 +195,7 @@ class TestModelOutputHandlers:
         from src.agents.llm_worker_base import PlanProviderUnavailableError
 
         agent = ComparativeAnalysisAgent()
-        agent._generate_with_routing = AsyncMock(
+        agent._send_with_routing = AsyncMock(
             side_effect=PlanProviderUnavailableError("no")
         )
         with pytest.raises(PlanProviderUnavailableError):
@@ -208,7 +208,7 @@ class TestModelOutputHandlers:
         from src.agents.llm_worker_base import PlanProviderUnavailableError
 
         agent = LiteratureReviewAgent()
-        agent._generate_with_routing = AsyncMock(
+        agent._send_with_routing = AsyncMock(
             side_effect=PlanProviderUnavailableError("no")
         )
         with pytest.raises(PlanProviderUnavailableError):

@@ -170,21 +170,24 @@ def _make_lit_agent(
         task: AgentTask,
         *,
         selection: Any = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], Any]:
         if captured_prompts is not None and selection is not None:
             captured_prompts.append(selection.rendered_sources)
         if analysis_delay > 0:
             await asyncio.sleep(analysis_delay)
         if fail_analysis:
             raise LiteratureAnalysisError("model_unavailable")
-        return {
-            "key_findings": ["Finding 1"],
-            "research_gaps": ["Gap 1"],
-            "methodologies_used": ["Method 1"],
-            "quality_assessment": "Solid",
-        }
+        return (
+            {
+                "key_findings": ["Finding 1"],
+                "research_gaps": ["Gap 1"],
+                "methodologies_used": ["Method 1"],
+                "quality_assessment": "Solid",
+            },
+            None,
+        )
 
-    agent._analyze_literature_with_gemini = _fake_analysis  # type: ignore[method-assign]
+    agent._analyze_literature_with_prompt = _fake_analysis  # type: ignore[method-assign]
     return agent
 
 
@@ -1097,10 +1100,12 @@ class TestLiteratureWorkerFullTextFetch:
         )
         agent = LiteratureReviewAgent(config={"mcp_integration": integration})
 
-        async def _bad_shape_analysis(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-            return {"key_findings": 5}
+        async def _bad_shape_analysis(
+            *_args: Any, **_kwargs: Any
+        ) -> tuple[dict[str, Any], Any]:
+            return {"key_findings": 5}, None
 
-        agent._analyze_literature_with_gemini = _bad_shape_analysis  # type: ignore[method-assign]
+        agent._analyze_literature_with_prompt = _bad_shape_analysis  # type: ignore[method-assign]
         result = await agent.execute(
             AgentTask(
                 id="lit-schema-err",
@@ -1388,12 +1393,10 @@ class TestLiteratureWorkerFullTextFetch:
             source_fetcher=stub_fetcher,
             # No source_recorder -> non-durable direct call (Test 21)
         )
-        # Keep the production _analyze_literature_with_gemini; stub only _generate_with_routing
+        # Keep the production _analyze_literature_with_prompt and tracked prompt binding; stub only _send_with_routing
         agent = LiteratureReviewAgent(config={"mcp_integration": integration})
 
-        async def _fake_generate(
-            prompt: str, task: AgentTask, **_kwargs: Any
-        ) -> tuple[str, float]:
+        async def _fake_send(prompt: str, task: AgentTask) -> tuple[str | None, float]:
             captured_prompts.append(prompt)
             return (
                 json.dumps(
@@ -1409,7 +1412,7 @@ class TestLiteratureWorkerFullTextFetch:
                 0.9,
             )
 
-        agent._generate_with_routing = _fake_generate  # type: ignore[method-assign]
+        agent._send_with_routing = _fake_send  # type: ignore[method-assign]
         result = await agent.execute(
             AgentTask(
                 id="lit-no-prompt-leak",
@@ -1494,17 +1497,22 @@ class TestLiteratureWorkerFullTextFetch:
         agent_exc = LiteratureReviewAgent(config={"mcp_integration": integration_exc})
         analysis_called = False
 
-        async def _track_analysis(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        async def _track_analysis(
+            *_args: Any, **_kwargs: Any
+        ) -> tuple[dict[str, Any], Any]:
             nonlocal analysis_called
             analysis_called = True
-            return {
-                "key_findings": ["F"],
-                "research_gaps": ["G"],
-                "methodologies_used": ["M"],
-                "quality_assessment": "Q",
-            }
+            return (
+                {
+                    "key_findings": ["F"],
+                    "research_gaps": ["G"],
+                    "methodologies_used": ["M"],
+                    "quality_assessment": "Q",
+                },
+                None,
+            )
 
-        agent_exc._analyze_literature_with_gemini = _track_analysis  # type: ignore[method-assign]
+        agent_exc._analyze_literature_with_prompt = _track_analysis  # type: ignore[method-assign]
         with pytest.raises(BudgetExceededError):
             await agent_exc.execute(
                 AgentTask(
@@ -1804,13 +1812,18 @@ class TestLiteratureWorkerFullTextFetch:
                 issued_at=now,
             )
 
-        async def _stub_analysis(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-            return {
-                "key_findings": ["Finding"],
-                "research_gaps": ["Gap"],
-                "methodologies_used": ["Method"],
-                "quality_assessment": "Solid",
-            }
+        async def _stub_analysis(
+            *_args: Any, **_kwargs: Any
+        ) -> tuple[dict[str, Any], Any]:
+            return (
+                {
+                    "key_findings": ["Finding"],
+                    "research_gaps": ["Gap"],
+                    "methodologies_used": ["Method"],
+                    "quality_assessment": "Solid",
+                },
+                None,
+            )
 
         task_run_a = AgentTask(
             id="task-run-a",
@@ -1847,7 +1860,7 @@ class TestLiteratureWorkerFullTextFetch:
         agent_a = LiteratureReviewAgent(
             cache_client=shared_cache, config={"mcp_integration": int_a}
         )
-        agent_a._analyze_literature_with_gemini = _stub_analysis  # type: ignore[method-assign]
+        agent_a._analyze_literature_with_prompt = _stub_analysis  # type: ignore[method-assign]
         res_a = await agent_a.execute(task_run_a)
         assert res_a.status == "success"
         assert res_a.task_id == "task-run-a"
@@ -1864,7 +1877,7 @@ class TestLiteratureWorkerFullTextFetch:
         agent_b_nogrant = LiteratureReviewAgent(
             cache_client=shared_cache, config={"mcp_integration": int_b_nogrant}
         )
-        agent_b_nogrant._analyze_literature_with_gemini = _stub_analysis  # type: ignore[method-assign]
+        agent_b_nogrant._analyze_literature_with_prompt = _stub_analysis  # type: ignore[method-assign]
         res_b_nogrant = await agent_b_nogrant.execute(task_run_b)
         assert res_b_nogrant.task_id == "task-run-b"
         assert res_b_nogrant.status == "failed"
@@ -1882,7 +1895,7 @@ class TestLiteratureWorkerFullTextFetch:
         agent_b_ok = LiteratureReviewAgent(
             cache_client=shared_cache, config={"mcp_integration": int_b_ok}
         )
-        agent_b_ok._analyze_literature_with_gemini = _stub_analysis  # type: ignore[method-assign]
+        agent_b_ok._analyze_literature_with_prompt = _stub_analysis  # type: ignore[method-assign]
         res_b_ok = await agent_b_ok.execute(task_run_b)
         assert res_b_ok.status == "success"
         assert res_b_ok.task_id == "task-run-b"
@@ -2087,16 +2100,21 @@ class TestLiteratureWorkerFullTextFetch:
                 "search_strategy": "Stub",
             }
 
-        async def _stub_analysis(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-            return {
-                "key_findings": ["Finding"],
-                "research_gaps": ["Gap"],
-                "methodologies_used": ["Method"],
-                "quality_assessment": "Solid",
-            }
+        async def _stub_analysis(
+            *_args: Any, **_kwargs: Any
+        ) -> tuple[dict[str, Any], Any]:
+            return (
+                {
+                    "key_findings": ["Finding"],
+                    "research_gaps": ["Gap"],
+                    "methodologies_used": ["Method"],
+                    "quality_assessment": "Solid",
+                },
+                None,
+            )
 
         agent._search_academic_sources = _stub_search  # type: ignore[method-assign]
-        agent._analyze_literature_with_gemini = _stub_analysis  # type: ignore[method-assign]
+        agent._analyze_literature_with_prompt = _stub_analysis  # type: ignore[method-assign]
 
         res_1 = await agent.execute(task_1)
         res_2 = await agent.execute(task_2)
@@ -2199,18 +2217,21 @@ class TestLiteratureWorkerFullTextFetch:
             _sources: dict[str, Any],
             task: AgentTask,
             **_kwargs: Any,
-        ) -> dict[str, Any]:
+        ) -> tuple[dict[str, Any], Any]:
             fb = task.context.get(REVISION_FEEDBACK_CONTEXT_KEY)
             analysis_calls.append(fb if isinstance(fb, str) else None)
-            return {
-                "key_findings": [f"Finding for {fb or 'round1'}"],
-                "research_gaps": ["Gap"],
-                "methodologies_used": ["Method"],
-                "quality_assessment": "Solid",
-            }
+            return (
+                {
+                    "key_findings": [f"Finding for {fb or 'round1'}"],
+                    "research_gaps": ["Gap"],
+                    "methodologies_used": ["Method"],
+                    "quality_assessment": "Solid",
+                },
+                None,
+            )
 
         agent._search_academic_sources = _stub_search  # type: ignore[method-assign]
-        agent._analyze_literature_with_gemini = _stub_analysis  # type: ignore[method-assign]
+        agent._analyze_literature_with_prompt = _stub_analysis  # type: ignore[method-assign]
 
         r1 = await agent.execute(task_round1)
         r2 = await agent.execute(task_rev1)
@@ -2354,18 +2375,21 @@ class TestLiteratureWorkerFullTextFetch:
 
         async def _stub_analysis(
             input_data: dict[str, Any], *_args: Any, **_kwargs: Any
-        ) -> dict[str, Any]:
-            return {
-                "key_findings": [
-                    f"max={input_data.get('max_sources', 20)};domains={','.join(input_data.get('domains', []))}"
-                ],
-                "research_gaps": ["Gap"],
-                "methodologies_used": ["Method"],
-                "quality_assessment": "Solid",
-            }
+        ) -> tuple[dict[str, Any], Any]:
+            return (
+                {
+                    "key_findings": [
+                        f"max={input_data.get('max_sources', 20)};domains={','.join(input_data.get('domains', []))}"
+                    ],
+                    "research_gaps": ["Gap"],
+                    "methodologies_used": ["Method"],
+                    "quality_assessment": "Solid",
+                },
+                None,
+            )
 
         agent._search_academic_sources = _stub_search  # type: ignore[method-assign]
-        agent._analyze_literature_with_gemini = _stub_analysis  # type: ignore[method-assign]
+        agent._analyze_literature_with_prompt = _stub_analysis  # type: ignore[method-assign]
 
         r_omitted = await agent.execute(t_omitted)
         r_50 = await agent.execute(t_explicit_50)
