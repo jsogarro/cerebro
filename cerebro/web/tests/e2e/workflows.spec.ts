@@ -151,6 +151,125 @@ test.describe('workflow discovery and controlled start', () => {
     await expect(page.getByRole('button', { name: 'Start live run' })).toBeEnabled();
   });
 
+  test('reuses the same idempotency key on retry of an unchanged submission and rotates it when inputs change', async ({
+    page,
+  }) => {
+    const observedKeys: string[] = [];
+    let attempt = 0;
+    await page.route('**/api/v1/workflows', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          catalog_hash: '0'.repeat(64),
+          workflows: [
+            {
+              workflow_id: 'research.idempotent-retry',
+              workflow_version: '1',
+              name: 'Retryable Live Workflow',
+              description: 'Workflow used to verify idempotency key reuse on retry.',
+              task_types: ['research'],
+              input_schema: { type: 'object', properties: { objective: { type: 'string' } } },
+              output_schema: { type: 'object' },
+              routing_policy_id: 'research.retry.policy',
+              supports_dry_run: false,
+              max_cost_usd: '1.00',
+            },
+          ],
+        }),
+      });
+    });
+    await page.route('**/api/v1/runs**', async (route) => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname.replace('/api/v1', '');
+      if (req.method() === 'POST' && path === '/runs') {
+        attempt += 1;
+        observedKeys.push(req.headers()['idempotency-key'] ?? '');
+        if (attempt === 1) {
+          await route.fulfill({
+            status: 503,
+            contentType: 'application/json',
+            body: JSON.stringify({ detail: 'Transient gateway failure.' }),
+          });
+          return;
+        }
+        if (attempt === 2) {
+          await route.fulfill({
+            status: 201,
+            contentType: 'application/json',
+            body: JSON.stringify({ status: 'pending', dry_run: false }),
+          });
+          return;
+        }
+        if (attempt === 3) {
+          await route.fulfill({
+            status: 503,
+            contentType: 'application/json',
+            body: JSON.stringify({ detail: 'Still failing before input edit.' }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 201,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            run_id: 'run-retry-ok-001',
+            workflow_id: 'research.idempotent-retry',
+            workflow_version: '1',
+            objective: 'Summarize recent literature on sleep and memory.',
+            inputs: {},
+            dry_run: false,
+            status: 'pending',
+            created_at: '2026-12-24T00:00:00Z',
+            started_at: null,
+            updated_at: '2026-12-24T00:00:00Z',
+            completed_at: null,
+            provider_policy_snapshot: null,
+            task_ids: [],
+            artifact_ids: [],
+            evidence_ids: [],
+            evaluation_ids: [],
+            warnings: [],
+            failure_summary: null,
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ items: [] }),
+      });
+    });
+
+    await page.goto('/app/workflows');
+    const startButton = page.getByRole('button', { name: 'Start live run' });
+
+    // Attempt 1: 503 transient failure.
+    await startButton.click();
+    await expect(page.getByRole('alert').filter({ hasText: 'Run submission failed' })).toBeVisible();
+
+    // Attempt 2: retry unchanged -> must reuse Attempt 1 key; returns malformed 201 (ambiguous outcome).
+    await startButton.click();
+    await expect(page.getByRole('alert').filter({ hasText: 'Run was not created' })).toBeVisible();
+
+    // Attempt 3: retry unchanged again -> must still reuse Attempt 1 key.
+    await startButton.click();
+    await expect(page.getByRole('alert').filter({ hasText: 'Run submission failed' })).toBeVisible();
+
+    // Edit budget -> new submission intent must rotate to a fresh idempotency key.
+    await page.getByLabel('Cost limit').fill('0.50');
+    await startButton.click();
+    await expect(page).toHaveURL(/\/app\/runs\/run-retry-ok-001$/);
+
+    expect(observedKeys).toHaveLength(4);
+    expect(observedKeys[0]).toBeTruthy();
+    expect(observedKeys[1]).toBe(observedKeys[0]);
+    expect(observedKeys[2]).toBe(observedKeys[0]);
+    expect(observedKeys[3]).toBeTruthy();
+    expect(observedKeys[3]).not.toBe(observedKeys[0]);
+  });
+
   test('exposes a single primary run CTA while the card control stays secondary', async ({
     page,
   }) => {

@@ -9,7 +9,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { useCreateRun } from '@/api/runs';
+import { generateIdempotencyKey, useCreateRun } from '@/api/runs';
 import type { Workflow } from '@/api/workbench';
 import { describeQueryError } from '@/components/runs/format';
 import { Button } from '@/components/ui/button';
@@ -28,6 +28,12 @@ interface PreflightCheck {
   label: string;
   detail: string;
   passed: boolean;
+}
+
+function isConfirmedRejection(error: unknown): boolean {
+  if (!axios.isAxiosError(error) || error.response === undefined) return false;
+  const { status } = error.response;
+  return status >= 400 && status < 500 && status !== 408 && status !== 409 && status !== 429;
 }
 
 function describeSubmissionError(error: unknown): string {
@@ -107,6 +113,7 @@ export function ControlledRunSetup({
   const navigate = useNavigate();
   const createRun = useCreateRun();
   const submissionGeneration = useRef(0);
+  const submissionIntent = useRef<{ fingerprint: string; key: string } | null>(null);
   const [maxCost, setMaxCost] = useState(() => (workflow.maxCostUsd === null ? '' : String(workflow.maxCostUsd)));
   const isCanonicalCorpusWorkflow = workflow.id === CANONICAL_WORKFLOW_ID;
   const [customObjective, setCustomObjective] = useState(DEFAULT_CATALOG_OBJECTIVE);
@@ -147,15 +154,34 @@ export function ControlledRunSetup({
     event.preventDefault();
     if (!preflightReady || createRun.isPending) return;
     const submission = ++submissionGeneration.current;
+    const inputs = isCanonicalCorpusWorkflow
+      ? { source_pack_id: APPROVED_SOURCE_PACK, source_count: APPROVED_SOURCE_COUNT }
+      : {};
+    const fingerprint = JSON.stringify({
+      workflowId: workflow.id,
+      workflowVersion: workflow.version,
+      objective: effectiveObjective,
+      inputs,
+      maxCostUsd: maxCost.trim(),
+    });
+    const idempotencyKey =
+      submissionIntent.current?.fingerprint === fingerprint
+        ? submissionIntent.current.key
+        : generateIdempotencyKey();
+    submissionIntent.current = { fingerprint, key: idempotencyKey };
     onSubmissionStateChange(true);
     try {
       const contract = await createRun.mutateAsync({
         workflowId: workflow.id,
         workflowVersion: workflow.version,
         objective: effectiveObjective,
-        inputs: isCanonicalCorpusWorkflow ? { source_pack_id: APPROVED_SOURCE_PACK, source_count: APPROVED_SOURCE_COUNT } : {},
+        inputs,
         budget: { maxCostUsd: cost },
+        idempotencyKey,
       });
+      if (contract.value !== null) {
+        submissionIntent.current = null;
+      }
       if (submission === submissionGeneration.current && contract.value !== null) {
         navigate(`/app/runs/${encodeURIComponent(contract.value.id)}`);
       }
@@ -251,13 +277,21 @@ export function ControlledRunSetup({
           {createRun.isError ? (
             <div role="alert" className="mt-4 border-l-2 border-destructive bg-destructive/5 p-3">
               <p className="text-sm font-semibold">Run submission failed</p>
-              <p className="mt-1 text-xs leading-5 text-muted-foreground">{describeSubmissionError(createRun.error)} Review the preflight and try again.</p>
+              <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                {describeSubmissionError(createRun.error)}{' '}
+                {isConfirmedRejection(createRun.error)
+                  ? 'The server rejected the request; adjust the setup and try again.'
+                  : 'The outcome is unknown; retrying unchanged reuses the same idempotency key to avoid duplicate runs.'}
+              </p>
             </div>
           ) : null}
           {malformedSubmission ? (
             <div role="alert" className="mt-4 border-l-2 border-destructive bg-destructive/5 p-3">
               <p className="text-sm font-semibold">Run was not created</p>
-              <p className="mt-1 text-xs leading-5 text-muted-foreground">{malformedSubmission.message ?? 'The service did not return a valid run identifier.'}</p>
+              <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                {malformedSubmission.message ?? 'The service did not return a valid run identifier.'}{' '}
+                Retrying unchanged reuses the same idempotency key so a run is not submitted twice.
+              </p>
             </div>
           ) : null}
           <div className="mt-5">
