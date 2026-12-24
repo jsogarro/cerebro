@@ -262,7 +262,7 @@ class SearchEvidenceRecorder:
                     ),
                     run_id=evidence.run_id,
                 )
-        except Exception as error:
+        except Exception as error:  # slop-ok: swallowed-exception identity resolution must never lose the evidence row; counted in a metric and logged
             work_identity_resolution_failures_total.inc()
             logger.warning(
                 "work_identity_resolution_failed",

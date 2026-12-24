@@ -44,7 +44,7 @@ class DockerTestManager:
     ) -> dict[str, Any]:
         """Start a PostgreSQL container for testing."""
         container = self.client.containers.run(
-            "postgres:16-alpine",
+            "pgvector/pgvector:pg16",
             name=name,
             environment={
                 "POSTGRES_PASSWORD": password,

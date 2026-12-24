@@ -414,6 +414,53 @@ def _apply_redaction_spans(
     return "".join(out)
 
 
+def redact_text_spans(
+    text: str,
+    ranges: Sequence[tuple[int, int]],
+    *,
+    known_secret_values: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Return each ``text[start:end]`` in ``ranges`` with overlapping secrets masked.
+
+    Full-text sensitive spans are computed once across ``text`` so secrets split
+    across a window boundary are masked without rescanning ``text`` per range,
+    while per-slice detection still catches boundary-sensitive patterns.
+    """
+    if not ranges:
+        return []
+    full_spans = sensitive_spans(text, known_secret_values=known_secret_values)
+    full_ends = [span_end for _, span_end in full_spans]
+    text_len = len(text)
+    results: list[str] = []
+    for raw_start, raw_end in ranges:
+        start, end, _ = slice(raw_start, raw_end).indices(text_len)
+        if start >= end:
+            results.append("")
+            continue
+        overlapping: list[tuple[int, int]] = []
+        idx = bisect_right(full_ends, start)
+        while idx < len(full_spans) and full_spans[idx][0] < end:
+            overlapping.append(full_spans[idx])
+            idx += 1
+        if start == 0 and end == text_len:
+            spans = overlapping
+        else:
+            slice_spans = _find_sensitive_spans(text[start:end], known_secret_values)
+            spans = (
+                merge_sensitive_spans(
+                    [*overlapping, *((start + s, start + e) for s, e in slice_spans)]
+                )
+                if slice_spans
+                else overlapping
+            )
+        results.append(
+            _apply_redaction_spans(text, start, end, spans)
+            if spans
+            else text[start:end]
+        )
+    return results
+
+
 def redact_text_span(
     text: str,
     start: int,
@@ -430,22 +477,9 @@ def redact_text_span(
     patterns (such as ``Bearer`` or URL schemes) before full-text masking can
     erase their prefix.
     """
-    start, end, _ = slice(start, end).indices(len(text))
-    full_spans = sensitive_spans(text, known_secret_values=known_secret_values)
-    if start >= end:
-        return ""
-    if start == 0 and end == len(text):
-        spans = full_spans
-    else:
-        slice_spans = _find_sensitive_spans(text[start:end], known_secret_values)
-        spans = (
-            merge_sensitive_spans(
-                [*full_spans, *((start + s, start + e) for s, e in slice_spans)]
-            )
-            if slice_spans
-            else full_spans
-        )
-    return _apply_redaction_spans(text, start, end, spans) if spans else text[start:end]
+    return redact_text_spans(
+        text, [(start, end)], known_secret_values=known_secret_values
+    )[0]
 
 
 def _redact_text(value: str, known_secret_values: frozenset[str]) -> str:
@@ -615,6 +649,7 @@ __all__ = [
     "merge_sensitive_spans",
     "redact",
     "redact_text_span",
+    "redact_text_spans",
     "sensitive_spans",
     "snapshot_digest",
 ]

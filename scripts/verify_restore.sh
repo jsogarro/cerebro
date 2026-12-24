@@ -24,7 +24,7 @@ if [ -z "$PYTHON_BIN" ]; then
 fi
 ALEMBIC_BIN="${ALEMBIC_BIN:-$(dirname "$PYTHON_BIN")/alembic}"
 
-POSTGRES_IMAGE="${POSTGRES_IMAGE:-postgres:16-alpine}"
+POSTGRES_IMAGE="${POSTGRES_IMAGE:-pgvector/pgvector:pg16}"
 BACKUP_DIR=""
 VERIFY_RUN_ID=""
 VERIFY_ORG_ID=""

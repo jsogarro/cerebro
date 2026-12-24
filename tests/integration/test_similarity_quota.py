@@ -28,7 +28,7 @@ USERS = {i: uuid.uuid4() for i in range(1, 5)}
 
 @pytest.fixture(name="server", scope="module")
 def server_fixture() -> Iterator[PostgresContainer]:
-    with managed_postgres_container(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="pgvector/pgvector:pg16") as container:
         yield container
 
 

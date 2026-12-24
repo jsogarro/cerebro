@@ -37,7 +37,7 @@ The `docker-compose.yml` stack runs these services.
 | Service | What it runs |
 |---|---|
 | `api` | The FastAPI application, started with `uvicorn src.api.main:app --host 0.0.0.0 --port 8000`. |
-| `postgres` | `postgres:16-alpine`, initialised from `docker/init.sql`. |
+| `postgres` | `pgvector/pgvector:pg16`, initialised from `docker/init.sql`. |
 | `redis` | `redis:7-alpine` with `--appendonly yes`. The API's idempotency store and rate-limit store connect to it through `REDIS_URL`. |
 | `web` | The React workbench built from `cerebro/web`, served by its own nginx on container port 8080. |
 | `nginx` | A reverse proxy built from `docker/nginx/nginx.conf`. It proxies `/health`, `/ready`, `/api/` and `/ws` to the `api` upstream, serves `/docs` from its own static root and proxies every other path to the `web` upstream. |

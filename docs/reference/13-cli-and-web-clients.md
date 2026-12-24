@@ -123,12 +123,14 @@ Notes on individual commands:
 
 `runs detail` and `runs evaluations` report unevaluated dimensions explicitly as `not_attempted`. `runs history --follow` and `runs follow` send the bearer token in the `Authorization` header (never the URL), deduplicate replayed frames by `idempotency_key`, resume using `Last-Event-ID` across bounded reconnects, stop on terminal run events, and exit non-zero with the last cursor when reconnects are exhausted. `runs cancel` prints the server's returned status (`cancelling`, `cancelled`, or terminal state) without claiming a vendor refund.
 
-**`research-cli library`** (operator, direct database access via `DATABASE_URL`)
+**`research-cli library`** (operator commands, direct database access via `DATABASE_URL`; `pull-model` alone reaches the network)
 
-| Command | Arguments and options | Effect |
+| Command | Arguments and options | Purpose |
 |---|---|---|
 | `backfill-works` | `--organization-id` (required UUID) | Walks existing `source_snapshot` artifacts carrying a `bibliography` and resolves works idempotently; prints counts including `identity_conflict`. |
 | `unlink-snapshot` | `CONTENT_SHA256`; `--organization-id` (required UUID) | Removes the snapshot's `work_snapshots` rows and every `work_identifiers` row asserted by that digest, and records the unlink so `backfill-works` skips the digest. |
+| `pull-model` | `--model` (default `sentence-transformers/all-MiniLM-L6-v2`); `--revision` (default pinned commit hash) | One-time network download of the pinned embedding model into the local cache (`trust_remote_code=False`) |
+| `ingest` | exactly one of `--run ID`, `--pending`, or `--uploads`; optional `--organization-id` | Ingest public evidence for one run, backfill succeeded runs whose evidence has no passages in the active embedding space, or backfill live unexpired uploads with no passages; runs with no deadline |
 
 ### Output formats
 
