@@ -336,9 +336,10 @@ async def ingest_pending_runs(
         overlap_chars=opts.overlap_chars,
     )
     async with tenant_session(session_factory, org_id) as session:
-        run_ids = await LibraryPassageRepository(session).list_pending_run_ids(
+        run_ids = await LibraryPassageRepository(
+            session
+        ).list_succeeded_run_ids_with_public_evidence(
             organization_id=org_id,
-            embedding_space=embedder.embedding_space,
         )
 
     results: list[RunIngestionResult] = []
@@ -350,7 +351,12 @@ async def ingest_pending_runs(
             deadline=None,
             options=resolved_opts,
         )
-        results.append(result)
+        if (
+            result.passages_stored > 0
+            or result.embedder_unavailable > 0
+            or result.incomplete
+        ):
+            results.append(result)
         if result.embedder_unavailable > 0:
             break
     return results

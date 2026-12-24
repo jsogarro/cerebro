@@ -727,3 +727,178 @@ async def test_backfill_pending_picks_up_unindexed_and_skips_complete_runs(
         assert results_again == []
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_backfill_pending_recovers_partially_indexed_run_and_distinct_spans(
+    tmp_path: Path,
+) -> None:
+    store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+    factory, engine = await _make_db(tmp_path)
+    org_id = uuid.uuid4()
+    multi_window_body = " ".join(
+        f"Sentence number {i} discusses quantitative measurements in detail."
+        for i in range(1, 7)
+    ).encode("utf-8")
+    shared_snapshot = (
+        b"First span discusses optics and spectra. "
+        b"Second span discusses crystallography and diffraction."
+    )
+    split_at = shared_snapshot.index(b"Second span")
+
+    try:
+        async with factory() as s:
+            await _seed_run(
+                s, org_id=org_id, run_id="run-partial", task_id="task-partial"
+            )
+            await _seed_public_evidence(
+                s,
+                store=store,
+                org_id=org_id,
+                run_id="run-partial",
+                task_id="task-partial",
+                content=multi_window_body,
+            )
+
+            # Two runs citing distinct spans of the same content_sha256 snapshot.
+            storage_uri = store.put(shared_snapshot)
+            shared_digest = snapshot_digest(shared_snapshot)
+            await _seed_run(s, org_id=org_id, run_id="run-span1", task_id="task-span1")
+            await ArtifactRepository(s).create_artifact(
+                Artifact(
+                    artifact_id="art-shared-1",
+                    run_id="run-span1",
+                    task_id="task-span1",
+                    kind="source_snapshot",
+                    media_type="text/plain",
+                    storage_uri=storage_uri,
+                    content_sha256=shared_digest,
+                    status=ArtifactStatus.FINAL,
+                    trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    producer="test",
+                    producer_kind=ProducerKind.SYSTEM,
+                    created_at=NOW,
+                ),
+                organization_id=org_id,
+            )
+            await EvidenceRepository(s).record_evidence(
+                Evidence(
+                    evidence_id="ev-shared-1",
+                    run_id="run-span1",
+                    task_id="task-span1",
+                    source_type=SourceType.ACADEMIC_PAPER.value,
+                    source_uri="https://arxiv.org/abs/2401.20001",
+                    snapshot_artifact_id="art-shared-1",
+                    content_sha256=shared_digest,
+                    locator=locate("bytes", 0, split_at),
+                    trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    producer_kind=ProducerKind.SYSTEM,
+                    acquired_at=NOW,
+                ),
+                organization_id=org_id,
+            )
+
+            await _seed_run(s, org_id=org_id, run_id="run-span2", task_id="task-span2")
+            await ArtifactRepository(s).create_artifact(
+                Artifact(
+                    artifact_id="art-shared-2",
+                    run_id="run-span2",
+                    task_id="task-span2",
+                    kind="source_snapshot",
+                    media_type="text/plain",
+                    storage_uri=storage_uri,
+                    content_sha256=shared_digest,
+                    status=ArtifactStatus.FINAL,
+                    trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    producer="test",
+                    producer_kind=ProducerKind.SYSTEM,
+                    created_at=NOW,
+                ),
+                organization_id=org_id,
+            )
+            await EvidenceRepository(s).record_evidence(
+                Evidence(
+                    evidence_id="ev-shared-2",
+                    run_id="run-span2",
+                    task_id="task-span2",
+                    source_type=SourceType.ACADEMIC_PAPER.value,
+                    source_uri="https://arxiv.org/abs/2401.20001",
+                    snapshot_artifact_id="art-shared-2",
+                    content_sha256=shared_digest,
+                    locator=locate("bytes", split_at, len(shared_snapshot)),
+                    trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    producer_kind=ProducerKind.SYSTEM,
+                    acquired_at=NOW,
+                ),
+                organization_id=org_id,
+            )
+            await s.commit()
+
+        # Interrupt run-partial after committing exactly one window.
+        clock_val = [0.0]
+        embedder_cut = _StubEmbedder(
+            on_embed=lambda _texts: clock_val.__setitem__(0, clock_val[0] + 10.0)
+        )
+        partial_res = await ingest_run(
+            "run-partial",
+            organization_id=org_id,
+            session_factory=factory,
+            deadline=5.0,
+            options=IngestionOptions(
+                embedder=embedder_cut,
+                snapshot_store=store,
+                monotonic=lambda: clock_val[0],
+                max_chars=120,
+                overlap_chars=20,
+            ),
+        )
+        assert partial_res.passages_stored == 1
+        assert partial_res.incomplete is True
+
+        # Fully index run-span1 only; run-span2 shares content_sha256 but has a missing span.
+        embedder = _StubEmbedder()
+        span1_res = await ingest_run(
+            "run-span1",
+            organization_id=org_id,
+            session_factory=factory,
+            options=IngestionOptions(
+                embedder=embedder,
+                snapshot_store=store,
+                max_chars=120,
+                overlap_chars=20,
+            ),
+        )
+        assert span1_res.passages_stored == 1
+        embedder.received_texts.clear()
+
+        recovered = await ingest_pending_runs(
+            organization_id=org_id,
+            session_factory=factory,
+            options=IngestionOptions(
+                embedder=embedder,
+                snapshot_store=store,
+                max_chars=120,
+                overlap_chars=20,
+            ),
+        )
+        by_run = {r.run_id: r for r in recovered}
+        assert set(by_run) == {"run-partial", "run-span2"}
+        assert by_run["run-partial"].passages_stored >= 2
+        assert by_run["run-span2"].passages_stored == 1
+
+        # Second --pending run has nothing left to embed or report.
+        embedder.received_texts.clear()
+        second_pass = await ingest_pending_runs(
+            organization_id=org_id,
+            session_factory=factory,
+            options=IngestionOptions(
+                embedder=embedder,
+                snapshot_store=store,
+                max_chars=120,
+                overlap_chars=20,
+            ),
+        )
+        assert second_pass == []
+        assert embedder.received_texts == []
+    finally:
+        await engine.dispose()

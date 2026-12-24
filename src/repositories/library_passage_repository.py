@@ -221,22 +221,13 @@ class LibraryPassageRepository:
             stmt = stmt.where(LibraryPassage.content_sha256 == content_sha256)
         return list((await self.session.execute(stmt)).scalars().all())
 
-    async def list_pending_run_ids(
+    async def list_succeeded_run_ids_with_public_evidence(
         self,
         *,
         organization_id: OrganizationId,
-        embedding_space: str,
     ) -> list[str]:
-        """Return succeeded run ids in ``organization_id`` with unindexed public evidence."""
+        """Return succeeded run ids in ``organization_id`` that carry public evidence."""
         org_id = normalize_organization_id(organization_id)
-        has_passage = exists(
-            select(LibraryPassage.id).where(
-                LibraryPassage.organization_id == org_id,
-                LibraryPassage.content_sha256 == AgentEvidence.content_sha256,
-                LibraryPassage.embedding_space == embedding_space,
-                LibraryPassage.document_id.is_(None),
-            )
-        )
         stmt = (
             select(AgentRun.run_id)
             .join(AgentEvidence, AgentEvidence.run_id == AgentRun.run_id)
@@ -245,7 +236,6 @@ class LibraryPassageRepository:
                 AgentRun.status == "succeeded",
                 AgentEvidence.organization_id == org_id,
                 AgentEvidence.source_type != SourceType.UPLOADED_DOCUMENT.value,
-                ~has_passage,
             )
             .distinct()
             .order_by(AgentRun.run_id)
