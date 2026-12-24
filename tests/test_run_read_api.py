@@ -7317,7 +7317,7 @@ async def test_run_provenance_api_omits_long_jose_source_uris_and_redacts_double
     pay = _b64u(b'{"sub":"API_LONG_JOSE_SUB"}')
     sig = "API_LONG_JOSE_SIG_777"
     benign_uri = (
-        "https://papers.example.org/archive/" + ("slug-" * 1100) + "ok.2026.pdf"
+        "https://papers.example.org/archive/" + ("slug-" * 350) + "ok.2026.pdf"
     )
 
     dbl_ev_id = f"prov-dbl-{double_enc}"

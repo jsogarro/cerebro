@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import Any, Final
 from urllib.parse import (
     quote,
@@ -78,6 +79,7 @@ PROV_JSON_TOP_LEVEL_KEYS: Final[frozenset[str]] = frozenset(
 _EPOCH: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
 _AUTHORITY_DELIMITERS: Final[str] = "/?#&; \t\r\n"
 _MAX_PERCENT_DECODE_ROUNDS: Final[int] = 3
+_MAX_EXTERNAL_SOURCE_URI_LEN: Final[int] = 2048
 _ASCII_WHITESPACE: Final[str] = " \t\n\r"
 _QUERY_CREDENTIAL_EXACT: Final[frozenset[str]] = frozenset(
     {"sig", "jwt", "session", "key", "tempurlsig", "code", "ticket"}
@@ -136,6 +138,7 @@ _EMBEDDED_JWT_HEADER_RE: Final[re.Pattern[str]] = re.compile(
 _MAX_EMBEDDED_JWT_HEADER_LEN: Final[int] = 4096
 _MAX_EMBEDDED_JWT_HEADER_PARSES: Final[int] = 16
 _CEREBRO_PAT_RE: Final[re.Pattern[str]] = re.compile(r"(?i)crb_pat_[A-Za-z0-9_-]{8,}")
+_CONTROL_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -295,7 +298,8 @@ def _loaded_metadata(artifact: AgentArtifact | None) -> Mapping[str, Any] | None
     return metadata if isinstance(metadata, Mapping) else None
 
 
-def _decode_variants(text: str) -> tuple[list[str], bool]:
+@lru_cache(maxsize=4096)
+def _decode_variants_cached(text: str) -> tuple[tuple[str, ...], bool]:
     seen: set[str] = {text}
     results: list[str] = []
     frontier: list[str] = [text]
@@ -309,14 +313,20 @@ def _decode_variants(text: str) -> tuple[list[str], bool]:
                     results.append(nxt)
                     next_frontier.append(nxt)
         if not next_frontier:
-            return results, True
+            return tuple(results), True
         frontier = next_frontier
     converged = all(
         decoder(cur) in seen
         for cur in frontier
         for decoder in (unquote, unquote_plus)
     )
-    return results, converged
+    return tuple(results), converged
+
+
+def _decode_variants(text: str) -> tuple[tuple[str, ...], bool]:
+    if "%" not in text and "+" not in text:
+        return (), True
+    return _decode_variants_cached(text)
 
 
 def _parse_jwt_header(segment: str) -> tuple[dict[str, Any] | None, bool]:
@@ -617,6 +627,7 @@ def _is_credential_key_name(name: str) -> bool:
     return bool(tokens) and tokens[-1] in _QUERY_CREDENTIAL_TAIL_TOKENS
 
 
+@lru_cache(maxsize=4096)
 def _is_credential_query_param(name: str) -> bool:
     if _is_credential_key_name(name):
         return True
@@ -655,6 +666,7 @@ def _text_has_unredacted_credential_param(text: str) -> bool:
     )
 
 
+@lru_cache(maxsize=4096)
 def _value_needs_redaction(raw_val: str) -> bool | None:
     if not raw_val:
         return False
@@ -946,7 +958,7 @@ def _sanitize_doi(raw: str, *, matcher: _SecretMatcher) -> str | None:
     if (
         not cleaned
         or "\\" in cleaned
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+        or _CONTROL_CHAR_RE.search(cleaned) is not None
     ):
         return None
     if _has_unsafe_doi_content(cleaned, matcher=matcher):
@@ -963,8 +975,9 @@ def _sanitize_external_source_uri(uri: str, *, matcher: _SecretMatcher) -> str |
     cleaned = uri.strip()
     if (
         not cleaned
+        or len(cleaned) > _MAX_EXTERNAL_SOURCE_URI_LEN
         or "\\" in cleaned
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+        or _CONTROL_CHAR_RE.search(cleaned) is not None
     ):
         return None
     lowered = cleaned.lower()

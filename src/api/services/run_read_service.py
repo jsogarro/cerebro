@@ -777,7 +777,8 @@ class RunReadService:
         )
         if records is None:
             raise RunNotFoundError(run_id)
-        return build_run_provenance(
+        return await asyncio.to_thread(
+            build_run_provenance,
             records,
             known_secret_values=_configured_secret_values(),
         )

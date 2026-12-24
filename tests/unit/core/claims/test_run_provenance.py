@@ -5280,11 +5280,11 @@ def test_build_run_provenance_omits_source_uri_on_long_jose_header_and_exhausted
 
     benign_short_uri = "https://papers.example.org/articles/hockeyJersey.v1.pdf?ref=42"
     benign_long_uri = (
-        "https://papers.example.org/archive/" + ("slug-" * 1100) + "paper.2026.pdf"
+        "https://papers.example.org/archive/" + ("slug-" * 350) + "paper.2026.pdf"
     )
     benign_long_eyj_uri = (
         "https://papers.example.org/archive/"
-        + ("hockeyJersey_" * 450)
+        + ("hockeyJersey_" * 140)
         + "report.2026.pdf"
     )
 
@@ -6868,3 +6868,170 @@ def test_strip_nested_url_userinfo_and_source_uri_scale_linearly_on_delimiter_ru
     matcher = _SecretMatcher.build(frozenset())
     assert _sanitize_doi("doi:10.1000/http:user@evil.example", matcher=matcher) is None
     assert _sanitize_doi("doi:10.1000/%2F%2Fuser%40evil.example", matcher=matcher) is None
+
+
+@pytest.mark.asyncio
+async def test_run_read_service_provenance_offloads_build_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import threading
+    import time
+
+    from src.api.services import run_read_service as svc_mod
+
+    records = _make_fixture_records()
+    loop_tid = threading.get_ident()
+    build_tids: list[int] = []
+    build_started = threading.Event()
+    ticks_during_build = 0
+    in_build = False
+
+    async def _fake_load(*_args: Any, **_kwargs: Any) -> RunProvenanceRecords:
+        return records
+
+    def _slow_build(
+        recs: RunProvenanceRecords, *, known_secret_values: frozenset[str] = frozenset()
+    ) -> dict[str, Any]:
+        nonlocal in_build
+        build_tids.append(threading.get_ident())
+        in_build = True
+        build_started.set()
+        try:
+            time.sleep(0.12)
+            return build_run_provenance(recs, known_secret_values=known_secret_values)
+        finally:
+            in_build = False
+
+    monkeypatch.setattr(svc_mod, "load_run_provenance_records", _fake_load)
+    monkeypatch.setattr(svc_mod, "build_run_provenance", _slow_build)
+
+    stop_ticker = False
+
+    async def _ticker() -> None:
+        nonlocal ticks_during_build
+        while not stop_ticker:
+            if in_build:
+                ticks_during_build += 1
+            await asyncio.sleep(0.01)
+
+    ticker_task = asyncio.create_task(_ticker())
+    try:
+        service = svc_mod.RunReadService(session=None, organization_id=str(ORG_A))  # type: ignore[arg-type]
+        doc = await service.provenance("run-1")
+    finally:
+        stop_ticker = True
+        await ticker_task
+
+    assert doc["activity"]
+    assert build_tids and build_tids[0] != loop_tid, (
+        "build_run_provenance ran synchronously on the event-loop thread"
+    )
+    assert ticks_during_build >= 3, (
+        f"Event loop was blocked during build_run_provenance (ticks={ticks_during_build})"
+    )
+
+
+def test_sanitize_external_source_uri_caps_length_at_2048_chars() -> None:
+    from dataclasses import replace
+
+    from src.core.claims.run_provenance import (
+        _sanitize_external_source_uri,
+        _SecretMatcher,
+    )
+
+    matcher = _SecretMatcher.build(frozenset())
+    prefix = "https://papers.example.org/doc?q="
+    uri_2048 = prefix + ("a" * (2048 - len(prefix)))
+    uri_2049 = prefix + ("a" * (2049 - len(prefix)))
+    assert len(uri_2048) == 2048
+    assert len(uri_2049) == 2049
+
+    assert _sanitize_external_source_uri(uri_2048, matcher=matcher) == uri_2048
+    assert _sanitize_external_source_uri(uri_2049, matcher=matcher) is None
+
+    base = _make_fixture_records()
+    extra = (
+        AgentEvidence(
+            evidence_id="ev-uri-2048",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="search_result",
+            source_uri=uri_2048,
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            producer_tool_invocation_id="inv-1",
+            parent_evidence_ids=[],
+            acquired_at=T0 + timedelta(seconds=50),
+        ),
+        AgentEvidence(
+            evidence_id="ev-uri-2049",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="search_result",
+            source_uri=uri_2049,
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:10-20",
+            locator_scheme="bytes",
+            locator_start=10,
+            locator_end=20,
+            trust="external_untrusted",
+            producer_kind="system",
+            producer_tool_invocation_id="inv-1",
+            parent_evidence_ids=[],
+            acquired_at=T0 + timedelta(seconds=51),
+        ),
+    )
+    doc = build_run_provenance(replace(base, evidence=(*base.evidence, *extra)))
+    assert doc["entity"]["cerebro:evidence.ev-uri-2048"]["cerebro:source_uri"] == uri_2048
+    assert "cerebro:source_uri" not in doc["entity"]["cerebro:evidence.ev-uri-2049"]
+
+
+def test_build_run_provenance_scales_with_1kb_percent_encoded_queries() -> None:
+    import time
+    from dataclasses import replace
+
+    base = _make_fixture_records()
+    query_pairs = "&".join(f"p{i}=%61%62%63%64%65%66" for i in range(44))
+    assert 950 <= len(query_pairs) <= 1150
+
+    evidence_rows = tuple(
+        AgentEvidence(
+            evidence_id=f"ev-pct-{idx}",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="search_result",
+            source_uri=f"https://papers.example.org/search?{query_pairs}&idx={idx}",
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            producer_tool_invocation_id="inv-1",
+            parent_evidence_ids=[],
+            acquired_at=T0 + timedelta(seconds=idx),
+        )
+        for idx in range(1000)
+    )
+    records = replace(base, evidence=evidence_rows)
+    t0 = time.perf_counter()
+    doc = build_run_provenance(records)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.5, f"1000 1KB percent-encoded URIs took {elapsed:.2f}s (>1.5s)"
+    assert (
+        doc["entity"]["cerebro:evidence.ev-pct-0"]["cerebro:source_uri"]
+        == evidence_rows[0].source_uri
+    )
