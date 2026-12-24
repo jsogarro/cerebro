@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -23,7 +24,9 @@ from src.core.contracts.redaction import (
     MIN_REDACTABLE_SECRET_LENGTH,
     REDACTION_MARKER,
     is_credential_key,
+    merge_sensitive_spans,
     redact,
+    sensitive_spans,
 )
 
 _AUTHORITY_DELIMITERS: Final[str] = "/?#&; \t\r\n"
@@ -110,6 +113,68 @@ _CEREBRO_PAT_RE: Final[re.Pattern[str]] = re.compile(r"(?i)crb_pat_[A-Za-z0-9_-]
 _CONTROL_CHAR_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f]")
 
 
+def _apply_spans(text: str, spans: Sequence[tuple[int, int]]) -> str:
+    out: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if start > cursor:
+            out.append(text[cursor:start])
+        out.append(REDACTION_MARKER)
+        cursor = end
+    if cursor < len(text):
+        out.append(text[cursor:])
+    return "".join(out)
+
+
+def _mask_with_offsets(
+    text: str, spans: Sequence[tuple[int, int]]
+) -> tuple[str, list[tuple[int, int, int, bool]], list[int]]:
+    marker_len = len(REDACTION_MARKER)
+    pieces: list[str] = []
+    # (masked_start, orig_start, orig_end, is_marker)
+    segments: list[tuple[int, int, int, bool]] = []
+    starts: list[int] = []
+    src_pos = 0
+    dst_pos = 0
+    for span_start, span_end in spans:
+        if span_start > src_pos:
+            chunk = text[src_pos:span_start]
+            pieces.append(chunk)
+            segments.append((dst_pos, src_pos, span_start, False))
+            starts.append(dst_pos)
+            dst_pos += len(chunk)
+        pieces.append(REDACTION_MARKER)
+        segments.append((dst_pos, span_start, span_end, True))
+        starts.append(dst_pos)
+        dst_pos += marker_len
+        src_pos = span_end
+    if src_pos < len(text):
+        chunk = text[src_pos:]
+        pieces.append(chunk)
+        segments.append((dst_pos, src_pos, len(text), False))
+        starts.append(dst_pos)
+    return "".join(pieces), segments, starts
+
+
+def _project_spans_to_source(
+    masked_spans: Sequence[tuple[int, int]],
+    segments: Sequence[tuple[int, int, int, bool]],
+    starts: Sequence[int],
+) -> list[tuple[int, int]]:
+    projected: list[tuple[int, int]] = []
+    for m_start, m_end in masked_spans:
+        s_dst, s_orig_start, _, s_is_marker = segments[
+            bisect_right(starts, m_start) - 1
+        ]
+        e_dst, e_orig_start, e_orig_end, e_is_marker = segments[
+            bisect_right(starts, m_end - 1) - 1
+        ]
+        orig_start = s_orig_start if s_is_marker else s_orig_start + (m_start - s_dst)
+        orig_end = e_orig_end if e_is_marker else e_orig_start + (m_end - e_dst)
+        projected.append((orig_start, orig_end))
+    return projected
+
+
 @dataclass(frozen=True, slots=True)
 class _SecretMatcher:
     """Pre-sorted, pre-compiled secret matcher built once per provenance export."""
@@ -117,6 +182,7 @@ class _SecretMatcher:
     raw_longest_first: tuple[str, ...]
     lowered_secrets: tuple[str, ...]
     encoded_patterns: tuple[re.Pattern[str], ...]
+    raw_secrets: frozenset[str] = frozenset()
 
     @classmethod
     def build(cls, secrets: frozenset[str]) -> _SecretMatcher:
@@ -141,18 +207,34 @@ class _SecretMatcher:
             raw_longest_first=ordered,
             lowered_secrets=tuple(secret.lower() for secret in ordered),
             encoded_patterns=tuple(patterns),
+            raw_secrets=secrets,
         )
 
-    def _redact_direct(self, value: str) -> str:
-        cleaned = value
-        for secret in self.raw_longest_first:
-            cleaned = cleaned.replace(secret, REDACTION_MARKER)
+    def _raw_direct_spans(self, text: str) -> list[tuple[int, int]]:
+        if text == REDACTION_MARKER:
+            return []
+        spans = sensitive_spans(text, known_secret_values=self.raw_secrets)
         for pattern in self.encoded_patterns:
-            cleaned = pattern.sub(REDACTION_MARKER, cleaned)
-        cleaned = _CEREBRO_PAT_RE.sub(REDACTION_MARKER, cleaned)
-        cleaned = _redact_bare_jwts(cleaned)
-        redacted = redact(cleaned, known_secret_values=frozenset())
-        return redacted if isinstance(redacted, str) else cleaned
+            spans.extend((m.start(), m.end()) for m in pattern.finditer(text))
+        spans.extend((m.start(), m.end()) for m in _CEREBRO_PAT_RE.finditer(text))
+        spans.extend(_bare_jwt_spans(text))
+        return merge_sensitive_spans(spans)
+
+    def _redact_direct(self, value: str) -> str:
+        if value == REDACTION_MARKER:
+            return value
+        spans = self._raw_direct_spans(value)
+        while spans:
+            masked, segments, starts = _mask_with_offsets(value, spans)
+            followup = self._raw_direct_spans(masked)
+            if not followup:
+                break
+            projected = _project_spans_to_source(followup, segments, starts)
+            combined = merge_sensitive_spans([*spans, *projected])
+            if combined == spans:
+                break
+            spans = combined
+        return _apply_spans(value, spans) if spans else value
 
     def redact_text(self, value: str) -> str:
         cleaned = self._redact_direct(value)
@@ -460,49 +542,59 @@ def _has_bare_jwt(text: str, *, fail_closed_on_exhausted: bool = False) -> bool:
     return False
 
 
-def _redact_jwt_run(run: str) -> str:
+def _jwt_run_spans(run: str, run_start: int) -> list[tuple[int, int]]:
     if run.count(".") < 2:
-        return run
+        return []
     parts = run.split(".")
-    out: list[str] = []
+    part_starts: list[int] = []
+    offset = 0
+    for part in parts:
+        part_starts.append(offset)
+        offset += len(part) + 1
+    spans: list[tuple[int, int]] = []
     idx = 0
-    changed = False
     while idx < len(parts):
         if idx + 2 < len(parts):
             match = _match_bare_jwt_at(parts, idx)
             if match is not None:
                 header_start, end_idx, end_char = match
-                changed = True
-                prefix = parts[idx][:header_start]
+                spans.append(
+                    (
+                        run_start + part_starts[idx] + header_start,
+                        run_start + part_starts[end_idx] + end_char,
+                    )
+                )
                 suffix = parts[end_idx][end_char:]
                 if not suffix:
-                    out.append(f"{prefix}{REDACTION_MARKER}")
                     idx = end_idx + 1
                 else:
-                    parts[end_idx] = f"{prefix}{REDACTION_MARKER}{suffix}"
+                    parts[end_idx] = suffix
+                    part_starts[end_idx] += end_char
                     idx = end_idx
                 continue
-        out.append(parts[idx])
         idx += 1
-    return ".".join(out) if changed else run
+    return spans
 
 
-def _redact_percent_encoded_jwt_run(match: re.Match[str]) -> str:
-    run = match.group(0)
-    if "%" not in run:
-        return run
-    variants, _ = _decode_variants(run)
-    if any(_has_bare_jwt(variant) for variant in variants):
-        return REDACTION_MARKER
-    return run
+def _bare_jwt_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    if "." in text:
+        for match in _JWT_CHARS_RE.finditer(text):
+            spans.extend(_jwt_run_spans(match.group(0), match.start()))
+    if "%" in text:
+        for match in _JWT_PCT_RUN_RE.finditer(text):
+            run = match.group(0)
+            if "%" not in run:
+                continue
+            variants, _ = _decode_variants(run)
+            if any(_has_bare_jwt(variant) for variant in variants):
+                spans.append((match.start(), match.end()))
+    return spans
 
 
 def _redact_bare_jwts(text: str) -> str:
-    if "." in text:
-        text = _JWT_CHARS_RE.sub(lambda m: _redact_jwt_run(m.group(0)), text)
-    if "%" in text:
-        text = _JWT_PCT_RUN_RE.sub(_redact_percent_encoded_jwt_run, text)
-    return text
+    spans = merge_sensitive_spans(_bare_jwt_spans(text))
+    return _apply_spans(text, spans) if spans else text
 
 
 def _has_credential_value_pattern(

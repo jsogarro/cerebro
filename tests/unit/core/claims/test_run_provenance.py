@@ -1960,7 +1960,8 @@ def test_secret_matcher_equal_length_overlapping_secrets_are_hash_seed_determini
         )
         outputs.add(proc.stdout.strip())
     assert len(outputs) == 1
-    assert "pre-AAAA[REDACTED]-post" in next(iter(outputs))
+    out = next(iter(outputs))
+    assert out == "('1111BBBBCCCC', 'AAAA1111BBBB') pre-[REDACTED]-post"
 
 
 def test_build_run_provenance_rejects_too_short_known_secrets() -> None:
@@ -4473,11 +4474,13 @@ def test_build_run_provenance_redacts_secrets_in_evidence_id_and_all_external_id
     assert doc["activity"][run_node]["cerebro:run_id"] == "run-[REDACTED]"
     assert att_node in doc["activity"]
     assert doc["activity"][att_node]["cerebro:attempt_id"] == "att-[REDACTED]"
-    assert doc["activity"][att_node]["cerebro:task_id"] == "task-[REDACTED]"
+    # Span-merged redaction matches contracts.redaction.redact, where "sk-TASK_..."
+    # overlaps the secret span inside "task-TASK_...".
+    assert doc["activity"][att_node]["cerebro:task_id"] == "ta[REDACTED]"
     assert inv_node in doc["activity"]
     assert doc["activity"][inv_node]["cerebro:tool_invocation_id"] == "inv-[REDACTED]"
     assert doc["activity"][inv_node]["cerebro:attempt_id"] == "att-[REDACTED]"
-    assert doc["activity"][inv_node]["cerebro:task_id"] == "task-[REDACTED]"
+    assert doc["activity"][inv_node]["cerebro:task_id"] == "ta[REDACTED]"
 
     assert snap_node in doc["entity"]
     assert doc["entity"][snap_node]["cerebro:artifact_id"] == "snap-[REDACTED]"
@@ -7272,3 +7275,68 @@ async def test_route_provenance_closes_postgres_snapshot_before_builder_runs(
         await not_found_svc.provenance("missing-run")
     assert not not_found_sess.in_transaction()
     assert events[-2:] == ["load_none", "rollback"]
+
+
+def test_secret_matcher_merges_overlapping_spans_across_secrets_and_patterns() -> None:
+    from src.core.claims._provenance_redaction import (
+        _sanitize_external_source_uri,
+        _SecretMatcher,
+    )
+
+    # 1. Two overlapping configured secrets must merge into one redaction span.
+    s1 = "0000_SharedPrefix_1111111111"
+    s2 = "1111111111_LiveRotatedSecretKey99"
+    overlap_matcher = _SecretMatcher.build(frozenset({s1, s2}))
+    overlap_text = "id-0000_SharedPrefix_1111111111_LiveRotatedSecretKey99"
+    assert overlap_matcher.redact_text(overlap_text) == "id-[REDACTED]"
+    assert (
+        _sanitize_external_source_uri(
+            f"https://example.org/{overlap_text}", matcher=overlap_matcher
+        )
+        == "https://example.org/id-[REDACTED]"
+    )
+
+    # 2. Configured secret overlapping an OpenAI-style key prefix.
+    s_sk = "deployment-tag-sk-proj-1234"
+    sk_matcher = _SecretMatcher.build(frozenset({s_sk}))
+    sk_text = "deployment-tag-sk-proj-1234567890abcdefghijklmnop"
+    assert sk_matcher.redact_text(sk_text) == "[REDACTED]"
+    assert (
+        _sanitize_external_source_uri(
+            f"https://example.org/{sk_text}", matcher=sk_matcher
+        )
+        == "https://example.org/[REDACTED]"
+    )
+
+    # 3. Configured secret overlapping a Cerebro PAT prefix.
+    s_pat = "tenant-header-crb_pat_abcd1234"
+    pat_matcher = _SecretMatcher.build(frozenset({s_pat}))
+    pat_text = "tenant-header-crb_pat_abcd1234_REAL_PAT_TAIL_SECRET_XYZ"
+    assert pat_matcher.redact_text(pat_text) == "[REDACTED]"
+    assert (
+        _sanitize_external_source_uri(
+            f"https://example.org/{pat_text}", matcher=pat_matcher
+        )
+        is None
+    )
+
+    # 4. Configured secret overlapping a bare JWT prefix.
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.sig_secret_tail_999"
+    s_jwt = "tag-eyJhbGciOiJIUzI1NiJ9"
+    jwt_matcher = _SecretMatcher.build(frozenset({s_jwt}))
+    assert jwt_matcher.redact_text(f"tag-{jwt}") == "[REDACTED]"
+    assert jwt_matcher.redact_text(f"{jwt}={jwt}") == "[REDACTED]=[REDACTED]"
+
+    # 5. Encoded configured secret overlapping a pattern-detected credential.
+    s_enc = "prefix/sk-proj-1234"
+    enc_matcher = _SecretMatcher.build(frozenset({s_enc}))
+    enc_text = "prefix%2Fsk-proj-1234567890abcdefghijklmnop"
+    assert enc_matcher.redact_text(enc_text) == "[REDACTED]"
+
+    # 6. Secret matching REDACTION_MARKER interior terminates at fixed point.
+    marker_matcher = _SecretMatcher.build(frozenset({"REDACTED"}))
+    assert (
+        marker_matcher.redact_text("prefix REDACTED suffix")
+        == "prefix [REDACTED] suffix"
+    )
+    assert marker_matcher.redact_text("[REDACTED]") == "[REDACTED]"
