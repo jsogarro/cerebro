@@ -477,3 +477,37 @@ def test_redact_and_span_mask_bearer_when_masked_secret_creates_word_boundary() 
     assert redact(url_redacted, known_secret_values=frozenset({url_secret})) == (
         url_redacted
     )
+
+
+def test_repetitive_overlapping_secret_merges_incrementally_with_bounded_memory() -> (
+    None
+):
+    import tracemalloc
+
+    secret = "aaaaaaaa"
+    secrets = frozenset({secret})
+    repetitive = "a" * 200_000
+
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        excerpt = redact_text_span(repetitive, 0, 10, known_secret_values=secrets)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert excerpt == REDACTION_MARKER
+    assert peak_bytes < 1024 * 1024, (
+        f"Expected bounded peak memory (< 1 MiB) for overlapping secret matches, "
+        f"got {peak_bytes / (1024 * 1024):.2f} MiB"
+    )
+
+    # Preserve exact masking semantics for separated overlapping runs and adjacent non-overlapping matches.
+    assert (
+        redact(f"{'a' * 10}-gap-{'a' * 9}", known_secret_values=secrets)
+        == f"{REDACTION_MARKER}-gap-{REDACTION_MARKER}"
+    )
+    assert (
+        redact("abcdefghabcdefgh", known_secret_values=frozenset({"abcdefgh"}))
+        == f"{REDACTION_MARKER}{REDACTION_MARKER}"
+    )
