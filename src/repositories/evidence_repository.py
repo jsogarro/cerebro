@@ -234,18 +234,9 @@ class EvidenceRepository:
                 AgentEvidence.locator != canonical_locator,
             )
             .values(locator=canonical_locator)
-            .execution_options(synchronize_session=False)
+            .execution_options(synchronize_session="fetch")
         )
         result = await self.session.execute(stmt)
-        uri_set = set(uris)
-        for obj in list(self.session.identity_map.values()):
-            if (
-                isinstance(obj, AgentEvidence)
-                and obj.organization_id == normalized_organization_id
-                and obj.source_type == SourceType.UPLOADED_DOCUMENT.value
-                and obj.source_uri in uri_set
-            ):
-                self.session.expire(obj)
         cleared = int(result.rowcount or 0)  # type: ignore[attr-defined]
         logger.info("upload_locator_annotations_cleared", count=cleared)
         return cleared

@@ -903,3 +903,32 @@ async def test_delayed_attach_rechecks_expiry_after_lock_and_refuses_expired_upl
         await maint_session.commit()
     assert int(purged) == 1
     assert SENTINEL not in await _dump_agent_evidence(factory)
+
+
+async def test_repeated_clear_in_same_session_with_loaded_row_succeeds(
+    client: httpx.AsyncClient,
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    run_id = "run-r5-repeated-clear"
+    await _seed_run(factory, run_id=run_id)
+    doc_id = await _upload(client)
+    attached = await _attach(client, doc_id, run_id)
+
+    async with factory() as session:
+        repo = EvidenceRepository(session)
+        # Keep the ORM row loaded in the session's identity map across both calls.
+        loaded = await repo.get_evidence(
+            attached["evidence_id"], organization_id=ORG_A
+        )
+        assert loaded is not None and loaded.locator == ANNOTATED_LOCATOR
+
+        first_count = await repo.clear_upload_locator_annotations(ORG_A, [doc_id])
+        second_count = await repo.clear_upload_locator_annotations(ORG_A, [doc_id])
+        refreshed = await repo.get_evidence(
+            attached["evidence_id"], organization_id=ORG_A
+        )
+        await session.commit()
+
+    assert first_count == 1
+    assert second_count == 0
+    assert refreshed is not None and refreshed.locator == CANONICAL_LOCATOR
