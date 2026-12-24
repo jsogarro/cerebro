@@ -29,12 +29,12 @@ import pytest
 import src.agents as agents_pkg
 from src.agents.integrations.mcp_tool_specs import build_specs
 from src.agents.tools.base_tool import AgentTool
-from src.agents.tools.registry import create_default_registry
 from src.core.acquisition.snapshots import SnapshotStore
 from src.core.tools.spec import ToolSpec
 from src.mcp import tools as mcp_tools
 from src.mcp.server import build_mcp_server
 from src.security.content_sanitizer import ContentSanitizer
+from tests.helpers.tool_registry import create_default_registry
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
