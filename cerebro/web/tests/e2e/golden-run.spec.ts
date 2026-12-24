@@ -6,6 +6,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { expect, test } from '@playwright/test';
+import { assertFixtureProviderBackend } from './helpers/fixture-backend-guard';
 import { observeRuntime } from './helpers/runtime-observer';
 
 const realBackendEnabled = process.env.PLAYWRIGHT_REAL_BACKEND === '1';
@@ -92,6 +93,9 @@ test.describe('real-backend Golden Run', () => {
 
     const backend = await playwright.request.newContext({ baseURL: backendUrl });
     try {
+      // 0. Fail closed unless the target backend proves fixture-provider mode before any write or launch.
+      await assertFixtureProviderBackend(backend, backendUrl);
+
       // 1. Register a fresh tenant account via real /api/v1/auth/register.
       const registerResponse = await backend.post('/api/v1/auth/register', {
         data: {
@@ -158,7 +162,8 @@ test.describe('real-backend Golden Run', () => {
         `Backend OpenAPI handoff is incomplete. Missing workbench schema families: ${missingSchemaFamilies.join(', ')}`,
       ).toEqual([]);
 
-      // 4. Launch a live-mode workflow against the fixture-backed test stack from /app/workflows.
+      // 4. Re-verify fixture-provider mode, then launch a live-mode workflow from /app/workflows.
+      await assertFixtureProviderBackend(backend, backendUrl);
       await expect(
         page.getByRole('heading', { name: 'Workflow catalog', exact: true }),
       ).toBeVisible();
@@ -265,7 +270,8 @@ test.describe('real-backend Golden Run', () => {
         page.getByRole('definition').getByText(boundEvidence!.locator, { exact: true }),
       ).toBeVisible();
 
-      // 7. Launch a held live run against the fixture-backed stack and verify cancellation.
+      // 7. Re-verify fixture-provider mode (especially after restart) before launching the held live run.
+      await assertFixtureProviderBackend(backend, backendUrl);
       await page.goto('/app/workflows');
       await expect(
         page.getByRole('heading', { name: 'Workflow catalog', exact: true }),

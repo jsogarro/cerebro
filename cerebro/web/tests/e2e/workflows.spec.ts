@@ -1,5 +1,7 @@
+import http from 'node:http';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test } from '@playwright/test';
+import { assertFixtureProviderBackend } from './helpers/fixture-backend-guard';
 import { installWorkflowsContractApi } from './helpers/workbench-contract-api';
 
 test.describe('workflow discovery and controlled start', () => {
@@ -518,6 +520,49 @@ test.describe('workflow discovery and controlled start', () => {
       },
     });
     await expect(page).toHaveURL(/\/app\/runs\/run-high-precision-001$/);
+  });
+
+  test('fails closed when verifying fixture-provider mode against a non-fixture backend', async ({
+    playwright,
+  }) => {
+    let mode: 'not-found' | 'disabled' | 'live' | 'fixture' = 'not-found';
+    const server = http.createServer((_req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (mode === 'not-found') {
+        res.writeHead(404);
+        res.end(JSON.stringify({ detail: 'Not Found' }));
+        return;
+      }
+      if (mode === 'disabled') {
+        res.writeHead(200);
+        res.end(JSON.stringify({ fixture_providers: false, provider_mode: 'fixture' }));
+        return;
+      }
+      if (mode === 'live') {
+        res.writeHead(200);
+        res.end(JSON.stringify({ fixture_providers: true, provider_mode: 'live' }));
+        return;
+      }
+      res.writeHead(200);
+      res.end(JSON.stringify({ fixture_providers: true, provider_mode: 'fixture' }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    const port = typeof address === 'object' && address !== null ? address.port : 0;
+    const baseURL = `http://127.0.0.1:${port}`;
+    const ctx = await playwright.request.newContext({ baseURL });
+    try {
+      await expect(assertFixtureProviderBackend(ctx, baseURL)).rejects.toThrow(/404/);
+      mode = 'disabled';
+      await expect(assertFixtureProviderBackend(ctx, baseURL)).rejects.toThrow();
+      mode = 'live';
+      await expect(assertFixtureProviderBackend(ctx, baseURL)).rejects.toThrow();
+      mode = 'fixture';
+      await assertFixtureProviderBackend(ctx, baseURL);
+    } finally {
+      await ctx.dispose();
+      server.close();
+    }
   });
 
   for (const viewport of [

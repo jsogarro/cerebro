@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import subprocess
+import sys
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -973,3 +976,42 @@ async def test_fractional_cent_ceiling_from_workflows_api_reaches_positive_price
         component_catalog.get_default_component_registry.cache_clear()
         llm_worker_base._PLAN_ROUTERS.clear()
         mcp_tool_specs.ResearchToolSet.academic_search = orig_search_prop  # type: ignore[method-assign]
+
+
+def test_fixture_status_marker_only_exists_on_e2e_stack_app() -> None:
+    """Production app fails closed on /_e2e/fixture-status; stack_app reports fixture mode."""
+    probe = (
+        "import asyncio, json, os, httpx\n"
+        "os.environ.setdefault('SECRET_KEY', 'test-secret-key-32-bytes-minimum-for-probe')\n"
+        "os.environ.setdefault('JWT_SECRET_KEY', 'test-jwt-key-32-bytes-minimum-for-probe')\n"
+        "os.environ['CEREBRO_DISABLE_DOTENV'] = 'true'\n"
+        "import importlib, sys\n"
+        "mod = importlib.import_module(sys.argv[1])\n"
+        "async def run():\n"
+        "  async with httpx.AsyncClient(transport=httpx.ASGITransport(app=mod.app), base_url='http://t') as c:\n"
+        "    r = await c.get('/_e2e/fixture-status')\n"
+        "    print(json.dumps({'status': r.status_code, 'body': r.json()}))\n"
+        "asyncio.run(run())\n"
+    )
+    prod = subprocess.run(
+        [sys.executable, "-c", probe, "src.api.main"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    prod_data = json.loads(prod.stdout.strip().splitlines()[-1])
+    assert prod_data["status"] != 200
+    assert prod_data["body"].get("fixture_providers") is not True
+
+    stack = subprocess.run(
+        [sys.executable, "-c", probe, "tests.e2e.stack_app"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    stack_data = json.loads(stack.stdout.strip().splitlines()[-1])
+    assert stack_data["status"] == 200
+    assert stack_data["body"] == {
+        "fixture_providers": True,
+        "provider_mode": "fixture",
+    }
