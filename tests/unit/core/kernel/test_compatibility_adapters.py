@@ -117,7 +117,10 @@ class _AgentExecutionBackend:
         self,
         agent_type: AgentType,
         request: AgentExecutionRequest,
+        *,
+        authority=None,
     ) -> AgentExecutionResponse:
+        del authority
         self.calls.append(("single", agent_type, request))
         return AgentExecutionResponse(
             execution_id="kernel-agent-execution",

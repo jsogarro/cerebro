@@ -103,6 +103,7 @@ RESERVED_RUNTIME_INPUT_KEYS: Final[frozenset[str]] = frozenset(
         "agent_outputs",
         "background",
         "revision_feedback",
+        "allow_model_fallback",
     }
 )
 """Worker input keys only the plan runtime may set; client values are dropped."""

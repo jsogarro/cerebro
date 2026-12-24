@@ -303,7 +303,9 @@ class TestResearchPatternImplementation:
             _request,
             *,
             timeout_seconds: float | None = None,
+            authority=None,
         ) -> AgentExecutionResponse:
+            del authority
             assert timeout_seconds is not None
             started.append(agent_type)
             try:
@@ -370,7 +372,9 @@ class TestResearchPatternImplementation:
             _request,
             *,
             timeout_seconds: float | None = None,
+            authority=None,
         ) -> AgentExecutionResponse:
+            del authority
             nonlocal monotonic_now
             received_timeouts.append(timeout_seconds)
             completed_at = datetime.now()

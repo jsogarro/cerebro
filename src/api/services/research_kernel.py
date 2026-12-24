@@ -50,7 +50,10 @@ from src.models.agent_api_models import (
     MixtureOfAgentsRequest,
     MixtureOfAgentsResponse,
 )
-from src.models.execution_authority import ExecutionAuthorityReference
+from src.models.execution_authority import (
+    ExecutionAuthorityBinding,
+    ExecutionAuthorityReference,
+)
 from src.models.research_project import ResearchProject
 from src.repositories.run_lifecycle_repository import RunCapExceededError
 
@@ -87,16 +90,22 @@ class AgentExecutionBackend(Protocol):
         self,
         agent_type: AgentType,
         request: AgentExecutionRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
     ) -> AgentExecutionResponse: ...
 
     async def execute_chain_of_agents(
         self,
         request: ChainOfAgentsRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
     ) -> ChainOfAgentsResponse: ...
 
     async def execute_mixture_of_agents(
         self,
         request: MixtureOfAgentsRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
     ) -> MixtureOfAgentsResponse: ...
 
     async def get_agent_list(self) -> list[AgentInfo]: ...
@@ -138,18 +147,37 @@ RoutedResearchWorkflow: TypeAlias = Callable[
     ],
     Awaitable[str],
 ]
-DirectAgentWorkflow: TypeAlias = Callable[
-    [AgentExecutionBackend, AgentType, AgentExecutionRequest],
-    Awaitable[AgentExecutionResponse],
-]
-AgentChainWorkflow: TypeAlias = Callable[
-    [AgentExecutionBackend, ChainOfAgentsRequest],
-    Awaitable[ChainOfAgentsResponse],
-]
-AgentMixtureWorkflow: TypeAlias = Callable[
-    [AgentExecutionBackend, MixtureOfAgentsRequest],
-    Awaitable[MixtureOfAgentsResponse],
-]
+
+
+class DirectAgentWorkflow(Protocol):
+    async def __call__(
+        self,
+        backend: AgentExecutionBackend,
+        agent_type: AgentType,
+        request: AgentExecutionRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
+    ) -> AgentExecutionResponse: ...
+
+
+class AgentChainWorkflow(Protocol):
+    async def __call__(
+        self,
+        backend: AgentExecutionBackend,
+        request: ChainOfAgentsRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
+    ) -> ChainOfAgentsResponse: ...
+
+
+class AgentMixtureWorkflow(Protocol):
+    async def __call__(
+        self,
+        backend: AgentExecutionBackend,
+        request: MixtureOfAgentsRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
+    ) -> MixtureOfAgentsResponse: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,6 +251,8 @@ class _ApplicationKernelAdapter:
         self,
         agent_type: AgentType,
         request: AgentExecutionRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
     ) -> AgentExecutionResponse:
         backend = self._agents()
         try:
@@ -231,12 +261,16 @@ class _ApplicationKernelAdapter:
                 self.component_registry.resolve(DIRECT_AGENT_WORKFLOW_KEY),
             )
         except UnknownRegistryKeyError:
-            return await backend.execute_single_agent(agent_type, request)
-        return await workflow(backend, agent_type, request)
+            return await backend.execute_single_agent(
+                agent_type, request, authority=authority
+            )
+        return await workflow(backend, agent_type, request, authority=authority)
 
     async def execute_chain_of_agents(
         self,
         request: ChainOfAgentsRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
     ) -> ChainOfAgentsResponse:
         backend = self._agents()
         try:
@@ -245,12 +279,14 @@ class _ApplicationKernelAdapter:
                 self.component_registry.resolve(AGENT_CHAIN_WORKFLOW_KEY),
             )
         except UnknownRegistryKeyError:
-            return await backend.execute_chain_of_agents(request)
-        return await workflow(backend, request)
+            return await backend.execute_chain_of_agents(request, authority=authority)
+        return await workflow(backend, request, authority=authority)
 
     async def execute_mixture_of_agents(
         self,
         request: MixtureOfAgentsRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
     ) -> MixtureOfAgentsResponse:
         backend = self._agents()
         try:
@@ -259,8 +295,8 @@ class _ApplicationKernelAdapter:
                 self.component_registry.resolve(AGENT_MIXTURE_WORKFLOW_KEY),
             )
         except UnknownRegistryKeyError:
-            return await backend.execute_mixture_of_agents(request)
-        return await workflow(backend, request)
+            return await backend.execute_mixture_of_agents(request, authority=authority)
+        return await workflow(backend, request, authority=authority)
 
     async def get_agent_list(self) -> list[AgentInfo]:
         return await self._agents().get_agent_list()

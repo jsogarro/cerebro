@@ -14,7 +14,7 @@ Implements:
 import inspect
 import statistics
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any, cast
 
 from fastapi import (
     APIRouter,
@@ -52,7 +52,10 @@ from ...models.agent_api_models import (
     MixtureOfAgentsRequest,
     MixtureOfAgentsResponse,
 )
-from ...models.execution_authority import ExecutionAuthorityReference
+from ...models.execution_authority import (
+    ExecutionAuthorityBinding,
+    ExecutionAuthorityReference,
+)
 from ..services.execution_authority_resolver import ExecutionAuthorityError
 from ..services.research_kernel import (
     AgentExecutionBackend,
@@ -87,7 +90,7 @@ async def _require_agent_execution_authority(
     reference: ExecutionAuthorityReference | None,
     *,
     organization_id: str,
-) -> None:
+) -> ExecutionAuthorityBinding:
     """Fail closed on HTTP-kernel execution before reaching agent services.
 
     ``organization_id`` is the authenticated caller's tenant. When the backend
@@ -110,15 +113,20 @@ async def _require_agent_execution_authority(
     resolve_async = getattr(authority_resolver, "resolve_async", None)
     try:
         if inspect.iscoroutinefunction(resolve_async):
-            await resolve_async(reference, organization_id=organization_id)
-            return
+            return cast(
+                ExecutionAuthorityBinding,
+                await resolve_async(reference, organization_id=organization_id),
+            )
         sync_resolver = getattr(backend, "_resolve_execution_authority", None)
         if sync_resolver is None:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail={"code": "EXECUTION_AUTHORITY_UNAVAILABLE"},
             )
-        sync_resolver(reference, organization_id=organization_id)
+        return cast(
+            ExecutionAuthorityBinding,
+            sync_resolver(reference, organization_id=organization_id),
+        )
     except ExecutionAuthorityError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -258,7 +266,7 @@ async def execute_agent(
             query_preview=redact_pii(request.query)[:100],
         )
 
-        await _require_agent_execution_authority(
+        authority = await _require_agent_execution_authority(
             execution_service,
             request.authority_reference,
             organization_id=tenant_context.organization_id,
@@ -270,7 +278,9 @@ async def execute_agent(
         request = request.model_copy(
             update={"organization_id": tenant_context.organization_id}
         )
-        response = await service.execute_single_agent(agent_type, request)
+        response = await service.execute_single_agent(
+            agent_type, request, authority=authority
+        )
 
         logger.info(
             "Agent execution completed",
@@ -314,7 +324,7 @@ async def execute_chain_of_agents(
             f"Starting Chain-of-Agents execution: {[a.value for a in request.agent_chain]}"
         )
 
-        await _require_agent_execution_authority(
+        authority = await _require_agent_execution_authority(
             execution_service,
             request.authority_reference,
             organization_id=tenant_context.organization_id,
@@ -322,7 +332,11 @@ async def execute_chain_of_agents(
         service = _resolved_agent_operations(execution_service)
 
         # Execute chain
-        response = await service.execute_chain_of_agents(request)
+        # Ownership comes from the token, never from the request body.
+        request = request.model_copy(
+            update={"organization_id": tenant_context.organization_id}
+        )
+        response = await service.execute_chain_of_agents(request, authority=authority)
 
         logger.info(
             "Chain-of-Agents completed",
@@ -367,7 +381,7 @@ async def execute_mixture_of_agents(
             f"Starting Mixture-of-Agents execution: {[a.value for a in request.agent_types]}"
         )
 
-        await _require_agent_execution_authority(
+        authority = await _require_agent_execution_authority(
             execution_service,
             request.authority_reference,
             organization_id=tenant_context.organization_id,
@@ -375,7 +389,11 @@ async def execute_mixture_of_agents(
         service = _resolved_agent_operations(execution_service)
 
         # Execute mixture
-        response = await service.execute_mixture_of_agents(request)
+        # Ownership comes from the token, never from the request body.
+        request = request.model_copy(
+            update={"organization_id": tenant_context.organization_id}
+        )
+        response = await service.execute_mixture_of_agents(request, authority=authority)
 
         logger.info(
             "Mixture-of-Agents completed",
@@ -656,7 +674,7 @@ async def literature_search(
 
 @router.post("/citation/format", response_model=AgentExecutionResponse)
 async def format_citations(
-    sources: list[str] = Body(..., min_length=1),
+    sources: Annotated[list[dict[str, Any]], Body(min_length=1)],
     style: str = Body("APA", pattern="^(APA|MLA|Chicago)$"),
     authority_id: str | None = Body(
         None, max_length=255, description="Trusted execution authority identifier"
@@ -678,7 +696,7 @@ async def format_citations(
         query=f"Format citations in {style} style",
         parameters={
             "sources": sources,
-            "citation_style": style,
+            "style": style,
         },
         user_id=None,
         session_id=None,
@@ -772,9 +790,11 @@ async def literature_analysis_workflow(
             AgentType.SYNTHESIS,
         ],
         context={
+            "workflow_type": "literature_analysis",
+        },
+        parameters={
             "domains": domains,
             "max_sources": max_sources,
-            "workflow_type": "literature_analysis",
         },
         pass_intermediate_results=True,
         early_stopping=False,
@@ -825,9 +845,11 @@ async def comprehensive_research_workflow(
         query=query,
         agent_types=agent_types,
         context={
-            "domains": domains,
             "analysis_depth": analysis_depth,
             "workflow_type": "comprehensive_research",
+        },
+        parameters={
+            "domains": domains,
         },
         aggregation_strategy="consensus",
         weight_by_confidence=True,

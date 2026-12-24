@@ -62,7 +62,10 @@ class TestAgentAPI:
         async def execute_fixture_agent(
             agent_type: AgentType,
             _request: object,
+            *,
+            authority: object = None,
         ) -> AgentExecutionResponse:
+            del authority
             now = datetime.now()
             return AgentExecutionResponse(
                 execution_id=f"fixture-{agent_type.value}",
@@ -385,7 +388,10 @@ class TestAgentAPI:
         response = client.post(
             "/api/v1/agents/citation/format",
             json={
-                "sources": ["Source 1", "Source 2"],
+                "sources": [
+                    {"title": "Source 1", "authors": ["Author A"], "year": 2024},
+                    {"title": "Source 2", "authors": ["Author B"], "year": 2023},
+                ],
                 "style": "APA",
             },
         )
@@ -431,7 +437,7 @@ class TestAgentAPI:
         response = client.post(
             "/api/v1/agents/citation/format",
             json={
-                "sources": ["Source 1"],
+                "sources": [{"title": "Source 1"}],
                 "style": "APA",
                 "authority_id": "authority-1",
                 "authority_version": "v" * 200,

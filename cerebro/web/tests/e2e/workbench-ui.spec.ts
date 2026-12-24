@@ -25,8 +25,9 @@ test.describe('research workbench journey', () => {
       await expect(page.getByRole('heading', { name: 'Ready to submit' })).toBeVisible();
       await expect(page.getByText('Ready — Approved source pack')).toBeVisible();
 
-      await page.getByRole('button', { name: 'Start controlled run' }).click();
+      await page.getByRole('button', { name: 'Start live run' }).click();
       await expect(page).toHaveURL(new RegExp(`/app/runs/${runId}$`));
+      await expect(page.getByText('Live', { exact: true }).first()).toBeVisible();
       await expect(page.getByText('Pending', { exact: true }).first()).toBeVisible();
       await expect(page.getByText('Running', { exact: true }).first()).toBeVisible({
         timeout: 6_000,
@@ -42,6 +43,7 @@ test.describe('research workbench journey', () => {
       await expect(returnedRun).toBeVisible();
       await returnedRun.click();
       await expect(page).toHaveURL(new RegExp(`/app/runs/${runId}$`));
+      await expect(page.getByText('Live', { exact: true }).first()).toBeVisible();
 
       const artifactHeading = page.getByRole('heading', {
         name: 'An inspectable dossier of invented archive labels',

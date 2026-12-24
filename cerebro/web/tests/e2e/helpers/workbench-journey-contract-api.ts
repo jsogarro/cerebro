@@ -24,19 +24,26 @@ export async function installWorkbenchJourneyContractApi(page: Page) {
     ...record,
     run_id: runId,
   });
+  const { mode: _completedMode, ...completedBase } = runDetailContractFixtures.runs.completed;
+  const { mode: _runningMode, ...runningBase } = runDetailContractFixtures.runs.running;
+  void _completedMode;
+  void _runningMode;
+
   const terminalRun = {
-    ...runDetailContractFixtures.runs.completed,
+    ...completedBase,
     run_id: runId,
     workflow_id: createdRunFixture.workflow_id,
     workflow_version: createdRunFixture.workflow_version,
     objective: createdRunFixture.objective,
+    dry_run: false,
   };
   const runningRun = {
-    ...runDetailContractFixtures.runs.running,
+    ...runningBase,
     run_id: runId,
     workflow_id: createdRunFixture.workflow_id,
     workflow_version: createdRunFixture.workflow_version,
     objective: createdRunFixture.objective,
+    dry_run: false,
   };
   const terminalArtifact = {
     ...runDetailContractFixtures.artifact,

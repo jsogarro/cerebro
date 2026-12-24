@@ -66,7 +66,10 @@ from src.models.agent_api_models import (
     MixtureOfAgentsRequest,
     MixtureOfAgentsResponse,
 )
-from src.models.execution_authority import ExecutionAuthorityReference
+from src.models.execution_authority import (
+    ExecutionAuthorityBinding,
+    ExecutionAuthorityReference,
+)
 from src.models.research_project import ResearchProject
 
 
@@ -90,16 +93,22 @@ class AgentWorkflowBackend(Protocol):
         self,
         agent_type: AgentType,
         request: AgentExecutionRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
     ) -> AgentExecutionResponse: ...
 
     async def execute_chain_of_agents(
         self,
         request: ChainOfAgentsRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
     ) -> ChainOfAgentsResponse: ...
 
     async def execute_mixture_of_agents(
         self,
         request: MixtureOfAgentsRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
     ) -> MixtureOfAgentsResponse: ...
 
 
@@ -113,18 +122,39 @@ ResearchWorkflow = Callable[
     ],
     Awaitable[str],
 ]
-DirectAgentWorkflow = Callable[
-    [AgentWorkflowBackend, AgentType, AgentExecutionRequest],
-    Awaitable[AgentExecutionResponse],
-]
-AgentChainWorkflow = Callable[
-    [AgentWorkflowBackend, ChainOfAgentsRequest],
-    Awaitable[ChainOfAgentsResponse],
-]
-AgentMixtureWorkflow = Callable[
-    [AgentWorkflowBackend, MixtureOfAgentsRequest],
-    Awaitable[MixtureOfAgentsResponse],
-]
+
+
+class DirectAgentWorkflow(Protocol):
+    async def __call__(
+        self,
+        backend: AgentWorkflowBackend,
+        agent_type: AgentType,
+        request: AgentExecutionRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
+    ) -> AgentExecutionResponse: ...
+
+
+class AgentChainWorkflow(Protocol):
+    async def __call__(
+        self,
+        backend: AgentWorkflowBackend,
+        request: ChainOfAgentsRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
+    ) -> ChainOfAgentsResponse: ...
+
+
+class AgentMixtureWorkflow(Protocol):
+    async def __call__(
+        self,
+        backend: AgentWorkflowBackend,
+        request: MixtureOfAgentsRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
+    ) -> MixtureOfAgentsResponse: ...
+
+
 CollaborationModeResolver = Callable[[CollaborationMode], str]
 
 
@@ -151,28 +181,34 @@ async def execute_direct_agent(
     backend: AgentWorkflowBackend,
     agent_type: AgentType,
     request: AgentExecutionRequest,
+    *,
+    authority: ExecutionAuthorityBinding | None = None,
 ) -> AgentExecutionResponse:
     """Preserve the direct-agent workflow call shape."""
 
-    return await backend.execute_single_agent(agent_type, request)
+    return await backend.execute_single_agent(agent_type, request, authority=authority)
 
 
 async def execute_agent_chain(
     backend: AgentWorkflowBackend,
     request: ChainOfAgentsRequest,
+    *,
+    authority: ExecutionAuthorityBinding | None = None,
 ) -> ChainOfAgentsResponse:
     """Preserve the sequential agent-chain workflow call shape."""
 
-    return await backend.execute_chain_of_agents(request)
+    return await backend.execute_chain_of_agents(request, authority=authority)
 
 
 async def execute_agent_mixture(
     backend: AgentWorkflowBackend,
     request: MixtureOfAgentsRequest,
+    *,
+    authority: ExecutionAuthorityBinding | None = None,
 ) -> MixtureOfAgentsResponse:
     """Preserve the bounded parallel agent-mixture workflow call shape."""
 
-    return await backend.execute_mixture_of_agents(request)
+    return await backend.execute_mixture_of_agents(request, authority=authority)
 
 
 def resolve_collaboration_mode(mode: CollaborationMode) -> str:
