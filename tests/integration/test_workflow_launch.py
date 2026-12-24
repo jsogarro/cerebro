@@ -376,7 +376,7 @@ async def test_cross_process_async_resolver_db_lookup_and_tenant_cache_isolation
         )
         await session.commit()
 
-    # Process B has a completely cold resolver (no warm_from_snapshots!) and sees it immediately.
+    # Process B has a completely cold resolver and sees it immediately.
     resolver_b = PersistedExecutionAuthorityResolver(
         session_factory=maint,
         write_session_factory=app,

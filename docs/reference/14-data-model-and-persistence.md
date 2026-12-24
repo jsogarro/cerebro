@@ -197,7 +197,7 @@ Repository modules:
 | `ReportRepository` | `GeneratedReport` | `BaseRepository` | `create_report`, `get_by_workflow_id`, `get_by_project_id`, `get_by_user_id`, `search_reports`, `mark_report_completed`, `update_report_status`, `increment_access_count`, `cleanup_old_reports`, `get_report_with_formats`, `delete_report` |
 | `ReportFormatRepository` | `ReportFormat` | `BaseRepository` | `create_format`, `get_by_report_and_format`, `get_formats_for_report`, `verify_format_integrity`, `cleanup_orphaned_formats` |
 | `RunLifecycleRepository` | `AgentRun`, `AgentRunTask`, `AgentTaskAttempt` | session only | `create_run`, `record_run_transition`, `get_run`, `list_non_terminal_runs`, `create_task`, `record_task_transition`, `get_tasks_for_run`, `create_attempt`, `record_attempt_transition`, `write_journaled_result`, `get_attempts_for_task` |
-| `RunConfigSnapshotRepository` | `AgentRunConfigSnapshot` | session only | `create_snapshot`, `get_by_run`, `find_by_authority`, `list_all`; module function `hash_configuration` |
+| `RunConfigSnapshotRepository` | `AgentRunConfigSnapshot` | session only | `create_snapshot`, `get_by_run`, `find_by_authority`; module function `hash_configuration` |
 | `RunEventRepository` | `AgentRunEvent`, `AgentRunEventOutbox` | session only | `append_event`, `read_events_after`, `read_from_cursor` |
 | `CapabilityRepository` | `AgentCapabilityGrant`, `AgentCapabilityApproval` | session only | `create_grant`, `get_grant`, `list_grants_for_task`, `create_approval`, `list_approvals_for_grant` |
 | `ToolInvocationRepository` | `AgentToolInvocation` | session only | `create_tool_invocation`, `record_transition`, `get_tool_invocation`, `list_tool_invocations_for_attempt` |

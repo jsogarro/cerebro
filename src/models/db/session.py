@@ -209,7 +209,7 @@ def get_session_factory() -> async_sessionmaker[AsyncSession]:
 
 
 def get_maintenance_session_factory() -> async_sessionmaker[AsyncSession]:
-    """Session factory for the cross-tenant jobs (outbox relay, warm-up, purge).
+    """Session factory for the cross-tenant jobs (outbox relay, authority lookup, purge).
 
     Connects as the maintenance role, whose per-table policies admit exactly
     those reads. SQLite has no roles, so there the application factory serves;
