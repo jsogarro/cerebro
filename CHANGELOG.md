@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Academic search results persisted as run-owned evidence, and claim spans bound to citations from sourced metadata (#224, #223).
 - Literature-review results persisted as evidence by default: `MCP_TOOL_PATH_ENABLED` now defaults to `true`, the literature agent searches through the tool path before analysis, and a failed search returns no sources with `data_source` `no_evidence` (#249).
 - A required reason code on abstained evaluation results (#131).
+- Crossref DOI resolution through the tool boundary (`citation.resolve_doi` and `MCPIntegration.resolve_doi`), with durable `api_response` evidence recording and per-source DOI and title verification in `CitationAgent` (Crossref strings stay out of worker output).
+- Automatic arXiv PDF full-text snapshotting in `LiteratureReviewAgent` via `source.fetch` and `SourceAcquisitionService.record_fetched_source`, capped per run by `SOURCE_FETCH_MAX_PER_RUN` (default `3`, `0` disables fetching) on a separate `source_fetch` tool budget class reported under `usage.tool_classes`. Note: previously registered execution authorities lack grants for `source.fetch` and `citation.resolve_doi` and must be re-registered under a new `authority_version` (`(authority_id, authority_version)` is unique).
 - An agent cost pilot in `evals/live/test_cost_pilot.py`, with its harness in `src/evals/` and the `EVAL_RUN_DATABASE_URL` setting, which keeps evaluation runs out of the application database (#253).
 
 ### Changed

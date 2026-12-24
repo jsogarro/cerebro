@@ -1096,7 +1096,13 @@ async def test_cancellation_persists_run_as_cancelling_not_cancelled(
     await service.close()
 
 
-_USAGE_KEYS = {"tokens_used", "cost_usd", "tool_invocations", "unknown_usage_calls"}
+_USAGE_KEYS = {
+    "tokens_used",
+    "cost_usd",
+    "tool_invocations",
+    "unknown_usage_calls",
+    "tool_classes",
+}
 
 
 async def _settle_one_unpriced_call(task: Any) -> None:
@@ -1161,6 +1167,7 @@ async def test_succeeded_run_event_carries_budget_usage(
     assert event.event_type == "run.succeeded"
     assert event.payload["workers_used"] == 1
     assert set(event.payload["usage"]) == _USAGE_KEYS
+    assert event.payload["usage"]["tool_classes"] == {"source_fetch": 0}
     assert event.payload["usage"]["unknown_usage_calls"] == 1
     await service.close()
 
@@ -1204,6 +1211,7 @@ async def test_failed_run_event_carries_usage_when_a_ledger_exists(
     assert event.event_type == "run.failed"
     assert "supervisor exploded" in event.payload["error"]
     assert set(event.payload["usage"]) == _USAGE_KEYS
+    assert event.payload["usage"]["tool_classes"] == {"source_fetch": 0}
     assert event.payload["usage"]["unknown_usage_calls"] == 1
     await service.close()
 

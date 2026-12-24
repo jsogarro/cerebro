@@ -164,6 +164,7 @@ class ToolInvocationRepository:
             completed_at=invocation.completed_at,
             lease_owner_id=invocation.lease_owner_id,
             lease_expires_at=invocation.lease_expires_at,
+            replay_scope_tag=invocation.replay_scope_tag,
         )
         self.session.add(row)
         await self.session.flush()

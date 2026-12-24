@@ -37,6 +37,7 @@ def _exposes_metrics(path: str, path_type: str | None) -> bool:
 # Kinds whose ``metadata.namespace`` must equal the Namespace object's name.
 CLUSTER_SCOPED = {"Namespace", "ClusterSecretStore", "ClusterRole"}
 WORKLOAD_KINDS = {"Deployment", "StatefulSet"}
+IMAGE_WORKLOAD_KINDS = WORKLOAD_KINDS | {"Job"}
 
 
 def render(directory: Path) -> list[dict[str, Any]]:
@@ -70,7 +71,7 @@ def _secret_names(docs: list[dict[str, Any]]) -> set[str]:
 def _check_references(docs: list[dict[str, Any]]) -> Iterable[str]:
     named = {(d["kind"], d["metadata"]["name"]) for d in docs}
     secrets = _secret_names(docs)
-    for dep in (d for d in docs if d["kind"] in WORKLOAD_KINDS):
+    for dep in (d for d in docs if d["kind"] in IMAGE_WORKLOAD_KINDS):
         who = f"{dep['kind']}/{dep['metadata']['name']}"
         spec = _pod_spec(dep)
         if ("ServiceAccount", spec.get("serviceAccountName")) not in named:
@@ -218,9 +219,14 @@ def _check_snapshot_storage(docs: list[dict[str, Any]]) -> Iterable[str]:
 def _check_workloads(
     docs: list[dict[str, Any]], allow_placeholder_digest: bool
 ) -> Iterable[str]:
-    for dep in (d for d in docs if d["kind"] in WORKLOAD_KINDS):
+    for dep in (d for d in docs if d["kind"] in IMAGE_WORKLOAD_KINDS):
         who = f"{dep['kind']}/{dep['metadata']['name']}"
-        for c in _pod_spec(dep)["containers"]:
+        pod_spec = _pod_spec(dep)
+        all_containers = [
+            *pod_spec.get("initContainers", []),
+            *pod_spec["containers"],
+        ]
+        for c in all_containers:
             image = c["image"]
             if not DIGEST.search(image):
                 yield f"{who}: image {image!r} is not pinned by digest"
@@ -228,6 +234,42 @@ def _check_workloads(
                 yield f"{who}: image {image!r} carries the placeholder digest"
             if not {"requests", "limits"} <= set(c.get("resources", {})):
                 yield f"{who}: container {c['name']} lacks resource requests and limits"
+    api_dep = next(
+        (
+            d
+            for d in docs
+            if d["kind"] == "Deployment" and d["metadata"]["name"] == "research-api"
+        ),
+        None,
+    )
+    mig_job = next(
+        (
+            d
+            for d in docs
+            if d["kind"] == "Job" and d["metadata"]["name"] == "research-db-migrate"
+        ),
+        None,
+    )
+    if api_dep is not None and mig_job is not None:
+        api_digests = {
+            m.group(0)
+            for c in _pod_spec(api_dep)["containers"]
+            if (m := DIGEST.search(str(c.get("image", ""))))
+        }
+        mig_digests = {
+            m.group(0)
+            for c in _pod_spec(mig_job)["containers"]
+            if (m := DIGEST.search(str(c.get("image", ""))))
+        }
+        if len(api_digests) > 1:
+            yield "Deployment/research-api: containers use mismatched image digests"
+        elif len(api_digests) == 1 and mig_digests and mig_digests != api_digests:
+            (api_digest,) = api_digests
+            for mig_digest in sorted(mig_digests - api_digests):
+                yield (
+                    f"Job/research-db-migrate: image digest {mig_digest!r} does not match "
+                    f"Deployment/research-api digest {api_digest!r}"
+                )
     yield from _check_snapshot_storage(docs)
 
 

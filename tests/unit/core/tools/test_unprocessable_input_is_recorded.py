@@ -209,3 +209,47 @@ class TestSchemaRejectionSurvivesTheSameInput:
         assert outcome.status is ToolOutcomeStatus.INVALID_INPUT
         assert len(audit_store.invocations) == 1
         assert dict(outcome.invocation.input) == {"unprocessable_input": True}
+
+
+class TestUnserializableRawInputIsRejectedBeforeDispatch:
+    @pytest.mark.parametrize(
+        "bad_payload",
+        [
+            {"token": float("nan")},
+            {"token": float("inf")},
+            {"token": "\ud800"},
+            {"value": float("nan")},
+        ],
+    )
+    async def test_raw_input_that_cannot_canonically_serialize_is_rejected_with_zero_handler_calls(
+        self,
+        boundary_dependencies: dict[str, Any],
+        bad_payload: dict[str, Any],
+    ) -> None:
+        """Raw input that cannot canonically serialize must be rejected before dispatch even if redaction masks it."""
+        reached: list[dict[str, Any]] = []
+
+        async def spy(args: DeepInput, context: ToolCallContext) -> Mapping[str, Any]:
+            reached.append(args.payload)
+            return {"ok": True}
+
+        boundary = ToolBoundary(**boundary_dependencies)
+        boundary.register(
+            ToolSpec(
+                name=DEEP_TOOL,
+                version="1.0.0",
+                sensitivity=SensitivityClass.READ_ONLY,
+                input_model=DeepInput,
+                output_model=DeepOutput,
+                timeout_seconds=5.0,
+                handler=spy,
+            )
+        )
+
+        outcome = await boundary.invoke(
+            **invoke_kwargs(tool_name=DEEP_TOOL, arguments={"payload": bad_payload})
+        )
+
+        assert outcome.status is ToolOutcomeStatus.INVALID_INPUT
+        assert outcome.error_code == "invalid_input"
+        assert reached == []
