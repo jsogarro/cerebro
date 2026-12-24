@@ -152,7 +152,12 @@ A rolling upgrade or automatic `kubectl rollout undo` is **not safe** across the
    kubectl get jobs -n production -l app=research-db-migrate
    ```
 
-4. Verify in PostgreSQL **as `cerebro_migrator` (`MIGRATION_DATABASE_URL`, `BYPASSRLS`) or a database superuser** — **NEVER as `cerebro_app` (`DATABASE_URL`) or `cerebro_maint`** — that zero non-terminal runs, attempts, or pending tool invocations remain across **all** tenants (or cancel/terminalize and fence affected attempts before proceeding). All tenant tables enforce `FORCE ROW LEVEL SECURITY`, so running a bare `SELECT` as `cerebro_app` silently returns `0` (or only a single tenant's rows) and hides active work in other tenants. Run with `psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1`:
+4. Verify in PostgreSQL **as `cerebro_migrator` (`MIGRATION_DATABASE_URL`, `BYPASSRLS`) or a database superuser** — **NEVER as `cerebro_app` (`DATABASE_URL`) or `cerebro_maint`** — that zero non-terminal runs, attempts, or pending tool invocations remain across **all** tenants (or cancel/terminalize and fence affected attempts before proceeding). All tenant tables enforce `FORCE ROW LEVEL SECURITY`, so running a bare `SELECT` as `cerebro_app` silently returns `0` (or only a single tenant's rows) and hides active work in other tenants. Because `MIGRATION_DATABASE_URL` may carry a SQLAlchemy driver suffix (such as `postgresql+asyncpg://`) that `libpq`/`psql` rejects, normalize it first via the environment and run with `psql "$PSQL_MIGRATION_URL" -v ON_ERROR_STOP=1`:
+
+   ```bash
+   PSQL_MIGRATION_URL="$(python3 -c 'import os, re; m = re.match(r"^(postgres(?:ql)?)(?:\+[A-Za-z0-9_.-]+)?(://.+)$", os.environ["MIGRATION_DATABASE_URL"].strip(), re.I); assert m, "Invalid PostgreSQL URL"; print(m.group(1).lower() + m.group(2))')"
+   psql "$PSQL_MIGRATION_URL" -v ON_ERROR_STOP=1
+   ```
 
    ```sql
    BEGIN READ ONLY;
@@ -189,7 +194,12 @@ A rolling upgrade or automatic `kubectl rollout undo` is **not safe** across the
 After N13's `Job/research-db-migrate` runs `alembic upgrade head` as `cerebro_migrator`, the database `alembic_version` advances from `a1f4c8e2d9b7` (`origin/main` head) to `b2c3d4e5f6a7` (which adds nullable column `agent_tool_invocations.replay_scope_tag`). Starting a legacy `origin/main` image directly with default entrypoint settings **fails at container startup** both because `cerebro_app` has no privileges on `alembic_version` and because `docker/entrypoint.sh` executes `alembic upgrade head` against revision `b2c3d4e5f6a7`, which does not exist in the legacy image's migration scripts.
 
 1. Confirm `deployment/research-api` is halted at `0` replicas, `hpa/research-api-hpa` (and any other HPA targeting `research-api`) is absent, zero `app=research-api` pods exist, and zero active `research-db-migrate` Jobs/pods exist across `production` **and every other namespace sharing PostgreSQL/Redis**.
-2. Verify in PostgreSQL **as `cerebro_migrator` (`MIGRATION_DATABASE_URL`, `BYPASSRLS`) or a database superuser** (NEVER `cerebro_app`, which silently hides rows under forced RLS) that zero non-terminal attempts exist across all tenants and that no non-terminal attempt holds N13-tagged invocations (`replay_scope_tag IS NOT NULL`); fence/terminalize any affected attempt before starting `origin/main` pods so a legacy worker cannot retry an attempt that already wrote under N13. Run with `psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1`:
+2. Verify in PostgreSQL **as `cerebro_migrator` (`MIGRATION_DATABASE_URL`, `BYPASSRLS`) or a database superuser** (NEVER `cerebro_app`, which silently hides rows under forced RLS) that zero non-terminal attempts exist across all tenants and that no non-terminal attempt holds N13-tagged invocations (`replay_scope_tag IS NOT NULL`); fence/terminalize any affected attempt before starting `origin/main` pods so a legacy worker cannot retry an attempt that already wrote under N13. Normalize any SQLAlchemy driver suffix (such as `postgresql+asyncpg://`) before running `psql "$PSQL_MIGRATION_URL" -v ON_ERROR_STOP=1`:
+
+   ```bash
+   PSQL_MIGRATION_URL="$(python3 -c 'import os, re; m = re.match(r"^(postgres(?:ql)?)(?:\+[A-Za-z0-9_.-]+)?(://.+)$", os.environ["MIGRATION_DATABASE_URL"].strip(), re.I); assert m, "Invalid PostgreSQL URL"; print(m.group(1).lower() + m.group(2))')"
+   psql "$PSQL_MIGRATION_URL" -v ON_ERROR_STOP=1
+   ```
 
    ```sql
    BEGIN READ ONLY;

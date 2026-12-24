@@ -8293,3 +8293,73 @@ def test_build_image_job_uses_registry_only_credential_never_cluster_deploy_secr
     guide = (REPO_ROOT / "docs" / "deployment-monitoring-guide.md").read_text(encoding="utf-8")
     assert "GCP_IMAGE_PUSH_SA_KEY" in guide
     assert "build-image` authenticates with `GCP_FENCED_DEPLOY_SA_KEY`" not in guide
+
+
+# ---------------------------------------------------------------------------
+# Wave B Step 4C: PostgreSQL runbook URI compatibility (`postgresql+asyncpg://` -> libpq)
+# ---------------------------------------------------------------------------
+
+
+def test_postgres_runbook_converts_sqlalchemy_uri_to_libpq_for_psql() -> None:
+    """Upgrade and rollback runbooks must convert SQLAlchemy postgresql+<driver>:// URLs to libpq URIs before invoking psql."""
+    guide = (REPO_ROOT / "docs" / "deployment-monitoring-guide.md").read_text(encoding="utf-8")
+    assert 'psql "$MIGRATION_DATABASE_URL"' not in guide, (
+        "Runbook must not pass raw SQLAlchemy MIGRATION_DATABASE_URL (e.g. postgresql+asyncpg://) directly to psql"
+    )
+    assert guide.count('psql "$PSQL_MIGRATION_URL" -v ON_ERROR_STOP=1') >= 2, (
+        "Both upgrade and rollback drain checks must invoke psql with the converted PSQL_MIGRATION_URL"
+    )
+
+    conv_matches = re.findall(r'^\s*(PSQL_MIGRATION_URL="\$\(.*\))"$', guide, re.MULTILINE)
+    assert len(conv_matches) >= 2, (
+        "Expected executable PSQL_MIGRATION_URL conversion commands in upgrade and rollback runbook sections"
+    )
+    conversion_cmd = f'{conv_matches[0]}"\nprintf "%s" "$PSQL_MIGRATION_URL"'
+
+    valid_cases = [
+        (
+            "postgresql+asyncpg://cerebro_migrator:s3cr3t@10.0.0.5:5432/research_db?sslmode=require",
+            "postgresql://cerebro_migrator:s3cr3t@10.0.0.5:5432/research_db?sslmode=require",
+        ),
+        (
+            "postgresql+asyncpg://cerebro_migrator:s3cr3t@/research_db?host=/cloudsql/proj:us-central1:inst",
+            "postgresql://cerebro_migrator:s3cr3t@/research_db?host=/cloudsql/proj:us-central1:inst",
+        ),
+        (
+            "postgresql+psycopg://cerebro_migrator:p@db.internal:5432/research",
+            "postgresql://cerebro_migrator:p@db.internal:5432/research",
+        ),
+        (
+            "POSTGRESQL+ASYNCPG://cerebro_migrator:p@[2001:db8::1]:5432/research",
+            "postgresql://cerebro_migrator:p@[2001:db8::1]:5432/research",
+        ),
+        (
+            "postgresql://cerebro_migrator:p@10.0.0.5:5432/research",
+            "postgresql://cerebro_migrator:p@10.0.0.5:5432/research",
+        ),
+        (
+            "postgres://cerebro_migrator:p@10.0.0.5:5432/research",
+            "postgres://cerebro_migrator:p@10.0.0.5:5432/research",
+        ),
+    ]
+    for raw_url, expected in valid_cases:
+        proc = subprocess.run(
+            ["bash", "-c", f"set -euo pipefail\n{conversion_cmd}"],
+            env={**os.environ, "MIGRATION_DATABASE_URL": raw_url},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Conversion failed for {raw_url!r}: {proc.stderr}"
+        assert proc.stdout == expected, f"Expected {expected!r}, got {proc.stdout!r}"
+        assert "+" not in proc.stdout.split("://", 1)[0]
+
+    for bad_url in ("", "mysql://u:p@host/db", "http://host/db"):
+        proc = subprocess.run(
+            ["bash", "-c", f"set -euo pipefail\n{conversion_cmd}"],
+            env={**os.environ, "MIGRATION_DATABASE_URL": bad_url},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"Conversion must reject invalid URL {bad_url!r}"
