@@ -1214,7 +1214,7 @@ class TestLiteratureWorkerFullTextFetch:
         assert ledger.tool_invocations == 2  # search + format_citations
 
         # Full output minus only full_text equals the cap-0 output,
-        # including deterministic tool_invocation_ids on graph and citation calls
+        # including the deterministic tool_invocation_id on the citation call
         orig_cap = settings.SOURCE_FETCH_MAX_PER_RUN
         settings.SOURCE_FETCH_MAX_PER_RUN = 0
         try:
@@ -2525,7 +2525,7 @@ class TestLiteratureWorkerFullTextFetch:
         assert fetch_calls == []
         assert conflict_audit.invocations == []
 
-        # Allowed grants with empty task context preserve bound audit scope across search, fetch, KG, and citation calls.
+        # Allowed grants with empty task context preserve bound audit scope across search, fetch, and citation calls.
         ok_audit = InMemoryToolAuditStore()
         ok_integration = MCPIntegration(
             mcp_client=_fake_search_client(sources),

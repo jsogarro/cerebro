@@ -136,9 +136,9 @@ MCP_MAX_INPUT_TRUST = TrustClassification.EXTERNAL_UNTRUSTED
 
 `derived_untrusted` is model-rewritten text. Letting it reach these tools means
 a model can put content it generated -- from a poisoned source it just read --
-into an outbound query, or into a graph and a statistics summary that feed the
-next prompt. That is the indirect-injection-to-exfiltration path this wave's
-threat model names. Declared statically here, never read off the call: packet
+into an outbound query, or into a statistics summary that feeds the next
+prompt. That is the indirect-injection-to-exfiltration path this wave's threat
+model names. Declared statically here, never read off the call: packet
 4A demonstrated that a ceiling taken from the invocation allows all five trust
 levels and cannot fail.
 """

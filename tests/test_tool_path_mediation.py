@@ -13,7 +13,7 @@ removed:
   computed from an outcome only the boundary can mint;
 - an open breaker and a single failure are distinguishable at the caller;
 - every operation carries run/task/attempt identity into a record;
-- untrusted tool output is sanitized on all four MCP operations, not one.
+- untrusted tool output is sanitized on all three MCP operations, not one.
 """
 
 from __future__ import annotations
@@ -455,7 +455,7 @@ class TestOneFlakyCallIsDistinguishableFromASustainedOutage:
 
 class TestEveryOperationSanitizesUntrustedToolOutput:
     """4-Char: `ContentSanitizer` was applied to `search_academic_sources`
-    only. The other three passed untrusted strings through unmodified.
+    only. The other two passed untrusted strings through unmodified.
     """
 
     @pytest.mark.asyncio
