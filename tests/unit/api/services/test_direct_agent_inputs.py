@@ -2313,6 +2313,157 @@ async def test_10h_mapped_citation_step_makes_one_formatter_call(
     assert cite_out["bibliography"] == sorted(cite_out["formatted_citations"])
 
 
+@pytest.mark.asyncio
+async def test_10i_oversized_mapped_citation_handoff_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mapped citation hand-off exceeding 64 KiB fails with UPSTREAM_PAYLOAD_TOO_LARGE."""
+    monkeypatch.setattr(settings, "MCP_TOOL_PATH_ENABLED", True)
+    oversized_records = [
+        {
+            "title": f"Paper {idx}: " + ("calibration study " * 1_000),
+            "authors": ["Ada Lovelace"],
+            "year": 2024,
+            "doi": f"10.1000/big.{idx}",
+            "venue": "Journal of Large Titles",
+        }
+        for idx in range(5)
+    ]
+    _, citation_tool = _stub_toolset(
+        monkeypatch,
+        search=_StubAcademicSearch([oversized_records]),
+        citation=_StubCitationTool(),
+    )
+    monkeypatch.setattr(
+        LiteratureReviewAgent,
+        "_generate_with_routing",
+        AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
+    )
+    authority = _binding(
+        workers=(
+            _worker(
+                "lit-1",
+                "literature_review",
+                tools=(TOOL_ACADEMIC_SEARCH,),
+                hosts=ACADEMIC_SEARCH_OUTBOUND_HOSTS,
+            ),
+            _worker(
+                "cite-1",
+                "citation",
+                tools=(TOOL_FORMAT_CITATIONS,),
+                hosts=CITATION_OUTBOUND_HOSTS,
+            ),
+        )
+    )
+    service = AgentExecutionService()
+    resp = await service.execute_chain_of_agents(
+        ChainOfAgentsRequest(
+            query="oversized mapped citations",
+            agent_chain=[AgentType.LITERATURE_REVIEW, AgentType.CITATION],
+        ),
+        authority=authority,
+    )
+
+    assert resp.status == "partial"
+    assert resp.intermediate_results[1].get("reason") == "UPSTREAM_PAYLOAD_TOO_LARGE"
+    assert (
+        resp.intermediate_results[1].get("error_code") == "UPSTREAM_PAYLOAD_TOO_LARGE"
+    )
+    assert resp.upstream_from == [[], []]
+    assert len(citation_tool.format_calls) == 0
+
+
+@pytest.mark.asyncio
+async def test_10i_1_mapped_citation_size_measures_projected_handoff_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Huge stripped abstracts or DOI-deduped mapped records do not trigger the 64 KiB cap."""
+    monkeypatch.setattr(settings, "MCP_TOOL_PATH_ENABLED", True)
+    records = [
+        {
+            "title": "Compact Title",
+            "authors": ["Ada Lovelace"],
+            "year": 2024,
+            "doi": "10.1000/compact.1",
+            "abstract": "A" * (UPSTREAM_PAYLOAD_LIMIT_BYTES + 20_000),
+        }
+    ]
+    _, citation_tool = _stub_toolset(
+        monkeypatch,
+        search=_StubAcademicSearch([records]),
+        citation=_StubCitationTool(),
+    )
+    monkeypatch.setattr(
+        LiteratureReviewAgent,
+        "_generate_with_routing",
+        AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
+    )
+    authority = _binding(
+        workers=(
+            _worker(
+                "lit-1",
+                "literature_review",
+                tools=(TOOL_ACADEMIC_SEARCH,),
+                hosts=ACADEMIC_SEARCH_OUTBOUND_HOSTS,
+            ),
+            _worker(
+                "cite-1",
+                "citation",
+                tools=(TOOL_FORMAT_CITATIONS,),
+                hosts=CITATION_OUTBOUND_HOSTS,
+            ),
+        )
+    )
+    service = AgentExecutionService()
+    resp = await service.execute_chain_of_agents(
+        ChainOfAgentsRequest(
+            query="huge abstract compact projection",
+            agent_chain=[AgentType.LITERATURE_REVIEW, AgentType.CITATION],
+        ),
+        authority=authority,
+    )
+
+    assert resp.status == "completed", resp.intermediate_results
+    assert len(citation_tool.format_calls) == 1
+    assert resp.upstream_from == [[], ["step_0:literature_review"]]
+
+    # When a huge mapped record is dropped by DOI deduplication against a caller source,
+    # the delivered projected hand-off is empty and succeeds.
+    huge_dedup_records = [
+        {
+            "title": "Duplicate " + ("calibration study " * 4_500),
+            "authors": ["Ada Lovelace"],
+            "year": 2024,
+            "doi": "10.1000/dedup.1",
+        }
+    ]
+    _, citation_tool_2 = _stub_toolset(
+        monkeypatch,
+        search=_StubAcademicSearch([huge_dedup_records]),
+        citation=_StubCitationTool(),
+    )
+    resp_dedup = await service.execute_chain_of_agents(
+        ChainOfAgentsRequest(
+            query="dedup huge mapped",
+            agent_chain=[AgentType.LITERATURE_REVIEW, AgentType.CITATION],
+            parameters={
+                "sources": [
+                    {
+                        "title": "Caller Short Title",
+                        "authors": ["Ada Lovelace"],
+                        "year": 2024,
+                        "doi": "https://doi.org/10.1000/DEDUP.1",
+                    }
+                ]
+            },
+        ),
+        authority=authority,
+    )
+    assert resp_dedup.status == "completed", resp_dedup.intermediate_results
+    assert len(citation_tool_2.format_calls) == 1
+    assert resp_dedup.upstream_from == [[], []]
+
+
 def test_4_comprehensive_research_workflow_passes_domains_in_parameters() -> None:
     """Change 4: /workflows/comprehensive-research moves domains from context to parameters."""
     authority = _binding(workers=(_worker("lit-1", "literature_review"),))

@@ -13,6 +13,7 @@ Based on academic research:
 """
 
 import asyncio
+import json
 import statistics
 import uuid
 from collections.abc import Mapping
@@ -109,6 +110,10 @@ def _upstream_rendered_bytes(upstream: Mapping[str, dict[str, Any]]) -> int:
     )
 
 
+def _projected_handoff_bytes(payload: Any) -> int:
+    return len(json.dumps(payload, sort_keys=True, default=str).encode("utf-8"))
+
+
 def _map_literature_sources(records: Any) -> list[dict[str, Any]]:
     """Project search records to the structured citation fields the formatter reads."""
     if not isinstance(records, list):
@@ -137,7 +142,7 @@ def _map_literature_sources(records: Any) -> list[dict[str, Any]]:
 def _merge_citation_sources(
     caller_sources: list[dict[str, Any]],
     mapped_sources: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Merge caller sources first, dropping mapped records whose canonical DOI collides."""
     caller_dois: set[str] = set()
     for src in caller_sources:
@@ -155,7 +160,7 @@ def _merge_citation_sources(
         if canon is not None and canon in caller_dois:
             continue
         deduped_mapped.append(src)
-    return [*caller_sources, *deduped_mapped], bool(deduped_mapped)
+    return [*caller_sources, *deduped_mapped], deduped_mapped
 
 
 def _select_worker_assignment(
@@ -262,6 +267,7 @@ class AgentExecutionService:
         authority: ExecutionAuthorityBinding | None = None,
         _upstream_results: dict[str, dict[str, Any]] | None = None,
         _runtime_inputs: dict[str, Any] | None = None,
+        _handoff_payload_bytes: int = 0,
     ) -> AgentExecutionResponse:
         """
         Execute single agent following direct interaction pattern.
@@ -330,37 +336,40 @@ class AgentExecutionService:
                     for idx, item in enumerate(request.parameters["findings"])
                 }
 
-            if upstream:
-                if _upstream_rendered_bytes(upstream) > UPSTREAM_PAYLOAD_LIMIT_BYTES:
-                    detail = (
-                        f"upstream data exceeds {UPSTREAM_PAYLOAD_LIMIT_BYTES} bytes"
-                    )
-                    response = AgentExecutionResponse(
-                        execution_id=execution_id,
-                        agent_type=agent_type,
-                        status="failed",
-                        output={
-                            "error": detail,
-                            "error_code": "UPSTREAM_PAYLOAD_TOO_LARGE",
-                            "reason": "UPSTREAM_PAYLOAD_TOO_LARGE",
-                        },
-                        confidence=0.0,
-                        quality_score=0.0,
-                        execution_time_seconds=(
-                            datetime.now() - start_time
-                        ).total_seconds(),
-                        started_at=start_time,
-                        completed_at=datetime.now(),
-                        errors=[f"UPSTREAM_PAYLOAD_TOO_LARGE: {detail}"],
-                    )
-                    await self._update_agent_metrics(
-                        agent_type,
-                        response,
-                        success=False,
-                        organization_id=request.organization_id,
-                    )
-                    return response
+            upstream_bytes = (
+                _upstream_rendered_bytes(upstream) if upstream else 0
+            ) + _handoff_payload_bytes
+            if upstream_bytes > UPSTREAM_PAYLOAD_LIMIT_BYTES:
+                detail = (
+                    f"upstream data exceeds {UPSTREAM_PAYLOAD_LIMIT_BYTES} bytes"
+                )
+                response = AgentExecutionResponse(
+                    execution_id=execution_id,
+                    agent_type=agent_type,
+                    status="failed",
+                    output={
+                        "error": detail,
+                        "error_code": "UPSTREAM_PAYLOAD_TOO_LARGE",
+                        "reason": "UPSTREAM_PAYLOAD_TOO_LARGE",
+                    },
+                    confidence=0.0,
+                    quality_score=0.0,
+                    execution_time_seconds=(
+                        datetime.now() - start_time
+                    ).total_seconds(),
+                    started_at=start_time,
+                    completed_at=datetime.now(),
+                    errors=[f"UPSTREAM_PAYLOAD_TOO_LARGE: {detail}"],
+                )
+                await self._update_agent_metrics(
+                    agent_type,
+                    response,
+                    success=False,
+                    organization_id=request.organization_id,
+                )
+                return response
 
+            if upstream:
                 worker_class = self._resolve_worker_class(agent_type)
                 input_data[UPSTREAM_RESULTS_KEY] = upstream
                 input_data = adapt_upstream_input(worker_class, input_data)
@@ -545,6 +554,7 @@ class AgentExecutionService:
                 step_upstream: dict[str, dict[str, Any]] = {}
                 step_runtime_inputs: dict[str, Any] = {}
                 step_upstream_from: list[str] = []
+                step_handoff_bytes = 0
 
                 if is_citation_after_lit:
                     step_runtime_inputs["allow_model_fallback"] = False
@@ -564,12 +574,13 @@ class AgentExecutionService:
                                 )
                                 lit_step_key = prev_key
                                 break
-                    merged_sources, used_mapped = _merge_citation_sources(
+                    merged_sources, delivered_mapped = _merge_citation_sources(
                         caller_sources, mapped_sources
                     )
                     step_runtime_inputs["sources"] = merged_sources
-                    if used_mapped and lit_step_key is not None:
+                    if delivered_mapped and lit_step_key is not None:
                         step_upstream_from = [lit_step_key]
+                        step_handoff_bytes = _projected_handoff_bytes(delivered_mapped)
                 elif request.pass_intermediate_results and successful_steps:
                     worker_class = self._resolve_worker_class(agent_type)
                     mode = getattr(worker_class, "upstream_input", UpstreamInput.NONE)
@@ -598,6 +609,8 @@ class AgentExecutionService:
                     single_kwargs["_upstream_results"] = step_upstream
                 if step_runtime_inputs:
                     single_kwargs["_runtime_inputs"] = step_runtime_inputs
+                if step_handoff_bytes:
+                    single_kwargs["_handoff_payload_bytes"] = step_handoff_bytes
 
                 agent_response = await self.execute_single_agent(
                     agent_type, agent_request, **single_kwargs
