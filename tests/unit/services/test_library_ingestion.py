@@ -422,7 +422,7 @@ async def test_ingest_run_resumes_across_deadline_without_duplicates(
             payload={"event_type": EVALUATION_TRIGGER_EVENT},
         )
 
-        # First call runs until deadline (allows ~2 passages), reports not finished.
+        # Deadline expires mid-run so the handler must return False for retry.
         done1 = await handler(outbox_row)
         assert done1 is False
         async with factory() as s:
@@ -528,7 +528,7 @@ async def test_outbox_enqueues_independent_of_evaluation_and_isolates_run(
             assert run is not None and run.status == "succeeded"
             assert [e.event_type for e in events] == [EVALUATION_TRIGGER_EVENT]
 
-        # Now deliver with the real LibraryIngestionOutboxHandler (Test 5).
+        # Reset availability so the real LibraryIngestionOutboxHandler claims the row.
         async with factory() as s:
             await s.execute(
                 text(

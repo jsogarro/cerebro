@@ -846,6 +846,28 @@ def test_cli_library_pull_model_and_ingest_validation(
     assert res_none.exit_code != 0
 
 
+def test_cli_library_help_imports_without_server_secret_key() -> None:
+    import os
+    import subprocess
+    import sys
+
+    env = {key: value for key, value in os.environ.items() if key != "SECRET_KEY"}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from src.cli.main import cli; cli(['library', '--help'])",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "pull-model" in result.stdout
+    assert "ingest" in result.stdout
+
+
 @pytest.mark.asyncio
 async def test_post_documents_schedules_background_library_ingest_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

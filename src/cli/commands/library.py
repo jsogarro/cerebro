@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import click
-from sqlalchemy import select
 
 from src.cli.formatters import print_error, print_success
 from src.core.library.embedder import (
@@ -23,14 +22,6 @@ from src.core.library.embedder import (
     EmbedderUnavailableError,
     default_embedder,
     pull_embedding_model,
-)
-from src.core.library.ingestion import (
-    DocumentIngestionResult,
-    IngestionOptions,
-    RunIngestionResult,
-    ingest_pending_runs,
-    ingest_pending_uploads,
-    ingest_run,
 )
 
 
@@ -72,6 +63,8 @@ def pull_model_command(model_name: str, revision: str) -> None:
 
 
 async def _resolve_run_org(run_id: str) -> uuid.UUID | None:
+    from sqlalchemy import select
+
     from src.models.db.run_lifecycle import AgentRun
     from src.models.db.session import get_maintenance_session_factory
 
@@ -82,6 +75,8 @@ async def _resolve_run_org(run_id: str) -> uuid.UUID | None:
 
 
 async def _discover_run_orgs() -> list[uuid.UUID]:
+    from sqlalchemy import select
+
     from src.models.db.run_lifecycle import AgentRun
     from src.models.db.session import get_maintenance_session_factory
 
@@ -100,6 +95,8 @@ async def _discover_run_orgs() -> list[uuid.UUID]:
 
 
 async def _discover_user_orgs() -> list[uuid.UUID]:
+    from sqlalchemy import select
+
     from src.models.db.session import get_session_factory
     from src.models.db.user import User
 
@@ -115,6 +112,14 @@ async def _discover_user_orgs() -> list[uuid.UUID]:
 
 
 async def _run_ingest(req: _IngestRequest) -> dict[str, Any]:
+    from src.core.library.ingestion import (
+        DocumentIngestionResult,
+        IngestionOptions,
+        RunIngestionResult,
+        ingest_pending_runs,
+        ingest_pending_uploads,
+        ingest_run,
+    )
     from src.models.db.session import close_db, get_session_factory, init_db
 
     embedder = default_embedder()
