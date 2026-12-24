@@ -44,7 +44,10 @@ from src.core.contracts import (
     TaskStatus,
     TrustClassification,
 )
-from src.core.evaluation.events import EVALUATION_DESTINATION
+from src.core.evaluation.events import (
+    EVALUATION_DESTINATION,
+    LIBRARY_INGESTION_DESTINATION,
+)
 from src.core.evaluation.registry import build_default_registry
 from src.models.db.model_call_reservation import ModelCallReservation
 from src.models.db.run_event import AgentRunEventOutbox, EventDeliveryStatus
@@ -513,4 +516,9 @@ async def test_pending_evaluation_defers_adaptive_outcome_until_evaluation_finis
             .scalars()
             .all()
         )
-    assert all(r.status == EventDeliveryStatus.DELIVERED.value for r in rows)
+    # The library row has its own handler and tests; these relays do not drive it.
+    assert all(
+        r.status == EventDeliveryStatus.DELIVERED.value
+        for r in rows
+        if r.destination != LIBRARY_INGESTION_DESTINATION
+    )
