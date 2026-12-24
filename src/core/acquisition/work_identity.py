@@ -19,6 +19,7 @@ from typing import Any, Final
 from urllib.parse import urlsplit
 
 from src.core.acquisition.search_result import canonical_doi
+from src.core.contracts.redaction import REDACTION_MARKER
 
 __all__ = [
     "MAX_WORK_IDENTIFIER_LENGTH",
@@ -35,6 +36,7 @@ __all__ = [
 MAX_WORK_IDENTIFIER_LENGTH: Final[int] = 256
 _MAX_ARXIV_LENGTH: Final[int] = 64
 _MAX_PROVIDER_LENGTH: Final[int] = 64
+_REDACTION_MARKER_LOWER: Final[str] = REDACTION_MARKER.lower()
 _ARXIV_DOI_PREFIX: Final[str] = "10.48550/arxiv."
 _ARXIV_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"v\d+$", re.IGNORECASE)
 _ARXIV_ID_RE: Final[re.Pattern[str]] = re.compile(
@@ -129,11 +131,19 @@ def _clean_text(value: Any) -> str | None:
     return cleaned or None
 
 
+def _contains_redaction_marker(value: str) -> bool:
+    return _REDACTION_MARKER_LOWER in value.lower()
+
+
 def _normalize_doi(raw: str | None) -> str | None:
     if raw is None or _has_control_char(raw):
         return None
     doi = canonical_doi(raw)
-    if doi is None or len(doi) > MAX_WORK_IDENTIFIER_LENGTH:
+    if (
+        doi is None
+        or len(doi) > MAX_WORK_IDENTIFIER_LENGTH
+        or _contains_redaction_marker(doi)
+    ):
         return None
     if any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in doi):
         return None
@@ -144,7 +154,11 @@ def _normalize_arxiv_id(raw: str | None) -> str | None:
     if raw is None or _has_control_char(raw):
         return None
     cleaned = raw.strip()
-    if not cleaned or len(cleaned) > _MAX_ARXIV_LENGTH:
+    if (
+        not cleaned
+        or len(cleaned) > _MAX_ARXIV_LENGTH
+        or _contains_redaction_marker(cleaned)
+    ):
         return None
     match = _ARXIV_ID_RE.match(cleaned)
     if match is None:
@@ -157,7 +171,7 @@ def _normalize_pmid(raw: str | None) -> str | None:
     if raw is None or _has_control_char(raw):
         return None
     cleaned = raw.strip()
-    if not cleaned or len(cleaned) > 32:
+    if not cleaned or len(cleaned) > 32 or _contains_redaction_marker(cleaned):
         return None
     match = _PMID_RE.match(cleaned)
     return match.group(1) if match is not None else None

@@ -32,6 +32,7 @@ from structlog import get_logger
 
 from src.core.contracts.base import _thaw_json_value
 from src.core.contracts.provenance import Evidence, ToolInvocation
+from src.core.contracts.redaction import redact
 from src.core.observability import work_identity_resolution_failures_total
 from src.core.tools.secrets import NullSecretProvider, SecretProvider
 from src.models.db.session import tenant_session
@@ -208,6 +209,15 @@ class SearchEvidenceRecorder:
         content: bytes,
         metadata: Mapping[str, Any],
     ) -> str | None:
+        known_secrets = self._secret_provider.secret_values()
+        redacted_raw = (
+            redact(dict(metadata), known_secret_values=known_secrets)
+            if metadata
+            else {}
+        )
+        redacted_metadata: Mapping[str, Any] = (
+            dict(redacted_raw) if isinstance(redacted_raw, Mapping) else {}
+        )
         async with tenant_session(self._session_factory, organization_id) as session:
             evidence = await self._service(session).record_retrieved_source(
                 invocation=invocation,
@@ -215,14 +225,21 @@ class SearchEvidenceRecorder:
                 source_uri=uri,
                 source_type=SourceType.SEARCH_RESULT,
                 content=content,
-                metadata=metadata,
+                metadata=redacted_metadata,
             )
             if evidence is not None:
+                raw_uri = redact(
+                    evidence.source_uri, known_secret_values=known_secrets
+                )
+                redacted_uri = (
+                    raw_uri if isinstance(raw_uri, str) else evidence.source_uri
+                )
                 await self._resolve_work_isolated(
                     session=session,
                     evidence=evidence,
                     organization_id=organization_id,
-                    metadata=metadata,
+                    metadata=redacted_metadata,
+                    source_uri=redacted_uri,
                 )
             await session.commit()
         return None if evidence is None else evidence.evidence_id
@@ -234,6 +251,7 @@ class SearchEvidenceRecorder:
         evidence: Evidence,
         organization_id: str | None,
         metadata: Mapping[str, Any],
+        source_uri: str | None = None,
     ) -> None:
         try:
             async with session.begin_nested():
@@ -241,7 +259,9 @@ class SearchEvidenceRecorder:
                     record=metadata,
                     organization_id=organization_id,
                     content_sha256=evidence.content_sha256,
-                    source_uri=evidence.source_uri,
+                    source_uri=(
+                        evidence.source_uri if source_uri is None else source_uri
+                    ),
                     run_id=evidence.run_id,
                 )
         except Exception as error:

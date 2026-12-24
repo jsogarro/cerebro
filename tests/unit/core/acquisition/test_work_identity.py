@@ -43,6 +43,7 @@ from src.core.observability import (
     work_identity_conflicts_total,
     work_identity_resolution_failures_total,
 )
+from src.core.tools.secrets import MappingSecretProvider
 from src.models.db.artifact import AgentArtifact
 from src.models.db.base import Base
 from src.models.db.capability import AgentCapabilityGrant
@@ -1165,3 +1166,89 @@ def test_cli_library_help_imports_without_server_secret_key() -> None:
     assert result.returncode == 0, result.stderr
     assert "backfill-works" in result.stdout
     assert "unlink-snapshot" in result.stdout
+
+
+async def test_redacted_metadata_parity_and_redaction_marker_excluded(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """Live resolution and backfill both read redacted bibliography and ignore
+    identifiers containing the redaction marker."""
+    assert extract_work_identifiers({"doi": "10.1000/[REDACTED]"}) == ()
+    assert (
+        extract_work_identifiers({"doi": "https://doi.org/10.1000/prefix-[REDACTED]"})
+        == ()
+    )
+
+    await _seed_run_chain(
+        session_factory,
+        run_id="run-redact",
+        task_id="task-redact",
+        attempt_id="att-redact",
+        invocation_id="inv-redact",
+    )
+    secrets = MappingSecretProvider(
+        {"s1": "private-example", "s2": "other-secret-val"}
+    )
+    recorder = SearchEvidenceRecorder(
+        session_factory=session_factory,
+        store=FilesystemSnapshotStore(root=tmp_path / "snap"),
+        secret_provider=secrets,
+        clock=lambda: NOW,
+    )
+    summary = await recorder(
+        _search_invocation(
+            run_id="run-redact",
+            task_id="task-redact",
+            attempt_id="att-redact",
+            invocation_id="inv-redact",
+            sources=[
+                {
+                    "source": "semantic_scholar",
+                    "id": "s2-red-1",
+                    "title": "Secret Paper One",
+                    "abstract": "First paper abstract.",
+                    "url": "https://example.org/p1",
+                    "doi": "10.1000/private-example",
+                },
+                {
+                    "source": "semantic_scholar",
+                    "id": "s2-red-2",
+                    "title": "Secret Paper Two",
+                    "abstract": "Second paper abstract.",
+                    "url": "https://example.org/p2",
+                    "doi": "10.1000/other-secret-val",
+                },
+            ],
+        ),
+        ORG_STR,
+    )
+    assert len(summary["recorded"]) == 2
+
+    async with session_factory() as session:
+        artifacts = list((await session.execute(select(AgentArtifact))).scalars().all())
+        works = list((await session.execute(select(Work))).scalars().all())
+        idents = list((await session.execute(select(WorkIdentifier))).scalars().all())
+        snaps = list((await session.execute(select(WorkSnapshot))).scalars().all())
+
+    assert len(artifacts) == 2
+    assert {a.metadata_["bibliography"]["doi"] for a in artifacts} == {
+        "10.1000/[REDACTED]"
+    }
+    assert works == []
+    assert idents == []
+    assert snaps == []
+
+    async with session_factory() as session:
+        bf = await backfill_works(session, organization_id=ORG_ID)
+        await session.commit()
+        works_after = list((await session.execute(select(Work))).scalars().all())
+        idents_after = list(
+            (await session.execute(select(WorkIdentifier))).scalars().all()
+        )
+
+    assert bf.artifacts_scanned == 2
+    assert bf.works_created == 0
+    assert bf.no_identifiers == 2
+    assert works_after == []
+    assert idents_after == []
