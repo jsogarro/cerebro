@@ -1165,3 +1165,107 @@ async def test_upserts_batch_above_driver_parameter_limit(tmp_path: Path) -> Non
             assert len(rows) == row_count * 2
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_post_documents_cancellation_waits_for_commit_before_session_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "DOCUMENT_UPLOADS_ENABLED", True)
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", KEY)
+
+    factory, engine = await _make_db(tmp_path, name="cancel_commit.db")
+    org_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    events: list[str] = []
+    commit_entered = asyncio.Event()
+    release_commit = asyncio.Event()
+    ingested_event = asyncio.Event()
+    ingested_docs: list[uuid.UUID] = []
+
+    async def fake_ingest_document(document_id: uuid.UUID, **_kwargs: Any) -> Any:
+        ingested_docs.append(document_id)
+        ingested_event.set()
+        return None
+
+    monkeypatch.setattr(documents_routes, "ingest_document", fake_ingest_document)
+    saved = _install_app_overrides(
+        factory=factory, user_id=user_id, org_id=org_id, jobs=set()
+    )
+
+    commit_count = 0
+
+    async def instrumented_session() -> Any:
+        nonlocal commit_count
+        async with factory() as session:
+            real_commit = session.commit
+            real_close = session.close
+
+            async def _commit() -> None:
+                nonlocal commit_count
+                commit_count += 1
+                if commit_count == 2:
+                    events.append("commit_started")
+                    commit_entered.set()
+                    await release_commit.wait()
+                    await real_commit()
+                    events.append("commit_finished")
+                    return
+                await real_commit()
+
+            async def _close() -> None:
+                events.append("session_closed")
+                await real_close()
+
+            session.commit = _commit  # type: ignore[method-assign]
+            session.close = _close  # type: ignore[method-assign]
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
+            finally:
+                await session.close()
+
+    app.dependency_overrides[get_session] = instrumented_session
+
+    try:
+        async with factory() as s:
+            await _seed_user(s, org_id=org_id, user_id=user_id)
+            await s.commit()
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            req_task = asyncio.create_task(
+                client.post(
+                    "/api/v1/documents",
+                    headers={"Authorization": "Bearer tok"},
+                    files={
+                        "file": (
+                            "cancel.txt",
+                            b"Upload cancelled while committing.",
+                            "text/plain",
+                        )
+                    },
+                )
+            )
+            await asyncio.wait_for(commit_entered.wait(), timeout=5.0)
+            req_task.cancel()
+            for _ in range(5):
+                await asyncio.sleep(0.01)
+
+            assert "session_closed" not in events
+            release_commit.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(req_task, timeout=5.0)
+
+        await asyncio.wait_for(ingested_event.wait(), timeout=5.0)
+        assert events.index("commit_finished") < events.index("session_closed")
+        assert len(ingested_docs) == 1
+    finally:
+        release_commit.set()
+        _restore_app_overrides(saved)
+        await engine.dispose()

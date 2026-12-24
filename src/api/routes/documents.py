@@ -39,7 +39,7 @@ from src.middleware.tenant_context import (
     owner_ids,
     set_postgres_tenant_context,
 )
-from src.models.db.session import SessionDep, get_session_factory
+from src.models.db.session import SessionDep, await_uninterruptible, get_session_factory
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.uploaded_document_repository import (
     DocumentMeta,
@@ -338,20 +338,17 @@ async def upload_document(
     )
     if meta is None:
         raise _error(status.HTTP_500_INTERNAL_SERVER_ERROR, "document_missing")
-    commit = asyncio.ensure_future(session.commit())
-    commit.add_done_callback(
-        lambda done: (
-            None
-            if done.cancelled() or done.exception()
-            else _schedule_upload_library_ingestion(
-                request,
-                document_id=row.id,
-                organization_id=ids.organization_id,
-                session_factory=library_session_factory,
-            )
+
+    async def _commit_and_schedule() -> None:
+        await session.commit()
+        _schedule_upload_library_ingestion(
+            request,
+            document_id=row.id,
+            organization_id=ids.organization_id,
+            session_factory=library_session_factory,
         )
-    )
-    await asyncio.shield(commit)
+
+    await await_uninterruptible(_commit_and_schedule())
     return DocumentOut.of(meta)
 
 
