@@ -11,6 +11,7 @@ from functools import lru_cache
 from typing import Any
 
 from src.core.contracts.pinning import PinnedComponentKind, PinnedComponentVersion
+from src.core.tools.errors import PromptBindingRefusedError
 from src.core.tools.prompts import (
     PromptIdentityVerifier,
     PromptRegistry,
@@ -125,24 +126,51 @@ def render_agent_prompt(agent_type: str, *args: Any, **kwargs: Any) -> str:
     return str(template_fn(*args, **kwargs))
 
 
+def render_agent_prompt_with_source(
+    agent_type: str, *args: Any, **kwargs: Any
+) -> tuple[str, PromptTemplate]:
+    """Render ``agent_type``'s live template callable alongside its live source."""
+    try:
+        spec = _resolve_agent_prompt_spec(agent_type)
+    except (OSError, TypeError) as exc:
+        raise PromptBindingRefusedError(
+            f"cannot inspect live prompt template source for {agent_type!r}: {exc}"
+        ) from exc
+    if spec is None:
+        raise KeyError(f"no tracked prompt template for agent_type {agent_type!r}")
+    prompt_id, version, template_fn, source = spec
+    template = PromptTemplate(prompt_id=prompt_id, version=version, source=source)
+    return str(template_fn(*args, **kwargs)), template
+
+
 def bind_agent_prompt(
     agent_type: str,
     rendered_text: str,
     *,
     secret_provider: SecretProvider,
+    template: PromptTemplate | None = None,
 ) -> RenderedPrompt:
-    """Bind already-rendered text to ``agent_type``'s registered template."""
-    entry = _resolve_agent_prompt_entry(agent_type)
-    if entry is None:
-        raise KeyError(f"no tracked prompt template for agent_type {agent_type!r}")
-    prompt_id, version, _template_fn = entry
+    """Bind already-rendered text to ``agent_type``'s live template."""
+    if template is None:
+        try:
+            spec = _resolve_agent_prompt_spec(agent_type)
+        except (OSError, TypeError) as exc:
+            raise PromptBindingRefusedError(
+                f"cannot inspect live prompt template source for {agent_type!r}: {exc}"
+            ) from exc
+        if spec is None:
+            raise KeyError(f"no tracked prompt template for agent_type {agent_type!r}")
+        prompt_id, version, _template_fn, source = spec
+        template = PromptTemplate(prompt_id=prompt_id, version=version, source=source)
+    live_registry = PromptRegistry()
+    live_registry.register(template)
     renderer = PromptRenderer(
-        registry=build_agent_prompt_registry(),
+        registry=live_registry,
         secret_provider=secret_provider,
     )
     return renderer.bind(
-        prompt_id=prompt_id,
-        version=version,
+        prompt_id=template.prompt_id,
+        version=template.version,
         rendered_text=rendered_text,
     )
 

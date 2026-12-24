@@ -536,6 +536,72 @@ class TestRegisteredFunctionIsTheOneThatRuns:
             agent_prompts.get_agent_prompt_pin.cache_clear()
             agent_prompts.build_agent_prompt_registry.cache_clear()
 
+    @pytest.mark.asyncio
+    async def test_replacing_template_after_admission_with_warm_cache_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Warm both pin and registry caches as happens at admission.
+        agent_prompts.build_agent_prompt_registry()
+        pin = agent_prompts.get_agent_prompt_pin("comparative_analysis")
+        assert pin is not None
+        admitted_pins = _pins(pin)
+
+        def _changed_after_admission(_task: dict[str, Any]) -> str:
+            return "CHANGED AFTER ADMISSION"
+
+        # Mutate the live prompt function without clearing any cache.
+        monkeypatch.setattr(
+            agent_prompts,
+            "generate_comparative_agent_prompt",
+            _changed_after_admission,
+        )
+        gemini, sent = _stub_gemini(COMPARATIVE_ANALYSIS_JSON)
+        mcp = MCPIntegration(
+            mcp_client=_stub_mcp_client(),
+            enable_fallback=False,
+            pinned_versions=admitted_pins,
+        )
+        agent = ComparativeAnalysisAgent(
+            gemini_service=gemini,
+            config={"mcp_integration": mcp},
+        )
+        task = AgentTask(
+            id="comp-warm-cache-mutation",
+            agent_type="comparative_analysis",
+            input_data={
+                "items": ["Method A", "Method B"],
+                "criteria": ["accuracy", "speed"],
+            },
+            context={
+                RUN_ID_CONTEXT_KEY: "run-warm-cache-mutation",
+                PINNED_VERSIONS_CONTEXT_KEY: admitted_pins,
+            },
+        )
+
+        result = await agent.execute(task)
+
+        assert result.status == "failed"
+        assert result.output.get("error_type") == "PromptBindingRefusedError"
+        assert sent == []
+        gemini.generate_content.assert_not_awaited()
+
+        # Unpinned direct call with warm registry also refuses the mutated callable.
+        direct_task = AgentTask(
+            id="comp-warm-cache-direct",
+            agent_type="comparative_analysis",
+            input_data={
+                "items": ["Method A", "Method B"],
+                "criteria": ["accuracy", "speed"],
+            },
+            context={},
+        )
+        direct_result = await agent.execute(direct_task)
+
+        assert direct_result.status == "failed"
+        assert direct_result.output.get("error_type") == "PromptBindingRefusedError"
+        assert sent == []
+        gemini.generate_content.assert_not_awaited()
+
 
 class TestWhichCallsCarryPromptBinding:
     @pytest.mark.asyncio

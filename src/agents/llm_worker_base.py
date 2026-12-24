@@ -65,7 +65,7 @@ from src.services.model_invocation import (
 from src.services.prompts.agent_prompts import (
     bind_agent_prompt,
     build_prompt_identity_verifier,
-    render_agent_prompt,
+    render_agent_prompt_with_source,
 )
 
 if TYPE_CHECKING:
@@ -658,12 +658,15 @@ class LLMWorkerAgentBase(BaseAgent):
     ) -> tuple[str | None, float, RenderedPrompt | None]:
         """Render, assemble, bind, verify, and send a tracked worker prompt."""
         agent_type = self.get_agent_type()
-        raw_prompt = render_agent_prompt(agent_type, *prompt_args)
+        raw_prompt, rendered_template = render_agent_prompt_with_source(
+            agent_type, *prompt_args
+        )
         assembled = self._with_brief(raw_prompt, task)
         rendered = bind_agent_prompt(
             agent_type,
             assembled,
             secret_provider=self._prompt_secret_provider(),
+            template=rendered_template,
         )
 
         context = task.context or {}
