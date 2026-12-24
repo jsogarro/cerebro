@@ -5,6 +5,8 @@ Tests for Research Platform CLI.
 import csv
 import io
 import json
+import os
+import stat
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
@@ -121,6 +123,61 @@ class TestCLICommands:
         result = runner.invoke(cli, ["config", "show", "api_key_configured"])
         assert result.exit_code == 0
         assert "Unknown configuration key: api_key_configured" in result.output
+
+    def test_config_show_and_set_mask_auth_token(self, runner, monkeypatch) -> None:
+        token = "secret-bearer-token-9876"
+        fresh_config = CLIConfig(auth_token=token)
+        monkeypatch.setattr("src.cli.main.config", fresh_config)
+
+        show_all = runner.invoke(cli, ["config", "show"])
+        assert show_all.exit_code == 0, show_all.output
+        assert token not in show_all.output
+        assert "auth_token: ***9876" in show_all.output
+
+        show_key = runner.invoke(cli, ["config", "show", "auth_token"])
+        assert show_key.exit_code == 0, show_key.output
+        assert token not in show_key.output
+        assert show_key.output.strip() == "auth_token: ***9876"
+
+        new_token = "rotated-secret-value-4321"
+        set_res = runner.invoke(cli, ["config", "set", "auth_token", new_token])
+        assert set_res.exit_code == 0, set_res.output
+        assert new_token not in set_res.output
+        assert "Set auth_token = ***4321" in set_res.output
+        assert fresh_config.auth_token == new_token
+
+        short_token = "abcd"
+        set_short = runner.invoke(cli, ["config", "set", "auth_token", short_token])
+        assert set_short.exit_code == 0, set_short.output
+        assert short_token not in set_short.output
+        assert "Set auth_token = ***" in set_short.output
+        assert fresh_config.auth_token == short_token
+
+    @pytest.mark.parametrize("key", ["__dict__", "model_dump", "save_to_file"])
+    def test_config_show_rejects_non_field_attributes(
+        self, runner, monkeypatch, key: str
+    ) -> None:
+        token = "secret-bearer-token-9876"
+        fresh_config = CLIConfig(auth_token=token)
+        monkeypatch.setattr("src.cli.main.config", fresh_config)
+
+        result = runner.invoke(cli, ["config", "show", key])
+        assert result.exit_code == 0, result.output
+        assert token not in result.output
+        assert f"Unknown configuration key: {key}" in result.output
+
+    @pytest.mark.parametrize("key", ["save_to_file", "model_dump", "__dict__"])
+    def test_config_set_rejects_non_field_attributes(
+        self, runner, monkeypatch, key: str
+    ) -> None:
+        fresh_config = CLIConfig(auth_token="secret-bearer-token-9876")
+        monkeypatch.setattr("src.cli.main.config", fresh_config)
+
+        result = runner.invoke(cli, ["config", "set", key, "tampered"])
+        assert result.exit_code != 0
+        assert f"Unknown configuration key: {key}" in result.output
+        assert callable(fresh_config.save_to_file)
+        assert callable(fresh_config.model_dump)
 
 
 class TestProjectCommands:
@@ -357,6 +414,74 @@ class TestCLIConfig:
         content = config_file.read_text()
         assert "RESEARCH_API_URL=http://test-api.local" in content
         assert "RESEARCH_OUTPUT_FORMAT=yaml" in content
+
+    def test_config_save_sets_0600_mode_on_new_file(self, tmp_path):
+        """New config files containing bearer tokens must be owner-only (0600)."""
+        cfg = CLIConfig(
+            api_url="http://test-api.local",
+            auth_token="secret-bearer-token",
+        )
+        config_file = tmp_path / ".research-cli.env"
+
+        old_umask = os.umask(0o022)
+        try:
+            cfg.save_to_file(config_file)
+        finally:
+            os.umask(old_umask)
+
+        mode = stat.S_IMODE(config_file.stat().st_mode)
+        assert mode == 0o600
+        assert "RESEARCH_AUTH_TOKEN=secret-bearer-token\n" in config_file.read_text()
+
+    def test_config_save_tightens_preexisting_permissive_file_to_0600(self, tmp_path):
+        """Overwriting a pre-existing 0666 config file must replace it with mode 0600."""
+        cfg = CLIConfig(
+            api_url="http://test-api.local",
+            auth_token="secret-bearer-token",
+        )
+        config_file = tmp_path / ".research-cli.env"
+        config_file.write_text("RESEARCH_API_URL=http://old.local\n")
+        config_file.chmod(0o666)
+        assert stat.S_IMODE(config_file.stat().st_mode) == 0o666
+
+        old_umask = os.umask(0o022)
+        try:
+            cfg.save_to_file(config_file)
+        finally:
+            os.umask(old_umask)
+
+        mode = stat.S_IMODE(config_file.stat().st_mode)
+        assert mode == 0o600
+        assert "RESEARCH_AUTH_TOKEN=secret-bearer-token\n" in config_file.read_text()
+
+    def test_config_save_rejects_symlink_destination(self, tmp_path):
+        """Saving to a symlink must fail clearly without writing or replacing the link."""
+        cfg = CLIConfig(
+            api_url="http://test-api.local",
+            auth_token="secret-bearer-token",
+        )
+        real_target = tmp_path / "real.env"
+        real_target.write_text("RESEARCH_API_URL=http://original.local\n")
+        symlink_path = tmp_path / ".research-cli.env"
+        symlink_path.symlink_to(real_target)
+
+        with pytest.raises(ValueError, match="symlink"):
+            cfg.save_to_file(symlink_path)
+
+        assert symlink_path.is_symlink()
+        assert real_target.read_text() == "RESEARCH_API_URL=http://original.local\n"
+        assert list(tmp_path.glob("*.tmp")) == []
+
+        dangling_target = tmp_path / "missing.env"
+        dangling_link = tmp_path / "dangling.env"
+        dangling_link.symlink_to(dangling_target)
+
+        with pytest.raises(ValueError, match="symlink"):
+            cfg.save_to_file(dangling_link)
+
+        assert dangling_link.is_symlink()
+        assert not dangling_target.exists()
+        assert list(tmp_path.glob("*.tmp")) == []
 
 
 class TestAPIClient:

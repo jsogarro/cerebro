@@ -332,6 +332,11 @@ function adaptCollection<T>(
       presentation: presentation.malformed([`${label} collection is not an array.`]),
     };
   }
+  const hasMore = isRecord(value) && value.has_more === true;
+  const nextCursor =
+    hasMore && typeof value.next_cursor === 'string' && value.next_cursor.length > 0
+      ? value.next_cursor
+      : null;
   const items: T[] = [];
   const issues: string[] = [];
   payload.forEach((item, index) => {
@@ -343,6 +348,19 @@ function adaptCollection<T>(
     return { items, presentation: presentation.empty(`No ${label.toLowerCase()} are available.`) };
   }
   if (items.length === 0) return { items, presentation: presentation.malformed(issues) };
+  if (hasMore) {
+    return {
+      items,
+      hasMore: true,
+      nextCursor,
+      presentation: {
+        state: 'partial',
+        message: `Showing first ${items.length.toLocaleString('en-US')} ${label.toLowerCase()} records; more exist on the server.`,
+        retryable: false,
+        issues,
+      },
+    };
+  }
   return { items, presentation: presentation.ready(issues) };
 }
 
@@ -3120,6 +3138,7 @@ function buildUpdatedEvidenceContract(
   const base: EvidenceCollectionContract = {
     items: parts.items,
     presentation: contract.presentation,
+    ...(contract.hasMore ? { hasMore: true, nextCursor: contract.nextCursor ?? null } : {}),
   };
   return {
     ...base,

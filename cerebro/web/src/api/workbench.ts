@@ -258,6 +258,8 @@ export interface ResourceContract<T> {
 export interface CollectionContract<T> {
   items: readonly T[];
   presentation: PresentationContract;
+  hasMore?: boolean;
+  nextCursor?: string | null;
 }
 
 export const presentation = {

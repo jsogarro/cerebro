@@ -61,7 +61,7 @@ __all__ = [
     "extractor_pin",
 ]
 
-PINNED_PYPDF_VERSION: Final = "7.1.1"
+PINNED_PYPDF_VERSION: Final = "7.4.1"
 EXTRACTOR_ID: Final = "pypdf"
 NORMALIZER_VERSION: Final = "1"
 _COMPONENT_ID: Final = "text_extractor"
@@ -226,6 +226,8 @@ def build_extracted_text_artifact(
     content_kind: str = "full_text",
     source_uri: str | None = None,
     locator: str | None = None,
+    extractor_id: str = EXTRACTOR_ID,
+    extractor_version: str = PINNED_PYPDF_VERSION,
 ) -> Artifact:
     """Store the text immutably and describe it as an ``extracted_text`` artifact."""
 
@@ -239,8 +241,8 @@ def build_extracted_text_artifact(
     metadata: dict[str, JsonValue] = {
         "content_kind": content_kind,
         "locator": resolved_locator,
-        "extractor_id": EXTRACTOR_ID,
-        "extractor_version": PINNED_PYPDF_VERSION,
+        "extractor_id": extractor_id,
+        "extractor_version": extractor_version,
         "source_content_sha256": extraction.source_sha256,
         "unidata_version": unicodedata.unidata_version,
         "normalizer_version": NORMALIZER_VERSION,
