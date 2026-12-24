@@ -2255,10 +2255,262 @@ def test_deployment_guide_uses_presence_only_secret_check_without_base64_dump() 
     assert "refreshTime" in guide
 
 
-def test_deployment_guide_externalsecret_command_and_walkthroughs_match_eso_v1beta1_gate() -> (
-    None
-):
-    """Operator command and staging/production walkthroughs must check status.syncedResourceVersion, refreshTime, and target Secret sync proof rather than observedGeneration."""
+def _write_operator_es_stub_kubectl(
+    tmp_path: Path,
+    state: dict[str, Any],
+) -> tuple[Path, Path]:
+    """Create a minimal stateful kubectl stub supporting get/patch and delayed reconciliation."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    state_file = tmp_path / "state.json"
+    log_file = tmp_path / "calls.jsonl"
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    log_file.write_text("", encoding="utf-8")
+
+    stub_script = textwrap.dedent(
+        f"""\
+        #!{sys.executable}
+        import json
+        import sys
+        from pathlib import Path
+
+        STATE_FILE = Path({str(state_file)!r})
+        LOG_FILE = Path({str(log_file)!r})
+
+
+        def deep_merge(dst, src):
+            for k, v in src.items():
+                if isinstance(v, dict) and isinstance(dst.get(k), dict):
+                    deep_merge(dst[k], v)
+                else:
+                    dst[k] = v
+
+
+        def parse_args(argv):
+            ns = None
+            output = None
+            patch_data = None
+            ignore_not_found = False
+            pos = []
+            i = 0
+            while i < len(argv):
+                a = argv[i]
+                if a in ("-n", "--namespace"):
+                    ns = argv[i + 1]
+                    i += 2
+                elif a in ("-o", "--output"):
+                    output = argv[i + 1]
+                    i += 2
+                elif a.startswith("-o="):
+                    output = a.split("=", 1)[1]
+                    i += 1
+                elif a in ("-p", "--patch"):
+                    patch_data = argv[i + 1]
+                    i += 2
+                elif a.startswith("-p="):
+                    patch_data = a.split("=", 1)[1]
+                    i += 1
+                elif a == "--ignore-not-found":
+                    ignore_not_found = True
+                    i += 1
+                elif a.startswith("--type="):
+                    i += 1
+                elif a == "--type":
+                    i += 2
+                else:
+                    pos.append(a)
+                    i += 1
+            return pos, ns, output, patch_data, ignore_not_found
+
+
+        def reconcile_if_ready(st, name):
+            if name not in st.get("patched", {{}}):
+                return
+            if name in st.get("reconciled", []):
+                return
+            polls = st.setdefault("post_patch_polls", {{}})
+            polls[name] = polls.get(name, 0) + 1
+            delay = st.get("delay_polls", {{}}).get(name, 0)
+            if polls[name] <= delay:
+                return
+
+            mode = st.get("reconcile_mode", {{}}).get(name, "advance")
+            es = st["es"][name]
+            sec = st["secrets"].get(name)
+            gen = es["metadata"]["generation"]
+            token = st["patched"][name]
+            refreshed = st.get("refreshed_time", "2026-12-24T01:35:00Z")
+
+            def bump_secret(update_token=True, bump_rv=True):
+                if sec is None:
+                    return
+                if update_token:
+                    sec["metadata"].setdefault("annotations", {{}})[
+                        "cerebro.research-platform.io/sync-token"
+                    ] = token
+                if bump_rv:
+                    rv = str(sec["metadata"].get("resourceVersion", "100"))
+                    sec["metadata"]["resourceVersion"] = (
+                        str(int(rv) + 1) if rv.isdigit() else f"{{rv}}-new"
+                    )
+
+            if mode == "advance":
+                es["status"]["syncedResourceVersion"] = f"{{gen}}-synced-{{token[-8:]}}"
+                es["status"]["refreshTime"] = refreshed
+                es["status"]["conditions"] = [
+                    {{"type": "Ready", "status": "True", "reason": "SecretSynced"}}
+                ]
+                bump_secret(update_token=True, bump_rv=True)
+            elif mode == "ready_false":
+                es["status"]["syncedResourceVersion"] = f"{{gen}}-synced-{{token[-8:]}}"
+                es["status"]["refreshTime"] = refreshed
+                es["status"]["conditions"] = [
+                    {{"type": "Ready", "status": "False", "reason": "SecretSyncedError"}}
+                ]
+                bump_secret(update_token=True, bump_rv=True)
+            elif mode == "unchanged_srv":
+                es["status"]["refreshTime"] = refreshed
+                es["status"]["conditions"] = [
+                    {{"type": "Ready", "status": "True", "reason": "SecretSynced"}}
+                ]
+                bump_secret(update_token=True, bump_rv=True)
+            elif mode == "stale_srv_gen":
+                es["status"]["syncedResourceVersion"] = f"{{max(1, gen - 1)}}-stalehash"
+                es["status"]["refreshTime"] = refreshed
+                es["status"]["conditions"] = [
+                    {{"type": "Ready", "status": "True", "reason": "SecretSynced"}}
+                ]
+                bump_secret(update_token=True, bump_rv=True)
+            elif mode == "stale_refresh_time":
+                es["status"]["syncedResourceVersion"] = f"{{gen}}-synced-{{token[-8:]}}"
+                es["status"]["conditions"] = [
+                    {{"type": "Ready", "status": "True", "reason": "SecretSynced"}}
+                ]
+                bump_secret(update_token=True, bump_rv=True)
+            elif mode == "unchanged_secret_rv":
+                es["status"]["syncedResourceVersion"] = f"{{gen}}-synced-{{token[-8:]}}"
+                es["status"]["refreshTime"] = refreshed
+                es["status"]["conditions"] = [
+                    {{"type": "Ready", "status": "True", "reason": "SecretSynced"}}
+                ]
+                bump_secret(update_token=True, bump_rv=False)
+            elif mode == "stale_secret_token":
+                es["status"]["syncedResourceVersion"] = f"{{gen}}-synced-{{token[-8:]}}"
+                es["status"]["refreshTime"] = refreshed
+                es["status"]["conditions"] = [
+                    {{"type": "Ready", "status": "True", "reason": "SecretSynced"}}
+                ]
+                bump_secret(update_token=False, bump_rv=True)
+
+            st.setdefault("reconciled", []).append(name)
+
+
+        def main():
+            argv = sys.argv[1:]
+            st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            cmd = argv[0] if argv else ""
+            pos, ns, output, patch_data, ignore_not_found = parse_args(argv[1:])
+            with LOG_FILE.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({{"cmd": cmd, "pos": pos, "ns": ns}}) + "\\n")
+
+            if cmd == "patch":
+                raw = pos[0]
+                kind, name = raw.split("/", 1) if "/" in raw else (raw, pos[1])
+                if kind.lower() not in ("externalsecret", "externalsecrets"):
+                    sys.stderr.write(f"unsupported patch kind: {{kind}}\\n")
+                    sys.exit(1)
+                if name in st.get("fail_patch", []):
+                    sys.stderr.write(
+                        f'Error from server (Forbidden): externalsecrets.external-secrets.io "{{name}}" is forbidden\\n'
+                    )
+                    sys.exit(1)
+                es = st["es"][name]
+                patch_obj = json.loads(patch_data or "{{}}")
+                prev_spec = json.dumps(es.get("spec"), sort_keys=True)
+                deep_merge(es, patch_obj)
+                if json.dumps(es.get("spec"), sort_keys=True) != prev_spec:
+                    es["metadata"]["generation"] = es["metadata"].get("generation", 1) + 1
+                token = (
+                    (es.get("metadata") or {{}}).get("annotations") or {{}}
+                ).get("force-sync", "")
+                st.setdefault("patched", {{}})[name] = token
+                if st.get("delay_polls", {{}}).get(name, 0) == 0:
+                    reconcile_if_ready(st, name)
+                STATE_FILE.write_text(json.dumps(st), encoding="utf-8")
+                if output == "json":
+                    sys.stdout.write(json.dumps(es))
+                else:
+                    sys.stdout.write(f"externalsecret.external-secrets.io/{{name}} patched\\n")
+                sys.exit(0)
+
+            if cmd == "get":
+                if not pos:
+                    sys.exit(1)
+                if len(pos) >= 2 and "/" in pos[0] and "/" in pos[1]:
+                    for item in pos:
+                        _, name = item.split("/", 1)
+                        reconcile_if_ready(st, name)
+                    STATE_FILE.write_text(json.dumps(st), encoding="utf-8")
+                    if output == "json":
+                        items = [st["es"][p.split("/", 1)[1]] for p in pos]
+                        sys.stdout.write(json.dumps({{"items": items}}))
+                    else:
+                        for item in pos:
+                            _, name = item.split("/", 1)
+                            es = st["es"][name]
+                            cond = (es.get("status") or {{}}).get("conditions", [{{}}])[0]
+                            sys.stdout.write(
+                                f"{{name}} gen={{es['metadata'].get('generation')}} "
+                                f"syncedRV={{(es.get('status') or {{}}).get('syncedResourceVersion', '')}} "
+                                f"refresh={{(es.get('status') or {{}}).get('refreshTime', '')}} "
+                                f"ready={{cond.get('status', '')}}/{{cond.get('reason', '')}}\\n"
+                            )
+                    sys.exit(0)
+
+                raw = pos[0]
+                kind, name = raw.split("/", 1) if "/" in raw else (raw, pos[1] if len(pos) > 1 else None)
+                kind_l = kind.lower()
+                if kind_l in ("externalsecret", "externalsecrets"):
+                    if name not in st["es"]:
+                        if ignore_not_found:
+                            sys.exit(0)
+                        sys.stderr.write(f'Error from server (NotFound): externalsecret "{{name}}" not found\\n')
+                        sys.exit(1)
+                    reconcile_if_ready(st, name)
+                    STATE_FILE.write_text(json.dumps(st), encoding="utf-8")
+                    sys.stdout.write(json.dumps(st["es"][name]))
+                    sys.exit(0)
+                if kind_l in ("secret", "secrets"):
+                    if name not in st["secrets"] or st["secrets"][name] is None:
+                        if ignore_not_found:
+                            sys.exit(0)
+                        sys.stderr.write(f'Error from server (NotFound): secret "{{name}}" not found\\n')
+                        sys.exit(1)
+                    sys.stdout.write(json.dumps(st["secrets"][name]))
+                    sys.exit(0)
+
+            sys.stderr.write(f"unsupported kubectl invocation: {{argv}}\\n")
+            sys.exit(1)
+
+
+        if __name__ == "__main__":
+            main()
+        """
+    )
+
+    kubectl_path = bin_dir / "kubectl"
+    kubectl_path.write_text(stub_script, encoding="utf-8")
+    kubectl_path.chmod(
+        kubectl_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+    )
+    return bin_dir, log_file
+
+
+def test_deployment_guide_externalsecret_command_and_walkthroughs_match_eso_v1beta1_gate(
+    tmp_path: Path,
+) -> None:
+    """Operator command and staging/production walkthroughs must enforce ESO v1beta1 + target Secret freshness for both app and migration ExternalSecrets."""
     guide = GUIDE_PATH.read_text(encoding="utf-8")
     assert "observedGeneration" not in guide, (
         "ESO v1beta1 does not expose observedGeneration; guide must reference status.syncedResourceVersion instead"
@@ -2273,81 +2525,282 @@ def test_deployment_guide_externalsecret_command_and_walkthroughs_match_eso_v1be
         f"Expected 1 ExternalSecret operator bash block, found {len(es_blocks)}"
     )
     op_cmd = es_blocks[0]
-    assert ".status.syncedResourceVersion" in op_cmd
-    assert ".status.refreshTime" in op_cmd
-    assert "cerebro.research-platform.io/sync-token" in op_cmd
-    assert "resourceVersion" in op_cmd
-
-    py_match = re.search(r"python3 -c '\n(.*?)\n'", op_cmd, re.DOTALL)
-    assert py_match, (
-        "Expected executable python3 target-Secret verification snippet in operator bash block"
-    )
-    py_snippet = py_match.group(1)
+    for token_str in (
+        "syncedResourceVersion",
+        "refreshTime",
+        "cerebro.research-platform.io/sync-token",
+        "resourceVersion",
+        "research-platform-migration-secrets",
+        "MIGRATION_DATABASE_URL",
+    ):
+        assert token_str in op_cmd, (
+            f"Operator bash block missing required check/reference {token_str!r}"
+        )
 
     canary_hmac = "CANARY_GUIDE_HMAC_VALUE_1234567890"
     canary_prev = '["CANARY_GUIDE_PREV_VALUE_1234567890"]'
-    token = "2026-12-24T01:30:00Z"
+    canary_mig_url = (
+        "postgresql+asyncpg://cerebro_migrator:CANARY_MIG_PW_9876@db:5432/cerebro"
+    )
+    canary_db_url = (
+        "postgresql+asyncpg://cerebro_app:CANARY_APP_PW_5432@db:5432/cerebro"
+    )
+    canary_secret_key = "CANARY_SECRET_KEY_VALUE_32_CHARS_MINIMUM"
+    canary_redis_url = "redis://:CANARY_REDIS_PW_1111@redis:6379/0"
 
-    def _run_secret_check(
-        secret_obj: dict[str, Any],
-    ) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [sys.executable, "-c", py_snippet],
-            input=json.dumps(secret_obj),
-            env={**os.environ, "SYNC_TOKEN": token},
+    def _base_state(
+        *,
+        fail_patch: list[str] | None = None,
+        reconcile_mode: dict[str, str] | None = None,
+        delay_polls: dict[str, int] | None = None,
+        app_omit_keys: set[str] | None = None,
+        mig_omit_keys: set[str] | None = None,
+        mig_ready_status: str = "True",
+        mig_ready_reason: str = "SecretSynced",
+    ) -> dict[str, Any]:
+        app_data = {
+            "DATABASE_URL": canary_db_url,
+            "REDIS_URL": canary_redis_url,
+            "SECRET_KEY": canary_secret_key,
+            "TOOL_BOUNDARY_REPLAY_HMAC_KEY": canary_hmac,
+            "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS": canary_prev,
+        }
+        for key in app_omit_keys or set():
+            app_data.pop(key, None)
+        mig_data = {"MIGRATION_DATABASE_URL": canary_mig_url}
+        for key in mig_omit_keys or set():
+            mig_data.pop(key, None)
+        return {
+            "fail_patch": list(fail_patch or []),
+            "reconcile_mode": dict(
+                reconcile_mode
+                or {
+                    "research-platform-secrets": "advance",
+                    "research-platform-migration-secrets": "advance",
+                }
+            ),
+            "delay_polls": dict(delay_polls or {}),
+            "refreshed_time": "2026-12-24T01:35:00Z",
+            "es": {
+                "research-platform-secrets": _make_external_secret(
+                    "research-platform-secrets",
+                    "production",
+                    generation=4,
+                    synced_resource_version="4-priorapp",
+                    refresh_time="2026-12-24T01:29:00Z",
+                    sync_marker="stale-token",
+                ),
+                "research-platform-migration-secrets": _make_external_secret(
+                    "research-platform-migration-secrets",
+                    "production",
+                    generation=4,
+                    synced_resource_version="4-priormig",
+                    refresh_time="2026-12-24T01:29:00Z",
+                    ready_status=mig_ready_status,
+                    ready_reason=mig_ready_reason,
+                    sync_marker="stale-token",
+                ),
+            },
+            "secrets": {
+                "research-platform-secrets": _make_secret(
+                    "production",
+                    "research-platform-secrets",
+                    app_data,
+                    resource_version="4241",
+                    annotations={
+                        "cerebro.research-platform.io/sync-token": "stale-token"
+                    },
+                ),
+                "research-platform-migration-secrets": _make_secret(
+                    "production",
+                    "research-platform-migration-secrets",
+                    mig_data,
+                    resource_version="5251",
+                    annotations={
+                        "cerebro.research-platform.io/sync-token": "stale-token"
+                    },
+                ),
+            },
+        }
+
+    def _run_op_cmd(
+        case_name: str,
+        state: dict[str, Any],
+        *,
+        timeout_s: str = "0.4",
+    ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]]]:
+        case_dir = tmp_path / case_name
+        bin_dir, log_file = _write_operator_es_stub_kubectl(case_dir, state)
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{Path(sys.executable).parent}:{os.environ.get('PATH', '')}",
+            "SYNC_TIMEOUT_SECONDS": timeout_s,
+            "SYNC_POLL_INTERVAL": "0.05",
+        }
+        proc = subprocess.run(
+            ["bash", "-c", op_cmd.replace("<namespace>", "production")],
+            env=env,
             capture_output=True,
             text=True,
             check=False,
         )
+        calls = [
+            json.loads(line)
+            for line in log_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        return proc, calls
 
-    synced_secret = _make_secret(
-        "production",
-        "research-platform-secrets",
-        {
-            "TOOL_BOUNDARY_REPLAY_HMAC_KEY": canary_hmac,
-            "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS": canary_prev,
-        },
-        resource_version="4242",
-        annotations={"cerebro.research-platform.io/sync-token": token},
+    # 1. Happy path: both app and migration ExternalSecrets reconcile cleanly without leaking secret values.
+    ok_proc, ok_calls = _run_op_cmd("happy", _base_state(), timeout_s="5")
+    assert ok_proc.returncode == 0, (
+        f"Expected happy path to succeed:\n{ok_proc.stdout}\n{ok_proc.stderr}"
     )
-    ok_proc = _run_secret_check(synced_secret)
-    assert ok_proc.returncode == 0, ok_proc.stderr
     combined_out = ok_proc.stdout + ok_proc.stderr
-    assert canary_hmac not in combined_out and _b64(canary_hmac) not in combined_out
-    assert canary_prev not in combined_out and _b64(canary_prev) not in combined_out
+    for secret_val in (
+        canary_hmac,
+        canary_prev,
+        canary_mig_url,
+        canary_db_url,
+        canary_secret_key,
+        canary_redis_url,
+    ):
+        assert secret_val not in combined_out
+        assert _b64(secret_val) not in combined_out
+    assert "Synced Secret research-platform-secrets" in ok_proc.stdout
+    assert "Synced Secret research-platform-migration-secrets" in ok_proc.stdout
+    patched_targets = [c["pos"][0] for c in ok_calls if c["cmd"] == "patch"]
+    assert "externalsecret/research-platform-secrets" in patched_targets
+    assert "externalsecret/research-platform-migration-secrets" in patched_targets
 
-    stale_token_secret = _make_secret(
-        "production",
-        "research-platform-secrets",
-        {
-            "TOOL_BOUNDARY_REPLAY_HMAC_KEY": canary_hmac,
-            "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS": canary_prev,
-        },
-        resource_version="4242",
-        annotations={"cerebro.research-platform.io/sync-token": "stale-token"},
+    # 2. Failed patch on migration ExternalSecret + Ready=False (Astra repro): must exit non-zero and never claim Synced Secret.
+    forbidden_proc, _ = _run_op_cmd(
+        "forbidden-migration-patch",
+        _base_state(
+            fail_patch=["research-platform-migration-secrets"],
+            mig_ready_status="False",
+            mig_ready_reason="SecretSyncedError",
+        ),
     )
-    assert _run_secret_check(stale_token_secret).returncode != 0
+    assert forbidden_proc.returncode != 0, (
+        f"Forbidden migration ExternalSecret patch must fail closed:\n{forbidden_proc.stdout}\n{forbidden_proc.stderr}"
+    )
+    assert "Synced Secret" not in forbidden_proc.stdout
 
-    missing_rv_secret = _make_secret(
-        "production",
-        "research-platform-secrets",
-        {
-            "TOOL_BOUNDARY_REPLAY_HMAC_KEY": canary_hmac,
-            "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS": canary_prev,
-        },
-        resource_version="",
-        annotations={"cerebro.research-platform.io/sync-token": token},
+    # 3. Migration ExternalSecret reports Ready=False after patch succeeds -> must fail closed on timeout.
+    ready_false_proc, _ = _run_op_cmd(
+        "migration-ready-false",
+        _base_state(
+            reconcile_mode={
+                "research-platform-secrets": "advance",
+                "research-platform-migration-secrets": "ready_false",
+            }
+        ),
     )
-    assert _run_secret_check(missing_rv_secret).returncode != 0
+    assert ready_false_proc.returncode != 0, (
+        f"Ready=False on migration ExternalSecret must fail closed:\n{ready_false_proc.stdout}\n{ready_false_proc.stderr}"
+    )
+    assert (
+        "Synced Secret research-platform-migration-secrets"
+        not in ready_false_proc.stdout
+    )
+    assert "Ready condition not synced" in ready_false_proc.stderr
 
-    missing_key_secret = _make_secret(
-        "production",
-        "research-platform-secrets",
-        {"TOOL_BOUNDARY_REPLAY_HMAC_KEY": canary_hmac},
-        resource_version="4242",
-        annotations={"cerebro.research-platform.io/sync-token": token},
+    # 4. Delayed reconciliation: first 2 polls stay stale, 3rd poll reconciles both -> must poll and succeed.
+    delayed_proc, delayed_calls = _run_op_cmd(
+        "delayed-reconciliation",
+        _base_state(
+            delay_polls={
+                "research-platform-secrets": 2,
+                "research-platform-migration-secrets": 2,
+            }
+        ),
+        timeout_s="5",
     )
-    assert _run_secret_check(missing_key_secret).returncode != 0
+    assert delayed_proc.returncode == 0, (
+        f"Delayed reconciliation must wait and succeed once both secrets reconcile:\n"
+        f"{delayed_proc.stdout}\n{delayed_proc.stderr}"
+    )
+    app_es_gets = [
+        c
+        for c in delayed_calls
+        if c["cmd"] == "get"
+        and "externalsecret/research-platform-secrets" in " ".join(c["pos"])
+    ]
+    mig_es_gets = [
+        c
+        for c in delayed_calls
+        if c["cmd"] == "get"
+        and "externalsecret/research-platform-migration-secrets" in " ".join(c["pos"])
+    ]
+    # 1 prior get + at least 3 polling gets (2 stale + 1 reconciled)
+    assert len(app_es_gets) >= 4, (
+        f"Expected polling retries for app ES, got {len(app_es_gets)}"
+    )
+    assert len(mig_es_gets) >= 4, (
+        f"Expected polling retries for migration ES, got {len(mig_es_gets)}"
+    )
+
+    # 5. Stale prior versions / missing keys must all fail closed.
+    for case_name, bad_state in (
+        (
+            "unchanged-srv",
+            _base_state(
+                reconcile_mode={
+                    "research-platform-secrets": "advance",
+                    "research-platform-migration-secrets": "unchanged_srv",
+                }
+            ),
+        ),
+        (
+            "stale-srv-gen",
+            _base_state(
+                reconcile_mode={
+                    "research-platform-secrets": "advance",
+                    "research-platform-migration-secrets": "stale_srv_gen",
+                }
+            ),
+        ),
+        (
+            "stale-refresh-time",
+            _base_state(
+                reconcile_mode={
+                    "research-platform-secrets": "advance",
+                    "research-platform-migration-secrets": "stale_refresh_time",
+                }
+            ),
+        ),
+        (
+            "unchanged-secret-rv",
+            _base_state(
+                reconcile_mode={
+                    "research-platform-secrets": "unchanged_secret_rv",
+                    "research-platform-migration-secrets": "advance",
+                }
+            ),
+        ),
+        (
+            "stale-secret-token",
+            _base_state(
+                reconcile_mode={
+                    "research-platform-secrets": "stale_secret_token",
+                    "research-platform-migration-secrets": "advance",
+                }
+            ),
+        ),
+        (
+            "missing-migration-key",
+            _base_state(mig_omit_keys={"MIGRATION_DATABASE_URL"}),
+        ),
+        (
+            "missing-app-hmac-key",
+            _base_state(app_omit_keys={"TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS"}),
+        ),
+    ):
+        bad_proc, _ = _run_op_cmd(case_name, bad_state)
+        assert bad_proc.returncode != 0, (
+            f"Case {case_name} must fail closed:\n{bad_proc.stdout}\n{bad_proc.stderr}"
+        )
 
     staging_line = next(
         (line for line in guide.splitlines() if line.startswith("3. `deploy-staging`")),

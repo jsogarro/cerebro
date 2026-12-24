@@ -105,31 +105,162 @@ If any remote path is missing, `ExternalSecret/research-platform-secrets` or `Ex
 Both `deploy-staging` and `deploy-production` in `.github/workflows/cd.yml` apply the `Namespace` object first, stamp a per-run `cerebro.research-platform.io/sync-token` annotation into each `ExternalSecret`'s `spec.target.template.metadata.annotations`, apply all four `ExternalSecret` manifests, record each applied `metadata.generation`, trigger an immediate forced refresh (`force-sync` annotation), wait for ESO v1beta1 `status.syncedResourceVersion` (`<generation>-<hash>` matching `metadata.generation` and changed from prior) plus `Ready=True` (`reason=SecretSynced`) and a strictly newer `status.refreshTime`, and verify target `Secret` sync proof (matching `cerebro.research-platform.io/sync-token` annotation, updated `metadata.resourceVersion`, and a **presence-only** key check — never printing secret values or base64 material) before running the migration Job or applying `deployment/research-api`:
 
 ```bash
-SYNC_TOKEN="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-for es in research-platform-secrets research-platform-migration-secrets; do
-  kubectl patch "externalsecret/${es}" -n <namespace> --type=merge \
-    -p "{\"metadata\":{\"annotations\":{\"force-sync\":\"${SYNC_TOKEN}\"}},\"spec\":{\"target\":{\"template\":{\"metadata\":{\"annotations\":{\"cerebro.research-platform.io/sync-token\":\"${SYNC_TOKEN}\"}}}}}}"
-done
-kubectl get externalsecret/research-platform-secrets externalsecret/research-platform-migration-secrets -n <namespace> \
-  -o jsonpath='{range .items[*]}{.metadata.name}{" gen="}{.metadata.generation}{" syncedRV="}{.status.syncedResourceVersion}{" refresh="}{.status.refreshTime}{" ready="}{.status.conditions[?(@.type=="Ready")].status}{"/"}{.status.conditions[?(@.type=="Ready")].reason}{"\n"}{end}'
-kubectl get secret research-platform-secrets -n <namespace> -o json | SYNC_TOKEN="$SYNC_TOKEN" python3 -c '
-import json, os, sys
-obj = json.load(sys.stdin)
-meta = obj.get("metadata") or {}
-rv = meta.get("resourceVersion") or ""
-sync_token = (meta.get("annotations") or {}).get("cerebro.research-platform.io/sync-token") or ""
-expected_token = os.environ["SYNC_TOKEN"]
-if not rv or sync_token != expected_token:
-    raise SystemExit(
-        f"Target Secret not synced for {expected_token!r}: resourceVersion={rv!r} sync-token={sync_token!r}"
-    )
-keys = set((obj.get("data") or {}).keys())
-required = {"TOOL_BOUNDARY_REPLAY_HMAC_KEY", "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS"}
-missing = sorted(required - keys)
+(
+  set -euo pipefail
+  NS="<namespace>"
+  SYNC_TOKEN="${SYNC_TOKEN:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+  TIMEOUT_SECONDS="${SYNC_TIMEOUT_SECONDS:-120}"
+  POLL_INTERVAL="${SYNC_POLL_INTERVAL:-2}"
+
+  secret_rv() {
+    local raw
+    raw="$(kubectl get secret "$1" -n "$NS" -o json --ignore-not-found)"
+    printf '%s' "$raw" | python3 -c 'import json, sys; raw = sys.stdin.read().strip(); print((json.loads(raw).get("metadata") or {}).get("resourceVersion", "") if raw else "")'
+  }
+
+  PRIOR_APP_ES="$(kubectl get externalsecret/research-platform-secrets -n "$NS" -o json)"
+  PRIOR_MIG_ES="$(kubectl get externalsecret/research-platform-migration-secrets -n "$NS" -o json)"
+  PRIOR_APP_SEC_RV="$(secret_rv research-platform-secrets)"
+  PRIOR_MIG_SEC_RV="$(secret_rv research-platform-migration-secrets)"
+
+  PATCH_JSON="$(SYNC_TOKEN="$SYNC_TOKEN" python3 -c '
+import json, os
+token = os.environ["SYNC_TOKEN"]
+print(json.dumps({
+    "metadata": {"annotations": {"force-sync": token}},
+    "spec": {"target": {"template": {"metadata": {"annotations": {"cerebro.research-platform.io/sync-token": token}}}}},
+}))
+')"
+  APPLIED_APP_ES="$(kubectl patch externalsecret/research-platform-secrets -n "$NS" --type=merge -p "$PATCH_JSON" -o json)"
+  APPLIED_MIG_ES="$(kubectl patch externalsecret/research-platform-migration-secrets -n "$NS" --type=merge -p "$PATCH_JSON" -o json)"
+
+  DEADLINE="$(python3 -c 'import sys, time; print(time.monotonic() + float(sys.argv[1]))' "$TIMEOUT_SECONDS")"
+  verify_one() {
+    local es="$1" prior_es="$2" prior_sec_rv="$3" applied_es="$4" required_keys="$5"
+    local cur_es cur_sec out rc
+    while :; do
+      cur_es="$(kubectl get "externalsecret/${es}" -n "$NS" -o json)"
+      cur_sec="$(kubectl get secret "$es" -n "$NS" -o json --ignore-not-found)"
+      rc=0
+      if out="$(
+        printf '%s' "$cur_sec" | \
+        ES_NAME="$es" SYNC_TOKEN="$SYNC_TOKEN" REQUIRED_KEYS="$required_keys" \
+        PRIOR_ES="$prior_es" PRIOR_SEC_RV="$prior_sec_rv" APPLIED_ES="$applied_es" \
+        CUR_ES="$cur_es" DEADLINE="$DEADLINE" \
+        python3 -c '
+import datetime, json, os, sys, time
+
+def parse_ts(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else None
+
+def is_pos_int(val):
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 1
+
+def parse_synced_rv(srv):
+    if isinstance(srv, str) and "-" in srv:
+        p0, p1 = srv.split("-", 1)
+        if p0.isdigit() and p1.strip():
+            return int(p0), p1.strip()
+    return None, ""
+
+es = os.environ["ES_NAME"]
+token = os.environ["SYNC_TOKEN"]
+required = sorted(k for k in os.environ["REQUIRED_KEYS"].split(",") if k)
+prior_es = json.loads(os.environ["PRIOR_ES"])
+prior_sec_rv = os.environ["PRIOR_SEC_RV"].strip()
+applied_es = json.loads(os.environ["APPLIED_ES"])
+cur_es = json.loads(os.environ["CUR_ES"])
+deadline = float(os.environ["DEADLINE"])
+cur_sec_raw = sys.stdin.read().strip()
+
+def pending_or_timeout(reason):
+    if time.monotonic() >= deadline:
+        print(f"ERROR: ExternalSecret/{es} failed fresh sync verification: {reason}")
+        sys.exit(1)
+    sys.exit(2)
+
+applied_gen = (applied_es.get("metadata") or {}).get("generation")
+if not is_pos_int(applied_gen):
+    print(f"ERROR: ExternalSecret/{es} missing valid post-patch metadata.generation ({applied_gen!r})")
+    sys.exit(1)
+
+prior_status = prior_es.get("status") or {}
+prior_srv = str(prior_status.get("syncedResourceVersion") or "")
+prior_dt = parse_ts(prior_status.get("refreshTime", ""))
+
+meta = cur_es.get("metadata") or {}
+spec = cur_es.get("spec") or {}
+status = cur_es.get("status") or {}
+ann_token = (meta.get("annotations") or {}).get("force-sync")
+tpl_token = (
+    ((spec.get("target") or {}).get("template") or {})
+    .get("metadata", {})
+    .get("annotations", {})
+    .get("cerebro.research-platform.io/sync-token")
+)
+gen = meta.get("generation")
+srv = status.get("syncedResourceVersion")
+srv_gen, srv_hash = parse_synced_rv(srv)
+ready = next((c for c in (status.get("conditions") or []) if c.get("type") == "Ready"), None)
+refresh_raw = status.get("refreshTime", "")
+refresh_dt = parse_ts(refresh_raw)
+
+checks = [
+    (ann_token != token, f"force-sync annotation not observed ({ann_token!r} != {token!r})"),
+    (tpl_token != token, f"spec.target.template sync-token not observed ({tpl_token!r} != {token!r})"),
+    (not is_pos_int(gen) or gen < applied_gen, f"invalid or regressed metadata.generation ({gen!r} < {applied_gen})"),
+    (ready is None or ready.get("status") != "True" or ready.get("reason") != "SecretSynced", f"Ready condition not synced: {ready!r}"),
+    (srv_gen is None or not srv_hash, f"missing or invalid status.syncedResourceVersion ({srv!r})"),
+    (srv_gen != gen, f"stale status.syncedResourceVersion ({srv!r}) != generation {gen}"),
+    (bool(prior_srv) and srv == prior_srv, f"unchanged status.syncedResourceVersion ({srv!r})"),
+    (refresh_dt is None, f"missing or invalid status.refreshTime ({refresh_raw!r})"),
+    (prior_dt is not None and refresh_dt is not None and refresh_dt <= prior_dt, f"stale status.refreshTime ({refresh_raw!r})"),
+]
+for failed, reason in checks:
+    if failed:
+        pending_or_timeout(reason)
+
+if not cur_sec_raw:
+    pending_or_timeout(f"target Secret/{es} not materialized yet")
+
+sec_obj = json.loads(cur_sec_raw)
+sec_meta = sec_obj.get("metadata") or {}
+sec_rv = str(sec_meta.get("resourceVersion") or "")
+sec_tok = (sec_meta.get("annotations") or {}).get("cerebro.research-platform.io/sync-token") or ""
+if sec_tok != token:
+    pending_or_timeout(f"target Secret/{es} stale sync-token ({sec_tok!r} != {token!r})")
+if not sec_rv or (prior_sec_rv and sec_rv == prior_sec_rv):
+    pending_or_timeout(f"target Secret/{es} missing or unchanged resourceVersion ({sec_rv!r})")
+missing = sorted(set(required) - set((sec_obj.get("data") or {}).keys()))
 if missing:
-    raise SystemExit(f"Missing keys: {missing}")
-print(f"Synced Secret resourceVersion={rv} sync-token={sync_token} keys={sorted(required)}")
+    pending_or_timeout(f"target Secret/{es} missing keys: {missing}")
+print(f"Synced Secret {es} generation={gen} syncedResourceVersion={srv} refreshTime={refresh_raw} resourceVersion={sec_rv} sync-token={sec_tok} keys={required}")
 '
+      )"; then
+        printf '%s\n' "$out"
+        return 0
+      else
+        rc=$?
+      fi
+      if [ "$rc" -ne 2 ]; then
+        [ -n "$out" ] && printf '%s\n' "$out" >&2
+        return 1
+      fi
+      sleep "$POLL_INTERVAL"
+    done
+  }
+
+  verify_one "research-platform-secrets" "$PRIOR_APP_ES" "$PRIOR_APP_SEC_RV" "$APPLIED_APP_ES" \
+    "DATABASE_URL,REDIS_URL,SECRET_KEY,TOOL_BOUNDARY_REPLAY_HMAC_KEY,TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS"
+  verify_one "research-platform-migration-secrets" "$PRIOR_MIG_ES" "$PRIOR_MIG_SEC_RV" "$APPLIED_MIG_ES" \
+    "MIGRATION_DATABASE_URL"
+)
 ```
 
 ## Continuous deployment
