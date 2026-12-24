@@ -8,16 +8,17 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from typing import TYPE_CHECKING
 
 import click
 
 from src.cli.formatters import print_error, print_success
-from src.repositories.work_repository import (
-    BackfillWorksSummary,
-    UnlinkSnapshotResult,
-    WorkRepository,
-    backfill_works,
-)
+
+if TYPE_CHECKING:
+    from src.repositories.work_repository import (
+        BackfillWorksSummary,
+        UnlinkSnapshotResult,
+    )
 
 
 @click.group(name="library")
@@ -32,6 +33,7 @@ async def _run_backfill(organization_id: str) -> BackfillWorksSummary:
         init_db,
         tenant_session,
     )
+    from src.repositories.work_repository import backfill_works
 
     await init_db()
     try:
@@ -52,6 +54,7 @@ async def _run_unlink(
         init_db,
         tenant_session,
     )
+    from src.repositories.work_repository import WorkRepository
 
     await init_db()
     try:

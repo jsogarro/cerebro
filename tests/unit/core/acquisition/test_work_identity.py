@@ -6,6 +6,9 @@ import asyncio
 import hashlib
 import json
 import math
+import os
+import subprocess
+import sys
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -1143,3 +1146,22 @@ def test_cli_library_backfill_and_unlink_commands(
         cli, ["library", "unlink-snapshot", "not-a-sha", "--organization-id", ORG_STR]
     )
     assert bad_digest.exit_code != 0
+
+
+def test_cli_library_help_imports_without_server_secret_key() -> None:
+    """Importing the CLI with the library command group must not require SECRET_KEY."""
+    env = {key: value for key, value in os.environ.items() if key != "SECRET_KEY"}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from src.cli.main import cli; cli(['library', '--help'])",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "backfill-works" in result.stdout
+    assert "unlink-snapshot" in result.stdout
