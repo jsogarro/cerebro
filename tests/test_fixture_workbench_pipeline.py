@@ -246,13 +246,13 @@ async def test_fixture_workbench_full_pipeline_containment_restart_and_cancel(
         json={
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Summarize recent literature on sleep and memory.",
-            "dry_run": True,
+            "dry_run": False,
             "budget": {"max_cost_usd": "0"},
         },
     )
     assert launched.status_code == 201, launched.text
     run_id = launched.json()["run_id"]
-    assert launched.json()["dry_run"] is True
+    assert launched.json()["dry_run"] is False
 
     settled = await _wait_terminal(factory, run_id)
     assert settled.status == "succeeded", settled.status_reason
@@ -370,7 +370,7 @@ async def test_fixture_workbench_full_pipeline_containment_restart_and_cancel(
         json={
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": f"Summarize recent literature on held cancellation {FIXTURE_HOLD_SENTINEL}",
-            "dry_run": True,
+            "dry_run": False,
             "budget": {"max_cost_usd": "0"},
         },
     )

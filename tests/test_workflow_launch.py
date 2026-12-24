@@ -1277,7 +1277,7 @@ async def test_query_api_reference_free_launch_idempotency_and_ownership(
                 json={
                     "query": "Summarize recent literature on sleep and memory",
                     "user_id": "forged-victim-user",
-                    "dry_run": True,
+                    "dry_run": False,
                 },
             )
             assert first.status_code == 200, first.text
@@ -1286,7 +1286,7 @@ async def test_query_api_reference_free_launch_idempotency_and_ownership(
             assert body1["execution_id"]
             assert body1["workflow_id"] == DEFAULT_RESEARCH_WORKFLOW_ID
             assert body1["replayed"] is False
-            assert body1["dry_run"] is True
+            assert body1["dry_run"] is False
             assert bridge.admit_calls == 1
 
             await _wait_settled(exec_service, body1["execution_id"])
@@ -1305,7 +1305,7 @@ async def test_query_api_reference_free_launch_idempotency_and_ownership(
                 json={
                     "query": "Summarize recent literature on sleep and memory",
                     "user_id": "another-ignored-user",
-                    "dry_run": True,
+                    "dry_run": False,
                 },
             )
             assert replay.status_code == 200, replay.text
@@ -1321,7 +1321,7 @@ async def test_query_api_reference_free_launch_idempotency_and_ownership(
                 headers={"Idempotency-Key": "http-q-1"},
                 json={
                     "query": "Different research question altogether",
-                    "dry_run": True,
+                    "dry_run": False,
                 },
             )
             assert conflict.status_code == 409
@@ -1547,7 +1547,7 @@ async def test_research_draft_vs_create_and_start_and_existing_project_start(
                     **draft_payload,
                     "title": "Atomic Launch Project",
                     "auto_start": True,
-                    "dry_run": True,
+                    "dry_run": False,
                 },
             )
             assert started.status_code == 201, started.text
@@ -1566,7 +1566,7 @@ async def test_research_draft_vs_create_and_start_and_existing_project_start(
                     **draft_payload,
                     "title": "Atomic Launch Project",
                     "auto_start": True,
-                    "dry_run": True,
+                    "dry_run": False,
                 },
             )
             assert retry.status_code == 201
@@ -1605,7 +1605,7 @@ async def test_research_draft_vs_create_and_start_and_existing_project_start(
             ok_start = await client.post(
                 f"/api/v1/research/projects/{draft_id}/start",
                 headers={"Idempotency-Key": "start-ok-1"},
-                json={"dry_run": True},
+                json={"dry_run": False},
             )
             assert ok_start.status_code == 200, ok_start.text
             assert ok_start.json()["id"] == draft_id
@@ -1871,7 +1871,7 @@ async def test_h1_start_rejects_cross_project_and_cross_endpoint_key_and_preserv
             start_p1 = await client.post(
                 f"/api/v1/research/projects/{p1['id']}/start",
                 headers={"Idempotency-Key": "k-proj-1"},
-                json={"dry_run": True},
+                json={"dry_run": False},
             )
             assert start_p1.status_code == 200, start_p1.text
             p1_run_id = start_p1.json()["metadata"]["run_id"]
@@ -1884,7 +1884,7 @@ async def test_h1_start_rejects_cross_project_and_cross_endpoint_key_and_preserv
             hijack_p2 = await client.post(
                 f"/api/v1/research/projects/{p2['id']}/start",
                 headers={"Idempotency-Key": "k-proj-1"},
-                json={"dry_run": True},
+                json={"dry_run": False},
             )
             assert hijack_p2.status_code == 409, hijack_p2.text
             assert hijack_p2.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
@@ -1893,7 +1893,7 @@ async def test_h1_start_rejects_cross_project_and_cross_endpoint_key_and_preserv
             q_resp = await client.post(
                 "/api/v1/query/research",
                 headers={"Idempotency-Key": "k-query-1"},
-                json={"query": objective, "dry_run": True},
+                json={"query": objective, "dry_run": False},
             )
             assert q_resp.status_code == 200, q_resp.text
             await _wait_settled(exec_service, q_resp.json()["execution_id"])
@@ -1902,7 +1902,7 @@ async def test_h1_start_rejects_cross_project_and_cross_endpoint_key_and_preserv
             hijack_from_query = await client.post(
                 f"/api/v1/research/projects/{p2['id']}/start",
                 headers={"Idempotency-Key": "k-query-1"},
-                json={"dry_run": True},
+                json={"dry_run": False},
             )
             assert hijack_from_query.status_code == 409, hijack_from_query.text
             assert hijack_from_query.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
@@ -1925,7 +1925,7 @@ async def test_h1_start_rejects_cross_project_and_cross_endpoint_key_and_preserv
             replay_p1 = await client.post(
                 f"/api/v1/research/projects/{p1['id']}/start",
                 headers={"Idempotency-Key": "k-proj-1"},
-                json={"dry_run": True},
+                json={"dry_run": False},
             )
             assert replay_p1.status_code == 200, replay_p1.text
             assert replay_p1.json()["status"] == "completed"
@@ -1975,7 +1975,7 @@ async def test_h2_start_coalesces_concurrent_integrity_error_race(
             winner = await client.post(
                 f"/api/v1/research/projects/{p1['id']}/start",
                 headers={"Idempotency-Key": "k-race-1"},
-                json={"dry_run": True},
+                json={"dry_run": False, "budget": {"max_cost_usd": "0.50"}},
             )
             assert winner.status_code == 200, winner.text
             win_body = winner.json()
@@ -1997,7 +1997,7 @@ async def test_h2_start_coalesces_concurrent_integrity_error_race(
             coalesced = await client.post(
                 f"/api/v1/research/projects/{p1['id']}/start",
                 headers={"Idempotency-Key": "k-race-1"},
-                json={"dry_run": True},
+                json={"dry_run": False, "budget": {"max_cost_usd": "0.50"}},
             )
             assert coalesced.status_code == 200, coalesced.text
             assert coalesced.json()["id"] == p1["id"]
@@ -2011,11 +2011,11 @@ async def test_h2_start_coalesces_concurrent_integrity_error_race(
             )
             assert bridge.admit_calls == 1
 
-            # Conflicting payload (dry_run=False) hitting IntegrityError still fails closed with 409.
+            # Conflicting payload (different budget) hitting IntegrityError still fails closed with 409.
             mismatch = await client.post(
                 f"/api/v1/research/projects/{p1['id']}/start",
                 headers={"Idempotency-Key": "k-race-1"},
-                json={"dry_run": False},
+                json={"dry_run": False, "budget": {"max_cost_usd": "0.25"}},
             )
             assert mismatch.status_code == 409
             assert mismatch.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
@@ -2044,7 +2044,7 @@ async def test_h3_create_and_start_cross_action_key_collision_leaves_zero_orphan
             seeded = await client.post(
                 "/api/v1/query/research",
                 headers={"Idempotency-Key": "create-project:k-cross"},
-                json={"query": objective, "dry_run": True},
+                json={"query": objective, "dry_run": False},
             )
             assert seeded.status_code == 200, seeded.text
             await _wait_settled(exec_service, seeded.json()["execution_id"])
@@ -2058,7 +2058,7 @@ async def test_h3_create_and_start_cross_action_key_collision_leaves_zero_orphan
                     "title": "Orphan Candidate",
                     "query": {"text": objective, "domains": ["research"]},
                     "auto_start": True,
-                    "dry_run": True,
+                    "dry_run": False,
                 },
             )
             assert conflict.status_code == 409, conflict.text
@@ -2296,7 +2296,6 @@ async def test_m2_budget_and_topology_errors_never_leak_internal_details_in_422(
     "launch_only_extra",
     [
         {"mode": "debate"},
-        {"dry_run": True},
         {"parent_run_id": "run-123"},
         {"workflow_version": "1"},
         {"budget": {"max_total_tokens": 1000}},
@@ -2413,7 +2412,7 @@ async def test_l1_masr_preserves_http_exception_and_l2_query_convenience_bounds_
                 json={
                     "query": "Summarize recent literature on sleep and memory",
                     "domains": ["research"],
-                    "dry_run": True,
+                    "dry_run": False,
                 },
             )
             assert good_dom.status_code == 200, good_dom.text
@@ -2426,7 +2425,7 @@ async def test_l1_masr_preserves_http_exception_and_l2_query_convenience_bounds_
                 json={
                     "query": "Summarize recent literature on sleep and memory",
                     "domains": [],
-                    "dry_run": True,
+                    "dry_run": False,
                 },
             )
             assert dom_conflict.status_code == 409

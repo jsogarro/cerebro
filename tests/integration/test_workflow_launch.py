@@ -802,7 +802,7 @@ async def test_http_clean_db_reference_free_launch_and_idempotency_on_postgres(
                 json={
                     "query": "What is photosynthesis?",
                     "user_id": USER_B,
-                    "dry_run": True,
+                    "dry_run": False,
                 },
             )
             assert r1.status_code == 200, r1.text
@@ -817,7 +817,7 @@ async def test_http_clean_db_reference_free_launch_and_idempotency_on_postgres(
             r2 = await client.post(
                 "/api/v1/query/research",
                 headers={"Idempotency-Key": "pg-http-q-1"},
-                json={"query": "What is photosynthesis?", "dry_run": True},
+                json={"query": "What is photosynthesis?", "dry_run": False},
             )
             assert r2.status_code == 200
             assert r2.json()["run_id"] == run_id
@@ -828,7 +828,7 @@ async def test_http_clean_db_reference_free_launch_and_idempotency_on_postgres(
             r_conflict = await client.post(
                 "/api/v1/query/research",
                 headers={"Idempotency-Key": "pg-http-q-1"},
-                json={"query": "Different query", "dry_run": True},
+                json={"query": "Different query", "dry_run": False},
             )
             assert r_conflict.status_code == 409
             assert "photosynthesis" not in r_conflict.text.lower()
@@ -879,7 +879,7 @@ async def test_http_concurrent_create_and_start_leaves_zero_orphan_projects_on_p
         "title": "Concurrent Atomic Project",
         "query": {"text": "What is photosynthesis?", "domains": ["research"]},
         "auto_start": True,
-        "dry_run": True,
+        "dry_run": False,
     }
     try:
         async with (

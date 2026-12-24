@@ -594,7 +594,7 @@ async def test_create_and_start_persists_initial_scope_for_get_and_partial_refin
             execution_id="wf-exec-1",
             workflow_id="research.single-worker",
             workflow_version="1",
-            dry_run=True,
+            dry_run=False,
             parent_run_id=None,
             replayed=False,
             admitted=None,
@@ -614,7 +614,7 @@ async def test_create_and_start_persists_initial_scope_for_get_and_partial_refin
                 "query": {"text": "Privacy rules?", "domains": ["policy"]},
                 "scope": initial_scope,
                 "auto_start": True,
-                "dry_run": True,
+                "dry_run": False,
             },
         )
     finally:
