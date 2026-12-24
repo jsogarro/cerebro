@@ -53,7 +53,9 @@ from src.core.contracts.redaction import (
 __all__ = [
     "UnresolvableLocatorError",
     "locate",
+    "redact_byte_ranges",
     "resolve",
+    "resolve_byte_bounds",
     "resolve_redacted_excerpt",
 ]
 
@@ -205,6 +207,67 @@ def _mask_byte_slice(
     if cursor < b_end:
         out.append(snapshot_bytes[cursor:b_end].decode("utf-8", errors="replace"))
     return "".join(out)
+
+
+def resolve_byte_bounds(locator: str, snapshot_bytes: bytes) -> tuple[int, int]:
+    """Return the half-open ``[start, end)`` byte bounds of ``locator`` in ``snapshot_bytes``."""
+    span = parse_locator(locator).canonical
+    if span.scheme == "bytes":
+        _refuse_beyond(span, len(snapshot_bytes), "bytes")
+        return span.start, span.end
+    if span.scheme == "char":
+        text = _decode_utf8_for_char_span(span, snapshot_bytes)
+        _refuse_beyond(span, len(text), "characters")
+        b_start = len(text[: span.start].encode("utf-8"))
+        b_end = b_start + len(text[span.start : span.end].encode("utf-8"))
+        return b_start, b_end
+    return _resolve_line_bounds(span, snapshot_bytes)
+
+
+def redact_byte_ranges(
+    snapshot_bytes: bytes,
+    ranges: Sequence[tuple[int, int]],
+    *,
+    known_secret_values: frozenset[str] = frozenset(),
+) -> list[str]:
+    """Decode and redact multiple ``[b_start, b_end)`` ranges of ``snapshot_bytes``.
+
+    Full-snapshot sensitive spans are computed once so secrets spanning a range
+    boundary are masked without scanning the snapshot per range.
+    """
+    if not ranges:
+        return []
+    full_text = snapshot_bytes.decode("utf-8", errors="surrogateescape")
+    char_spans = sensitive_spans(full_text, known_secret_values=known_secret_values)
+    results: list[str] = []
+    total_len = len(snapshot_bytes)
+    for b_start, b_end in ranges:
+        byte_spans = (
+            _intersect_char_spans_as_byte_spans(full_text, char_spans, b_start, b_end)
+            if char_spans
+            else []
+        )
+        if b_start > 0 or b_end < total_len:
+            slice_text = snapshot_bytes[b_start:b_end].decode(
+                "utf-8", errors="surrogateescape"
+            )
+            slice_char_spans = sensitive_spans(
+                slice_text, known_secret_values=known_secret_values
+            )
+            if slice_char_spans:
+                slice_byte_spans = [
+                    (b_start + s, b_start + e)
+                    for s, e in _intersect_char_spans_as_byte_spans(
+                        slice_text, slice_char_spans, 0, b_end - b_start
+                    )
+                ]
+                byte_spans = merge_sensitive_spans([*byte_spans, *slice_byte_spans])
+        results.append(
+            _mask_byte_slice(snapshot_bytes, b_start, b_end, byte_spans)
+            if byte_spans
+            else snapshot_bytes[b_start:b_end].decode("utf-8", errors="replace")
+        )
+    return results
 
 
 def resolve_redacted_excerpt(

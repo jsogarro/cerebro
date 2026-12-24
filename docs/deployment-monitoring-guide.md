@@ -42,7 +42,7 @@ Build locally with `docker compose build` (development stage, `docker-compose.ym
 | Service | Image or build | Host port | Notes |
 |---|---|---|---|
 | `api` | `Dockerfile`, target `production` | 8000 | Memory limit 2G, `read_only: true`, `tmpfs` for `/tmp` and `/var/cache/nginx` |
-| `postgres` | `postgres:16-alpine` | 5432 | Volume `postgres_data_prod`, user `research`, database `research_db` |
+| `postgres` | `pgvector/pgvector:pg16` | 5432 | Volume `postgres_data_prod`, user `research`, database `research_db` |
 | `redis` | `redis:7-alpine` | 6379 | Started with `--requirepass ${REDIS_PASSWORD}`, volume `redis_data_prod` |
 | `web` | `cerebro/web/Dockerfile` | none | Built with `VITE_API_URL=/api/v1` |
 | `nginx` | `nginx:alpine` | 80, 443 | Mounts `docker/nginx/nginx.conf` |

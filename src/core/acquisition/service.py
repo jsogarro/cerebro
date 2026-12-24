@@ -74,6 +74,11 @@ from src.repositories.tenant_scope import normalize_organization_id
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 
 from .fetch_tool import SOURCE_FETCH_TOOL, SourceFetchOutput
+from .passages import (
+    DEFAULT_OVERLAP_CHARS,
+    DEFAULT_WINDOW_CHARS,
+    passage_windows,
+)
 from .pdf_text import (
     EXTRACTOR_ID,
     ExtractedText,
@@ -83,7 +88,9 @@ from .pdf_text import (
 from .resolution import (
     UnresolvableLocatorError,
     locate,
+    redact_byte_ranges,
     resolve,
+    resolve_byte_bounds,
     resolve_redacted_excerpt,
 )
 from .snapshots import (
@@ -101,6 +108,7 @@ __all__ = [
     "AcquisitionStatus",
     "ExcerptRequest",
     "PromptlessAcquisitionError",
+    "ReadPassage",
     "SourceAcquisitionService",
     "UndeclaredSourceTypeError",
     "fetched_source_evidence_id",
@@ -226,18 +234,152 @@ class AcquisitionOutcome:
             )
 
 
-def _finalize_excerpt(
-    data: bytes, evidence: Evidence, known_secret_values: frozenset[str]
-) -> str:
+@final
+@dataclass(frozen=True, slots=True)
+class ReadPassage:
+    """One passage window resolved from an evidence snapshot."""
+
+    locator: str
+    passage_sha256: str
+    text: str
+    page: int | None = None
+
+
+def _verify_snapshot_digest(data: bytes, evidence: Evidence) -> None:
     if snapshot_digest(data) != evidence.content_sha256:
         raise SnapshotIntegrityError(
             f"evidence {evidence.evidence_id!r} cites digest "
             f"{evidence.content_sha256} but its snapshot holds "
             f"{snapshot_digest(data)}"
         )
+
+
+def _finalize_excerpt(
+    data: bytes, evidence: Evidence, known_secret_values: frozenset[str]
+) -> str:
+    _verify_snapshot_digest(data, evidence)
     return resolve_redacted_excerpt(
         evidence.locator, data, known_secret_values=known_secret_values
     )
+
+
+def _pages_from_artifact_metadata(
+    metadata: object,
+) -> tuple[PageSpan, ...]:
+    if not isinstance(metadata, Mapping):
+        return ()
+    raw_pages = metadata.get("pages")
+    if not isinstance(raw_pages, Sequence) or isinstance(raw_pages, (str, bytes)):
+        return ()
+    parsed: list[PageSpan] = []
+    for entry in raw_pages:
+        if not isinstance(entry, Mapping):
+            return ()
+        try:
+            page = int(entry["page"])
+            start = int(entry["start"])
+            end = int(entry["end"])
+        except (KeyError, TypeError, ValueError):
+            return ()
+        if page < 1 or start < 0 or end < start:
+            return ()
+        parsed.append(PageSpan(page=page, start=start, end=end))
+    return tuple(parsed)
+
+
+def _slice_pages_for_span(
+    pages: Sequence[PageSpan],
+    base_char_offset: int,
+    slice_char_len: int,
+) -> tuple[PageSpan, ...]:
+    if not pages:
+        return ()
+    slice_end = base_char_offset + slice_char_len
+    clipped: list[PageSpan] = []
+    for span in pages:
+        start = max(span.start, base_char_offset)
+        end = min(span.end, slice_end)
+        if end > start:
+            clipped.append(
+                PageSpan(
+                    page=span.page,
+                    start=start - base_char_offset,
+                    end=end - base_char_offset,
+                )
+            )
+    return tuple(clipped)
+
+
+@dataclass(frozen=True, slots=True)
+class _PassageWindowOptions:
+    pages: Sequence[PageSpan]
+    max_chars: int
+    overlap_chars: int
+
+
+def _finalize_passages(
+    data: bytes,
+    evidence: Evidence,
+    known_secret_values: frozenset[str],
+    options: _PassageWindowOptions,
+) -> list[ReadPassage]:
+    _verify_snapshot_digest(data, evidence)
+    b_start, b_end = resolve_byte_bounds(evidence.locator, data)
+    located_bytes = data[b_start:b_end]
+    located_text = located_bytes.decode("utf-8", errors="surrogateescape")
+    if not located_text:
+        return []
+
+    effective_pages: Sequence[PageSpan] = ()
+    if options.pages:
+        base_char = (
+            len(data[:b_start].decode("utf-8", errors="surrogateescape"))
+            if b_start > 0
+            else 0
+        )
+        effective_pages = _slice_pages_for_span(
+            options.pages, base_char, len(located_text)
+        )
+
+    windows = passage_windows(
+        located_text,
+        pages=effective_pages,
+        max_chars=options.max_chars,
+        overlap_chars=options.overlap_chars,
+    )
+    if not windows:
+        return []
+
+    char_to_byte = [0] * (len(located_text) + 1)
+    byte_cursor = 0
+    for idx, ch in enumerate(located_text):
+        byte_cursor += len(ch.encode("utf-8", errors="surrogateescape"))
+        char_to_byte[idx + 1] = byte_cursor
+
+    byte_ranges: list[tuple[int, int]] = []
+    locators: list[str] = []
+    digests: list[str] = []
+    for window in windows:
+        abs_start = b_start + char_to_byte[window.start]
+        abs_end = b_start + char_to_byte[window.end]
+        byte_ranges.append((abs_start, abs_end))
+        locators.append(locate("bytes", abs_start, abs_end))
+        digests.append(snapshot_digest(data[abs_start:abs_end]))
+
+    redacted_texts = redact_byte_ranges(
+        data, byte_ranges, known_secret_values=known_secret_values
+    )
+    return [
+        ReadPassage(
+            locator=loc,
+            passage_sha256=digest,
+            text=redacted_text,
+            page=window.page,
+        )
+        for loc, digest, redacted_text, window in zip(
+            locators, digests, redacted_texts, windows, strict=True
+        )
+    ]
 
 
 @final
@@ -868,24 +1010,9 @@ class SourceAcquisitionService:
             description,
         )
 
-    async def read_excerpt(
+    async def _load_snapshot_for_evidence(
         self, evidence: Evidence, *, organization_id: str | None = None
-    ) -> str:
-        """Return one evidence span as redacted text.
-
-        This is the quarantine's exit. The snapshot is held and located
-        verbatim; redaction is applied to the *extracted* excerpt, on its way
-        into a prompt, an event, or anything a person reads. Doing it in the
-        other order would shift every offset in the artifact this locator was
-        taken over.
-
-        Raises:
-            SnapshotIntegrityError: The stored bytes do not hash to the digest
-                this evidence cites, so the excerpt would not be what the
-                evidence says it is.
-            LookupError: No artifact row backs this evidence.
-        """
-
+    ) -> tuple[object, bytes]:
         row = await self._artifacts.get_artifact(
             evidence.snapshot_artifact_id, organization_id=organization_id
         )
@@ -903,8 +1030,66 @@ class SourceAcquisitionService:
             )
         else:
             data = await asyncio.to_thread(self._store.get, row.storage_uri)
+        return row, data
+
+    async def read_excerpt(
+        self, evidence: Evidence, *, organization_id: str | None = None
+    ) -> str:
+        """Return one evidence span as redacted text.
+
+        This is the quarantine's exit. The snapshot is held and located
+        verbatim; redaction is applied to the *extracted* excerpt, on its way
+        into a prompt, an event, or anything a person reads. Doing it in the
+        other order would shift every offset in the artifact this locator was
+        taken over.
+
+        Raises:
+            SnapshotIntegrityError: The stored bytes do not hash to the digest
+                this evidence cites, so the excerpt would not be what the
+                evidence says it is.
+            LookupError: No artifact row backs this evidence.
+        """
+        _, data = await self._load_snapshot_for_evidence(
+            evidence, organization_id=organization_id
+        )
         secret_values = self._secret_provider.secret_values()
         return await asyncio.to_thread(_finalize_excerpt, data, evidence, secret_values)
+
+    async def read_passages(
+        self,
+        evidence: Evidence,
+        *,
+        organization_id: str | None = None,
+        pages: Sequence[PageSpan] | None = None,
+        max_chars: int = DEFAULT_WINDOW_CHARS,
+        overlap_chars: int = DEFAULT_OVERLAP_CHARS,
+    ) -> list[ReadPassage]:
+        """Verify, locate, window on original bytes, and redact each passage.
+
+        Window boundaries and digests are computed on the original unredacted
+        snapshot bytes before redaction so every returned locator resolves to
+        the exact bytes hashed in ``passage_sha256``.
+        """
+        row, data = await self._load_snapshot_for_evidence(
+            evidence, organization_id=organization_id
+        )
+        effective_pages: Sequence[PageSpan] = (
+            pages
+            if pages is not None
+            else _pages_from_artifact_metadata(getattr(row, "artifact_metadata", None))
+        )
+        secret_values = self._secret_provider.secret_values()
+        return await asyncio.to_thread(
+            _finalize_passages,
+            data,
+            evidence,
+            secret_values,
+            _PassageWindowOptions(
+                pages=effective_pages,
+                max_chars=max_chars,
+                overlap_chars=overlap_chars,
+            ),
+        )
 
     async def _read_uploaded_document_bytes(
         self,

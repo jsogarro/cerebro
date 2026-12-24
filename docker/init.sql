@@ -6,6 +6,7 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 CREATE EXTENSION IF NOT EXISTS "pg_trgm";
 CREATE EXTENSION IF NOT EXISTS "btree_gin";
 CREATE EXTENSION IF NOT EXISTS "pg_stat_statements";
+CREATE EXTENSION IF NOT EXISTS "vector";
 
 -- Create additional schemas for organization
 CREATE SCHEMA IF NOT EXISTS ai_brain;
@@ -54,10 +55,10 @@ ALTER SYSTEM SET random_page_cost = 1.1;
 
 -- Logging configuration for monitoring
 -- Keep logs on stderr (captured by `docker logs`) instead of enabling the
--- file-based logging_collector: the postgres:16-alpine image has no
--- /var/log/postgresql directory, so turning on logging_collector with a
--- log_directory that doesn't exist makes the server FATAL-exit on every
--- subsequent restart once these settings are persisted to
+-- file-based logging_collector: in the pgvector/pgvector:pg16 image,
+-- /var/log/postgresql is owned by root (not writable by postgres), so turning
+-- on logging_collector with that log_directory makes the server FATAL-exit on
+-- every subsequent restart once these settings are persisted to
 -- postgresql.auto.conf.
 ALTER SYSTEM SET log_destination = 'stderr';
 ALTER SYSTEM SET log_min_duration_statement = 1000; -- Log slow queries (>1s)
@@ -329,7 +330,7 @@ ANALYZE;
 DO $$
 BEGIN
     RAISE NOTICE 'Cerebro AI Brain Database Initialization Completed';
-    RAISE NOTICE 'Extensions: uuid-ossp, pg_trgm, btree_gin, pg_stat_statements';
+    RAISE NOTICE 'Extensions: uuid-ossp, pg_trgm, btree_gin, pg_stat_statements, vector';
     RAISE NOTICE 'Schemas: ai_brain, temporal, monitoring';
     RAISE NOTICE 'Custom Types: complexity_level, routing_strategy, collaboration_mode, supervision_mode';
     RAISE NOTICE 'Performance optimizations applied';

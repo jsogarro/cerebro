@@ -515,8 +515,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             from src.api.services.experiment_outcome_handler import (
                 ExperimentOutcomeOutboxHandler,
             )
+            from src.api.services.library_ingestion_outbox_handler import (
+                LibraryIngestionOutboxHandler,
+            )
             from src.api.services.outbox_relay import OutboxHandler, OutboxRelay
-            from src.core.evaluation.events import EXPERIMENT_OUTCOME_DESTINATION
+            from src.core.evaluation.events import (
+                EXPERIMENT_OUTCOME_DESTINATION,
+                LIBRARY_INGESTION_DESTINATION,
+            )
 
             outbox_handlers: dict[str, OutboxHandler] = {
                 ADAPTIVE_OUTCOME_DESTINATION: AdaptiveOutcomeOutboxHandler(
@@ -526,6 +532,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 EXPERIMENT_OUTCOME_DESTINATION: ExperimentOutcomeOutboxHandler(
                     session_factory=durable_session_factory,
                     catalog=workflow_catalog,
+                ),
+                LIBRARY_INGESTION_DESTINATION: LibraryIngestionOutboxHandler(
+                    session_factory=durable_session_factory,
+                    handler_timeout_seconds=settings.OUTBOX_HANDLER_TIMEOUT_SECONDS,
                 ),
             }
             if settings.EVALUATION_DISPATCH_ENABLED:

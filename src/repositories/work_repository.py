@@ -425,7 +425,7 @@ async def backfill_works(
                     source_uri=source_uri,
                     run_id=artifact.run_id,
                 )
-        except Exception as error:
+        except Exception as error:  # slop-ok: swallowed-exception one bad artifact must not abort the batch; counted in errors, which fails the CLI
             errors += 1
             logger.warning(
                 "backfill_works_artifact_failed",

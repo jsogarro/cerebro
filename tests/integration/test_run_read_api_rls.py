@@ -41,7 +41,7 @@ pytestmark = [
 
 @pytest.fixture(scope="module")
 def admin_url() -> Iterator[str]:
-    with PostgresContainer(image="postgres:16-alpine") as container:
+    with PostgresContainer(image="pgvector/pgvector:pg16") as container:
         host, port = container.get_container_host_ip(), container.get_exposed_port(5432)
         url = (
             f"postgresql://{container.username}:{container.password}"

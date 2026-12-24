@@ -25,6 +25,7 @@ from src.core.evaluation.events import (
     ADAPTIVE_OUTCOME_DESTINATION,
     EVALUATION_DESTINATION,
     EVALUATION_TRIGGER_EVENT,
+    LIBRARY_INGESTION_DESTINATION,
     TERMINAL_RUN_EVENTS,
 )
 from src.models.db.run_event import AgentRunEvent, AgentRunEventOutbox
@@ -104,6 +105,11 @@ class RunEventRepository:
             and EVALUATION_DESTINATION not in destinations
         ):
             destinations = (*destinations, EVALUATION_DESTINATION)
+        if (
+            event_type == EVALUATION_TRIGGER_EVENT
+            and LIBRARY_INGESTION_DESTINATION not in destinations
+        ):
+            destinations = (*destinations, LIBRARY_INGESTION_DESTINATION)
         if (
             event_type in TERMINAL_RUN_EVENTS
             and ADAPTIVE_OUTCOME_DESTINATION not in destinations
