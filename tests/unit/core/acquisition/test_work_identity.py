@@ -74,6 +74,7 @@ TABLES = [
         "works",
         "work_identifiers",
         "work_snapshots",
+        "work_snapshot_unlinks",
     )
 ]
 
@@ -1392,3 +1393,165 @@ async def test_preprint_to_journal_preserves_identifiers_through_recorder_and_ba
     }
     assert len(bf_snaps) == 2
     assert all(s.work_id == bf_works[0].id for s in bf_snaps)
+
+
+async def test_unlink_snapshot_persists_decision_and_backfill_honors_it(
+    session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """Unlinking a bad snapshot persists the decision per (organization_id, digest)
+    so a subsequent backfill before another record claims the freed identifier
+    does not reattach the bad alias."""
+    await _seed_run_chain(
+        session_factory,
+        run_id="run-ul-1",
+        task_id="task-ul-1",
+        attempt_id="att-ul-1",
+        invocation_id="inv-ul-1",
+    )
+    await _seed_run_chain(
+        session_factory,
+        run_id="run-ul-2",
+        task_id="task-ul-2",
+        attempt_id="att-ul-2",
+        invocation_id="inv-ul-2",
+    )
+    recorder = SearchEvidenceRecorder(
+        session_factory=session_factory,
+        store=FilesystemSnapshotStore(root=tmp_path / "snap"),
+        clock=lambda: NOW,
+    )
+
+    await recorder(
+        _search_invocation(
+            run_id="run-ul-1",
+            task_id="task-ul-1",
+            attempt_id="att-ul-1",
+            invocation_id="inv-ul-1",
+            sources=[
+                {
+                    "source": "semantic_scholar",
+                    "id": "s2-x",
+                    "title": "Paper X",
+                    "abstract": "Abstract for paper X.",
+                    "url": "https://www.semanticscholar.org/paper/s2-x",
+                    "doi": "10.1000/paper-x",
+                }
+            ],
+        ),
+        ORG_STR,
+    )
+    await recorder(
+        _search_invocation(
+            run_id="run-ul-2",
+            task_id="task-ul-2",
+            attempt_id="att-ul-2",
+            invocation_id="inv-ul-2",
+            sources=[
+                {
+                    "source": "pubmed",
+                    "id": "38666666",
+                    "title": "Bad Bridge Record",
+                    "abstract": "Wrongly carries Paper X DOI with Paper P PMID.",
+                    "url": "https://pubmed.ncbi.nlm.nih.gov/38666666/",
+                    "doi": "10.1000/paper-x",
+                }
+            ],
+        ),
+        ORG_STR,
+    )
+
+    async with session_factory() as session:
+        works = list((await session.execute(select(Work))).scalars().all())
+        assert len(works) == 1
+        work_x_id = works[0].id
+        bad_artifact = (
+            await session.execute(
+                select(AgentArtifact).where(AgentArtifact.run_id == "run-ul-2")
+            )
+        ).scalar_one()
+        bad_digest = bad_artifact.content_sha256
+
+        repo = WorkRepository(session, clock=lambda: NOW)
+        first_unlink = await repo.unlink_snapshot(bad_digest, organization_id=ORG_ID)
+        assert first_unlink.snapshots_removed == 1
+        assert first_unlink.identifiers_removed == 1
+
+        # Second unlink of the same digest is idempotent.
+        second_unlink = await repo.unlink_snapshot(bad_digest, organization_id=ORG_ID)
+        assert second_unlink.snapshots_removed == 0
+        assert second_unlink.identifiers_removed == 0
+        await session.commit()
+
+    # Backfill runs BEFORE any other record claims pmid 38666666.
+    async with session_factory() as session:
+        bf = await backfill_works(session, organization_id=ORG_ID)
+        await session.commit()
+        idents_after_bf = list(
+            (await session.execute(select(WorkIdentifier))).scalars().all()
+        )
+        snaps_after_bf = list(
+            (await session.execute(select(WorkSnapshot))).scalars().all()
+        )
+
+    assert bf.artifacts_scanned == 1
+    assert {(i.scheme, i.value) for i in idents_after_bf} == {
+        ("doi", "10.1000/paper-x")
+    }
+    assert bad_digest not in {s.content_sha256 for s in snaps_after_bf}
+
+    # A later record for Paper P claims pmid 38666666 as its own work.
+    async with session_factory() as session:
+        paper_p = await WorkRepository(session, clock=lambda: NOW).resolve_work(
+            record={"source": "pubmed", "id": "38666666", "title": "Paper P"},
+            organization_id=ORG_ID,
+            content_sha256=_sha("paper-p-real"),
+        )
+        await session.commit()
+    assert paper_p.status == WorkResolutionStatus.CREATED
+    assert paper_p.work_id is not None and paper_p.work_id != work_x_id
+
+    # Tenant isolation: another org can still backfill the same digest.
+    org_b = uuid.UUID("00000000-0000-0000-0000-0000000000bb")
+    await _seed_run_chain(
+        session_factory,
+        run_id="run-ul-b",
+        task_id="task-ul-b",
+        attempt_id="att-ul-b",
+        invocation_id="inv-ul-b",
+        org_id=org_b,
+    )
+    async with session_factory() as session:
+        session.add(
+            AgentArtifact(
+                artifact_id="snap-org-b-same-digest",
+                run_id="run-ul-b",
+                task_id="task-ul-b",
+                attempt_id="att-ul-b",
+                organization_id=org_b,
+                kind="source_snapshot",
+                media_type="text/plain; charset=utf-8",
+                storage_uri=f"file:///tmp/{bad_digest}",
+                content_sha256=bad_digest,
+                status="final",
+                trust="external_untrusted",
+                producer="mcp.academic_search",
+                producer_kind="system",
+                metadata_={
+                    "bibliography": {
+                        "provider": "pubmed",
+                        "provider_id": "38666666",
+                        "title": "Org B Record",
+                    }
+                },
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        await session.commit()
+
+    async with session_factory() as session:
+        bf_b = await backfill_works(session, organization_id=org_b)
+        await session.commit()
+    assert bf_b.artifacts_scanned == 1
+    assert bf_b.works_created == 1

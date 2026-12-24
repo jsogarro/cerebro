@@ -50,7 +50,7 @@ from src.models.db.similarity_check import (
 from src.models.db.tool_invocation import AgentToolInvocation
 from src.models.db.uploaded_document import UploadedDocument, UsageLedger
 from src.models.db.user import User
-from src.models.db.work import Work, WorkIdentifier, WorkSnapshot
+from src.models.db.work import Work, WorkIdentifier, WorkSnapshot, WorkSnapshotUnlink
 from src.models.db.workflow_checkpoint import WorkflowCheckpoint
 
 __all__ = [
@@ -105,5 +105,6 @@ __all__ = [
     "Work",
     "WorkIdentifier",
     "WorkSnapshot",
+    "WorkSnapshotUnlink",
     "WorkflowCheckpoint",
 ]

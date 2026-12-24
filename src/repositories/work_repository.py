@@ -26,7 +26,7 @@ from src.core.acquisition.work_identity import (
 from src.core.contracts import ArtifactStatus
 from src.core.observability import work_identity_conflicts_total
 from src.models.db.artifact import AgentArtifact
-from src.models.db.work import Work, WorkIdentifier, WorkSnapshot
+from src.models.db.work import Work, WorkIdentifier, WorkSnapshot, WorkSnapshotUnlink
 from src.repositories.tenant_scope import normalize_organization_id
 
 OrganizationId = uuid.UUID | str | None
@@ -286,6 +286,31 @@ class WorkRepository:
             raise RuntimeError("work resolution retry loop exited without an error")
         raise last_error
 
+    async def _unlink_exists(self, org_id: uuid.UUID, digest: str) -> bool:
+        query = select(WorkSnapshotUnlink.id).where(
+            WorkSnapshotUnlink.organization_id == org_id,
+            WorkSnapshotUnlink.content_sha256 == digest,
+        )
+        return (await self.session.execute(query)).scalar_one_or_none() is not None
+
+    async def _record_unlink_decision(self, org_id: uuid.UUID, digest: str) -> None:
+        if await self._unlink_exists(org_id, digest):
+            return
+        try:
+            async with self.session.begin_nested():
+                self.session.add(
+                    WorkSnapshotUnlink(
+                        id=uuid.uuid4(),
+                        organization_id=org_id,
+                        content_sha256=digest,
+                        unlinked_at=self._clock(),
+                    )
+                )
+                await self.session.flush()
+        except IntegrityError:
+            if not await self._unlink_exists(org_id, digest):
+                raise
+
     async def unlink_snapshot(
         self,
         content_sha256: str,
@@ -308,6 +333,7 @@ class WorkRepository:
                 WorkIdentifier.asserted_by_content_sha256 == digest,
             )
         )
+        await self._record_unlink_decision(org_id, digest)
         await self.session.flush()
         return UnlinkSnapshotResult(
             snapshots_removed=int(snap_result.rowcount or 0),  # type: ignore[attr-defined]
@@ -340,6 +366,18 @@ async def backfill_works(
         .order_by(AgentArtifact.created_at.asc(), AgentArtifact.id.asc())
     )
     artifacts = list((await session.execute(query)).scalars().all())
+    unlinked_digests = {
+        digest.strip().lower()
+        for digest in (
+            await session.execute(
+                select(WorkSnapshotUnlink.content_sha256).where(
+                    WorkSnapshotUnlink.organization_id == org_id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    }
 
     scanned = 0
     works_created = 0
@@ -356,6 +394,8 @@ async def backfill_works(
             continue
         bibliography = meta.get("bibliography")
         if not isinstance(bibliography, Mapping) or not bibliography:
+            continue
+        if artifact.content_sha256.strip().lower() in unlinked_digests:
             continue
 
         scanned += 1

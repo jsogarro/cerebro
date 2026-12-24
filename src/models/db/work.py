@@ -179,9 +179,50 @@ class WorkSnapshot(Base):
         )
 
 
+class WorkSnapshotUnlink(Base):
+    """Persisted operator unlink decision suppressing a digest during backfill."""
+
+    __tablename__ = "work_snapshot_unlinks"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(), primary_key=True, default=uuid.uuid4, nullable=False
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(),
+        nullable=False,
+        comment="Tenant organization boundary identifier",
+    )
+    content_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    unlinked_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=func.now(),
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "organization_id",
+            "content_sha256",
+            name="uq_work_snapshot_unlinks_org_digest",
+        ),
+        CheckConstraint(
+            "length(content_sha256) = 64",
+            name="ck_work_snapshot_unlinks_digest",
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<WorkSnapshotUnlink(organization_id={self.organization_id}, "
+            f"content_sha256={self.content_sha256})>"
+        )
+
+
 __all__ = [
     "WORK_IDENTIFIER_SCHEMES",
     "Work",
     "WorkIdentifier",
     "WorkSnapshot",
+    "WorkSnapshotUnlink",
 ]

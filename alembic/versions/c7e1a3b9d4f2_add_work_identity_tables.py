@@ -21,7 +21,12 @@ down_revision: str | Sequence[str] | None = "b2c3d4e5f6a7"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-TENANT_TABLES = ("works", "work_identifiers", "work_snapshots")
+TENANT_TABLES = (
+    "works",
+    "work_identifiers",
+    "work_snapshots",
+    "work_snapshot_unlinks",
+)
 
 
 def _enable_tenant_rls() -> None:
@@ -140,6 +145,28 @@ def upgrade() -> None:
         ["organization_id", "content_sha256"],
     )
 
+    op.create_table(
+        "work_snapshot_unlinks",
+        sa.Column("id", sa.UUID(), primary_key=True),
+        sa.Column("organization_id", sa.UUID(), nullable=False),
+        sa.Column("content_sha256", sa.String(64), nullable=False),
+        sa.Column(
+            "unlinked_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.func.now(),
+        ),
+        sa.UniqueConstraint(
+            "organization_id",
+            "content_sha256",
+            name="uq_work_snapshot_unlinks_org_digest",
+        ),
+        sa.CheckConstraint(
+            "length(content_sha256) = 64",
+            name="ck_work_snapshot_unlinks_digest",
+        ),
+    )
+
     if op.get_bind().dialect.name == "postgresql":
         _enable_tenant_rls()
 
@@ -148,6 +175,7 @@ def downgrade() -> None:
     if op.get_bind().dialect.name == "postgresql":
         for table in TENANT_TABLES:
             op.execute(f"DROP POLICY IF EXISTS tenant_isolation_{table} ON {table}")
+    op.drop_table("work_snapshot_unlinks")
     op.drop_table("work_snapshots")
     op.drop_table("work_identifiers")
     op.drop_table("works")

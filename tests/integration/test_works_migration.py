@@ -27,7 +27,7 @@ from testcontainers.postgres import PostgresContainer
 from src.core.acquisition.work_identity import WorkIdentifierKey
 from src.models.db import *  # noqa: F403  (register every table on Base.metadata)
 from src.models.db.base import Base
-from src.models.db.work import Work, WorkIdentifier, WorkSnapshot
+from src.models.db.work import Work, WorkIdentifier, WorkSnapshot, WorkSnapshotUnlink
 from src.repositories.work_repository import WorkRepository
 from tests.integration.container_lifecycle import managed_postgres_container
 
@@ -35,7 +35,12 @@ pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ALEMBIC = Path(sys.executable).parent / "alembic"
-NEW_TABLES = ("works", "work_identifiers", "work_snapshots")
+NEW_TABLES = (
+    "works",
+    "work_identifiers",
+    "work_snapshots",
+    "work_snapshot_unlinks",
+)
 PARENT_REVISION = "b2c3d4e5f6a7"
 ORG_A = uuid.UUID("00000000-0000-0000-0000-0000000000aa")
 ORG_B = uuid.UUID("00000000-0000-0000-0000-0000000000bb")
@@ -257,6 +262,40 @@ async def test_valid_rows_constraints_and_uniqueness(
                         work_id=work.id,
                         content_sha256=_sha("valid"),
                         first_seen_at=NOW,
+                    )
+                )
+                await session.flush()
+
+        # Persisted unlink decisions reject short digests and duplicates per org
+        session.add(
+            WorkSnapshotUnlink(
+                organization_id=ORG_A,
+                content_sha256=_sha("unlinked"),
+                unlinked_at=NOW,
+            )
+        )
+        await session.flush()
+
+        with pytest.raises(IntegrityError, match="ck_work_snapshot_unlinks_digest"):
+            async with session.begin_nested():
+                session.add(
+                    WorkSnapshotUnlink(
+                        organization_id=ORG_A,
+                        content_sha256="short",
+                        unlinked_at=NOW,
+                    )
+                )
+                await session.flush()
+
+        with pytest.raises(
+            IntegrityError, match="uq_work_snapshot_unlinks_org_digest"
+        ):
+            async with session.begin_nested():
+                session.add(
+                    WorkSnapshotUnlink(
+                        organization_id=ORG_A,
+                        content_sha256=_sha("unlinked"),
+                        unlinked_at=NOW,
                     )
                 )
                 await session.flush()

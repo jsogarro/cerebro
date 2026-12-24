@@ -128,7 +128,7 @@ Notes on individual commands:
 | Command | Arguments and options | Effect |
 |---|---|---|
 | `backfill-works` | `--organization-id` (required UUID) | Walks existing `source_snapshot` artifacts carrying a `bibliography` and resolves works idempotently; prints counts including `identity_conflict`. |
-| `unlink-snapshot` | `CONTENT_SHA256`; `--organization-id` (required UUID) | Removes the snapshot's `work_snapshots` rows and every `work_identifiers` row asserted by that digest. |
+| `unlink-snapshot` | `CONTENT_SHA256`; `--organization-id` (required UUID) | Removes the snapshot's `work_snapshots` rows and every `work_identifiers` row asserted by that digest, and records the unlink so `backfill-works` skips the digest. |
 
 ### Output formats
 

@@ -72,7 +72,7 @@ The other 21 tables extend `BaseModel`, so they have soft deletion. `generated_r
 
 ## Tables
 
-The models declare 38 tables.
+The models declare 39 tables.
 
 | Table | Model class | Module | Tenant column | RLS policy | Append-only | Owner subsystem |
 |---|---|---|---|---|---|---|
@@ -118,6 +118,7 @@ The models declare 38 tables.
 | `works` | `Work` | `work.py` | `organization_id`, not null | `tenant_isolation_works` (FORCE) | no | cross-run paper identity |
 | `work_identifiers` | `WorkIdentifier` | `work.py` | `organization_id`, not null | `tenant_isolation_work_identifiers` (FORCE) | no | cross-run paper identity |
 | `work_snapshots` | `WorkSnapshot` | `work.py` | `organization_id`, not null | `tenant_isolation_work_snapshots` (FORCE) | no | cross-run paper identity |
+| `work_snapshot_unlinks` | `WorkSnapshotUnlink` | `work.py` | `organization_id`, not null | `tenant_isolation_work_snapshot_unlinks` (FORCE) | no | cross-run paper identity |
 
 Authentication tables are described in [authentication and tenancy](04-authentication-and-tenancy.md), audit and alert tables in [security, audit and observability](12-security-audit-observability.md), research and checkpoint tables in [research execution](05-research-execution.md), report tables in [reports](11-reports.md), run and event tables in [durable runs and events](08-durable-runs-and-events.md) and capability, invocation, artifact, evidence and claim tables in [tool boundary and evidence](09-tool-boundary-and-evidence.md).
 
@@ -155,7 +156,7 @@ Columns: `workflow_id`, `project_id` (foreign key to `research_projects.id`), `r
 - `agent_evidence`: citations of snapshot spans, each referencing an artifact and optionally the invocation that produced it.
 - `agent_claim_supports`: one verdict row per material claim of an artifact.
 - `agent_evaluation_results`: one evaluator outcome per row (`passed`, `failed`, `error` or `abstained`), appended on every evaluation. The canonical view of a run is the latest row per `(evaluator_id, evaluator_version, dimension, subject_id)` by the database `recorded_at`. A dimension with no row was not evaluated and is reported as `not_attempted`, never as a pass. `EvaluationResultRepository` requires an organization on every read and write.
-- `works`, `work_identifiers`, `work_snapshots`: cross-run paper identity within an organization. `works` holds one row per paper; `work_identifiers` maps normalized `(organization_id, scheme, value)` pairs (`scheme` constrained to `'doi'`, `'arxiv'`, `'pmid'`) to `work_id` and records `asserted_by_content_sha256` so bad provider assertions can be removed via `WorkRepository.unlink_snapshot`; `work_snapshots` maps `(organization_id, work_id, content_sha256)` so distinct papers with identical snapshot bytes keep separate links. Both child tables enforce a composite foreign key `(work_id, organization_id)` to `works (id, organization_id)`.
+- `works`, `work_identifiers`, `work_snapshots`, `work_snapshot_unlinks`: cross-run paper identity within an organization. `works` holds one row per paper; `work_identifiers` maps normalized `(organization_id, scheme, value)` pairs (`scheme` constrained to `'doi'`, `'arxiv'`, `'pmid'`) to `work_id` and records `asserted_by_content_sha256` so bad provider assertions can be removed via `WorkRepository.unlink_snapshot`; `work_snapshots` maps `(organization_id, work_id, content_sha256)` so distinct papers with identical snapshot bytes keep separate links; `work_snapshot_unlinks` records unlinked `(organization_id, content_sha256)` pairs so `backfill_works` skips them. `work_identifiers` and `work_snapshots` enforce a composite foreign key `(work_id, organization_id)` to `works (id, organization_id)`.
 
 ## Tenancy in the data layer
 
@@ -212,7 +213,7 @@ Repository modules:
 | `EvidenceRepository` | `AgentEvidence` | session only | `record_evidence`, `get_evidence`, `list_evidence_for_run`; raises `EvidenceDigestMismatchError` |
 | `ClaimSupportRepository` | `AgentClaimSupport` | session only | `record_claim_support`, `get_claim_support`, `list_claim_supports_for_claim` |
 | `ExperimentRepository` | `Experiment`, `ExperimentVariant`, `ExperimentAssignment`, `ExperimentResult`, `ExperimentAnalysis` | session only | `create_experiment`, `get_experiment`, `list_experiments`, `find_active_experiment`, `assign_subject`, `assign_for_run`, `record_outcome`, `record_analysis` |
-| `WorkRepository` | `Work`, `WorkIdentifier`, `WorkSnapshot` | session only | `resolve_work`, `unlink_snapshot`; module function `backfill_works` |
+| `WorkRepository` | `Work`, `WorkIdentifier`, `WorkSnapshot`, `WorkSnapshotUnlink` | session only | `resolve_work`, `unlink_snapshot`; module function `backfill_works` |
 
 The "session only" repositories take an `AsyncSession` in the constructor and `organization_id` on every method. They write through the Pydantic contracts in `src/core/contracts/` (`Run`, `Task`, `Attempt`, `ToolInvocation`, `Artifact`, `Evidence`, `ClaimSupport`) and never re-implement the state machines. No module under `src/repositories/` exists for `audit_logs`, `oauth_accounts` or `security_alerts`. `src/repositories/__init__.py` re-exports `BaseRepository`, `CheckpointRepository`, `ResearchRepository`, `ResultRepository`, `RunConfigSnapshotRepository`, `RunEventRepository`, `RunLifecycleRepository`, `UserRepository`, `hash_configuration` and the tenant helpers; the remaining repositories are imported from their own modules.
 
@@ -257,7 +258,7 @@ Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DA
 | `d8f2a9c4b6e1` | `organization_id` and FORCE row-level security on the five experiment tables, tenant-scoped `uq_experiments_org_name`, `experiment_results.run_id`, and partial unique index `uq_experiment_result_exp_metric_run` |
 | `a1f4c8e2d9b7` | extends `uploaded_documents.media_type` CHECK constraint (`ck_uploaded_documents_media_type`) to allow `'csv'` |
 | `b2c3d4e5f6a7` | adds nullable `replay_scope_tag` column to `agent_tool_invocations` |
-| `c7e1a3b9d4f2` | `works`, `work_identifiers`, `work_snapshots` with composite tenant FKs, uniqueness and CHECK constraints, and forced `NULLIF` tenant row-level security policies |
+| `c7e1a3b9d4f2` | `works`, `work_identifiers`, `work_snapshots`, `work_snapshot_unlinks` with composite tenant FKs, uniqueness and CHECK constraints, and forced `NULLIF` tenant row-level security policies |
 
 Migrations that create row-level security or triggers do so inside an `_is_postgresql()` guard; on another dialect they create tables and indexes only.
 
