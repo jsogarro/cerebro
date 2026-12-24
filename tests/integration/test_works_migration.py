@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from sqlalchemy import CheckConstraint, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
     AsyncSession,
@@ -65,6 +65,26 @@ def _alembic(url: str, *args: str) -> str:
     return result.stdout
 
 
+def _apply_roles(url: str) -> None:
+    result = subprocess.run(
+        [sys.executable, "docker/apply_roles.py"],
+        cwd=REPO_ROOT,
+        env={
+            **os.environ,
+            "DATABASE_URL": url,
+            "ROLES_ADMIN_DATABASE_URL": url,
+            "CEREBRO_MIGRATOR_PASSWORD": "migrator-pw",
+            "CEREBRO_APP_PASSWORD": "app-pw",
+            "CEREBRO_MAINT_PASSWORD": "maint-pw",
+        },
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+
+
 @pytest.fixture(name="server", scope="module")
 def server_fixture() -> Iterator[PostgresContainer]:
     with managed_postgres_container(image="postgres:16-alpine") as container:
@@ -79,7 +99,9 @@ def url_fixture(server: PostgresContainer) -> str:
 
 @pytest.fixture(name="migrated", scope="module")
 def migrated_fixture(url: str) -> str:
+    _apply_roles(url)
     _alembic(url, "upgrade", "head")
+    _apply_roles(url)
     return url
 
 
@@ -325,6 +347,169 @@ async def test_all_three_tables_have_forced_tenant_rls_policies(
     assert {(r[0], r[1], r[2]) for r in forced} == {(t, True, True) for t in NEW_TABLES}
 
 
+async def test_app_role_rls_isolates_reads_and_blocks_cross_tenant_inserts(
+    migrated: str,
+) -> None:
+    """Under cerebro_app (NOBYPASSRLS + FORCE RLS), seeding two organizations with
+    one row in each work table lets the app role read only its own organization's
+    rows and blocks inserting rows for the other organization."""
+    rest = migrated.split("@", 1)[1]
+    admin_engine = create_async_engine(
+        migrated.replace("postgresql://", "postgresql+asyncpg://")
+    )
+    app_engine = create_async_engine(f"postgresql+asyncpg://cerebro_app:app-pw@{rest}")
+    org_a, org_b = uuid.uuid4(), uuid.uuid4()
+    work_a, work_b = uuid.uuid4(), uuid.uuid4()
+    try:
+        async with admin_engine.begin() as conn:
+            for org, wid, tag in ((org_a, work_a, "a"), (org_b, work_b, "b")):
+                await conn.execute(
+                    text(
+                        "INSERT INTO works (id, organization_id, created_at) "
+                        "VALUES (:id, :org, :ts)"
+                    ),
+                    {"id": wid, "org": org, "ts": NOW},
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO work_identifiers "
+                        "(id, organization_id, work_id, scheme, value, "
+                        "asserted_by_content_sha256, first_seen_at) "
+                        "VALUES (:id, :org, :wid, 'doi', :val, :sha, :ts)"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "org": org,
+                        "wid": wid,
+                        "val": f"10.1000/rls-{tag}",
+                        "sha": _sha(f"rls-ident-{tag}"),
+                        "ts": NOW,
+                    },
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO work_snapshots "
+                        "(id, organization_id, work_id, content_sha256, first_seen_at) "
+                        "VALUES (:id, :org, :wid, :sha, :ts)"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "org": org,
+                        "wid": wid,
+                        "sha": _sha(f"rls-snap-{tag}"),
+                        "ts": NOW,
+                    },
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO work_snapshot_unlinks "
+                        "(id, organization_id, content_sha256, unlinked_at) "
+                        "VALUES (:id, :org, :sha, :ts)"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "org": org,
+                        "sha": _sha(f"rls-unlink-{tag}"),
+                        "ts": NOW,
+                    },
+                )
+
+        # Confirm we actually run as cerebro_app without RLS bypass.
+        async with app_engine.begin() as conn:
+            role_flags = (
+                await conn.execute(
+                    text(
+                        "SELECT current_user, rolsuper, rolbypassrls "
+                        "FROM pg_roles WHERE rolname = current_user"
+                    )
+                )
+            ).one()
+            assert tuple(role_flags) == ("cerebro_app", False, False)
+
+            # Empty/unset tenant context sees 0 rows on every table.
+            for table in NEW_TABLES:
+                assert (
+                    await conn.scalar(text(f"SELECT count(*) FROM {table}")) == 0
+                ), table
+
+        # Scoped to org_a: reads only org_a rows across all 4 tables.
+        async with app_engine.begin() as conn:
+            await conn.execute(
+                text("SELECT set_config('app.current_org_id', :o, true)"),
+                {"o": str(org_a)},
+            )
+            for table in NEW_TABLES:
+                rows = (
+                    await conn.execute(text(f"SELECT organization_id FROM {table}"))
+                ).all()
+                assert [r[0] for r in rows] == [org_a], table
+
+            # Cross-tenant inserts for org_b are blocked by RLS on every table.
+            cross_tenant_inserts: list[tuple[str, dict[str, object]]] = [
+                (
+                    "INSERT INTO works (id, organization_id, created_at) "
+                    "VALUES (:id, :org, :ts)",
+                    {"id": uuid.uuid4(), "org": org_b, "ts": NOW},
+                ),
+                (
+                    "INSERT INTO work_identifiers "
+                    "(id, organization_id, work_id, scheme, value, "
+                    "asserted_by_content_sha256, first_seen_at) "
+                    "VALUES (:id, :org, :wid, 'doi', :val, :sha, :ts)",
+                    {
+                        "id": uuid.uuid4(),
+                        "org": org_b,
+                        "wid": work_b,
+                        "val": "10.1000/intruder",
+                        "sha": _sha("intruder-ident"),
+                        "ts": NOW,
+                    },
+                ),
+                (
+                    "INSERT INTO work_snapshots "
+                    "(id, organization_id, work_id, content_sha256, first_seen_at) "
+                    "VALUES (:id, :org, :wid, :sha, :ts)",
+                    {
+                        "id": uuid.uuid4(),
+                        "org": org_b,
+                        "wid": work_b,
+                        "sha": _sha("intruder-snap"),
+                        "ts": NOW,
+                    },
+                ),
+                (
+                    "INSERT INTO work_snapshot_unlinks "
+                    "(id, organization_id, content_sha256, unlinked_at) "
+                    "VALUES (:id, :org, :sha, :ts)",
+                    {
+                        "id": uuid.uuid4(),
+                        "org": org_b,
+                        "sha": _sha("intruder-unlink"),
+                        "ts": NOW,
+                    },
+                ),
+            ]
+            for stmt, params in cross_tenant_inserts:
+                with pytest.raises(DBAPIError, match="row-level security"):
+                    async with conn.begin_nested():
+                        await conn.execute(text(stmt), params)
+    finally:
+        async with admin_engine.begin() as conn:
+            await conn.execute(
+                text(
+                    "DELETE FROM work_snapshot_unlinks "
+                    "WHERE organization_id IN (:a, :b)"
+                ),
+                {"a": org_a, "b": org_b},
+            )
+            await conn.execute(
+                text("DELETE FROM works WHERE organization_id IN (:a, :b)"),
+                {"a": org_a, "b": org_b},
+            )
+        await app_engine.dispose()
+        await admin_engine.dispose()
+
+
 async def test_postgres_concurrent_resolve_same_new_doi_creates_one_work(
     migrated: str,
 ) -> None:
@@ -421,3 +606,4 @@ async def test_downgrade_removes_all_three_tables(url: str) -> None:
     finally:
         await engine.dispose()
     _alembic(url, "upgrade", "head")
+    _apply_roles(url)
