@@ -2077,7 +2077,13 @@ async def test_10e_1_same_doi_deduplicated_in_favor_of_caller_and_no_doi_kept(
 async def test_10e_2_caller_sources_never_reach_model_in_lit_citation_chain(
     monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    """10e-2: Caller source marker never reaches any model stub across all 3 failure modes."""
+    """10e-2: Caller source marker never reaches provider transport across all 3 failure modes."""
+    from types import SimpleNamespace
+
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    from src.ai_brain.providers import ModelResponse, ModelRouter
+
     marker = "CALLER-SOURCE-SECRET-MARKER-5555"
     caller_sources = [
         {
@@ -2087,30 +2093,65 @@ async def test_10e_2_caller_sources_never_reach_model_in_lit_citation_chain(
             "extra_note": f"extra {marker}",
         }
     ]
+    citation_json = json.dumps(
+        {
+            "citations": [
+                {
+                    "source_id": "source_0",
+                    "citation_text": "Caller Author (2024). Paper.",
+                }
+            ],
+            "style": "APA",
+            "total_sources": 1,
+        }
+    )
 
     monkeypatch.setattr(settings, "MCP_TOOL_PATH_ENABLED", True)
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
     _stub_toolset(
         monkeypatch,
         search=_StubAcademicSearch([_two_search_records()]),
         citation=_StubCitationTool(fail_all=(mode == "failed")),
     )
-    monkeypatch.setattr(
-        LiteratureReviewAgent,
-        "_generate_with_routing",
-        AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
-    )
 
-    model_prompts: list[str] = []
+    provider_prompts: list[str] = []
 
-    async def spy_structured(self: Any, prompt: str, *args: Any, **kwargs: Any) -> Any:
-        del args, kwargs
-        model_prompts.append(prompt)
-        raise AssertionError("model must not be called during citation step")
+    def _response_text_for(prompt: str) -> str:
+        if "Format the following academic sources" in prompt:
+            return citation_json
+        return _LIT_ANALYSIS_JSON
 
-    monkeypatch.setattr(
-        CitationAgent, "_generate_structured_with_routing", spy_structured
-    )
-    monkeypatch.setattr(CitationAgent, "_generate_with_routing", spy_structured)
+    async def spy_gemini_ainvoke(
+        self: ChatGoogleGenerativeAI, prompt: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        del self, args, kwargs
+        text = str(prompt)
+        provider_prompts.append(text)
+        return SimpleNamespace(
+            content=_response_text_for(text),
+            response_metadata={},
+            usage_metadata={},
+        )
+
+    async def spy_router_generate(
+        self: ModelRouter,
+        request: Any,
+        routing_decision: dict[str, Any] | None = None,
+    ) -> ModelResponse:
+        del self, routing_decision
+        text = str(request.prompt)
+        provider_prompts.append(text)
+        return ModelResponse(
+            request_id="req-10e2",
+            content=_response_text_for(text),
+            model_name="openrouter/test",
+            provider="openrouter",
+            confidence_score=0.9,
+            success=True,
+        )
+
+    monkeypatch.setattr(ChatGoogleGenerativeAI, "ainvoke", spy_gemini_ainvoke)
+    monkeypatch.setattr(ModelRouter, "route_and_generate", spy_router_generate)
 
     workers: list[WorkerAssignment] = [
         _worker(
@@ -2149,8 +2190,23 @@ async def test_10e_2_caller_sources_never_reach_model_in_lit_citation_chain(
     assert (
         resp.intermediate_results[1].get("reason") == "citation_formatter_unavailable"
     )
-    assert model_prompts == []
-    assert all(marker not in text for text in model_prompts)
+    # Literature step reached the provider boundary; citation step added zero provider calls.
+    assert len(provider_prompts) == 1
+    assert all(marker not in text for text in provider_prompts)
+
+    # Positive control: when fallback IS allowed (standalone citation with no integration),
+    # the same provider-boundary spy observes the citation prompt carrying the marker.
+    control = await service.execute_single_agent(
+        AgentType.CITATION,
+        AgentExecutionRequest(
+            query="standalone citation fallback control",
+            parameters={"sources": caller_sources},
+        ),
+        authority=None,
+    )
+    assert control.status == "success", control.output
+    assert len(provider_prompts) == 2
+    assert marker in provider_prompts[-1]
 
 
 @pytest.mark.asyncio
