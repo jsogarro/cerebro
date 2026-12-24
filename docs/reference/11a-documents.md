@@ -80,6 +80,14 @@ Routes in `src/api/routes/revisions.py`, all under authentication, `SessionDep` 
 | `GET /api/v1/revisions/{revision_id}/revised` | plain-text revised download (409 while active, failed, or with no accepted edits) |
 | `DELETE /api/v1/revisions/{revision_id}` | delete and stop the run |
 
+## Model-call budget and accounting
+
+Critique and revision calls count against the organization's daily dollar limit (`COST_DAILY_BUDGET_LIMIT`) in `model_call_reservations` as well as the character quotas in `usage_ledger`. `GeminiReviewModel` refuses to send unless a governor is bound; after inserting the job row, the critique and revision routes bind the model(s) to a `DocumentJobJournalOwner` (`owner_kind="document_job"`, `owner_id` `critique:<id>` or `revision:<id>`) that re-checks the deletion fence after the rate-limiter wait and routes each send through `invoke_model`. Input tokens are reserved at the prompt's UTF-8 byte length, output tokens at the model's published output limit from `DOCUMENT_MODEL_PRICING`, and unpriced model ids are refused before any send. In a revision pass, generation (including parse retries) and verification share one journal and governor.
+
+A refused call (daily spend cap, job ceiling, earlier unknown spend, lost owner, or unpriced model) stops before any provider send. In a critique, the affected role fails with the refusal exception's type name in `role_outcomes[role]["error_type"]`, ending the job as `partial` if other roles succeeded or `failed` (`all_roles_failed`) if every role failed. In a revision, the refusal is logged on `revision_call_failed` with its `error_type` and flags the finding as `generation_failed`, ending the job as `partial` if another finding produced a non-`generation_failed` outcome or `failed` (`generation_failed_all`) if every attempted finding failed. Job-level `status_reason` does not say which limit refused the call; the role's `error_type` and the `revision_call_failed` log do.
+
+The runner that starts a job reconciles any open reservations for that job on exit (a runner whose start CAS returns false does not reconcile, and a deleted job row is ignored). A job whose process crashes keeps its open reservations in `model_call_reservations`, where they count conservatively at their reserved upper bound toward `COST_DAILY_BUDGET_LIMIT` for the rest of that UTC day.
+
 ## End-to-end stack
 
 `docker-compose.e2e.yml` extends `docker-compose.yml` for the journey suite only: it turns uploads and critique on with a throwaway key and serves `tests/e2e/stack_app.py`, which replaces the review model with a fixture, so no journey calls a provider. The base compose file and production keep every document feature off.
@@ -96,6 +104,7 @@ Routes in `src/api/routes/revisions.py`, all under authentication, `SessionDep` 
 - `src/services/document_jobs.py`: quota admission, CAS status transitions, deadlines and fenced commits
 - `src/services/revision/`: windowing, anti-fabrication guards, verifier gate, apply and tracked/revised rendering
 - `src/services/revision_service.py`: revision consent, budget reservation and runner
+- `src/repositories/document_job_journal.py`: `DocumentJobJournalOwner` (`document_job` journal owner for critique and revision jobs)
 - `src/repositories/uploaded_document_repository.py`: owner-scoped storage, quota ledger, fenced delete and purge
 - `src/repositories/revision_repository.py`: owner-scoped revision and item persistence
 - `src/models/db/uploaded_document.py`, `document_critique.py`, `similarity_check.py`, `document_revision.py`: ORM tables
