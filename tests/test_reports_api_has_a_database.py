@@ -1,12 +1,13 @@
 """Regression tests for the mounted reports API database wiring."""
 
 import importlib.util
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
 from fastapi import BackgroundTasks
-from sqlalchemy import inspect
+from sqlalchemy import event, inspect
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -561,3 +562,124 @@ async def test_report_detail_excludes_soft_deleted_formats(tmp_path, monkeypatch
     assert detail.download_urls == {
         "markdown": f"/api/v1/reports/{report.id}/download/markdown",
     }
+
+
+async def test_report_queries_order_by_id_as_secondary_sort_key_on_created_at_ties():
+    """Every created_at ordering must break ties with GeneratedReport.id DESC."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as connection:
+        await connection.run_sync(
+            Base.metadata.create_all,
+            tables=[GeneratedReport.__table__, ReportFormat.__table__],
+        )
+
+    user_id = uuid4()
+    organization_id = uuid4()
+    project_id = uuid4()
+    tied_time = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    low_id = UUID("10000000-0000-0000-0000-00000000000a")
+    mid_id = UUID("20000000-0000-0000-0000-00000000000b")
+    high_id = UUID("30000000-0000-0000-0000-00000000000c")
+
+    async with async_session() as seed_session:
+        repo = ReportRepository(seed_session)
+        for report_id, label in (
+            (mid_id, "Tied Mid"),
+            (low_id, "Tied Low"),
+            (high_id, "Tied High"),
+        ):
+            await repo.create_report(
+                id=report_id,
+                project_id=project_id,
+                title=label,
+                report_type="comprehensive",
+                query="Tied timestamp query",
+                user_id=user_id,
+                organization_id=organization_id,
+                generation_status="completed",
+                is_public=True,
+                created_at=tied_time,
+            )
+        await seed_session.commit()
+
+    executed_sql: list[str] = []
+
+    def _capture_sql(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        executed_sql.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _capture_sql)
+    try:
+        async with async_session() as session:
+            repo = ReportRepository(session)
+            expected_ids = [high_id, mid_id, low_id]
+
+            paged_ids = [
+                (
+                    await repo.get_by_user_id(
+                        user_id,
+                        limit=1,
+                        offset=offset,
+                        organization_id=organization_id,
+                    )
+                )[0].id
+                for offset in (0, 1, 2)
+            ]
+            assert paged_ids == expected_ids
+
+            search_ids = [
+                (
+                    await repo.search_reports(
+                        "Tied",
+                        user_id=user_id,
+                        limit=1,
+                        offset=offset,
+                        organization_id=organization_id,
+                    )
+                )[0][0].id
+                for offset in (0, 1, 2)
+            ]
+            assert search_ids == expected_ids
+
+            assert [
+                r.id
+                for r in await repo.get_by_project_id(
+                    project_id, organization_id=organization_id, user_id=user_id
+                )
+            ] == expected_ids
+            assert [
+                r.id
+                for r in await repo.get_public_reports(organization_id=organization_id)
+            ] == expected_ids
+            assert [
+                r.id
+                for r in await repo.get_reports_by_status(
+                    "completed", organization_id=organization_id, user_id=user_id
+                )
+            ] == expected_ids
+            await repo.get_failed_reports(
+                organization_id=organization_id, user_id=user_id
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", _capture_sql)
+
+    await engine.dispose()
+
+    ordered_queries = [
+        sql
+        for sql in executed_sql
+        if "ORDER BY generated_reports.created_at DESC" in sql
+    ]
+    assert len(ordered_queries) >= 6
+    for sql in ordered_queries:
+        assert (
+            "ORDER BY generated_reports.created_at DESC, generated_reports.id DESC"
+            in sql
+        )

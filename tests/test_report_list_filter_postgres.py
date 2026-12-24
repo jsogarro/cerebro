@@ -675,3 +675,61 @@ async def test_search_reports_returns_matching_report_with_live_formats(
     assert item["download_urls"] == {
         "markdown": f"/api/v1/reports/{report.id}/download/markdown",
     }
+
+
+async def test_list_and_search_reports_paginate_deterministically_when_created_at_ties(
+    pg_reports_env: tuple[AsyncClient, async_sessionmaker[AsyncSession], UUID, UUID],
+) -> None:
+    client, factory, user_id, org_id = pg_reports_env
+    tied_time = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    low_id = UUID("10000000-0000-0000-0000-00000000000a")
+    mid_id = UUID("20000000-0000-0000-0000-00000000000b")
+    high_id = UUID("30000000-0000-0000-0000-00000000000c")
+
+    async with factory() as session:
+        repo = ReportRepository(session)
+        # Insert out of ID order with identical timestamps so physical heap order
+        # differs from deterministic (created_at DESC, id DESC) order.
+        for report_id, label in (
+            (mid_id, "Tied Report Mid"),
+            (low_id, "Tied Report Low"),
+            (high_id, "Tied Report High"),
+        ):
+            await repo.create_report(
+                id=report_id,
+                title=label,
+                report_type="comprehensive",
+                query="Tied timestamp pagination",
+                user_id=user_id,
+                organization_id=org_id,
+                generation_status="completed",
+                created_at=tied_time,
+            )
+        await session.commit()
+
+    expected_ids = [str(high_id), str(mid_id), str(low_id)]
+
+    list_ids: list[str] = []
+    for page in (1, 2, 3):
+        resp = await client.get(
+            "/api/v1/reports", params={"page": page, "page_size": 1}
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["total_count"] == 3
+        assert len(body["reports"]) == 1
+        list_ids.append(body["reports"][0]["id"])
+    assert list_ids == expected_ids
+
+    search_ids: list[str] = []
+    for offset in (0, 1, 2):
+        resp = await client.post(
+            "/api/v1/reports/search",
+            json={"search_term": "Tied Report", "limit": 1, "offset": offset},
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["total_count"] == 3
+        assert len(body["reports"]) == 1
+        search_ids.append(body["reports"][0]["id"])
+    assert search_ids == expected_ids

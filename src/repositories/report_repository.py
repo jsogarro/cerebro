@@ -145,7 +145,9 @@ class ReportRepository(BaseRepository[GeneratedReport]):
             organization_id=organization_id,
             user_id=user_id,
         ).where(GeneratedReport.project_id == project_id)
-        query = query.order_by(desc(GeneratedReport.created_at))
+        query = query.order_by(
+            desc(GeneratedReport.created_at), desc(GeneratedReport.id)
+        )
 
         if limit:
             query = query.limit(limit)
@@ -183,7 +185,7 @@ class ReportRepository(BaseRepository[GeneratedReport]):
                 report_type=report_type,
             )
             .options(self._live_formats_option())
-            .order_by(desc(GeneratedReport.created_at))
+            .order_by(desc(GeneratedReport.created_at), desc(GeneratedReport.id))
             .offset(offset)
         )
 
@@ -243,7 +245,9 @@ class ReportRepository(BaseRepository[GeneratedReport]):
                 GeneratedReport.generation_status == "completed",
             )
         )
-        query = query.order_by(desc(GeneratedReport.created_at))
+        query = query.order_by(
+            desc(GeneratedReport.created_at), desc(GeneratedReport.id)
+        )
         query = query.offset(offset).limit(limit)
 
         result = await self.session.execute(query)
@@ -300,7 +304,7 @@ class ReportRepository(BaseRepository[GeneratedReport]):
 
         query = (
             query.options(self._live_formats_option())
-            .order_by(desc(GeneratedReport.created_at))
+            .order_by(desc(GeneratedReport.created_at), desc(GeneratedReport.id))
             .offset(offset)
             .limit(limit)
         )
@@ -323,7 +327,9 @@ class ReportRepository(BaseRepository[GeneratedReport]):
             organization_id=organization_id,
             user_id=user_id,
         ).where(GeneratedReport.generation_status == status)
-        query = query.order_by(desc(GeneratedReport.created_at))
+        query = query.order_by(
+            desc(GeneratedReport.created_at), desc(GeneratedReport.id)
+        )
 
         if limit:
             query = query.limit(limit)
@@ -363,7 +369,9 @@ class ReportRepository(BaseRepository[GeneratedReport]):
         if since:
             query = query.filter(GeneratedReport.created_at >= since)
 
-        query = query.order_by(desc(GeneratedReport.created_at))
+        query = query.order_by(
+            desc(GeneratedReport.created_at), desc(GeneratedReport.id)
+        )
         query = query.limit(limit)
 
         result = await self.session.execute(query)
