@@ -30,6 +30,7 @@ SECRET_SETTING_NAMES: Final[tuple[str, ...]] = (
     "OPENALEX_API_KEY",
     "LANGFUSE_PUBLIC_KEY",
     "LANGFUSE_SECRET_KEY",
+    "TOOL_BOUNDARY_REPLAY_HMAC_KEY",
 )
 
 _COMMA_DELIMITED_SECRET_SETTINGS: Final[frozenset[str]] = frozenset(
