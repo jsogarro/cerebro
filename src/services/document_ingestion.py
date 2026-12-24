@@ -40,8 +40,12 @@ from src.core.memory_encryption import (
 from src.core.untrusted_text import strip_invisible
 from src.models.db.session import tenant_session
 from src.models.db.uploaded_document import UploadedDocument
-from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
+from src.services.document_fence import (
+    clear_upload_locator_annotations,
+    invalidate_upload_evidence,
+    lock_documents,
+)
 
 logger = get_logger()
 
@@ -439,6 +443,31 @@ async def ingest(
     )
 
 
+async def _clear_expired_upload_annotations(
+    app_session_factory: Callable[[], AsyncSession],
+    expired_rows: list[tuple[uuid.UUID, uuid.UUID]],
+) -> set[uuid.UUID]:
+    docs_by_org: dict[uuid.UUID, list[uuid.UUID]] = {}
+    for doc_id, org_id in expired_rows:
+        docs_by_org.setdefault(org_id, []).append(doc_id)
+
+    cleared_ids: set[uuid.UUID] = set()
+    for org_id, doc_ids in docs_by_org.items():
+        try:
+            async with tenant_session(app_session_factory, org_id) as app_session:
+                await lock_documents(app_session, doc_ids)
+                await clear_upload_locator_annotations(app_session, org_id, doc_ids)
+                await app_session.commit()
+            cleared_ids.update(doc_ids)
+        except (SQLAlchemyError, OSError) as error:
+            logger.warning(
+                "upload_locator_clear_failed",
+                organization_id=str(org_id),
+                error=type(error).__name__,
+            )
+    return cleared_ids
+
+
 async def _invalidate_purged_upload_artifacts(
     app_session_factory: Callable[[], AsyncSession],
     purged_rows: tuple[tuple[uuid.UUID, uuid.UUID], ...],
@@ -452,7 +481,8 @@ async def _invalidate_purged_upload_artifacts(
     for org_id, doc_ids in docs_by_org.items():
         try:
             async with tenant_session(app_session_factory, org_id) as app_session:
-                await ArtifactRepository(app_session).invalidate_upload_artifacts(
+                await invalidate_upload_evidence(
+                    app_session,
                     org_id,
                     doc_ids,
                     trigger="retention_expired",
@@ -482,18 +512,44 @@ async def run_purge_loop(
     while True:
         try:
             now = datetime.now(UTC)
-            async with session_factory() as session:
-                purged = await UploadedDocumentRepository(session, None).purge_expired(
-                    now
+            if app_session_factory is not None:
+                async with session_factory() as session:
+                    expired_rows = await UploadedDocumentRepository(
+                        session, None
+                    ).list_expired_documents(now)
+                cleared_ids = (
+                    await _clear_expired_upload_annotations(
+                        app_session_factory, expired_rows
+                    )
+                    if expired_rows
+                    else set()
                 )
-                await session.commit()
-            purged_rows = getattr(purged, "purged", ())
-            if purged_rows and app_session_factory is not None:
-                await _invalidate_purged_upload_artifacts(
-                    app_session_factory,
-                    purged_rows,
-                    purged_at=now,
-                )
+                async with session_factory() as session:
+                    purged = await UploadedDocumentRepository(
+                        session, None
+                    ).purge_expired(now, document_ids=cleared_ids)
+                    await session.commit()
+                purged_rows = getattr(purged, "purged", ())
+                if purged_rows:
+                    await _invalidate_purged_upload_artifacts(
+                        app_session_factory,
+                        purged_rows,
+                        purged_at=now,
+                    )
+            else:
+                async with session_factory() as session:
+                    repo = UploadedDocumentRepository(session, None)
+                    expired_rows = await repo.list_expired_documents(now)
+                    docs_by_org: dict[uuid.UUID, list[uuid.UUID]] = {}
+                    for doc_id, org_id in expired_rows:
+                        docs_by_org.setdefault(org_id, []).append(doc_id)
+                    cleared_ids = set()
+                    for org_id, doc_ids in docs_by_org.items():
+                        await lock_documents(session, doc_ids)
+                        await clear_upload_locator_annotations(session, org_id, doc_ids)
+                        cleared_ids.update(doc_ids)
+                    purged = await repo.purge_expired(now, document_ids=cleared_ids)
+                    await session.commit()
             logger.info("documents_purged", count=int(purged))
         except (SQLAlchemyError, OSError) as error:
             logger.warning("document_purge_failed", error=type(error).__name__)

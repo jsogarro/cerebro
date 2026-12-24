@@ -28,11 +28,11 @@ from src.models.db.similarity_check import EgressEvent
 from src.models.db.uploaded_document import UploadedDocument, UsageLedger
 from src.models.db.user import User
 from src.models.db.workflow_checkpoint import WorkflowCheckpoint
-from src.repositories.artifact_repository import ArtifactRepository
 from src.security.audit_logger import AuditLogger, AuditPersistenceError
 from src.services.document_fence import (
     AsyncHook,
     fence_and_delete_documents_with_prefixes,
+    invalidate_upload_evidence,
 )
 from src.services.document_jobs import cancel_all
 
@@ -197,13 +197,10 @@ async def delete_user_gdpr(
 
     upload_evidence_artifacts_invalidated = 0
     if docs_by_org:
-        artifact_repo = ArtifactRepository(db)
         for org_id, doc_ids in docs_by_org.items():
             await set_postgres_tenant_context(db, str(org_id))
-            upload_evidence_artifacts_invalidated += (
-                await artifact_repo.invalidate_upload_artifacts(
-                    org_id, doc_ids, trigger="gdpr_erasure"
-                )
+            upload_evidence_artifacts_invalidated += await invalidate_upload_evidence(
+                db, org_id, doc_ids, trigger="gdpr_erasure"
             )
 
     # Commit database erasure first so FORCE RLS tenant scoping is durable,

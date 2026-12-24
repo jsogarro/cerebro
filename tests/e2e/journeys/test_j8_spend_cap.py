@@ -109,7 +109,7 @@ async def test_run_is_refused_at_the_daily_cap_and_ledger_matches(
         json={
             "workflow_id": "research.single-worker",
             "objective": "Summarize recent literature on sleep and memory",
-            "dry_run": True,
+            "dry_run": False,
         },
     )
     assert refused.status_code == 429, refused.text
@@ -127,7 +127,7 @@ async def test_run_is_refused_at_the_daily_cap_and_ledger_matches(
         json={
             "workflow_id": "research.single-worker",
             "objective": "Summarize recent literature on sleep and memory",
-            "dry_run": True,
+            "dry_run": False,
         },
     )
     assert bob_launch.status_code == 201, bob_launch.text
