@@ -341,25 +341,10 @@ class _FencedCallJournal:
     ) -> None:
         self._inner = inner
         self._fence_check = fence_check
-
-    async def reserve(
-        self,
-        call_id: str,
-        *,
-        tokens: int,
-        cost_usd: Decimal,
-        price_digest: str,
-        fencing_token: int | None = None,
-        attempt_ref: str | None = None,
-    ) -> None:
-        await self._inner.reserve(
-            call_id,
-            tokens=tokens,
-            cost_usd=cost_usd,
-            price_digest=price_digest,
-            fencing_token=fencing_token,
-            attempt_ref=attempt_ref,
-        )
+        self.reserve = inner.reserve
+        self.settle_known = inner.settle_known
+        self.settle_unknown = inner.settle_unknown
+        self.release_unsent = inner.release_unsent
 
     async def mark_may_have_sent(
         self, call_id: str, *, fencing_token: int | None = None
@@ -367,31 +352,6 @@ class _FencedCallJournal:
         if not await self._fence_check():
             raise asyncio.CancelledError("document deletion fence invalidated")
         await self._inner.mark_may_have_sent(call_id, fencing_token=fencing_token)
-
-    async def settle_known(
-        self,
-        call_id: str,
-        *,
-        tokens: int,
-        cost_usd: Decimal,
-        fencing_token: int | None = None,
-    ) -> bool:
-        return await self._inner.settle_known(
-            call_id,
-            tokens=tokens,
-            cost_usd=cost_usd,
-            fencing_token=fencing_token,
-        )
-
-    async def settle_unknown(
-        self, call_id: str, *, fencing_token: int | None = None
-    ) -> bool:
-        return await self._inner.settle_unknown(call_id, fencing_token=fencing_token)
-
-    async def release_unsent(
-        self, call_id: str, *, fencing_token: int | None = None
-    ) -> bool:
-        return await self._inner.release_unsent(call_id, fencing_token=fencing_token)
 
 
 def make_document_job_governor(

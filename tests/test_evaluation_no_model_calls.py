@@ -66,14 +66,16 @@ def _write_pinned(tmp_path: Path, name: str, payload: object) -> tuple[str, str]
 def _install_transport_counter(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     transport_calls: list[str] = []
 
-    async def count_async_httpx(
-        self: Any, request: Any, *args: Any, **kw: Any
-    ) -> Any:
-        transport_calls.append(f"{type(self).__module__}.{type(self).__name__}:{request.url}")
+    async def count_async_httpx(self: Any, request: Any, *args: Any, **kw: Any) -> Any:
+        transport_calls.append(
+            f"{type(self).__module__}.{type(self).__name__}:{request.url}"
+        )
         raise AssertionError(f"unexpected async HTTP call to {request.url}")
 
     def count_sync_httpx(self: Any, request: Any, *args: Any, **kw: Any) -> Any:
-        transport_calls.append(f"{type(self).__module__}.{type(self).__name__}:{request.url}")
+        transport_calls.append(
+            f"{type(self).__module__}.{type(self).__name__}:{request.url}"
+        )
         raise AssertionError(f"unexpected sync HTTP call to {request.url}")
 
     def count_urlopen(url: Any, *args: Any, **kw: Any) -> Any:

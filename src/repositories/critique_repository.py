@@ -131,7 +131,7 @@ class CritiqueRepository:
     def _owned(
         self,
         query: _SelectT,
-        model: type[DocumentCritique] | type[CritiqueFinding],
+        model: type[DocumentCritique] | type[CritiqueFinding] | type[DocumentRevision],
         org: uuid.UUID,
         user: uuid.UUID,
     ) -> _SelectT:

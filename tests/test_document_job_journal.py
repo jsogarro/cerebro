@@ -1069,22 +1069,32 @@ async def test_unpriced_model_is_refused_with_zero_calls(
 
 
 async def test_changing_critique_model_id_alone_does_not_inherit_flash_pricing(
-    factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    factory: async_sessionmaker[AsyncSession],
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Changing CRITIQUE_MODEL_ID alone must leave the new ID unpriced and produce zero sends."""
+    import importlib.util
     from pathlib import Path
 
     source = Path(critique_service.__file__).read_text()
     target = f'CRITIQUE_MODEL_ID = "{CRITIQUE_MODEL_ID}"'
     assert target in source
-    modified = source.replace(target, 'CRITIQUE_MODEL_ID = "gemini-2.5-pro"', 1)
+    modified_path = tmp_path / "critique_service_model_id_probe.py"
+    modified_path.write_text(
+        source.replace(target, 'CRITIQUE_MODEL_ID = "gemini-2.5-pro"', 1)
+    )
 
-    namespace: dict[str, Any] = {"__name__": "_critique_service_pricing_probe"}
-    exec(compile(modified, critique_service.__file__, "exec"), namespace)
+    spec = importlib.util.spec_from_file_location(
+        "_critique_service_pricing_probe", modified_path
+    )
+    assert spec is not None and spec.loader is not None
+    probe_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe_module)
 
-    assert namespace["CRITIQUE_MODEL_ID"] == "gemini-2.5-pro"
-    assert "gemini-2.5-pro" not in namespace["DOCUMENT_MODEL_PRICING"]
-    assert "gemini-2.5-flash" in namespace["DOCUMENT_MODEL_PRICING"]
+    assert probe_module.CRITIQUE_MODEL_ID == "gemini-2.5-pro"
+    assert "gemini-2.5-pro" not in probe_module.DOCUMENT_MODEL_PRICING
+    assert "gemini-2.5-flash" in probe_module.DOCUMENT_MODEL_PRICING
 
     doc_id = await _seed_document(factory)
     critique_id = await _seed_critique(factory, doc_id, status="running")
@@ -1105,8 +1115,8 @@ async def test_changing_critique_model_id_alone_does_not_inherit_flash_pricing(
             max_cost_usd=Decimal("10.00"),
         ),
     )
-    new_model_id = namespace["CRITIQUE_MODEL_ID"]
-    govern = namespace["make_document_job_governor"](
+    new_model_id = probe_module.CRITIQUE_MODEL_ID
+    govern = probe_module.make_document_job_governor(
         journal=journal, model_id=new_model_id
     )
     model = GeminiReviewModel(_chat(new_model_id), _serial_limiter()).governed(govern)
@@ -1499,14 +1509,10 @@ async def test_partial_gemini_sdk_usage_report_settles_unknown_and_blocks_next_c
     )
     journal_zero_out = _journal(factory, job_kind="critique", job_id=critique_zero_out)
     model_zero_out = GeminiReviewModel(chat_zero_out, _serial_limiter()).governed(
-        make_document_job_governor(
-            journal=journal_zero_out, model_id=CRITIQUE_MODEL_ID
-        )
+        make_document_job_governor(journal=journal_zero_out, model_id=CRITIQUE_MODEL_ID)
     )
     await model_zero_out.complete("zero-out")
-    (row_zero,) = await _reservations(
-        factory, owner_id=f"critique:{critique_zero_out}"
-    )
+    (row_zero,) = await _reservations(factory, owner_id=f"critique:{critique_zero_out}")
     assert row_zero.settlement_state == "settled_unknown"
 
 
@@ -1744,9 +1750,7 @@ async def test_exit_path_reconciles_own_job_only(
     # 10c: Job row deleted mid-run -> deletion transaction reconciles open rows while the
     # owner exists, and the runner's exit reconcile handles OwnerLostError cleanly.
     job_c = await _seed_critique(factory, doc_id, status="queued")
-    reserved_call = await seed_open_row(
-        f"critique:{job_c}", dispatch_state="reserved"
-    )
+    reserved_call = await seed_open_row(f"critique:{job_c}", dispatch_state="reserved")
     marked_call = await seed_open_row(
         f"critique:{job_c}", dispatch_state="may_have_sent"
     )
@@ -1802,9 +1806,7 @@ async def test_exit_path_reconciles_own_job_only(
     # 10d: Deleting a revision directly or deleting the parent document also reconciles open rows.
     job_d = await _seed_critique(factory, doc_id, status="succeeded")
     rev_d = await _seed_revision(factory, job_d, status="running")
-    rev_d_reserved = await seed_open_row(
-        f"revision:{rev_d}", dispatch_state="reserved"
-    )
+    rev_d_reserved = await seed_open_row(f"revision:{rev_d}", dispatch_state="reserved")
     rev_d_marked = await seed_open_row(
         f"revision:{rev_d}", dispatch_state="may_have_sent"
     )
