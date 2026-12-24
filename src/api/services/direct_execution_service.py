@@ -58,6 +58,7 @@ from src.core.observability import (
     run_recovery_skipped_total,
 )
 from src.core.telemetry import count_tokens, telemetry_enabled
+from src.core.tracing import run_trace_id
 from src.models.db.run_event import EVENT_ENVELOPE_VERSION
 from src.models.db.session import tenant_session
 from src.repositories.artifact_repository import ArtifactRepository
@@ -1747,9 +1748,11 @@ class DirectExecutionService:
         the lease was lost is refused before it is reserved, and a dead
         owner's open calls can be settled from the journal.
         """
+        run = execution_status._run
         journal = self._model_call_journal(execution_status)
         if (
             journal is None
+            or run is None
             or execution_status._fencing_token is None
             or execution_status._attempt is None
         ):
@@ -1763,6 +1766,7 @@ class DirectExecutionService:
                 fencing_token=execution_status._fencing_token,
                 attempt_ref=execution_status._attempt.attempt_id,
                 max_attempts=settings.MODEL_ROUTER_MAX_RETRIES,
+                trace_parent=run_trace_id(run.run_id),
             )
         }
 
