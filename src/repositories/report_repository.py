@@ -166,6 +166,16 @@ class ReportRepository(BaseRepository[GeneratedReport]):
             ReportFormat.format_type,
         )
 
+    @staticmethod
+    def _live_formats_metadata_option() -> Any:
+        """Load live format metadata without pulling large content blobs."""
+        formats_attr = cast(Any, GeneratedReport.formats)
+        return (
+            selectinload(formats_attr.and_(ReportFormat.deleted_at.is_(None)))
+            .defer(ReportFormat.content_text)
+            .defer(ReportFormat.content_binary)
+        )
+
     async def get_by_user_id(
         self,
         user_id: UUID,
@@ -660,7 +670,7 @@ class ReportRepository(BaseRepository[GeneratedReport]):
                 organization_id=organization_id,
                 user_id=user_id,
             )
-            .options(self._live_formats_option())
+            .options(self._live_formats_metadata_option())
             .where(GeneratedReport.id == _normalize_uuid(report_id, "report_id"))
         )
 
