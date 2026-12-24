@@ -7006,6 +7006,53 @@ def test_sanitize_external_source_uri_caps_length_at_2048_chars() -> None:
     assert "cerebro:source_uri" not in doc["entity"]["cerebro:evidence.ev-uri-2049"]
 
 
+def test_sanitize_doi_and_decode_variants_reject_and_never_cache_oversized_inputs() -> (
+    None
+):
+    from src.core.acquisition.search_result import MAX_SOURCE_URI_LENGTH
+    from src.core.claims._provenance_redaction import (
+        _decode_variants,
+        _decode_variants_cached,
+        _sanitize_doi,
+        _SecretMatcher,
+    )
+
+    matcher = _SecretMatcher.build(frozenset())
+    _decode_variants_cached.cache_clear()
+    assert _decode_variants_cached.cache_info().currsize == 0
+
+    # Oversized DOI inputs (including percent-encoded characters) must be rejected
+    # before decoding and must NOT be retained in _decode_variants_cached.
+    oversized_dois = (
+        "10.1000/" + ("a%20" * 1024),
+        "doi:10.1000/" + ("b%2F" * 1024),
+        "https://doi.org/10.1000/" + ("c%20" * 1024),
+        "10.1000/" + ("d" * (MAX_SOURCE_URI_LENGTH - 16 - len("10.1000/") + 1)) + "%20",
+    )
+    for raw_doi in oversized_dois:
+        assert _sanitize_doi(raw_doi, matcher=matcher) is None
+
+    assert _decode_variants_cached.cache_info().currsize == 0
+
+    # Even direct _decode_variants calls above the length bound must decode accurately
+    # without retaining oversized strings in the global LRU cache.
+    oversized_text = "x" * MAX_SOURCE_URI_LENGTH + "%20y"
+    variants, converged = _decode_variants(oversized_text)
+    assert converged is True
+    assert ("x" * MAX_SOURCE_URI_LENGTH + " y") in variants
+    assert _decode_variants_cached.cache_info().currsize == 0
+
+    # Valid DOIs at the canonical_doi boundary remain accepted.
+    max_bare_doi = "10.1000/" + ("a" * (MAX_SOURCE_URI_LENGTH - 16 - len("10.1000/")))
+    assert len(max_bare_doi) == MAX_SOURCE_URI_LENGTH - 16
+    assert _sanitize_doi(max_bare_doi, matcher=matcher) == max_bare_doi
+    assert (
+        _sanitize_doi(f"https://doi.org/{max_bare_doi}", matcher=matcher)
+        == max_bare_doi
+    )
+    assert _sanitize_doi(f"doi:{max_bare_doi}", matcher=matcher) == max_bare_doi
+
+
 def test_build_run_provenance_scales_with_1kb_percent_encoded_queries() -> None:
     import time
     from dataclasses import replace

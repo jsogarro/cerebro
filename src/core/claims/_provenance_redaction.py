@@ -18,7 +18,7 @@ from urllib.parse import (
     urlunsplit,
 )
 
-from src.core.acquisition.search_result import canonical_doi
+from src.core.acquisition.search_result import MAX_SOURCE_URI_LENGTH, canonical_doi
 from src.core.contracts.redaction import (
     MIN_REDACTABLE_SECRET_LENGTH,
     REDACTION_MARKER,
@@ -30,7 +30,9 @@ _AUTHORITY_DELIMITERS: Final[str] = "/?#&; \t\r\n"
 
 _MAX_PERCENT_DECODE_ROUNDS: Final[int] = 3
 
-_MAX_EXTERNAL_SOURCE_URI_LEN: Final[int] = 2048
+_MAX_EXTERNAL_SOURCE_URI_LEN: Final[int] = MAX_SOURCE_URI_LENGTH
+
+_MAX_DECODE_CACHE_INPUT_LEN: Final[int] = MAX_SOURCE_URI_LENGTH
 
 _QUERY_CREDENTIAL_EXACT: Final[frozenset[str]] = frozenset(
     {"sig", "jwt", "session", "key", "tempurlsig", "code", "ticket"}
@@ -195,8 +197,7 @@ class _SecretMatcher:
         return cleaned
 
 
-@lru_cache(maxsize=4096)
-def _decode_variants_cached(text: str) -> tuple[tuple[str, ...], bool]:
+def _decode_variants_uncached(text: str) -> tuple[tuple[str, ...], bool]:
     seen: set[str] = {text}
     results: list[str] = []
     frontier: list[str] = [text]
@@ -218,9 +219,16 @@ def _decode_variants_cached(text: str) -> tuple[tuple[str, ...], bool]:
     return tuple(results), converged
 
 
+@lru_cache(maxsize=4096)
+def _decode_variants_cached(text: str) -> tuple[tuple[str, ...], bool]:
+    return _decode_variants_uncached(text)
+
+
 def _decode_variants(text: str) -> tuple[tuple[str, ...], bool]:
     if "%" not in text and "+" not in text:
         return (), True
+    if len(text) > _MAX_DECODE_CACHE_INPUT_LEN:
+        return _decode_variants_uncached(text)
     return _decode_variants_cached(text)
 
 
@@ -822,14 +830,19 @@ def _has_unsafe_doi_content(text: str, *, matcher: _SecretMatcher) -> bool:
 
 def _sanitize_doi(raw: str, *, matcher: _SecretMatcher) -> str | None:
     cleaned = raw.strip()
-    if not cleaned or "\\" in cleaned or _CONTROL_CHAR_RE.search(cleaned) is not None:
-        return None
-    if _has_unsafe_doi_content(cleaned, matcher=matcher):
+    if (
+        not cleaned
+        or len(cleaned) > _MAX_EXTERNAL_SOURCE_URI_LEN
+        or "\\" in cleaned
+        or _CONTROL_CHAR_RE.search(cleaned) is not None
+    ):
         return None
     doi = canonical_doi(cleaned)
     if doi is None or not _is_safe_doi(doi):
         return None
-    if _has_unsafe_doi_content(doi, matcher=matcher):
+    if _has_unsafe_doi_content(cleaned, matcher=matcher):
+        return None
+    if doi != cleaned and _has_unsafe_doi_content(doi, matcher=matcher):
         return None
     return doi
 
