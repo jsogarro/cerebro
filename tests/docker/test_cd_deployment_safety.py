@@ -8456,6 +8456,118 @@ def test_make_k8s_deploy_reuses_cd_pre_and_post_migration_safety_checks(
     ), f"HPA must never be applied on {case_name}"
 
 
+@pytest.mark.parametrize(
+    ("case_name", "job_image", "expected_err"),
+    [
+        (
+            "migration_job_mutable_tag",
+            "gcr.io/PROJECT_ID/research-platform-api:latest",
+            "not pinned by digest",
+        ),
+        (
+            "migration_job_different_valid_digest",
+            f"gcr.io/PROJECT_ID/research-platform-api@sha256:{'b' * 64}",
+            "does not match",
+        ),
+    ],
+)
+def test_make_k8s_deploy_rejects_unpinned_or_mismatched_migration_job_image_before_apply(
+    tmp_path: Path,
+    case_name: str,
+    job_image: str,
+    expected_err: str,
+) -> None:
+    """Manual k8s_deploy.py and both validators must require Job/research-db-migrate and Deployment/research-api to share the same non-placeholder digest before applying anything."""
+    import importlib.util
+
+    pinned_dir = _prepare_pinned_k8s_dir(tmp_path)
+    # Pin Deployment/research-api directly to sha256:aaaa... while setting Job/research-db-migrate
+    # to the test's unpinned or mismatched image, removing the shared image transformer.
+    kust_path = pinned_dir / "kustomization.yaml"
+    kust_doc = yaml.safe_load(kust_path.read_text(encoding="utf-8"))
+    kust_doc["images"] = [
+        img
+        for img in kust_doc.get("images", [])
+        if img.get("name") != "gcr.io/PROJECT_ID/research-platform-api"
+    ]
+    kust_path.write_text(yaml.safe_dump(kust_doc), encoding="utf-8")
+
+    dep_path = pinned_dir / "deployment-api.yaml"
+    dep_doc = yaml.safe_load(dep_path.read_text(encoding="utf-8"))
+    dep_doc["spec"]["template"]["spec"]["containers"][0]["image"] = (
+        f"gcr.io/PROJECT_ID/research-platform-api@sha256:{'a' * 64}"
+    )
+    dep_path.write_text(yaml.safe_dump(dep_doc), encoding="utf-8")
+
+    job_path = pinned_dir / "job-migrate.yaml"
+    job_doc = yaml.safe_load(job_path.read_text(encoding="utf-8"))
+    job_doc["spec"]["template"]["spec"]["containers"][0]["image"] = job_image
+    job_path.write_text(yaml.safe_dump(job_doc), encoding="utf-8")
+
+    # 1. Verify cd_cutover_gate._verify_rendered_target_workloads independently rejects it.
+    built = subprocess.run(
+        ["kustomize", "build", str(pinned_dir)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    rendered_docs = [d for d in yaml.safe_load_all(built.stdout) if d]
+    gate_spec = importlib.util.spec_from_file_location(
+        "cd_cutover_gate_job_image_test",
+        REPO_ROOT / "scripts" / "cd_cutover_gate.py",
+    )
+    assert gate_spec is not None and gate_spec.loader is not None
+    gate_mod = importlib.util.module_from_spec(gate_spec)
+    sys.modules["cd_cutover_gate_job_image_test"] = gate_mod
+    try:
+        gate_spec.loader.exec_module(gate_mod)
+        with pytest.raises(SystemExit) as exc_info:
+            gate_mod._verify_rendered_target_workloads(rendered_docs, "research-platform")
+        assert expected_err in str(exc_info.value).lower()
+    finally:
+        sys.modules.pop("cd_cutover_gate_job_image_test", None)
+
+    # 2. Verify scripts/k8s_deploy.py rejects it before any kubectl call (not even Namespace apply).
+    state = {
+        "namespaces": [],
+        "deployments": [],
+        "pods": [],
+        "hpas": [],
+        "jobs": [],
+        "services": [],
+        "externalsecrets": [],
+        "secrets": _default_secrets_bundle("research-platform"),
+        "refresh_behavior": "advance",
+        "job_behavior": "complete",
+    }
+    case_dir = tmp_path / case_name
+    bin_dir, _, log_file = _write_stub_kubectl(case_dir, state)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "EXTERNAL_SECRET_SYNC_TIMEOUT_SECONDS": "10",
+        "EXTERNAL_SECRET_POLL_INTERVAL_SECONDS": "0.05",
+    }
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "k8s_deploy.py"), str(pinned_dir)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0, (
+        f"scripts/k8s_deploy.py MUST reject {case_name} before applying anything!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    assert expected_err in proc.stderr.lower(), (
+        f"Expected {expected_err!r} in stderr for {case_name}; got: {proc.stderr!r}"
+    )
+    assert _read_calls(log_file) == [], (
+        f"No kubectl calls (not even Namespace apply) may run on {case_name}: {_read_calls(log_file)}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Wave B Step 4B: Build-job cluster credential scope
 # ---------------------------------------------------------------------------

@@ -81,6 +81,8 @@ _MIG_FORBIDDEN_ENV_VARS: tuple[str, ...] = (
     "ROLES_ADMIN_DATABASE_URL",
 )
 _ENV_FROM_ALLOWED_KEYS: frozenset[str] = frozenset({"prefix", "configMapRef", "secretRef"})
+_IMAGE_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+_PLACEHOLDER_DIGEST = "@sha256:" + "0" * 64
 
 
 @dataclass(frozen=True)
@@ -2203,6 +2205,32 @@ def _snapshot_cluster(target_ns: str) -> ClusterSnapshot:
     )
 
 
+def _verified_workload_image_digest(workload_label: str, pod_spec: object) -> str:
+    if not isinstance(pod_spec, dict):
+        raise SystemExit(f"ERROR: {workload_label} lacks verifiable pod spec")
+    containers = pod_spec.get("containers")
+    if not isinstance(containers, list) or not containers:
+        raise SystemExit(f"ERROR: {workload_label} lacks verifiable containers spec")
+    init_containers = pod_spec.get("initContainers") or []
+    if not isinstance(init_containers, list):
+        raise SystemExit(f"ERROR: {workload_label} has malformed initContainers")
+    digests: set[str] = set()
+    for cont in (*init_containers, *containers):
+        image = cont.get("image") if isinstance(cont, dict) else None
+        match = _IMAGE_DIGEST_RE.search(image) if isinstance(image, str) else None
+        if match is None:
+            raise SystemExit(f"ERROR: {workload_label} image {image!r} is not pinned by digest")
+        digest = match.group(0)
+        if digest == _PLACEHOLDER_DIGEST:
+            raise SystemExit(
+                f"ERROR: {workload_label} image {image!r} carries the placeholder digest"
+            )
+        digests.add(digest)
+    if len(digests) != 1:
+        raise SystemExit(f"ERROR: {workload_label} containers use mismatched image digests")
+    return next(iter(digests))
+
+
 def _verify_rendered_target_workloads(
     rendered_docs: list[dict[str, Any]],
     target_ns: str,
@@ -2218,10 +2246,11 @@ def _verify_rendered_target_workloads(
     )
     if rendered_dep is None:
         raise SystemExit("ERROR: Rendered manifest missing Deployment/research-api")
+    dep_pod_spec = ((rendered_dep.get("spec") or {}).get("template") or {}).get("spec")
     verify_workload_env_sources(
         target_ns,
         "Rendered Deployment/research-api template",
-        ((rendered_dep.get("spec") or {}).get("template") or {}).get("spec"),
+        dep_pod_spec,
         EnvSourcePolicy(
             expected_ref_name="research-platform-secrets",
             primary_container_name="api",
@@ -2243,10 +2272,11 @@ def _verify_rendered_target_workloads(
     )
     if rendered_job is None:
         raise SystemExit("ERROR: Rendered manifest missing Job/research-db-migrate")
+    job_pod_spec = ((rendered_job.get("spec") or {}).get("template") or {}).get("spec")
     verify_workload_env_sources(
         target_ns,
         "Rendered Job/research-db-migrate template",
-        ((rendered_job.get("spec") or {}).get("template") or {}).get("spec"),
+        job_pod_spec,
         EnvSourcePolicy(
             expected_ref_name="research-platform-migration-secrets",
             primary_container_name="migrate",
@@ -2257,6 +2287,13 @@ def _verify_rendered_target_workloads(
             live_secret_keys=frozenset(_MIG_REQUIRED_ENV_VARS),
         ),
     )
+    api_digest = _verified_workload_image_digest("Deployment/research-api", dep_pod_spec)
+    mig_digest = _verified_workload_image_digest("Job/research-db-migrate", job_pod_spec)
+    if mig_digest != api_digest:
+        raise SystemExit(
+            f"ERROR: Job/research-db-migrate image digest {mig_digest!r} does not match "
+            f"Deployment/research-api digest {api_digest!r}"
+        )
 
 
 def _extract_target_external_secret_refs(
