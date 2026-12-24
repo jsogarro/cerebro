@@ -124,6 +124,35 @@ class TestCLICommands:
         assert result.exit_code == 0
         assert "Unknown configuration key: api_key_configured" in result.output
 
+    def test_config_show_and_set_mask_auth_token(self, runner, monkeypatch) -> None:
+        token = "secret-bearer-token-9876"
+        fresh_config = CLIConfig(auth_token=token)
+        monkeypatch.setattr("src.cli.main.config", fresh_config)
+
+        show_all = runner.invoke(cli, ["config", "show"])
+        assert show_all.exit_code == 0, show_all.output
+        assert token not in show_all.output
+        assert "auth_token: ***9876" in show_all.output
+
+        show_key = runner.invoke(cli, ["config", "show", "auth_token"])
+        assert show_key.exit_code == 0, show_key.output
+        assert token not in show_key.output
+        assert show_key.output.strip() == "auth_token: ***9876"
+
+        new_token = "rotated-secret-value-4321"
+        set_res = runner.invoke(cli, ["config", "set", "auth_token", new_token])
+        assert set_res.exit_code == 0, set_res.output
+        assert new_token not in set_res.output
+        assert "Set auth_token = ***4321" in set_res.output
+        assert fresh_config.auth_token == new_token
+
+        short_token = "abcd"
+        set_short = runner.invoke(cli, ["config", "set", "auth_token", short_token])
+        assert set_short.exit_code == 0, set_short.output
+        assert short_token not in set_short.output
+        assert "Set auth_token = ***" in set_short.output
+        assert fresh_config.auth_token == short_token
+
 
 class TestProjectCommands:
     """Test project-related commands."""
