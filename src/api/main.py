@@ -472,9 +472,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         )
         # Tests may explicitly place a trusted resolver on application state
         # before entering this lifespan, which takes priority. Otherwise,
-        # production wires the durable, DB-backed resolver without warming
-        # historical snapshots at startup; live authority resolution uses
-        # tenant-scoped async DB lookups (``resolve_async``).
+        # production wires the durable, DB-backed resolver for tenant-scoped
+        # async DB lookups (``resolve_async``).
         existing_resolver = getattr(app.state, "execution_authority_resolver", None)
         if existing_resolver is not None:
             direct_execution_service.execution_authority_resolver = existing_resolver

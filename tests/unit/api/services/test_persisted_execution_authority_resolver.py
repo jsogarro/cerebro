@@ -2,9 +2,8 @@
 
 No database is involved here: these tests pin the contract-preserving
 serialize/deserialize round-trip and the cache-read semantics of ``resolve``,
-independent of how the cache gets populated (``register``/
-``warm_from_snapshots`` are exercised against a real Postgres testcontainer
-under ``tests/integration/``).
+independent of how the cache gets populated (``register`` is exercised against
+a real Postgres testcontainer under ``tests/integration/``).
 """
 
 from datetime import UTC, datetime, timedelta
