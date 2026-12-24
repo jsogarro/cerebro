@@ -2253,6 +2253,124 @@ def test_deployment_guide_uses_presence_only_secret_check_without_base64_dump() 
     assert "refreshTime" in guide
 
 
+def test_deployment_guide_externalsecret_command_and_walkthroughs_match_eso_v1beta1_gate() -> (
+    None
+):
+    """Operator command and staging/production walkthroughs must check status.syncedResourceVersion, refreshTime, and target Secret sync proof rather than observedGeneration."""
+    guide = GUIDE_PATH.read_text(encoding="utf-8")
+    assert "observedGeneration" not in guide, (
+        "ESO v1beta1 does not expose observedGeneration; guide must reference status.syncedResourceVersion instead"
+    )
+
+    es_blocks = [
+        textwrap.dedent(block).strip()
+        for block in re.findall(r"```bash\n(.*?)\n\s*```", guide, re.DOTALL)
+        if "force-sync" in block and "research-platform-secrets" in block
+    ]
+    assert len(es_blocks) == 1, f"Expected 1 ExternalSecret operator bash block, found {len(es_blocks)}"
+    op_cmd = es_blocks[0]
+    assert ".status.syncedResourceVersion" in op_cmd
+    assert ".status.refreshTime" in op_cmd
+    assert "cerebro.research-platform.io/sync-token" in op_cmd
+    assert "resourceVersion" in op_cmd
+
+    py_match = re.search(r"python3 -c '\n(.*?)\n'", op_cmd, re.DOTALL)
+    assert py_match, "Expected executable python3 target-Secret verification snippet in operator bash block"
+    py_snippet = py_match.group(1)
+
+    canary_hmac = "CANARY_GUIDE_HMAC_VALUE_1234567890"
+    canary_prev = '["CANARY_GUIDE_PREV_VALUE_1234567890"]'
+    token = "2026-12-24T01:30:00Z"
+
+    def _run_secret_check(secret_obj: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", py_snippet],
+            input=json.dumps(secret_obj),
+            env={**os.environ, "SYNC_TOKEN": token},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    synced_secret = _make_secret(
+        "production",
+        "research-platform-secrets",
+        {
+            "TOOL_BOUNDARY_REPLAY_HMAC_KEY": canary_hmac,
+            "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS": canary_prev,
+        },
+        resource_version="4242",
+        annotations={"cerebro.research-platform.io/sync-token": token},
+    )
+    ok_proc = _run_secret_check(synced_secret)
+    assert ok_proc.returncode == 0, ok_proc.stderr
+    combined_out = ok_proc.stdout + ok_proc.stderr
+    assert canary_hmac not in combined_out and _b64(canary_hmac) not in combined_out
+    assert canary_prev not in combined_out and _b64(canary_prev) not in combined_out
+
+    stale_token_secret = _make_secret(
+        "production",
+        "research-platform-secrets",
+        {
+            "TOOL_BOUNDARY_REPLAY_HMAC_KEY": canary_hmac,
+            "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS": canary_prev,
+        },
+        resource_version="4242",
+        annotations={"cerebro.research-platform.io/sync-token": "stale-token"},
+    )
+    assert _run_secret_check(stale_token_secret).returncode != 0
+
+    missing_rv_secret = _make_secret(
+        "production",
+        "research-platform-secrets",
+        {
+            "TOOL_BOUNDARY_REPLAY_HMAC_KEY": canary_hmac,
+            "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS": canary_prev,
+        },
+        resource_version="",
+        annotations={"cerebro.research-platform.io/sync-token": token},
+    )
+    assert _run_secret_check(missing_rv_secret).returncode != 0
+
+    missing_key_secret = _make_secret(
+        "production",
+        "research-platform-secrets",
+        {"TOOL_BOUNDARY_REPLAY_HMAC_KEY": canary_hmac},
+        resource_version="4242",
+        annotations={"cerebro.research-platform.io/sync-token": token},
+    )
+    assert _run_secret_check(missing_key_secret).returncode != 0
+
+    staging_line = next(
+        (line for line in guide.splitlines() if line.startswith("3. `deploy-staging`")),
+        "",
+    )
+    production_line = next(
+        (line for line in guide.splitlines() if line.startswith("4. `deploy-production`")),
+        "",
+    )
+    assert staging_line and production_line, (
+        "Expected both staging and production walkthrough entries in deployment guide"
+    )
+    for env_name, walkthrough in (
+        ("deploy-staging", staging_line),
+        ("deploy-production", production_line),
+    ):
+        assert "observedGeneration" not in walkthrough, (
+            f"{env_name} walkthrough must not reference observedGeneration"
+        )
+        for token_str in (
+            "status.syncedResourceVersion",
+            "status.refreshTime",
+            "SecretSynced",
+            "cerebro.research-platform.io/sync-token",
+            "resourceVersion",
+        ):
+            assert token_str in walkthrough, (
+                f"{env_name} walkthrough missing {token_str!r}"
+            )
+
+
 # ---------------------------------------------------------------------------
 # Finding 5 (MEDIUM): Idempotent decoupled GitHub Release + same-generation tag behavior
 # ---------------------------------------------------------------------------
