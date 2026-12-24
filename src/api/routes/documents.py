@@ -40,7 +40,6 @@ from src.middleware.tenant_context import (
     set_postgres_tenant_context,
 )
 from src.models.db.session import SessionDep, await_uninterruptible, get_session_factory
-from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.uploaded_document_repository import (
     DocumentMeta,
     UploadedDocumentRepository,
@@ -51,6 +50,7 @@ from src.services.document_evidence_service import (
     DocumentEvidenceError,
     attach_document_as_evidence,
 )
+from src.services.document_fence import invalidate_upload_evidence
 from src.services.document_ingestion import (
     DocumentEncryptionUnavailable,
     DocumentIngestionError,
@@ -588,8 +588,8 @@ async def delete_document(
     )
     if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
-    await ArtifactRepository(session).invalidate_upload_artifacts(
-        ids.organization_id, [document_id], trigger="user_delete"
+    await invalidate_upload_evidence(
+        session, ids.organization_id, [document_id], trigger="user_delete"
     )
     await session.commit()
     # Stop the model calls too; their quota stays spent. Only this worker's tasks are

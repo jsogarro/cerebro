@@ -49,8 +49,8 @@ from sqlalchemy import (
     Index,
     String,
     Text,
-    UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -129,11 +129,31 @@ class AgentEvidence(Base):
     )
 
     __table_args__ = (
-        UniqueConstraint(
+        # Partial unique index rather than an unconditional constraint: when an
+        # upload is deleted, clearing annotations on distinct upload rows that
+        # share one numeric span (e.g. ``char:0-5`` and ``char:0-5|heading:A``)
+        # collapses both to ``char:0-5`` while preserving their append-only
+        # rows and distinct ``evidence_id`` values. Non-upload rows and
+        # annotated upload rows remain strictly unique; canonical upload
+        # attachments stay idempotent via ``evidence_id`` uniqueness.
+        Index(
+            "uq_agent_evidence_span",
             "run_id",
             "snapshot_artifact_id",
             "locator",
-            name="uq_agent_evidence_span",
+            unique=True,
+            postgresql_where=text(
+                "source_type <> 'uploaded_document' OR locator LIKE '%|%'"
+            ),
+            sqlite_where=text(
+                "source_type <> 'uploaded_document' OR locator LIKE '%|%'"
+            ),
+        ),
+        Index(
+            "ix_agent_evidence_span_lookup",
+            "run_id",
+            "snapshot_artifact_id",
+            "locator",
         ),
         CheckConstraint("length(content_sha256) = 64", name="ck_agent_evidence_digest"),
         CheckConstraint(

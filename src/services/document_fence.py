@@ -36,6 +36,8 @@ from src.models.db.library_passage import LibraryPassage
 from src.models.db.session import tenant_session
 from src.models.db.similarity_check import SimilarityCheck, SimilarityMatch
 from src.models.db.uploaded_document import UploadedDocument
+from src.repositories.artifact_repository import ArtifactRepository
+from src.repositories.evidence_repository import EvidenceRepository
 
 AsyncHook = Callable[[], Awaitable[None]]
 SessionFactory = Callable[[], Any]
@@ -369,3 +371,33 @@ async def fence_and_delete_documents(
         session, document_ids, cascade_only=cascade_only, on_fenced=on_fenced
     )
     return deleted
+
+
+async def clear_upload_locator_annotations(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    document_ids: Sequence[uuid.UUID],
+) -> int:
+    """Clear caller-supplied locator annotations on upload evidence rows."""
+    return await EvidenceRepository(session).clear_upload_locator_annotations(
+        organization_id, document_ids
+    )
+
+
+async def invalidate_upload_evidence(
+    session: AsyncSession,
+    organization_id: uuid.UUID,
+    document_ids: Sequence[uuid.UUID],
+    *,
+    trigger: str,
+    purged_at: datetime | None = None,
+) -> int:
+    """Invalidate upload snapshot artifacts and clear evidence locator annotations."""
+    invalidated = await ArtifactRepository(session).invalidate_upload_artifacts(
+        organization_id,
+        document_ids,
+        trigger=trigger,
+        purged_at=purged_at,
+    )
+    await clear_upload_locator_annotations(session, organization_id, document_ids)
+    return invalidated

@@ -1,7 +1,7 @@
 """Add persistent passage library table with pgvector and forced tenant RLS.
 
 Revision ID: c3d4e5f6a7b8
-Revises: b2c3d4e5f6a7
+Revises: c7e4f1a2b9d0
 Create Date: 2026-12-24
 
 Stores embedded passage locators and digests (never passage text or filenames)
@@ -23,7 +23,7 @@ from src.models.db.library_passage import (
 
 # revision identifiers, used by Alembic.
 revision: str = "c3d4e5f6a7b8"
-down_revision: str | Sequence[str] | None = "b2c3d4e5f6a7"
+down_revision: str | Sequence[str] | None = "c7e4f1a2b9d0"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
