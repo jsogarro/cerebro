@@ -451,11 +451,38 @@ _BEFORE_COMPARATIVE_OUTPUT: dict[str, Any] = {
 
 
 @pytest.mark.asyncio
-async def test_comparative_data_source_is_fallback_when_search_and_stats_fail() -> None:
-    """Step 0: when search and statistics both fail, data_source must be fallback."""
+@pytest.mark.parametrize(
+    ("search_ok", "stats_ok", "expected_data_source"),
+    [
+        (False, False, "fallback"),
+        (True, False, "mcp_enhanced"),
+        (False, True, "mcp_enhanced"),
+        (True, True, "mcp_enhanced"),
+    ],
+    ids=[
+        "neither_succeeded",
+        "search_only_succeeded",
+        "stats_only_succeeded",
+        "both_succeeded",
+    ],
+)
+async def test_comparative_data_source_matches_search_and_stats_outcomes(
+    search_ok: bool,
+    stats_ok: bool,
+    expected_data_source: str,
+) -> None:
+    """Step 0: data_source is mcp_enhanced iff search or statistics succeeded."""
     stub = _RecordingMCPIntegration(
-        search_result={"success": False, "sources": [], "total_found": 0},
-        stats_result={"success": False, "error": "stats failed"},
+        search_result=(
+            {"success": True, "sources": [], "total_found": 0}
+            if search_ok
+            else {"success": False, "sources": [], "total_found": 0}
+        ),
+        stats_result=(
+            {"success": True, "analysis": {"mean": 0.5, "std_dev": 0.1}}
+            if stats_ok
+            else {"success": False, "error": "stats failed"}
+        ),
     )
     agent = ComparativeAnalysisAgent(config={"mcp_integration": stub})
     agent._generate_with_routing = AsyncMock(return_value=(_comparative_reply(), 0.9))
@@ -477,7 +504,7 @@ async def test_comparative_data_source_is_fallback_when_search_and_stats_fail() 
     result = await agent.execute(task)
 
     assert result.status == "success"
-    assert result.output["data_source"] == "fallback"
+    assert result.output["data_source"] == expected_data_source
 
 
 @pytest.mark.asyncio
