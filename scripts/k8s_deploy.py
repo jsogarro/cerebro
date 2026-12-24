@@ -62,12 +62,7 @@ def run_manual_deploy(
     cd_deploy._apply_namespace(copy.deepcopy(docs))
 
     # 2. Enforce target fence, peer isolation, and DB parity before reconciling ExternalSecrets.
-    cd_cutover_gate.verify_cluster_cutover_safety(
-        docs,
-        target_ns,
-        recheck_phase=None,
-        require_digest_proof=False,
-    )
+    cd_cutover_gate.verify_cluster_cutover_safety(docs, target_ns)
 
     # 3. Sync ExternalSecrets and verify fresh ESO v1beta1 + target Secret proof.
     prior_es_map = cd_deploy._record_prior_external_secrets(target_ns)
@@ -93,10 +88,12 @@ def run_manual_deploy(
     cd_cutover_gate.verify_cluster_cutover_safety(
         docs,
         target_ns,
-        recheck_phase="pre-migration",
-        expected_sync_token=force_sync_token,
-        reconciled_rvs=reconciled_rvs,
-        require_digest_proof=True,
+        cd_cutover_gate.CutoverRecheckContext(
+            recheck_phase="pre-migration",
+            expected_sync_token=force_sync_token,
+            reconciled_rvs=reconciled_rvs,
+            require_digest_proof=True,
+        ),
     )
     cd_deploy._run_migration_job(
         copy.deepcopy(docs),
@@ -109,10 +106,12 @@ def run_manual_deploy(
     cd_cutover_gate.verify_cluster_cutover_safety(
         docs,
         target_ns,
-        recheck_phase="post-migration",
-        expected_sync_token=force_sync_token,
-        reconciled_rvs=reconciled_rvs,
-        require_digest_proof=True,
+        cd_cutover_gate.CutoverRecheckContext(
+            recheck_phase="post-migration",
+            expected_sync_token=force_sync_token,
+            reconciled_rvs=reconciled_rvs,
+            require_digest_proof=True,
+        ),
     )
     cd_deploy._apply_remaining_manifests_and_wait_rollout(
         copy.deepcopy(docs),

@@ -2333,16 +2333,27 @@ def _extract_target_external_secret_refs(
     return target_refs, target_mig_refs
 
 
+@dataclass(frozen=True)
+class CutoverRecheckContext:
+    """Parameters governing pre/post-migration recheck and Secret drift verification."""
+
+    recheck_phase: str | None = None
+    expected_sync_token: str | None = None
+    reconciled_rvs: Mapping[str, str] | None = None
+    require_digest_proof: bool = False
+
+
 def verify_cluster_cutover_safety(
     rendered_docs: list[dict[str, Any]],
     target_ns: str,
-    *,
-    recheck_phase: str | None = None,
-    expected_sync_token: str | None = None,
-    reconciled_rvs: Mapping[str, str] | None = None,
-    require_digest_proof: bool = False,
+    recheck: CutoverRecheckContext | None = None,
 ) -> None:
     """Enforce target fence, peer isolation, database identity parity, and Secret drift checks."""
+    ctx = recheck or CutoverRecheckContext()
+    recheck_phase = ctx.recheck_phase
+    expected_sync_token = ctx.expected_sync_token
+    reconciled_rvs = ctx.reconciled_rvs
+    require_digest_proof = ctx.require_digest_proof
     target_workloads = WorkloadResources(
         deps=kubectl_json("get", "deployments", "-n", target_ns)["items"],
         pods=kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-api")["items"],
@@ -2442,10 +2453,12 @@ def run_cutover_gate(
     verify_cluster_cutover_safety(
         rendered_docs,
         target_ns,
-        recheck_phase=recheck_phase,
-        expected_sync_token=expected_sync_token,
-        reconciled_rvs=reconciled_rvs,
-        require_digest_proof=require_digest_proof,
+        CutoverRecheckContext(
+            recheck_phase=recheck_phase,
+            expected_sync_token=expected_sync_token,
+            reconciled_rvs=reconciled_rvs,
+            require_digest_proof=require_digest_proof,
+        ),
     )
 
 
