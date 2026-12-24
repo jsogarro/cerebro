@@ -87,3 +87,15 @@ def test_postgres_services_ship_pgvector(name: str) -> None:
     assert all(image.startswith("pgvector/pgvector:") for image in images.values()), (
         images
     )
+
+
+def test_test_suites_start_postgres_from_pgvector_image() -> None:
+    # Any test that migrates to head needs the vector extension.
+    plain_image = '"postgres' + ":1"
+    plain = [
+        f"{path.relative_to(REPO_ROOT)}:{number}"
+        for path in (REPO_ROOT / "tests").rglob("*.py")
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if plain_image in line
+    ]
+    assert not plain
