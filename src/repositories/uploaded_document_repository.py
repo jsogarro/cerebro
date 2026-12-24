@@ -9,7 +9,7 @@ decrypted.
 import asyncio
 import json
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar, cast
@@ -336,31 +336,58 @@ class UploadedDocumentRepository:
         )
         return deleted
 
-    async def purge_expired(
-        self, now: datetime, *, on_fenced: AsyncHook | None = None
-    ) -> PurgeResult:
-        """Delete every expired document across all owners using the deletion-fence protocol.
-
-        On Postgres only the maintenance role's policies admit this, and only
-        for expired rows.
-        """
-        expired_rows = [
+    async def list_expired_documents(
+        self, now: datetime
+    ) -> list[tuple[uuid.UUID, uuid.UUID]]:
+        """Return ``(id, organization_id)`` pairs for documents expired at ``now``."""
+        return [
             (row[0], row[1])
             for row in (
                 await self._session.execute(
                     select(UploadedDocument.id, UploadedDocument.organization_id)
                     .where(UploadedDocument.expires_at <= now)
                     .order_by(UploadedDocument.id)
-                    .with_for_update()
                 )
             ).all()
         ]
-        purged = await fence_and_delete_documents(
-            self._session,
-            [row[0] for row in expired_rows],
-            cascade_only=(self._session.get_bind().dialect.name == "postgresql"),
-            on_fenced=on_fenced,
-        )
+
+    async def purge_expired(
+        self,
+        now: datetime,
+        *,
+        document_ids: Collection[uuid.UUID] | None = None,
+        on_fenced: AsyncHook | None = None,
+    ) -> PurgeResult:
+        """Delete expired documents across owners using the deletion-fence protocol.
+
+        When ``document_ids`` is given, only documents in that set whose
+        ``expires_at <= now`` are purged. On Postgres only the maintenance
+        role's policies admit this, and only for expired rows.
+        """
+        expired_rows: list[tuple[uuid.UUID, uuid.UUID]]
+        purged = 0
+        if document_ids is not None and not document_ids:
+            expired_rows = []
+        else:
+            query = select(UploadedDocument.id, UploadedDocument.organization_id).where(
+                UploadedDocument.expires_at <= now
+            )
+            if document_ids is not None:
+                query = query.where(UploadedDocument.id.in_(sorted(set(document_ids))))
+            expired_rows = [
+                (row[0], row[1])
+                for row in (
+                    await self._session.execute(
+                        query.order_by(UploadedDocument.id).with_for_update()
+                    )
+                ).all()
+            ]
+            purged = await fence_and_delete_documents(
+                self._session,
+                [row[0] for row in expired_rows],
+                cascade_only=(self._session.get_bind().dialect.name == "postgresql"),
+                on_fenced=on_fenced,
+            )
         # Audit rows outlive their check but not the documents' retention window.
         await self._session.execute(
             delete(EgressEvent).where(
