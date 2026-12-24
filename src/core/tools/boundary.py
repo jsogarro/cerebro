@@ -62,7 +62,6 @@ import hmac
 import json
 import os
 import secrets
-import sys
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -1994,11 +1993,17 @@ _FALLBACK_IDEMPOTENCY_HMAC_KEY: Final[bytes] = secrets.token_bytes(32)
 _MIN_REPLAY_HMAC_KEY_LEN: Final[int] = 32
 
 
+def _get_configured_settings() -> Any:
+    try:
+        from src.core.config import get_settings
+
+        return get_settings()
+    except (ImportError, ValueError):
+        return None
+
+
 def _resolve_active_replay_hmac_key(*, require_durable: bool) -> bytes:
     """Resolve the active replay HMAC key preserving exact bytes without stripping."""
-    config_mod = sys.modules.get("src.core.config")
-    settings_obj = getattr(config_mod, "settings", None)
-
     env_replay_key = os.environ.get("TOOL_BOUNDARY_REPLAY_HMAC_KEY")
     if env_replay_key is not None and env_replay_key != "":
         if len(env_replay_key) < _MIN_REPLAY_HMAC_KEY_LEN:
@@ -2007,6 +2012,7 @@ def _resolve_active_replay_hmac_key(*, require_durable: bool) -> bytes:
             )
         return env_replay_key.encode("utf-8")
 
+    settings_obj = _get_configured_settings()
     cfg_replay_key = getattr(settings_obj, "TOOL_BOUNDARY_REPLAY_HMAC_KEY", None)
     if cfg_replay_key is not None and cfg_replay_key != "":
         if (
@@ -2056,8 +2062,7 @@ def _resolve_previous_replay_hmac_keys(active_key: bytes) -> tuple[bytes, ...]:
             )
         raw_entries = parsed
     else:
-        config_mod = sys.modules.get("src.core.config")
-        settings_obj = getattr(config_mod, "settings", None)
+        settings_obj = _get_configured_settings()
         cfg_prev = getattr(settings_obj, "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", ())
         if not cfg_prev:
             return ()
