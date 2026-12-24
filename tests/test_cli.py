@@ -5,6 +5,8 @@ Tests for Research Platform CLI.
 import csv
 import io
 import json
+import os
+import stat
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
@@ -357,6 +359,45 @@ class TestCLIConfig:
         content = config_file.read_text()
         assert "RESEARCH_API_URL=http://test-api.local" in content
         assert "RESEARCH_OUTPUT_FORMAT=yaml" in content
+
+    def test_config_save_sets_0600_mode_on_new_file(self, tmp_path):
+        """New config files containing bearer tokens must be owner-only (0600)."""
+        cfg = CLIConfig(
+            api_url="http://test-api.local",
+            auth_token="secret-bearer-token",
+        )
+        config_file = tmp_path / ".research-cli.env"
+
+        old_umask = os.umask(0o022)
+        try:
+            cfg.save_to_file(config_file)
+        finally:
+            os.umask(old_umask)
+
+        mode = stat.S_IMODE(config_file.stat().st_mode)
+        assert mode == 0o600
+        assert "RESEARCH_AUTH_TOKEN=secret-bearer-token\n" in config_file.read_text()
+
+    def test_config_save_tightens_preexisting_permissive_file_to_0600(self, tmp_path):
+        """Overwriting a pre-existing 0666 config file must replace it with mode 0600."""
+        cfg = CLIConfig(
+            api_url="http://test-api.local",
+            auth_token="secret-bearer-token",
+        )
+        config_file = tmp_path / ".research-cli.env"
+        config_file.write_text("RESEARCH_API_URL=http://old.local\n")
+        os.chmod(config_file, 0o666)
+        assert stat.S_IMODE(config_file.stat().st_mode) == 0o666
+
+        old_umask = os.umask(0o022)
+        try:
+            cfg.save_to_file(config_file)
+        finally:
+            os.umask(old_umask)
+
+        mode = stat.S_IMODE(config_file.stat().st_mode)
+        assert mode == 0o600
+        assert "RESEARCH_AUTH_TOKEN=secret-bearer-token\n" in config_file.read_text()
 
 
 class TestAPIClient:
