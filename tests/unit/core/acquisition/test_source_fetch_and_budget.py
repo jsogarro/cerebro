@@ -114,12 +114,6 @@ def _fake_search_client(sources: list[dict[str, Any]]) -> AsyncMock:
         "success": True,
         "citations": [f"Citation for {s['title']}" for s in sources],
     }
-    client.build_knowledge_graph.return_value = {
-        "success": True,
-        "graph": {"nodes": 1, "edges": 0},
-        "entities": [],
-        "relationships": [],
-    }
     return client
 
 
@@ -1217,7 +1211,7 @@ class TestLiteratureWorkerFullTextFetch:
         assert [e["status"] for e in result.output["full_text"]] == ["denied"] * 3
         # Test 20b: denied fetches still charge source_fetch, not tool_invocations
         assert ledger.tool_class_counts["source_fetch"] == 3
-        assert ledger.tool_invocations == 3  # search + kg + format_citations
+        assert ledger.tool_invocations == 2  # search + format_citations
 
         # Full output minus only full_text equals the cap-0 output,
         # including deterministic tool_invocation_ids on graph and citation calls
@@ -1252,10 +1246,6 @@ class TestLiteratureWorkerFullTextFetch:
         assert {k: v for k, v in result.output.items() if k != "full_text"} == {
             k: v for k, v in result_cap0.output.items() if k != "full_text"
         }
-        assert (
-            result.output["knowledge_graph"]["tool_invocation_id"]
-            == "det-mcp.build_knowledge_graph-1"
-        )
         assert (
             result.output["formatted_citations"]["tool_invocation_id"]
             == "det-mcp.format_citations-1"
@@ -1499,9 +1489,7 @@ class TestLiteratureWorkerFullTextFetch:
             return res
 
         integration_exc.search_academic_sources = _search_then_exceed  # type: ignore[method-assign]
-        kg_spy = AsyncMock(wraps=integration_exc.build_knowledge_graph)
         cite_spy = AsyncMock(wraps=integration_exc.format_citations)
-        integration_exc.build_knowledge_graph = kg_spy  # type: ignore[method-assign]
         integration_exc.format_citations = cite_spy  # type: ignore[method-assign]
         agent_exc = LiteratureReviewAgent(config={"mcp_integration": integration_exc})
         analysis_called = False
@@ -1526,9 +1514,7 @@ class TestLiteratureWorkerFullTextFetch:
                 )
             )
         assert not analysis_called
-        kg_spy.assert_not_called()
         cite_spy.assert_not_called()
-        exc_client.build_knowledge_graph.assert_not_called()
         exc_client.format_citations.assert_not_called()
 
         # Fetcher-raised cancellation propagates instead of degrading to failed
@@ -1637,7 +1623,7 @@ class TestLiteratureWorkerFullTextFetch:
     async def test_separate_budgets_and_per_run_fetch_cap_across_tasks(
         self, tmp_path: Path
     ) -> None:
-        """Test 20 & 20a: full task uses 3 tool_invocations + 3 source_fetch; cap is per run across tasks."""
+        """Test 20 & 20a: full task uses 2 tool_invocations + 3 source_fetch; cap is per run across tasks."""
         pdf_bytes = _make_pdf(["Budgeted paper"])
         fetched_urls: list[str] = []
 
@@ -1676,7 +1662,7 @@ class TestLiteratureWorkerFullTextFetch:
             )
         )
         assert res.status == "success"
-        assert ledger.tool_invocations == 3
+        assert ledger.tool_invocations == 2
         assert ledger.tool_class_counts == {"source_fetch": 3}
 
         # Test 20a: Two tasks of one run sharing one ledger (cap=3): 2 + 2 -> 4th is skipped_cap
@@ -1797,7 +1783,6 @@ class TestLiteratureWorkerFullTextFetch:
                 permission_scopes=("research:read",),
                 tool_allowlist=(
                     "mcp.academic_search",
-                    "mcp.build_knowledge_graph",
                     "mcp.format_citations",
                     TOOL_SOURCE_FETCH,
                 ),
@@ -2573,7 +2558,6 @@ class TestLiteratureWorkerFullTextFetch:
         assert {inv.tool_name for inv in ok_audit.invocations} == {
             "mcp.academic_search",
             TOOL_SOURCE_FETCH,
-            "mcp.build_knowledge_graph",
             "mcp.format_citations",
         }
         for call in ok_integration.boundary.invoke.await_args_list:

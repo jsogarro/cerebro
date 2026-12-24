@@ -467,13 +467,7 @@ async def test_comparative_agent_and_report_projection_carry_disclaimer_and_holm
     async def _no_search(input_data: dict[str, Any]) -> dict[str, Any]:
         return {"success": False, "sources": [], "total_found": 0}
 
-    async def _no_graph(
-        input_data: dict[str, Any], research_data: dict[str, Any], task: Any = None
-    ) -> dict[str, Any]:
-        return {"success": False, "entities": [], "relationships": []}
-
     agent._search_comparative_studies = _no_search  # type: ignore[method-assign]
-    agent._build_comparison_knowledge_graph = _no_graph  # type: ignore[method-assign]
 
     series = _oracle_series()
     # Use the 3 complete numeric columns (all 14 rows finite).

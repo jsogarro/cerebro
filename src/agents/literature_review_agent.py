@@ -307,12 +307,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                     ),
                 )
 
-                # Step 3: Build knowledge graph of relationships
-                knowledge_graph = await self._build_literature_knowledge_graph(
-                    grounded, literature_analysis.model_dump(), task
-                )
-
-                # Step 4: Format citations properly
+                # Step 3: Format citations properly
                 formatted_citations = await self._format_source_citations(
                     grounded, task
                 )
@@ -323,9 +318,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
 
             # Analyze research gaps with enhanced analysis
             gaps = literature_analysis.research_gaps
-            gap_analysis = self._analyze_research_gaps(
-                gaps, ranked_sources, knowledge_graph
-            )
+            gap_analysis = self._analyze_research_gaps(gaps, ranked_sources)
 
             confidence = self._calculate_confidence(
                 sources=ranked_sources,
@@ -347,7 +340,6 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 "total_sources": len(ranked_sources),
                 "databases_searched": academic_sources.get("databases_searched", []),
                 "formatted_citations": formatted_citations,
-                "knowledge_graph": knowledge_graph,
                 "analysis_status": "grounded",
                 "evidence_status": "recorded"
                 if "recorded" in (academic_sources.get("source_evidence") or {})
@@ -457,35 +449,23 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         self,
         gaps: list[str],
         sources: list[dict[str, Any]],
-        knowledge_graph: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
-        Analyze research gaps in context of found sources and knowledge graph.
+        Analyze research gaps in context of found sources.
 
         Args:
             gaps: List of identified gaps
             sources: List of sources found
-            knowledge_graph: Optional knowledge graph data
 
         Returns:
             Gap analysis dictionary
         """
-        analysis = {
+        return {
             "total_gaps": len(gaps),
             "gap_categories": self._categorize_gaps(gaps),
             "coverage_assessment": self._assess_coverage(sources),
             "priority_gaps": gaps[:3] if gaps else [],  # Top 3 priority gaps
         }
-
-        if knowledge_graph and knowledge_graph.get("success"):
-            entities = knowledge_graph.get("entities", [])
-            analysis["knowledge_graph_insights"] = {
-                "entities_identified": len(entities),
-                "entity_types": list({e.get("type", "unknown") for e in entities}),
-                "research_coverage": self._assess_kg_coverage(entities, gaps),
-            }
-
-        return analysis
 
     def _categorize_gaps(self, gaps: list[str]) -> dict[str, list[str]]:
         """
@@ -1211,45 +1191,6 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             full_text.append(record)
         return full_text
 
-    async def _build_literature_knowledge_graph(
-        self,
-        academic_sources: dict[str, Any],
-        literature_analysis: dict[str, Any],
-        task: AgentTask | None = None,
-    ) -> dict[str, Any]:
-        """
-        Build knowledge graph from literature using MCP tools.
-
-        Args:
-            academic_sources: Academic search results
-            literature_analysis: Gemini analysis results
-
-        Returns:
-            Knowledge graph data
-        """
-        if not self.mcp_integration:
-            return {"success": False, "error": "MCP integration not available"}
-
-        # Combine abstracts and key findings for entity extraction
-        text_for_analysis = ""
-
-        sources = academic_sources.get("sources", [])
-        for source in sources[:5]:  # Use top 5 sources
-            abstract = source.get("abstract", "")
-            if abstract:
-                text_for_analysis += abstract + " "
-
-        key_findings = literature_analysis.get("key_findings", [])
-        text_for_analysis += " ".join(key_findings)
-
-        result = await self.mcp_integration.build_knowledge_graph(
-            text=text_for_analysis, identity=self._current_or_task_identity(task)
-        )
-        self.log_info(
-            f"Knowledge graph built with {len(result.get('entities', []))} entities"
-        )
-        return dict(result)
-
     async def _format_source_citations(
         self, academic_sources: dict[str, Any], task: AgentTask | None = None
     ) -> dict[str, Any]:
@@ -1346,36 +1287,3 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             "status": "configured",
             "fallback_enabled": getattr(self.mcp_integration, "enable_fallback", False),
         }
-
-    def _assess_kg_coverage(
-        self, entities: list[dict[str, Any]], gaps: list[str]
-    ) -> str:
-        """
-        Assess how well the knowledge graph covers research gaps.
-
-        Args:
-            entities: List of extracted entities
-            gaps: List of research gaps
-
-        Returns:
-            Coverage assessment string
-        """
-        if not entities or not gaps:
-            return "insufficient_data"
-
-        # Simple heuristic: more entities generally means better coverage
-        entity_count = len(entities)
-        gap_count = len(gaps)
-
-        coverage_ratio = entity_count / max(
-            gap_count * 5, 1
-        )  # 5 entities per gap is good
-
-        if coverage_ratio >= 1.0:
-            return "comprehensive"
-        elif coverage_ratio >= 0.5:
-            return "good"
-        elif coverage_ratio >= 0.2:
-            return "moderate"
-        else:
-            return "limited"
