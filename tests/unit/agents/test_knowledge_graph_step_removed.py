@@ -832,7 +832,8 @@ async def test_comparative_cache_ignores_pre_k1_entries_and_isolates_tenant_and_
                 str(sorted(criteria)),
                 "False",
             ]
-        ).encode()
+        ).encode(),
+        usedforsecurity=False,
     ).hexdigest()
     pre_k1_payload = json.dumps(
         {
