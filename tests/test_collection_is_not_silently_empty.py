@@ -43,15 +43,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # dependency guard that could regress into one. Add to this list whenever a
 # module is found dormant — the entry is the regression test.
 MUST_COLLECT: tuple[tuple[str, int, str | None], ...] = (
-    # 18 tests across 4 classes; dormant on main until 2026-08-11 because of a
+    # 14 tests across 3 classes; dormant on main until 2026-08-11 because of a
     # class-body importorskip. Note the floor holds *without* scipy installed:
-    # 4 of the 18 skip, and a skipped test is still a collected one. That is
+    # 4 of the 14 skip, and a skipped test is still a collected one. That is
     # exactly the distinction this file is about — a correct guard skips tests,
     # a broken one aborts collection.
-    ("tests/test_mcp_tools.py", 18, None),
+    ("tests/test_mcp_tools.py", 14, None),
     # Previously module-skipped behind importorskip("fastmcp"); now runs
-    # directly against the four in-process research tools without fastmcp.
-    ("tests/test_mcp_integration.py", 5, None),
+    # directly against the three in-process research tools without fastmcp.
+    ("tests/test_mcp_integration.py", 4, None),
 )
 
 

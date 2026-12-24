@@ -96,7 +96,6 @@ class TestNetworkToolsDoNotRequireScipy:
         [
             "src.mcp.tools.academic_search_tool",
             "src.mcp.tools.citation_tool",
-            "src.mcp.tools.knowledge_graph_tool",
         ],
     )
     def test_importing_a_network_tool_module_does_not_import_scipy(
@@ -109,9 +108,7 @@ class TestNetworkToolsDoNotRequireScipy:
 
         _import_with_banned("src.mcp.tools", {"scipy", "fastmcp"})
 
-    @pytest.mark.parametrize(
-        "name", ["AcademicSearchTool", "CitationTool", "KnowledgeGraphTool"]
-    )
+    @pytest.mark.parametrize("name", ["AcademicSearchTool", "CitationTool"])
     def test_resolving_an_export_by_name_does_not_import_scipy(self, name: str) -> None:
         """The form `src/mcp/client.py` actually uses.
 

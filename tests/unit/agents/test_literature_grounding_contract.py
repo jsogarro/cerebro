@@ -57,7 +57,6 @@ def _agent(search: Any) -> LiteratureReviewAgent:
         if isinstance(search, BaseException)
         else AsyncMock(return_value=search)
     )
-    mcp.build_knowledge_graph = AsyncMock(return_value={"entities": []})
     mcp.format_citations = AsyncMock(return_value={"citations": []})
     return LiteratureReviewAgent(
         gemini_service=AsyncMock(), config={"mcp_integration": mcp}
@@ -240,7 +239,6 @@ async def test_unselected_sources_stay_out_of_every_output() -> None:
     other = {"title": "Unrecorded", "abstract": "z", "url": "https://x.org/z"}
     agent = _agent(_search_result(sources=[SOURCE, other]))
     agent.mcp_integration.format_citations = AsyncMock(return_value={"citations": []})
-    graph = agent.mcp_integration.build_knowledge_graph
     agent._send_with_routing = AsyncMock(return_value=(ANALYSIS, 0.9))
 
     result = await agent.execute(_task())
@@ -248,7 +246,6 @@ async def test_unselected_sources_stay_out_of_every_output() -> None:
     assert [s["title"] for s in result.output["sources_found"]] == [TITLE]
     cited = agent.mcp_integration.format_citations.await_args.kwargs["sources"]
     assert [c["title"] for c in cited] == [TITLE]
-    assert "z" not in graph.await_args.kwargs["text"].split()
     assert result.output["evidence_status"] == "recorded"
 
     agent._send_with_routing = AsyncMock(return_value=(None, 0.0))

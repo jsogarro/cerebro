@@ -211,7 +211,6 @@ EXPECTED_AGENT_TOOL_CLASSES: frozenset[str] = frozenset(
 EXPECTED_MCP_MODULES: dict[str, str] = {
     "AcademicSearchTool": "academic_search_tool",
     "CitationTool": "citation_tool",
-    "KnowledgeGraphTool": "knowledge_graph_tool",
     "StatisticsTool": "statistics_tool",
 }
 
@@ -230,7 +229,6 @@ EXPECTED_BOUNDARY_TOOL_NAMES: frozenset[str] = frozenset(
         "datetime_info",
         "mcp.academic_search",
         "mcp.analyze_statistics",
-        "mcp.build_knowledge_graph",
         "mcp.format_citations",
         "source.fetch",
         "unit_conversion",

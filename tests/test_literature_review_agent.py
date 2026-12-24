@@ -39,7 +39,6 @@ def _mock_gemini_two_call(
             "total_found": len(sources),
         }
     )
-    mcp.build_knowledge_graph = AsyncMock(return_value={"entities": []})
     mcp.format_citations = AsyncMock(return_value={"citations": []})
     reply = json.dumps(
         {
@@ -460,7 +459,6 @@ class TestToolPathSearchesForReal:
         mcp.search_academic_sources = AsyncMock(
             return_value=search_result, side_effect=search_error
         )
-        mcp.build_knowledge_graph = AsyncMock(return_value={"entities": []})
         mcp.format_citations = AsyncMock(return_value={"citations": []})
         gemini = AsyncMock()
         agent = LiteratureReviewAgent(
