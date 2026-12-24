@@ -859,10 +859,14 @@ def _sanitize_external_source_uri(uri: str, *, matcher: _SecretMatcher) -> str |
     lowered = cleaned.lower()
     if lowered.startswith("doi:"):
         doi = _sanitize_doi(cleaned, matcher=matcher)
-        return f"doi:{doi}" if doi is not None else None
-    if not lowered.startswith(("http://", "https://")):
+        result = f"doi:{doi}" if doi is not None else None
+    elif lowered.startswith(("http://", "https://")):
+        result = _sanitize_http_uri(cleaned, matcher=matcher)
+    else:
         return None
-    return _sanitize_http_uri(cleaned, matcher=matcher)
+    if result is None or len(result) > _MAX_EXTERNAL_SOURCE_URI_LEN:
+        return None
+    return result
 
 
 __all__ = [

@@ -7009,6 +7009,47 @@ def test_sanitize_external_source_uri_caps_length_at_2048_chars() -> None:
     )
     assert "cerebro:source_uri" not in doc["entity"]["cerebro:evidence.ev-uri-2049"]
 
+    # Redaction expansion (`x` -> `[REDACTED]`, +9 chars) must also obey the 2048 cap.
+    base_prefix = "https://papers.example.org/"
+    token_suffix = "?token=x"
+    uri_2048_with_token = (
+        base_prefix
+        + ("a" * (2048 - len(base_prefix) - len(token_suffix)))
+        + token_suffix
+    )
+    assert len(uri_2048_with_token) == 2048
+    assert _sanitize_external_source_uri(uri_2048_with_token, matcher=matcher) is None
+
+    # Exact boundary: after replacing `x` with `[REDACTED]` (+9 chars), final length == 2048 is kept,
+    # while final length == 2049 is dropped.
+    uri_redacted_2048 = (
+        base_prefix
+        + ("a" * (2039 - len(base_prefix) - len(token_suffix)))
+        + token_suffix
+    )
+    uri_redacted_2049 = (
+        base_prefix
+        + ("a" * (2040 - len(base_prefix) - len(token_suffix)))
+        + token_suffix
+    )
+    sanitized_2048 = _sanitize_external_source_uri(uri_redacted_2048, matcher=matcher)
+    assert sanitized_2048 is not None
+    assert len(sanitized_2048) == 2048
+    assert sanitized_2048.endswith("?token=[REDACTED]")
+    assert _sanitize_external_source_uri(uri_redacted_2049, matcher=matcher) is None
+
+    # Known secret expansion (+2 chars for 8-char secret -> [REDACTED]) also obeys 2048 cap.
+    secret_8 = "Sec8Char"
+    secret_matcher = _SecretMatcher.build(frozenset({secret_8}))
+    uri_secret_overflow = (
+        base_prefix + ("a" * (2047 - len(base_prefix) - len(secret_8))) + secret_8
+    )
+    assert len(uri_secret_overflow) == 2047
+    assert (
+        _sanitize_external_source_uri(uri_secret_overflow, matcher=secret_matcher)
+        is None
+    )
+
 
 def test_sanitize_doi_and_decode_variants_reject_and_never_cache_oversized_inputs() -> (
     None
