@@ -70,6 +70,7 @@ def _run_ci_workflow_in_sandbox(tmp_path: Path) -> subprocess.CompletedProcess[s
     env = os.environ.copy()
     venv_bin = str(Path(sys.executable).parent)
     env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
+    env["PYTHONPATH"] = str(tmp_path)
     return subprocess.run(
         ["make", "ci-workflow"],
         cwd=tmp_path,
@@ -87,14 +88,21 @@ def test_ci_workflow_exits_nonzero_and_leaves_badly_formatted_file_unchanged(
     tests_dir = tmp_path / "tests"
     src_dir.mkdir()
     tests_dir.mkdir()
+    (src_dir / "__init__.py").write_text("", encoding="utf-8")
     bad_file = src_dir / "bad_fmt.py"
     original = "def add(a: int, b: int) -> int:\n    return a+b\n"
     bad_file.write_text(original, encoding="utf-8")
-    (tests_dir / "__init__.py").write_text("", encoding="utf-8")
+    (tests_dir / "test_bad_fmt.py").write_text(
+        "from src.bad_fmt import add\n\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n",
+        encoding="utf-8",
+    )
 
     result = _run_ci_workflow_in_sandbox(tmp_path)
+    combined_output = f"{result.stdout}\n{result.stderr}"
 
     assert result.returncode != 0
+    assert "would be reformatted" in combined_output
+    assert "bad_fmt.py" in combined_output
     assert bad_file.read_text(encoding="utf-8") == original
 
 
@@ -105,15 +113,46 @@ def test_ci_workflow_exits_nonzero_and_does_not_autofix_lint_errors(
     tests_dir = tmp_path / "tests"
     src_dir.mkdir()
     tests_dir.mkdir()
+    (src_dir / "__init__.py").write_text("", encoding="utf-8")
     bad_file = src_dir / "bad_lint.py"
     original = "import os\n\nx = 1\n"
     bad_file.write_text(original, encoding="utf-8")
-    (tests_dir / "__init__.py").write_text("", encoding="utf-8")
+    (tests_dir / "test_bad_lint.py").write_text(
+        "from src.bad_lint import x\n\n\ndef test_x() -> None:\n    assert x == 1\n",
+        encoding="utf-8",
+    )
 
     result = _run_ci_workflow_in_sandbox(tmp_path)
+    combined_output = f"{result.stdout}\n{result.stderr}"
 
     assert result.returncode != 0
+    assert "F401" in combined_output
+    assert "bad_lint.py" in combined_output
     assert bad_file.read_text(encoding="utf-8") == original
+
+
+def test_ci_workflow_passes_on_clean_sandbox_with_executable_test(
+    tmp_path: Path,
+) -> None:
+    src_dir = tmp_path / "src"
+    tests_dir = tmp_path / "tests"
+    src_dir.mkdir()
+    tests_dir.mkdir()
+    (src_dir / "__init__.py").write_text("", encoding="utf-8")
+    (src_dir / "clean_mod.py").write_text(
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_clean_mod.py").write_text(
+        "from src.clean_mod import add\n\n\ndef test_add() -> None:\n    assert add(1, 2) == 3\n",
+        encoding="utf-8",
+    )
+
+    result = _run_ci_workflow_in_sandbox(tmp_path)
+    combined_output = f"{result.stdout}\n{result.stderr}"
+
+    assert result.returncode == 0, combined_output
+    assert "1 passed" in combined_output
 
 
 def test_makefile_has_no_temporal_reference() -> None:

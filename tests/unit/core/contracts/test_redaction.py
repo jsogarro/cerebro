@@ -482,19 +482,34 @@ def test_redact_and_span_mask_bearer_when_masked_secret_creates_word_boundary() 
 def test_repetitive_overlapping_secret_merges_incrementally_with_bounded_memory() -> (
     None
 ):
-    import tracemalloc
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
 
-    secret = "aaaaaaaa"
-    secrets = frozenset({secret})
-    repetitive = "a" * 200_000
-
-    tracemalloc.start()
-    try:
-        tracemalloc.reset_peak()
-        excerpt = redact_text_span(repetitive, 0, 10, known_secret_values=secrets)
-        _, peak_bytes = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
+    repo_root = Path(__file__).resolve().parents[4]
+    probe = (
+        "import json, tracemalloc\n"
+        "from src.core.contracts.redaction import redact_text_span\n"
+        "secrets = frozenset({'aaaaaaaa'})\n"
+        "repetitive = 'a' * 200_000\n"
+        "tracemalloc.start()\n"
+        "tracemalloc.reset_peak()\n"
+        "excerpt = redact_text_span(repetitive, 0, 10, known_secret_values=secrets)\n"
+        "_, peak_bytes = tracemalloc.get_traced_memory()\n"
+        "tracemalloc.stop()\n"
+        "print(json.dumps({'excerpt': excerpt, 'peak_bytes': peak_bytes}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    measured = json.loads(proc.stdout.strip().splitlines()[-1])
+    excerpt = measured["excerpt"]
+    peak_bytes = measured["peak_bytes"]
 
     assert excerpt == REDACTION_MARKER
     assert peak_bytes < 1024 * 1024, (
@@ -502,6 +517,7 @@ def test_repetitive_overlapping_secret_merges_incrementally_with_bounded_memory(
         f"got {peak_bytes / (1024 * 1024):.2f} MiB"
     )
 
+    secrets = frozenset({"aaaaaaaa"})
     # Preserve exact masking semantics for separated overlapping runs and adjacent non-overlapping matches.
     assert (
         redact(f"{'a' * 10}-gap-{'a' * 9}", known_secret_values=secrets)

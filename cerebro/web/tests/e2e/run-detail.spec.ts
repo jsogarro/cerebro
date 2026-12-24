@@ -1108,24 +1108,24 @@ test.describe('inspectable run detail', () => {
     expect(tracker.getCounts().evidence).toBe(fetchesAfterExpiry);
   });
 
-  test('hides uploaded-document excerpt during transient 503 and recovers on 200 without navigation', async ({
+  test('hides uploaded-document excerpt during initial and transient 503 document_storage_unavailable and recovers on 200 without navigation', async ({
     page,
   }) => {
     const runId = 'run-upload-transient-503';
     const evidenceId = 'ev-upload-503';
     const contentSha256 = 'e'.repeat(64);
     const secretExcerpt = 'Transiently unavailable uploaded excerpt that recovers automatically.';
-    let excerptMode: 'available' | 'transient-503' | 'confirmed-unavailable' = 'available';
+    let excerptMode: 'available' | 'transient-503' | 'confirmed-unavailable' = 'transient-503';
     const tracker = await installUploadRevalidationRoutes(page, {
       runId,
       evidenceId,
       contentSha256,
-      objective: 'Verify upload excerpt revalidation survives transient 503 errors.',
+      objective: 'Verify upload excerpt revalidation survives initial and transient 503 errors.',
       sourceUri: 'urn:cerebro:upload:manuscript-503',
       locator: 'char:0-69',
       getExcerptResponse: () =>
         excerptMode === 'transient-503'
-          ? { status: 503, body: { detail: 'Temporary upstream outage' } }
+          ? { status: 503, body: { detail: { code: 'document_storage_unavailable' } } }
           : {
               status: 200,
               body: {
@@ -1141,19 +1141,26 @@ test.describe('inspectable run detail', () => {
 
     await page.clock.install();
     await page.goto(`/app/runs/${runId}`);
-    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    await expect(page.getByText(secretExcerpt)).toHaveCount(0);
+    await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
     expect(tracker.getCounts()).toEqual({ evidence: 1, excerpt: 1 });
+
+    // Encryption key restored: scheduled timer recovers automatically without navigation or manual refetch.
+    excerptMode = 'available';
+    await page.clock.runFor(30_000);
+    await expect(page.getByText(secretExcerpt)).toBeVisible();
+    expect(tracker.getCounts().excerpt).toBeGreaterThanOrEqual(2);
 
     excerptMode = 'transient-503';
     await page.clock.runFor(30_000);
     await expect(page.getByText(secretExcerpt)).toHaveCount(0);
     await expect(page.getByText(contentSha256.slice(0, 12))).toBeVisible();
-    expect(tracker.getCounts().excerpt).toBeGreaterThanOrEqual(2);
+    expect(tracker.getCounts().excerpt).toBeGreaterThanOrEqual(3);
 
     excerptMode = 'available';
     await page.clock.runFor(30_000);
     await expect(page.getByText(secretExcerpt)).toBeVisible();
-    expect(tracker.getCounts().excerpt).toBeGreaterThanOrEqual(3);
+    expect(tracker.getCounts().excerpt).toBeGreaterThanOrEqual(4);
 
     excerptMode = 'confirmed-unavailable';
     await page.clock.runFor(30_000);
