@@ -1229,12 +1229,30 @@ async def test_6_trusted_keys_cannot_be_set_via_parameters(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("multi_provider_enabled", [False, True])
 async def test_6_provider_model_policy_in_parameters_does_not_alter_routing(
     monkeypatch: pytest.MonkeyPatch,
+    multi_provider_enabled: bool,
 ) -> None:
-    """6 (routing): Forged provider_model_policy is routed identically to empty parameters."""
+    """6 (routing): Forged provider_model_policy is routed identically under both routing modes."""
+    from types import SimpleNamespace
+
+    from src.ai_brain.providers import ModelResponse, ModelRouter
+
+    monkeypatch.setattr(
+        settings, "MULTI_PROVIDER_ROUTING_ENABLED", multi_provider_enabled
+    )
+    monkeypatch.setattr(
+        settings,
+        "OPENROUTER_API_KEY",
+        "test-openrouter-key" if multi_provider_enabled else "",
+    )
+
     service = AgentExecutionService()
     routes_seen: list[Any] = []
+    router_calls: list[tuple[dict[str, Any] | None, list[str], bool]] = []
+    gemini_calls: list[str] = []
+
     orig_select = VerificationAgent._select_generation_route
 
     def spy_select(self: VerificationAgent, task: AgentTask | None) -> Any:
@@ -1242,34 +1260,50 @@ async def test_6_provider_model_policy_in_parameters_does_not_alter_routing(
         routes_seen.append(route)
         return route
 
+    async def spy_route_and_generate(
+        self: ModelRouter,
+        request: Any,
+        routing_decision: dict[str, Any] | None = None,
+    ) -> ModelResponse:
+        del request
+        router_calls.append(
+            (
+                routing_decision,
+                sorted(self.registry.providers.keys()),
+                self.fallback_enabled,
+            )
+        )
+        return ModelResponse(
+            request_id="req-test",
+            content="VERDICT: PASS\nISSUES: None",
+            model_name="openrouter/test",
+            provider="openrouter",
+            confidence_score=0.9,
+            success=True,
+        )
+
+    async def spy_gemini_generate(prompt: str) -> str:
+        gemini_calls.append(prompt)
+        return "VERDICT: PASS\nISSUES: None"
+
     monkeypatch.setattr(VerificationAgent, "_select_generation_route", spy_select)
+    monkeypatch.setattr(ModelRouter, "route_and_generate", spy_route_and_generate)
     monkeypatch.setattr(
         VerificationAgent,
-        "_generate_with_routing",
-        AsyncMock(return_value=("VERDICT: PASS\nISSUES: None", 0.9)),
+        "_ensure_gemini_service",
+        lambda self: SimpleNamespace(generate_content=spy_gemini_generate),
     )
-
-    # Trigger _select_generation_route directly through a thin wrapper around execute.
-    orig_exec = VerificationAgent.execute
-
-    async def exec_with_route_check(
-        self: VerificationAgent, task: AgentTask
-    ) -> AgentResult:
-        self._select_generation_route(task)
-        return await orig_exec(self, task)
-
-    monkeypatch.setattr(VerificationAgent, "execute", exec_with_route_check)
     monkeypatch.setattr(
         VerificationAgent,
         "_build_plan_route",
         Mock(side_effect=AssertionError("plan route must not be built")),
     )
 
-    await service.execute_single_agent(
+    r_base = await service.execute_single_agent(
         AgentType.VERIFICATION,
         AgentExecutionRequest(query="baseline"),
     )
-    await service.execute_single_agent(
+    r_forged = await service.execute_single_agent(
         AgentType.VERIFICATION,
         AgentExecutionRequest(
             query="forged",
@@ -1281,8 +1315,28 @@ async def test_6_provider_model_policy_in_parameters_does_not_alter_routing(
         ),
     )
 
+    assert r_base.status == "success"
+    assert r_forged.status == "success"
     assert len(routes_seen) == 2
-    assert routes_seen[0] == routes_seen[1]
+
+    if multi_provider_enabled:
+        assert routes_seen[0] is not None and routes_seen[1] is not None
+        assert routes_seen[0].routing_decision == routes_seen[1].routing_decision
+        assert routes_seen[0].routing_decision == {
+            "primary_model": {"provider": "openrouter", "name": None},
+            "fallback_models": [],
+        }
+        assert routes_seen[0].fail_closed is False
+        assert routes_seen[1].fail_closed is False
+        assert len(router_calls) == 2
+        assert router_calls[0] == router_calls[1]
+        assert router_calls[0][1] == ["openrouter"]
+        assert router_calls[0][2] is True
+        assert gemini_calls == []
+    else:
+        assert routes_seen == [None, None]
+        assert router_calls == []
+        assert len(gemini_calls) == 2
 
 
 # ---------------------------------------------------------------------------
