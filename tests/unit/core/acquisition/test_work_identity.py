@@ -1555,3 +1555,67 @@ async def test_unlink_snapshot_persists_decision_and_backfill_honors_it(
         await session.commit()
     assert bf_b.artifacts_scanned == 1
     assert bf_b.works_created == 1
+
+
+async def test_doi_resolver_url_query_and_fragment_normalize_to_same_work(
+    session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """DOI resolver URLs normalize from their parsed path in both url and doi fields,
+    ignoring query strings and fragments."""
+    expected = (WorkIdentifierKey(WorkIdentifierScheme.DOI, "10.1000/example"),)
+    resolver_url = "https://doi.org/10.1000/example?utm_source=feed#abstract"
+
+    assert extract_work_identifiers({"url": resolver_url}) == expected
+    assert extract_work_identifiers({"doi": resolver_url}) == expected
+    assert (
+        extract_work_identifiers(
+            {"doi": "http://dx.doi.org/10.1000/EXAMPLE/?ref=rss#fig1"}
+        )
+        == expected
+    )
+    assert extract_work_identifiers({"doi": "10.1000/example"}) == expected
+    assert (
+        extract_work_identifiers({"doi": "https://evil.example.org/10.1000/example"})
+        == ()
+    )
+    assert (
+        extract_work_identifiers({"doi": "https://user:pass@doi.org/10.1000/example"})
+        == ()
+    )
+
+    async with session_factory() as session:
+        repo = WorkRepository(session, clock=lambda: NOW)
+        r1 = await repo.resolve_work(
+            record={
+                "source": "semantic_scholar",
+                "id": "s2-url-qf",
+                "url": resolver_url,
+            },
+            organization_id=ORG_ID,
+            content_sha256=_sha("doi-qf-url"),
+        )
+        r2 = await repo.resolve_work(
+            record={
+                "source": "semantic_scholar",
+                "id": "s2-bare-doi",
+                "doi": "10.1000/example",
+            },
+            organization_id=ORG_ID,
+            content_sha256=_sha("doi-qf-bare"),
+        )
+        r3 = await repo.resolve_work(
+            record={
+                "source": "semantic_scholar",
+                "id": "s2-doi-qf",
+                "doi": resolver_url,
+            },
+            organization_id=ORG_ID,
+            content_sha256=_sha("doi-qf-doi-field"),
+        )
+        await session.commit()
+
+    assert r1.status == WorkResolutionStatus.CREATED
+    assert r2.status == WorkResolutionStatus.MATCHED
+    assert r3.status == WorkResolutionStatus.MATCHED
+    assert r1.work_id is not None
+    assert r1.work_id == r2.work_id == r3.work_id

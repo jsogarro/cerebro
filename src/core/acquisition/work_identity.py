@@ -135,10 +135,31 @@ def _contains_redaction_marker(value: str) -> bool:
     return _REDACTION_MARKER_LOWER in value.lower()
 
 
+def _doi_resolver_path(raw_url: str) -> str | None:
+    try:
+        parts = urlsplit(raw_url)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.netloc or "@" in parts.netloc:
+        return None
+    if parts.netloc.lower() not in _DOI_URL_HOSTS:
+        return None
+    return parts.path.strip("/") or None
+
+
 def _normalize_doi(raw: str | None) -> str | None:
     if raw is None or _has_control_char(raw):
         return None
-    doi = canonical_doi(raw)
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.lower().startswith(("http://", "https://")):
+        candidate = _doi_resolver_path(cleaned)
+        if candidate is None:
+            return None
+    else:
+        candidate = cleaned
+    doi = canonical_doi(candidate)
     if (
         doi is None
         or len(doi) > MAX_WORK_IDENTIFIER_LENGTH
@@ -252,7 +273,7 @@ def _extract_from_url(url: str) -> list[WorkIdentifierKey]:
     path = parts.path.strip("/")
 
     if host in _DOI_URL_HOSTS:
-        doi = _normalize_doi(url)
+        doi = _normalize_doi(path)
         return [WorkIdentifierKey(WorkIdentifierScheme.DOI, doi)] if doi else []
     if host in _ARXIV_URL_HOSTS:
         ident = _extract_arxiv_from_path(path)
