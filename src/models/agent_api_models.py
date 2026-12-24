@@ -102,6 +102,9 @@ class ChainOfAgentsRequest(BaseModel):
     context: dict[str, Any] = Field(
         default_factory=dict, description="Execution context"
     )
+    parameters: dict[str, Any] = Field(
+        default_factory=dict, description="Agent-specific parameters"
+    )
 
     # Chain configuration
     pass_intermediate_results: bool = Field(
@@ -115,9 +118,6 @@ class ChainOfAgentsRequest(BaseModel):
     # Execution options
     timeout_per_agent_seconds: int = Field(
         default=180, ge=30, le=900, description="Timeout per agent"
-    )
-    enable_validation: bool = Field(
-        default=True, description="Enable result validation"
     )
     authority_reference: ExecutionAuthorityReference | None = None
 
@@ -133,6 +133,9 @@ class MixtureOfAgentsRequest(BaseModel):
     )
     context: dict[str, Any] = Field(
         default_factory=dict, description="Execution context"
+    )
+    parameters: dict[str, Any] = Field(
+        default_factory=dict, description="Agent-specific parameters"
     )
 
     # Mixture configuration
@@ -232,6 +235,7 @@ class ChainOfAgentsResponse(BaseModel):
 
     # Chain results
     intermediate_results: list[dict[str, Any]]  # Results from each agent
+    upstream_from: list[list[str]] = Field(default_factory=list)
     final_result: dict[str, Any]
     overall_confidence: float = Field(ge=0.0, le=1.0)
 
