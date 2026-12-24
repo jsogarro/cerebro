@@ -234,3 +234,82 @@ def test_a_programming_error_in_a_span_call_is_not_hidden(monkeypatch) -> None:
     monkeypatch.setattr(tracing, "get_langfuse_client", lambda: _Broken())
     with pytest.raises(TypeError):
         tracing.start_model_attempt("trace-1", {})
+
+
+async def test_unexpected_tracing_start_error_settles_reservation_and_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_provider_invocation_contract import _Journal
+
+    class _BrokenStart:
+        def start_observation(self, **_kwargs: Any) -> None:
+            raise TypeError("unexpected keyword")
+
+    monkeypatch.setattr("src.core.tracing.get_langfuse_client", lambda: _BrokenStart())
+    journal, ledger = _Journal(), _ledger()
+    call = _call(_response())
+    ctx = ModelInvocationContext(ledger=ledger, journal=journal, trace_parent="a" * 32)
+    with pytest.raises(TypeError, match="unexpected keyword"):
+        await _run(ctx, call)
+    assert call.calls == []
+    assert journal.names == ["reserve", "mark", "settle_known"]
+    assert ledger.tokens_used == 0
+    assert ledger.unknown_usage_calls == 0
+    assert ledger.remaining_tokens == 100_000
+
+
+@pytest.mark.parametrize("stage", ["update", "end"])
+async def test_unexpected_tracing_close_error_settles_billed_call_and_propagates(
+    monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    from tests.test_provider_invocation_contract import _Journal
+
+    class _BrokenSpan:
+        def update(self, **_kwargs: Any) -> None:
+            if stage == "update":
+                raise TypeError("bad update kwarg")
+
+        def end(self) -> None:
+            if stage == "end":
+                raise TypeError("bad end kwarg")
+
+    class _BrokenClient:
+        def start_observation(self, **_kwargs: Any) -> _BrokenSpan:
+            return _BrokenSpan()
+
+    monkeypatch.setattr("src.core.tracing.get_langfuse_client", lambda: _BrokenClient())
+    journal, ledger = _Journal(), _ledger()
+    ctx = ModelInvocationContext(ledger=ledger, journal=journal, trace_parent="a" * 32)
+    with pytest.raises(TypeError, match=f"bad {stage} kwarg"):
+        await _run(ctx, _call(_response()))
+    assert journal.names == ["reserve", "mark", "settle_known"]
+    assert ledger.tokens_used == 100
+    assert ledger.unknown_usage_calls == 0
+    assert ledger.remaining_tokens == 99_900
+
+
+async def test_unexpected_tracing_end_error_after_provider_error_settles_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_provider_invocation_contract import _Journal
+
+    class _BrokenSpan:
+        def update(self, **_kwargs: Any) -> None:
+            return None
+
+        def end(self) -> None:
+            raise TypeError("bad end kwarg")
+
+    class _BrokenClient:
+        def start_observation(self, **_kwargs: Any) -> _BrokenSpan:
+            return _BrokenSpan()
+
+    monkeypatch.setattr("src.core.tracing.get_langfuse_client", lambda: _BrokenClient())
+    journal, ledger = _Journal(), _ledger()
+    ctx = ModelInvocationContext(ledger=ledger, journal=journal, trace_parent="a" * 32)
+    with pytest.raises(TypeError, match="bad end kwarg"):
+        await _run(ctx, _call(RuntimeError("provider failed")))
+    assert journal.names == ["reserve", "mark", "settle_unknown"]
+    assert ledger.unknown_usage_calls == 1
+    assert ledger.tokens_used == 500
+    assert ledger.remaining_tokens == 99_500
