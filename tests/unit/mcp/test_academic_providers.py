@@ -141,6 +141,35 @@ async def test_semantic_scholar_keeps_url_doi_and_requests_them() -> None:
     assert result["excluded"]["unknown_year"] == 1
 
 
+async def test_semantic_scholar_preserves_arxiv_id_and_pmid_from_external_ids() -> None:
+    tool, _ = _tool(
+        {
+            "data": [
+                {
+                    "paperId": "s2-j1",
+                    "title": "Journal Version",
+                    "abstract": "Published abstract.",
+                    "authors": [{"name": "A"}],
+                    "year": 2024,
+                    "url": "https://www.semanticscholar.org/paper/s2-j1",
+                    "externalIds": {
+                        "DOI": "10.1000/journal",
+                        "ArXiv": "2401.00011v2",
+                        "PubMed": "38123456",
+                    },
+                }
+            ]
+        }
+    )
+
+    result = await tool.execute(query="gnn", databases=["semantic_scholar"])
+
+    (source,) = result["results"]
+    assert source["doi"] == "10.1000/journal"
+    assert source["arxiv_id"] == "2401.00011v2"
+    assert source["pmid"] == "38123456"
+
+
 async def test_pubmed_keeps_pmid_url_doi_and_bounds_dates() -> None:
     tool, http = _tool(
         {"esearchresult": {"idlist": ["99"]}},
