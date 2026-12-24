@@ -26,15 +26,18 @@ class _AgentService:
     def __init__(self) -> None:
         self.requests: list[object] = []
 
-    async def execute_single_agent(self, agent_type, request):
+    async def execute_single_agent(self, agent_type, request, *, authority=None):
+        del authority
         self.requests.append((agent_type, request))
         return _execution_response(agent_type)
 
-    async def execute_chain_of_agents(self, request):
+    async def execute_chain_of_agents(self, request, *, authority=None):
+        del authority
         self.requests.append(request)
         return _chain_response()
 
-    async def execute_mixture_of_agents(self, request):
+    async def execute_mixture_of_agents(self, request, *, authority=None):
+        del authority
         self.requests.append(request)
         return _mixture_response()
 
@@ -153,7 +156,7 @@ async def test_execute_and_convenience_routes_fail_closed_without_authority():
         )
     with pytest.raises(HTTPException) as citations_exc:
         await agent_api.format_citations(
-            ["source"],
+            [{"title": "source"}],
             "MLA",
             authority_id=None,
             authority_version=None,
@@ -177,7 +180,7 @@ _CONVENIENCE_CALLS_WITH_AUTHORITY = {
         tenant_context=_TENANT,
     ),
     "format_citations": lambda service: agent_api.format_citations(
-        sources=["Source 1", "Source 2"],
+        sources=[{"title": "Source 1"}, {"title": "Source 2"}],
         style="APA",
         authority_id="authority-1",
         authority_version="1",
