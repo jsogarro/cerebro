@@ -162,14 +162,14 @@ class SupervisorCostCalculator:
         self.cost_factors = HierarchicalCostFactors()
 
         if self.config:
-            for field in [
+            for field_name in [
                 "supervisor_instantiation_cost",
                 "worker_instantiation_cost",
                 "coordination_overhead_cost",
                 "message_cost_per_token",
             ]:
-                if field in self.config:
-                    setattr(self.cost_factors, field, self.config[field])
+                if field_name in self.config:
+                    setattr(self.cost_factors, field_name, self.config[field_name])
 
     def _initialize_supervisor_profiles(self) -> None:
         """Initialize built-in supervisor cost profiles."""
