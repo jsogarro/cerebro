@@ -267,8 +267,8 @@ async def test_standalone_evaluators_make_zero_transport_calls(
         await engine.dispose()
 
     assert recorded == len(expected_ids)
-    assert {r.evaluator_id for r in rows} == expected_ids
-    assert all(r.status != "error" for r in rows), [
+    expected_verdicts = dict.fromkeys(expected_ids, "passed")
+    assert {r.evaluator_id: r.status for r in rows} == expected_verdicts, [
         (r.evaluator_id, r.status, r.error_code) for r in rows
     ]
     assert transport_calls == []
