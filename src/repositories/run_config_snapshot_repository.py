@@ -6,10 +6,10 @@ is append-only (enforced by the ORM guard and, once migrated, a Postgres
 trigger), so this repository exposes no update method — the only mutation
 path is that there is none.
 
-``configuration`` is also where the DB-backed execution authority resolver
-gets its data: an authority binding is serialized into this JSON blob at
-admission time and deserialized back out of it on resolve, keyed by the
-``authority_id``/``authority_version`` columns this table indexes.
+``configuration`` stores the serialized execution authority binding as an
+immutable admission record for audit, replay, and run-inspection queries. Live
+execution authorization reads ``agent_execution_authorities`` instead; a
+snapshot row alone never authorizes execution.
 """
 
 import hashlib
@@ -75,7 +75,7 @@ class RunConfigSnapshotRepository:
                 ``run.tenant_id`` once normalized.
             config_snapshot_id: A stable identifier for this snapshot.
             authority_id: The execution authority this run was admitted
-                under — indexed, and the resolver's lookup key.
+                under (indexed for snapshot lookup by authority).
             authority_version: The exact pinned authority version.
             pinned_versions: The full component version pin set.
             configuration: The frozen compiled execution configuration. Its
@@ -153,12 +153,12 @@ class RunConfigSnapshotRepository:
         organization_id: OrganizationId = None,
         limit: int = 1,
     ) -> list[AgentRunConfigSnapshot]:
-        """Look up snapshots by the immutable authority they were admitted under.
+        """Look up snapshots by the authority they were admitted under.
 
-        An authority binding is content-immutable and identified only by
-        ``authority_id``/``authority_version`` — multiple runs may share one,
-        so this returns the oldest matching snapshots first and defaults to
-        the single row a resolver needs.
+        Multiple runs may share the same ``authority_id``/``authority_version``
+        pair, so this returns the oldest matching snapshots first up to
+        ``limit``. This queries frozen admission records only; live
+        authorization reads ``agent_execution_authorities``.
         """
         query = (
             select(AgentRunConfigSnapshot)
