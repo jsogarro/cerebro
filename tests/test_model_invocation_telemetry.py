@@ -245,7 +245,7 @@ async def test_unexpected_tracing_start_error_settles_reservation_and_propagates
         def start_observation(self, **_kwargs: Any) -> None:
             raise TypeError("unexpected keyword")
 
-    monkeypatch.setattr("src.core.tracing.get_langfuse_client", lambda: _BrokenStart())
+    monkeypatch.setattr("src.core.tracing.get_langfuse_client", _BrokenStart)
     journal, ledger = _Journal(), _ledger()
     call = _call(_response())
     ctx = ModelInvocationContext(ledger=ledger, journal=journal, trace_parent="a" * 32)
@@ -277,7 +277,7 @@ async def test_unexpected_tracing_close_error_settles_billed_call_and_propagates
         def start_observation(self, **_kwargs: Any) -> _BrokenSpan:
             return _BrokenSpan()
 
-    monkeypatch.setattr("src.core.tracing.get_langfuse_client", lambda: _BrokenClient())
+    monkeypatch.setattr("src.core.tracing.get_langfuse_client", _BrokenClient)
     journal, ledger = _Journal(), _ledger()
     ctx = ModelInvocationContext(ledger=ledger, journal=journal, trace_parent="a" * 32)
     with pytest.raises(TypeError, match=f"bad {stage} kwarg"):
@@ -304,7 +304,7 @@ async def test_unexpected_tracing_end_error_after_provider_error_settles_unknown
         def start_observation(self, **_kwargs: Any) -> _BrokenSpan:
             return _BrokenSpan()
 
-    monkeypatch.setattr("src.core.tracing.get_langfuse_client", lambda: _BrokenClient())
+    monkeypatch.setattr("src.core.tracing.get_langfuse_client", _BrokenClient)
     journal, ledger = _Journal(), _ledger()
     ctx = ModelInvocationContext(ledger=ledger, journal=journal, trace_parent="a" * 32)
     with pytest.raises(TypeError, match="bad end kwarg"):

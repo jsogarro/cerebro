@@ -2029,12 +2029,16 @@ async def test_disconnected_or_raising_telemetry_changes_zero_workload_outcomes(
     async with session_factory() as session:
         for tracked_run in (run_off, run_err):
             rows = (
-                await session.execute(
-                    select(ModelCallReservation).where(
-                        ModelCallReservation.owner_id == tracked_run
+                (
+                    await session.execute(
+                        select(ModelCallReservation).where(
+                            ModelCallReservation.owner_id == tracked_run
+                        )
                     )
                 )
-            ).scalars().all()
+                .scalars()
+                .all()
+            )
             assert rows
             assert all(
                 r.settlement_state == "settled_known"

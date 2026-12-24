@@ -186,8 +186,12 @@ async def test_leased_run_uses_one_trace_id_for_all_model_calls_and_distinct_per
     async def call_model(_remaining: float | None) -> Any:
         return _provider_response(content=next(outputs))
 
-    res_1 = await invoke_model(worker_ctx_1, call_model, estimated_tokens=100, price=PRICE)
-    res_2 = await invoke_model(worker_ctx_1, call_model, estimated_tokens=100, price=PRICE)
+    res_1 = await invoke_model(
+        worker_ctx_1, call_model, estimated_tokens=100, price=PRICE
+    )
+    res_2 = await invoke_model(
+        worker_ctx_1, call_model, estimated_tokens=100, price=PRICE
+    )
 
     assert res_1.succeeded and res_1.content == "answer-alpha-1"
     assert res_2.succeeded and res_2.content == "answer-alpha-2"
@@ -217,7 +221,9 @@ async def test_leased_run_uses_one_trace_id_for_all_model_calls_and_distinct_per
     entry_2 = service._invocation_context_entry(_leased_status("run-beta", ledger_2))
     worker_ctx_2 = _derive_worker_context(entry_2, ledger_2)
     assert worker_ctx_2.journal is journals["run-beta"]
-    res_3 = await invoke_model(worker_ctx_2, call_model, estimated_tokens=100, price=PRICE)
+    res_3 = await invoke_model(
+        worker_ctx_2, call_model, estimated_tokens=100, price=PRICE
+    )
 
     assert res_3.succeeded and res_3.content == "answer-beta"
     assert journals["run-beta"].names == ["reserve", "mark", "settle_known"]
