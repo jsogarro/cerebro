@@ -8712,16 +8712,46 @@ def _run_github_script_js(
         "cd_created_release_first",
         "concurrent_422_already_exists_race",
         "fresh_release_creation",
+        "retry_existing_complete_assets",
     ],
 )
 def test_release_workflow_create_release_handles_cd_first_existing_release_and_assets(
     tmp_path: Path,
     scenario: str,
 ) -> None:
-    """release.yml create-release must succeed when cd.yml created the GitHub Release first (or races 422) and upload nested dist/ + CLI assets idempotently."""
+    """release.yml must build Python distributions once, retain both OS CLI binaries, and upload the complete two-OS asset set idempotently on first publication and retry."""
     release_wf = yaml.safe_load(
         (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     )
+    build_job = release_wf["jobs"]["build-release-artifacts"]
+    matrix_oses = build_job["strategy"]["matrix"]["os"]
+    assert "ubuntu-latest" in matrix_oses and "macos-latest" in matrix_oses
+
+    dist_step = next(
+        s for s in build_job["steps"] if s.get("name") == "Build wheel and sdist"
+    )
+    cli_step = next(
+        s for s in build_job["steps"] if s.get("name") == "Build CLI binary"
+    )
+    assert "if" not in cli_step, "CLI binary must still be built on both Linux and macOS"
+
+    dist_if = str(dist_step.get("if", "")).strip()
+    builds_dist_on_linux = (
+        not dist_if
+        or "runner.os == 'Linux'" in dist_if
+        or 'runner.os == "Linux"' in dist_if
+        or "matrix.os == 'ubuntu-latest'" in dist_if
+    )
+    builds_dist_on_macos = (
+        not dist_if
+        or "runner.os == 'macOS'" in dist_if
+        or 'runner.os == "macOS"' in dist_if
+        or "matrix.os == 'macos-latest'" in dist_if
+    )
+    assert builds_dist_on_linux and not builds_dist_on_macos, (
+        f"Build wheel and sdist must run on only one OS to avoid duplicate sdist/wheel uploads; got if={dist_if!r}"
+    )
+
     step = next(
         s
         for s in release_wf["jobs"]["create-release"]["steps"]
@@ -8731,7 +8761,7 @@ def test_release_workflow_create_release_handles_cd_first_existing_release_and_a
     script = script.replace("${{ needs.validate-version.outputs.version }}", "v1.2.3")
     script = script.replace("${{ needs.validate-version.outputs.is_prerelease }}", "false")
 
-    # Populate artifacts matching build-release-artifacts upload layout (dist/ subdir + CLI binary).
+    # Populate a realistic two-OS artifact layout matching build-release-artifacts.
     work = tmp_path / scenario
     (work / "artifacts" / "changelog").mkdir(parents=True)
     (work / "artifacts" / "changelog" / "changelog.md").write_text(
@@ -8739,13 +8769,42 @@ def test_release_workflow_create_release_handles_cd_first_existing_release_and_a
     )
     linux_dir = work / "artifacts" / "release-artifacts-Linux"
     (linux_dir / "dist").mkdir(parents=True)
-    (linux_dir / "dist" / "research_platform-1.2.3-py3-none-any.whl").write_bytes(b"wheel")
-    (linux_dir / "research-cli-Linux").write_bytes(b"cli-bin")
+    if builds_dist_on_linux:
+        (linux_dir / "dist" / "research_platform-1.2.3-py3-none-any.whl").write_bytes(b"wheel")
+        (linux_dir / "dist" / "research_platform-1.2.3.tar.gz").write_bytes(b"sdist")
+    (linux_dir / "dist" / "research-cli-Linux").write_bytes(b"cli-linux")
+
+    macos_dir = work / "artifacts" / "release-artifacts-macOS"
+    (macos_dir / "dist").mkdir(parents=True)
+    if builds_dist_on_macos:
+        (macos_dir / "dist" / "research_platform-1.2.3-py3-none-any.whl").write_bytes(b"wheel")
+        (macos_dir / "dist" / "research_platform-1.2.3.tar.gz").write_bytes(b"sdist")
+    (macos_dir / "dist" / "research-cli-macOS").write_bytes(b"cli-macos")
+
+    expected_assets = {
+        "research_platform-1.2.3-py3-none-any.whl",
+        "research_platform-1.2.3.tar.gz",
+        "research-cli-Linux",
+        "research-cli-macOS",
+    }
+    initial_assets_by_scenario: dict[str, list[dict[str, Any]]] = {
+        "cd_created_release_first": [{"id": 99, "name": "research-cli-Linux"}],
+        "retry_existing_complete_assets": [
+            {"id": 101, "name": "research_platform-1.2.3-py3-none-any.whl"},
+            {"id": 102, "name": "research_platform-1.2.3.tar.gz"},
+            {"id": 103, "name": "research-cli-Linux"},
+            {"id": 104, "name": "research-cli-macOS"},
+        ],
+        "concurrent_422_already_exists_race": [],
+        "fresh_release_creation": [],
+    }
 
     harness = f"""
 const __scenario = {json.dumps(scenario)};
 const __calls = [];
 let __getCount = 0;
+let __nextAssetId = 500;
+const __liveAssets = new Map({json.dumps(initial_assets_by_scenario[scenario])}.map((a) => [a.name, a.id]));
 const context = {{
   repo: {{ owner: 'acme', repo: 'cerebro' }},
   ref: 'refs/tags/v1.2.3',
@@ -8757,12 +8816,12 @@ const github = {{
       async getReleaseByTag(params) {{
         __calls.push({{ fn: 'getReleaseByTag', params }});
         __getCount += 1;
-        if (__scenario === 'cd_created_release_first') {{
+        if (__scenario === 'cd_created_release_first' || __scenario === 'retry_existing_complete_assets') {{
           return {{
             data: {{
               id: 42,
               html_url: 'https://github.com/acme/cerebro/releases/tag/v1.2.3',
-              assets: [{{ id: 99, name: 'research-cli-Linux' }}],
+              assets: Array.from(__liveAssets.entries()).map(([name, id]) => ({{ id, name }})),
             }},
           }};
         }}
@@ -8781,7 +8840,11 @@ const github = {{
       }},
       async createRelease(params) {{
         __calls.push({{ fn: 'createRelease', params }});
-        if (__scenario === 'cd_created_release_first' || __scenario === 'concurrent_422_already_exists_race') {{
+        if (
+          __scenario === 'cd_created_release_first' ||
+          __scenario === 'retry_existing_complete_assets' ||
+          __scenario === 'concurrent_422_already_exists_race'
+        ) {{
           const e = new Error('Validation Failed');
           e.status = 422;
           e.response = {{ data: {{ errors: [{{ code: 'already_exists' }}] }} }};
@@ -8801,23 +8864,36 @@ const github = {{
           data: {{
             id: params.release_id,
             html_url: 'https://github.com/acme/cerebro/releases/tag/v1.2.3',
-            assets: __scenario === 'cd_created_release_first' ? [{{ id: 99, name: 'research-cli-Linux' }}] : [],
+            assets: Array.from(__liveAssets.entries()).map(([name, id]) => ({{ id, name }})),
           }},
         }};
       }},
       async listReleaseAssets(params) {{
         __calls.push({{ fn: 'listReleaseAssets', params }});
         return {{
-          data: __scenario === 'cd_created_release_first' ? [{{ id: 99, name: 'research-cli-Linux' }}] : [],
+          data: Array.from(__liveAssets.entries()).map(([name, id]) => ({{ id, name }})),
         }};
       }},
       async deleteReleaseAsset(params) {{
         __calls.push({{ fn: 'deleteReleaseAsset', params }});
+        for (const [name, id] of __liveAssets.entries()) {{
+          if (id === params.asset_id) {{
+            __liveAssets.delete(name);
+          }}
+        }}
         return {{}};
       }},
       async uploadReleaseAsset(params) {{
-        __calls.push({{ fn: 'uploadReleaseAsset', release_id: params.release_id, name: params.name }});
-        return {{ data: {{ name: params.name }} }};
+        if (__liveAssets.has(params.name)) {{
+          const e = new Error(`Validation Failed: asset ${{params.name}} already_exists`);
+          e.status = 422;
+          e.response = {{ data: {{ errors: [{{ code: 'already_exists', field: 'name' }}] }} }};
+          throw e;
+        }}
+        const id = ++__nextAssetId;
+        __liveAssets.set(params.name, id);
+        __calls.push({{ fn: 'uploadReleaseAsset', release_id: params.release_id, name: params.name, id }});
+        return {{ data: {{ id, name: params.name }} }};
       }},
     }},
   }},
@@ -8838,16 +8914,92 @@ const github = {{
     )
     calls = json.loads(result_line.split("=", 1)[1])
     uploaded = [c["name"] for c in calls if c["fn"] == "uploadReleaseAsset"]
-    assert set(uploaded) == {
-        "research_platform-1.2.3-py3-none-any.whl",
-        "research-cli-Linux",
-    }, f"Expected both wheel and CLI binary uploaded; got {uploaded}"
+    assert len(uploaded) == len(expected_assets), (
+        f"Each asset must be uploaded exactly once without duplicates; got {uploaded}"
+    )
+    assert set(uploaded) == expected_assets, (
+        f"Expected complete two-OS asset set {sorted(expected_assets)}; got {sorted(uploaded)}"
+    )
     if scenario == "cd_created_release_first":
         assert not any(c["fn"] == "createRelease" for c in calls)
         assert any(c["fn"] == "updateRelease" and c["params"]["release_id"] == 42 for c in calls)
         assert any(c["fn"] == "deleteReleaseAsset" and c["params"]["asset_id"] == 99 for c in calls)
+    elif scenario == "retry_existing_complete_assets":
+        assert not any(c["fn"] == "createRelease" for c in calls)
+        deleted_ids = {c["params"]["asset_id"] for c in calls if c["fn"] == "deleteReleaseAsset"}
+        assert deleted_ids == {101, 102, 103, 104}
     elif scenario == "concurrent_422_already_exists_race":
         assert any(c["fn"] == "updateRelease" and c["params"]["release_id"] == 77 for c in calls)
+
+
+def test_release_workflow_rejects_duplicate_asset_basenames_and_passes_actionlint(
+    tmp_path: Path,
+) -> None:
+    """create-release must fail fast on duplicate artifact basenames across OS trees, and release.yml must pass actionlint/ShellCheck cleanly."""
+    release_wf = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    )
+    step = next(
+        s
+        for s in release_wf["jobs"]["create-release"]["steps"]
+        if s.get("name") == "Create release"
+    )
+    script = str(step["with"]["script"])
+    script = script.replace("${{ needs.validate-version.outputs.version }}", "v1.2.3")
+    script = script.replace("${{ needs.validate-version.outputs.is_prerelease }}", "false")
+
+    work = tmp_path / "dup-basename"
+    (work / "artifacts" / "changelog").mkdir(parents=True)
+    (work / "artifacts" / "changelog" / "changelog.md").write_text("notes\n", encoding="utf-8")
+    for os_name in ("Linux", "macOS"):
+        d = work / "artifacts" / f"release-artifacts-{os_name}" / "dist"
+        d.mkdir(parents=True)
+        (d / "research_platform-1.2.3.tar.gz").write_bytes(b"sdist")
+
+    harness = """
+const __calls = [];
+const context = { repo: { owner: 'acme', repo: 'cerebro' } };
+const github = {
+  rest: {
+    repos: {
+      async getReleaseByTag() { const e = new Error('Not Found'); e.status = 404; throw e; },
+      async createRelease() { return { data: { id: 88, html_url: 'https://example/r' } }; },
+      async listReleaseAssets() { return { data: [] }; },
+      async deleteReleaseAsset() { return {}; },
+      async uploadReleaseAsset(params) {
+        __calls.push({ fn: 'uploadReleaseAsset', name: params.name });
+        return { data: { id: 1, name: params.name } };
+      },
+    },
+  },
+};
+"""
+    proc = _run_github_script_js(
+        script,
+        harness,
+        work,
+        extra_env={"RELEASE_VERSION": "v1.2.3", "IS_PRERELEASE": "false"},
+    )
+    assert proc.returncode != 0, (
+        f"create-release MUST reject duplicate asset basenames across artifact directories!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    assert "duplicate" in proc.stderr.lower(), (
+        f"Expected duplicate asset error message; got stderr={proc.stderr!r}"
+    )
+
+    if shutil.which("actionlint") is not None:
+        lint = subprocess.run(
+            ["actionlint", str(REPO_ROOT / ".github" / "workflows" / "release.yml")],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert lint.returncode == 0, (
+            f"actionlint reported issues in .github/workflows/release.yml:\n"
+            f"stdout={lint.stdout}\nstderr={lint.stderr}"
+        )
 
 
 @pytest.mark.parametrize(

@@ -47,12 +47,12 @@ jobs:
           
           # Check if prerelease
           if [[ "$VERSION" =~ -[a-zA-Z0-9]+$ ]]; then
-            echo "is_prerelease=true" >> $GITHUB_OUTPUT
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
           else
-            echo "is_prerelease=false" >> $GITHUB_OUTPUT
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
           
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
   generate-changelog:
     name: Generate Changelog
@@ -78,7 +78,7 @@ jobs:
             CHANGELOG="Initial release of Research Platform"
           else
             # Generate changelog from commits
-            CHANGELOG=$(git log ${PREV_TAG}..HEAD --pretty=format:"- %s (%h)" --no-merges)
+            CHANGELOG=$(git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --no-merges)
           fi
           
           # Group changes by type
@@ -102,9 +102,11 @@ jobs:
           } > changelog.md
           
           # Save to output
-          echo "changelog<<EOF" >> $GITHUB_OUTPUT
-          cat changelog.md >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          {
+            echo "changelog<<EOF"
+            cat changelog.md
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
       
       - name: Upload changelog
         uses: actions/upload-artifact@v7
@@ -136,6 +138,7 @@ jobs:
           version: '0.13.7'
       
       - name: Build wheel and sdist
+        if: runner.os == 'Linux'
         run: |
           uv pip install --system build
           python -m build
@@ -268,34 +271,57 @@ jobs:
 
             const release = await ensureRelease();
             const existingAssets = (
-              await github.rest.repos.listReleaseAssets({ owner, repo, release_id: release.id })
+              await github.rest.repos.listReleaseAssets({
+                owner,
+                repo,
+                release_id: release.id,
+                per_page: 100,
+              })
             ).data;
             const assetsByName = new Map(existingAssets.map((a) => [a.name, a.id]));
 
-            // Upload release assets (recursing into dist/ and replacing stale duplicates)
+            // Collect release assets across OS artifact trees and reject duplicate basenames
             const artifactDirs = fs
               .readdirSync('artifacts')
-              .filter((d) => d.startsWith('release-artifacts-'));
+              .filter((d) => d.startsWith('release-artifacts-'))
+              .sort();
 
+            const assetsToUpload = [];
+            const seenAssetNames = new Map();
             for (const dir of artifactDirs) {
-              for (const filePath of collectFiles(path.join('artifacts', dir))) {
+              for (const filePath of collectFiles(path.join('artifacts', dir)).sort()) {
                 const assetName = path.basename(filePath);
-                if (assetsByName.has(assetName)) {
-                  await github.rest.repos.deleteReleaseAsset({
-                    owner,
-                    repo,
-                    asset_id: assetsByName.get(assetName),
-                  });
+                if (seenAssetNames.has(assetName)) {
+                  throw new Error(
+                    `Duplicate release asset basename ${assetName}: ${seenAssetNames.get(assetName)} and ${filePath}`
+                  );
                 }
-                const data = fs.readFileSync(filePath);
-                console.log(`Uploading ${assetName}...`);
-                await github.rest.repos.uploadReleaseAsset({
+                seenAssetNames.set(assetName, filePath);
+                assetsToUpload.push({ assetName, filePath });
+              }
+            }
+
+            // Upload release assets (recursing into dist/ and replacing stale duplicates)
+            for (const { assetName, filePath } of assetsToUpload) {
+              if (assetsByName.has(assetName)) {
+                await github.rest.repos.deleteReleaseAsset({
                   owner,
                   repo,
-                  release_id: release.id,
-                  name: assetName,
-                  data,
+                  asset_id: assetsByName.get(assetName),
                 });
+                assetsByName.delete(assetName);
+              }
+              const data = fs.readFileSync(filePath);
+              console.log(`Uploading ${assetName}...`);
+              const uploaded = await github.rest.repos.uploadReleaseAsset({
+                owner,
+                repo,
+                release_id: release.id,
+                name: assetName,
+                data,
+              });
+              if (uploaded?.data?.id !== undefined) {
+                assetsByName.set(assetName, uploaded.data.id);
               }
             }
 
