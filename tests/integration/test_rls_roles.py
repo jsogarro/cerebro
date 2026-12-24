@@ -75,6 +75,10 @@ NO_MAINTENANCE = frozenset(
         "experiment_results",
         "experiment_analyses",
         "library_passages",
+        "works",
+        "work_identifiers",
+        "work_snapshots",
+        "work_snapshot_unlinks",
     }
 )
 ORG_A = uuid.uuid4()

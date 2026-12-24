@@ -400,6 +400,8 @@ class AcademicSearchTool:
             results = []
 
             for paper in data.get("data", []):
+                raw_external = paper.get("externalIds")
+                external_ids = raw_external if isinstance(raw_external, Mapping) else {}
                 results.append(
                     _compact(
                         {
@@ -414,7 +416,9 @@ class AcademicSearchTool:
                             "venue": paper.get("venue", ""),
                             "citations": paper.get("citationCount", 0),
                             "url": paper.get("url"),
-                            "doi": (paper.get("externalIds") or {}).get("DOI"),
+                            "doi": external_ids.get("DOI"),
+                            "arxiv_id": external_ids.get("ArXiv"),
+                            "pmid": external_ids.get("PubMed"),
                             "source": "semantic_scholar",
                         }
                     )

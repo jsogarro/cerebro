@@ -163,6 +163,9 @@ class CitationAgent(LLMWorkerAgentBase):
                 )
 
             style = task.input_data.get("style", "APA")
+            allow_model_fallback = bool(
+                task.input_data.get("allow_model_fallback", True)
+            )
             call_identity = self._resolve_call_identity(task)
 
             cache_key: str | None = None
@@ -177,16 +180,47 @@ class CitationAgent(LLMWorkerAgentBase):
             try:
                 # Step 1: Format citations using MCP Citation Tool
                 citation_result = await self._format_citations_with_mcp(
-                    sources, style, task
+                    sources,
+                    style,
+                    task,
+                    allow_model_fallback=allow_model_fallback,
                 )
+                if not allow_model_fallback and not citation_result.get("success"):
+                    return AgentResult(
+                        task_id=task.id,
+                        status="failed",
+                        output={
+                            "error": "citation_formatter_unavailable",
+                            "reason": "citation_formatter_unavailable",
+                        },
+                        confidence=0.0,
+                        execution_time=0.0,
+                        metadata=self.build_execution_metadata(
+                            error="citation_formatter_unavailable",
+                            reason="citation_formatter_unavailable",
+                        ),
+                    )
 
                 # Step 2: Verify source credibility and DOIs
                 verification_result = await self._verify_sources_with_mcp(sources)
 
                 # Step 3: Generate bibliography entries
-                bibliography_result = await self._generate_bibliography_with_mcp(
-                    sources, style
-                )
+                if not allow_model_fallback:
+                    formatted_entries = citation_result.get("formatted_citations", [])
+                    bibliography_entries = [
+                        c if isinstance(c, str) else c.get("citation", str(c))
+                        for c in formatted_entries
+                    ]
+                    bibliography_result = {
+                        "success": True,
+                        "bibliography": sorted(bibliography_entries),
+                        "format": style,
+                        "total_entries": len(bibliography_entries),
+                    }
+                else:
+                    bibliography_result = await self._generate_bibliography_with_mcp(
+                        sources, style
+                    )
             finally:
                 _CURRENT_CALL_IDENTITY.reset(identity_token)
 
@@ -345,6 +379,9 @@ class CitationAgent(LLMWorkerAgentBase):
             "style": task.input_data.get("style", "APA"),
             "export_formats": task.input_data.get("export_formats", ["text"]),
             "sources": task.input_data.get("sources", []),
+            "allow_model_fallback": bool(
+                task.input_data.get("allow_model_fallback", True)
+            ),
             "revision_feedback": revision_feedback,
             "delegation_brief": delegation_brief,
             "organization_id": resolved.organization_id,
@@ -438,6 +475,8 @@ class CitationAgent(LLMWorkerAgentBase):
         sources: list[dict[str, Any]],
         style: str,
         task: AgentTask | None = None,
+        *,
+        allow_model_fallback: bool = True,
     ) -> dict[str, Any]:
         """
         Format citations using MCP Citation Tool or Gemini structured output.
@@ -445,11 +484,14 @@ class CitationAgent(LLMWorkerAgentBase):
         Args:
             sources: List of source dictionaries
             style: Citation style (APA, MLA, Chicago)
+            allow_model_fallback: Whether a missing/failing tool may fall back to a model
 
         Returns:
             Citation formatting results
         """
         if not self.mcp_integration:
+            if not allow_model_fallback:
+                return {"success": False, "reason": "citation_formatter_unavailable"}
             self.log_warning("MCP integration not available, using Gemini fallback")
             return await self._format_citations_with_gemini(sources, style, task)
 
@@ -469,6 +511,8 @@ class CitationAgent(LLMWorkerAgentBase):
         self.log_error(
             f"MCP citation formatting failed: {result.get('error', 'Unknown error')}"
         )
+        if not allow_model_fallback:
+            return {"success": False, "reason": "citation_formatter_unavailable"}
         return await self._format_citations_with_gemini(sources, style, task)
 
     async def _format_citations_with_gemini(
