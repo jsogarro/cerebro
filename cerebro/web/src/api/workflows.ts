@@ -31,6 +31,7 @@ export interface WorkflowDto {
   evaluators?: unknown;
   maturity?: unknown;
   supported_modes?: unknown;
+  max_cost_usd?: unknown;
   limitations?: unknown;
   typical_metrics?: unknown;
 }
@@ -51,6 +52,20 @@ function parseMaturity(value: unknown): {
     return { maturity: normalized, raw: null };
   }
   return { maturity: 'unknown', raw: value };
+}
+
+function parseCostCeiling(value: unknown): {
+  value: number | null;
+  invalid: boolean;
+} {
+  if (value === undefined || value === null) return { value: null, invalid: false };
+  if (typeof value !== 'number' && typeof value !== 'string') {
+    return { value: null, invalid: true };
+  }
+  const raw = typeof value === 'string' ? value.trim() : value;
+  const parsed = raw === '' ? Number.NaN : Number(raw);
+  if (Number.isFinite(parsed) && parsed >= 0) return { value: parsed, invalid: false };
+  return { value: null, invalid: true };
 }
 
 function parseModes(value: unknown): {
@@ -137,6 +152,9 @@ export function adaptWorkflow(value: unknown): ResourceContract<Workflow> {
   }
   if (modes.hasUnknown) issues.push('One or more execution modes are unknown.');
 
+  const maxCost = parseCostCeiling(value.max_cost_usd);
+  if (maxCost.invalid) issues.push('max_cost_usd is invalid.');
+
   return {
     value: {
       id,
@@ -153,6 +171,7 @@ export function adaptWorkflow(value: unknown): ResourceContract<Workflow> {
       maturity: maturity.maturity,
       rawMaturity: maturity.raw,
       supportedModes: modes.modes,
+      maxCostUsd: maxCost.value,
       limitations: readStringArray(value, 'limitations'),
       typicalMetrics: adaptOperationalMetrics(value.typical_metrics),
     },

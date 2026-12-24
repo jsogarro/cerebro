@@ -316,6 +316,7 @@ export interface Workflow {
   maturity: WorkflowMaturity;
   rawMaturity: string | null;
   supportedModes: readonly ExecutionMode[];
+  maxCostUsd: number | null;
   limitations: readonly string[];
   typicalMetrics: OperationalMetrics;
 }

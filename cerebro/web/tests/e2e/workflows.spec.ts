@@ -12,32 +12,49 @@ test.describe('workflow discovery and controlled start', () => {
     const workflow = page.getByRole('article', { name: 'Comparative Research Brief' });
     await expect(workflow).toContainText('version 1.0.0');
     await expect(workflow).toContainText('Experimental');
-    await expect(workflow).toContainText('Fixture');
+    await expect(workflow).toContainText('Live');
     await expect(workflow).toContainText('Input: objective');
     await expect(workflow).toContainText('Research Brief');
     await expect(workflow).toContainText('No catalog result reported');
     await expect(workflow).toContainText('Not available');
 
-    await expect(page.getByRole('heading', { name: 'Start a fixture-backed research run' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Start a live research run' })).toBeVisible();
     await expect(page.getByLabel('Fixed objective')).toHaveValue(/ST-GNNs/);
     await expect(page.getByLabel('Approved source pack')).toHaveValue(
       'golden-run.corporate-revenue-stgnn-viability.v1',
     );
     await expect(page.getByRole('heading', { name: 'Ready to submit' })).toBeVisible();
-    await expect(page.getByText('Ready — Fixture execution')).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Start controlled run' })).toBeEnabled();
+    await expect(page.getByText('Ready — Model-call budget')).toBeVisible();
+    await expect(page.getByLabel('Time limit')).toHaveCount(0);
+    await expect(page.getByLabel('Execution mode')).toHaveCount(0);
+    await expect(page.getByText('Fixture context')).toHaveCount(0);
+    await expect(page.getByText(/Hard (run )?budget/i)).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Start live run' })).toBeEnabled();
   });
 
-  test('blocks preflight when the selected workflow does not support fixture execution', async ({
+  test('allows live-only workflows to submit without fixture support', async ({
     page,
   }) => {
     await installWorkflowsContractApi(page, { catalog: 'blocked' });
     await page.goto('/app/workflows');
 
-    await expect(page.getByRole('heading', { name: 'Start is blocked' })).toBeVisible();
-    await expect(page.getByText('Blocked — Fixture execution')).toBeVisible();
-    await expect(page.getByText('does not report fixture support')).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Resolve blocked checks' })).toBeDisabled();
+    await expect(page.getByRole('heading', { name: 'Ready to submit' })).toBeVisible();
+    await expect(page.getByText('Blocked — Fixture execution')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Start live run' })).toBeEnabled();
+
+    const createRequest = page.waitForRequest(
+      (request) =>
+        request.method() === 'POST' && new URL(request.url()).pathname === '/api/v1/runs',
+    );
+    await page.getByRole('button', { name: 'Start live run' }).click();
+    const request = await createRequest;
+    expect(request.postDataJSON()).toMatchObject({
+      workflow_id: 'comparative-research-live-only',
+      dry_run: false,
+      budget: { max_cost_usd: 1 },
+    });
+    await expect(page).toHaveURL(/\/app\/runs\/run-controlled-fixture-001$/);
+    await expect(page.getByText('Live', { exact: true }).first()).toBeVisible();
   });
 
   test('blocks the pinned corpus for a different immutable workflow version', async ({ page }) => {
@@ -86,11 +103,10 @@ test.describe('workflow discovery and controlled start', () => {
       (request) =>
         request.method() === 'POST' && new URL(request.url()).pathname === '/api/v1/runs',
     );
-    await page.getByRole('button', { name: 'Start controlled run' }).click();
+    await page.getByRole('button', { name: 'Start live run' }).click();
     const request = await createRequest;
-    await expect(page.getByRole('button', { name: 'Submitting controlled run…' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Submitting live run…' })).toBeDisabled();
     await expect(page.getByRole('button', { name: 'Selected for preflight' })).toBeDisabled();
-    await expect(page.getByLabel('Time limit')).toBeDisabled();
     await expect(page.getByLabel('Cost limit')).toBeDisabled();
     expect(request.headers()['idempotency-key']).toBeTruthy();
     expect(request.postDataJSON()).toEqual({
@@ -102,36 +118,37 @@ test.describe('workflow discovery and controlled start', () => {
         source_pack_id: 'golden-run.corporate-revenue-stgnn-viability.v1',
         source_count: 5,
       },
-      dry_run: true,
+      dry_run: false,
       budget: {
-        max_cost_usd: 0,
+        max_cost_usd: 1,
       },
     });
     contractApi.releaseCreateRun();
     await expect(page).toHaveURL(/\/app\/runs\/run-controlled-fixture-001$/);
+    await expect(page.getByText('Live', { exact: true }).first()).toBeVisible();
   });
 
   test('does not navigate when run creation omits a normalized run identifier', async ({ page }) => {
     await installWorkflowsContractApi(page, { createRun: 'malformed-success' });
     await page.goto('/app/workflows');
 
-    await page.getByRole('button', { name: 'Start controlled run' }).click();
+    await page.getByRole('button', { name: 'Start live run' }).click();
 
     await expect(page.getByRole('alert').filter({ hasText: 'Run was not created' })).toBeVisible();
     await expect(page).toHaveURL(/\/app\/workflows$/);
     await expect(page.getByText('API Error')).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Start controlled run' })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Start live run' })).toBeEnabled();
   });
 
   test('keeps submission failure in the preflight surface and permits retry', async ({ page }) => {
     await installWorkflowsContractApi(page, { createRun: 'failure' });
     await page.goto('/app/workflows');
 
-    await page.getByRole('button', { name: 'Start controlled run' }).click();
+    await page.getByRole('button', { name: 'Start live run' }).click();
     const alert = page.getByRole('alert', { name: '' }).filter({ hasText: 'Run submission failed' });
     await expect(alert).toContainText('contract fixture rejected this run submission');
     await expect(page.getByText('API Error')).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Start controlled run' })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Start live run' })).toBeEnabled();
   });
 
   test('exposes a single primary run CTA while the card control stays secondary', async ({
@@ -141,7 +158,7 @@ test.describe('workflow discovery and controlled start', () => {
     await page.goto('/app/workflows');
 
     // Exactly one primary/submit CTA on the page (the review's CTA-hierarchy fix).
-    await expect(page.getByRole('button', { name: 'Start controlled run' })).toHaveCount(1);
+    await expect(page.getByRole('button', { name: 'Start live run' })).toHaveCount(1);
 
     // The auto-selected card's control is present but must not be a competing filled primary.
     const control = page.getByRole('button', { name: 'Selected for preflight' });
@@ -163,12 +180,124 @@ test.describe('workflow discovery and controlled start', () => {
     await expect(workflow.getByText('$0.00')).toHaveCount(0);
   });
 
-  test('preflight checklist renders all five checks', async ({ page }) => {
+  test('preflight checklist renders all four checks', async ({ page }) => {
     await installWorkflowsContractApi(page);
     await page.goto('/app/workflows');
 
     const preflight = page.locator('aside[aria-labelledby="preflight-heading"] ul > li');
-    await expect(preflight).toHaveCount(5);
+    await expect(preflight).toHaveCount(4);
+  });
+
+  test('initializes model-call budget from fractional-cent catalog ceiling and submits a live run', async ({
+    page,
+  }) => {
+    const fractionalWorkflow = {
+      workflow_id: 'research.fractional-ceiling',
+      workflow_version: '1',
+      name: 'Fractional Ceiling Live Workflow',
+      description: 'Live research workflow with a fractional-cent budget ceiling.',
+      task_types: ['research'],
+      input_schema: {
+        type: 'object',
+        properties: { objective: { type: 'string' } },
+      },
+      output_schema: { type: 'object' },
+      routing_policy_id: 'research.fractional.policy',
+      supports_dry_run: false,
+      max_cost_usd: '0.125',
+    };
+    const createdLiveRun = {
+      run_id: 'run-live-fractional-001',
+      workflow_id: fractionalWorkflow.workflow_id,
+      workflow_version: fractionalWorkflow.workflow_version,
+      objective: 'Summarize recent literature on sleep and memory.',
+      inputs: {},
+      dry_run: false,
+      status: 'pending',
+      created_at: '2026-12-24T00:00:00Z',
+      started_at: null,
+      updated_at: '2026-12-24T00:00:00Z',
+      completed_at: null,
+      provider_policy_snapshot: null,
+      task_ids: [],
+      artifact_ids: [],
+      evidence_ids: [],
+      evaluation_ids: [],
+      warnings: [],
+      failure_summary: null,
+    };
+
+    await page.route('**/api/v1/workflows', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          catalog_hash: '0'.repeat(64),
+          workflows: [fractionalWorkflow],
+        }),
+      });
+    });
+    await page.route('**/api/v1/runs**', async (route) => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname.replace('/api/v1', '');
+      if (req.method() === 'POST' && path === '/runs') {
+        await route.fulfill({
+          status: 201,
+          contentType: 'application/json',
+          body: JSON.stringify(createdLiveRun),
+        });
+        return;
+      }
+      if (req.method() === 'GET' && path === `/runs/${createdLiveRun.run_id}`) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(createdLiveRun),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ items: [] }),
+      });
+    });
+
+    await page.goto('/app/workflows');
+
+    await expect(page.getByRole('heading', { name: 'Start a live research run' })).toBeVisible();
+    await expect(page.getByText('Model-call budget').first()).toBeVisible();
+    await expect(page.getByText(/Hard (run )?budget/i)).toHaveCount(0);
+    await expect(page.getByLabel('Time limit')).toHaveCount(0);
+    await expect(page.getByLabel('Execution mode')).toHaveCount(0);
+    await expect(page.getByText(/no external provider credentials/i)).toHaveCount(0);
+    await expect(page.getByText('Fixture context')).toHaveCount(0);
+
+    const costInput = page.getByLabel('Cost limit');
+    await expect(costInput).toHaveValue('0.125');
+    expect(await costInput.evaluate((el: HTMLInputElement) => el.checkValidity())).toBe(true);
+
+    const startButton = page.getByRole('button', { name: 'Start live run' });
+    await expect(startButton).toBeEnabled();
+
+    const createRequest = page.waitForRequest(
+      (req) => req.method() === 'POST' && new URL(req.url()).pathname === '/api/v1/runs',
+    );
+    await startButton.click();
+    const request = await createRequest;
+    expect(request.postDataJSON()).toEqual({
+      workflow_id: 'research.fractional-ceiling',
+      workflow_version: '1',
+      objective: 'Summarize recent literature on sleep and memory.',
+      inputs: {},
+      dry_run: false,
+      budget: {
+        max_cost_usd: 0.125,
+      },
+    });
+
+    await expect(page).toHaveURL(/\/app\/runs\/run-live-fractional-001$/);
+    await expect(page.getByText('Live', { exact: true }).first()).toBeVisible();
   });
 
   for (const viewport of [

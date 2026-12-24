@@ -154,14 +154,17 @@ test.describe('real-backend Golden Run', () => {
         `Backend OpenAPI handoff is incomplete. Missing workbench schema families: ${missingSchemaFamilies.join(', ')}`,
       ).toEqual([]);
 
-      // 4. Launch a controlled dry-run workflow from /app/workflows.
+      // 4. Launch a live-mode workflow against the fixture-backed test stack from /app/workflows.
       await expect(
         page.getByRole('heading', { name: 'Workflow catalog', exact: true }),
       ).toBeVisible();
-      const startButton = page.getByRole('button', { name: 'Start controlled run' });
+      const startButton = page.getByRole('button', { name: 'Start live run' });
       await expect(startButton).toBeEnabled({ timeout: 15_000 });
       await startButton.click();
       await expect(page).toHaveURL(/\/app\/runs\/[^/]+$/, { timeout: 15_000 });
+      await expect(page.getByText('Live', { exact: true }).first()).toBeVisible({
+        timeout: 15_000,
+      });
       const runId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop() ?? '');
       expect(runId).toBeTruthy();
 
@@ -258,12 +261,12 @@ test.describe('real-backend Golden Run', () => {
         page.getByRole('definition').getByText(boundEvidence!.locator, { exact: true }),
       ).toBeVisible();
 
-      // 7. Launch a held fixture run and verify cancellation transitions cleanly to cancelled.
+      // 7. Launch a held live run against the fixture-backed stack and verify cancellation.
       await page.goto('/app/workflows');
       await expect(
         page.getByRole('heading', { name: 'Workflow catalog', exact: true }),
       ).toBeVisible();
-      const holdStartButton = page.getByRole('button', { name: 'Start controlled run' });
+      const holdStartButton = page.getByRole('button', { name: 'Start live run' });
       await expect(holdStartButton).toBeEnabled({ timeout: 15_000 });
       await page.getByLabel('Research objective').fill(FIXTURE_HOLD_OBJECTIVE);
       await holdStartButton.click();

@@ -132,8 +132,6 @@ export interface CreateRunInput {
   workflowVersion?: string;
   objective: string;
   inputs: Readonly<Record<string, unknown>>;
-  mode?: 'fixture' | 'live';
-  dryRun?: boolean;
   budget?: {
     maxCostUsd?: number;
     maxTotalTokens?: number;
@@ -928,7 +926,7 @@ export async function createRun(input: CreateRunInput): Promise<ResourceContract
     workflow_id: input.workflowId,
     objective: input.objective,
     inputs: input.inputs,
-    dry_run: input.dryRun ?? input.mode === 'fixture',
+    dry_run: false,
   };
   if (input.workflowVersion !== undefined) {
     payload.workflow_version = input.workflowVersion;
