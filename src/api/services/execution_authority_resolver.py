@@ -330,8 +330,7 @@ class PersistedExecutionAuthorityResolver:
     ``resolve_async`` performs tenant-scoped database lookup when a
     ``session_factory`` is configured so revoked, deleted, inaccessible, or
     ``is_template=True`` rows are never revived from stale cache state and
-    cross-process registrations are visible without warming every historical
-    snapshot at startup.
+    cross-process registrations are visible immediately.
 
     ``resolve`` remains synchronous for compatibility with callers that read
     only the tenant-keyed in-process cache. Only committed non-minted bindings
@@ -724,28 +723,3 @@ class PersistedExecutionAuthorityResolver:
         if not is_minted_authority_version(binding.authority_version):
             self._cache_on_commit(session, binding)
         return snapshot
-
-    async def warm_from_snapshots(
-        self, session: AsyncSession, *, limit: int | None = None
-    ) -> int:
-        """Load persisted non-minted authority bindings into the cache.
-
-        Intended for a cold start: called once before the resolver starts
-        serving ``resolve`` calls, so a process restart does not present as
-        every authority being unavailable. Minted per-run rows are skipped so
-        cache memory stays bounded by operator authorities.
-
-        Returns:
-            The number of snapshots loaded into the cache.
-        """
-        from src.repositories.run_config_snapshot_repository import (
-            RunConfigSnapshotRepository,
-        )
-
-        snapshots = await RunConfigSnapshotRepository(session).list_all(
-            limit=limit,
-            exclude_authority_version_prefix=MINTED_AUTHORITY_VERSION_PREFIX,
-        )
-        for snapshot in snapshots:
-            self.cache_binding(self._deserialize_row(snapshot))
-        return len(snapshots)
