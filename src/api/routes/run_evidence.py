@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.services.evidence_service import (
@@ -20,12 +20,15 @@ from src.middleware.auth_middleware import get_current_token
 from src.middleware.tenant_context import TenantContext, get_tenant_context
 from src.models.db.session import SessionDep
 
+_NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+
 router = APIRouter(dependencies=[Depends(get_current_token)])
 
 
 @router.get("/runs/{run_id}/evidence", response_model=RunEvidencePage)
 async def get_run_evidence(
     run_id: str,
+    response: Response,
     cursor: str | None = Query(
         None, description="Opaque keyset cursor returned by a previous page"
     ),
@@ -39,6 +42,7 @@ async def get_run_evidence(
     session: AsyncSession = SessionDep,
 ) -> RunEvidencePage:
     """Return metadata-only evidence rows for a run owned by the caller's tenant."""
+    response.headers["Cache-Control"] = "no-store"
     try:
         return await list_run_evidence(
             session,
@@ -51,11 +55,13 @@ async def get_run_evidence(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
+            headers=_NO_STORE_HEADERS,
         ) from exc
     except InvalidEvidenceCursorError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
+            headers=_NO_STORE_HEADERS,
         ) from exc
 
 
@@ -66,10 +72,12 @@ async def get_run_evidence(
 async def get_run_evidence_excerpt(
     run_id: str,
     evidence_id: str,
+    response: Response,
     tenant_context: TenantContext = Depends(get_tenant_context),
     session: AsyncSession = SessionDep,
 ) -> RunEvidenceExcerpt:
     """Return a digest-verified evidence excerpt for a tenant-owned run."""
+    response.headers["Cache-Control"] = "no-store"
     try:
         return await read_run_evidence_excerpt(
             session,
@@ -81,6 +89,7 @@ async def get_run_evidence_excerpt(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
+            headers=_NO_STORE_HEADERS,
         ) from exc
 
 

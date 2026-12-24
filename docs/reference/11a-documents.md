@@ -1,6 +1,6 @@
 # Uploaded documents
 
-A caller can upload a manuscript, list and read its metadata, and delete it. The feature is off by default. No route returns document text: the text is stored encrypted and read back only by server-side jobs such as [critique](#critique).
+A caller can upload a manuscript, list and read its metadata, and delete it. The feature is off by default. No `/api/v1/documents` route returns document text: the text is stored encrypted and read back by server-side jobs such as [critique](#critique), or as redacted, 4,096-character-capped located spans through `GET /api/v1/runs/{run_id}/evidence/{evidence_id}/excerpt` for callers in the run's organization once the owner attaches the document to a run.
 
 ## Routes
 
@@ -21,7 +21,7 @@ Mounted at `/api/v1/documents` in `src/api/main.py` (`src/api/routes/documents.p
 
 Attaching an uploaded document as run evidence (`POST /api/v1/documents/{document_id}/evidence`) writes no plaintext copy to `SOURCE_SNAPSHOT_DIR` and stores no document text, filename, or declared authors in `agent_artifacts` or `agent_evidence`. Instead, `agent_artifacts` stores an opaque reference (`storage_uri = "uploaded-document://<document_id>"`) with structural metadata only, and `agent_evidence` stores the SHA-256 digest (`text_sha256`), pre-verified canonical locator, and `trust = "user_supplied"`.
 
-Deleting a document, letting it expire (`expires_at <= now()`), or erasing the user under GDPR removes the sole ciphertext copy in `uploaded_documents` and transitions linked `agent_artifacts` rows to `status = "invalidated"` (`metadata.invalidation_reason = "source_purged"`). Append-only `agent_evidence` and `agent_claim_supports` rows remain intact; `GET /api/v1/runs/{run_id}/evidence` reports `source_status = "source_purged"` fail-closed (even before the background sweep runs), and `SourceAcquisitionService.read_excerpt` raises `SourcePurgedError`.
+Deleting a document, letting it expire (`expires_at <= now()`), or erasing the user under GDPR removes the sole ciphertext copy in `uploaded_documents` and transitions linked `agent_artifacts` rows to `status = "invalidated"` (`metadata.invalidation_reason = "source_purged"`). Append-only `agent_evidence` and `agent_claim_supports` rows remain intact; `GET /api/v1/runs/{run_id}/evidence` reports `source_status = "source_purged"` fail-closed (even before the background sweep runs), `GET /api/v1/runs/{run_id}/evidence/{evidence_id}/excerpt` returns `availability = "unavailable"` and `excerpt = null`, and `SourceAcquisitionService.read_excerpt` raises `SourcePurgedError`.
 
 Accepted types are `application/pdf`, `text/markdown`, `text/plain`, and `text/csv` (`application/csv`). The declared type must agree with the content: a PDF declared as text or CSV, or text declared as PDF, is a 415. The request body is cut off at `DOCUMENT_MAX_BYTES` plus 64 KiB whatever the headers claim. A PDF is extracted in a child process with its own deadline (`DOCUMENT_EXTRACT_TIMEOUT_S`), which also covers the wait for an extraction slot; plain text, Markdown, and CSV uploads are decoded and validated in a thread, not a child process. CSV uploads and structured tables extracted from PDF text are parsed into bounded, row-aligned numeric series with per-column exclusion diagnostics (`src/core/acquisition/tabular.py`).
 
