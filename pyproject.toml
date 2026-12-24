@@ -11,7 +11,7 @@ dependencies = [
     "pydantic-settings>=2.6.0",
     "langgraph>=0.2.0",
     "langchain>=0.3.0",
-    "langchain-google-genai>=2.0.0",
+    "langchain-google-genai>=4.0.0",  # 4.x uses google-genai; prevents silent downgrade to 3.x on tenacity conflict
     "asyncpg>=0.30.0",
     "redis>=5.2.0",
     "sqlalchemy[asyncio]>=2.1.0,<2.2",  # 2.1 retypes Select[T], moves JSON serialization to the driver, and makes greenlet opt-in
@@ -41,7 +41,7 @@ dependencies = [
     "networkx>=3.2.0",
     "python-docx>=1.1.0",
     "fpdf2>=2.8.0",
-    "pypdf==7.1.1",
+    "pypdf==7.4.1",
     "orjson>=3.10.0",
     "pyotp>=2.9.0",
     "langfuse>=4.13,<6",
@@ -70,7 +70,7 @@ dev = [
     "pytest-docker>=3.1.0",
     "pytest-benchmark>=5.0.0",
     "black>=24.10.0",
-    "ruff==0.17.6",
+    "ruff==0.17.8",
     "mypy>=1.13.0",
     "types-redis>=4.6.0",
     "types-passlib>=1.7.0",
