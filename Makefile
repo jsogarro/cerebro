@@ -136,14 +136,17 @@ docker-push-prod: ## Push production images
 	docker compose -f docker-compose.production.yml push
 
 ## Kubernetes Deployment
+K8S_DIR ?= k8s
+PYTHON ?= python3
+
 k8s-namespace: ## Create Kubernetes namespace
 	kubectl apply -f k8s/namespace.yaml
 
 k8s-config: ## Apply Kubernetes configuration
 	kubectl apply -n research-platform -f k8s/configmap.yaml
 
-k8s-deploy: ## Deploy to Kubernetes
-	kubectl apply -k k8s/
+k8s-deploy: ## Deploy to Kubernetes (ordered: Namespace -> ExternalSecrets -> Migration Job -> API/HPA)
+	$(PYTHON) scripts/k8s_deploy.py $(K8S_DIR)
 
 k8s-status: ## Check Kubernetes deployment status
 	kubectl get pods,services,ingress -n research-platform

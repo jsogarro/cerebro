@@ -256,6 +256,7 @@ class ToolInvocation(ContractModel):
     completed_at: AwareDatetime | None = None
     lease_owner_id: ContractId | None = None
     lease_expires_at: AwareDatetime | None = None
+    replay_scope_tag: str | None = Field(default=None, min_length=1, max_length=128)
 
     @model_validator(mode="after")
     def validate_status_fields(self) -> Self:
