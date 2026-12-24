@@ -156,22 +156,17 @@ class _CountingBridge:
         **kwargs: Any,
     ) -> PlanExecutionResult:
         self.execute_calls += 1
+        await asyncio.sleep(0)
+        outcomes = {
+            w.worker_id: WorkerOutcome(w.worker_id, WorkerOutcomeStatus.SUCCESS)
+            for w in plan.routing_decision.workers
+        }
         return PlanExecutionResult(
-            plan_id=plan.plan_id,
-            execution_plan_id=plan.execution_plan_id,
-            collaboration_mode=plan.collaboration_mode,
-            status="completed",
-            worker_outcomes=[
-                WorkerOutcome(
-                    worker_id=w.worker_id,
-                    worker_type=w.worker_type,
-                    role=w.role,
-                    status=WorkerOutcomeStatus.SUCCEEDED,
-                    output={"summary": "ok"},
-                )
-                for w in plan.workers
-            ],
-            aggregated_output={"summary": "ok"},
+            worker_results={
+                w.worker_id: SimpleNamespace(output={"summary": "ok"})
+                for w in plan.routing_decision.workers
+            },  # type: ignore[dict-item]
+            outcomes=outcomes,
         )
 
 
@@ -322,6 +317,7 @@ def _restore_app_attr(app: Any, attr: str, prev: Any) -> None:
             "runs",
             "/api/v1/runs",
             201,
+            True,
             lambda payload: {
                 "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
                 "objective": "Characterization live run",
@@ -332,24 +328,28 @@ def _restore_app_attr(app: Any, attr: str, prev: Any) -> None:
             "query_research",
             "/api/v1/query/research",
             200,
+            True,
             lambda payload: {"query": "Characterization live query", **payload},
         ),
         (
             "query_analyze",
             "/api/v1/query/analyze",
             200,
+            True,
             lambda payload: {"query": "Characterization live analysis", **payload},
         ),
         (
             "query_synthesize",
             "/api/v1/query/synthesize",
             200,
+            True,
             lambda payload: {"query": "Characterization live synthesis", **payload},
         ),
         (
             "create_project",
             "/api/v1/research/projects",
             201,
+            False,
             lambda payload: {
                 "title": "Characterization create-and-start",
                 "query": {"text": "Live project start", "domains": ["research"]},
@@ -361,6 +361,7 @@ def _restore_app_attr(app: Any, attr: str, prev: Any) -> None:
             "start_project",
             "/api/v1/research/projects/{project_id}/start",
             200,
+            False,
             lambda payload: {**payload},
         ),
     ],
@@ -374,10 +375,10 @@ async def test_characterization_live_or_omitted_dry_run_launches_on_all_six_rout
         WorkflowLaunchService,
     ],
     dry_run_payload: dict[str, Any],
-    case: tuple[str, str, int, Any],
+    case: tuple[str, str, int, bool, Any],
 ) -> None:
-    route_kind, path, expected_status, body_builder = case
-    client, _factory, bridge, _exec_service, _launch_service = refusal_app_stack
+    route_kind, path, expected_status, expects_response_dry_run, body_builder = case
+    client, factory, bridge, _exec_service, _launch_service = refusal_app_stack
     if "{project_id}" in path:
         project_id = await _seed_draft_project(client)
         path = path.format(project_id=project_id)
@@ -388,9 +389,24 @@ async def test_characterization_live_or_omitted_dry_run_launches_on_all_six_rout
         json=body_builder(dry_run_payload),
     )
     assert resp.status_code == expected_status, resp.text
-    if "dry_run" in resp.json():
-        assert resp.json()["dry_run"] is False
-    assert bridge.admit_calls >= 1
+    body = resp.json()
+    if expects_response_dry_run:
+        assert "dry_run" in body
+        assert body["dry_run"] is False
+
+    async with factory() as db:
+        admitted_runs = list((await db.execute(select(AgentRun))).scalars().all())
+    assert len(admitted_runs) == 1
+    run_id = str(admitted_runs[0].run_id)
+
+    terminal = await _wait_for_run_terminal_status(factory, run_id)
+    assert terminal == "succeeded"
+    assert bridge.admit_calls == 1
+    assert bridge.execute_calls == 1
+
+    detail_resp = await client.get(f"/api/v1/runs/{run_id}", headers=_auth())
+    assert detail_resp.status_code == 200, detail_resp.text
+    assert detail_resp.json()["dry_run"] is False
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
