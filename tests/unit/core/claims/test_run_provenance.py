@@ -7259,7 +7259,6 @@ async def test_route_provenance_closes_postgres_snapshot_before_builder_runs(
 
     async def _fake_load_none(conn: Any, spec: Any) -> None:
         events.append("load_none")
-        return None
 
     monkeypatch.setattr(
         _provenance_loader, "_load_records_on_connection", _fake_load_none
