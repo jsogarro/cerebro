@@ -1,7 +1,7 @@
 """Distributed tracing with Langfuse (v4 SDK).
 
 This module provides opt-in distributed tracing for MASR routing decisions and
-LLM provider calls. Traces are sent to Langfuse for debugging, cost tracking,
+governed model calls. Traces are sent to Langfuse for debugging, cost tracking,
 and performance analysis.
 
 The implementation is no-op safe: if tracing is disabled (via ``Settings``) or
@@ -17,36 +17,15 @@ Configuration (see ``src.core.config.Settings``):
     LANGFUSE_HOST: Langfuse server URL (optional; defaults to Langfuse cloud)
 
 This targets the Langfuse v4 API. Routing decisions are modelled as ``span``
-observations; provider calls as ``generation`` observations (first-class
-model/usage/cost fields). Observation handles are threaded from the router to
-the provider through call-site state rather than mutating caller data.
-
-Example:
-    ```python
-    from src.core.tracing import (
-        trace_masr_routing,
-        trace_provider_call,
-        record_provider_metrics,
-    )
-
-    with trace_masr_routing(query_id, query, metadata={...}) as routing_obs:
-        # routing logic ...
-        with trace_provider_call(
-            routing_obs, provider="openrouter", model="claude-sonnet-4.6"
-        ) as gen_obs:
-            # make LLM call ...
-            record_provider_metrics(
-                gen_obs,
-                prompt_tokens=100,
-                completion_tokens=50,
-                cost_usd=0.005,
-                latency_ms=250,
-            )
-    ```
+observations via :func:`trace_masr_routing`; governed model-call attempts are
+recorded as ``model_call`` ``generation`` observations under a run-derived
+trace id via :func:`run_trace_id`, :func:`start_model_attempt`, and
+:func:`end_model_attempt`.
 """
 
 from __future__ import annotations
 
+import hashlib
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -58,11 +37,9 @@ from structlog import get_logger
 from src.core.pii_redactor import redact_pii
 
 # NOTE: src.core.config is imported lazily inside the functions below. Importing
-# it at module level would instantiate the Settings() singleton at import time,
-# and because this module is pulled in via the provider import chain
-# (ai_brain/__init__ -> providers -> openrouter_provider -> tracing), that would
-# force Settings validation during early startup — before the service env is
-# available — crashing containers that set SECRET_KEY only at runtime.
+# it at module level would instantiate the Settings() singleton at import time
+# during early startup — before the service env is available — crashing
+# containers that set SECRET_KEY only at runtime.
 
 if TYPE_CHECKING:
     from langfuse import Langfuse
@@ -245,67 +222,6 @@ def trace_masr_routing(
                 )
 
 
-@contextmanager
-def trace_provider_call(
-    parent: LangfuseSpan | None,
-    provider: str,
-    model: str,
-    metadata: dict[str, Any] | None = None,
-) -> Generator[LangfuseGeneration | None, None, None]:
-    """Trace an LLM provider call as a nested ``generation`` observation.
-
-    Contract mirrors :func:`trace_masr_routing`: yields exactly once, body
-    exceptions propagate unchanged, all SDK interactions are guarded, and the
-    observation is ended in ``finally``.
-
-    Args:
-        parent: Parent routing observation (from :func:`trace_masr_routing`), or
-            None when tracing is disabled.
-        provider: Provider name (e.g. "openrouter").
-        model: Model identifier (e.g. "claude-sonnet-4.6").
-        metadata: Additional observation metadata.
-
-    Yields:
-        A LangfuseGeneration handle when tracing is active, else None.
-    """
-    if parent is None:
-        yield None
-        return
-
-    observation: LangfuseGeneration | None = None
-    try:
-        observation = parent.start_observation(  # type: ignore[assignment]
-            name=f"{provider}_call",
-            as_type="generation",
-            model=model,
-            metadata={"provider": provider, **(metadata or {})},
-        )
-    except Exception as e:
-        logger.warning(
-            "langfuse_generation_create_failed",
-            error=str(e),
-            error_type=type(e).__name__,
-            provider=provider,
-            model=model,
-        )
-        observation = None
-
-    try:
-        yield observation
-    finally:
-        if observation is not None:
-            try:
-                observation.end()
-            except Exception as e:
-                logger.warning(
-                    "langfuse_generation_end_failed",
-                    error=str(e),
-                    error_type=type(e).__name__,
-                    provider=provider,
-                    model=model,
-                )
-
-
 # What a Langfuse/OpenTelemetry span call can raise when the backend or SDK
 # state is bad; a model call must not fail for these. Anything else is a bug.
 _ATTEMPT_TELEMETRY_ERRORS = (
@@ -315,6 +231,13 @@ _ATTEMPT_TELEMETRY_ERRORS = (
     AttributeError,
     RuntimeError,
 )
+
+
+def run_trace_id(run_id: str) -> str | None:
+    """Derive a deterministic 32-hex Langfuse trace id for a run, or None when off."""
+    if not _tracing_enabled():
+        return None
+    return hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:32]
 
 
 def start_model_attempt(
@@ -351,53 +274,17 @@ def end_model_attempt(observation: LangfuseGeneration | None, **update: Any) -> 
         return
     try:
         if update:
-            observation.update(**update)
-        observation.end()
-    except _ATTEMPT_TELEMETRY_ERRORS as e:
-        logger.warning("langfuse_attempt_end_failed", error_type=type(e).__name__)
-
-
-def record_provider_metrics(
-    observation: LangfuseGeneration | None,
-    *,
-    prompt_tokens: int,
-    completion_tokens: int,
-    cost_usd: float,
-    latency_ms: int,
-) -> None:
-    """Record token usage, cost, and latency onto a generation observation.
-
-    Uses the v4 first-class ``usage_details`` and ``cost_details`` fields so the
-    values render natively in the Langfuse UI. No-op (and never raises) when the
-    observation is None.
-
-    Args:
-        observation: Generation handle from :func:`trace_provider_call`, or None.
-        prompt_tokens: Tokens in the prompt.
-        completion_tokens: Tokens in the completion.
-        cost_usd: Estimated cost in USD.
-        latency_ms: Provider call latency in milliseconds.
-    """
-    if observation is None:
-        return
-
-    try:
-        total_tokens = prompt_tokens + completion_tokens
-        observation.update(
-            usage_details={
-                "input": prompt_tokens,
-                "output": completion_tokens,
-                "total": total_tokens,
-            },
-            cost_details={"total": cost_usd},
-            metadata={"latency_ms": latency_ms},
-        )
-    except Exception as e:
-        logger.warning(
-            "langfuse_metrics_failed",
-            error=str(e),
-            error_type=type(e).__name__,
-        )
+            try:
+                observation.update(**update)
+            except _ATTEMPT_TELEMETRY_ERRORS as e:
+                logger.warning(
+                    "langfuse_attempt_update_failed", error_type=type(e).__name__
+                )
+    finally:
+        try:
+            observation.end()
+        except _ATTEMPT_TELEMETRY_ERRORS as e:
+            logger.warning("langfuse_attempt_end_failed", error_type=type(e).__name__)
 
 
 def flush_langfuse() -> None:

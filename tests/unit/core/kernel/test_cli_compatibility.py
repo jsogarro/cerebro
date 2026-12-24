@@ -26,7 +26,10 @@ class _KernelAgentBackend:
         self,
         agent_type: AgentType,
         request: AgentExecutionRequest,
+        *,
+        authority=None,
     ) -> AgentExecutionResponse:
+        del authority
         return AgentExecutionResponse(
             execution_id="cli-agent-execution",
             agent_type=agent_type,
@@ -41,7 +44,10 @@ class _KernelAgentBackend:
     async def execute_chain_of_agents(
         self,
         request: ChainOfAgentsRequest,
+        *,
+        authority=None,
     ) -> ChainOfAgentsResponse:
+        del authority
         return ChainOfAgentsResponse(
             execution_id="cli-chain-execution",
             status="completed",

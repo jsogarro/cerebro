@@ -143,6 +143,19 @@ def _text(value: Any) -> str | None:
     return str(value).strip() or None if value is not None else None
 
 
+def _external_ids(record: Mapping[str, Any]) -> dict[str, str]:
+    raw = record.get("externalIds") or record.get("external_ids")
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, str] = {}
+    for key, value in raw.items():
+        if isinstance(key, str):
+            text = _text(value)
+            if text is not None:
+                out[key.lower()] = text
+    return out
+
+
 class RetrievedSource(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -155,10 +168,13 @@ class RetrievedSource(BaseModel):
     venue: str | None = None
     url: str | None = None
     doi: str | None = None
+    arxiv_id: str | None = None
+    pmid: str | None = None
 
     @classmethod
     def from_record(cls, record: Mapping[str, Any]) -> "RetrievedSource":
         authors = record.get("authors")
+        ext_ids = _external_ids(record)
         return cls(
             provider=_text(record.get("source")),
             provider_id=_text(record.get("id")),
@@ -172,7 +188,13 @@ class RetrievedSource(BaseModel):
             year=_year(record.get("year")),
             venue=_text(record.get("venue") or record.get("journal")),
             url=_text(record.get("url")),
-            doi=_text(record.get("doi")),
+            doi=_text(record.get("doi")) or ext_ids.get("doi"),
+            arxiv_id=(
+                _text(record.get("arxiv_id"))
+                or _text(record.get("arxiv"))
+                or ext_ids.get("arxiv")
+            ),
+            pmid=_text(record.get("pmid")) or ext_ids.get("pubmed"),
         )
 
     def text(self) -> str:
@@ -193,6 +215,8 @@ class RetrievedSource(BaseModel):
             "venue": self.venue,
             "url": self.url,
             "doi": self.doi,
+            "arxiv_id": self.arxiv_id,
+            "pmid": self.pmid,
         }
         return {k: v for k, v in fields.items() if v is not None}
 

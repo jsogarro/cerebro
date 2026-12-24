@@ -74,6 +74,7 @@ _FILTERED = {
     "PROHIBITED_CONTENT",
     "SPII",
 }
+_RECOGNIZED_FINISH_REASONS = _COMPLETE | _TRUNCATED | _FILTERED
 
 
 @dataclass(frozen=True)
@@ -314,49 +315,55 @@ async def _attempt(
             ledger.release(reservation)
         raise
 
-    span = start_model_attempt(
-        ctx.trace_parent,
-        {"call_id": call_id, "attempt": n, "estimated_tokens": estimated_tokens},
-    )
-    with trace_provider_span(call_id=call_id, attempt=n) as otel_span:
-        try:
-            response = await call(remaining)
-        except UnbilledTransportError as exc:
-            end_model_attempt(span, metadata={"outcome": type(exc).__name__})
-            record_provider_span_outcome(otel_span, outcome=type(exc).__name__)
-            await asyncio.shield(
-                _settle(ctx, call_id, reservation, ReportedUsage(0, Decimal(0)), marked)
-            )
-            raise
-        except BaseException as exc:
-            end_model_attempt(span, metadata={"outcome": type(exc).__name__})
-            record_provider_span_outcome(otel_span, outcome=type(exc).__name__)
-            await asyncio.shield(_settle(ctx, call_id, reservation, None, marked))
-            raise
-        try:
-            result = normalize_response(response, attempts=n)
-            usage = _usage(result)
-        except Exception as exc:
-            # The provider answered, so the call may have been billed: a response
-            # we cannot read is unknown spend, never free.
-            end_model_attempt(span, metadata={"outcome": type(exc).__name__})
-            record_provider_span_outcome(otel_span, outcome=type(exc).__name__)
-            await asyncio.shield(_settle(ctx, call_id, reservation, None, marked))
-            raise
-        end_model_attempt(span, **_span_update(result))
-        record_provider_span_outcome(
-            otel_span,
-            provider=result.provider,
-            model=result.model,
-            response_id=result.request_id,
-            finish_reason=result.finish_reason,
-            input_tokens=result.prompt_tokens,
-            output_tokens=result.completion_tokens,
-            outcome=result.status.value,
-            usage_certainty=result.usage_certainty.value,
+    usage: ReportedUsage | None = ReportedUsage(0, Decimal(0))
+    try:
+        span = start_model_attempt(
+            ctx.trace_parent,
+            {"call_id": call_id, "attempt": n, "estimated_tokens": estimated_tokens},
         )
-    await asyncio.shield(_settle(ctx, call_id, reservation, usage, marked))
+        with trace_provider_span(call_id=call_id, attempt=n) as otel_span:
+            usage = None
+            try:
+                response = await call(remaining)
+            except UnbilledTransportError as exc:
+                usage = ReportedUsage(0, Decimal(0))
+                end_model_attempt(span, metadata={"outcome": type(exc).__name__})
+                record_provider_span_outcome(otel_span, outcome=type(exc).__name__)
+                raise
+            except BaseException as exc:
+                end_model_attempt(span, metadata={"outcome": type(exc).__name__})
+                record_provider_span_outcome(otel_span, outcome=type(exc).__name__)
+                raise
+            try:
+                result = normalize_response(response, attempts=n)
+                usage = _usage(result)
+            except Exception as exc:
+                # The provider answered, so the call may have been billed: a response
+                # we cannot read is unknown spend, never free.
+                end_model_attempt(span, metadata={"outcome": type(exc).__name__})
+                record_provider_span_outcome(otel_span, outcome=type(exc).__name__)
+                raise
+            end_model_attempt(span, **_span_update(result))
+            record_provider_span_outcome(
+                otel_span,
+                provider=result.provider,
+                model=result.model,
+                response_id=result.request_id,
+                finish_reason=_exported_finish_reason(result.finish_reason),
+                input_tokens=result.prompt_tokens,
+                output_tokens=result.completion_tokens,
+                outcome=result.status.value,
+                usage_certainty=result.usage_certainty.value,
+            )
+    finally:
+        await asyncio.shield(_settle(ctx, call_id, reservation, usage, marked))
     return result
+
+
+def _exported_finish_reason(finish_reason: str | None) -> str | None:
+    if finish_reason is None:
+        return None
+    return finish_reason if finish_reason in _RECOGNIZED_FINISH_REASONS else "unknown"
 
 
 def _span_update(result: ModelCallResult) -> dict[str, Any]:
@@ -366,7 +373,7 @@ def _span_update(result: ModelCallResult) -> dict[str, Any]:
         "metadata": {
             "outcome": result.status.value,
             "provider": result.provider,
-            "finish_reason": result.finish_reason,
+            "finish_reason": _exported_finish_reason(result.finish_reason),
             "usage_certainty": result.usage_certainty.value,
             "request_id": result.request_id,
         },

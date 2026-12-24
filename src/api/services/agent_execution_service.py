@@ -13,8 +13,10 @@ Based on academic research:
 """
 
 import asyncio
+import json
 import statistics
 import uuid
+from collections.abc import Mapping
 from datetime import datetime
 from typing import Any
 
@@ -23,10 +25,22 @@ from structlog import get_logger
 
 from ...agents.base import BaseAgent
 from ...agents.factory import AgentFactory
+from ...agents.integrations.mcp_integration import MCPIntegration
+from ...agents.integrations.mcp_tool_specs import TOOL_SOURCE_FETCH
+from ...agents.llm_worker_base import (
+    UPSTREAM_PAYLOAD_LIMIT_BYTES,
+    UPSTREAM_RESULTS_KEY,
+    UpstreamInput,
+    adapt_upstream_input,
+    render_upstream_evidence,
+)
 from ...agents.models import AgentTask
+from ...agents.tools.mediation import SelfIssueLimits, ToolCallIdentity
+from ...core.acquisition.search_result import RetrievedSource, canonical_doi
 from ...core.config import settings
+from ...core.contracts.execution_plan import WorkerAssignment
 from ...core.kernel import BoundedTaskRunner, TypedRegistry
-from ...core.kernel.component_keys import API_AGENT_KEYS
+from ...core.kernel.component_keys import API_AGENT_KEYS, PUBLIC_INPUT_KEYS
 from ...models.agent_api_models import (
     AgentCapability,
     AgentExecutionRequest,
@@ -40,11 +54,128 @@ from ...models.agent_api_models import (
     MixtureOfAgentsRequest,
     MixtureOfAgentsResponse,
 )
+from ...models.execution_authority import ExecutionAuthorityBinding
 
 logger = get_logger()
 
 
 _FAILED_STATUSES = {"failed", "timeout"}
+_MAX_SOURCES_MIN = 1
+_MAX_SOURCES_MAX = 100
+# Direct executions have no durable run or evidence owner, so tools that write
+# persistent snapshots to disk stay excluded from direct self-issued grants.
+_DIRECT_PERSISTING_TOOLS: frozenset[str] = frozenset({TOOL_SOURCE_FETCH})
+
+
+def _validate_lifted_parameters(
+    agent_type: AgentType, parameters: Mapping[str, Any]
+) -> None:
+    """Validate direct-API parameter bounds before launching a worker."""
+    allowed = PUBLIC_INPUT_KEYS.get(agent_type, frozenset())
+    if "max_sources" in allowed and "max_sources" in parameters:
+        max_sources = parameters["max_sources"]
+        if (
+            isinstance(max_sources, bool)
+            or not isinstance(max_sources, int)
+            or not (_MAX_SOURCES_MIN <= max_sources <= _MAX_SOURCES_MAX)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "code": "VALIDATION_ERROR",
+                    "message": (
+                        f"max_sources must be an integer between "
+                        f"{_MAX_SOURCES_MIN} and {_MAX_SOURCES_MAX}"
+                    ),
+                },
+            )
+    if agent_type is AgentType.SYNTHESIS and "findings" in parameters:
+        findings = parameters["findings"]
+        if not isinstance(findings, list) or not all(
+            isinstance(item, dict) for item in findings
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "code": "VALIDATION_ERROR",
+                    "message": "findings must be a list of objects",
+                },
+            )
+
+
+def _upstream_rendered_bytes(upstream: Mapping[str, dict[str, Any]]) -> int:
+    return sum(
+        len(render_upstream_evidence(key, entry).encode())
+        for key, entry in upstream.items()
+    )
+
+
+def _projected_handoff_bytes(payload: Any) -> int:
+    return len(json.dumps(payload, sort_keys=True, default=str).encode("utf-8"))
+
+
+def _map_literature_sources(records: Any) -> list[dict[str, Any]]:
+    """Project search records to the structured citation fields the formatter reads."""
+    if not isinstance(records, list):
+        return []
+    mapped: list[dict[str, Any]] = []
+    for record in records:
+        if not isinstance(record, Mapping):
+            continue
+        bib = RetrievedSource.from_record(record).bibliography()
+        title = bib.get("title")
+        if not title:
+            continue
+        entry: dict[str, Any] = {"title": title}
+        if "doi" in bib:
+            entry["doi"] = bib["doi"]
+        if "authors" in bib:
+            entry["authors"] = bib["authors"]
+        if "year" in bib:
+            entry["year"] = bib["year"]
+        if "venue" in bib:
+            entry["journal"] = bib["venue"]
+        mapped.append(entry)
+    return mapped
+
+
+def _merge_citation_sources(
+    caller_sources: list[dict[str, Any]],
+    mapped_sources: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Merge caller sources first, dropping mapped records whose canonical DOI collides."""
+    caller_dois: set[str] = set()
+    for src in caller_sources:
+        if not isinstance(src, Mapping):
+            continue
+        raw_doi = src.get("doi")
+        canon = canonical_doi(raw_doi if isinstance(raw_doi, str) else None)
+        if canon is not None:
+            caller_dois.add(canon)
+
+    deduped_mapped: list[dict[str, Any]] = []
+    for src in mapped_sources:
+        raw_doi = src.get("doi")
+        canon = canonical_doi(raw_doi if isinstance(raw_doi, str) else None)
+        if canon is not None and canon in caller_dois:
+            continue
+        deduped_mapped.append(src)
+    return [*caller_sources, *deduped_mapped], deduped_mapped
+
+
+def _select_worker_assignment(
+    authority: ExecutionAuthorityBinding | None, worker_type: str
+) -> WorkerAssignment | None:
+    """Select the unique, permission-scoped worker assignment matching ``worker_type``."""
+    if authority is None:
+        return None
+    matches = [w for w in authority.workers if str(w.worker_type) == worker_type]
+    if len(matches) != 1:
+        return None
+    assignment = matches[0]
+    if not assignment.permission_scopes:
+        return None
+    return assignment
 
 
 def _new_metrics() -> dict[AgentType, dict[str, Any]]:
@@ -133,6 +264,10 @@ class AgentExecutionService:
         request: AgentExecutionRequest,
         *,
         timeout_seconds: float | None = None,
+        authority: ExecutionAuthorityBinding | None = None,
+        _upstream_results: dict[str, dict[str, Any]] | None = None,
+        _runtime_inputs: dict[str, Any] | None = None,
+        _handoff_payload_bytes: int = 0,
     ) -> AgentExecutionResponse:
         """
         Execute single agent following direct interaction pattern.
@@ -140,10 +275,14 @@ class AgentExecutionService:
         Args:
             agent_type: Type of agent to execute
             request: Execution request with query and parameters
+            timeout_seconds: Optional timeout override
+            authority: Resolved execution authority binding, if any
 
         Returns:
             Agent execution response with results and metrics
         """
+
+        _validate_lifted_parameters(agent_type, request.parameters)
 
         execution_id = str(uuid.uuid4())
         start_time = datetime.now()
@@ -159,7 +298,7 @@ class AgentExecutionService:
             "agent_type": agent_type.value,
             "status": "pending",
             "started_at": start_time,
-            "request": request.dict(),
+            "request": request.model_dump(),
             "organization_id": request.organization_id,
         }
         self.active_executions[execution_id] = execution_context
@@ -167,19 +306,80 @@ class AgentExecutionService:
         try:
             execution_context["status"] = "running"
 
-            agent = await self._get_agent_instance(agent_type)
-
-            task = AgentTask(
-                id=f"api_{execution_id}",
-                agent_type=agent_type.value,
-                input_data={
+            allowed_keys = PUBLIC_INPUT_KEYS.get(agent_type, frozenset())
+            input_data: dict[str, Any] = {
+                key: request.parameters[key]
+                for key in allowed_keys
+                if key in request.parameters
+            }
+            input_data.update(
+                {
                     "query": request.query,
                     "context": request.context,
                     "parameters": request.parameters,
                     "quality_threshold": request.quality_threshold,
                     "enable_refinement": request.enable_refinement,
                     "max_refinement_rounds": request.max_refinement_rounds,
-                },
+                }
+            )
+            if _runtime_inputs:
+                input_data.update(_runtime_inputs)
+
+            upstream: dict[str, dict[str, Any]] = {}
+            if _upstream_results:
+                upstream.update(_upstream_results)
+            if agent_type is AgentType.SYNTHESIS and request.parameters.get("findings"):
+                for idx, item in enumerate(request.parameters["findings"]):
+                    upstream[f"finding_{idx}"] = {"output": item}
+
+            upstream_bytes = (
+                _upstream_rendered_bytes(upstream) if upstream else 0
+            ) + _handoff_payload_bytes
+            if upstream_bytes > UPSTREAM_PAYLOAD_LIMIT_BYTES:
+                detail = f"upstream data exceeds {UPSTREAM_PAYLOAD_LIMIT_BYTES} bytes"
+                response = AgentExecutionResponse(
+                    execution_id=execution_id,
+                    agent_type=agent_type,
+                    status="failed",
+                    output={
+                        "error": detail,
+                        "error_code": "UPSTREAM_PAYLOAD_TOO_LARGE",
+                        "reason": "UPSTREAM_PAYLOAD_TOO_LARGE",
+                    },
+                    confidence=0.0,
+                    quality_score=0.0,
+                    execution_time_seconds=(
+                        datetime.now() - start_time
+                    ).total_seconds(),
+                    started_at=start_time,
+                    completed_at=datetime.now(),
+                    errors=[f"UPSTREAM_PAYLOAD_TOO_LARGE: {detail}"],
+                )
+                await self._update_agent_metrics(
+                    agent_type,
+                    response,
+                    success=False,
+                    organization_id=request.organization_id,
+                )
+                return response
+
+            if upstream:
+                worker_class = self._resolve_worker_class(agent_type)
+                input_data[UPSTREAM_RESULTS_KEY] = upstream
+                input_data = adapt_upstream_input(worker_class, input_data)
+
+            task = AgentTask(
+                id=f"api_{execution_id}",
+                agent_type=agent_type.value,
+                input_data=input_data,
+            )
+
+            agent = (
+                await self._get_agent_instance(agent_type)
+                if authority is None
+                else await self._get_agent_instance(
+                    agent_type, task=task, authority=authority
+                )
             )
 
             effective_timeout = (
@@ -287,7 +487,10 @@ class AgentExecutionService:
                 del self.active_executions[execution_id]
 
     async def execute_chain_of_agents(
-        self, request: ChainOfAgentsRequest
+        self,
+        request: ChainOfAgentsRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
     ) -> ChainOfAgentsResponse:
         """
         Execute Chain-of-Agents following sequential pattern.
@@ -297,10 +500,14 @@ class AgentExecutionService:
 
         Args:
             request: Chain execution request
+            authority: Resolved execution authority binding, if any
 
         Returns:
             Chain execution response with intermediate and final results
         """
+
+        for agent_type in request.agent_chain:
+            _validate_lifted_parameters(agent_type, request.parameters)
 
         execution_id = str(uuid.uuid4())
         start_time = datetime.now()
@@ -314,6 +521,7 @@ class AgentExecutionService:
             status="running",
             agent_chain=request.agent_chain,
             intermediate_results=[],
+            upstream_from=[],
             final_result={},
             overall_confidence=0.0,
             total_execution_time_seconds=0.0,
@@ -324,7 +532,7 @@ class AgentExecutionService:
         )
 
         try:
-            accumulated_context = request.context.copy()
+            successful_steps: list[tuple[str, AgentType, dict[str, Any]]] = []
             quality_scores = []
             confidence_scores = []
             failed_steps = 0
@@ -332,31 +540,98 @@ class AgentExecutionService:
             # Execute agents sequentially
             for step_number, agent_type in enumerate(request.agent_chain):
                 step_start = datetime.now()
+                is_citation_after_lit = (
+                    agent_type is AgentType.CITATION
+                    and AgentType.LITERATURE_REVIEW in request.agent_chain[:step_number]
+                )
+
+                step_upstream: dict[str, dict[str, Any]] = {}
+                step_runtime_inputs: dict[str, Any] = {}
+                step_upstream_from: list[str] = []
+                step_handoff_bytes = 0
+
+                if is_citation_after_lit:
+                    step_runtime_inputs["allow_model_fallback"] = False
+                    raw_caller = request.parameters.get("sources")
+                    caller_sources = (
+                        list(raw_caller) if isinstance(raw_caller, list) else []
+                    )
+                    mapped_sources: list[dict[str, Any]] = []
+                    lit_step_key: str | None = None
+                    if request.pass_intermediate_results:
+                        for prev_key, prev_type, prev_output in reversed(
+                            successful_steps
+                        ):
+                            if prev_type is AgentType.LITERATURE_REVIEW:
+                                mapped_sources = _map_literature_sources(
+                                    prev_output.get("sources_found")
+                                )
+                                lit_step_key = prev_key
+                                break
+                    merged_sources, delivered_mapped = _merge_citation_sources(
+                        caller_sources, mapped_sources
+                    )
+                    step_runtime_inputs["sources"] = merged_sources
+                    if delivered_mapped and lit_step_key is not None:
+                        step_upstream_from = [lit_step_key]
+                        step_handoff_bytes = _projected_handoff_bytes(delivered_mapped)
+                elif request.pass_intermediate_results and successful_steps:
+                    worker_class = self._resolve_worker_class(agent_type)
+                    mode = getattr(worker_class, "upstream_input", UpstreamInput.NONE)
+                    if mode is UpstreamInput.KEYED:
+                        selected = successful_steps
+                    elif mode is UpstreamInput.SINGLE:
+                        selected = successful_steps[-1:]
+                    else:
+                        selected = []
+                    for prev_key, _prev_type, prev_output in selected:
+                        step_upstream[prev_key] = {"output": prev_output}
+                    step_upstream_from = [prev_key for prev_key, _, _ in selected]
 
                 agent_request = AgentExecutionRequest(
                     query=request.query,
-                    context=accumulated_context,
-                    parameters={},
+                    context=dict(request.context),
+                    parameters=dict(request.parameters),
                     timeout_seconds=request.timeout_per_agent_seconds,
                     enable_refinement=False,
                     user_id=None,
                     session_id=None,
+                    organization_id=request.organization_id,
                 )
 
-                # Execute agent
+                single_kwargs: dict[str, Any] = {"authority": authority}
+                if step_upstream:
+                    single_kwargs["_upstream_results"] = step_upstream
+                if step_runtime_inputs:
+                    single_kwargs["_runtime_inputs"] = step_runtime_inputs
+                if step_handoff_bytes:
+                    single_kwargs["_handoff_payload_bytes"] = step_handoff_bytes
+
                 agent_response = await self.execute_single_agent(
-                    agent_type, agent_request
+                    agent_type, agent_request, **single_kwargs
                 )
                 step_time = (datetime.now() - step_start).total_seconds()
 
+                if agent_response.output.get("reason") == "UPSTREAM_PAYLOAD_TOO_LARGE":
+                    step_upstream_from = []
+
                 # Record step results
                 response.intermediate_results.append(agent_response.output)
+                response.upstream_from.append(step_upstream_from)
                 response.agent_execution_times.append(step_time)
                 quality_scores.append(agent_response.quality_score)
                 confidence_scores.append(agent_response.confidence)
 
                 step_failed = agent_response.status in _FAILED_STATUSES
                 failed_steps += step_failed
+
+                if not step_failed:
+                    step_key = (
+                        f"step_{step_number}:{agent_type.value.replace('-', '_')}"
+                    )
+                    successful_steps.append(
+                        (step_key, agent_type, agent_response.output)
+                    )
 
                 if (
                     request.early_stopping
@@ -368,13 +643,6 @@ class AgentExecutionService:
                         f"Chain early stopped at {agent_type.value} due to low quality"
                     )
                     break
-
-                # Accumulate context for next agent (if enabled)
-                if request.pass_intermediate_results and not step_failed:
-                    accumulated_context[f"previous_{agent_type.value}_result"] = (
-                        agent_response.output
-                    )
-                    accumulated_context["chain_step"] = step_number + 1
 
             response.final_result = (
                 response.intermediate_results[-1]
@@ -416,7 +684,10 @@ class AgentExecutionService:
             return response
 
     async def execute_mixture_of_agents(
-        self, request: MixtureOfAgentsRequest
+        self,
+        request: MixtureOfAgentsRequest,
+        *,
+        authority: ExecutionAuthorityBinding | None = None,
     ) -> MixtureOfAgentsResponse:
         """
         Execute Mixture-of-Agents following parallel pattern.
@@ -426,10 +697,14 @@ class AgentExecutionService:
 
         Args:
             request: Mixture execution request
+            authority: Resolved execution authority binding, if any
 
         Returns:
             Mixture execution response with aggregated results
         """
+
+        for agent_type in request.agent_types:
+            _validate_lifted_parameters(agent_type, request.parameters)
 
         execution_id = str(uuid.uuid4())
         start_time = datetime.now()
@@ -464,10 +739,12 @@ class AgentExecutionService:
                 agent_request = AgentExecutionRequest(
                     query=request.query,
                     context=request.context,
+                    parameters=dict(request.parameters),
                     timeout_seconds=min(request.timeout_seconds, 600),
                     enable_refinement=False,
                     user_id=None,
                     session_id=None,
+                    organization_id=request.organization_id,
                 )
 
                 agent_specs.append((agent_type, agent_request))
@@ -483,6 +760,7 @@ class AgentExecutionService:
                     agent_type,
                     agent_request,
                     timeout_seconds=remaining_seconds,
+                    authority=authority,
                 )
 
             # Wait for all agents to complete
@@ -1045,15 +1323,57 @@ class AgentExecutionService:
 
         metrics["last_execution"] = datetime.now().isoformat()
 
-    async def _get_agent_instance(self, agent_type: AgentType) -> BaseAgent:
-        """Get agent instance from factory."""
+    def _resolve_worker_class(self, agent_type: AgentType) -> type[BaseAgent]:
+        key = API_AGENT_KEYS.get(agent_type)
+        if key is None:
+            raise ValueError(f"Unknown agent type: {agent_type.value}")
+        return self.component_registry.resolve(key)
+
+    @staticmethod
+    def _build_worker_config(
+        worker_type: str,
+        *,
+        task: AgentTask | None,
+        authority: ExecutionAuthorityBinding | None,
+    ) -> dict[str, Any]:
+        if task is None or not bool(getattr(settings, "MCP_TOOL_PATH_ENABLED", False)):
+            return {}
+        assignment = _select_worker_assignment(authority, worker_type)
+        if assignment is None or authority is None:
+            return {}
+        allowed_tools = (
+            frozenset(str(tool) for tool in assignment.tool_allowlist)
+            - _DIRECT_PERSISTING_TOOLS
+        )
+        return {
+            "mcp_integration": MCPIntegration(
+                identity=ToolCallIdentity.from_agent_task(task),
+                enable_fallback=False,
+                self_issue_limits=SelfIssueLimits(
+                    tools=allowed_tools,
+                    hosts=frozenset(assignment.allowed_outbound_hosts),
+                    not_after=authority.deadline,
+                ),
+            )
+        }
+
+    async def _get_agent_instance(
+        self,
+        agent_type: AgentType,
+        *,
+        task: AgentTask | None = None,
+        authority: ExecutionAuthorityBinding | None = None,
+    ) -> BaseAgent:
+        """Build a worker instance from the factory for single, chain, and mixture runs."""
 
         key = API_AGENT_KEYS.get(agent_type)
         if key is None:
             raise ValueError(f"Unknown agent type: {agent_type.value}")
 
         self.component_registry.resolve(key)
-        return self.agent_factory.resolve_agent(key.name.replace("-", "_"))
+        worker_type = key.name.replace("-", "_")
+        config = self._build_worker_config(worker_type, task=task, authority=authority)
+        return self.agent_factory.resolve_agent(worker_type, config=config)
 
     async def get_service_stats(
         self, *, organization_id: str | None = None
