@@ -15,6 +15,7 @@ from src.api.routes.reports import (
     ReportResponse,
     ReportSearchRequest,
     generate_report,
+    get_report,
     get_report_services,
     get_report_statistics,
     search_reports,
@@ -494,5 +495,69 @@ async def test_search_route_eager_loads_live_formats_in_fresh_session(
     assert item.id == report.id
     assert item.formats_generated == ["markdown"]
     assert item.download_urls == {
+        "markdown": f"/api/v1/reports/{report.id}/download/markdown",
+    }
+
+
+async def test_report_detail_excludes_soft_deleted_formats(tmp_path, monkeypatch):
+    """GET /{report_id} must not advertise soft-deleted report formats."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async_session = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as connection:
+        await connection.run_sync(
+            Base.metadata.create_all,
+            tables=[GeneratedReport.__table__, ReportFormat.__table__],
+        )
+
+    settings = ReportSettings(report_storage_path=str(tmp_path))
+    monkeypatch.setattr(
+        "src.api.routes.reports.create_report_settings", lambda: settings
+    )
+    user_id = uuid4()
+    organization_id = uuid4()
+
+    async with async_session() as seed_session:
+        report_repo = ReportRepository(seed_session)
+        format_repo = ReportFormatRepository(seed_session)
+        report = await report_repo.create_report(
+            title="Report Detail Formats",
+            report_type="comprehensive",
+            query="Detail should exclude soft-deleted formats",
+            user_id=user_id,
+            organization_id=organization_id,
+            generation_status="completed",
+        )
+        await format_repo.create_format(
+            report.id,
+            "markdown",
+            "text/markdown",
+            b"# Live\n",
+            file_extension=".md",
+            organization_id=organization_id,
+            user_id=user_id,
+        )
+        deleted_json = await format_repo.create_format(
+            report.id,
+            "json",
+            "application/json",
+            b'{"deleted": true}',
+            file_extension=".json",
+            organization_id=organization_id,
+            user_id=user_id,
+        )
+        deleted_json.soft_delete()
+        await seed_session.commit()
+
+    async with async_session() as request_session:
+        detail = await get_report(
+            report.id,
+            session=request_session,
+            tenant_context=TenantContext(str(user_id), str(organization_id)),
+        )
+
+    await engine.dispose()
+
+    assert detail.formats_generated == ["markdown"]
+    assert detail.download_urls == {
         "markdown": f"/api/v1/reports/{report.id}/download/markdown",
     }

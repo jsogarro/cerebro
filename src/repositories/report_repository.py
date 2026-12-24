@@ -567,7 +567,12 @@ class ReportRepository(BaseRepository[GeneratedReport]):
 
         report.update_access_stats()
         await self.session.flush()
-        await self.session.refresh(report)
+        # Refresh only the modified scalar columns so a filtered formats collection
+        # loaded earlier in the same session is not overwritten with soft-deleted rows.
+        await self.session.refresh(
+            report,
+            attribute_names=["access_count", "last_accessed_at", "updated_at"],
+        )
         return report
 
     async def cleanup_old_reports(
@@ -641,14 +646,13 @@ class ReportRepository(BaseRepository[GeneratedReport]):
         organization_id: UUID | str,
         user_id: UUID | str | None = None,
     ) -> GeneratedReport | None:
-        """Get report with all format files loaded."""
-        formats_attr = cast(Any, GeneratedReport.formats)
+        """Get report with live format metadata loaded."""
         query = (
             self._scoped_query(
                 organization_id=organization_id,
                 user_id=user_id,
             )
-            .options(selectinload(formats_attr))
+            .options(self._live_formats_option())
             .where(GeneratedReport.id == _normalize_uuid(report_id, "report_id"))
         )
 

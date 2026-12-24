@@ -538,6 +538,14 @@ async def test_list_reports_excludes_soft_deleted_formats_and_advertises_only_li
             "markdown": f"/api/v1/reports/{report.id}/download/markdown",
         }
 
+        detail_response = await client.get(f"/api/v1/reports/{report.id}")
+        assert detail_response.status_code == 200, detail_response.text
+        detail_body = detail_response.json()
+        assert detail_body["formats_generated"] == ["markdown"]
+        assert detail_body["download_urls"] == {
+            "markdown": f"/api/v1/reports/{report.id}/download/markdown",
+        }
+
         async with factory() as session:
             reports = await ReportRepository(session).get_by_user_id(
                 user_id, organization_id=org_id
@@ -549,6 +557,18 @@ async def test_list_reports_excludes_soft_deleted_formats_and_advertises_only_li
             assert "format_type" not in unloaded
             assert "content_text" in unloaded
             assert "content_binary" in unloaded
+
+        async with factory() as session:
+            detail_report = await ReportRepository(session).get_report_with_formats(
+                report.id, organization_id=org_id, user_id=user_id
+            )
+            assert detail_report is not None
+            detail_formats = detail_report.formats
+            assert [fmt.format_type for fmt in detail_formats] == ["markdown"]
+            detail_unloaded = sa_inspect(detail_formats[0]).unloaded
+            assert "format_type" not in detail_unloaded
+            assert "content_text" in detail_unloaded
+            assert "content_binary" in detail_unloaded
     finally:
         event.remove(pg_engine.sync_engine, "before_cursor_execute", _capture_sql)
 
