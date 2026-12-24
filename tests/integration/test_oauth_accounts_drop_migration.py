@@ -384,6 +384,49 @@ def _run_alembic(url: str, *args: str) -> str:
     return result.stdout
 
 
+def _forbidden_credential_markers(
+    database_url: str, access_token: str
+) -> tuple[str, ...]:
+    markers: list[str] = [access_token, database_url, _to_async_url(database_url)]
+    parsed = _parse_url_preserving_blanks(database_url)
+    if parsed.password:
+        markers.append(f":{parsed.password}@")
+        if parsed.username:
+            markers.append(f"{parsed.username}:{parsed.password}@")
+    return tuple(dict.fromkeys(m for m in markers if m))
+
+
+def _assert_refusal_output_safe(
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    *,
+    expected_rows: int,
+    database_url: str,
+    access_token: str,
+) -> None:
+    forbidden = _forbidden_credential_markers(database_url, access_token)
+    for stream_name, stream_text in (("stdout", stdout), ("stderr", stderr)):
+        for marker in forbidden:
+            if marker in stream_text:
+                raise AssertionError(
+                    f"Migration refusal {stream_name} disclosed a forbidden credential or URL"
+                )
+    if returncode == 0:
+        raise AssertionError(
+            "Expected migration upgrade to refuse populated oauth_accounts with non-zero exit status"
+        )
+    combined = f"{stdout}\n{stderr}"
+    if "RuntimeError" not in combined:
+        raise AssertionError("Migration refusal output did not report RuntimeError")
+    if "oauth_accounts" not in combined:
+        raise AssertionError("Migration refusal output did not name oauth_accounts")
+    if not re.search(rf"\b{expected_rows}\s+row", combined):
+        raise AssertionError(
+            f"Migration refusal output did not report {expected_rows} row(s)"
+        )
+
+
 async def _snapshot_oauth_accounts(connection: AsyncConnection) -> _OAuthTableSnapshot:
     col_rows = await connection.execute(
         text(
@@ -724,6 +767,7 @@ async def test_oauth_accounts_drop_migration_refuses_non_empty_table(
         try:
             user_id = uuid.uuid4()
             oauth_id = uuid.uuid4()
+            seeded_token = "placeholder-token"
             async with engine.begin() as conn:
                 await conn.execute(
                     text(
@@ -751,16 +795,19 @@ async def test_oauth_accounts_drop_migration_refuses_non_empty_table(
                         "id": oauth_id,
                         "user_id": user_id,
                         "provider_user_id": "google-sub-1",
-                        "token": "placeholder-token",
+                        "token": seeded_token,
                     },
                 )
 
             refused = _run_alembic_raw(disposable_url, "upgrade", DROP_REVISION)
-            refused_output = f"{refused.stdout}\n{refused.stderr}"
-            assert refused.returncode != 0, refused_output
-            assert "RuntimeError" in refused_output
-            assert "oauth_accounts" in refused_output
-            assert re.search(r"\b1\s+row", refused_output), refused_output
+            _assert_refusal_output_safe(
+                refused.returncode,
+                refused.stdout,
+                refused.stderr,
+                expected_rows=1,
+                database_url=disposable_url,
+                access_token=seeded_token,
+            )
 
             async with engine.connect() as conn:
                 assert (
@@ -855,8 +902,21 @@ async def test_oauth_accounts_drop_migration_offline_sql_preserves_populated_tab
                 await raw_conn.close()
 
             exc_message = str(exc_info.value)
-            assert "oauth_accounts" in exc_message
-            assert re.search(r"\b1\s+row", exc_message), exc_message
+            for marker in _forbidden_credential_markers(
+                disposable_url, "offline-placeholder-token"
+            ):
+                if marker in exc_message:
+                    raise AssertionError(
+                        "Offline SQL refusal error disclosed a forbidden credential or URL"
+                    )
+            if "oauth_accounts" not in exc_message:
+                raise AssertionError(
+                    "Offline SQL refusal error did not name oauth_accounts"
+                )
+            if not re.search(r"\b1\s+row", exc_message):
+                raise AssertionError(
+                    "Offline SQL refusal error did not report 1 row(s)"
+                )
 
             async with engine.connect() as conn:
                 assert (
@@ -871,9 +931,7 @@ async def test_oauth_accounts_drop_migration_offline_sql_preserves_populated_tab
                 )
                 saved_rows = (
                     await conn.execute(
-                        text(
-                            "SELECT id, provider_user_id FROM oauth_accounts"
-                        )
+                        text("SELECT id, provider_user_id FROM oauth_accounts")
                     )
                 ).all()
                 assert saved_rows == [(oauth_id, "google-offline-sub-1")]
@@ -997,17 +1055,17 @@ async def test_oauth_accounts_drop_migration_refuses_concurrent_uncommitted_inse
 
             await tx.commit()
             stdout, stderr = await asyncio.to_thread(proc.communicate, 60)
-            combined_output = f"{stdout}\n{stderr}"
 
-            assert proc.returncode != 0, (
-                "Migration succeeded and dropped a concurrently committed row "
-                f"(blocked on {blocked_relation}: {blocked_query})"
+            _assert_refusal_output_safe(
+                proc.returncode if proc.returncode is not None else 0,
+                stdout,
+                stderr,
+                expected_rows=1,
+                database_url=disposable_url,
+                access_token="concurrent-placeholder-token",
             )
             assert blocked_relation == "oauth_accounts", blocked_relation
             assert "LOCK TABLE" in blocked_query.upper(), blocked_query
-            assert "RuntimeError" in combined_output
-            assert "oauth_accounts" in combined_output
-            assert re.search(r"\b1\s+row", combined_output)
 
             async with engine.connect() as conn:
                 assert (

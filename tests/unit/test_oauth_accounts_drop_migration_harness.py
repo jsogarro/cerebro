@@ -69,6 +69,9 @@ class _FakeResult:
     def __iter__(self) -> Iterator[tuple[Any, ...]]:
         return iter(self._rows)
 
+    def all(self) -> list[tuple[Any, ...]]:
+        return list(self._rows)
+
 
 class _FakeAsyncConnection:
     def __init__(
@@ -81,6 +84,7 @@ class _FakeAsyncConnection:
         dropped_dbs: set[str] | None = None,
         events: list[tuple[str, str | None, str]] | None = None,
         oauth_rows_by_db: dict[str, int] | None = None,
+        oauth_records_by_db: dict[str, list[tuple[Any, Any]]] | None = None,
         revisions_by_db: dict[str, str] | None = None,
     ) -> None:
         self._url = url
@@ -93,6 +97,7 @@ class _FakeAsyncConnection:
         self._dropped_dbs = dropped_dbs if dropped_dbs is not None else set()
         self._events = events
         self._oauth_rows_by_db = oauth_rows_by_db
+        self._oauth_records_by_db = oauth_records_by_db
         self._revisions_by_db = revisions_by_db
         self._closed = False
 
@@ -103,6 +108,27 @@ class _FakeAsyncConnection:
                 {},
                 RuntimeError("terminating connection due to administrator command"),
             )
+
+    def _record_oauth_dml(self, sql: str, params: dict[str, Any] | None) -> None:
+        if self._oauth_rows_by_db is None or self._db_name is None:
+            return
+        if "INSERT INTO oauth_accounts" in sql:
+            self._oauth_rows_by_db[self._db_name] = (
+                self._oauth_rows_by_db.get(self._db_name, 0) + 1
+            )
+            if (
+                self._oauth_records_by_db is not None
+                and params
+                and "id" in params
+                and "provider_user_id" in params
+            ):
+                self._oauth_records_by_db.setdefault(self._db_name, []).append(
+                    (params["id"], params["provider_user_id"])
+                )
+        elif "DELETE FROM oauth_accounts" in sql:
+            self._oauth_rows_by_db[self._db_name] = 0
+            if self._oauth_records_by_db is not None:
+                self._oauth_records_by_db[self._db_name] = []
 
     async def execute(
         self, statement: Any, params: dict[str, Any] | None = None
@@ -120,13 +146,13 @@ class _FakeAsyncConnection:
         )
         if drop_match:
             self._dropped_dbs.add(drop_match.group(1))
-        if self._oauth_rows_by_db is not None and self._db_name is not None:
-            if "INSERT INTO oauth_accounts" in sql:
-                self._oauth_rows_by_db[self._db_name] = (
-                    self._oauth_rows_by_db.get(self._db_name, 0) + 1
-                )
-            elif "DELETE FROM oauth_accounts" in sql:
-                self._oauth_rows_by_db[self._db_name] = 0
+        self._record_oauth_dml(sql, params)
+        if (
+            "SELECT id, provider_user_id FROM oauth_accounts" in sql
+            and self._oauth_records_by_db is not None
+            and self._db_name is not None
+        ):
+            return _FakeResult(list(self._oauth_records_by_db.get(self._db_name, [])))
         responses: list[tuple[bool, list[tuple[Any, ...]]]] = [
             (
                 "FROM pg_roles" in sql and "rolname" in sql,
@@ -261,6 +287,7 @@ class _FakeAsyncEngine:
         dropped_dbs: set[str] | None = None,
         events: list[tuple[str, str | None, str]] | None = None,
         oauth_rows_by_db: dict[str, int] | None = None,
+        oauth_records_by_db: dict[str, list[tuple[Any, Any]]] | None = None,
         revisions_by_db: dict[str, str] | None = None,
     ) -> None:
         self.connect_args = _effective_asyncpg_connect_args(url)
@@ -273,6 +300,7 @@ class _FakeAsyncEngine:
         self._dropped_dbs = dropped_dbs
         self._events = events
         self._oauth_rows_by_db = oauth_rows_by_db
+        self._oauth_records_by_db = oauth_records_by_db
         self._revisions_by_db = revisions_by_db
 
     def connect(self) -> _FakeAsyncConnectContext:
@@ -285,6 +313,7 @@ class _FakeAsyncEngine:
                 dropped_dbs=self._dropped_dbs,
                 events=self._events,
                 oauth_rows_by_db=self._oauth_rows_by_db,
+                oauth_records_by_db=self._oauth_records_by_db,
                 revisions_by_db=self._revisions_by_db,
             )
         )
@@ -296,6 +325,131 @@ class _FakeAsyncEngine:
         self._disposed.append(self.url)
         if self._events is not None:
             self._events.append(("dispose", make_url(self.url).database, self.url))
+
+
+class _FakeAsyncpgTransaction:
+    def __init__(self, conn: _FakeAsyncpgConnection) -> None:
+        self._conn = conn
+
+    async def start(self) -> None:
+        self._conn._in_tx = True
+
+    async def commit(self) -> None:
+        self._conn._commit_pending()
+
+    async def rollback(self) -> None:
+        self._conn._pending_records.clear()
+        self._conn._in_tx = False
+
+
+class _FakeAsyncpgConnection:
+    def __init__(
+        self,
+        db_name: str,
+        *,
+        oauth_rows_by_db: dict[str, int],
+        oauth_records_by_db: dict[str, list[tuple[Any, Any]]],
+        revisions_by_db: dict[str, str],
+        pending_lock_dbs: set[str],
+    ) -> None:
+        self._db_name = db_name
+        self._oauth_rows_by_db = oauth_rows_by_db
+        self._oauth_records_by_db = oauth_records_by_db
+        self._revisions_by_db = revisions_by_db
+        self._pending_lock_dbs = pending_lock_dbs
+        self._in_tx = False
+        self._pending_records: list[tuple[Any, Any]] = []
+        self._closed = False
+
+    def transaction(self) -> _FakeAsyncpgTransaction:
+        return _FakeAsyncpgTransaction(self)
+
+    def _commit_pending(self) -> None:
+        records = self._oauth_records_by_db.setdefault(self._db_name, [])
+        records.extend(self._pending_records)
+        self._oauth_rows_by_db[self._db_name] = len(records)
+        self._pending_records.clear()
+        self._in_tx = False
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        if "INSERT INTO oauth_accounts" in sql:
+            record = (args[0], args[2])
+            if self._in_tx:
+                self._pending_records.append(record)
+            else:
+                records = self._oauth_records_by_db.setdefault(self._db_name, [])
+                records.append(record)
+                self._oauth_rows_by_db[self._db_name] = len(records)
+            return "INSERT 0 1"
+        if "DROP TABLE oauth_accounts" in sql:
+            rows = self._oauth_rows_by_db.get(self._db_name, 0)
+            if rows > 0:
+                raise asyncpg.RaiseError(
+                    f"Refusing to drop oauth_accounts: table contains {rows} row(s). "
+                    "Export or delete remaining rows before applying migration e2b4d6f8a1c3."
+                )
+            self._revisions_by_db[self._db_name] = drop_mod.DROP_REVISION
+            return "COMMIT"
+        return "OK"
+
+    async def fetchval(self, sql: str) -> Any:
+        if "pg_backend_pid()" in sql:
+            return 7777
+        return 0
+
+    async def fetchrow(self, sql: str, *_args: Any) -> dict[str, Any] | None:
+        if "pg_locks" in sql and self._db_name in self._pending_lock_dbs:
+            return {
+                "query": "LOCK TABLE oauth_accounts IN ACCESS EXCLUSIVE MODE",
+                "relname": "oauth_accounts",
+            }
+        return None
+
+    def is_closed(self) -> bool:
+        return self._closed
+
+    async def close(self) -> None:
+        self._closed = True
+
+
+class _FakeAlembicPopen:
+    def __init__(
+        self,
+        db_name: str,
+        *,
+        oauth_rows_by_db: dict[str, int],
+        revisions_by_db: dict[str, str],
+        pending_lock_dbs: set[str],
+    ) -> None:
+        self._db_name = db_name
+        self._oauth_rows_by_db = oauth_rows_by_db
+        self._revisions_by_db = revisions_by_db
+        self._pending_lock_dbs = pending_lock_dbs
+        self.returncode: int | None = None
+        self._pending_lock_dbs.add(db_name)
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def communicate(self, _timeout: float | None = None) -> tuple[str, str]:
+        self._pending_lock_dbs.discard(self._db_name)
+        rows = self._oauth_rows_by_db.get(self._db_name, 0)
+        if rows > 0:
+            self.returncode = 1
+            return (
+                "",
+                f"RuntimeError: Refusing to drop oauth_accounts: table contains {rows} row(s).",
+            )
+        self._revisions_by_db[self._db_name] = drop_mod.DROP_REVISION
+        self.returncode = 0
+        return ("", "")
+
+    def kill(self) -> None:
+        self._pending_lock_dbs.discard(self._db_name)
+        self.returncode = -9
+
+    def wait(self, _timeout: float | None = None) -> int:
+        return self.returncode if self.returncode is not None else 0
 
 
 def test_run_alembic_sets_both_database_url_and_migration_database_url(
@@ -1223,15 +1377,21 @@ def test_external_migration_tests_execute_without_starting_any_container_fixture
     plugin_file = tmp_path / "external_pg_fake_plugin.py"
     plugin_file.write_text(
         "from __future__ import annotations\n"
+        "import functools\n"
         "from pathlib import Path\n"
         "import subprocess\n"
         "from types import SimpleNamespace\n"
         "from typing import Any\n\n"
+        "import asyncpg\n"
         "import sqlalchemy.ext.asyncio as sa_asyncio\n"
         "from tests.integration import conftest as integration_conftest\n"
         "from tests.integration import container_lifecycle\n"
         "from tests.integration import test_oauth_accounts_drop_migration as drop_mod\n"
-        "from tests.unit.test_oauth_accounts_drop_migration_harness import _FakeAsyncEngine\n\n\n"
+        "from tests.unit.test_oauth_accounts_drop_migration_harness import (\n"
+        "    _FakeAlembicPopen,\n"
+        "    _FakeAsyncEngine,\n"
+        "    _FakeAsyncpgConnection,\n"
+        ")\n\n\n"
         "def _forbid_container(*_args: Any, **_kwargs: Any) -> Any:\n"
         "    raise AssertionError('container fixture must not run in external-server mode')\n\n\n"
         "def pytest_configure() -> None:\n"
@@ -1244,7 +1404,9 @@ def test_external_migration_tests_execute_without_starting_any_container_fixture
         "    disposed: list[str] = []\n"
         "    dropped_dbs: set[str] = set()\n"
         "    oauth_rows_by_db: dict[str, int] = {}\n"
-        "    revisions_by_db: dict[str, str] = {}\n\n"
+        "    oauth_records_by_db: dict[str, list[tuple[Any, Any]]] = {}\n"
+        "    revisions_by_db: dict[str, str] = {}\n"
+        "    pending_lock_dbs: set[str] = set()\n\n"
         "    def fake_engine(url: str, **kwargs: Any) -> _FakeAsyncEngine:\n"
         "        return _FakeAsyncEngine(\n"
         "            url,\n"
@@ -1254,14 +1416,34 @@ def test_external_migration_tests_execute_without_starting_any_container_fixture
         "            existing_roles={'cerebro_app', 'cerebro_maint'},\n"
         "            dropped_dbs=dropped_dbs,\n"
         "            oauth_rows_by_db=oauth_rows_by_db,\n"
+        "            oauth_records_by_db=oauth_records_by_db,\n"
         "            revisions_by_db=revisions_by_db,\n"
         "        )\n\n"
-        "    real_run = subprocess.run\n\n"
+        "    real_asyncpg_connect = asyncpg.connect\n\n"
+        "    @functools.wraps(real_asyncpg_connect)\n"
+        "    async def fake_asyncpg_connect(dsn: str | None = None, *_args: Any, **_kwargs: Any) -> _FakeAsyncpgConnection:\n"
+        "        url = dsn or ''\n"
+        "        db_name = url.rsplit('/', 1)[-1].split('?', 1)[0]\n"
+        "        return _FakeAsyncpgConnection(\n"
+        "            db_name,\n"
+        "            oauth_rows_by_db=oauth_rows_by_db,\n"
+        "            oauth_records_by_db=oauth_records_by_db,\n"
+        "            revisions_by_db=revisions_by_db,\n"
+        "            pending_lock_dbs=pending_lock_dbs,\n"
+        "        )\n\n"
+        "    real_run = subprocess.run\n"
+        "    real_popen = subprocess.Popen\n\n"
         "    def fake_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:\n"
         "        if isinstance(cmd, list) and cmd and Path(str(cmd[0])).name == 'alembic':\n"
         "            env = kwargs.get('env') or {}\n"
         "            db_url = env.get('MIGRATION_DATABASE_URL') or env.get('DATABASE_URL') or ''\n"
         "            db_name = db_url.rsplit('/', 1)[-1].split('?', 1)[0]\n"
+        "            if '--sql' in cmd:\n"
+        "                return SimpleNamespace(\n"
+        "                    returncode=0,\n"
+        "                    stdout='BEGIN;\\nDROP TABLE oauth_accounts;\\nCOMMIT;\\n',\n"
+        "                    stderr='',\n"
+        "                )\n"
         "            target = str(cmd[-1])\n"
         "            if 'upgrade' in cmd and target == drop_mod.DROP_REVISION:\n"
         "                rows = oauth_rows_by_db.get(db_name, 0)\n"
@@ -1275,9 +1457,24 @@ def test_external_migration_tests_execute_without_starting_any_container_fixture
         "                revisions_by_db[db_name] = target\n"
         "            return SimpleNamespace(returncode=0, stdout='', stderr='')\n"
         "        return real_run(cmd, *args, **kwargs)\n\n"
+        "    def fake_popen(cmd: Any, *args: Any, **kwargs: Any) -> Any:\n"
+        "        if isinstance(cmd, list) and cmd and Path(str(cmd[0])).name == 'alembic':\n"
+        "            env = kwargs.get('env') or {}\n"
+        "            db_url = env.get('MIGRATION_DATABASE_URL') or env.get('DATABASE_URL') or ''\n"
+        "            db_name = db_url.rsplit('/', 1)[-1].split('?', 1)[0]\n"
+        "            return _FakeAlembicPopen(\n"
+        "                db_name,\n"
+        "                oauth_rows_by_db=oauth_rows_by_db,\n"
+        "                revisions_by_db=revisions_by_db,\n"
+        "                pending_lock_dbs=pending_lock_dbs,\n"
+        "            )\n"
+        "        return real_popen(cmd, *args, **kwargs)\n\n"
         "    sa_asyncio.create_async_engine = fake_engine  # type: ignore[assignment]\n"
         "    drop_mod.create_async_engine = fake_engine  # type: ignore[assignment]\n"
-        "    subprocess.run = fake_run  # type: ignore[assignment]\n",
+        "    asyncpg.connect = fake_asyncpg_connect  # type: ignore[assignment]\n"
+        "    drop_mod.asyncpg.connect = fake_asyncpg_connect  # type: ignore[assignment]\n"
+        "    subprocess.run = fake_run  # type: ignore[assignment]\n"
+        "    subprocess.Popen = fake_popen  # type: ignore[assignment]\n",
         encoding="utf-8",
     )
 
@@ -1295,7 +1492,7 @@ def test_external_migration_tests_execute_without_starting_any_container_fixture
     output = f"{proc.stdout}\n{proc.stderr}"
 
     assert proc.returncode == 0, output
-    assert "5 passed" in output
+    assert "7 passed" in output
     assert "S3CR3T_EXT_PW" not in output
 
 
@@ -2351,8 +2548,8 @@ def test_upgrade_online_postgresql_locks_oauth_accounts_access_exclusive_before_
         as_sql = False
         dialect = _FakeDialect()
 
-    monkeypatch.setattr(migration.op, "get_context", lambda: _FakeContext())
-    monkeypatch.setattr(migration.op, "get_bind", lambda: _FakeConnection())
+    monkeypatch.setattr(migration.op, "get_context", _FakeContext)
+    monkeypatch.setattr(migration.op, "get_bind", _FakeConnection)
     monkeypatch.setattr(
         migration.op,
         "execute",
@@ -2402,3 +2599,162 @@ def test_persistence_doc_migration_inventory_chains_oauth_drop_after_parent() ->
     assert "has a single head, `e2b4d6f8a1c3`:" in migrations_section
     revisions = _extract_first_column_backtick_tables(migrations_section)
     assert revisions[-2:] == ["c7e4f1a2b9d0", "e2b4d6f8a1c3"]
+
+
+class _RefusalFakeConn:
+    def __init__(self, captured_tokens: list[str] | None = None) -> None:
+        self._captured_tokens = captured_tokens
+
+    async def __aenter__(self) -> _RefusalFakeConn:
+        return self
+
+    async def __aexit__(self, *_args: Any) -> None:
+        return None
+
+    async def execute(
+        self, _statement: Any, params: dict[str, Any] | None = None
+    ) -> Any:
+        if self._captured_tokens is not None and params and "token" in params:
+            self._captured_tokens.append(str(params["token"]))
+        return _FakeResult([])
+
+    async def scalar(self, statement: Any) -> Any:
+        sql = str(statement)
+        if "alembic_version" in sql:
+            return drop_mod.PARENT_REVISION
+        if "to_regclass" in sql:
+            return "oauth_accounts"
+        if "FROM oauth_accounts" in sql or "pg_type" in sql:
+            return 1
+        return 0
+
+
+class _RefusalFakeEngine:
+    def __init__(self, captured_tokens: list[str] | None = None) -> None:
+        self._captured_tokens = captured_tokens
+
+    def begin(self) -> _RefusalFakeConn:
+        return _RefusalFakeConn(self._captured_tokens)
+
+    def connect(self) -> _RefusalFakeConn:
+        return _RefusalFakeConn(self._captured_tokens)
+
+    async def dispose(self) -> None:
+        return None
+
+
+def _patch_refusal_test_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    disposable_url: str,
+    run_alembic_raw: Any,
+    captured_tokens: list[str] | None = None,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _fake_disposable_db(*_args: Any, **_kwargs: Any) -> Any:
+        yield disposable_url
+
+    async def _noop_absent(_conn: Any) -> None:
+        return None
+
+    monkeypatch.setattr(drop_mod, "_disposable_database", _fake_disposable_db)
+    monkeypatch.setattr(
+        drop_mod,
+        "create_async_engine",
+        lambda *_a, **_kw: _RefusalFakeEngine(captured_tokens),
+    )
+    monkeypatch.setattr(drop_mod, "_run_alembic", lambda *_a, **_kw: "")
+    monkeypatch.setattr(drop_mod, "_run_alembic_raw", run_alembic_raw)
+    monkeypatch.setattr(drop_mod, "_assert_oauth_schema_absent", _noop_absent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize(
+    "leak_kind",
+    ["access_token", "database_url", "async_database_url"],
+)
+async def test_refusal_test_rejects_credential_disclosure_without_echoing_output(
+    monkeypatch: pytest.MonkeyPatch,
+    stream: str,
+    leak_kind: str,
+) -> None:
+    disposable_url = "postgresql://migrator:super-secret-db-pass@db.internal:5432/oauth_drop_test_123456789abc"
+    async_url = drop_mod._to_async_url(disposable_url)
+    captured_tokens: list[str] = []
+
+    def _fake_run_alembic_raw(
+        _url: str, *_args: str
+    ) -> subprocess.CompletedProcess[str]:
+        assert captured_tokens, "Expected test to insert a seeded access_token"
+        leaked_map = {
+            "access_token": captured_tokens[0],
+            "database_url": disposable_url,
+            "async_database_url": async_url,
+        }
+        leaked_payload = (
+            "RuntimeError: Refusing to drop oauth_accounts: table contains 1 row(s). "
+            f"leaked={leaked_map[leak_kind]}"
+        )
+        stdout, stderr = (
+            (leaked_payload, "") if stream == "stdout" else ("", leaked_payload)
+        )
+        return subprocess.CompletedProcess(
+            args=["alembic"], returncode=1, stdout=stdout, stderr=stderr
+        )
+
+    _patch_refusal_test_runtime(
+        monkeypatch,
+        disposable_url=disposable_url,
+        run_alembic_raw=_fake_run_alembic_raw,
+        captured_tokens=captured_tokens,
+    )
+
+    with pytest.raises(AssertionError) as exc_info:
+        await drop_mod.test_oauth_accounts_drop_migration_refuses_non_empty_table(
+            drop_mod._MigrationServer(url=disposable_url, is_ephemeral=True)
+        )
+
+    failure_text = str(exc_info.value)
+    assert captured_tokens[0] not in failure_text
+    assert disposable_url not in failure_text
+    assert async_url not in failure_text
+    assert "super-secret-db-pass" not in failure_text
+    assert "leaked=" not in failure_text
+
+
+@pytest.mark.asyncio
+async def test_refusal_test_failure_message_does_not_echo_captured_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    disposable_url = "postgresql://migrator:super-secret-db-pass@db.internal:5432/oauth_drop_test_abcdef123456"
+
+    def _fake_run_alembic_raw(
+        _url: str, *_args: str
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args=["alembic"],
+            returncode=0,
+            stdout=f"unexpected-stdout-marker {disposable_url}",
+            stderr="unexpected-stderr-marker placeholder-token",
+        )
+
+    _patch_refusal_test_runtime(
+        monkeypatch,
+        disposable_url=disposable_url,
+        run_alembic_raw=_fake_run_alembic_raw,
+    )
+
+    with pytest.raises(AssertionError) as exc_info:
+        await drop_mod.test_oauth_accounts_drop_migration_refuses_non_empty_table(
+            drop_mod._MigrationServer(url=disposable_url, is_ephemeral=True)
+        )
+
+    failure_text = str(exc_info.value)
+    assert "unexpected-stdout-marker" not in failure_text
+    assert "unexpected-stderr-marker" not in failure_text
+    assert disposable_url not in failure_text
+    assert "super-secret-db-pass" not in failure_text
+    assert "placeholder-token" not in failure_text
