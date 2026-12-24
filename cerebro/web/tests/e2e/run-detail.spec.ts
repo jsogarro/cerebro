@@ -5644,10 +5644,9 @@ test.describe('inspectable run detail', () => {
       objective: 'Verify visible truncation notice when evidence exceeds 50 pages.',
       onEvidence: async (route) => {
         const cursor = new URL(route.request().url()).searchParams.get('cursor');
-        const pageIndex =
-          cursor !== null && cursor.startsWith('cursor-')
-            ? Number(cursor.slice('cursor-'.length))
-            : 0;
+        const pageIndex = cursor?.startsWith('cursor-')
+          ? Number(cursor.slice('cursor-'.length))
+          : 0;
         evidenceCalls += 1;
         const isLastPage = pageIndex === totalPages - 1;
         await fulfillJson(route, {

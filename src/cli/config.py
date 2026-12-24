@@ -131,7 +131,7 @@ class CLIConfig(BaseModel):
 
                 if self.auth_token:
                     f.write(f"RESEARCH_AUTH_TOKEN={self.auth_token}\n")
-            os.replace(tmp_path, target)
+            tmp_path.replace(target)
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise

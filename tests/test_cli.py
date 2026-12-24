@@ -415,7 +415,7 @@ class TestCLIConfig:
         )
         config_file = tmp_path / ".research-cli.env"
         config_file.write_text("RESEARCH_API_URL=http://old.local\n")
-        os.chmod(config_file, 0o666)
+        config_file.chmod(0o666)
         assert stat.S_IMODE(config_file.stat().st_mode) == 0o666
 
         old_umask = os.umask(0o022)

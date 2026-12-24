@@ -3147,9 +3147,13 @@ test.describe('workbench transport contracts', () => {
             next as EvidenceCollectionContract,
           ),
       });
-      const unsubscribe = observer.subscribe(() => undefined);
+      let notifications = 0;
+      const unsubscribe = observer.subscribe(() => {
+        notifications += 1;
+      });
       try {
         await expect.poll(() => initialSnapshot).toBeDefined();
+        expect(notifications).toBeGreaterThanOrEqual(1);
 
         expect(initialSnapshot?.items[0]).toMatchObject({
           id: evidenceId,
