@@ -16,6 +16,7 @@ interface RunArtifactInspectorProps {
   artifact: Artifact | null;
   evidence: readonly Evidence[];
   evidenceState: PresentationState;
+  evidenceTruncated?: boolean;
   fixtureMode: boolean;
 }
 
@@ -194,6 +195,7 @@ export function RunArtifactInspector({
   artifact,
   evidence,
   evidenceState,
+  evidenceTruncated = false,
   fixtureMode,
 }: RunArtifactInspectorProps) {
   const [selectedEvidenceId, setSelectedEvidenceId] = useState<string | null>(null);
@@ -294,9 +296,14 @@ export function RunArtifactInspector({
                 const exactEvidence = evidenceIsResolved
                   ? claim.evidenceIds.filter((evidenceId) => evidenceById.get(evidenceId)?.excerpt)
                   : [];
-                const missingEvidence = evidenceIsResolved
-                  ? claim.evidenceIds.filter((evidenceId) => !evidenceById.has(evidenceId))
-                  : [];
+                const unobservedEvidence =
+                  evidenceIsResolved && evidenceTruncated
+                    ? claim.evidenceIds.filter((evidenceId) => !evidenceById.has(evidenceId))
+                    : [];
+                const missingEvidence =
+                  evidenceIsResolved && !evidenceTruncated
+                    ? claim.evidenceIds.filter((evidenceId) => !evidenceById.has(evidenceId))
+                    : [];
                 const evidenceWithoutExcerpt = evidenceIsResolved
                   ? claim.evidenceIds.filter((evidenceId) => {
                       const item = evidenceById.get(evidenceId);
@@ -328,6 +335,7 @@ export function RunArtifactInspector({
                   evidenceIsResolved &&
                   ((claim.status === 'supported' &&
                     (missingEvidence.length > 0 ||
+                      unobservedEvidence.length > 0 ||
                       unusableEvidence.length > 0 ||
                       evidenceWithoutExcerpt.length > 0)) ||
                     (claim.status === 'partially-supported' && !hasUsableEvidence));
@@ -383,12 +391,19 @@ export function RunArtifactInspector({
                       <p className="mt-3 text-sm font-medium">
                         {claim.evidenceIds.length === 0
                           ? 'No evidence is linked; there is no citation target to inspect.'
-                          : 'Linked evidence has no exact excerpt available, so no citation control is provided.'}
+                          : unobservedEvidence.length === claim.evidenceIds.length
+                            ? 'Evidence not loaded within the page limit, so no citation control is provided.'
+                            : 'Linked evidence has no exact excerpt available, so no citation control is provided.'}
                       </p>
                     )}
                     {missingEvidence.length > 0 ? (
                       <p className="mt-2 text-xs leading-5 text-muted-foreground">
                         {missingEvidence.length} linked evidence record{missingEvidence.length === 1 ? '' : 's'} {missingEvidence.length === 1 ? 'is' : 'are'} missing, so the reported support cannot be independently verified.
+                      </p>
+                    ) : null}
+                    {unobservedEvidence.length > 0 ? (
+                      <p className="mt-2 text-xs leading-5 text-muted-foreground">
+                        Evidence not loaded for {unobservedEvidence.length} linked record{unobservedEvidence.length === 1 ? '' : 's'} beyond the page limit, so the reported support cannot be independently verified.
                       </p>
                     ) : null}
                     {unusableEvidence.length > 0 ? (

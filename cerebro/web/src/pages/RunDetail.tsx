@@ -453,6 +453,8 @@ export function RunDetail() {
               (primaryArtifact !== null && !referencedEvidenceIds.has(item.id)),
           )
           .map((item) => `Evidence ${item.id} is not owned by this run or referenced by the artifact.`);
+  const evidenceTruncated = evidenceQuery.data?.hasMore === true;
+  const loadedEvidenceIds = new Set((evidenceQuery.data?.items ?? []).map((item) => item.id));
   const inspectableEvidence = (evidenceQuery.data?.items ?? []).filter(
     (item) =>
       run !== null &&
@@ -484,6 +486,9 @@ export function RunDetail() {
           return claim.evidenceIds.flatMap((evidenceId) => {
             const evidence = inspectableEvidenceById.get(evidenceId);
             if (!inspectableEvidenceIds.has(evidenceId)) {
+              if (evidenceTruncated && !loadedEvidenceIds.has(evidenceId)) {
+                return [];
+              }
               return [
                 `Claim ${claim.claimId} references missing evidence ${evidenceId}; its reported support cannot be independently verified.`,
               ];
@@ -619,6 +624,7 @@ export function RunDetail() {
               artifact={primaryArtifact}
               evidence={inspectableEvidence}
               evidenceState={evidenceState}
+              evidenceTruncated={evidenceTruncated}
               fixtureMode={run?.mode === 'fixture'}
             />
           ) : null}

@@ -215,11 +215,16 @@ async function installRunApiRouter(
     objective: string;
     onEvidence: (route: PlaywrightRoute) => Promise<void>;
     onExcerpt?: (route: PlaywrightRoute, evidenceId: string) => Promise<void>;
+    onArtifacts?: (route: PlaywrightRoute) => Promise<void>;
   },
 ): Promise<void> {
   const staticResponses = buildUploadRunStaticResponses(config.runId, config.objective);
   await page.route('**/api/v1/runs**', async (route) => {
     const path = new URL(route.request().url()).pathname.replace('/api/v1', '');
+    if (path === `/runs/${config.runId}/artifacts` && config.onArtifacts !== undefined) {
+      await config.onArtifacts(route);
+      return;
+    }
     if (path in staticResponses) {
       await fulfillJson(route, staticResponses[path]);
       return;
@@ -5679,6 +5684,107 @@ test.describe('inspectable run detail', () => {
       page.getByText('Additional evidence exists beyond the page limit (next cursor: cursor-50).'),
     ).toBeVisible();
     expect(evidenceCalls).toBe(50);
+  });
+
+  test('reports evidence not loaded rather than missing for a claim citing a record on page 51', async ({
+    page,
+  }) => {
+    const runId = 'run-evidence-page-cap-claim-51';
+    const totalPages = 51;
+    const allEvidenceIds = Array.from({ length: totalPages }, (_, index) => `ev-cap-${index}`);
+
+    await installRunApiRouter(page, {
+      runId,
+      objective: 'Distinguish truncated evidence on page 51 from genuinely missing evidence.',
+      onArtifacts: async (route) => {
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              artifact_id: 'artifact-page-cap',
+              run_id: runId,
+              type: 'ResearchReport',
+              schema_version: '1.0.0',
+              workflow_id: 'literature-review',
+              workflow_version: '1.0.0',
+              created_at: '2026-12-01T10:00:50Z',
+              content_hash: 'e'.repeat(64),
+              evidence_ids: allEvidenceIds,
+              validation_status: 'valid',
+              content: {
+                title: 'Truncated Evidence Report',
+                summary: 'Cites one loaded record and one record on page 51.',
+              },
+              claims: [
+                {
+                  claim_id: 'claim-page-1',
+                  claim_text: 'Page 1 evidence is loaded and inspectable.',
+                  artifact_id: 'artifact-page-cap',
+                  evidence_ids: ['ev-cap-0'],
+                  support_status: 'supported',
+                  explanation: 'Supported by the first evidence record.',
+                },
+                {
+                  claim_id: 'claim-page-51',
+                  claim_text: 'Page 51 evidence sits beyond the client page cap.',
+                  artifact_id: 'artifact-page-cap',
+                  evidence_ids: ['ev-cap-50'],
+                  support_status: 'supported',
+                  explanation: 'Supported by the 51st evidence record.',
+                },
+              ],
+            },
+          ],
+          has_more: false,
+          next_cursor: null,
+        });
+      },
+      onEvidence: async (route) => {
+        const cursor = new URL(route.request().url()).searchParams.get('cursor');
+        const pageIndex = cursor?.startsWith('cursor-')
+          ? Number(cursor.slice('cursor-'.length))
+          : 0;
+        const isLastPage = pageIndex === totalPages - 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: `ev-cap-${pageIndex}`,
+              run_id: runId,
+              source_type: 'search_result',
+              source_uri: `https://example.test/doc-${pageIndex}`,
+              locator: 'bytes:0-20',
+              content_sha256: 'd'.repeat(64),
+              trust: 'external_untrusted',
+              acquired_at: '2026-12-01T10:00:10Z',
+              availability: 'available',
+              excerpt: `Evidence excerpt ${pageIndex}`,
+            },
+          ],
+          next_cursor: isLastPage ? null : `cursor-${pageIndex + 1}`,
+          has_more: !isLastPage,
+        });
+      },
+      onExcerpt: async (route) => {
+        await route.fulfill({ status: 404, body: '{}' });
+      },
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText('Showing first 50 evidence records.')).toBeVisible();
+
+    const loadedClaim = page.locator('li.run-claim').filter({
+      hasText: 'Page 1 evidence is loaded and inspectable.',
+    });
+    await expect(loadedClaim.getByRole('button', { name: /Inspect exact evidence 1/i })).toBeVisible();
+
+    const page51Claim = page.locator('li.run-claim').filter({
+      hasText: 'Page 51 evidence sits beyond the client page cap.',
+    });
+    await expect(page51Claim.getByText(/evidence not loaded/i).first()).toBeVisible();
+    await expect(page51Claim.getByText(/missing/i)).toHaveCount(0);
+    await expect(page.getByText(/Claim claim-page-51 references missing evidence/i)).toHaveCount(0);
+    await expect(page.getByText('Some evidence records failed run-integrity checks.')).toHaveCount(0);
   });
 
 });
