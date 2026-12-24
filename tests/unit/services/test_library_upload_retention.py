@@ -924,3 +924,136 @@ async def test_post_documents_schedules_background_library_ingest_task(
     finally:
         _restore_app_overrides(saved)
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_upload_preparation_scans_full_text_once_and_runs_off_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from src.core.contracts import redaction as redaction_mod
+    from src.core.library import ingestion as ingestion_mod
+
+    secret = "MULTI_WINDOW_SECRET_VALUE_99999"
+    bearer = "Bearer eyJhbGciOiJIUzI1NiJ9.payload123456.signature7890"
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", secret)
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", KEY)
+
+    sentences = [
+        f"Sentence {i} notes alpha measurement with {secret if i == 2 else 'plain'} data."
+        for i in range(1, 9)
+    ]
+    sentences.append(f"Header carries {bearer} inside a later window.")
+    body = " ".join(sentences)
+
+    cipher = MemoryEncryption(KEY)
+    factory, engine = await _make_db(tmp_path, name="prep_offload.db")
+    org_id = uuid.uuid4()
+
+    full_doc_scans = 0
+    real_sensitive_spans = redaction_mod.sensitive_spans
+
+    def _counting_sensitive_spans(
+        text_arg: str, *, known_secret_values: frozenset[str] = frozenset()
+    ) -> list[tuple[int, int]]:
+        nonlocal full_doc_scans
+        if text_arg == body:
+            full_doc_scans += 1
+        return real_sensitive_spans(text_arg, known_secret_values=known_secret_values)
+
+    monkeypatch.setattr(redaction_mod, "sensitive_spans", _counting_sensitive_spans)
+
+    loop_thread = threading.current_thread()
+    prep_threads: list[threading.Thread] = []
+    prep_entered = threading.Event()
+    allow_prep_finish = threading.Event()
+    real_prepare = ingestion_mod._prepare_upload_windows
+
+    def _blocking_prepare(*args: Any, **kwargs: Any) -> Any:
+        prep_threads.append(threading.current_thread())
+        prep_entered.set()
+        allow_prep_finish.wait(timeout=2.0)
+        return real_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(ingestion_mod, "_prepare_upload_windows", _blocking_prepare)
+
+    try:
+        async with factory() as s:
+            user = await _seed_user(s, org_id=org_id)
+            doc = await _seed_upload(
+                s,
+                cipher=cipher,
+                org_id=org_id,
+                user_id=user.id,
+                text_body=body,
+                pages=(PageSpan(page=1, start=0, end=len(body)),),
+            )
+            await s.commit()
+
+        embedder = _StubEmbedder()
+        ingest_task = asyncio.create_task(
+            ingest_document(
+                doc.id,
+                organization_id=org_id,
+                session_factory=factory,
+                options=IngestionOptions(
+                    embedder=embedder,
+                    cipher=cipher,
+                    max_chars=120,
+                    overlap_chars=20,
+                ),
+            )
+        )
+
+        # Wait until worker thread enters preparation, then verify the event loop
+        # remains responsive while preparation is blocked.
+        for _ in range(200):
+            if prep_entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert prep_entered.is_set()
+
+        loop_ticked = False
+
+        async def _heartbeat() -> None:
+            nonlocal loop_ticked
+            await asyncio.sleep(0)
+            loop_ticked = True
+
+        await asyncio.wait_for(_heartbeat(), timeout=1.0)
+        assert loop_ticked is True
+        allow_prep_finish.set()
+
+        result = await asyncio.wait_for(ingest_task, timeout=5.0)
+        assert result.passages_stored >= 4
+        assert prep_threads and prep_threads[0] is not loop_thread
+        assert full_doc_scans == 1
+        assert all(secret not in t for t in embedder.received_texts)
+        assert all("signature7890" not in t for t in embedder.received_texts)
+        assert any(REDACTION_MARKER in t for t in embedder.received_texts)
+
+        # Boundary check: redact_text_spans matches redact_text_span even when a
+        # known secret straddles a window boundary or touches a Bearer prefix.
+        boundary_text = f"xx{secret}Bearer tok_abcdef1234567890 end"
+        split_idx = boundary_text.index(secret) + len(secret) // 2
+        bearer_start = boundary_text.index("Bearer")
+        ranges = [
+            (0, split_idx),
+            (split_idx, len(boundary_text)),
+            (bearer_start, len(boundary_text)),
+        ]
+        batch = redaction_mod.redact_text_spans(
+            boundary_text, ranges, known_secret_values=frozenset({secret})
+        )
+        single = [
+            redaction_mod.redact_text_span(
+                boundary_text, s, e, known_secret_values=frozenset({secret})
+            )
+            for s, e in ranges
+        ]
+        assert batch == single
+        assert all("tok_abcdef1234567890" not in out for out in batch)
+    finally:
+        allow_prep_finish.set()
+        await engine.dispose()

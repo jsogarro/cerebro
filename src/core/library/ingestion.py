@@ -33,7 +33,7 @@ from src.core.acquisition.snapshots import (
 from src.core.acquisition.sources import SourceType
 from src.core.claims.run_citations import evidence_from_row
 from src.core.config import settings
-from src.core.contracts.redaction import redact_text_span, snapshot_digest
+from src.core.contracts.redaction import redact_text_spans, snapshot_digest
 from src.core.library.embedder import (
     DEFAULT_EMBEDDING_SPACE,
     EmbedderUnavailableError,
@@ -422,7 +422,7 @@ def _prepare_upload_windows(
     )
     locators: list[str] = []
     digests: list[str] = []
-    redacted_texts: list[str] = []
+    ranges: list[tuple[int, int]] = []
     skipped_existing = 0
     for window in windows:
         loc = locate("char", window.start, window.end)
@@ -431,14 +431,12 @@ def _prepare_upload_windows(
             continue
         locators.append(loc)
         digests.append(snapshot_digest(window.text.encode("utf-8")))
-        redacted_texts.append(
-            redact_text_span(
-                extracted.text,
-                window.start,
-                window.end,
-                known_secret_values=known_secrets,
-            )
-        )
+        ranges.append((window.start, window.end))
+    redacted_texts = redact_text_spans(
+        extracted.text,
+        ranges,
+        known_secret_values=known_secrets,
+    )
     return locators, digests, redacted_texts, skipped_existing
 
 
@@ -501,7 +499,8 @@ async def ingest_document(
             embedding_space=space,
         )
 
-    locators, digests, redacted_texts, skipped_existing = _prepare_upload_windows(
+    locators, digests, redacted_texts, skipped_existing = await asyncio.to_thread(
+        _prepare_upload_windows,
         extracted,
         existing,
         known_secrets=secrets.secret_values(),
