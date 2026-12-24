@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from structlog.testing import capture_logs
 
 from src.agents import llm_worker_base
 from src.agents.integrations import mcp_tool_specs
@@ -545,6 +546,43 @@ async def test_http_query_dry_run_refused_when_launch_service_unconfigured(
     assert await _counts(factory) == (0, 0)
     assert bridge.admit_calls == 0
     assert bridge.execute_calls == 0
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/query/research",
+        "/api/v1/query/analyze",
+        "/api/v1/query/synthesize",
+    ],
+)
+async def test_refused_query_routes_do_not_log_query_preview(
+    refusal_app_stack: tuple[
+        httpx.AsyncClient,
+        async_sessionmaker[AsyncSession],
+        _CountingBridge,
+        DirectExecutionService,
+        WorkflowLaunchService,
+    ],
+    path: str,
+) -> None:
+    client, factory, bridge, _exec_service, _launch_service = refusal_app_stack
+    canary = "confidential-query-CANARY-9417"
+
+    with capture_logs() as logs:
+        resp = await client.post(
+            path,
+            headers=_auth(f"refuse-nolog-{uuid.uuid4()}"),
+            json={"query": canary, "dry_run": True},
+        )
+
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["error"]["code"] == "DRY_RUN_UNAVAILABLE"
+    assert await _counts(factory) == (0, 0)
+    assert bridge.admit_calls == 0
+    assert bridge.execute_calls == 0
+    assert all("query_preview" not in entry for entry in logs), logs
+    assert all(canary not in str(entry) for entry in logs), logs
 
 
 # ---------------------------------------------------------------------------

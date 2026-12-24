@@ -522,6 +522,7 @@ async def intelligent_analysis_query(
     Analysis-focused endpoint using the shared launch and authority contract.
     """
     try:
+        refuse_dry_run(request.dry_run)
         logger.info(
             "intelligent_analysis_query_started",
             query_preview=redact_pii(request.query)[:100],
@@ -585,6 +586,7 @@ async def intelligent_synthesis_query(
     Synthesis-focused endpoint using the shared launch and authority contract.
     """
     try:
+        refuse_dry_run(request.dry_run)
         logger.info(
             "intelligent_synthesis_query_started",
             query_preview=redact_pii(request.query)[:100],
