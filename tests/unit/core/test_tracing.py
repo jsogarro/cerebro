@@ -275,6 +275,7 @@ class TestExceptionSemantics:
             )
         assert result.succeeded
         gen.update.assert_called_once()
+        gen.end.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_model_attempt_error_path_guards_span_update(self, monkeypatch):
@@ -300,6 +301,15 @@ class TestExceptionSemantics:
                 price=CallPrice(cost_usd=Decimal("0"), digest="d" * 64, fixture=True),
             )
         gen.update.assert_called_once()
+        gen.end.assert_called_once()
+
+    def test_end_model_attempt_closes_even_when_update_and_end_raise(self):
+        gen = MagicMock(name="Generation")
+        gen.update.side_effect = RuntimeError("update boom")
+        gen.end.side_effect = RuntimeError("end boom")
+        tracing.end_model_attempt(gen, model="m")
+        gen.update.assert_called_once_with(model="m")
+        gen.end.assert_called_once()
 
 
 # --------------------------------------------------------------------------

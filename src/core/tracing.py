@@ -274,10 +274,17 @@ def end_model_attempt(observation: LangfuseGeneration | None, **update: Any) -> 
         return
     try:
         if update:
-            observation.update(**update)
-        observation.end()
-    except _ATTEMPT_TELEMETRY_ERRORS as e:
-        logger.warning("langfuse_attempt_end_failed", error_type=type(e).__name__)
+            try:
+                observation.update(**update)
+            except _ATTEMPT_TELEMETRY_ERRORS as e:
+                logger.warning(
+                    "langfuse_attempt_update_failed", error_type=type(e).__name__
+                )
+    finally:
+        try:
+            observation.end()
+        except _ATTEMPT_TELEMETRY_ERRORS as e:
+            logger.warning("langfuse_attempt_end_failed", error_type=type(e).__name__)
 
 
 def flush_langfuse() -> None:
