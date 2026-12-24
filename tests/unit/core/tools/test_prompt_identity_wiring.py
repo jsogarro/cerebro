@@ -21,6 +21,7 @@ from src.core.contracts.pinning import PinnedComponentVersion, PinnedVersions
 from src.core.contracts.provenance import PromptBinding
 from src.core.contracts.redaction import boundary_digest
 from src.core.tools import (
+    IdempotencyConflictError,
     MappingSecretProvider,
     NullSecretProvider,
     PromptBindingRefusedError,
@@ -305,6 +306,136 @@ class TestReplayFollowsModelTurn:
         assert outcome.invocation.idempotency_key == expected_key
         assert outcome.decision is not None
         assert outcome.decision.grant_id == GRANT_ID
+
+    async def test_explicit_idempotency_key_rejects_different_prompt_turn(
+        self, echo_spec: ToolSpec, clock: FrozenClock
+    ) -> None:
+        boundary = build_tool_boundary(
+            audit_store=InMemoryToolAuditStore(), clock=clock
+        )
+        boundary.register(echo_spec)
+
+        pin = agent_prompts.get_agent_prompt_pin("literature_review")
+        assert pin is not None
+        pins = _pinned_versions(pin)
+        turn_one = agent_prompts.bind_agent_prompt(
+            "literature_review",
+            "Turn 1 prompt text",
+            secret_provider=NullSecretProvider(),
+        )
+        turn_two = agent_prompts.bind_agent_prompt(
+            "literature_review",
+            "Turn 2 prompt text",
+            secret_provider=NullSecretProvider(),
+        )
+
+        first = await boundary.invoke(
+            **invoke_kwargs(
+                prompt=turn_one,
+                pinned_versions=pins,
+                idempotency_key="explicit-turn-key",
+            )
+        )
+        assert first.succeeded
+
+        with pytest.raises(IdempotencyConflictError):
+            await boundary.invoke(
+                **invoke_kwargs(
+                    prompt=turn_two,
+                    pinned_versions=pins,
+                    idempotency_key="explicit-turn-key",
+                )
+            )
+
+    async def test_redacted_input_with_prompt_isolates_turns_and_distinct_secrets(
+        self, clock: FrozenClock
+    ) -> None:
+        secret_a = "sk-live-alpha-secret-1111111111"
+        secret_b = "sk-live-beta-secret-2222222222"
+        provider = MappingSecretProvider({"a": secret_a, "b": secret_b})
+        handler_calls = 0
+
+        async def counting_handler(params: EchoInput, _ctx: Any) -> EchoOutput:
+            nonlocal handler_calls
+            handler_calls += 1
+            return EchoOutput(echoed=f"{params.query}#{handler_calls}")
+
+        boundary = build_tool_boundary(
+            audit_store=InMemoryToolAuditStore(),
+            clock=clock,
+            secret_provider=provider,
+        )
+        boundary.register(
+            ToolSpec(
+                name=TOOL_NAME,
+                version=TOOL_VERSION,
+                sensitivity=SensitivityClass.READ_ONLY,
+                input_model=EchoInput,
+                output_model=EchoOutput,
+                timeout_seconds=5.0,
+                handler=counting_handler,  # type: ignore[arg-type]
+            )
+        )
+
+        pin = agent_prompts.get_agent_prompt_pin("literature_review")
+        assert pin is not None
+        pins = _pinned_versions(pin)
+        turn_one = agent_prompts.bind_agent_prompt(
+            "literature_review", "Turn 1", secret_provider=provider
+        )
+        turn_two = agent_prompts.bind_agent_prompt(
+            "literature_review", "Turn 2", secret_provider=provider
+        )
+
+        first = await boundary.invoke(
+            **invoke_kwargs(
+                arguments={"query": f"prefix {secret_a}"},
+                prompt=turn_one,
+                pinned_versions=pins,
+            )
+        )
+        same_turn_replay = await boundary.invoke(
+            **invoke_kwargs(
+                arguments={"query": f"prefix {secret_a}"},
+                prompt=turn_one,
+                pinned_versions=pins,
+            )
+        )
+        same_turn_other_secret = await boundary.invoke(
+            **invoke_kwargs(
+                arguments={"query": f"prefix {secret_b}"},
+                prompt=turn_one,
+                pinned_versions=pins,
+            )
+        )
+        next_turn_same_secret = await boundary.invoke(
+            **invoke_kwargs(
+                arguments={"query": f"prefix {secret_a}"},
+                prompt=turn_two,
+                pinned_versions=pins,
+            )
+        )
+
+        assert (
+            first.succeeded
+            and same_turn_replay.succeeded
+            and same_turn_other_secret.succeeded
+            and next_turn_same_secret.succeeded
+        )
+        assert handler_calls == 3
+        assert (
+            same_turn_replay.invocation.tool_invocation_id
+            == first.invocation.tool_invocation_id
+        )
+        assert (
+            same_turn_other_secret.invocation.tool_invocation_id
+            != first.invocation.tool_invocation_id
+        )
+        assert (
+            next_turn_same_secret.invocation.tool_invocation_id
+            != first.invocation.tool_invocation_id
+        )
+        assert next_turn_same_secret.invocation.prompt_binding == turn_two.binding
 
 
 class TestAdmittedPinsAndMCPForwarding:

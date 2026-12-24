@@ -40,12 +40,15 @@ data by reading the flag it already reads.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol
 
+from pydantic import JsonValue
+from sqlalchemy.exc import SQLAlchemyError
 from structlog import get_logger
 
+import src.core.budget as budget_module
 from src.agents.integrations.mcp_tool_specs import (
     DEFAULT_MCP_TIMEOUT_SECONDS,
     TOOL_ACADEMIC_SEARCH,
@@ -53,6 +56,7 @@ from src.agents.integrations.mcp_tool_specs import (
     TOOL_BUILD_KNOWLEDGE_GRAPH,
     TOOL_DATETIME_INFO,
     TOOL_FORMAT_CITATIONS,
+    TOOL_RESOLVE_DOI,
     TOOL_SOURCE_FETCH,
     TOOL_UNIT_CONVERSION,
     ResearchToolSet,
@@ -66,10 +70,11 @@ from src.agents.tools.mediation import (
     plain,
     self_issued_grant,
 )
+from src.core.acquisition.doi import encode_doi_path
 from src.core.acquisition.fetch_tool import SourceFetcher
 from src.core.acquisition.snapshots import SnapshotStore
 from src.core.acquisition.sources import SourceType
-from src.core.budget import BudgetLedger
+from src.core.budget import BudgetExceededError, BudgetLedger
 from src.core.contracts.capabilities import CapabilityGrant
 from src.core.contracts.pinning import PinnedVersions
 from src.core.contracts.provenance import ToolInvocation
@@ -85,8 +90,39 @@ from src.security.content_sanitizer import ContentSanitizer
 
 logger = get_logger()
 
+_SOURCE_RECORDER_ERRORS = (
+    SQLAlchemyError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    LookupError,
+)
+
 EvidenceRecorder = Callable[[ToolInvocation, str | None], Awaitable[dict[str, Any]]]
 """Persists the sources a durable search invocation returned as evidence."""
+
+
+class SourceRecorder(Protocol):
+    """Persists durable API-response and fetched-source evidence."""
+
+    async def record_api_response(
+        self,
+        invocation: ToolInvocation,
+        organization_id: str | None,
+        *,
+        source_uri: str,
+    ) -> str: ...
+
+    async def record_fetched(
+        self,
+        invocation: ToolInvocation,
+        organization_id: str | None,
+        *,
+        bibliography: Mapping[str, JsonValue] | None = None,
+        search_evidence_id: str | None = None,
+    ) -> dict[str, Any]: ...
+
 
 DEFAULT_MCP_INPUT_TRUST = TrustClassification.USER_SUPPLIED
 """The trust label a caller that does not state one is taken to be supplying.
@@ -137,6 +173,7 @@ class MCPIntegration:
         audit_store: ToolAuditStore | None = None,
         grants: Sequence[CapabilityGrant] | None = None,
         evidence_recorder: EvidenceRecorder | None = None,
+        source_recorder: SourceRecorder | None = None,
         budget: BudgetLedger | None = None,
         snapshot_store: SnapshotStore | None = None,
         source_fetcher: SourceFetcher | None = None,
@@ -166,6 +203,7 @@ class MCPIntegration:
         """
         self._budget = budget
         self._evidence_recorder = evidence_recorder
+        self._source_recorder = source_recorder
         self.config = config or {}
         self.enable_fallback = enable_fallback
         self._client = mcp_client
@@ -198,6 +236,12 @@ class MCPIntegration:
         """The mediator every MCP operation in this integration runs through."""
 
         return self._boundary
+
+    @property
+    def identity(self) -> ToolCallIdentity | None:
+        """Default bound identity configured on this integration, if any."""
+
+        return self._identity
 
     async def initialize(self) -> None:
         """Construct and health-check the client, if that has not happened.
@@ -265,6 +309,16 @@ class MCPIntegration:
             identity=identity,
             input_trust=input_trust,
         )
+        if outcome is None:
+            return self._capped(
+                call_identity,
+                empty={
+                    "sources": [],
+                    "total_found": 0,
+                    "databases_searched": databases,
+                    "search_strategy": "Unavailable",
+                },
+            )
         if outcome.succeeded:
             payload = self._succeeded(outcome, call_identity)
             payload["source_evidence"] = await self._record_source_evidence(
@@ -314,6 +368,15 @@ class MCPIntegration:
             input_trust=input_trust,
             prompt=prompt,
         )
+        if outcome is None:
+            return self._capped(
+                call_identity,
+                empty={
+                    "formatted_citations": [],
+                    "style": style,
+                    "total_sources": len(sources),
+                },
+            )
         if outcome.succeeded:
             return self._succeeded(outcome, call_identity)
         if outcome.status is ToolOutcomeStatus.IN_PROGRESS:
@@ -337,6 +400,77 @@ class MCPIntegration:
             },
         )
 
+    async def resolve_doi(
+        self,
+        doi: str,
+        *,
+        identity: ToolCallIdentity | None = None,
+    ) -> dict[str, Any]:
+        """Resolve a DOI against Crossref through the tool boundary."""
+
+        outcome, call_identity = await self._invoke(
+            TOOL_RESOLVE_DOI,
+            {"doi": doi},
+            identity=identity,
+            input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+        )
+        if outcome is None:
+            return {
+                "resolved": False,
+                "reason": "skipped_cap",
+                "record": None,
+                "evidence_id": None,
+            }
+        if outcome.succeeded:
+            data = plain(outcome.unwrap())
+            resolved = bool(data.get("resolved", False))
+            reason = data.get("reason")
+            record = data.get("record") if resolved else None
+            evidence_id: str | None = None
+            if resolved and self._source_recorder is not None:
+                stored_doi = str((outcome.invocation.input or {}).get("doi") or "")
+                try:
+                    evidence_id = await self._source_recorder.record_api_response(
+                        outcome.invocation,
+                        call_identity.organization_id,
+                        source_uri=f"https://doi.org/{encode_doi_path(stored_doi)}",
+                    )
+                except BudgetExceededError:
+                    raise
+                except _SOURCE_RECORDER_ERRORS as error:
+                    logger.warning(
+                        "doi_evidence_recording_failed",
+                        tool_invocation_id=outcome.invocation.tool_invocation_id,
+                        error=type(error).__name__,
+                    )
+                    evidence_id = None
+            return {
+                "resolved": resolved,
+                "reason": reason,
+                "record": record,
+                "evidence_id": evidence_id,
+            }
+        if outcome.status is ToolOutcomeStatus.DENIED:
+            return {
+                "resolved": False,
+                "reason": "denied",
+                "record": None,
+                "evidence_id": None,
+            }
+        if outcome.status is ToolOutcomeStatus.INVALID_INPUT:
+            return {
+                "resolved": False,
+                "reason": "invalid_doi_format",
+                "record": None,
+                "evidence_id": None,
+            }
+        return {
+            "resolved": False,
+            "reason": outcome.error_code or outcome.status.value,
+            "record": None,
+            "evidence_id": None,
+        }
+
     async def analyze_statistics(
         self,
         operation: str,
@@ -354,6 +488,15 @@ class MCPIntegration:
             identity=identity,
             input_trust=input_trust,
         )
+        if outcome is None:
+            return self._capped(
+                call_identity,
+                empty={
+                    "analysis": {},
+                    "operation": operation,
+                    "data_points": len(data) if data else 0,
+                },
+            )
         if outcome.succeeded:
             return self._succeeded(outcome, call_identity)
         if outcome.status is ToolOutcomeStatus.IN_PROGRESS:
@@ -394,6 +537,11 @@ class MCPIntegration:
             input_trust=input_trust,
             prompt=prompt,
         )
+        if outcome is None:
+            return self._capped(
+                call_identity,
+                empty={"graph": {}, "entities": [], "relationships": []},
+            )
         if outcome.succeeded:
             return self._succeeded(outcome, call_identity)
         if outcome.status is ToolOutcomeStatus.IN_PROGRESS:
@@ -418,6 +566,8 @@ class MCPIntegration:
         *,
         identity: ToolCallIdentity | None = None,
         input_trust: TrustClassification = DEFAULT_MCP_INPUT_TRUST,
+        bibliography: Mapping[str, JsonValue] | None = None,
+        search_evidence_id: str | None = None,
     ) -> dict[str, Any]:
         """Fetch an allowlisted external source through the SSRF-hardened boundary."""
 
@@ -430,8 +580,45 @@ class MCPIntegration:
             identity=identity,
             input_trust=input_trust,
         )
+        if outcome is None:
+            return self._capped(
+                call_identity,
+                empty={
+                    "status": "skipped_cap",
+                    "recording": "not_recorded",
+                    "evidence_id": None,
+                },
+            )
         if outcome.succeeded:
-            return self._succeeded(outcome, call_identity)
+            payload = self._succeeded(outcome, call_identity)
+            if self._source_recorder is None:
+                payload["recording"] = (
+                    "no_text"
+                    if not payload.get("extracted_text_sha256")
+                    else "not_recorded"
+                )
+                payload["evidence_id"] = None
+            else:
+                try:
+                    rec = await self._source_recorder.record_fetched(
+                        outcome.invocation,
+                        call_identity.organization_id,
+                        bibliography=bibliography,
+                        search_evidence_id=search_evidence_id,
+                    )
+                    payload["recording"] = rec.get("status", "failed")
+                    payload["evidence_id"] = rec.get("evidence_id")
+                except BudgetExceededError:
+                    raise
+                except _SOURCE_RECORDER_ERRORS as error:
+                    logger.warning(
+                        "fetched_source_recording_failed",
+                        tool_invocation_id=outcome.invocation.tool_invocation_id,
+                        error=type(error).__name__,
+                    )
+                    payload["recording"] = "failed"
+                    payload["evidence_id"] = None
+            return payload
         if outcome.status is ToolOutcomeStatus.IN_PROGRESS:
             return self._in_progress(outcome, call_identity, empty={})
         return self._degraded(
@@ -464,6 +651,8 @@ class MCPIntegration:
             identity=identity,
             input_trust=input_trust,
         )
+        if outcome is None:
+            return self._capped(call_identity, empty={"operation": operation})
         if outcome.succeeded:
             return self._succeeded(outcome, call_identity)
         if outcome.status is ToolOutcomeStatus.IN_PROGRESS:
@@ -494,6 +683,8 @@ class MCPIntegration:
             identity=identity,
             input_trust=input_trust,
         )
+        if outcome is None:
+            return self._capped(call_identity, empty={})
         if outcome.succeeded:
             return self._succeeded(outcome, call_identity)
         if outcome.status is ToolOutcomeStatus.IN_PROGRESS:
@@ -541,6 +732,7 @@ class MCPIntegration:
             "registered_tools": [
                 TOOL_ACADEMIC_SEARCH,
                 TOOL_FORMAT_CITATIONS,
+                TOOL_RESOLVE_DOI,
                 TOOL_ANALYZE_STATISTICS,
                 TOOL_BUILD_KNOWLEDGE_GRAPH,
                 TOOL_SOURCE_FETCH,
@@ -553,6 +745,31 @@ class MCPIntegration:
     # mediation
     # ------------------------------------------------------------------
 
+    def _resolve_identity(
+        self,
+        identity: ToolCallIdentity | None,
+        *,
+        tool_name: str,
+    ) -> ToolCallIdentity:
+        """Resolve call identity without letting a per-call override weaken a bound integration."""
+
+        bound = self._identity
+        if bound is None or not bound.bound:
+            return (
+                identity
+                or bound
+                or ToolCallIdentity.unbound(label=tool_name.replace(".", "-"))
+            )
+        if identity is None or not identity.bound:
+            return bound
+        return bound.reconcile(
+            run_id=identity.run_id or None,
+            task_id=identity.task_id or None,
+            attempt_id=identity.attempt_id or None,
+            organization_id=identity.organization_id,
+            worker_scope=identity.worker_scope,
+        )
+
     async def _invoke(
         self,
         tool_name: str,
@@ -561,7 +778,7 @@ class MCPIntegration:
         identity: ToolCallIdentity | None,
         input_trust: TrustClassification,
         prompt: RenderedPrompt | None = None,
-    ) -> tuple[ToolOutcome, ToolCallIdentity]:
+    ) -> tuple[ToolOutcome | None, ToolCallIdentity]:
         """Run one mediated call and return its outcome with the identity used.
 
         The identity is returned rather than stashed on ``self``. An earlier
@@ -576,13 +793,13 @@ class MCPIntegration:
         see that test's docstring.
         """
 
+        call_identity = self._resolve_identity(identity, tool_name=tool_name)
         if self._budget is not None:
-            self._budget.charge_tool_invocation()
-        call_identity = (
-            identity
-            or self._identity
-            or ToolCallIdentity.unbound(label=tool_name.replace(".", "-"))
-        )
+            tool_class = budget_module.TOOL_BUDGET_CLASSES.get(tool_name)
+            if tool_class is None:
+                self._budget.charge_tool_invocation()
+            elif not self._budget.try_charge_tool_class(tool_class):
+                return None, call_identity
         now = datetime.now(UTC)
         spec = self._boundary.specification(tool_name)
         grants = self._grants
@@ -646,6 +863,26 @@ class MCPIntegration:
                 "recorded": [],
                 "failed": [{"source_uri": "", "reason": type(error).__name__}],
             }
+
+    def _capped(
+        self,
+        identity: ToolCallIdentity,
+        *,
+        empty: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Project a call refused by a per-class budget cap before the boundary."""
+        payload = dict(empty)
+        payload.update(
+            {
+                "success": False,
+                "degraded": False,
+                "fallback": False,
+                "data_source": "budget_cap",
+                "tool_outcome": "skipped_cap",
+                "identity_bound": identity.bound,
+            }
+        )
+        return payload
 
     def _succeeded(
         self, outcome: ToolOutcome, identity: ToolCallIdentity

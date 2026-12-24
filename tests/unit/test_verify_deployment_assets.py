@@ -17,6 +17,7 @@ _SPEC.loader.exec_module(verify)
 
 ZERO = "sha256:" + "0" * 64
 GOOD = "sha256:" + "a" * 64
+OTHER_GOOD = "sha256:" + "b" * 64
 IMAGE = "gcr.io/p/api"
 
 
@@ -58,13 +59,11 @@ def test_placeholder_digest_is_refused_unless_allowed(
 def test_cd_replacing_only_api_digest_passes_without_allow_placeholder(
     rendered: list[dict[str, Any]],
 ) -> None:
-    docs = _break(
-        rendered,
-        "Deployment",
-        lambda d: d["spec"]["template"]["spec"]["containers"][0].update(
-            image=f"{IMAGE}@{GOOD}"
-        ),
-    )
+    docs = copy.deepcopy(rendered)
+    for kind in ("Deployment", "Job"):
+        _kind(docs, kind)["spec"]["template"]["spec"]["containers"][0]["image"] = (
+            f"{IMAGE}@{GOOD}"
+        )
     assert verify.validate(docs, allow_placeholder_digest=False) == []
 
 
@@ -257,3 +256,25 @@ def test_ingress_paths_not_reaching_metrics_are_accepted(
         _break(rendered, "Ingress", mutate), allow_placeholder_digest=True
     )
     assert not any("exposes /metrics" in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    ("job_image", "expected_error"),
+    [
+        ("gcr.io/p/api:latest", "not pinned by digest"),
+        (f"{IMAGE}@{ZERO}", "placeholder digest"),
+        (f"{IMAGE}@{OTHER_GOOD}", "does not match"),
+    ],
+)
+def test_migration_job_image_must_be_pinned_and_match_api_digest(
+    rendered: list[dict[str, Any]],
+    job_image: str,
+    expected_error: str,
+) -> None:
+    docs = copy.deepcopy(rendered)
+    _kind(docs, "Deployment")["spec"]["template"]["spec"]["containers"][0]["image"] = (
+        f"{IMAGE}@{GOOD}"
+    )
+    _kind(docs, "Job")["spec"]["template"]["spec"]["containers"][0]["image"] = job_image
+    problems = verify.validate(docs, allow_placeholder_digest=False)
+    assert any(expected_error in p for p in problems), problems

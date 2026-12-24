@@ -4,18 +4,133 @@ Citation & Verification Agent implementation.
 This agent specializes in formatting citations and verifying sources.
 """
 
+import asyncio
+import contextvars
+import dataclasses
 import hashlib
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Final
 
 import orjson
 from structlog import get_logger
 
-from src.agents.llm_worker_base import LLMWorkerAgentBase
+from src.agents.delegation_contract import (
+    DELEGATION_BRIEF_CONTEXT_KEY,
+    DelegationContract,
+)
+from src.agents.integrations.mcp_integration import MCPIntegration
+from src.agents.integrations.mcp_tool_specs import (
+    ascii_lower_doi as _ascii_lower,
+)
+from src.agents.integrations.mcp_tool_specs import (
+    doi_lookup_key as _doi_lookup_key,
+)
+from src.agents.integrations.mcp_tool_specs import (
+    match_doi_verification_digest,
+    title_fingerprints_match,
+)
+from src.agents.llm_worker_base import (
+    REVISION_FEEDBACK_CONTEXT_KEY,
+    LLMWorkerAgentBase,
+)
 from src.agents.models import AgentResult, AgentTask
+from src.agents.tools.mediation import ToolCallIdentity
+from src.core.acquisition.doi import is_valid_doi, titles_match
+from src.core.budget import BudgetExceededError
 from src.core.constants import LONG_TERM_CACHE_TTL
 
 logger = get_logger()
+
+MAX_DOI_LOOKUPS_PER_TASK: Final[int] = 5
+
+_CURRENT_CALL_IDENTITY: contextvars.ContextVar[ToolCallIdentity | None] = (
+    contextvars.ContextVar("citation_call_identity", default=None)
+)
+
+_DOI_STATUS_ISSUES: Final[dict[str, str]] = {
+    "doi_missing": "DOI is missing",
+    "doi_malformed": "DOI format is invalid",
+    "doi_not_found": "DOI not found in Crossref",
+    "doi_mismatch": "Crossref returned a different DOI",
+    "title_mismatch": "Crossref title does not match source title",
+    "doi_lookup_denied": "DOI lookup was denied",
+    "doi_lookup_failed": "DOI lookup failed",
+    "doi_lookup_capped": "DOI lookup skipped: per-task cap reached",
+    "doi_lookup_unavailable": "DOI could not be resolved",
+}
+
+
+@dataclasses.dataclass
+class _DoiLookupState:
+    cache: dict[str, dict[str, Any]] = dataclasses.field(default_factory=dict)
+    lookups_used: int = 0
+
+
+_UNRESOLVED_DOI_STATUSES: Final[dict[str, str]] = {
+    "not_found": "doi_not_found",
+    "denied": "doi_lookup_denied",
+    "skipped_cap": "doi_lookup_capped",
+    "doi_resolution_unavailable": "doi_lookup_unavailable",
+    "invalid_doi_format": "doi_malformed",
+}
+
+
+def _crossref_record_matches_doi(
+    record: dict[str, Any], canon: str
+) -> tuple[bool, bytes | None]:
+    if "crossref_doi_digest" in record:
+        matched_key = match_doi_verification_digest(
+            record.get("crossref_doi_digest"), canon
+        )
+        if matched_key is None or record.get("doi_matched") is False:
+            return False, None
+        return True, matched_key
+    doi_matched = record.get("doi_matched")
+    if isinstance(doi_matched, bool):
+        return doi_matched, None
+    crossref_canon = _doi_lookup_key(record.get("crossref_doi"))
+    return (crossref_canon is not None and crossref_canon == canon), None
+
+
+def _crossref_record_matches_title(
+    record: dict[str, Any],
+    source: dict[str, Any],
+    *,
+    matched_key: bytes | None = None,
+) -> bool:
+    source_title = source.get("title") if isinstance(source.get("title"), str) else ""
+    if "title_fingerprints" in record:
+        return title_fingerprints_match(
+            source_title,
+            record.get("title_fingerprints"),
+            hmac_key=matched_key,
+        )
+    crossref_title = record.get("title") if isinstance(record.get("title"), str) else ""
+    return titles_match(source_title, crossref_title)
+
+
+def _evaluate_crossref_lookup(
+    source: dict[str, Any], canon: str, lookup: dict[str, Any]
+) -> tuple[str, str | None]:
+    if not lookup.get("resolved"):
+        reason = lookup.get("reason")
+        status = (
+            _UNRESOLVED_DOI_STATUSES.get(reason, "doi_lookup_failed")
+            if isinstance(reason, str)
+            else "doi_lookup_failed"
+        )
+        return status, None
+
+    evidence_id = lookup.get("evidence_id")
+    record = lookup.get("record")
+    if not isinstance(record, dict):
+        return "doi_lookup_failed", evidence_id
+    doi_ok, matched_key = _crossref_record_matches_doi(record, canon)
+    if not doi_ok:
+        return "doi_mismatch", evidence_id
+    if not _crossref_record_matches_title(record, source, matched_key=matched_key):
+        return "title_mismatch", evidence_id
+    return "resolved", evidence_id
 
 
 class CitationAgent(LLMWorkerAgentBase):
@@ -48,25 +163,32 @@ class CitationAgent(LLMWorkerAgentBase):
                 )
 
             style = task.input_data.get("style", "APA")
+            call_identity = self._resolve_call_identity(task)
 
-            cache_key = self._generate_cache_key(task)
-            cached_result = await self.get_cached_result(cache_key)
-            if cached_result:
-                self.log_info(f"Using cached result for task {task.id}")
-                return cached_result
+            cache_key: str | None = None
+            if self._should_use_result_cache(task, identity=call_identity):
+                cache_key = self._generate_cache_key(task, identity=call_identity)
+                cached_result = await self.get_cached_result(cache_key)
+                if cached_result:
+                    self.log_info(f"Using cached result for task {task.id}")
+                    return cached_result
 
-            # Step 1: Format citations using MCP Citation Tool
-            citation_result = await self._format_citations_with_mcp(
-                sources, style, task
-            )
+            identity_token = _CURRENT_CALL_IDENTITY.set(call_identity)
+            try:
+                # Step 1: Format citations using MCP Citation Tool
+                citation_result = await self._format_citations_with_mcp(
+                    sources, style, task
+                )
 
-            # Step 2: Verify source credibility and DOIs
-            verification_result = await self._verify_sources_with_mcp(sources)
+                # Step 2: Verify source credibility and DOIs
+                verification_result = await self._verify_sources_with_mcp(sources)
 
-            # Step 3: Generate bibliography entries
-            bibliography_result = await self._generate_bibliography_with_mcp(
-                sources, style
-            )
+                # Step 3: Generate bibliography entries
+                bibliography_result = await self._generate_bibliography_with_mcp(
+                    sources, style
+                )
+            finally:
+                _CURRENT_CALL_IDENTITY.reset(identity_token)
 
             # Step 4: Export to multiple formats if requested
             export_formats = task.input_data.get("export_formats", ["text"])
@@ -110,11 +232,13 @@ class CitationAgent(LLMWorkerAgentBase):
                 ),
             )
 
-            # Cache the result
-            await self.cache_result(cache_key, result, ttl=LONG_TERM_CACHE_TTL)
+            if cache_key is not None:
+                await self.cache_result(cache_key, result, ttl=LONG_TERM_CACHE_TTL)
 
             return result
 
+        except (BudgetExceededError, asyncio.CancelledError):
+            raise
         except Exception as e:
             self.log_error(f"Citation formatting failed: {e!s}")
             return self.handle_error(task, e)
@@ -172,19 +296,66 @@ class CitationAgent(LLMWorkerAgentBase):
 
         return (formatted_fraction + verified_fraction) / 2
 
-    def _generate_cache_key(self, task: AgentTask) -> str:
-        """Generate a cache key for the task."""
-        sources = task.input_data.get("sources", [])
-        style = task.input_data.get("style", "APA")
+    def _resolve_call_identity(self, task: AgentTask) -> ToolCallIdentity:
+        """Resolve task identity once against any bound integration scope."""
+        bound = (
+            self.mcp_integration.identity
+            if isinstance(self.mcp_integration, MCPIntegration)
+            else None
+        )
+        return ToolCallIdentity.from_agent_task(task, bound=bound)
 
-        source_str = orjson.dumps(sources, option=orjson.OPT_SORT_KEYS).decode()
-        key_parts = [
-            self.get_agent_type(),
-            style,
-            hashlib.md5(source_str.encode()).hexdigest(),
-        ]
-        key_string = "|".join(key_parts)
-        return hashlib.md5(key_string.encode()).hexdigest()
+    def _should_use_result_cache(
+        self, task: AgentTask, *, identity: ToolCallIdentity | None = None
+    ) -> bool:
+        """Disable whole-result caching for mediated or durable evidence scopes."""
+        if not self.cache_client:
+            return False
+        if isinstance(self.mcp_integration, MCPIntegration):
+            return False
+        resolved = (
+            identity if identity is not None else self._resolve_call_identity(task)
+        )
+        return not resolved.durable
+
+    def _generate_cache_key(
+        self, task: AgentTask, *, identity: ToolCallIdentity | None = None
+    ) -> str:
+        """Generate a scope-isolated cache key for the task."""
+        resolved = (
+            identity if identity is not None else self._resolve_call_identity(task)
+        )
+        context = task.context or {}
+        raw_feedback = context.get(REVISION_FEEDBACK_CONTEXT_KEY)
+        revision_feedback = (
+            raw_feedback
+            if isinstance(raw_feedback, str) and raw_feedback.strip()
+            else None
+        )
+        raw_brief = context.get(DELEGATION_BRIEF_CONTEXT_KEY)
+        delegation_brief = (
+            raw_brief.render()
+            if isinstance(raw_brief, DelegationContract) and not raw_brief.validate()
+            else None
+        )
+        payload = {
+            "v": 4,
+            "agent_type": self.get_agent_type(),
+            "agent_task_id": task.id,
+            "style": task.input_data.get("style", "APA"),
+            "export_formats": task.input_data.get("export_formats", ["text"]),
+            "sources": task.input_data.get("sources", []),
+            "revision_feedback": revision_feedback,
+            "delegation_brief": delegation_brief,
+            "organization_id": resolved.organization_id,
+            "run_id": resolved.run_id,
+            "task_id": resolved.task_id,
+            "attempt_id": resolved.attempt_id,
+            "worker_scope": resolved.worker_scope,
+        }
+        return hashlib.sha256(
+            orjson.dumps(payload, option=orjson.OPT_SORT_KEYS, default=str)
+        ).hexdigest()
 
     def _build_prompt(self, sources: list[dict[str, Any]], style: str) -> str:  # type: ignore[override]
         """Build prompt for Gemini."""
@@ -282,8 +453,11 @@ class CitationAgent(LLMWorkerAgentBase):
             self.log_warning("MCP integration not available, using Gemini fallback")
             return await self._format_citations_with_gemini(sources, style, task)
 
+        identity = _CURRENT_CALL_IDENTITY.get()
+        if identity is None and task is not None:
+            identity = self._resolve_call_identity(task)
         result = await self.mcp_integration.format_citations(
-            sources=sources, style=style
+            sources=sources, style=style, identity=identity
         )
 
         if result.get("success"):
@@ -345,6 +519,8 @@ Return formatted citations as structured JSON."""
                 "citation_style": result.style,
             }
 
+        except (BudgetExceededError, asyncio.CancelledError):
+            raise
         except Exception as e:
             self.log_error(f"Citation formatting failed: {e}")
             return self._generate_mock_citations(sources, style)
@@ -365,10 +541,14 @@ Return formatted citations as structured JSON."""
         doi_results = {}
         quality_scores = {}
         verified_count = 0
+        lookup_state = _DoiLookupState()
+        identity = _CURRENT_CALL_IDENTITY.get()
 
         for i, source in enumerate(sources):
             source_id = f"source_{i}"
-            verification_result = await self._verify_single_source(source, source_id)
+            verification_result = await self._verify_single_source(
+                source, source_id, lookup_state=lookup_state, identity=identity
+            )
 
             verification_details.append(verification_result)
 
@@ -376,7 +556,11 @@ Return formatted citations as structured JSON."""
                 verified_count += 1
 
             if verification_result.get("doi_resolved"):
-                doi_results[source_id] = verification_result.get("doi_info", {})
+                doi_results[source_id] = {
+                    "doi_status": verification_result["doi_status"],
+                    "doi_resolved": True,
+                    "evidence_id": verification_result.get("evidence_id"),
+                }
 
             quality_scores[source_id] = verification_result.get("quality_score", 0.5)
 
@@ -389,7 +573,12 @@ Return formatted citations as structured JSON."""
         }
 
     async def _verify_single_source(
-        self, source: dict[str, Any], source_id: str
+        self,
+        source: dict[str, Any],
+        source_id: str,
+        *,
+        lookup_state: _DoiLookupState | None = None,
+        identity: ToolCallIdentity | None = None,
     ) -> dict[str, Any]:
         """
         Verify a single source using various criteria.
@@ -397,6 +586,7 @@ Return formatted citations as structured JSON."""
         Args:
             source: Source dictionary
             source_id: Unique identifier for the source
+            lookup_state: Optional per-task DOI lookup cache and counter
 
         Returns:
             Verification result for the source
@@ -407,6 +597,8 @@ Return formatted citations as structured JSON."""
             "quality_score": 0.5,
             "issues": [],
             "doi_resolved": False,
+            "doi_status": "doi_missing",
+            "evidence_id": None,
             "doi_info": {},
         }
         quality_score: float = 0.5
@@ -420,14 +612,18 @@ Return formatted citations as structured JSON."""
             issues.append(f"Missing fields: {', '.join(missing_fields)}")
             quality_score -= 0.2
 
-        if source.get("doi"):
-            doi_info = await self._resolve_doi(source["doi"])
-            if doi_info.get("resolved"):
-                verification_result["doi_resolved"] = True
-                verification_result["doi_info"] = doi_info
-                quality_score += 0.2
-            else:
-                issues.append("DOI could not be resolved")
+        doi_status, evidence_id = await self._verify_source_doi(
+            source, lookup_state=lookup_state, identity=identity
+        )
+        verification_result["doi_status"] = doi_status
+        verification_result["evidence_id"] = evidence_id
+        if doi_status == "resolved":
+            verification_result["doi_resolved"] = True
+            quality_score += 0.2
+        else:
+            issue = _DOI_STATUS_ISSUES.get(doi_status)
+            if issue:
+                issues.append(issue)
 
         year = source.get("year")
         if year:
@@ -451,9 +647,6 @@ Return formatted citations as structured JSON."""
         # Overall verification status
         verification_result["quality_score"] = quality_score
         verification_result["issues"] = issues
-        # Metadata completeness is not verification. A source is verified
-        # only once its DOI resolves against a registry (none is wired up,
-        # so today nothing is).
         verification_result["verified"] = verification_result["doi_resolved"]
         verification_result["status"] = (
             "verified" if verification_result["verified"] else "unverified"
@@ -461,36 +654,81 @@ Return formatted citations as structured JSON."""
 
         return verification_result
 
-    async def _resolve_doi(self, doi: str) -> dict[str, Any]:
-        """
-        Check DOI format. Does not resolve against a registry.
+    async def _lookup_doi_cached(
+        self,
+        raw_doi: str,
+        canon: str,
+        lookup_state: _DoiLookupState | None,
+        *,
+        identity: ToolCallIdentity | None = None,
+    ) -> dict[str, Any] | None:
+        if lookup_state is not None and canon in lookup_state.cache:
+            return lookup_state.cache[canon]
+        if (
+            lookup_state is not None
+            and lookup_state.lookups_used >= MAX_DOI_LOOKUPS_PER_TASK
+        ):
+            return None
+        if lookup_state is not None:
+            lookup_state.lookups_used += 1
+        lookup = await self._resolve_doi(raw_doi, identity=identity)
+        if lookup_state is not None:
+            lookup_state.cache[canon] = lookup
+        return lookup
 
-        No DOI resolution service is wired up yet — that is Wave 4's tool
-        boundary to build. This performs a format check only and reports
-        honestly that resolution was not attempted, rather than fabricating
-        a resolved/verified result.
+    async def _verify_source_doi(
+        self,
+        source: dict[str, Any],
+        *,
+        lookup_state: _DoiLookupState | None = None,
+        identity: ToolCallIdentity | None = None,
+    ) -> tuple[str, str | None]:
+        raw_doi = source.get("doi")
+        if raw_doi is None or raw_doi == "":
+            return "doi_missing", None
+        if not isinstance(raw_doi, str) or not is_valid_doi(raw_doi):
+            return "doi_malformed", None
+        if not self.mcp_integration:
+            return "doi_lookup_unavailable", None
 
-        Args:
-            doi: DOI string
+        canon = _ascii_lower(raw_doi)
 
-        Returns:
-            DOI format-check result. ``resolved`` is always ``False``.
-        """
-        if not doi or not doi.startswith("10."):
+        lookup = await self._lookup_doi_cached(
+            raw_doi, canon, lookup_state, identity=identity
+        )
+        if lookup is None:
+            return "doi_lookup_capped", None
+        return _evaluate_crossref_lookup(source, canon, lookup)
+
+    async def _resolve_doi(
+        self, doi: str, *, identity: ToolCallIdentity | None = None
+    ) -> dict[str, Any]:
+        """Resolve a DOI through ``mcp_integration`` when configured, else format-check only."""
+        if not doi or not is_valid_doi(doi):
             return {
                 "resolved": False,
                 "checked": "format_only",
                 "reason": "invalid_doi_format",
             }
-
-        return {
-            "resolved": False,
-            "checked": "format_only",
-            "reason": "doi_resolution_unavailable",
-        }
+        if not self.mcp_integration:
+            return {
+                "resolved": False,
+                "checked": "format_only",
+                "reason": "doi_resolution_unavailable",
+            }
+        effective_identity = (
+            identity if identity is not None else _CURRENT_CALL_IDENTITY.get()
+        )
+        result = await self.mcp_integration.resolve_doi(
+            doi, identity=effective_identity
+        )
+        return dict(result)
 
     async def _generate_bibliography_with_mcp(
-        self, sources: list[dict[str, Any]], style: str
+        self,
+        sources: list[dict[str, Any]],
+        style: str,
+        task: AgentTask | None = None,
     ) -> dict[str, Any]:
         """
         Generate bibliography using MCP Citation Tool.
@@ -516,13 +754,19 @@ Return formatted citations as structured JSON."""
                 "fallback": True,
             }
 
+        identity = _CURRENT_CALL_IDENTITY.get()
+        if identity is None and task is not None:
+            identity = self._resolve_call_identity(task)
         result = await self.mcp_integration.format_citations(
-            sources=sources, style=style
+            sources=sources, style=style, identity=identity
         )
 
         if result.get("success"):
             citations = result.get("formatted_citations", [])
-            bibliography = [c.get("citation", str(c)) for c in citations]
+            bibliography = [
+                c if isinstance(c, str) else c.get("citation", str(c))
+                for c in citations
+            ]
 
             return {
                 "success": True,

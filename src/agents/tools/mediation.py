@@ -159,6 +159,13 @@ def _organization_key(organization_id: str | None) -> str | None:
     return None if organization_id is None else str(organization_id)
 
 
+def _context_str(context: Mapping[str, Any], key: str) -> str | None:
+    raw = context.get(key)
+    if raw is None or raw == "":
+        return None
+    return str(raw)
+
+
 @final
 @dataclass(frozen=True, slots=True)
 class ToolCallIdentity:
@@ -206,20 +213,86 @@ class ToolCallIdentity:
             bound=False,
         )
 
+    def reconcile(
+        self,
+        *,
+        run_id: str | None = None,
+        task_id: str | None = None,
+        attempt_id: str | None = None,
+        organization_id: str | None = None,
+        worker_scope: str | None = None,
+    ) -> ToolCallIdentity:
+        """Preserve bound fields when omitted and reject conflicting explicit values."""
+
+        explicit = {
+            "run_id": run_id,
+            "task_id": task_id,
+            "attempt_id": attempt_id,
+            "organization_id": organization_id,
+            "worker_scope": worker_scope,
+        }
+        conflicts = [
+            f"{name}={value!r} != {getattr(self, name)!r}"
+            for name, value in explicit.items()
+            if value is not None
+            and getattr(self, name) is not None
+            and getattr(self, name) != ""
+            and value != getattr(self, name)
+        ]
+        if self.bound and worker_scope and not self.worker_scope:
+            conflicts.append(f"worker_scope={worker_scope!r} != {self.worker_scope!r}")
+        if conflicts:
+            raise ValueError(
+                f"Identity conflicts with bound scope: {', '.join(conflicts)}"
+            )
+        return ToolCallIdentity(
+            run_id=self.run_id or (run_id or ""),
+            task_id=self.task_id or (task_id or ""),
+            attempt_id=self.attempt_id or (attempt_id or ""),
+            organization_id=organization_id or self.organization_id,
+            bound=self.bound,
+            worker_scope=(
+                self.worker_scope if self.bound else (worker_scope or self.worker_scope)
+            ),
+        )
+
     @classmethod
     def from_agent_task(
-        cls, task: Any, *, organization_id: str | None = None
+        cls,
+        task: Any,
+        *,
+        organization_id: str | None = None,
+        bound: ToolCallIdentity | None = None,
     ) -> ToolCallIdentity:
         """Derive an identity from an ``AgentTask``.
 
-        ``AgentTask`` carries an ``id`` and a free-form ``context``. A run id
-        set on the context wins; otherwise the task id stands for all three,
-        which is honest — this agent path has no attempt concept, and inventing
-        distinct-looking ids for one execution would misrepresent it as three
-        correlated records.
+        ``AgentTask`` carries an ``id`` and a free-form ``context``. When
+        ``bound`` is supplied, fields omitted from ``task.context`` keep the
+        bound scope and explicit conflicting values raise ``ValueError``.
+        Otherwise a run id set on the context wins, or the task id stands for
+        all three.
         """
 
         context = getattr(task, "context", None) or {}
+        if bound is not None and bound.bound:
+            ctx_org = _context_str(context, ORGANIZATION_ID_CONTEXT_KEY)
+            if (
+                organization_id is not None
+                and ctx_org is not None
+                and organization_id != ctx_org
+            ):
+                raise ValueError(
+                    f"Identity conflicts with bound scope: organization_id={ctx_org!r} != {organization_id!r}"
+                )
+            return bound.reconcile(
+                run_id=_context_str(context, RUN_ID_CONTEXT_KEY),
+                task_id=_context_str(context, TASK_ID_CONTEXT_KEY),
+                attempt_id=_context_str(context, ATTEMPT_ID_CONTEXT_KEY),
+                organization_id=(
+                    organization_id if organization_id is not None else ctx_org
+                ),
+                worker_scope=_context_str(context, WORKER_SCOPE_CONTEXT_KEY),
+            )
         task_id = str(context.get(TASK_ID_CONTEXT_KEY) or getattr(task, "id", "") or "")
         if not task_id:
             return cls.unbound(label="agent-task")
@@ -229,17 +302,9 @@ class ToolCallIdentity:
             run_id=run_id,
             task_id=task_id,
             attempt_id=attempt_id,
-            worker_scope=(
-                str(context[WORKER_SCOPE_CONTEXT_KEY])
-                if context.get(WORKER_SCOPE_CONTEXT_KEY)
-                else None
-            ),
+            worker_scope=_context_str(context, WORKER_SCOPE_CONTEXT_KEY),
             organization_id=organization_id
-            or (
-                str(context[ORGANIZATION_ID_CONTEXT_KEY])
-                if context.get(ORGANIZATION_ID_CONTEXT_KEY)
-                else None
-            ),
+            or _context_str(context, ORGANIZATION_ID_CONTEXT_KEY),
         )
 
 
@@ -438,6 +503,27 @@ class InMemoryToolAuditStore:
                 and recorded.attempt_id == attempt_id
                 and recorded.idempotency_key == idempotency_key
                 and recorded.status in _PENDING_STATUSES
+                and self._organization_by_invocation.get(recorded.tool_invocation_id)
+                == _organization_key(organization_id)
+            ):
+                return recorded
+        return None
+
+    async def find_non_denied_invocation(
+        self,
+        *,
+        run_id: str,
+        attempt_id: str,
+        organization_id: str | None,
+        idempotency_key: str,
+    ) -> ToolInvocation | None:
+        """Atomically return a pending or replayable terminal invocation."""
+        for recorded in reversed(self.invocations):
+            if (
+                recorded.run_id == run_id
+                and recorded.attempt_id == attempt_id
+                and recorded.idempotency_key == idempotency_key
+                and recorded.status in _REPLAYABLE_TERMINAL_STATUSES | _PENDING_STATUSES
                 and self._organization_by_invocation.get(recorded.tool_invocation_id)
                 == _organization_key(organization_id)
             ):

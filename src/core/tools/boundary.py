@@ -57,6 +57,11 @@ inferred.
 """
 
 import asyncio
+import hashlib
+import hmac
+import json
+import os
+import secrets
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -82,13 +87,19 @@ from src.core.contracts.provenance import (
     ToolInvocation,
     ToolInvocationStatus,
 )
-from src.core.contracts.redaction import SecretRef, boundary_digest, redact
+from src.core.contracts.redaction import (
+    REDACTION_MARKER,
+    SecretRef,
+    boundary_digest,
+    redact,
+)
 from src.core.contracts.trust import TrustClassification, propagate_trust
 from src.core.otel import traced_tool_invocation
 
 from .audit import (
     EVENT_COMPLETED,
     EVENT_REQUESTED,
+    AtomicInvocationLookupStore,
     LeaseAwareToolAuditStore,
     PendingToolAuditStore,
     ToolAdmissionStore,
@@ -101,6 +112,7 @@ from .errors import (
     CapabilityDecisionUnusableError,
     IdempotencyConflictError,
     PromptBindingRefusedError,
+    ToolBoundaryError,
     ToolInvocationConflictError,
     ToolNotRegisteredError,
     ToolSpecError,
@@ -130,6 +142,12 @@ _REPLAYABLE_RECORD_STATUSES: Final[frozenset[ToolInvocationStatus]] = frozenset(
         ToolInvocationStatus.FAILED,
         ToolInvocationStatus.CANCELLED,
         ToolInvocationStatus.TIMED_OUT,
+    }
+)
+_PENDING_RECORD_STATUSES: Final[frozenset[ToolInvocationStatus]] = frozenset(
+    {
+        ToolInvocationStatus.REQUESTED,
+        ToolInvocationStatus.RUNNING,
     }
 )
 """Terminal records that answer for a later identical request.
@@ -214,6 +232,8 @@ class _AcceptedInput:
     validated_input: BaseModel
     redacted_input: Mapping[str, JsonValue]
     input_sha256: str
+    raw_input_digest: str | None = None
+    prior_raw_input_digests: tuple[tuple[bytes, str], ...] = ()
 
 
 @final
@@ -232,9 +252,24 @@ class _RejectedInput:
     redacted_input: Mapping[str, JsonValue]
     input_sha256: str
     reason: str
+    raw_input_digest: str | None = None
+    prior_raw_input_digests: tuple[tuple[bytes, str], ...] = ()
 
 
 _PreparedInput = _AcceptedInput | _RejectedInput
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class _ReplayIdentity:
+    """Scope tags and derived idempotency keys for active and retained HMAC keys."""
+
+    replay_scope_tag: str
+    derived_idempotency_key: str
+    legacy_derived_idempotency_key: str
+    prior_replay_scope_tags: tuple[str, ...]
+    prior_derived_idempotency_keys: tuple[str, ...]
+    literal_replay_scope_tags: tuple[str, ...]
 
 
 @final
@@ -248,9 +283,15 @@ class _Call:
     task_id: str
     attempt_id: str
     organization_id: str | None
+    worker_scope: str | None
     capability_scope: str
     idempotency_key: str
     redacted_input: Mapping[str, JsonValue]
+    input_sha256: str
+    raw_input_digest: str | None
+    replay_scope_tag: str
+    derived_idempotency_key: str
+    legacy_derived_idempotency_key: str
     input_trust: TrustClassification
     producer_kind: ProducerKind
     prompt: RenderedPrompt | None
@@ -259,6 +300,9 @@ class _Call:
     lease_owner_id: str
     lease_duration: timedelta
     lease_expires_at: datetime
+    prior_replay_scope_tags: tuple[str, ...] = ()
+    prior_derived_idempotency_keys: tuple[str, ...] = ()
+    literal_replay_scope_tags: tuple[str, ...] = ()
 
 
 @final
@@ -398,6 +442,13 @@ class ToolBoundary:
         spec = self.specification(tool_name)
         verified_prompt = self._verify_prompt(prompt, pinned_versions)
         secret_values = self._secret_provider.secret_values()
+        active_hmac_key, previous_hmac_keys = resolve_replay_hmac_keys(
+            require_durable=isinstance(self._audit_store, LeaseAwareToolAuditStore)
+        )
+        reservation_hmac_key, alternate_hmac_keys = canonical_replay_hmac_key(
+            active_hmac_key, previous_hmac_keys
+        )
+        explicit_key = idempotency_key or None
 
         # Preparing the input comes first and *only* first: it computes values,
         # and on no path does it write, publish, or return. A capability request
@@ -407,21 +458,38 @@ class ToolBoundary:
         # Acting on it here is precisely the defect: two `return` statements
         # stood between this point and `self._decide`.
         prepared = self._prepare_input(
-            spec=spec, arguments=arguments, secret_values=secret_values
-        )
-        effective_key = idempotency_key or self._derive_idempotency_key(
             spec=spec,
-            run_id=run_id,
-            task_id=task_id,
-            attempt_id=attempt_id,
-            worker_scope=worker_scope,
-            capability_scope=capability_scope,
-            input_sha256=prepared.input_sha256,
-            prompt_rendered_sha256=(
-                None
-                if verified_prompt is None
-                else verified_prompt.binding.rendered_sha256
-            ),
+            arguments=arguments,
+            secret_values=secret_values,
+            hmac_key=reservation_hmac_key,
+            previous_hmac_keys=alternate_hmac_keys,
+        )
+        prompt_rendered_sha256 = (
+            None if verified_prompt is None else verified_prompt.binding.rendered_sha256
+        )
+        scope_fields: dict[str, JsonValue] = {
+            "attempt_id": attempt_id,
+            "capability_scope": capability_scope,
+            "organization_id": organization_id,
+            "run_id": run_id,
+            "task_id": task_id,
+            "tool_name": spec.name,
+            "tool_version": spec.version,
+            "worker_scope": worker_scope,
+        }
+        if prompt_rendered_sha256 is not None:
+            scope_fields["prompt_rendered_sha256"] = prompt_rendered_sha256
+        replay_identity = self._build_replay_identity(
+            spec=spec,
+            scope_fields=scope_fields,
+            prepared=prepared,
+            hmac_key=reservation_hmac_key,
+            previous_hmac_keys=alternate_hmac_keys,
+        )
+        effective_key = (
+            explicit_key
+            if explicit_key is not None
+            else replay_identity.derived_idempotency_key
         )
 
         tool_invocation_id = self._id_factory()
@@ -433,9 +501,18 @@ class ToolBoundary:
             task_id=task_id,
             attempt_id=attempt_id,
             organization_id=organization_id,
+            worker_scope=worker_scope,
             capability_scope=capability_scope,
             idempotency_key=effective_key,
             redacted_input=prepared.redacted_input,
+            input_sha256=prepared.input_sha256,
+            raw_input_digest=prepared.raw_input_digest,
+            replay_scope_tag=replay_identity.replay_scope_tag,
+            derived_idempotency_key=replay_identity.derived_idempotency_key,
+            legacy_derived_idempotency_key=replay_identity.legacy_derived_idempotency_key,
+            prior_replay_scope_tags=replay_identity.prior_replay_scope_tags,
+            prior_derived_idempotency_keys=replay_identity.prior_derived_idempotency_keys,
+            literal_replay_scope_tags=replay_identity.literal_replay_scope_tags,
             input_trust=input_trust,
             producer_kind=(
                 ProducerKind.SYSTEM
@@ -507,7 +584,35 @@ class ToolBoundary:
         # It is a provenance one: the recorded scope is sourced from an object
         # that actually authorized the call.
         grant = self._resolve_grant(decision, grants)
-        call = replace(call, capability_scope=grant.capability_scope)
+        if grant.capability_scope != call.capability_scope:
+            grant_identity = self._build_replay_identity(
+                spec=spec,
+                scope_fields={
+                    **scope_fields,
+                    "capability_scope": grant.capability_scope,
+                },
+                prepared=prepared,
+                hmac_key=reservation_hmac_key,
+                previous_hmac_keys=alternate_hmac_keys,
+            )
+            effective_key = (
+                explicit_key
+                if explicit_key is not None
+                else grant_identity.derived_idempotency_key
+            )
+            call = replace(
+                call,
+                capability_scope=grant.capability_scope,
+                idempotency_key=effective_key,
+                replay_scope_tag=grant_identity.replay_scope_tag,
+                derived_idempotency_key=grant_identity.derived_idempotency_key,
+                legacy_derived_idempotency_key=grant_identity.legacy_derived_idempotency_key,
+                prior_replay_scope_tags=grant_identity.prior_replay_scope_tags,
+                prior_derived_idempotency_keys=grant_identity.prior_derived_idempotency_keys,
+                literal_replay_scope_tags=grant_identity.literal_replay_scope_tags,
+            )
+        else:
+            call = replace(call, capability_scope=grant.capability_scope)
 
         # The dedup lookup happens **here**, downstream of the authorization
         # decision, and the ordering is the security property.
@@ -526,71 +631,31 @@ class ToolBoundary:
         # as a property of `invoke` as a whole and pinned by
         # `test_authorization_precedes_every_effect.py` rather than asserted in
         # a comment next to one of the returns it is about.
-        if isinstance(self._audit_store, LeaseAwareToolAuditStore):
-            # The lease-aware seam is the single lookup for both terminal
-            # replay and pending recovery. In particular, a stale request is
-            # terminalized by the store before this call sees it; executing
-            # after a lease expires would duplicate a side effect whose result
-            # is no longer knowable.
-            recovered = await self._audit_store.reconcile_pending_invocation(
-                run_id=run_id,
-                attempt_id=attempt_id,
-                organization_id=organization_id,
-                idempotency_key=effective_key,
-                now=now,
-            )
-            if recovered is not None:
-                self._require_same_request(
-                    recovered,
-                    spec=spec,
-                    capability_scope=call.capability_scope,
-                    input_sha256=prepared.input_sha256,
-                )
-                if recovered.status in _REPLAYABLE_RECORD_STATUSES:
-                    return self._replay(recovered, decision=decision)
-                if recovered.status in {
-                    ToolInvocationStatus.REQUESTED,
-                    ToolInvocationStatus.RUNNING,
-                }:
-                    return self._in_progress(recovered, decision=decision)
+        existing_outcome = await self._lookup_existing_invocation(
+            call=call,
+            idempotency_key=effective_key,
+            now=now,
+            decision=decision,
+        )
+        if existing_outcome is not None:
+            return existing_outcome
 
-        else:
-            replayed = await self._audit_store.find_invocation(
-                run_id=run_id,
-                attempt_id=attempt_id,
-                organization_id=organization_id,
-                idempotency_key=effective_key,
-            )
-            if replayed is not None and replayed.status in _REPLAYABLE_RECORD_STATUSES:
-                self._require_same_request(
-                    replayed,
-                    spec=spec,
-                    capability_scope=call.capability_scope,
-                    input_sha256=prepared.input_sha256,
+        if explicit_key is None and call.prior_derived_idempotency_keys:
+            for prior_key in call.prior_derived_idempotency_keys:
+                prior_outcome = await self._lookup_existing_invocation(
+                    call=call,
+                    idempotency_key=prior_key,
+                    now=now,
+                    decision=decision,
                 )
-                return self._replay(replayed, decision=decision)
+                if prior_outcome is not None:
+                    return prior_outcome
 
-            # A terminal replay answers a completed request. A committed
-            # nonterminal row answers a different question: whether this retry
-            # is allowed to start a second unit of work. It is not. Only stores
-            # that implement the optional recovery seam can answer it; older
-            # adapters remain valid and retain their prior behavior until
-            # upgraded.
-            if isinstance(self._audit_store, PendingToolAuditStore):
-                pending = await self._audit_store.find_pending_invocation(
-                    run_id=run_id,
-                    attempt_id=attempt_id,
-                    organization_id=organization_id,
-                    idempotency_key=effective_key,
-                )
-                if pending is not None:
-                    self._require_same_request(
-                        pending,
-                        spec=spec,
-                        capability_scope=call.capability_scope,
-                        input_sha256=prepared.input_sha256,
-                    )
-                    return self._in_progress(pending, decision=decision)
+        if (
+            explicit_key is None
+            and call.legacy_derived_idempotency_key != effective_key
+        ):
+            await self._check_legacy_derived_key_conflict(call)
 
         if isinstance(prepared, _RejectedInput):
             # The input rejection lands here, after authorization and after
@@ -629,7 +694,7 @@ class ToolBoundary:
             status=ToolInvocationStatus.REQUESTED,
             capability_scope=call.capability_scope,
             idempotency_key=effective_key,
-            input=prepared.redacted_input,
+            input=call.redacted_input,
             input_trust=input_trust,
             producer_kind=call.producer_kind,
             prompt_binding=(
@@ -638,6 +703,7 @@ class ToolBoundary:
             requested_at=now,
             lease_owner_id=call.lease_owner_id,
             lease_expires_at=call.lease_expires_at,
+            replay_scope_tag=call.replay_scope_tag,
         )
         if isinstance(self._audit_store, ToolAdmissionStore):
             existing = await self._audit_store.reserve_invocation(
@@ -645,12 +711,7 @@ class ToolBoundary:
                 organization_id=organization_id,
             )
             if existing is not None:
-                self._require_same_request(
-                    existing,
-                    spec=spec,
-                    capability_scope=call.capability_scope,
-                    input_sha256=prepared.input_sha256,
-                )
+                self._require_same_request(existing, call=call)
                 if existing.status in _REPLAYABLE_RECORD_STATUSES:
                     return self._replay(existing, decision=decision)
                 if existing.status in {
@@ -723,12 +784,7 @@ class ToolBoundary:
                     detail=str(publication_error),
                 )
             except ToolInvocationConflictError as conflict:
-                self._require_same_request(
-                    conflict.invocation,
-                    spec=spec,
-                    capability_scope=call.capability_scope,
-                    input_sha256=prepared.input_sha256,
-                )
+                self._require_same_request(conflict.invocation, call=call)
                 if conflict.invocation.status in _REPLAYABLE_RECORD_STATUSES:
                     return self._replay(conflict.invocation, decision=decision)
                 if conflict.invocation.status in {
@@ -1088,6 +1144,8 @@ class ToolBoundary:
         spec: ToolSpec,
         arguments: Mapping[str, Any],
         secret_values: frozenset[str],
+        hmac_key: bytes,
+        previous_hmac_keys: tuple[bytes, ...] = (),
     ) -> _PreparedInput:
         """Parse, serialize, redact and hash the caller's payload.
 
@@ -1114,30 +1172,54 @@ class ToolBoundary:
             validated = spec.input_model.model_validate(dict(arguments))
         except ValidationError as schema_error:
             return self._reject(
-                arguments=arguments, error=schema_error, secret_values=secret_values
+                arguments=arguments,
+                error=schema_error,
+                secret_values=secret_values,
+                hmac_key=hmac_key,
+                previous_hmac_keys=previous_hmac_keys,
             )
 
         try:
-            redacted = _redact_object(_json_ready(validated), secret_values)
+            raw_payload = _json_ready(validated)
+            redacted = _redact_object(raw_payload, secret_values)
             _ensure_representable(redacted)
             digest = boundary_digest(redacted)
-        except (ValidationError, RecursionError) as representation_error:
+            raw_input_digest, prior_raw_digests = _raw_input_digests_if_redacted(
+                raw_payload,
+                redacted,
+                hmac_key=hmac_key,
+                previous_hmac_keys=previous_hmac_keys,
+            )
+        except (
+            ValidationError,
+            RecursionError,
+            TypeError,
+            ValueError,
+        ) as representation_error:
             return self._reject(
                 arguments=arguments,
                 error=representation_error,
                 secret_values=secret_values,
+                hmac_key=hmac_key,
+                previous_hmac_keys=previous_hmac_keys,
             )
 
         return _AcceptedInput(
-            validated_input=validated, redacted_input=redacted, input_sha256=digest
+            validated_input=validated,
+            redacted_input=redacted,
+            input_sha256=digest,
+            raw_input_digest=raw_input_digest,
+            prior_raw_input_digests=prior_raw_digests,
         )
 
     def _reject(
         self,
         *,
         arguments: Mapping[str, Any],
-        error: ValidationError | RecursionError,
+        error: ValidationError | RecursionError | TypeError | ValueError,
         secret_values: frozenset[str],
+        hmac_key: bytes,
+        previous_hmac_keys: tuple[bytes, ...] = (),
     ) -> _RejectedInput:
         """Describe an unusable payload well enough to authorize and record it.
 
@@ -1156,17 +1238,28 @@ class ToolBoundary:
         """
 
         try:
-            redacted = _redact_object(dict(arguments), secret_values)
+            raw_payload = _json_ready(dict(arguments))
+            redacted = _redact_object(raw_payload, secret_values)
             _ensure_representable(redacted)
             digest = boundary_digest(redacted)
-        except (ValidationError, RecursionError):
+            raw_input_digest, prior_raw_digests = _raw_input_digests_if_redacted(
+                raw_payload,
+                redacted,
+                hmac_key=hmac_key,
+                previous_hmac_keys=previous_hmac_keys,
+            )
+        except (ValidationError, RecursionError, TypeError, ValueError):
             redacted = _unprocessable_input()
             digest = boundary_digest(redacted)
+            raw_input_digest = None
+            prior_raw_digests = ()
 
         return _RejectedInput(
             redacted_input=redacted,
             input_sha256=digest,
             reason=_redact_text(str(error), secret_values) or "",
+            raw_input_digest=raw_input_digest,
+            prior_raw_input_digests=prior_raw_digests,
         )
 
     # ------------------------------------------------------------------
@@ -1209,6 +1302,7 @@ class ToolBoundary:
             status_reason=_redact_text(detail, call.secret_values) or None,
             requested_at=call.requested_at,
             completed_at=completed_at,
+            replay_scope_tag=call.replay_scope_tag,
         )
         terminal_record = asyncio.create_task(
             self._record(
@@ -1241,12 +1335,7 @@ class ToolBoundary:
             # never return the late worker's output or overwrite the recovery
             # event. Replaying the fenced row also keeps the result fail-closed
             # when the recovery outcome is ``unknown_after_lease_expired``.
-            self._require_same_request(
-                conflict.invocation,
-                spec=call.spec,
-                capability_scope=call.capability_scope,
-                input_sha256=boundary_digest(call.redacted_input),
-            )
+            self._require_same_request(conflict.invocation, call=call)
             if (
                 decision is not None
                 and conflict.invocation.status in _REPLAYABLE_RECORD_STATUSES
@@ -1383,6 +1472,153 @@ class ToolBoundary:
             "a permission that cannot be recorded"
         )
 
+    def _build_replay_identity(
+        self,
+        *,
+        spec: ToolSpec,
+        scope_fields: Mapping[str, JsonValue],
+        prepared: _PreparedInput,
+        hmac_key: bytes,
+        previous_hmac_keys: tuple[bytes, ...],
+    ) -> _ReplayIdentity:
+        """Compute active and retained-key scope tags and derived idempotency keys."""
+        run_id = cast(str, scope_fields["run_id"])
+        task_id = cast(str, scope_fields["task_id"])
+        attempt_id = cast(str, scope_fields["attempt_id"])
+        organization_id = cast(str | None, scope_fields["organization_id"])
+        worker_scope = cast(str | None, scope_fields["worker_scope"])
+        capability_scope = cast(str, scope_fields["capability_scope"])
+        prompt_rendered_sha256 = cast(
+            str | None, scope_fields.get("prompt_rendered_sha256")
+        )
+        replay_scope_tag = _build_replay_scope_tag(
+            scope_fields,
+            input_sha256=prepared.input_sha256,
+            raw_input_digest=prepared.raw_input_digest,
+            hmac_key=hmac_key,
+        )
+        derived_key = self._derive_idempotency_key(
+            spec=spec,
+            run_id=run_id,
+            task_id=task_id,
+            attempt_id=attempt_id,
+            organization_id=organization_id,
+            worker_scope=worker_scope,
+            capability_scope=capability_scope,
+            input_sha256=prepared.input_sha256,
+            raw_input_digest=prepared.raw_input_digest,
+            hmac_key=hmac_key,
+            prompt_rendered_sha256=prompt_rendered_sha256,
+        )
+        legacy_derived_key = self._derive_idempotency_key(
+            spec=spec,
+            run_id=run_id,
+            task_id=task_id,
+            attempt_id=attempt_id,
+            organization_id=organization_id,
+            worker_scope=worker_scope,
+            capability_scope=capability_scope,
+            input_sha256=prepared.input_sha256,
+            raw_input_digest=None,
+            hmac_key=hmac_key,
+            prompt_rendered_sha256=prompt_rendered_sha256,
+        )
+        prior_raw_map = dict(prepared.prior_raw_input_digests)
+        prior_scope_tags = tuple(
+            _build_replay_scope_tag(
+                scope_fields,
+                input_sha256=prepared.input_sha256,
+                raw_input_digest=prior_raw_map.get(prev_key),
+                hmac_key=prev_key,
+            )
+            for prev_key in previous_hmac_keys
+        )
+        literal_scope_tags = tuple(
+            _build_replay_scope_tag(
+                scope_fields,
+                input_sha256=prepared.input_sha256,
+                raw_input_digest=None,
+                hmac_key=candidate_key,
+            )
+            for candidate_key in (hmac_key, *previous_hmac_keys)
+        )
+        prior_derived_keys: list[str] = []
+        if prepared.raw_input_digest is not None:
+            for prev_key, prev_raw_digest in prepared.prior_raw_input_digests:
+                prior_derived = self._derive_idempotency_key(
+                    spec=spec,
+                    run_id=run_id,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    organization_id=organization_id,
+                    worker_scope=worker_scope,
+                    capability_scope=capability_scope,
+                    input_sha256=prepared.input_sha256,
+                    raw_input_digest=prev_raw_digest,
+                    hmac_key=prev_key,
+                    prompt_rendered_sha256=prompt_rendered_sha256,
+                )
+                if (
+                    prior_derived not in {derived_key, legacy_derived_key}
+                    and prior_derived not in prior_derived_keys
+                ):
+                    prior_derived_keys.append(prior_derived)
+        return _ReplayIdentity(
+            replay_scope_tag=replay_scope_tag,
+            derived_idempotency_key=derived_key,
+            legacy_derived_idempotency_key=legacy_derived_key,
+            prior_replay_scope_tags=prior_scope_tags,
+            prior_derived_idempotency_keys=tuple(prior_derived_keys),
+            literal_replay_scope_tags=literal_scope_tags,
+        )
+
+    async def _lookup_existing_invocation(
+        self,
+        *,
+        call: _Call,
+        idempotency_key: str,
+        now: datetime,
+        decision: CapabilityDecision,
+    ) -> ToolOutcome | None:
+        """Look up a terminal or pending invocation for ``idempotency_key``."""
+        if isinstance(self._audit_store, LeaseAwareToolAuditStore):
+            recovered = await self._audit_store.reconcile_pending_invocation(
+                run_id=call.run_id,
+                attempt_id=call.attempt_id,
+                organization_id=call.organization_id,
+                idempotency_key=idempotency_key,
+                now=now,
+            )
+            if recovered is not None:
+                self._require_same_request(recovered, call=call)
+                if recovered.status in _REPLAYABLE_RECORD_STATUSES:
+                    return self._replay(recovered, decision=decision)
+                if recovered.status in _PENDING_RECORD_STATUSES:
+                    return self._in_progress(recovered, decision=decision)
+            return None
+
+        replayed = await self._audit_store.find_invocation(
+            run_id=call.run_id,
+            attempt_id=call.attempt_id,
+            organization_id=call.organization_id,
+            idempotency_key=idempotency_key,
+        )
+        if replayed is not None and replayed.status in _REPLAYABLE_RECORD_STATUSES:
+            self._require_same_request(replayed, call=call)
+            return self._replay(replayed, decision=decision)
+
+        if isinstance(self._audit_store, PendingToolAuditStore):
+            pending = await self._audit_store.find_pending_invocation(
+                run_id=call.run_id,
+                attempt_id=call.attempt_id,
+                organization_id=call.organization_id,
+                idempotency_key=idempotency_key,
+            )
+            if pending is not None:
+                self._require_same_request(pending, call=call)
+                return self._in_progress(pending, decision=decision)
+        return None
+
     def _derive_idempotency_key(
         self,
         *,
@@ -1390,9 +1626,12 @@ class ToolBoundary:
         run_id: str,
         task_id: str,
         attempt_id: str,
+        organization_id: str | None = None,
         worker_scope: str | None,
         capability_scope: str,
         input_sha256: str,
+        raw_input_digest: str | None = None,
+        hmac_key: bytes | None = None,
         prompt_rendered_sha256: str | None = None,
     ) -> str:
         """Derive a key from everything that determines what a call does.
@@ -1411,18 +1650,39 @@ class ToolBoundary:
         ``prompt_rendered_sha256`` scopes replay to one model turn when a
         prompt binding is carried: a retry of the same turn replays, while a
         repeat after a different turn executes and records its new binding.
+
+        When redaction alters the input, an opaque scope-bound HMAC tag of the
+        raw input prevents distinct inputs that redact identically from
+        replaying each other without leaking secret material.
         """
 
-        scope = {} if worker_scope is None else {"worker_scope": worker_scope}
-        prompt_scope = (
-            {}
-            if prompt_rendered_sha256 is None
-            else {"prompt_rendered_sha256": prompt_rendered_sha256}
+        scope: dict[str, JsonValue] = {}
+        if worker_scope is not None:
+            scope["worker_scope"] = worker_scope
+        if prompt_rendered_sha256 is not None:
+            scope["prompt_rendered_sha256"] = prompt_rendered_sha256
+        tag_scope: dict[str, JsonValue] = {
+            "attempt_id": attempt_id,
+            "capability_scope": capability_scope,
+            "organization_id": organization_id,
+            "run_id": run_id,
+            "task_id": task_id,
+            "tool_name": spec.name,
+            "tool_version": spec.version,
+            "worker_scope": worker_scope,
+        }
+        if prompt_rendered_sha256 is not None:
+            tag_scope["prompt_rendered_sha256"] = prompt_rendered_sha256
+        raw_input_tag = _build_raw_input_tag(
+            tag_scope,
+            raw_input_digest,
+            hmac_key=hmac_key,
         )
+        if raw_input_tag is not None:
+            scope["raw_input_tag"] = raw_input_tag
         return boundary_digest(
             {
                 **scope,
-                **prompt_scope,
                 "tool_name": spec.name,
                 "tool_version": spec.version,
                 "run_id": run_id,
@@ -1433,20 +1693,92 @@ class ToolBoundary:
             }
         )
 
+    async def _find_legacy_invocation(self, call: _Call) -> ToolInvocation | None:
+        """Read pending and replayable terminal rows at the legacy derived key."""
+        legacy_key = call.legacy_derived_idempotency_key
+        if isinstance(self._audit_store, AtomicInvocationLookupStore):
+            candidate = await self._audit_store.find_non_denied_invocation(
+                run_id=call.run_id,
+                attempt_id=call.attempt_id,
+                organization_id=call.organization_id,
+                idempotency_key=legacy_key,
+            )
+            if candidate is not None and candidate.status in (
+                _REPLAYABLE_RECORD_STATUSES | _PENDING_RECORD_STATUSES
+            ):
+                return candidate
+            return None
+
+        # For non-atomic stores, query pending before terminal because
+        # pending -> terminal is monotonic; checking in reverse lets a
+        # finishing legacy row slip past both queries.
+        if isinstance(self._audit_store, PendingToolAuditStore):
+            pending_hit = await self._audit_store.find_pending_invocation(
+                run_id=call.run_id,
+                attempt_id=call.attempt_id,
+                organization_id=call.organization_id,
+                idempotency_key=legacy_key,
+            )
+            if (
+                pending_hit is not None
+                and pending_hit.status in _PENDING_RECORD_STATUSES
+            ):
+                return pending_hit
+
+        terminal_hit = await self._audit_store.find_invocation(
+            run_id=call.run_id,
+            attempt_id=call.attempt_id,
+            organization_id=call.organization_id,
+            idempotency_key=legacy_key,
+        )
+        if (
+            terminal_hit is not None
+            and terminal_hit.status in _REPLAYABLE_RECORD_STATUSES
+        ):
+            return terminal_hit
+        return None
+
+    async def _check_legacy_derived_key_conflict(self, call: _Call) -> None:
+        """Fail closed when an origin/main legacy derived-key row exists for a redacted input."""
+        legacy_hit = await self._find_legacy_invocation(call)
+        if legacy_hit is None:
+            return
+        if legacy_hit.replay_scope_tag is not None:
+            if not _is_valid_replay_scope_tag(legacy_hit.replay_scope_tag):
+                raise IdempotencyConflictError(
+                    f"idempotency key {legacy_hit.idempotency_key!r} carries "
+                    "malformed replay metadata"
+                )
+            if not any(
+                _constant_time_equals(legacy_hit.replay_scope_tag, expected)
+                for expected in call.literal_replay_scope_tags
+            ):
+                raise IdempotencyConflictError(
+                    f"legacy idempotency key {legacy_hit.idempotency_key!r} carries "
+                    "replay metadata that cannot be verified under active or "
+                    "retained replay keys"
+                )
+            return
+        raise IdempotencyConflictError(
+            f"legacy idempotency key {legacy_hit.idempotency_key!r} already "
+            "identifies an ambiguous historical redacted request; refusing "
+            "duplicate dispatch"
+        )
+
     def _require_same_request(
         self,
         recorded: ToolInvocation,
         *,
-        spec: ToolSpec,
-        capability_scope: str,
-        input_sha256: str,
+        call: _Call,
     ) -> None:
         """Refuse to treat a lookup hit as a replay unless it is the same call.
 
         An idempotency key asserts "this is the request I made before". The
-        assertion is checkable, so it is checked: same tool, same version, same
-        capability scope, same canonical input. A key that names a different
-        request is a collision, not a cache hit.
+        assertion is checkable, so it is checked: same run, task, attempt,
+        tool, version, capability scope, canonical input, and effective replay
+        scope tag (which binds worker_scope, organization_id, and redacted raw
+        input identity). A key that names a different request is a collision,
+        not a cache hit.
 
         Neither resolution a caller might hope for is safe. Serving the recorded
         result answers a question nobody asked. Executing the new request stores
@@ -1460,19 +1792,52 @@ class ToolBoundary:
         """
 
         mismatches: list[str] = []
-        if recorded.tool_name != spec.name:
-            mismatches.append(f"tool_name {recorded.tool_name!r} != {spec.name!r}")
-        if recorded.tool_version != spec.version:
+        if recorded.run_id != call.run_id:
+            mismatches.append(f"run_id {recorded.run_id!r} != {call.run_id!r}")
+        if recorded.task_id != call.task_id:
+            mismatches.append(f"task_id {recorded.task_id!r} != {call.task_id!r}")
+        if recorded.attempt_id != call.attempt_id:
             mismatches.append(
-                f"tool_version {recorded.tool_version!r} != {spec.version!r}"
+                f"attempt_id {recorded.attempt_id!r} != {call.attempt_id!r}"
             )
-        if recorded.capability_scope != capability_scope:
+        if recorded.tool_name != call.spec.name:
+            mismatches.append(f"tool_name {recorded.tool_name!r} != {call.spec.name!r}")
+        if recorded.tool_version != call.spec.version:
+            mismatches.append(
+                f"tool_version {recorded.tool_version!r} != {call.spec.version!r}"
+            )
+        if recorded.capability_scope != call.capability_scope:
             mismatches.append(
                 f"capability_scope {recorded.capability_scope!r} != "
-                f"{capability_scope!r}"
+                f"{call.capability_scope!r}"
             )
-        if boundary_digest(recorded.input) != input_sha256:
+        if boundary_digest(recorded.input) != call.input_sha256:
             mismatches.append("input differs from the recorded request")
+        elif recorded.replay_scope_tag is not None:
+            if not _is_valid_replay_scope_tag(recorded.replay_scope_tag):
+                mismatches.append("recorded replay metadata is malformed")
+            elif not any(
+                _constant_time_equals(recorded.replay_scope_tag, expected)
+                for expected in (call.replay_scope_tag, *call.prior_replay_scope_tags)
+            ):
+                mismatches.append(
+                    "effective scope or redacted input identity differs from "
+                    "the recorded request"
+                )
+        elif call.raw_input_digest is not None or _contains_redaction_marker(
+            recorded.input
+        ):
+            mismatches.append(
+                "historical redacted request identity is ambiguous without "
+                "replay metadata"
+            )
+        elif not _constant_time_equals(
+            recorded.idempotency_key, call.legacy_derived_idempotency_key
+        ):
+            mismatches.append(
+                "historical request worker scope cannot be verified without "
+                "replay metadata or matching derived key"
+            )
 
         if mismatches:
             raise IdempotencyConflictError(
@@ -1647,6 +2012,279 @@ def _redact_text(value: str | None, secret_values: frozenset[str]) -> str | None
     if value is None:
         return None
     return cast(str, redact(value, known_secret_values=secret_values))
+
+
+_REPLAY_SCOPE_TAG_PREFIX: Final[str] = "v1:"
+_HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdef")
+_FALLBACK_IDEMPOTENCY_HMAC_KEY: Final[bytes] = secrets.token_bytes(32)
+_MIN_REPLAY_HMAC_KEY_LEN: Final[int] = 32
+
+
+def _get_configured_settings() -> Any:
+    try:
+        from src.core.config import get_settings
+
+        return get_settings()
+    except (ImportError, ValueError):
+        return None
+
+
+def _resolve_active_replay_hmac_key(*, require_durable: bool) -> bytes:
+    """Resolve the active replay HMAC key preserving exact bytes without stripping."""
+    env_replay_key = os.environ.get("TOOL_BOUNDARY_REPLAY_HMAC_KEY")
+    if env_replay_key is not None and env_replay_key != "":
+        if len(env_replay_key) < _MIN_REPLAY_HMAC_KEY_LEN:
+            raise ToolBoundaryError(
+                "TOOL_BOUNDARY_REPLAY_HMAC_KEY must be at least 32 characters"
+            )
+        return env_replay_key.encode("utf-8")
+
+    settings_obj = _get_configured_settings()
+    cfg_replay_key = getattr(settings_obj, "TOOL_BOUNDARY_REPLAY_HMAC_KEY", None)
+    if cfg_replay_key is not None and cfg_replay_key != "":
+        if (
+            not isinstance(cfg_replay_key, str)
+            or len(cfg_replay_key) < _MIN_REPLAY_HMAC_KEY_LEN
+        ):
+            raise ToolBoundaryError(
+                "TOOL_BOUNDARY_REPLAY_HMAC_KEY must be at least 32 characters"
+            )
+        return cfg_replay_key.encode("utf-8")
+
+    env_secret = os.environ.get("SECRET_KEY")
+    if env_secret is not None and env_secret != "":
+        if len(env_secret) < _MIN_REPLAY_HMAC_KEY_LEN:
+            raise ToolBoundaryError("SECRET_KEY must be at least 32 characters")
+        return env_secret.encode("utf-8")
+
+    configured_secret = getattr(settings_obj, "SECRET_KEY", "")
+    if (
+        isinstance(configured_secret, str)
+        and len(configured_secret) >= _MIN_REPLAY_HMAC_KEY_LEN
+    ):
+        return configured_secret.encode("utf-8")
+
+    if require_durable:
+        raise ToolBoundaryError(
+            "durable tool replay requires TOOL_BOUNDARY_REPLAY_HMAC_KEY or "
+            "SECRET_KEY (>= 32 characters); refusing process-local fallback"
+        )
+    return _FALLBACK_IDEMPOTENCY_HMAC_KEY
+
+
+def _resolve_previous_replay_hmac_keys(active_key: bytes) -> tuple[bytes, ...]:
+    """Resolve and strictly validate prior replay HMAC keys for rotation verification."""
+    raw_entries: list[object]
+    env_prev = os.environ.get("TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS")
+    if env_prev is not None and env_prev != "":
+        try:
+            parsed = json.loads(env_prev)
+        except json.JSONDecodeError as error:
+            raise ToolBoundaryError(
+                "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS must be a JSON array of strings"
+            ) from error
+        if not isinstance(parsed, list):
+            raise ToolBoundaryError(
+                "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS must be a JSON array of strings"
+            )
+        raw_entries = parsed
+    else:
+        settings_obj = _get_configured_settings()
+        cfg_prev = getattr(settings_obj, "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS", ())
+        if not cfg_prev:
+            return ()
+        if not isinstance(cfg_prev, list | tuple):
+            raise ToolBoundaryError(
+                "TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS must be a list of strings"
+            )
+        raw_entries = list(cfg_prev)
+
+    keys: list[bytes] = []
+    for entry in raw_entries:
+        if not isinstance(entry, str) or len(entry) < _MIN_REPLAY_HMAC_KEY_LEN:
+            raise ToolBoundaryError(
+                "Each entry in TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS must be "
+                "a string of at least 32 characters"
+            )
+        key_bytes = entry.encode("utf-8")
+        if key_bytes != active_key and key_bytes not in keys:
+            keys.append(key_bytes)
+    return tuple(keys)
+
+
+def resolve_replay_hmac_keys(
+    *, require_durable: bool = False
+) -> tuple[bytes, tuple[bytes, ...]]:
+    """Return active and validated prior replay HMAC keys (exact UTF-8 bytes)."""
+    active_key = _resolve_active_replay_hmac_key(require_durable=require_durable)
+    previous_keys = _resolve_previous_replay_hmac_keys(active_key)
+    return active_key, previous_keys
+
+
+def canonical_replay_hmac_key(
+    active_key: bytes, previous_keys: tuple[bytes, ...]
+) -> tuple[bytes, tuple[bytes, ...]]:
+    """Return ``(write_key, alternate_keys)`` with canonical reservation on the oldest retained key.
+
+    When ``previous_keys`` is non-empty (ordered newest-to-oldest), new
+    reservations and scope tags use the oldest retained key
+    (``previous_keys[-1]``) so mixed deployments (``A``-only and ``B`` with
+    ``previous=[A]``) converge atomically on one key and scope tag in both
+    deployment orders, while lookups and verification check all retained
+    generations. Active attempts must be drained or fenced before removing a
+    key from ``TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS``.
+    """
+    all_keys = (active_key, *previous_keys)
+    write_key = all_keys[-1]
+    alternate_keys = tuple(key for key in all_keys if key != write_key)
+    return write_key, alternate_keys
+
+
+_resolve_replay_hmac_keys = resolve_replay_hmac_keys
+
+
+def _idempotency_hmac_key() -> bytes:
+    """Return a deployment-stable HMAC key for opaque raw-input idempotency tags."""
+    return _resolve_active_replay_hmac_key(require_durable=False)
+
+
+def _raw_input_digests_if_redacted(
+    raw_payload: Mapping[str, Any],
+    redacted: Mapping[str, JsonValue],
+    *,
+    hmac_key: bytes,
+    previous_hmac_keys: tuple[bytes, ...] = (),
+) -> tuple[str | None, tuple[tuple[bytes, str], ...]]:
+    """Return active and prior-key opaque digests of ``raw_payload`` only when redacted."""
+    if redacted == raw_payload:
+        return None, ()
+    canonical = json.dumps(
+        raw_payload,
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    message = f"tool-boundary-raw-input-v1:{canonical}".encode()
+    active_digest = hmac.new(hmac_key, message, hashlib.sha256).hexdigest()
+    prior_digests = tuple(
+        (prev_key, hmac.new(prev_key, message, hashlib.sha256).hexdigest())
+        for prev_key in previous_hmac_keys
+    )
+    return active_digest, prior_digests
+
+
+def _raw_input_digest_if_redacted(
+    raw_payload: Mapping[str, Any],
+    redacted: Mapping[str, JsonValue],
+    *,
+    hmac_key: bytes | None = None,
+) -> str | None:
+    """Return a keyed opaque digest of ``raw_payload`` only when redaction changed it."""
+    key = _idempotency_hmac_key() if hmac_key is None else hmac_key
+    active_digest, _ = _raw_input_digests_if_redacted(
+        raw_payload, redacted, hmac_key=key
+    )
+    return active_digest
+
+
+def _scoped_raw_input_tag(
+    scope_payload: Mapping[str, JsonValue],
+    *,
+    hmac_key: bytes | None = None,
+) -> str:
+    """Bind a raw-input digest to the invocation scope so tags are unlinkable across scopes."""
+    canonical = json.dumps(
+        scope_payload,
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    key = _idempotency_hmac_key() if hmac_key is None else hmac_key
+    return hmac.new(
+        key,
+        f"tool-boundary-idempotency-scope-v1:{canonical}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _build_raw_input_tag(
+    scope: Mapping[str, JsonValue],
+    raw_input_digest: str | None,
+    *,
+    hmac_key: bytes | None = None,
+) -> str | None:
+    if raw_input_digest is None:
+        return None
+    return _scoped_raw_input_tag(
+        {**scope, "raw_input_digest": raw_input_digest},
+        hmac_key=hmac_key,
+    )
+
+
+def _build_replay_scope_tag(
+    scope: Mapping[str, JsonValue],
+    *,
+    input_sha256: str,
+    raw_input_digest: str | None,
+    hmac_key: bytes | None = None,
+) -> str:
+    """Compute a versioned keyed HMAC tag binding full effective scope and input identity."""
+    canonical = json.dumps(
+        {
+            **scope,
+            "input_sha256": input_sha256,
+            "raw_input_digest": raw_input_digest,
+        },
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    key = _idempotency_hmac_key() if hmac_key is None else hmac_key
+    digest = hmac.new(
+        key,
+        f"tool-boundary-replay-scope-v1:{canonical}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"{_REPLAY_SCOPE_TAG_PREFIX}{digest}"
+
+
+def _constant_time_equals(left: str, right: str) -> bool:
+    return hmac.compare_digest(
+        left.encode("utf-8", "surrogatepass"),
+        right.encode("utf-8", "surrogatepass"),
+    )
+
+
+def _is_valid_tag_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in _HEX_CHARS for ch in value)
+    )
+
+
+def _is_valid_replay_scope_tag(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value.startswith(_REPLAY_SCOPE_TAG_PREFIX)
+        and _is_valid_tag_hex(value[len(_REPLAY_SCOPE_TAG_PREFIX) :])
+    )
+
+
+def _contains_redaction_marker(value: Any) -> bool:
+    if isinstance(value, str):
+        return REDACTION_MARKER in value
+    if isinstance(value, Mapping):
+        return any(
+            _contains_redaction_marker(key) or _contains_redaction_marker(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, list | tuple):
+        return any(_contains_redaction_marker(item) for item in value)
+    return False
 
 
 def _uuid4_hex() -> str:

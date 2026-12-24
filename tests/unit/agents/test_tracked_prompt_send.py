@@ -60,6 +60,7 @@ from src.api.services.direct_execution_service import DirectExecutionService
 from src.api.services.execution_authority_resolver import (
     MappingExecutionAuthorityResolver,
 )
+from src.core.acquisition.fetch_tool import FetchedSource, SourceFetchInput
 from src.core.acquisition.tabular import parse_csv_tabular
 from src.core.capabilities import PINNED_VERSIONS_CONTEXT_KEY
 from src.core.config import settings
@@ -82,6 +83,7 @@ from src.core.tools import (
     ToolBoundary,
     ToolOutcome,
 )
+from src.core.tools.spec import ToolCallContext
 from src.models.db.artifact import AgentArtifact
 from src.models.db.base import Base
 from src.models.db.capability import AgentCapabilityGrant
@@ -141,8 +143,21 @@ COMPARATIVE_ANALYSIS_JSON = json.dumps(
 
 
 @pytest.fixture(autouse=True)
-def _disable_live_multi_provider_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+def _disable_live_multi_provider_routing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
     monkeypatch.setattr(settings, "MULTI_PROVIDER_ROUTING_ENABLED", False)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path / "snapshots"))
+
+
+async def _stub_source_fetcher(
+    req: SourceFetchInput, _ctx: ToolCallContext
+) -> FetchedSource:
+    return FetchedSource(
+        content=b"stub full text body",
+        media_type="text/plain",
+        final_uri=req.source_uri,
+    )
 
 
 @dataclass
@@ -276,6 +291,7 @@ class TestChangedPromptIsNotSent:
         mcp = MCPIntegration(
             mcp_client=_stub_mcp_client(),
             enable_fallback=False,
+            source_fetcher=_stub_source_fetcher,
             pinned_versions=stale,
         )
         agent = LiteratureReviewAgent(
@@ -318,6 +334,7 @@ class TestChangedPromptIsNotSent:
         mcp = MCPIntegration(
             mcp_client=_stub_mcp_client(),
             enable_fallback=False,
+            source_fetcher=_stub_source_fetcher,
             pinned_versions=stale,
         )
         agent = ComparativeAnalysisAgent(
@@ -360,6 +377,7 @@ class TestDigestCoversExactSentText:
             mcp_client=_stub_mcp_client(),
             enable_fallback=False,
             boundary=boundary,
+            source_fetcher=_stub_source_fetcher,
             pinned_versions=admitted_pins,
         )
         gemini, sent = _stub_gemini(LITERATURE_ANALYSIS_JSON)
@@ -416,6 +434,7 @@ class TestDigestCoversExactSentText:
             mcp_client=_stub_mcp_client(),
             enable_fallback=False,
             boundary=boundary,
+            source_fetcher=_stub_source_fetcher,
             pinned_versions=admitted_pins,
         )
         gemini, sent = _stub_gemini(COMPARATIVE_ANALYSIS_JSON)
@@ -488,6 +507,7 @@ class TestRegisteredFunctionIsTheOneThatRuns:
             mcp = MCPIntegration(
                 mcp_client=_stub_mcp_client(),
                 enable_fallback=False,
+                source_fetcher=_stub_source_fetcher,
                 pinned_versions=admitted_pins,
             )
             agent = LiteratureReviewAgent(
@@ -526,6 +546,7 @@ class TestWhichCallsCarryPromptBinding:
             mcp_client=_stub_mcp_client(),
             enable_fallback=False,
             boundary=boundary,
+            source_fetcher=_stub_source_fetcher,
             pinned_versions=admitted_pins,
         )
         gemini, sent = _stub_gemini(LITERATURE_ANALYSIS_JSON)
@@ -549,10 +570,12 @@ class TestWhichCallsCarryPromptBinding:
         by_tool = {c.tool_name: c for c in recorded}
         assert set(by_tool) == {
             "mcp.academic_search",
+            "source.fetch",
             "mcp.build_knowledge_graph",
             "mcp.format_citations",
         }
         assert by_tool["mcp.academic_search"].prompt is None
+        assert by_tool["source.fetch"].prompt is None
         kg_prompt = by_tool["mcp.build_knowledge_graph"].prompt
         cit_prompt = by_tool["mcp.format_citations"].prompt
         assert kg_prompt is not None
@@ -575,6 +598,7 @@ class TestWhichCallsCarryPromptBinding:
             mcp_client=_stub_mcp_client(),
             enable_fallback=False,
             boundary=boundary,
+            source_fetcher=_stub_source_fetcher,
             pinned_versions=admitted_pins,
         )
         gemini, sent = _stub_gemini(COMPARATIVE_ANALYSIS_JSON)
@@ -696,6 +720,7 @@ class TestPinsRequiredOnRun:
             mcp_client=_stub_mcp_client(),
             enable_fallback=False,
             boundary=boundary,
+            source_fetcher=_stub_source_fetcher,
             pinned_versions=admitted_pins,
         )
         gemini, _sent = _stub_gemini(LITERATURE_ANALYSIS_JSON)
@@ -751,6 +776,7 @@ class TestPinsRequiredOnRun:
         mcp = MCPIntegration(
             mcp_client=_stub_mcp_client(),
             enable_fallback=False,
+            source_fetcher=_stub_source_fetcher,
         )
         agent = LiteratureReviewAgent(
             gemini_service=gemini,
@@ -776,6 +802,7 @@ class TestPinsRequiredOnRun:
         mcp = MCPIntegration(
             mcp_client=_stub_mcp_client(),
             enable_fallback=False,
+            source_fetcher=_stub_source_fetcher,
         )
         agent = LiteratureReviewAgent(
             gemini_service=gemini,

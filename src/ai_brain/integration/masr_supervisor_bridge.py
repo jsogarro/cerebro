@@ -719,6 +719,7 @@ class MASRSupervisorBridge:
             worker_config["mcp_integration"] = MCPIntegration(
                 audit_store=audit_store,
                 evidence_recorder=evidence_recorder,
+                source_recorder=evidence_recorder,
                 enable_fallback=False,
                 identity=ToolCallIdentity.from_agent_task(task),
                 grants=grants,

@@ -18,8 +18,14 @@ from typing import Any, Generic, TypeVar
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.claims.run_provenance import (
+    build_run_provenance,
+    load_run_provenance_records,
+)
 from src.core.contracts import ArtifactStatus, RunEventCursor
 from src.core.evaluation.registry import cached_default_registry, evaluation_states
+from src.core.secret_settings import configured_secret_values
+from src.models.db.session import await_uninterruptible
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.claim_support_repository import ClaimSupportRepository
 from src.repositories.evaluation_result_repository import EvaluationResultRepository
@@ -34,6 +40,7 @@ DEFAULT_PAGE = 50
 MAX_STATE_ROWS = 5000
 MAX_INLINE_ARTIFACT_CONTENT_BYTES = 512 * 1024
 RESEARCH_REPORT_ARTIFACT_KIND = "research_report"
+
 
 # The writers record fixed reasons and, on one failure path, ``str(exception)``,
 # which can carry SQL, parameters and provider URLs. Only these fixed strings
@@ -306,8 +313,16 @@ def _verified_report_content(artifact: Any) -> Any | None:
 
 
 class RunReadService:
-    def __init__(self, session: AsyncSession, organization_id: str) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        organization_id: str,
+        *,
+        release_provenance_snapshot: bool = False,
+    ) -> None:
+        self._session = session
         self._org = uuid.UUID(organization_id)
+        self._release_provenance_snapshot = release_provenance_snapshot
         self._runs = RunLifecycleRepository(session)
         self._snapshots = RunConfigSnapshotRepository(session)
         self._artifacts = ArtifactRepository(session)
@@ -614,3 +629,50 @@ class RunReadService:
             if report is not None:
                 return report
         return None
+
+    async def provenance(self, run_id: str) -> dict[str, Any]:
+        """Project a tenant-scoped run into a W3C PROV-JSON document."""
+        release_snapshot = self._release_provenance_snapshot
+        self._release_provenance_snapshot = False
+        try:
+            records = await load_run_provenance_records(
+                self._session,
+                run_id=run_id,
+                organization_id=self._org,
+            )
+        finally:
+            if release_snapshot and self._session.in_transaction():
+                await await_uninterruptible(self._session.rollback())
+        if records is None:
+            raise RunNotFoundError(run_id)
+        return await asyncio.to_thread(
+            build_run_provenance,
+            records,
+            known_secret_values=configured_secret_values(),
+        )
+
+
+__all__ = [
+    "DEFAULT_PAGE",
+    "MAX_INLINE_ARTIFACT_CONTENT_BYTES",
+    "MAX_PAGE",
+    "MAX_STATE_ROWS",
+    "RESEARCH_REPORT_ARTIFACT_KIND",
+    "ArtifactView",
+    "AttemptView",
+    "ClaimSupportView",
+    "Collection",
+    "EvaluationCollection",
+    "EvaluationView",
+    "EvaluatorState",
+    "EventPage",
+    "EventView",
+    "InvalidCursorError",
+    "RunEventView",
+    "RunNotFoundError",
+    "RunPage",
+    "RunReadService",
+    "RunSummary",
+    "TaskView",
+    "public_reason",
+]
