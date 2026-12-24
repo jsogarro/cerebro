@@ -7170,8 +7170,10 @@ async def test_run_provenance_api_redacts_configured_secret_in_evidence_id_and_o
     )
     assert "cerebro:evidence.prov-evsec-_5bREDACTED_5d" in doc["entity"]
     assert att_redacted_node in doc["activity"]
+    # Span-merged redaction matches contracts.redaction.redact ("sk-API_..."
+    # overlaps the secret span inside "prov-evsec-task-API_...").
     assert doc["activity"][att_redacted_node]["cerebro:task_id"] == (
-        "prov-evsec-task-[REDACTED]"
+        "prov-evsec-ta[REDACTED]"
     )
     assert inv_redacted_node in doc["activity"]
     assert snap_redacted_node in doc["entity"]
@@ -8469,6 +8471,265 @@ async def test_load_run_provenance_includes_same_run_invocation_only_tasks_and_e
         )
     finally:
         await engine.dispose()
+
+
+async def test_run_provenance_sqlite_shared_connection_concurrency_and_waiter_cancellation(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two clean sessions sharing one file-backed SQLite AsyncConnection must not
+    misclassify the peer's loader snapshot as caller-owned or roll back the holder's
+    active transaction when a waiter is cancelled.
+    """
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.pool import AsyncAdaptedQueuePool
+
+    from src.core.claims._provenance_loader import _lock_for_sqlite_target
+    from src.core.claims.run_provenance import load_run_provenance_records
+    from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+
+    url = f"sqlite+aiosqlite:///{tmp_path / 'shared_conn_concurrency.db'}"
+    engine, factory = await _create_provenance_sqlite_factory(
+        url, wal=True, poolclass=AsyncAdaptedQueuePool
+    )
+    try:
+        async with factory() as seed:
+            await _seed_provenance_run(seed, ORG_A, "shared-sqlite-run")
+            await seed.commit()
+
+        async with engine.connect() as shared_conn:
+            raw = await shared_conn.get_raw_connection()
+            driver_conn = getattr(raw, "driver_connection", None)
+            assert driver_conn is not None
+            await shared_conn.rollback()
+            assert not shared_conn.in_transaction()
+            assert not getattr(driver_conn, "in_transaction", False)
+
+            orig_get_run = RunLifecycleRepository.get_run
+            s1_in_get_run = asyncio.Event()
+            release_s1 = asyncio.Event()
+            pause_first = [True]
+
+            async def _paused_get_run(
+                self: RunLifecycleRepository,
+                run_id: str,
+                *,
+                organization_id: Any = None,
+            ) -> Any:
+                if pause_first[0]:
+                    pause_first[0] = False
+                    s1_in_get_run.set()
+                    await release_s1.wait()
+                return await orig_get_run(self, run_id, organization_id=organization_id)
+
+            monkeypatch.setattr(RunLifecycleRepository, "get_run", _paused_get_run)
+
+            # Part 1: s2 starts while s1 holds the SQLite snapshot lock.
+            async with (
+                AsyncSession(bind=shared_conn, expire_on_commit=False) as s1,
+                AsyncSession(bind=shared_conn, expire_on_commit=False) as s2,
+            ):
+                t1 = asyncio.create_task(
+                    load_run_provenance_records(
+                        s1, run_id="shared-sqlite-run", organization_id=ORG_A
+                    )
+                )
+                await asyncio.wait_for(s1_in_get_run.wait(), timeout=5.0)
+                assert getattr(driver_conn, "in_transaction", False)
+
+                lock = _lock_for_sqlite_target(driver_conn)
+                t2 = asyncio.create_task(
+                    load_run_provenance_records(
+                        s2, run_id="shared-sqlite-run", organization_id=ORG_A
+                    )
+                )
+                # Let s2 advance up to the lock wait.
+                for _ in range(20):
+                    await asyncio.sleep(0.01)
+                    if lock.locked():
+                        pass
+                release_s1.set()
+                rec1, rec2 = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=5.0)
+                assert rec1 is not None and rec2 is not None
+                assert not s1.in_transaction()
+                assert not s2.in_transaction()
+                assert not getattr(driver_conn, "in_transaction", False)
+
+            # Part 2: cancelling s2 while it waits on the lock must NOT roll back
+            # s1's active SQLite snapshot transaction.
+            s1_in_get_run.clear()
+            release_s1.clear()
+            pause_first[0] = True
+
+            async with (
+                AsyncSession(bind=shared_conn, expire_on_commit=False) as s1,
+                AsyncSession(bind=shared_conn, expire_on_commit=False) as s2,
+            ):
+                t1 = asyncio.create_task(
+                    load_run_provenance_records(
+                        s1, run_id="shared-sqlite-run", organization_id=ORG_A
+                    )
+                )
+                await asyncio.wait_for(s1_in_get_run.wait(), timeout=5.0)
+                assert getattr(driver_conn, "in_transaction", False)
+
+                t2 = asyncio.create_task(
+                    load_run_provenance_records(
+                        s2, run_id="shared-sqlite-run", organization_id=ORG_A
+                    )
+                )
+                for _ in range(20):
+                    await asyncio.sleep(0.01)
+                t2.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(t2, timeout=5.0)
+
+                assert getattr(driver_conn, "in_transaction", False), (
+                    "cancelling waiting session rolled back holder's active SQLite snapshot"
+                )
+                release_s1.set()
+                rec1 = await asyncio.wait_for(t1, timeout=5.0)
+                assert rec1 is not None
+                assert not s1.in_transaction()
+                assert not s2.in_transaction()
+                assert not getattr(driver_conn, "in_transaction", False)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "cancel_phase",
+    [
+        "bound_begin",
+        "bound_set_isolation",
+        "bound_session_connection",
+        "autocommit_session_connection",
+    ],
+)
+async def test_run_provenance_postgres_caller_bound_setup_calls_are_shielded(
+    cancel_phase: str,
+) -> None:
+    """Cancelling a provenance load on a caller-bound PostgreSQL AsyncConnection
+    during setup must join the in-flight driver call before propagating cancellation.
+    """
+    import asyncio
+    from types import SimpleNamespace
+
+    from sqlalchemy.ext.asyncio import AsyncConnection
+
+    from src.core.claims.run_provenance import load_run_provenance_records
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    completed = asyncio.Event()
+    is_autocommit = cancel_phase == "autocommit_session_connection"
+
+    class _FakePgAsyncConn(AsyncConnection):
+        def __init__(self) -> None:
+            self._in_tx = False
+            self.sync_connection = SimpleNamespace(
+                dialect=SimpleNamespace(
+                    name="postgresql", connection_characteristics=None
+                ),
+                get_execution_options=lambda: (
+                    {"isolation_level": "AUTOCOMMIT"} if is_autocommit else {}
+                ),
+            )
+            self.restored_iso: str | None = None
+
+        @property
+        def closed(self) -> bool:
+            return False
+
+        @property
+        def invalidated(self) -> bool:
+            return False
+
+        @property
+        def dialect(self) -> Any:
+            return self.sync_connection.dialect
+
+        def in_transaction(self) -> bool:
+            return self._in_tx
+
+        async def begin(self) -> Any:  # type: ignore[override]
+            if cancel_phase == "bound_begin":
+                entered.set()
+                await release.wait()
+                completed.set()
+            self._in_tx = True
+            return SimpleNamespace()
+
+        async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+            if cancel_phase == "bound_set_isolation":
+                entered.set()
+                await release.wait()
+                completed.set()
+            return SimpleNamespace()
+
+        async def rollback(self) -> None:
+            self._in_tx = False
+
+        async def execution_options(self, **opt: Any) -> Any:  # type: ignore[override]
+            self.restored_iso = opt.get("isolation_level")
+            return self
+
+    fake_conn = _FakePgAsyncConn()
+
+    class _FakeBoundPgSession:
+        def __init__(self) -> None:
+            self.bind = fake_conn
+            self._in_tx = False
+            self.sync_session = SimpleNamespace(
+                execution_options={},
+                identity_map={},
+            )
+
+        def get_bind(self) -> Any:
+            return fake_conn
+
+        def in_transaction(self) -> bool:
+            return self._in_tx
+
+        async def connection(self, **kwargs: Any) -> Any:
+            if cancel_phase in {
+                "bound_session_connection",
+                "autocommit_session_connection",
+            }:
+                entered.set()
+                await release.wait()
+                completed.set()
+            self._in_tx = True
+            return fake_conn
+
+        async def rollback(self) -> None:
+            self._in_tx = False
+            fake_conn._in_tx = False
+
+    fake_sess = _FakeBoundPgSession()
+    task = asyncio.create_task(
+        load_run_provenance_records(
+            fake_sess,  # type: ignore[arg-type]
+            run_id="pg-shield-setup",
+            organization_id=ORG_A,
+        )
+    )
+    await asyncio.wait_for(entered.wait(), timeout=5.0)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done(), (
+        f"Phase {cancel_phase!r} aborted unshielded instead of joining in-flight call"
+    )
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5.0)
+    assert completed.is_set(), f"Phase {cancel_phase!r} did not finish before unwind"
+    assert not fake_sess.in_transaction()
+    assert not fake_conn.in_transaction()
+    if is_autocommit:
+        assert fake_conn.restored_iso == "AUTOCOMMIT"
 
 
 @pytest.mark.integration

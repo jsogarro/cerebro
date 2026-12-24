@@ -243,12 +243,13 @@ async def _begin_postgres_repeatable_read_on_connection(
         had_instance_opts = (
             isinstance(instance_dict, dict) and "execution_options" in instance_dict
         )
-        began = False
+        began = not _bind_in_transaction(bound_conn)
         try:
-            await bound_conn.begin()
-            began = True
-            await bound_conn.execute(
-                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            await _await_uninterruptible(bound_conn.begin())
+            await _await_uninterruptible(
+                bound_conn.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                )
             )
             if mask_session_opts:
                 sync_session.execution_options = immutabledict(
@@ -258,7 +259,7 @@ async def _begin_postgres_repeatable_read_on_connection(
                         if key not in transactional_keys
                     }
                 )
-            return await session.connection()
+            return await _await_uninterruptible(session.connection())
         except BaseException:
             if (
                 began
@@ -428,6 +429,36 @@ class _ProvenanceLoadSpec:
     shield_reads: bool = False
 
 
+async def _cleanup_sqlite_before_lock(
+    session: AsyncSession,
+    *,
+    caller_owns_tx: bool,
+    driver_conn: Any,
+    preexisting_keys: frozenset[Any],
+) -> None:
+    if driver_conn is None:
+        await _cleanup_loader_snapshot(
+            session,
+            caller_owns_tx=caller_owns_tx,
+            driver_conn=None,
+            preexisting_keys=preexisting_keys,
+        )
+        return
+    if caller_owns_tx or not session.in_transaction():
+        return
+
+    async def _cleanup_after_lock() -> None:
+        async with _lock_for_sqlite_target(driver_conn):
+            await _cleanup_loader_snapshot(
+                session,
+                caller_owns_tx=caller_owns_tx,
+                driver_conn=None,
+                preexisting_keys=preexisting_keys,
+            )
+
+    await _await_uninterruptible(_cleanup_after_lock())
+
+
 @asynccontextmanager
 async def _sqlite_read_snapshot(
     session: AsyncSession,
@@ -438,10 +469,40 @@ async def _sqlite_read_snapshot(
         yield None, False
         return
 
-    caller_owns_conn = isinstance(getattr(session, "bind", None), AsyncConnection)
+    session_bind = getattr(session, "bind", None)
+    if isinstance(session_bind, AsyncConnection):
+        raw = await _await_uninterruptible(session_bind.get_raw_connection())
+        driver_conn = getattr(raw, "driver_connection", None)
+        if driver_conn is not None:
+            async with _lock_for_sqlite_target(driver_conn):
+                caller_owns_tx = (
+                    session.in_transaction()
+                    or _bind_in_transaction(bind)
+                    or bool(getattr(driver_conn, "in_transaction", False))
+                )
+                preexisting_keys = (
+                    frozenset() if caller_owns_tx else _identity_map_keys(session)
+                )
+                try:
+                    conn = await _await_uninterruptible(session.connection())
+                    started = await _begin_sqlite_deferred_snapshot(conn, driver_conn)
+                    if not caller_owns_tx and not started:
+                        caller_owns_tx = True
+                    yield conn, True
+                finally:
+                    await _cleanup_loader_snapshot(
+                        session,
+                        caller_owns_tx=caller_owns_tx,
+                        driver_conn=driver_conn,
+                        preexisting_keys=preexisting_keys,
+                    )
+            return
+
+    caller_owns_conn = isinstance(session_bind, AsyncConnection)
     caller_owns_tx = session.in_transaction() or _bind_in_transaction(bind)
     preexisting_keys = frozenset() if caller_owns_tx else _identity_map_keys(session)
     driver_conn = None
+    cleaned_up = False
     try:
         conn = (
             await _await_uninterruptible(session.connection())
@@ -454,14 +515,13 @@ async def _sqlite_read_snapshot(
             else await conn.get_raw_connection()
         )
         driver_conn = getattr(raw, "driver_connection", None)
-        if not caller_owns_tx and getattr(driver_conn, "in_transaction", False):
-            caller_owns_tx = True
-        shield_reads = caller_owns_tx or caller_owns_conn
         if driver_conn is None:
+            shield_reads = caller_owns_tx or caller_owns_conn
             try:
                 await _begin_sqlite_deferred_snapshot(conn, driver_conn)
                 yield conn, shield_reads
             finally:
+                cleaned_up = True
                 await _cleanup_loader_snapshot(
                     session,
                     caller_owns_tx=caller_owns_tx,
@@ -471,10 +531,16 @@ async def _sqlite_read_snapshot(
             return
 
         async with _lock_for_sqlite_target(driver_conn):
+            if not caller_owns_tx and getattr(driver_conn, "in_transaction", False):
+                caller_owns_tx = True
+            shield_reads = caller_owns_tx or caller_owns_conn
             try:
-                await _begin_sqlite_deferred_snapshot(conn, driver_conn)
+                started = await _begin_sqlite_deferred_snapshot(conn, driver_conn)
+                if not caller_owns_tx and not started:
+                    caller_owns_tx = True
                 yield conn, shield_reads
             finally:
+                cleaned_up = True
                 await _cleanup_loader_snapshot(
                     session,
                     caller_owns_tx=caller_owns_tx,
@@ -482,12 +548,13 @@ async def _sqlite_read_snapshot(
                     preexisting_keys=preexisting_keys,
                 )
     except BaseException:
-        await _cleanup_loader_snapshot(
-            session,
-            caller_owns_tx=caller_owns_tx,
-            driver_conn=driver_conn,
-            preexisting_keys=preexisting_keys,
-        )
+        if not cleaned_up:
+            await _cleanup_sqlite_before_lock(
+                session,
+                caller_owns_tx=caller_owns_tx,
+                driver_conn=driver_conn,
+                preexisting_keys=preexisting_keys,
+            )
         raise
 
 
@@ -1248,6 +1315,12 @@ async def _load_postgres_in_loader_snapshot(
         if caller_conn is not None and not restore_autocommit:
             pg_conn = await _begin_postgres_repeatable_read_on_connection(
                 session, caller_conn
+            )
+        elif caller_conn is not None:
+            pg_conn = await _await_uninterruptible(
+                session.connection(
+                    execution_options={"isolation_level": "REPEATABLE READ"}
+                )
             )
         else:
             pg_conn = await session.connection(
