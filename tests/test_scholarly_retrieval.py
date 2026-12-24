@@ -723,12 +723,23 @@ def test_tokens_mixing_letters_and_digits_are_never_sent():
 
 
 def test_query_planning_is_not_quadratic_in_paragraph_count():
-    text = "\n\n".join(
-        f"shared-aa shared-bb shared-cc uniq{i}word" for i in range(30000)
-    )
-    t0 = time.perf_counter()
-    build_queries(text)
-    assert time.perf_counter() - t0 < 3
+    def best_of_three(paragraphs: int) -> float:
+        text = "\n\n".join(
+            f"shared-aa shared-bb shared-cc uniq{i}word" for i in range(paragraphs)
+        )
+        timings = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            build_queries(text)
+            timings.append(time.perf_counter() - t0)
+        return min(timings)
+
+    small = best_of_three(7500)
+    large = best_of_three(30000)
+
+    # 4x the paragraphs: linear planning costs about 4x, quadratic about 16x.
+    # A ratio, unlike a wall-clock limit, holds on a slow CI runner.
+    assert large / small < 10, f"{large:.2f}s vs {small:.2f}s ({large / small:.1f}x)"
 
 
 @pytest.mark.parametrize(
