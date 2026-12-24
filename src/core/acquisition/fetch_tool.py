@@ -41,6 +41,8 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.core.acquisition.pdf_text import (
+    EXTRACTOR_ID,
+    PINNED_PYPDF_VERSION,
     ExtractedText,
     build_extracted_text_artifact,
 )
@@ -309,6 +311,8 @@ class SourceFetchOutput(BaseModel):
     extracted_text_byte_length: int | None = Field(default=None, gt=0)
     extracted_page_count: int | None = Field(default=None, gt=0)
     extracted_pages: list[dict[str, int]] | None = None
+    extracted_text_extractor_id: str | None = Field(default=None, min_length=1)
+    extracted_text_extractor_version: str | None = Field(default=None, min_length=1)
 
     def license(self) -> SourceLicense:
         """Rebuild the license statement this output carries."""
@@ -561,6 +565,8 @@ def snapshot_fetch_tool(
                     "extracted_text_locator": text_locator,
                     "extracted_text_byte_length": len(text_bytes),
                     "extracted_page_count": len(extracted.pages),
+                    "extracted_text_extractor_id": EXTRACTOR_ID,
+                    "extracted_text_extractor_version": PINNED_PYPDF_VERSION,
                     "extracted_pages": [
                         {"page": span.page, "start": span.start, "end": span.end}
                         for span in extracted.pages
