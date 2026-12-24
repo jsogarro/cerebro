@@ -31,7 +31,9 @@ class PassageWindow:
     page: int | None = None
 
 
-def _split_long_unit(text: str, start: int, end: int, max_chars: int) -> list[tuple[int, int]]:
+def _split_long_unit(
+    text: str, start: int, end: int, max_chars: int
+) -> list[tuple[int, int]]:
     """Break a single sentence longer than ``max_chars`` on word or code-point bounds."""
     if end - start <= max_chars:
         return [(start, end)]
@@ -86,15 +88,25 @@ def _atomic_units(segment: str, max_chars: int) -> list[tuple[int, int]]:
     return units
 
 
+@dataclass(frozen=True, slots=True)
+class _Segment:
+    start: int
+    end: int
+    page: int | None
+
+
 def _window_segment(
     text: str,
-    seg_start: int,
-    seg_end: int,
-    page: int | None,
+    segment_bounds: _Segment,
     *,
     max_chars: int,
     overlap_chars: int,
 ) -> list[PassageWindow]:
+    seg_start, seg_end, page = (
+        segment_bounds.start,
+        segment_bounds.end,
+        segment_bounds.page,
+    )
     if seg_end <= seg_start:
         return []
     segment = text[seg_start:seg_end]
@@ -159,24 +171,23 @@ def passage_windows(
     text_len = len(text)
     if not pages:
         return _window_segment(
-            text, 0, text_len, None, max_chars=max_chars, overlap_chars=overlap_chars
+            text,
+            _Segment(0, text_len, None),
+            max_chars=max_chars,
+            overlap_chars=overlap_chars,
         )
 
     ordered = sorted(pages, key=lambda span: (span.start, span.end, span.page))
     windows: list[PassageWindow] = []
     for span in ordered:
         if not (0 <= span.start <= span.end <= text_len):
-            raise ValueError(
-                f"page span {span!r} is outside text length {text_len}"
-            )
+            raise ValueError(f"page span {span!r} is outside text length {text_len}")
         if span.end == span.start:
             continue
         windows.extend(
             _window_segment(
                 text,
-                span.start,
-                span.end,
-                span.page,
+                _Segment(span.start, span.end, span.page),
                 max_chars=max_chars,
                 overlap_chars=overlap_chars,
             )

@@ -14,20 +14,10 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
 from src.api.services.library_ingestion_outbox_handler import (
     LibraryIngestionOutboxHandler,
 )
-from src.core.library.embedder import (
-    DEFAULT_EMBEDDING_SPACE,
-    DEFAULT_MODEL_NAME,
-    DEFAULT_MODEL_REVISION,
-    EMBEDDING_DIMENSIONS,
-    EmbedderUnavailableError,
-    LocalSentenceTransformerEmbedder,
-    pull_embedding_model,
-)
-from src.core.library.ingestion import ingest_pending_runs, ingest_run
-
 from src.api.services.outbox_relay import OutboxRelay
 from src.core.acquisition.resolution import locate, resolve
 from src.core.acquisition.snapshots import (
@@ -48,6 +38,20 @@ from src.core.evaluation.events import (
     EVALUATION_DESTINATION,
     EVALUATION_TRIGGER_EVENT,
     LIBRARY_INGESTION_DESTINATION,
+)
+from src.core.library.embedder import (
+    DEFAULT_EMBEDDING_SPACE,
+    DEFAULT_MODEL_NAME,
+    DEFAULT_MODEL_REVISION,
+    EMBEDDING_DIMENSIONS,
+    EmbedderUnavailableError,
+    LocalSentenceTransformerEmbedder,
+    pull_embedding_model,
+)
+from src.core.library.ingestion import (
+    IngestionOptions,
+    ingest_pending_runs,
+    ingest_run,
 )
 from src.models.db.base import Base
 from src.models.db.run_event import AgentRunEvent, AgentRunEventOutbox
@@ -322,8 +326,7 @@ async def test_ingest_run_stores_passages_idempotently_and_no_text(
             "run-1",
             organization_id=org_id,
             session_factory=factory,
-            embedder=embedder,
-            snapshot_store=store,
+            options=IngestionOptions(embedder=embedder, snapshot_store=store),
         )
         assert first.passages_stored == 2
         assert first.passages_skipped_existing == 0
@@ -335,8 +338,7 @@ async def test_ingest_run_stores_passages_idempotently_and_no_text(
             "run-1",
             organization_id=org_id,
             session_factory=factory,
-            embedder=embedder,
-            snapshot_store=store,
+            options=IngestionOptions(embedder=embedder, snapshot_store=store),
         )
         assert second.passages_stored == 0
         assert second.passages_skipped_existing == 2
@@ -354,7 +356,10 @@ async def test_ingest_run_stores_passages_idempotently_and_no_text(
                 row = by_digest[snapshot_digest(raw_bytes)]
                 assert row.first_seen_run_id == "run-1"
                 assert row.document_id is None
-                assert snapshot_digest(resolve(row.locator, raw_bytes)) == row.passage_sha256
+                assert (
+                    snapshot_digest(resolve(row.locator, raw_bytes))
+                    == row.passage_sha256
+                )
 
             # Test 10: sentinel sentence absent from a full dump of the table.
             dump_rows = (await s.execute(text("SELECT * FROM library_passages"))).all()
@@ -397,13 +402,15 @@ async def test_ingest_run_resumes_across_deadline_without_duplicates(
         embedder = _StubEmbedder(on_embed=advance_clock)
         handler = LibraryIngestionOutboxHandler(
             session_factory=factory,
-            embedder=embedder,
-            snapshot_store=store,
             handler_timeout_seconds=18.0,
             deadline_margin_seconds=2.0,
-            monotonic=lambda: clock_val[0],
-            max_chars=120,
-            overlap_chars=20,
+            options=IngestionOptions(
+                embedder=embedder,
+                snapshot_store=store,
+                monotonic=lambda: clock_val[0],
+                max_chars=120,
+                overlap_chars=20,
+            ),
         )
         outbox_row = AgentRunEventOutbox(
             id=1,
@@ -540,8 +547,7 @@ async def test_outbox_enqueues_independent_of_evaluation_and_isolates_run(
             handlers={
                 LIBRARY_INGESTION_DESTINATION: LibraryIngestionOutboxHandler(
                     session_factory=factory,
-                    embedder=embedder,
-                    snapshot_store=store,
+                    options=IngestionOptions(embedder=embedder, snapshot_store=store),
                 ),
                 "adaptive_outcome": AsyncMock(return_value=True),
             },
@@ -594,8 +600,9 @@ async def test_ingest_run_skips_uploads_has_no_hash_fallback_and_redacts_secrets
             "run-mix",
             organization_id=org_id,
             session_factory=factory,
-            embedder=_UnavailableEmbedder(),
-            snapshot_store=store,
+            options=IngestionOptions(
+                embedder=_UnavailableEmbedder(), snapshot_store=store
+            ),
         )
         assert unavail.passages_stored == 0
         assert unavail.skipped_upload == 1
@@ -614,8 +621,7 @@ async def test_ingest_run_skips_uploads_has_no_hash_fallback_and_redacts_secrets
             "run-mix",
             organization_id=org_id,
             session_factory=factory,
-            embedder=embedder,
-            snapshot_store=store,
+            options=IngestionOptions(embedder=embedder, snapshot_store=store),
         )
         assert res.passages_stored == 1
         assert res.skipped_upload == 1
@@ -630,8 +636,7 @@ async def test_ingest_run_skips_uploads_has_no_hash_fallback_and_redacts_secrets
             "run-mix",
             organization_id=org_id,
             session_factory=factory,
-            embedder=embedder_v2,
-            snapshot_store=store,
+            options=IngestionOptions(embedder=embedder_v2, snapshot_store=store),
         )
         assert res_v2.passages_stored == 1
         async with factory() as s:
@@ -700,16 +705,14 @@ async def test_backfill_pending_picks_up_unindexed_and_skips_complete_runs(
             "run-done",
             organization_id=org_id,
             session_factory=factory,
-            embedder=embedder,
-            snapshot_store=store,
+            options=IngestionOptions(embedder=embedder, snapshot_store=store),
         )
         embedder.received_texts.clear()
 
         results = await ingest_pending_runs(
             organization_id=org_id,
             session_factory=factory,
-            embedder=embedder,
-            snapshot_store=store,
+            options=IngestionOptions(embedder=embedder, snapshot_store=store),
         )
         assert [r.run_id for r in results] == ["run-todo"]
         assert results[0].passages_stored == 1
@@ -719,8 +722,7 @@ async def test_backfill_pending_picks_up_unindexed_and_skips_complete_runs(
         results_again = await ingest_pending_runs(
             organization_id=org_id,
             session_factory=factory,
-            embedder=embedder,
-            snapshot_store=store,
+            options=IngestionOptions(embedder=embedder, snapshot_store=store),
         )
         assert results_again == []
     finally:

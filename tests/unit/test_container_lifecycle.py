@@ -119,7 +119,9 @@ def test_managed_postgres_attaches_session_label_and_stops_on_error(
 
     with (
         pytest.raises(RuntimeError, match="boom"),
-        cl.managed_postgres_container(image="pgvector/pgvector:pg16", session_id="sid-123"),
+        cl.managed_postgres_container(
+            image="pgvector/pgvector:pg16", session_id="sid-123"
+        ),
     ):
         raise RuntimeError("boom")
 

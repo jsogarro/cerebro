@@ -268,13 +268,16 @@ def _schedule_upload_library_ingestion(
     task.add_done_callback(jobs.discard)
 
 
+_LibrarySessionFactoryDep = Depends(get_upload_library_session_factory)
+
+
 @router.post("", status_code=status.HTTP_201_CREATED, response_model=DocumentOut)
 async def upload_document(
     request: Request,
     session: AsyncSession = SessionDep,
     tenant: TenantContext = Depends(get_tenant_context),
-    library_session_factory: Callable[[], AsyncSession] | None = Depends(
-        get_upload_library_session_factory
+    library_session_factory: Callable[[], AsyncSession] | None = (
+        _LibrarySessionFactoryDep
     ),
 ) -> DocumentOut:
     _require_enabled()

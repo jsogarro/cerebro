@@ -128,7 +128,7 @@ Notes on individual commands:
 | Command | Arguments and options | Purpose |
 |---|---|---|
 | `pull-model` | `--model` (default `sentence-transformers/all-MiniLM-L6-v2`); `--revision` (default pinned commit hash) | One-time network download of the pinned embedding model into the local cache (`trust_remote_code=False`) |
-| `ingest` | exactly one of `--run ID`, `--pending`, or `--uploads`; optional `--organization-id`, `--model`, `--revision` | Ingest public evidence for one run, backfill succeeded runs whose evidence has no passages in the active embedding space, or backfill live unexpired uploads with no passages; runs with no deadline |
+| `ingest` | exactly one of `--run ID`, `--pending`, or `--uploads`; optional `--organization-id` | Ingest public evidence for one run, backfill succeeded runs whose evidence has no passages in the active embedding space, or backfill live unexpired uploads with no passages; runs with no deadline |
 
 ### Output formats
 

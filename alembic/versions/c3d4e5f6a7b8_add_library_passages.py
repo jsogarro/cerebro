@@ -157,7 +157,9 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     if op.get_bind().dialect.name == "postgresql":
-        op.execute(f"DROP POLICY IF EXISTS tenant_isolation_{TABLE_NAME} ON {TABLE_NAME}")
+        op.execute(
+            f"DROP POLICY IF EXISTS tenant_isolation_{TABLE_NAME} ON {TABLE_NAME}"
+        )
     op.drop_index("ix_library_passages_org_content", table_name=TABLE_NAME)
     op.drop_index("ix_library_passages_document", table_name=TABLE_NAME)
     op.drop_index("ix_library_passages_org_space", table_name=TABLE_NAME)

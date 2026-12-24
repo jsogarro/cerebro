@@ -39,7 +39,7 @@ NOW = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 def test_passage_windows_sentence_aligned_overlapping_and_deterministic() -> None:
     sentences = [
         "First sentence with alpha β findings.",
-        "Second sentence reports γ = 0.42 across cohorts.",
+        "Second sentence reports λ = 0.42 across cohorts.",
         "Third sentence examines δ-wave stability in detail.",
         "Fourth sentence summarizes ε-bound convergence.",
     ]
@@ -85,10 +85,7 @@ def test_passage_windows_never_crosses_page_boundaries_over_multibyte_text() -> 
     # Every character of each page is covered.
     for span in pages:
         page_covered = {
-            idx
-            for w in windows
-            if w.page == span.page
-            for idx in range(w.start, w.end)
+            idx for w in windows if w.page == span.page for idx in range(w.start, w.end)
         }
         assert page_covered == set(range(span.start, span.end))
 
@@ -210,7 +207,7 @@ async def test_read_passages_nonzero_locator_multibyte_secrets_and_pages(
     secret_a = "SUPER_SECRET_TOKEN_ALPHA_9999"
     secret_b = "ANOTHER_SECRET_KEY_BETA_888888"
 
-    prefix = "PREAMBLE_HEADER_αβγ_IGNORE\n"
+    prefix = "PREAMBLE_HEADER_αβδ_IGNORE\n"
     page1 = (
         f"Page one begins with café and {secret_a} inside sentence one. "
         "Page one continues with naïve β-decay measurements."
@@ -361,7 +358,7 @@ async def test_read_passages_char_and_line_locators_with_secret_before_and_insid
     secret_before = "SECRET_BEFORE_WINDOW_ONE_1111"
     secret_inside = "SECRET_INSIDE_WINDOW_TWO_2222"
     line1 = f"Header café {secret_before} preamble.\n"
-    line2 = "First body αβγ sentence one. Second body γδ sentence two.\n"
+    line2 = "First body αβδ sentence one. Second body λδ sentence two.\n"
     line3 = f"Third body with {secret_inside} and résumé. Fourth body end.\n"
     full_text = line1 + line2 + line3
     snapshot_bytes = full_text.encode("utf-8")
@@ -405,7 +402,10 @@ async def test_read_passages_char_and_line_locators_with_secret_before_and_insid
                 )
             assert len(passages) >= 2
             for p in passages:
-                assert snapshot_digest(resolve(p.locator, snapshot_bytes)) == p.passage_sha256
+                assert (
+                    snapshot_digest(resolve(p.locator, snapshot_bytes))
+                    == p.passage_sha256
+                )
                 assert secret_before not in p.text
                 assert secret_inside not in p.text
             assert any(REDACTION_MARKER in p.text for p in passages)

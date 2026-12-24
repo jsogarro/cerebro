@@ -310,14 +310,18 @@ def _slice_pages_for_span(
     return tuple(clipped)
 
 
+@dataclass(frozen=True, slots=True)
+class _PassageWindowOptions:
+    pages: Sequence[PageSpan]
+    max_chars: int
+    overlap_chars: int
+
+
 def _finalize_passages(
     data: bytes,
     evidence: Evidence,
     known_secret_values: frozenset[str],
-    *,
-    pages: Sequence[PageSpan],
-    max_chars: int,
-    overlap_chars: int,
+    options: _PassageWindowOptions,
 ) -> list[ReadPassage]:
     _verify_snapshot_digest(data, evidence)
     b_start, b_end = resolve_byte_bounds(evidence.locator, data)
@@ -327,19 +331,21 @@ def _finalize_passages(
         return []
 
     effective_pages: Sequence[PageSpan] = ()
-    if pages:
+    if options.pages:
         base_char = (
             len(data[:b_start].decode("utf-8", errors="surrogateescape"))
             if b_start > 0
             else 0
         )
-        effective_pages = _slice_pages_for_span(pages, base_char, len(located_text))
+        effective_pages = _slice_pages_for_span(
+            options.pages, base_char, len(located_text)
+        )
 
     windows = passage_windows(
         located_text,
         pages=effective_pages,
-        max_chars=max_chars,
-        overlap_chars=overlap_chars,
+        max_chars=options.max_chars,
+        overlap_chars=options.overlap_chars,
     )
     if not windows:
         return []
@@ -1074,9 +1080,11 @@ class SourceAcquisitionService:
             data,
             evidence,
             secret_values,
-            pages=effective_pages,
-            max_chars=max_chars,
-            overlap_chars=overlap_chars,
+            _PassageWindowOptions(
+                pages=effective_pages,
+                max_chars=max_chars,
+                overlap_chars=overlap_chars,
+            ),
         )
 
     async def _read_uploaded_document_bytes(

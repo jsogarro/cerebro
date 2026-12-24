@@ -72,7 +72,9 @@ CANONICAL_LOCATOR_CHECK_SQL: Final[str] = (
 )
 
 
-def format_vector_literal(values: Sequence[float], *, dim: int = EMBEDDING_DIMENSIONS) -> str:
+def format_vector_literal(
+    values: Sequence[float], *, dim: int = EMBEDDING_DIMENSIONS
+) -> str:
     """Validate and serialize a dense vector into pgvector/JSON text format."""
     if len(values) != dim:
         raise ValueError(f"expected {dim}-dimensional vector, got {len(values)}")
@@ -90,7 +92,7 @@ def parse_vector_literal(raw: Any, *, dim: int = EMBEDDING_DIMENSIONS) -> list[f
     if isinstance(raw, str):
         parsed = json.loads(raw)
         if not isinstance(parsed, list):
-            raise ValueError("vector literal must decode to a list")
+            raise TypeError("vector literal must decode to a list")
         result = [float(x) for x in parsed]
     else:
         result = [float(x) for x in raw]
@@ -126,7 +128,7 @@ class PortableVector(TypeDecorator[list[float]]):
             return dialect.type_descriptor(_PgVectorType(self.dim))
         return dialect.type_descriptor(Text())
 
-    def process_bind_param(self, value: Any, dialect: Any) -> str | None:
+    def process_bind_param(self, value: Any, _dialect: Any) -> str | None:
         if value is None:
             return None
         if isinstance(value, str):
@@ -134,7 +136,7 @@ class PortableVector(TypeDecorator[list[float]]):
             return format_vector_literal(parsed, dim=self.dim)
         return format_vector_literal(value, dim=self.dim)
 
-    def process_result_value(self, value: Any, dialect: Any) -> list[float] | None:
+    def process_result_value(self, value: Any, _dialect: Any) -> list[float] | None:
         if value is None:
             return None
         return parse_vector_literal(value, dim=self.dim)
@@ -239,7 +241,7 @@ class LibraryPassage(Base):
         )
 
 
-_ENSURE_VECTOR_EXTENSION = DDL(
+_ENSURE_VECTOR_EXTENSION = DDL(  # type: ignore[no-untyped-call]
     "DO $$ BEGIN "
     "IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector') THEN "
     "CREATE EXTENSION vector; "

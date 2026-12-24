@@ -20,18 +20,18 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
+from testcontainers.postgres import PostgresContainer
+
+from src.models.db.base import Base
 from src.models.db.library_passage import EMBEDDING_DIMENSIONS, LibraryPassage
+from src.models.db.session import tenant_session
+from src.models.db.uploaded_document import UploadedDocument
+from src.models.db.user import User
 from src.repositories.library_passage_repository import (
     LibraryPassageRepository,
     PublicPassageRecord,
     UploadPassageRecord,
 )
-from testcontainers.postgres import PostgresContainer
-
-from src.models.db.base import Base
-from src.models.db.session import tenant_session
-from src.models.db.uploaded_document import UploadedDocument
-from src.models.db.user import User
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 from tests.integration.container_lifecycle import managed_postgres_container
 
@@ -111,9 +111,7 @@ def server_fixture() -> Iterator[PostgresContainer]:
 @pytest.fixture(name="url", scope="module")
 def url_fixture(server: PostgresContainer) -> str:
     host, port = server.get_container_host_ip(), server.get_exposed_port(5432)
-    return (
-        f"postgresql://{server.username}:{server.password}@{host}:{port}/{server.dbname}"
-    )
+    return f"postgresql://{server.username}:{server.password}@{host}:{port}/{server.dbname}"
 
 
 @pytest.fixture(name="migrated", scope="module")
@@ -612,7 +610,9 @@ async def test_rls_app_role_and_purge_role_on_postgres(migrated: str) -> None:
                 {"a": str(org_a), "b": str(org_b)},
             )
             await conn.execute(
-                text("DELETE FROM uploaded_documents WHERE organization_id IN (:a, :b)"),
+                text(
+                    "DELETE FROM uploaded_documents WHERE organization_id IN (:a, :b)"
+                ),
                 {"a": str(org_a), "b": str(org_b)},
             )
             await conn.execute(

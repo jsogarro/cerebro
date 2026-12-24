@@ -25,7 +25,7 @@ from testcontainers.postgres import PostgresContainer
 from src.core.acquisition.pdf_text import ExtractedText, PageSpan
 from src.core.contracts.redaction import snapshot_digest
 from src.core.library.embedder import DEFAULT_EMBEDDING_SPACE, EMBEDDING_DIMENSIONS
-from src.core.library.ingestion import ingest_document
+from src.core.library.ingestion import IngestionOptions, ingest_document
 from src.core.memory_encryption import MemoryEncryption
 from src.models.db.session import tenant_session
 from src.models.db.user import User
@@ -110,7 +110,11 @@ def admin_url_fixture(pg_server: PostgresContainer) -> str:
 def migrated_url_fixture(admin_url: str) -> str:
     _apply_roles(admin_url)
     migrator_sync = _role_url(admin_url, "cerebro_migrator").replace("+asyncpg", "")
-    _run([str(ALEMBIC), "upgrade", "head"], admin_url, MIGRATION_DATABASE_URL=migrator_sync)
+    _run(
+        [str(ALEMBIC), "upgrade", "head"],
+        admin_url,
+        MIGRATION_DATABASE_URL=migrator_sync,
+    )
     _apply_roles(admin_url)
     return admin_url
 
@@ -170,17 +174,14 @@ async def test_retention_purge_cascade_removes_passages_as_purge_role(
             doc.id,
             organization_id=org_id,
             session_factory=app_factory,
-            embedder=_StubEmbedder(),
-            cipher=cipher,
+            options=IngestionOptions(embedder=_StubEmbedder(), cipher=cipher),
         )
         assert res.passages_stored == 1
 
         # Expire the document and verify cerebro_maint has no direct access to library_passages.
         async with admin_engine.begin() as conn:
             await conn.execute(
-                text(
-                    "UPDATE uploaded_documents SET expires_at = :past WHERE id = :id"
-                ),
+                text("UPDATE uploaded_documents SET expires_at = :past WHERE id = :id"),
                 {"past": datetime.now(UTC) - timedelta(minutes=5), "id": str(doc.id)},
             )
 
@@ -292,9 +293,11 @@ async def test_concurrent_delete_waits_for_ingestion_parent_lock_leaving_zero_ro
                 doc.id,
                 organization_id=org_id,
                 session_factory=app_factory,
-                embedder=_StubEmbedder(),
-                cipher=cipher,
-                on_after_lock=_hold_between_check_and_upsert,
+                options=IngestionOptions(
+                    embedder=_StubEmbedder(),
+                    cipher=cipher,
+                    on_after_lock=_hold_between_check_and_upsert,
+                ),
             )
         )
         await locked_ready.wait()

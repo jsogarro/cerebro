@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 import click
@@ -20,16 +21,25 @@ from src.core.library.embedder import (
     DEFAULT_MODEL_NAME,
     DEFAULT_MODEL_REVISION,
     EmbedderUnavailableError,
-    LocalSentenceTransformerEmbedder,
+    default_embedder,
     pull_embedding_model,
 )
 from src.core.library.ingestion import (
     DocumentIngestionResult,
+    IngestionOptions,
     RunIngestionResult,
     ingest_pending_runs,
     ingest_pending_uploads,
     ingest_run,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _IngestRequest:
+    run_id: str | None
+    pending: bool
+    uploads: bool
+    organization_id: uuid.UUID | None
 
 
 @click.group(name="library")
@@ -104,57 +114,58 @@ async def _discover_user_orgs() -> list[uuid.UUID]:
         return [org for org in rows if org is not None]
 
 
-async def _run_ingest(
-    *,
-    run_id: str | None,
-    pending: bool,
-    uploads: bool,
-    organization_id: uuid.UUID | None,
-    model_name: str,
-    revision: str,
-) -> dict[str, Any]:
+async def _run_ingest(req: _IngestRequest) -> dict[str, Any]:
     from src.models.db.session import close_db, get_session_factory, init_db
 
-    embedder = LocalSentenceTransformerEmbedder(
-        model_name=model_name, revision=revision
-    )
+    embedder = default_embedder()
+    options = IngestionOptions(embedder=embedder)
     await init_db()
     try:
         session_factory = get_session_factory()
         run_results: list[RunIngestionResult] = []
         doc_results: list[DocumentIngestionResult] = []
 
-        if run_id is not None:
-            org = organization_id or await _resolve_run_org(run_id)
+        if req.run_id is not None:
+            org = req.organization_id or await _resolve_run_org(req.run_id)
             if org is None:
-                raise LookupError(f"run {run_id!r} not found or has no organization")
+                raise LookupError(
+                    f"run {req.run_id!r} not found or has no organization"
+                )
             run_results.append(
                 await ingest_run(
-                    run_id,
+                    req.run_id,
                     organization_id=org,
                     session_factory=session_factory,
                     deadline=None,
-                    embedder=embedder,
+                    options=options,
                 )
             )
-        elif pending:
-            orgs = [organization_id] if organization_id else await _discover_run_orgs()
+        elif req.pending:
+            orgs = (
+                [req.organization_id]
+                if req.organization_id
+                else await _discover_run_orgs()
+            )
             for org in orgs:
                 run_results.extend(
                     await ingest_pending_runs(
                         organization_id=org,
                         session_factory=session_factory,
-                        embedder=embedder,
+                        options=options,
                     )
                 )
-        elif uploads:
-            orgs = [organization_id] if organization_id else await _discover_user_orgs()
+        elif req.uploads:
+            orgs = (
+                [req.organization_id]
+                if req.organization_id
+                else await _discover_user_orgs()
+            )
             for org in orgs:
                 doc_results.extend(
                     await ingest_pending_uploads(
                         organization_id=org,
                         session_factory=session_factory,
-                        embedder=embedder,
+                        options=options,
                     )
                 )
 
@@ -179,7 +190,9 @@ async def _run_ingest(
 
 
 @library_group.command(name="ingest")
-@click.option("--run", "run_id", default=None, help="Ingest public evidence for one run id")
+@click.option(
+    "--run", "run_id", default=None, help="Ingest public evidence for one run id"
+)
 @click.option(
     "--pending",
     is_flag=True,
@@ -197,19 +210,6 @@ async def _run_ingest(
     default=None,
     help="Optional organization UUID scope",
 )
-@click.option(
-    "--model",
-    "model_name",
-    default=DEFAULT_MODEL_NAME,
-    show_default=True,
-    help="Embedding model identifier",
-)
-@click.option(
-    "--revision",
-    default=DEFAULT_MODEL_REVISION,
-    show_default=True,
-    help="Pinned embedding model revision",
-)
 @click.pass_context
 def ingest_command(
     ctx: click.Context,
@@ -217,8 +217,6 @@ def ingest_command(
     pending: bool,
     uploads: bool,
     organization_id: str | None,
-    model_name: str,
-    revision: str,
 ) -> None:
     """Ingest public run evidence or uploaded documents into the passage library."""
     selected = sum([run_id is not None, pending, uploads])
@@ -237,19 +235,23 @@ def ingest_command(
     try:
         summary = asyncio.run(
             _run_ingest(
-                run_id=run_id,
-                pending=pending,
-                uploads=uploads,
-                organization_id=parsed_org,
-                model_name=model_name,
-                revision=revision,
+                _IngestRequest(
+                    run_id=run_id,
+                    pending=pending,
+                    uploads=uploads,
+                    organization_id=parsed_org,
+                )
             )
         )
     except LookupError as exc:
         print_error(str(exc))
         raise click.exceptions.Exit(1) from exc
 
-    fmt = getattr(ctx.obj.get("formatter"), "format_type", "table") if ctx.obj else "table"
+    fmt = (
+        getattr(ctx.obj.get("formatter"), "format_type", "table")
+        if ctx.obj
+        else "table"
+    )
     if fmt == "json":
         click.echo(json.dumps(summary, indent=2))
     else:

@@ -29,7 +29,11 @@ from src.core.config import settings
 from src.core.contracts.locators import parse_locator
 from src.core.contracts.redaction import REDACTION_MARKER, snapshot_digest
 from src.core.library.embedder import DEFAULT_EMBEDDING_SPACE, EMBEDDING_DIMENSIONS
-from src.core.library.ingestion import ingest_document, ingest_pending_uploads
+from src.core.library.ingestion import (
+    IngestionOptions,
+    ingest_document,
+    ingest_pending_uploads,
+)
 from src.core.memory_encryption import MemoryEncryption
 from src.middleware.auth_middleware import get_jwt_service
 from src.middleware.tenant_context import TenantContext, get_tenant_context
@@ -117,7 +121,7 @@ async def _seed_upload(
         text_sha256=text_sha256_override or actual_sha,
         source_sha256=actual_sha,
     )
-    row = await UploadedDocumentRepository(session, cipher).create(
+    return await UploadedDocumentRepository(session, cipher).create(
         organization_id=org_id,
         user_id=user_id,
         filename=filename,
@@ -129,7 +133,6 @@ async def _seed_upload(
         expires_at=expires_at or (datetime.now(UTC) + timedelta(days=30)),
         page_count=len(pages),
     )
-    return row
 
 
 @pytest.mark.asyncio
@@ -185,10 +188,12 @@ async def test_upload_ingest_multibyte_pages_redaction_digest_and_no_text_or_log
                 doc.id,
                 organization_id=org_id,
                 session_factory=factory,
-                embedder=embedder,
-                cipher=cipher,
-                max_chars=55,
-                overlap_chars=15,
+                options=IngestionOptions(
+                    embedder=embedder,
+                    cipher=cipher,
+                    max_chars=55,
+                    overlap_chars=15,
+                ),
             )
 
         assert result.passages_stored >= 2
@@ -224,19 +229,9 @@ async def test_upload_ingest_multibyte_pages_redaction_digest_and_no_text_or_log
                 assert snapshot_digest(resolved_bytes) == row.passage_sha256
 
             # Sentinel and filename absent from every table dump and logs.
-            tables = list(
-                (
-                    await s.execute(
-                        text("SELECT name FROM sqlite_master WHERE type='table'")
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            for table_name in tables:
+            for table_name, table_obj in Base.metadata.tables.items():
                 dumped = "\n".join(
-                    str(r)
-                    for r in (await s.execute(text(f"SELECT * FROM {table_name}"))).all()
+                    str(r) for r in (await s.execute(select(table_obj))).all()
                 )
                 assert sentinel not in dumped, f"sentinel leaked in {table_name}"
                 assert filename not in dumped, f"filename leaked in {table_name}"
@@ -250,8 +245,7 @@ async def test_upload_ingest_multibyte_pages_redaction_digest_and_no_text_or_log
             bad_doc.id,
             organization_id=org_id,
             session_factory=factory,
-            embedder=bad_embedder,
-            cipher=cipher,
+            options=IngestionOptions(embedder=bad_embedder, cipher=cipher),
         )
         assert bad_res.passages_stored == 0
         assert bad_res.digest_mismatch == 1
@@ -285,8 +279,7 @@ async def test_user_delete_removes_passages_in_transaction_and_rollback_restores
             doc.id,
             organization_id=org_id,
             session_factory=factory,
-            embedder=_StubEmbedder(),
-            cipher=cipher,
+            options=IngestionOptions(embedder=_StubEmbedder(), cipher=cipher),
         )
 
         # Delete inside transaction; before commit, passages are gone. Rollback restores both!
@@ -363,8 +356,7 @@ async def test_gdpr_erasure_removes_user_passage_rows_in_transaction(
             doc.id,
             organization_id=org_id,
             session_factory=factory,
-            embedder=_StubEmbedder(),
-            cipher=cipher,
+            options=IngestionOptions(embedder=_StubEmbedder(), cipher=cipher),
         )
 
         async with factory() as s:
@@ -422,9 +414,11 @@ async def test_late_write_deleted_or_expired_stores_nothing(tmp_path: Path) -> N
             doc_del.id,
             organization_id=org_id,
             session_factory=factory,
-            embedder=_StubEmbedder(),
-            cipher=cipher,
-            on_before_lock=_delete_before_lock,
+            options=IngestionOptions(
+                embedder=_StubEmbedder(),
+                cipher=cipher,
+                on_before_lock=_delete_before_lock,
+            ),
         )
         assert res_del.passages_stored == 0
         assert res_del.skipped_deleted == 1
@@ -442,9 +436,11 @@ async def test_late_write_deleted_or_expired_stores_nothing(tmp_path: Path) -> N
             doc_exp.id,
             organization_id=org_id,
             session_factory=factory,
-            embedder=_StubEmbedder(),
-            cipher=cipher,
-            on_before_lock=_expire_before_lock,
+            options=IngestionOptions(
+                embedder=_StubEmbedder(),
+                cipher=cipher,
+                on_before_lock=_expire_before_lock,
+            ),
         )
         assert res_exp.passages_stored == 0
         assert res_exp.skipped_deleted == 1
@@ -490,8 +486,7 @@ async def test_expired_document_never_calls_decrypt_or_embedder_on_either_caller
             expired_doc.id,
             organization_id=org_id,
             session_factory=factory,
-            embedder=embedder,
-            cipher=spy_cipher,
+            options=IngestionOptions(embedder=embedder, cipher=spy_cipher),
         )
         assert direct_res.passages_stored == 0
         assert direct_res.skipped_deleted == 1
@@ -502,8 +497,7 @@ async def test_expired_document_never_calls_decrypt_or_embedder_on_either_caller
         backfill_res = await ingest_pending_uploads(
             organization_id=org_id,
             session_factory=factory,
-            embedder=embedder,
-            cipher=spy_cipher,
+            options=IngestionOptions(embedder=embedder, cipher=spy_cipher),
         )
         assert backfill_res == []
         assert spy_cipher.decrypt_calls == 0
@@ -512,26 +506,15 @@ async def test_expired_document_never_calls_decrypt_or_embedder_on_either_caller
         await engine.dispose()
 
 
-@pytest.mark.asyncio
-async def test_user_delete_and_erasure_cancel_running_ingestion_task(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(settings, "DOCUMENT_UPLOADS_ENABLED", True)
-    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", KEY)
+class _FakeAudit:
+    async def log_event(self, **_kw: Any) -> str:
+        return "audit"
 
-    cipher = MemoryEncryption(KEY)
-    factory, engine = await _make_db(tmp_path)
-    org_id = uuid.uuid4()
-    user_id = uuid.uuid4()
+    async def flush_buffer(self) -> None:
+        return None
 
-    async def override_session() -> Any:
-        async with factory() as session:
-            yield session
-            await session.commit()
 
-    async def override_tenant() -> TenantContext:
-        return TenantContext(user_id=str(user_id), organization_id=str(org_id))
-
+def _make_fake_jwt(user_id: uuid.UUID, org_id: uuid.UUID) -> Any:
     class _FakeJWT:
         async def validate_token(self, token: str) -> TokenPayload:
             now = datetime.now(UTC)
@@ -547,17 +530,68 @@ async def test_user_delete_and_erasure_cancel_running_ingestion_task(
         async def revoke_all_user_tokens(self, _uid: str) -> None:
             return None
 
-    class _FakeAudit:
-        async def log_event(self, **_kw: Any) -> str:
-            return "audit"
+    return _FakeJWT
 
-        async def flush_buffer(self) -> None:
-            return None
 
-    previous_overrides = dict(app.dependency_overrides)
-    previous_jobs = getattr(app.state, "document_jobs", None)
-    previous_audit = getattr(app.state, "audit_logger", None)
-    previous_purge = getattr(app.state, "document_purge_active", True)
+def _install_app_overrides(
+    *,
+    factory: async_sessionmaker[AsyncSession],
+    user_id: uuid.UUID,
+    org_id: uuid.UUID,
+    jobs: set[asyncio.Task[None]],
+) -> dict[str, Any]:
+    saved = {
+        "overrides": dict(app.dependency_overrides),
+        "jobs": getattr(app.state, "document_jobs", None),
+        "audit": getattr(app.state, "audit_logger", None),
+        "purge": getattr(app.state, "document_purge_active", True),
+    }
+
+    async def override_session() -> Any:
+        async with factory() as session:
+            yield session
+            await session.commit()
+
+    async def override_tenant() -> TenantContext:
+        return TenantContext(user_id=str(user_id), organization_id=str(org_id))
+
+    app.state.document_jobs = jobs
+    app.state.audit_logger = _FakeAudit()
+    app.state.document_purge_active = True
+    app.dependency_overrides[get_session] = override_session
+    app.dependency_overrides[get_tenant_context] = override_tenant
+    app.dependency_overrides[get_jwt_service] = _make_fake_jwt(user_id, org_id)
+    app.dependency_overrides[documents_routes.get_upload_library_session_factory] = (
+        lambda: factory
+    )
+    return saved
+
+
+def _restore_app_overrides(saved: dict[str, Any]) -> None:
+    app.dependency_overrides.clear()
+    app.dependency_overrides.update(saved["overrides"])
+    if saved["jobs"] is not None:
+        app.state.document_jobs = saved["jobs"]
+    if saved["audit"] is not None:
+        app.state.audit_logger = saved["audit"]
+    app.state.document_purge_active = saved["purge"]
+
+
+@pytest.mark.asyncio
+async def test_user_delete_and_erasure_cancel_running_ingestion_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "DOCUMENT_UPLOADS_ENABLED", True)
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", KEY)
+
+    cipher = MemoryEncryption(KEY)
+    factory, engine = await _make_db(tmp_path)
+    org_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    jobs: set[asyncio.Task[None]] = set()
+    saved = _install_app_overrides(
+        factory=factory, user_id=user_id, org_id=org_id, jobs=jobs
+    )
 
     try:
         async with factory() as s:
@@ -580,17 +614,6 @@ async def test_user_delete_and_erasure_cancel_running_ingestion_task(
             )
             await s.commit()
 
-        jobs: set[asyncio.Task[None]] = set()
-        app.state.document_jobs = jobs
-        app.state.audit_logger = _FakeAudit()
-        app.state.document_purge_active = True
-        app.dependency_overrides[get_session] = override_session
-        app.dependency_overrides[get_tenant_context] = override_tenant
-        app.dependency_overrides[get_jwt_service] = lambda: _FakeJWT()
-        app.dependency_overrides[
-            documents_routes.get_upload_library_session_factory
-        ] = lambda: factory
-
         started1 = asyncio.Event()
         started2 = asyncio.Event()
         cancelled_ids: list[uuid.UUID] = []
@@ -609,8 +632,7 @@ async def test_user_delete_and_erasure_cancel_running_ingestion_task(
         t2 = asyncio.create_task(
             _hang(doc2.id, started2), name=f"library-ingest:{doc2.id}"
         )
-        jobs.add(t1)
-        jobs.add(t2)
+        jobs.update({t1, t2})
         t1.add_done_callback(jobs.discard)
         t2.add_done_callback(jobs.discard)
         await started1.wait()
@@ -620,7 +642,6 @@ async def test_user_delete_and_erasure_cancel_running_ingestion_task(
         async with httpx.AsyncClient(
             transport=transport, base_url="http://test"
         ) as client:
-            # User delete cancels doc1's task and leaves doc2's task running.
             resp_del = await client.delete(
                 f"/api/v1/documents/{doc1.id}",
                 headers={"Authorization": "Bearer tok"},
@@ -630,7 +651,6 @@ async def test_user_delete_and_erasure_cancel_running_ingestion_task(
             assert t1.cancelled()
             assert not t2.done()
 
-            # Account erasure cancels doc2's task.
             resp_gdpr = await client.delete(
                 f"/api/v1/users/{user_id}/gdpr",
                 headers={"Authorization": "Bearer tok"},
@@ -639,13 +659,7 @@ async def test_user_delete_and_erasure_cancel_running_ingestion_task(
             assert doc2.id in cancelled_ids
             assert t2.cancelled()
     finally:
-        app.dependency_overrides.clear()
-        app.dependency_overrides.update(previous_overrides)
-        if previous_jobs is not None:
-            app.state.document_jobs = previous_jobs
-        if previous_audit is not None:
-            app.state.audit_logger = previous_audit
-        app.state.document_purge_active = previous_purge
+        _restore_app_overrides(saved)
         await engine.dispose()
 
 
@@ -846,9 +860,7 @@ async def test_post_documents_schedules_background_library_ingest_task(
     ingested_docs: list[uuid.UUID] = []
     ingested_event = asyncio.Event()
 
-    async def fake_ingest_document(
-        document_id: uuid.UUID, **_kwargs: Any
-    ) -> Any:
+    async def fake_ingest_document(document_id: uuid.UUID, **_kwargs: Any) -> Any:
         task = asyncio.current_task()
         if task is not None:
             scheduled_names.append(task.get_name())
@@ -857,53 +869,14 @@ async def test_post_documents_schedules_background_library_ingest_task(
         return None
 
     monkeypatch.setattr(documents_routes, "ingest_document", fake_ingest_document)
-
-    async def override_session() -> Any:
-        async with factory() as session:
-            yield session
-            await session.commit()
-
-    async def override_tenant() -> TenantContext:
-        return TenantContext(user_id=str(user_id), organization_id=str(org_id))
-
-    class _FakeJWT:
-        async def validate_token(self, token: str) -> TokenPayload:
-            now = datetime.now(UTC)
-            return TokenPayload(
-                sub=str(user_id),
-                email="u@example.com",
-                organization_id=str(org_id),
-                jti="jti",
-                iat=now,
-                exp=now + timedelta(minutes=5),
-            )
-
-    class _FakeAudit:
-        async def log_event(self, **_kw: Any) -> str:
-            return "audit"
-
-        async def flush_buffer(self) -> None:
-            return None
-
-    previous_overrides = dict(app.dependency_overrides)
-    previous_jobs = getattr(app.state, "document_jobs", None)
-    previous_audit = getattr(app.state, "audit_logger", None)
-    previous_purge = getattr(app.state, "document_purge_active", True)
+    saved = _install_app_overrides(
+        factory=factory, user_id=user_id, org_id=org_id, jobs=set()
+    )
 
     try:
         async with factory() as s:
             await _seed_user(s, org_id=org_id, user_id=user_id)
             await s.commit()
-
-        app.state.document_jobs = set()
-        app.state.audit_logger = _FakeAudit()
-        app.state.document_purge_active = True
-        app.dependency_overrides[get_session] = override_session
-        app.dependency_overrides[get_tenant_context] = override_tenant
-        app.dependency_overrides[get_jwt_service] = lambda: _FakeJWT()
-        app.dependency_overrides[
-            documents_routes.get_upload_library_session_factory
-        ] = lambda: factory
 
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(
@@ -912,7 +885,13 @@ async def test_post_documents_schedules_background_library_ingest_task(
             resp = await client.post(
                 "/api/v1/documents",
                 headers={"Authorization": "Bearer tok"},
-                files={"file": ("note.txt", b"Uploaded note body for library.", "text/plain")},
+                files={
+                    "file": (
+                        "note.txt",
+                        b"Uploaded note body for library.",
+                        "text/plain",
+                    )
+                },
             )
             assert resp.status_code == 201, resp.text
             doc_id = uuid.UUID(resp.json()["id"])
@@ -921,11 +900,5 @@ async def test_post_documents_schedules_background_library_ingest_task(
         assert ingested_docs == [doc_id]
         assert scheduled_names == [f"library-ingest:{doc_id}"]
     finally:
-        app.dependency_overrides.clear()
-        app.dependency_overrides.update(previous_overrides)
-        if previous_jobs is not None:
-            app.state.document_jobs = previous_jobs
-        if previous_audit is not None:
-            app.state.audit_logger = previous_audit
-        app.state.document_purge_active = previous_purge
+        _restore_app_overrides(saved)
         await engine.dispose()
