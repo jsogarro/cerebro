@@ -85,12 +85,14 @@ from src.core.contracts.trust import TrustClassification
 from src.core.tools import (
     NullEventPublisher,
     NullSecretProvider,
+    PromptIdentityVerifier,
     SecretProvider,
     ToolAuditEvent,
     ToolAuditStore,
     ToolBoundary,
     ToolEventPublisher,
 )
+from src.services.prompts.agent_prompts import build_prompt_identity_verifier
 
 SELF_ISSUED_SCOPE_PREFIX: Final[str] = "self-issued:"
 """Marks a capability scope that no authority granted.
@@ -575,6 +577,7 @@ def build_tool_boundary(
     audit_store: ToolAuditStore | None = None,
     event_publisher: ToolEventPublisher | None = None,
     clock: Any = None,
+    prompt_verifier: PromptIdentityVerifier | None = None,
 ) -> ToolBoundary:
     """Assemble a boundary with defaults that are visible rather than implied.
 
@@ -591,6 +594,7 @@ def build_tool_boundary(
         event_publisher=event_publisher or NullEventPublisher(),
         clock=clock or (lambda: datetime.now(UTC)),
         decide=decide_without_approver,
+        prompt_verifier=prompt_verifier or build_prompt_identity_verifier(),
     )
 
 
