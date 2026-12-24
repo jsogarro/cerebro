@@ -1,10 +1,12 @@
 """Repository for the append-only ``agent_evidence`` table.
 
 Follows the Wave 3 pattern used for ``agent_run_events``: ``record_evidence``
-is the only write path, nothing here ever updates or deletes a row (the
-append-only trigger installed by this wave's migration enforces that at the
-database level too), and every write copies its tenant boundary from the
-run it belongs to rather than re-deriving it.
+is the only insert path, rows are never deleted, and every write copies its
+tenant boundary from the run it belongs to rather than re-deriving it. The one
+permitted update is ``clear_upload_locator_annotations``, which reduces an
+``uploaded_document`` row's ``locator`` to its stored canonical span with no
+other column changed (enforced at the database level by
+``reject_agent_evidence_mutation()``).
 
 **The digest cross-check.** 4A's contract freeze named this as its own
 non-guarantee: ``Evidence.content_sha256`` is not cross-checked against its

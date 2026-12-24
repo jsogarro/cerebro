@@ -9,7 +9,7 @@ The persistence layer is SQLAlchemy 2.1 over an async engine (`asyncpg` on Postg
 | Async engine and session factory | Active | `init_db()` in the API lifespan | `src/models/db/session.py` (`init_db`, `get_session_factory`) |
 | Request-scoped session | Active | `SessionDep` | `src/models/db/session.py` (`get_session`) |
 | Soft-delete base model | Active | every `BaseModel` table | `src/models/db/base.py` (`BaseModel`) |
-| Append-only guard (ORM, plus a PostgreSQL trigger on four of the five; `agent_evidence` admits one update: reducing an upload row's locator to its stored span) | Active | five durable tables | `src/models/db/append_only.py` (`register_append_only`) |
+| Append-only guard (ORM, plus a PostgreSQL trigger on five of the six; `agent_evidence` admits one update: reducing an upload row's locator to its stored span) | Active | six durable tables | `src/models/db/append_only.py` (`register_append_only`) |
 | Tenant filter in repositories | Active | every repository read and write | `src/repositories/base.py` (`BaseRepository.apply_organization_scope`), `src/repositories/tenant_scope.py` (`scope_to_organization`) |
 | PostgreSQL row-level security policies | Active (PostgreSQL only) | migrations; context set by `get_tenant_context` | `alembic/versions/`, `src/middleware/tenant_context.py` (`set_postgres_tenant_context`) |
 | Alembic migrations at container start | Active | `docker/entrypoint.sh` | `alembic/env.py`, `alembic/versions/` |
