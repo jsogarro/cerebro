@@ -39,7 +39,11 @@ from ...middleware.tenant_context import TenantContext, get_tenant_context
 from ...models.execution_authority import ExecutionAuthorityReference
 from ...models.research_project import ResearchDepth
 from ..services.direct_execution_service import ResumeUnsupportedError
-from ..services.launch_errors import internal_error_exception, raise_launch_http_error
+from ..services.launch_errors import (
+    internal_error_exception,
+    raise_launch_http_error,
+    refuse_dry_run,
+)
 from ..services.masr_routing_service import MASRRoutingService
 from ..services.research_kernel import (
     ApplicationResearchKernel,
@@ -168,7 +172,7 @@ class IntelligentQueryRequest(BaseModel):
     )
     dry_run: bool = Field(
         default=False,
-        description="Record a cost-free dry-run launch through full admission",
+        description="Refused with DRY_RUN_UNAVAILABLE (422) when true; submit false for a live run",
     )
     mode: str | None = Field(
         default=None, description="Optional collaboration mode hint"
@@ -375,6 +379,7 @@ async def intelligent_research_query(
     replay semantics through ``start_intelligent_research``.
     """
     try:
+        refuse_dry_run(request.dry_run)
         logger.info(
             "intelligent_research_query_started",
             query_preview=redact_pii(request.query)[:100],
@@ -517,6 +522,7 @@ async def intelligent_analysis_query(
     Analysis-focused endpoint using the shared launch and authority contract.
     """
     try:
+        refuse_dry_run(request.dry_run)
         logger.info(
             "intelligent_analysis_query_started",
             query_preview=redact_pii(request.query)[:100],
@@ -580,6 +586,7 @@ async def intelligent_synthesis_query(
     Synthesis-focused endpoint using the shared launch and authority contract.
     """
     try:
+        refuse_dry_run(request.dry_run)
         logger.info(
             "intelligent_synthesis_query_started",
             query_preview=redact_pii(request.query)[:100],

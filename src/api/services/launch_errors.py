@@ -35,6 +35,16 @@ from src.repositories.run_lifecycle_repository import RunCapExceededError
 logger = get_logger()
 
 
+def refuse_dry_run(dry_run: bool) -> None:
+    """Refuse dry_run=True until a cost-free sample path exists."""
+    if dry_run:
+        raise WorkflowLaunchRejectedError(
+            "DRY_RUN_UNAVAILABLE",
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "Dry-run execution is unavailable; submit with dry_run=false for a live run",
+        )
+
+
 def map_launch_error(
     exc: Exception,
     *,
@@ -205,4 +215,5 @@ __all__ = [
     "internal_error_exception",
     "map_launch_error",
     "raise_launch_http_error",
+    "refuse_dry_run",
 ]

@@ -269,7 +269,7 @@ async def test_post_runs_launch_replay_conflict_and_validation(mounted_stack) ->
     payload = {
         "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
         "objective": secret_objective,
-        "dry_run": True,
+        "dry_run": False,
         "budget": {"max_cost_usd": "0.50", "max_total_tokens": 12000},
     }
 
@@ -337,7 +337,7 @@ async def test_post_runs_launch_replay_conflict_and_validation(mounted_stack) ->
     body = created.json()
     run_id = body["run_id"]
     assert body["workflow_id"] == DEFAULT_RESEARCH_WORKFLOW_ID
-    assert body["dry_run"] is True
+    assert body["dry_run"] is False
     assert body["parent_run_id"] is None
     assert body["replayed"] is False
     assert body["correlation_id"] == "corr-run-1"
@@ -349,7 +349,7 @@ async def test_post_runs_launch_replay_conflict_and_validation(mounted_stack) ->
     # GET /runs/{run_id} also exposes dry_run explicitly.
     fetched = await client.get(f"/api/v1/runs/{run_id}", headers=_auth(ORG_A, USER_A1))
     assert fetched.status_code == 200
-    assert fetched.json()["dry_run"] is True
+    assert fetched.json()["dry_run"] is False
 
     # Exact replay returns same run with zero second dispatch.
     replayed = await client.post(
@@ -418,7 +418,7 @@ async def test_post_runs_parent_restart_contract(mounted_stack) -> None:
     base = {
         "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
         "objective": "Summarize recent literature on sleep and memory",
-        "dry_run": True,
+        "dry_run": False,
     }
 
     # Unknown parent -> 404
@@ -563,7 +563,7 @@ async def test_post_runs_cancel_is_tenant_scoped_idempotent_and_reflects_cancell
         json={
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Summarize recent literature on sleep and memory",
-            "dry_run": True,
+            "dry_run": False,
         },
     )
     assert launched.status_code == 201, launched.text
@@ -608,7 +608,7 @@ async def test_research_results_survive_api_restart_via_persisted_artifact_and_i
         json={
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Summarize recent literature on sleep and memory",
-            "dry_run": True,
+            "dry_run": False,
             "project_id": project_id,
         },
     )
@@ -792,7 +792,7 @@ async def test_post_runs_project_id_validation_and_symmetric_idempotency_conflic
     base = {
         "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
         "objective": "Summarize recent literature on sleep and memory",
-        "dry_run": True,
+        "dry_run": False,
     }
 
     # Unknown and foreign-org project_id -> identical nondisclosing 404.
@@ -924,7 +924,7 @@ async def test_post_runs_concurrent_same_key_coalesces_integrity_error_and_confl
     same_payload = {
         "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
         "objective": "Summarize recent literature on sleep and memory",
-        "dry_run": True,
+        "dry_run": False,
     }
     resp_a, resp_b = await _run_raced_pair(
         "concurrent-same-key", same_payload, same_payload
@@ -945,12 +945,12 @@ async def test_post_runs_concurrent_same_key_coalesces_integrity_error_and_confl
         {
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Summarize literature on topic alpha",
-            "dry_run": True,
+            "dry_run": False,
         },
         {
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Summarize literature on topic beta",
-            "dry_run": True,
+            "dry_run": False,
         },
     )
     statuses = sorted([mismatch_a.status_code, mismatch_b.status_code])
@@ -1305,7 +1305,7 @@ async def test_research_results_prefers_latest_linked_run_and_skips_invalidated_
         json={
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Summarize recent literature on sleep and memory",
-            "dry_run": True,
+            "dry_run": False,
             "project_id": project_id,
         },
     )
@@ -1348,7 +1348,7 @@ async def test_research_results_prefers_latest_linked_run_and_skips_invalidated_
         json={
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Summarize recent literature on sleep and memory",
-            "dry_run": True,
+            "dry_run": False,
             "project_id": project_id,
         },
     )

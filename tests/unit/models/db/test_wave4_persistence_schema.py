@@ -1052,8 +1052,23 @@ def test_evidence_persists(session: Session) -> None:
 
 
 def test_evidence_span_uniqueness_scope_is_frozen() -> None:
-    assert frozenset({"run_id", "snapshot_artifact_id", "locator"}) in _unique_scopes(
-        AgentEvidence.__table__
+    scope = frozenset({"run_id", "snapshot_artifact_id", "locator"})
+    table = AgentEvidence.__table__
+    assert scope in _index_scopes(table, unique=True)
+    assert scope not in _unique_scopes(table)
+
+
+def test_evidence_span_uniqueness_predicate_excludes_canonical_upload_rows() -> None:
+    index = _index_named(AgentEvidence.__table__, "uq_agent_evidence_span")
+    expected = "source_type <> 'uploaded_document' OR locator LIKE '%|%'"
+    assert index.unique is True
+    assert str(index.dialect_options["postgresql"]["where"]) == expected
+    assert str(index.dialect_options["sqlite"]["where"]) == expected
+
+
+def test_evidence_span_keeps_a_plain_lookup_index() -> None:
+    assert frozenset({"run_id", "snapshot_artifact_id", "locator"}) in _index_scopes(
+        AgentEvidence.__table__, unique=False
     )
 
 
@@ -1066,6 +1081,50 @@ def test_the_same_span_cannot_be_recorded_twice(session: Session) -> None:
     session.add(_make_evidence(evidence_id="evidence-2"))
     with pytest.raises(IntegrityError):
         session.flush()
+
+
+def test_annotated_upload_span_cannot_be_recorded_twice(session: Session) -> None:
+    _seed_run_task_attempt(session)
+    session.add(_make_artifact())
+    session.flush()
+    session.add(
+        _make_evidence(
+            evidence_id="evidence-upload-ann-1",
+            source_type="uploaded_document",
+            locator="char:0-120|heading:A",
+        )
+    )
+    session.flush()
+    session.add(
+        _make_evidence(
+            evidence_id="evidence-upload-ann-2",
+            source_type="uploaded_document",
+            locator="char:0-120|heading:A",
+        )
+    )
+    with pytest.raises(IntegrityError):
+        session.flush()
+
+
+def test_canonical_upload_span_allows_distinct_evidence_ids(session: Session) -> None:
+    _seed_run_task_attempt(session)
+    session.add(_make_artifact())
+    session.flush()
+    session.add(
+        _make_evidence(
+            evidence_id="evidence-upload-canon-1",
+            source_type="uploaded_document",
+            locator="char:0-120",
+        )
+    )
+    session.add(
+        _make_evidence(
+            evidence_id="evidence-upload-canon-2",
+            source_type="uploaded_document",
+            locator="char:0-120",
+        )
+    )
+    session.flush()
 
 
 def test_a_different_locator_on_the_same_artifact_is_a_distinct_span(
