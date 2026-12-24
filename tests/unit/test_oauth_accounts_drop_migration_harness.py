@@ -13,6 +13,7 @@ Verifies without Docker or any live database connection:
 from __future__ import annotations
 
 import inspect
+import os
 import re
 import subprocess
 import sys
@@ -922,6 +923,309 @@ async def test_url_validation_errors_never_leak_passwords_or_url_values(
     assert_sanitized(srv_exc.value)
 
     assert engine_calls == []
+
+
+def _run_pytest_subprocess(
+    *args: str,
+    env_overrides: dict[str, str] | None = None,
+    pythonpath_entries: tuple[Path, ...] = (),
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env.pop("MIGRATION_TEST_DATABASE_URL", None)
+    env.pop("PYTEST_CURRENT_TEST", None)
+    env["DOCKER_HOST"] = "unix:///nonexistent/docker.sock"
+    if env_overrides:
+        env.update(env_overrides)
+    if pythonpath_entries:
+        existing = env.get("PYTHONPATH", "")
+        prefix = os.pathsep.join(str(p) for p in (*pythonpath_entries, REPO_ROOT))
+        env["PYTHONPATH"] = f"{prefix}{os.pathsep}{existing}" if existing else prefix
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "--no-cov", "-o", "addopts=", *args],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def _parse_setup_plan_fixtures(stdout: str) -> dict[str, set[str]]:
+    fixtures_by_nodeid: dict[str, set[str]] = {}
+    for line in stdout.splitlines():
+        match = re.match(
+            r"^\s*(tests/\S+)\s+\(fixtures used:\s*([^)]+)\)\s*$",
+            line,
+        )
+        if match:
+            nodeid = match.group(1)
+            fixtures = {
+                name.strip() for name in match.group(2).split(",") if name.strip()
+            }
+            fixtures_by_nodeid[nodeid] = fixtures
+    return fixtures_by_nodeid
+
+
+def test_migration_server_repr_and_str_hide_url_and_credentials() -> None:
+    external = drop_mod._MigrationServer(
+        url="postgresql://tester:S3CR3T_REPR_PW@127.0.0.1:5432/shared_base?ssl=disable",
+        is_ephemeral=False,
+    )
+    ephemeral = drop_mod._MigrationServer(
+        url="postgresql://pguser:S3CR3T_EPH_PW@127.0.0.1:54321/testdb",
+        is_ephemeral=True,
+    )
+
+    assert repr(external) == "_MigrationServer(is_ephemeral=False)"
+    assert str(external) == "_MigrationServer(is_ephemeral=False)"
+    assert repr(ephemeral) == "_MigrationServer(is_ephemeral=True)"
+    assert str(ephemeral) == "_MigrationServer(is_ephemeral=True)"
+
+    for rendered in (repr(external), str(external), repr(ephemeral), str(ephemeral)):
+        for secret in (
+            "S3CR3T_REPR_PW",
+            "S3CR3T_EPH_PW",
+            "tester",
+            "pguser",
+            "127.0.0.1",
+            "shared_base",
+            "testdb",
+            "postgresql://",
+        ):
+            assert secret not in rendered
+
+    assert external.url.endswith("/shared_base?ssl=disable")
+    assert external == drop_mod._MigrationServer(
+        url=external.url,
+        is_ephemeral=False,
+    )
+    assert external != drop_mod._MigrationServer(
+        url="postgresql://other:pw@127.0.0.1:5432/other_db",
+        is_ephemeral=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("bad_url", "forbidden_tokens"),
+    [
+        (
+            "postgresql://tester:S3CR3T\uff0fPW@127.0.0.1:5432/shared_base",
+            ("S3CR3T\uff0fPW", "S3CR3T", "127.0.0.1", "tester", "shared_base"),
+        ),
+        (
+            "postgresql://tester:S3CR3T[PW]@S3CR3T_HOST:5432/shared_base",
+            ("S3CR3T", "S3CR3T_HOST", "tester", "shared_base"),
+        ),
+        (
+            "postgresql://tester:S3CR3T_PW@127.0.0.1:5432/shared_base?S3CR3T_KEY=S3CR3T_VAL",
+            (
+                "S3CR3T_PW",
+                "S3CR3T_KEY",
+                "S3CR3T_VAL",
+                "127.0.0.1",
+                "tester",
+                "shared_base",
+            ),
+        ),
+    ],
+)
+def test_pytest_rendered_fixture_failure_never_leaks_invalid_migration_url(
+    bad_url: str,
+    forbidden_tokens: tuple[str, ...],
+) -> None:
+    proc = _run_pytest_subprocess(
+        "-vv",
+        "--tb=long",
+        "--showlocals",
+        "tests/integration/test_oauth_accounts_drop_migration.py"
+        "::test_oauth_accounts_drop_migration_round_trip",
+        env_overrides={"MIGRATION_TEST_DATABASE_URL": bad_url},
+    )
+    output = f"{proc.stdout}\n{proc.stderr}"
+
+    assert proc.returncode != 0
+    assert "Invalid PostgreSQL server URL" in output
+    assert "_normalize_server_url" not in output
+    assert "_raw_query_items" not in output
+    assert "postgres_container" not in output
+    assert "redis_container" not in output
+    for token in forbidden_tokens:
+        assert token not in output
+
+
+def test_pytest_rendered_test_failure_with_valid_migration_server_hides_url(
+    tmp_path: Path,
+) -> None:
+    test_file = tmp_path / "test_valid_server_failure.py"
+    test_file.write_text(
+        "from tests.integration.test_oauth_accounts_drop_migration import (\n"
+        "    _MigrationServer,\n"
+        "    migration_server_fixture,\n"
+        ")\n\n"
+        "migration_server = migration_server_fixture\n\n\n"
+        "def test_fails_while_holding_valid_server(\n"
+        "    migration_server: _MigrationServer,\n"
+        ") -> None:\n"
+        "    assert migration_server.is_ephemeral\n",
+        encoding="utf-8",
+    )
+
+    proc = _run_pytest_subprocess(
+        "-p",
+        "no:cacheprovider",
+        "-vv",
+        "--tb=long",
+        "--showlocals",
+        str(test_file),
+        env_overrides={
+            "MIGRATION_TEST_DATABASE_URL": (
+                "postgresql://tester:S3CR3T_VALID_PW@127.0.0.1:5432/shared_base?ssl=disable"
+            )
+        },
+        pythonpath_entries=(REPO_ROOT,),
+    )
+    output = f"{proc.stdout}\n{proc.stderr}"
+
+    assert proc.returncode != 0
+    assert "_MigrationServer(is_ephemeral=False)" in output
+    for secret in (
+        "S3CR3T_VALID_PW",
+        "tester",
+        "127.0.0.1",
+        "shared_base",
+        "postgresql://",
+    ):
+        assert secret not in output
+
+
+def test_external_migration_tests_do_not_resolve_conftest_container_fixtures_and_preserve_suite_cleanup() -> (
+    None
+):
+    migration_nodeids = (
+        "tests/integration/test_oauth_accounts_drop_migration.py::test_oauth_accounts_drop_migration_round_trip",
+        "tests/integration/test_oauth_accounts_drop_migration.py::test_oauth_accounts_drop_migration_is_repeatable_on_reused_server_url",
+        "tests/integration/test_oauth_accounts_drop_migration.py::test_oauth_accounts_drop_migration_ignores_inherited_migration_database_url",
+        "tests/integration/test_oauth_accounts_drop_migration.py::test_oauth_accounts_drop_migration_force_drops_live_target_and_preserves_sibling",
+    )
+    forbidden_fixtures = {
+        "postgres_container",
+        "redis_container",
+        "test_engine",
+        "db_session",
+        "redis_client",
+    }
+    ext_env = {
+        "MIGRATION_TEST_DATABASE_URL": (
+            "postgresql://tester:pw@127.0.0.1:5432/shared_base?ssl=disable"
+        )
+    }
+
+    isolated_proc = _run_pytest_subprocess(
+        "--setup-plan",
+        "tests/integration/test_oauth_accounts_drop_migration.py",
+        env_overrides=ext_env,
+    )
+    assert isolated_proc.returncode == 0, isolated_proc.stdout + isolated_proc.stderr
+    for forbidden in forbidden_fixtures:
+        assert forbidden not in isolated_proc.stdout
+    isolated_fixtures = _parse_setup_plan_fixtures(isolated_proc.stdout)
+    for nodeid in migration_nodeids:
+        assert nodeid in isolated_fixtures
+        assert "migration_server" in isolated_fixtures[nodeid]
+        assert isolated_fixtures[nodeid].isdisjoint(forbidden_fixtures)
+
+    mixed_proc = _run_pytest_subprocess(
+        "--setup-plan",
+        "tests/integration/test_oauth_accounts_drop_migration.py",
+        "tests/integration/test_pilot_run_reader.py",
+        env_overrides=ext_env,
+    )
+    assert mixed_proc.returncode == 0, mixed_proc.stdout + mixed_proc.stderr
+    mixed_fixtures = _parse_setup_plan_fixtures(mixed_proc.stdout)
+    for nodeid in migration_nodeids:
+        assert nodeid in mixed_fixtures
+        assert "migration_server" in mixed_fixtures[nodeid]
+        assert mixed_fixtures[nodeid].isdisjoint(forbidden_fixtures)
+
+    normal_nodeid = (
+        "tests/integration/test_pilot_run_reader.py"
+        "::test_reader_returns_the_terminal_usage_and_wall_time"
+    )
+    assert normal_nodeid in mixed_fixtures
+    assert {
+        "cleanup_database",
+        "cleanup_redis",
+        "db_session",
+        "test_engine",
+        "postgres_container",
+        "redis_client",
+        "redis_container",
+    } <= mixed_fixtures[normal_nodeid]
+
+
+def test_external_migration_tests_execute_without_starting_any_container_fixtures(
+    tmp_path: Path,
+) -> None:
+    plugin_file = tmp_path / "external_pg_fake_plugin.py"
+    plugin_file.write_text(
+        "from __future__ import annotations\n"
+        "from pathlib import Path\n"
+        "import subprocess\n"
+        "from types import SimpleNamespace\n"
+        "from typing import Any\n\n"
+        "import sqlalchemy.ext.asyncio as sa_asyncio\n"
+        "from tests.integration import conftest as integration_conftest\n"
+        "from tests.integration import container_lifecycle\n"
+        "from tests.integration import test_oauth_accounts_drop_migration as drop_mod\n"
+        "from tests.unit.test_oauth_accounts_drop_migration_harness import _FakeAsyncEngine\n\n\n"
+        "def _forbid_container(*_args: Any, **_kwargs: Any) -> Any:\n"
+        "    raise AssertionError('container fixture must not run in external-server mode')\n\n\n"
+        "def pytest_configure() -> None:\n"
+        "    container_lifecycle.managed_postgres_container = _forbid_container  # type: ignore[assignment]\n"
+        "    container_lifecycle.managed_redis_container = _forbid_container  # type: ignore[assignment]\n"
+        "    integration_conftest.managed_postgres_container = _forbid_container  # type: ignore[assignment]\n"
+        "    integration_conftest.managed_redis_container = _forbid_container  # type: ignore[assignment]\n"
+        "    drop_mod.managed_postgres_container = _forbid_container  # type: ignore[assignment]\n\n"
+        "    executed: list[tuple[str, str, dict[str, Any] | None]] = []\n"
+        "    disposed: list[str] = []\n"
+        "    dropped_dbs: set[str] = set()\n\n"
+        "    def fake_engine(url: str, **kwargs: Any) -> _FakeAsyncEngine:\n"
+        "        return _FakeAsyncEngine(\n"
+        "            url,\n"
+        "            kwargs,\n"
+        "            executed,\n"
+        "            disposed,\n"
+        "            existing_roles={'cerebro_app', 'cerebro_maint'},\n"
+        "            dropped_dbs=dropped_dbs,\n"
+        "        )\n\n"
+        "    real_run = subprocess.run\n\n"
+        "    def fake_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:\n"
+        "        if isinstance(cmd, list) and cmd and Path(str(cmd[0])).name == 'alembic':\n"
+        "            return SimpleNamespace(returncode=0, stdout='', stderr='')\n"
+        "        return real_run(cmd, *args, **kwargs)\n\n"
+        "    sa_asyncio.create_async_engine = fake_engine  # type: ignore[assignment]\n"
+        "    drop_mod.create_async_engine = fake_engine  # type: ignore[assignment]\n"
+        "    subprocess.run = fake_run  # type: ignore[assignment]\n",
+        encoding="utf-8",
+    )
+
+    proc = _run_pytest_subprocess(
+        "-p",
+        "external_pg_fake_plugin",
+        "tests/integration/test_oauth_accounts_drop_migration.py",
+        env_overrides={
+            "MIGRATION_TEST_DATABASE_URL": (
+                "postgresql://tester:S3CR3T_EXT_PW@127.0.0.1:5432/shared_base?ssl=disable"
+            )
+        },
+        pythonpath_entries=(tmp_path,),
+    )
+    output = f"{proc.stdout}\n{proc.stderr}"
+
+    assert proc.returncode == 0, output
+    assert "4 passed" in output
+    assert "S3CR3T_EXT_PW" not in output
 
 
 @pytest.mark.asyncio

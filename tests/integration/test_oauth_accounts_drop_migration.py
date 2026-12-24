@@ -14,8 +14,8 @@ import subprocess
 import sys
 import uuid
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager, suppress
-from dataclasses import dataclass
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
@@ -89,7 +89,7 @@ _ASYNCPG_CONNECT_SIGNATURE = inspect.signature(asyncpg.connect)
 
 @dataclass(frozen=True)
 class _MigrationServer:
-    url: str
+    url: str = field(repr=False)
     is_ephemeral: bool = False
 
 
@@ -482,9 +482,23 @@ def _migration_server() -> Iterator[_MigrationServer]:
         yield _MigrationServer(url=_normalize_server_url(raw_url), is_ephemeral=True)
 
 
+@pytest.fixture(autouse=True)
+def cleanup_database() -> None:
+    """Isolate this module from conftest's Docker-backed Postgres cleanup fixture."""
+
+
+@pytest.fixture(autouse=True)
+def cleanup_redis() -> None:
+    """Isolate this module from conftest's Docker-backed Redis cleanup fixture."""
+
+
 @pytest.fixture(name="migration_server", scope="module")
 def migration_server_fixture() -> Iterator[_MigrationServer]:
-    with _migration_server() as server:
+    with ExitStack() as stack:
+        try:
+            server = stack.enter_context(_migration_server())
+        except ValueError:
+            pytest.fail("Invalid PostgreSQL server URL", pytrace=False)
         yield server
 
 
