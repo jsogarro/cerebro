@@ -86,13 +86,40 @@ def _run(command: list[str], url: str, **env: str) -> None:
     result = subprocess.run(
         command,
         cwd=REPO_ROOT,
-        env={**os.environ, "DATABASE_URL": url, **env},
+        env={
+            **os.environ,
+            "DATABASE_URL": url,
+            "MIGRATION_DATABASE_URL": url,
+            **env,
+        },
         capture_output=True,
         text=True,
         timeout=300,
         check=False,
     )
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+
+
+def test_run_pins_migration_database_url_over_inherited_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target_url = "postgresql://container_user:pw@127.0.0.1:55432/container_db"
+    monkeypatch.setenv(
+        "MIGRATION_DATABASE_URL",
+        "postgresql://unrelated:pw@other-host:5432/unrelated_db",
+    )
+    _run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import os; "
+                f"assert os.environ['DATABASE_URL'] == {target_url!r}; "
+                f"assert os.environ['MIGRATION_DATABASE_URL'] == {target_url!r}"
+            ),
+        ],
+        target_url,
+    )
 
 
 def _apply_roles(url: str) -> None:
