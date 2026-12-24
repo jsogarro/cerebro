@@ -11104,7 +11104,10 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
             f"{container.get_container_host_ip()}:{container.get_exposed_port(5432)}"
             f"/{container.dbname}"
         )
+        from sqlalchemy.pool import NullPool
+
         engine = create_async_engine(pg_url, echo=False)
+        bound_engine = create_async_engine(pg_url, echo=False, poolclass=NullPool)
         try:
             async with engine.begin() as conn:
                 await conn.run_sync(Base.metadata.create_all)
@@ -11290,11 +11293,19 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
 
             # 4. Clean AsyncSession bound to a caller-supplied PostgreSQL AsyncConnection
             # preserves inherited isolation (not pinned) and explicit modes on success and failure.
-            async with engine.connect() as caller_conn:
+            # Use bound_engine (NullPool) so caller_conn starts genuinely unpinned:
+            # sections 1-2 used execution_options(isolation_level=...) on `engine`'s
+            # pooled connection, which SQLAlchemy's asyncpg reset_isolation_level pins
+            # to default_isolation_level upon pool return.
+            async with bound_engine.connect() as caller_conn:
                 assert not caller_conn.in_transaction()
                 assert (
                     "isolation_level"
                     not in caller_conn.sync_connection.get_execution_options()
+                )
+                raw_bound = await caller_conn.get_raw_connection()
+                assert (
+                    getattr(raw_bound.dbapi_connection, "isolation_level", None) is None
                 )
                 async with caller_conn.begin():
                     initial_iso = (
@@ -11592,7 +11603,7 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
                     # Confirm a subsequent normal session transaction on a fresh
                     # connection honors the restored session-level isolation_level.
                     async with (
-                        engine.connect() as verify_conn,
+                        bound_engine.connect() as verify_conn,
                         AsyncSession(
                             bind=verify_conn,
                             expire_on_commit=False,
@@ -11838,4 +11849,5 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
             finally:
                 await ac_engine.dispose()
         finally:
+            await bound_engine.dispose()
             await engine.dispose()
