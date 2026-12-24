@@ -440,8 +440,8 @@ async def test_trigger_allows_only_canonical_upload_locator_clear_and_rejects_re
         fn_def = (
             await conn.execute(
                 text(
-                    "SELECT pg_get_functiondef("
-                    "'reject_agent_evidence_mutation()'::regproc)"
+                    "SELECT pg_get_functiondef(oid) FROM pg_proc "
+                    "WHERE proname = 'reject_agent_evidence_mutation'"
                 )
             )
         ).scalar_one()
@@ -538,12 +538,16 @@ async def test_inflight_attach_waits_and_is_cleared_before_retention_purge(
     monkeypatch.setattr(di, "_clear_expired_upload_annotations", _observing_clear)
     monkeypatch.setattr(UploadedDocumentRepository, "purge_expired", _observing_purge)
 
+    real_sleep = asyncio.sleep
+
     async def _one_sweep() -> None:
-        async def _stop(_interval: float) -> None:
+        async def _stop(interval: float) -> None:
+            if interval != 10.0:
+                await real_sleep(interval)
+                return
             sweep_done.set()
             raise asyncio.CancelledError
 
-        original_sleep = di.asyncio.sleep
         di.asyncio.sleep = _stop  # type: ignore[assignment]
         try:
             with pytest.raises(asyncio.CancelledError):
@@ -553,7 +557,7 @@ async def test_inflight_attach_waits_and_is_cleared_before_retention_purge(
                     app_session_factory=app_factory,
                 )
         finally:
-            di.asyncio.sleep = original_sleep  # type: ignore[assignment]
+            di.asyncio.sleep = real_sleep  # type: ignore[assignment]
 
     async with tenant_session(app_factory, ORG_A) as attach_session:
         # Attach passes expiry check and acquires FOR SHARE on uploaded_documents.
@@ -581,7 +585,7 @@ async def test_inflight_attach_waits_and_is_cleared_before_retention_purge(
 
         sweep_task = asyncio.create_task(_one_sweep())
         await asyncio.wait_for(clear_started.wait(), timeout=5.0)
-        await asyncio.sleep(0.2)
+        await real_sleep(0.2)
         # Step b's lock_documents FOR UPDATE itself must be blocked by attach's
         # FOR SHARE, so step b cannot finish and step c cannot start yet.
         assert not clear_finished.is_set()
