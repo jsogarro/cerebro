@@ -112,11 +112,11 @@ services:
       - source: jwt_public_key
         target: jwt_public.pem
     read_only: true
+    pids_limit: 256
     volumes:
       - source_snapshots_prod:/var/lib/cerebro/source_snapshots
     tmpfs:
-      - /tmp
-      - /var/cache/nginx
+      - /tmp:size=256m,mode=1777
 
   # PostgreSQL Database (Production)
   postgres:
