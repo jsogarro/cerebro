@@ -13,11 +13,12 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
+import pytest_asyncio
 from cryptography.fernet import Fernet
 from langchain_core.messages import AIMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from src.agents.critique.model import GeminiReviewModel
 from src.api.services.cost_read_service import CostReadService
@@ -29,6 +30,7 @@ from src.models.db.document_revision import DocumentRevision
 from src.models.db.model_call_reservation import ModelCallReservation
 from src.models.db.session import tenant_session
 from src.models.db.uploaded_document import UploadedDocument
+from src.models.db.user import User
 from src.repositories.critique_repository import (
     CRITIQUE_DEADLINE_S,
     REVISION_DEADLINE_S,
@@ -64,11 +66,33 @@ __all__ = [
     "server_fixture",
 ]
 
-pytestmark = [pytest.mark.integration, pytest.mark.slow]
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.slow,
+    pytest.mark.asyncio(loop_scope="module"),
+]
 
 KEY = Fernet.generate_key().decode()
 ORG_A, USER_A = uuid.uuid4(), uuid.uuid4()
 ORG_B, USER_B = uuid.uuid4(), uuid.uuid4()
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module", autouse=True)
+async def _seed_users(engines: dict[str, AsyncEngine]) -> None:
+    """Seed parent user rows once per module so uploaded_documents FK holds."""
+    sessions = async_sessionmaker(engines["admin"], expire_on_commit=False)
+    async with sessions() as session:
+        for org, user_id in ((ORG_A, USER_A), (ORG_B, USER_B)):
+            session.add(
+                User(
+                    id=user_id,
+                    organization_id=org,
+                    email=f"{user_id}@example.com",
+                    username=str(user_id),
+                    hashed_password="x",
+                )
+            )
+        await session.commit()
 
 
 def _chat(model_id: str = CRITIQUE_MODEL_ID) -> ChatGoogleGenerativeAI:
