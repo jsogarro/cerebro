@@ -6432,6 +6432,17 @@ async def test_begin_postgres_repeatable_read_on_connection_orders_before_existi
         await engine.dispose()
 
 
+def _raise_after_begin(_s: Any, _tx: Any, _sync_conn: Any) -> None:
+    raise RuntimeError("boom-after-begin")
+
+
+async def _reset_session_and_conn(sess: Any, conn: Any) -> None:
+    if sess.in_transaction():
+        await sess.rollback()
+    if conn.in_transaction():
+        await conn.rollback()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("join_mode", ("conditional_savepoint", "create_savepoint"))
 async def test_begin_postgres_repeatable_read_on_connection_handles_session_level_isolation_level_and_restores_on_failure(
@@ -6524,37 +6535,27 @@ async def test_begin_postgres_repeatable_read_on_connection_handles_session_leve
                         "isolation_level": "SERIALIZABLE",
                         "logging_token": "req-iso",
                     }
-                    await sess.rollback()
-                    if conn.in_transaction():
-                        await conn.rollback()
+                    await _reset_session_and_conn(sess, conn)
                     assert not sess.in_transaction()
                     assert not conn.in_transaction()
 
                     # 2. Failure inside after_begin: session execution_options are
                     # still restored and connection remains unpinned.
-                    def _failing_after_begin(
-                        _s: Any, _tx: Any, _sync_conn: Any
-                    ) -> None:
-                        raise RuntimeError("boom-after-begin")
-
                     event.listen(
-                        sess.sync_session, "after_begin", _failing_after_begin
+                        sess.sync_session, "after_begin", _raise_after_begin
                     )
                     try:
                         with pytest.raises(RuntimeError, match="boom-after-begin"):
                             await _begin_postgres_repeatable_read_on_connection(sess)
                     finally:
                         event.remove(
-                            sess.sync_session, "after_begin", _failing_after_begin
+                            sess.sync_session, "after_begin", _raise_after_begin
                         )
                     assert dict(sess.sync_session.execution_options) == {
                         "isolation_level": "SERIALIZABLE",
                         "logging_token": "req-iso",
                     }
-                    if sess.in_transaction():
-                        await sess.rollback()
-                    if conn.in_transaction():
-                        await conn.rollback()
+                    await _reset_session_and_conn(sess, conn)
                     assert (
                         "isolation_level"
                         not in conn.sync_connection.get_execution_options()
@@ -6586,9 +6587,7 @@ async def test_begin_postgres_repeatable_read_on_connection_handles_session_leve
                         )
                         == "SERIALIZABLE"
                     )
-                    await sess.rollback()
-                    if conn.in_transaction():
-                        await conn.rollback()
+                    await _reset_session_and_conn(sess, conn)
             finally:
                 event.remove(SyncSession, "after_begin", _class_after_begin)
     finally:
@@ -6783,8 +6782,7 @@ def test_strip_nested_url_userinfo_and_source_uri_scale_linearly_on_delimiter_ru
                 out = _strip_nested_url_userinfo(val)
                 dt = time.perf_counter() - t0
                 assert out == val
-                if dt < best:
-                    best = dt
+                best = min(best, dt)
             return best
 
         t_small = _best_time(small)
