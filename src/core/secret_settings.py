@@ -229,10 +229,9 @@ def _add_url_password_secrets(
         if not isinstance(raw, str):
             continue
         for candidate in _url_password_candidates(raw):
-            cleaned = candidate.strip()
-            if len(cleaned) >= MIN_REDACTABLE_SECRET_LENGTH:
+            if candidate.strip() and len(candidate) >= MIN_REDACTABLE_SECRET_LENGTH:
                 key = f"{name}:password" if idx == 0 else f"{name}:password:{idx}"
-                secrets[key] = cleaned
+                secrets[key] = candidate
                 idx += 1
 
 

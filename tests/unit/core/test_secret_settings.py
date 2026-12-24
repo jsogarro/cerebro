@@ -56,3 +56,74 @@ def test_configured_secret_values_includes_db_and_redis_passwords_across_consume
     otel_vals = _default_secret_values()
     assert "shared-db-password-9911" in otel_vals
     assert "shared-redis-password-8822" in otel_vals
+
+
+def test_url_password_with_boundary_whitespace_is_redacted_across_all_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.api.services.evidence_service import _configured_secrets
+    from src.core import otel
+    from src.core.acquisition.resolution import resolve_redacted_excerpt
+    from src.core.claims._provenance_redaction import _SecretMatcher
+    from src.core.config import settings
+    from src.core.secret_settings import configured_secret_values
+
+    pw_leading = " AbCd123"
+    pw_trailing = "ZyXw987 "
+    assert len(pw_leading) == 8
+    assert len(pw_trailing) == 8
+
+    monkeypatch.setattr(
+        settings,
+        "DATABASE_URL",
+        "postgresql+asyncpg://user:%20AbCd123@db.internal/app",
+    )
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setattr(
+        settings,
+        "REDIS_URL",
+        "redis://:ZyXw987%20@redis.internal:6379/0",
+    )
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.setattr(
+        settings,
+        "MAINTENANCE_DATABASE_URL",
+        "postgresql+asyncpg://user:%20%20%20%20%20%20%20%20@db.internal/app",
+    )
+    monkeypatch.delenv("MAINTENANCE_DATABASE_URL", raising=False)
+
+    collected = configured_secret_values()
+    assert pw_leading in collected
+    assert pw_trailing in collected
+    assert "        " not in collected
+
+    # Evidence path
+    evidence_secrets = frozenset(_configured_secrets().values())
+    assert pw_leading in evidence_secrets
+    assert pw_trailing in evidence_secrets
+    assert (
+        resolve_redacted_excerpt(
+            "char:0-8", pw_leading.encode("utf-8"), known_secret_values=evidence_secrets
+        )
+        == "[REDACTED]"
+    )
+    assert (
+        resolve_redacted_excerpt(
+            "char:0-8",
+            pw_trailing.encode("utf-8"),
+            known_secret_values=evidence_secrets,
+        )
+        == "[REDACTED]"
+    )
+
+    # Provenance path
+    matcher = _SecretMatcher.build(collected)
+    assert matcher.redact_text(f"char:0-8|v={pw_leading}") == "char:0-8|v=[REDACTED]"
+    assert matcher.redact_text(f"char:0-8|v={pw_trailing}") == "char:0-8|v=[REDACTED]"
+
+    # OTel path
+    otel_secrets = otel._default_secret_values()
+    assert pw_leading in otel_secrets
+    assert pw_trailing in otel_secrets
+    assert otel._redact_string(pw_leading, otel_secrets) == "[REDACTED]"
+    assert otel._redact_string(pw_trailing, otel_secrets) == "[REDACTED]"
