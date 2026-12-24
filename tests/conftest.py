@@ -25,6 +25,18 @@ os.environ["REDIS_URL"] = "redis://localhost:6379/15"
 os.environ["SECRET_KEY"] = "test-secret-key-that-is-at-least-32-characters-long"
 os.environ["ENABLE_RATE_LIMITING"] = "false"
 
+# CEREBRO_DISABLE_DOTENV stops .env loading, not keys a developer's shell exports;
+# those would route unit tests to live providers. Live evals opt back in.
+if os.environ.get("ENABLE_LIVE_EVAL") != "1":
+    for _provider_env in (
+        "OPENROUTER_API_KEY",
+        "OPENROUTER_ENABLED",
+        "OPEN_ROUTER_API_BASE",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ):
+        os.environ.pop(_provider_env, None)
+
 
 class _SuccessfulDurableAuditLogger:
     """In-memory durable double for clients that bypass application lifespan."""

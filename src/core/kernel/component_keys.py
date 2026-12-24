@@ -42,6 +42,31 @@ API_AGENT_KEYS: dict[AgentType, RegistryKey[type[BaseAgent]]] = {
     for agent_type in AgentType
 }
 
+PUBLIC_INPUT_KEYS: dict[AgentType, frozenset[str]] = {
+    AgentType.LITERATURE_REVIEW: frozenset(
+        {"domains", "max_sources", "year_start", "year_end", "depth_level"}
+    ),
+    AgentType.CITATION: frozenset({"sources", "style", "export_formats"}),
+    AgentType.COMPARATIVE_ANALYSIS: frozenset(
+        {
+            "items",
+            "criteria",
+            "comparison_data",
+            "alpha",
+            "confidence_level",
+            "correlation_method",
+            "generate_visual",
+        }
+    ),
+    AgentType.METHODOLOGY: frozenset({"research_question", "research_type", "scope"}),
+    AgentType.SYNTHESIS: frozenset(),
+    AgentType.VERIFICATION: frozenset({"content"}),
+    AgentType.FINANCIAL_ANALYSIS: frozenset(),
+    AgentType.VALUATION: frozenset(),
+    AgentType.RISK_ASSESSMENT: frozenset(),
+    AgentType.FINANCIAL_CALCULATOR: frozenset(),
+}
+
 SUPERVISOR_KEYS: dict[str, RegistryKey[type[BaseSupervisor]]] = {
     name: RegistryKey(RegistryNamespace.SUPERVISOR, name)
     for name in ("analytics", "content", "finance", "research")
@@ -95,6 +120,7 @@ __all__ = [
     "DIRECT_AGENT_WORKFLOW_KEY",
     "DOMAIN_KEYS",
     "PROVIDER_KEYS",
+    "PUBLIC_INPUT_KEYS",
     "ROUTED_RESEARCH_WORKFLOW_KEY",
     "SUPERVISOR_KEYS",
 ]

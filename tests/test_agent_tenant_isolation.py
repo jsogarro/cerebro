@@ -191,6 +191,94 @@ async def test_client_cannot_spoof_organization_in_body(
 
 
 @pytest.mark.asyncio
+async def test_chain_and_mixture_active_and_completed_metrics_scoped_to_caller_org(
+    env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chain and mixture propagate caller tenant to active executions and _org_metrics."""
+    from src.api.main import app
+    from src.api.routes import agent_api
+
+    async def _allow_authority(*_a: Any, **_k: Any) -> None:
+        return None
+
+    monkeypatch.setattr(
+        agent_api, "_require_agent_execution_authority", _allow_authority
+    )
+
+    service, client, (gate, current_org) = env
+    app.dependency_overrides[get_tenant_context] = lambda: TenantContext(
+        user_id="u", organization_id=current_org["org"] or ""
+    )
+
+    # 1. Chain as ORG_A (body attempts to spoof ORG_B).
+    current_org["org"] = ORG_A
+    chain_post = asyncio.create_task(
+        client.post(
+            "/api/v1/agents/chain",
+            json={
+                "query": "chain tenant test",
+                "agent_chain": [AGENT.value, OTHER_AGENT.value],
+                "organization_id": ORG_B,
+            },
+        )
+    )
+    await _until(lambda: len(service.active_executions) >= 1)
+
+    active_a = (await client.get("/api/v1/agents/executions/active")).json()
+    assert active_a["total_active"] == 1
+    current_org["org"] = ORG_B
+    active_b = (await client.get("/api/v1/agents/executions/active")).json()
+    assert active_b["total_active"] == 0
+
+    gate.set()
+    chain_resp = await chain_post
+    assert chain_resp.status_code == 200, chain_resp.text
+
+    current_org["org"] = ORG_A
+    stats_a = (await client.get("/api/v1/agents/system/stats")).json()
+    assert stats_a["agent_metrics"][AGENT.value]["total_executions"] == 1
+    assert stats_a["agent_metrics"][OTHER_AGENT.value]["total_executions"] == 1
+    current_org["org"] = ORG_B
+    stats_b = (await client.get("/api/v1/agents/system/stats")).json()
+    assert stats_b["agent_metrics"][AGENT.value]["total_executions"] == 0
+    assert stats_b["agent_metrics"][OTHER_AGENT.value]["total_executions"] == 0
+
+    # 2. Mixture as ORG_B (body attempts to spoof ORG_A).
+    gate.clear()
+    current_org["org"] = ORG_B
+    mix_post = asyncio.create_task(
+        client.post(
+            "/api/v1/agents/mixture",
+            json={
+                "query": "mixture tenant test",
+                "agent_types": [AGENT.value, OTHER_AGENT.value],
+                "organization_id": ORG_A,
+            },
+        )
+    )
+    await _until(lambda: len(service.active_executions) >= 2)
+
+    active_b = (await client.get("/api/v1/agents/executions/active")).json()
+    assert active_b["total_active"] == 2
+    current_org["org"] = ORG_A
+    active_a = (await client.get("/api/v1/agents/executions/active")).json()
+    assert active_a["total_active"] == 0
+
+    gate.set()
+    mix_resp = await mix_post
+    assert mix_resp.status_code == 200, mix_resp.text
+
+    current_org["org"] = ORG_B
+    stats_b = (await client.get("/api/v1/agents/system/stats")).json()
+    assert stats_b["agent_metrics"][AGENT.value]["total_executions"] == 1
+    assert stats_b["agent_metrics"][OTHER_AGENT.value]["total_executions"] == 1
+    current_org["org"] = ORG_A
+    stats_a = (await client.get("/api/v1/agents/system/stats")).json()
+    assert stats_a["agent_metrics"][AGENT.value]["total_executions"] == 1
+    assert stats_a["agent_metrics"][OTHER_AGENT.value]["total_executions"] == 1
+
+
+@pytest.mark.asyncio
 async def test_system_stats_and_metrics_scoped_to_caller_org(env: Any) -> None:
     service, client, (gate, current_org) = env
     gate.set()

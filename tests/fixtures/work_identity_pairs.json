@@ -1,0 +1,1062 @@
+{
+  "description": "Authored pairs for L1 cross-run paper identity evaluation gate (32 positive same-paper pairs, 32 hard-negative different-paper pairs).",
+  "pairs": [
+    {
+      "id": "pos-01-doi-case-and-url",
+      "same_work": true,
+      "category": "doi_cross_provider",
+      "a": {
+        "source": "arxiv",
+        "id": "2401.00001v1",
+        "title": "Neural Scaling Laws for Scientific Retrieval",
+        "doi": "10.1038/S41586-024-00001-X",
+        "url": "https://arxiv.org/abs/2401.00001v1"
+      },
+      "b": {
+        "source": "pubmed",
+        "id": "38100001",
+        "title": "Neural scaling laws for scientific retrieval.",
+        "doi": "https://doi.org/10.1038/s41586-024-00001-x/",
+        "url": "https://pubmed.ncbi.nlm.nih.gov/38100001/"
+      }
+    },
+    {
+      "id": "pos-02-doi-dx-prefix",
+      "same_work": true,
+      "category": "doi_cross_provider",
+      "a": {
+        "source": "pubmed",
+        "id": "38100002",
+        "title": "CRISPR Base Editing in Primary T Cells",
+        "doi": "http://dx.doi.org/10.1126/science.abc0002"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0002",
+        "title": "CRISPR Base Editing in Primary T Cells",
+        "doi": "doi:10.1126/SCIENCE.ABC0002"
+      }
+    },
+    {
+      "id": "pos-03-doi-in-url-only",
+      "same_work": true,
+      "category": "doi_url_fallback",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0003",
+        "title": "Stochastic Thermodynamics of Molecular Motors",
+        "url": "https://doi.org/10.1103/PhysRevX.14.011003"
+      },
+      "b": {
+        "provider": "pubmed",
+        "provider_id": "38100003",
+        "title": "Stochastic Thermodynamics of Molecular Motors",
+        "doi": "10.1103/physrevx.14.011003"
+      }
+    },
+    {
+      "id": "pos-04-doi-bib-vs-live",
+      "same_work": true,
+      "category": "shape_normalization",
+      "a": {
+        "source": "pubmed",
+        "id": "38100004",
+        "title": "Single-Cell Transcriptomics of Glioblastoma",
+        "doi": "10.1016/j.cell.2024.01.004"
+      },
+      "b": {
+        "provider": "semantic_scholar",
+        "provider_id": "s2-paper-0004",
+        "title": "Single-cell transcriptomics of glioblastoma",
+        "doi": "10.1016/J.CELL.2024.01.004"
+      }
+    },
+    {
+      "id": "pos-05-arxiv-v1-v3",
+      "same_work": true,
+      "category": "arxiv_version",
+      "a": {
+        "source": "arxiv",
+        "id": "2401.00005v1",
+        "title": "Sparse Attention with Linear Complexity",
+        "url": "https://arxiv.org/abs/2401.00005v1"
+      },
+      "b": {
+        "source": "arxiv",
+        "id": "2401.00005v3",
+        "title": "Sparse Attention with Linear Complexity (Revised)",
+        "url": "https://arxiv.org/abs/2401.00005v3"
+      }
+    },
+    {
+      "id": "pos-06-arxiv-unversioned-v2",
+      "same_work": true,
+      "category": "arxiv_version",
+      "a": {
+        "provider": "arxiv",
+        "provider_id": "2401.00006",
+        "title": "Optimal Transport for Domain Adaptation"
+      },
+      "b": {
+        "source": "arxiv",
+        "id": "arXiv:2401.00006v2",
+        "title": "Optimal Transport for Domain Adaptation"
+      }
+    },
+    {
+      "id": "pos-07-arxiv-old-style-version",
+      "same_work": true,
+      "category": "arxiv_version",
+      "a": {
+        "source": "arxiv",
+        "id": "hep-th/9901007v1",
+        "title": "Dualities in Four-Dimensional Gauge Theories"
+      },
+      "b": {
+        "provider": "arxiv",
+        "provider_id": "HEP-TH/9901007v4",
+        "title": "Dualities in Four-Dimensional Gauge Theories"
+      }
+    },
+    {
+      "id": "pos-08-arxiv-old-style-subject-class",
+      "same_work": true,
+      "category": "arxiv_version",
+      "a": {
+        "source": "arxiv",
+        "id": "math.GT/0309136v1",
+        "title": "Hyperbolic Volume Bounds for Knots"
+      },
+      "b": {
+        "provider": "arxiv",
+        "provider_id": "math.gt/0309136v2",
+        "title": "Hyperbolic Volume Bounds for Knots"
+      }
+    },
+    {
+      "id": "pos-09-arxiv-id-and-arxiv-doi",
+      "same_work": true,
+      "category": "arxiv_doi",
+      "a": {
+        "source": "arxiv",
+        "id": "2401.00009v2",
+        "title": "Graph Neural Networks for Molecular Docking",
+        "url": "https://arxiv.org/abs/2401.00009v2"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0009",
+        "title": "Graph Neural Networks for Molecular Docking",
+        "doi": "10.48550/arXiv.2401.00009"
+      }
+    },
+    {
+      "id": "pos-10-arxiv-doi-url-and-provider",
+      "same_work": true,
+      "category": "arxiv_doi",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0010",
+        "title": "Diffusion Bridges for Protein Backbone Design",
+        "doi": "https://doi.org/10.48550/ARXIV.2401.00010"
+      },
+      "b": {
+        "provider": "arxiv",
+        "provider_id": "2401.00010v1",
+        "title": "Diffusion Bridges for Protein Backbone Design"
+      }
+    },
+    {
+      "id": "pos-11-arxiv-preprint-then-journal-with-arxiv-field",
+      "same_work": true,
+      "category": "preprint_published",
+      "a": {
+        "source": "arxiv",
+        "id": "2401.00011v1",
+        "title": "Causal Discovery Under Latent Confounding"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0011",
+        "title": "Causal Discovery Under Latent Confounding",
+        "doi": "10.1214/24-AOS0011",
+        "arxiv_id": "2401.00011v2"
+      }
+    },
+    {
+      "id": "pos-12-arxiv-preprint-then-journal-external-ids",
+      "same_work": true,
+      "category": "preprint_published",
+      "a": {
+        "provider": "arxiv",
+        "provider_id": "2401.00012v3",
+        "title": "Spectral Bounds for Random Hypergraphs"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0012",
+        "title": "Spectral Bounds for Random Hypergraphs",
+        "doi": "10.1007/s00493-024-00012-z",
+        "externalIds": {
+          "DOI": "10.1007/s00493-024-00012-z",
+          "ArXiv": "2401.00012"
+        }
+      }
+    },
+    {
+      "id": "pos-13-arxiv-url-abs-vs-pdf",
+      "same_work": true,
+      "category": "arxiv_url",
+      "a": {
+        "source": "web",
+        "title": "Fast Matrix Multiplication via Tensor Rank",
+        "url": "https://arxiv.org/abs/2401.00013v1"
+      },
+      "b": {
+        "source": "web",
+        "title": "Fast Matrix Multiplication via Tensor Rank",
+        "url": "https://arxiv.org/pdf/2401.00013v2.pdf"
+      }
+    },
+    {
+      "id": "pos-14-arxiv-export-url-vs-id",
+      "same_work": true,
+      "category": "arxiv_url",
+      "a": {
+        "source": "arxiv",
+        "id": "2401.00014v1",
+        "title": "Variational Inference on Manifolds"
+      },
+      "b": {
+        "provider": "semantic_scholar",
+        "provider_id": "s2-paper-0014",
+        "title": "Variational Inference on Manifolds",
+        "url": "https://export.arxiv.org/abs/2401.00014v3"
+      }
+    },
+    {
+      "id": "pos-15-pmid-pubmed-vs-bib",
+      "same_work": true,
+      "category": "pmid_cross_shape",
+      "a": {
+        "source": "pubmed",
+        "id": "38100015",
+        "title": "Long-Term Outcomes of Valve Replacement",
+        "url": "https://pubmed.ncbi.nlm.nih.gov/38100015/"
+      },
+      "b": {
+        "provider": "pubmed",
+        "provider_id": "38100015",
+        "title": "Long-term outcomes of valve replacement"
+      }
+    },
+    {
+      "id": "pos-16-pmid-pubmed-vs-s2-external-ids",
+      "same_work": true,
+      "category": "pmid_cross_provider",
+      "a": {
+        "source": "pubmed",
+        "id": "38100016",
+        "title": "Gut Microbiome Signatures in Ulcerative Colitis"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0016",
+        "title": "Gut Microbiome Signatures in Ulcerative Colitis",
+        "externalIds": {
+          "PubMed": "38100016"
+        }
+      }
+    },
+    {
+      "id": "pos-17-pmid-prefixed-vs-bare",
+      "same_work": true,
+      "category": "pmid_format",
+      "a": {
+        "source": "pubmed",
+        "id": "PMID:38100017",
+        "title": "Mitochondrial Dysfunction in Neurodegeneration"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0017",
+        "title": "Mitochondrial Dysfunction in Neurodegeneration",
+        "pmid": "38100017"
+      }
+    },
+    {
+      "id": "pos-18-pmid-url-vs-provider",
+      "same_work": true,
+      "category": "pmid_url",
+      "a": {
+        "source": "web",
+        "title": "Phase III Trial of Bispecific Antibodies",
+        "url": "https://pubmed.ncbi.nlm.nih.gov/38100018/"
+      },
+      "b": {
+        "provider": "pubmed",
+        "provider_id": "38100018",
+        "title": "Phase III Trial of Bispecific Antibodies"
+      }
+    },
+    {
+      "id": "pos-19-pmid-plus-doi-then-doi-only",
+      "same_work": true,
+      "category": "multi_id_match",
+      "a": {
+        "source": "pubmed",
+        "id": "38100019",
+        "doi": "10.1056/NEJMoa2400019",
+        "title": "Randomized Trial of GLP-1 Agonists in Heart Failure"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0019",
+        "doi": "10.1056/nejmoa2400019",
+        "title": "Randomized Trial of GLP-1 Agonists in Heart Failure"
+      }
+    },
+    {
+      "id": "pos-20-doi-only-then-pubmed-with-doi",
+      "same_work": true,
+      "category": "multi_id_match",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0020",
+        "doi": "10.1016/S0140-6736(24)00020-1",
+        "title": "Global Burden of Antimicrobial Resistance 2024"
+      },
+      "b": {
+        "source": "pubmed",
+        "id": "38100020",
+        "doi": "https://doi.org/10.1016/s0140-6736(24)00020-1",
+        "title": "Global Burden of Antimicrobial Resistance 2024"
+      }
+    },
+    {
+      "id": "pos-21-arxiv-doi-mixed-case-old-style",
+      "same_work": true,
+      "category": "arxiv_doi",
+      "a": {
+        "source": "arxiv",
+        "id": "quant-ph/0501021v1",
+        "title": "Quantum Error Correction Thresholds"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0021",
+        "doi": "10.48550/arXiv.quant-ph/0501021",
+        "title": "Quantum Error Correction Thresholds"
+      }
+    },
+    {
+      "id": "pos-22-four-digit-arxiv-version",
+      "same_work": true,
+      "category": "arxiv_version",
+      "a": {
+        "source": "arxiv",
+        "id": "1207.0022v1",
+        "title": "Observation of a New Boson at 125 GeV"
+      },
+      "b": {
+        "source": "arxiv",
+        "id": "1207.0022v2",
+        "title": "Observation of a New Boson at 125 GeV"
+      }
+    },
+    {
+      "id": "pos-23-doi-whitespace-padding",
+      "same_work": true,
+      "category": "doi_normalization",
+      "a": {
+        "source": "pubmed",
+        "id": "38100023",
+        "doi": "  doi: 10.1001/jama.2024.0023  ",
+        "title": "Screening Strategies for Early Lung Cancer"
+      },
+      "b": {
+        "provider": "semantic_scholar",
+        "provider_id": "s2-paper-0023",
+        "doi": "10.1001/JAMA.2024.0023",
+        "title": "Screening Strategies for Early Lung Cancer"
+      }
+    },
+    {
+      "id": "pos-24-doi-uppercase-scheme-url",
+      "same_work": true,
+      "category": "doi_normalization",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0024",
+        "doi": "HTTPS://DOI.ORG/10.1093/bioinformatics/btae024",
+        "title": "Ultrafast Read Alignment with Minimizer Sketches"
+      },
+      "b": {
+        "source": "pubmed",
+        "id": "38100024",
+        "doi": "10.1093/bioinformatics/btae024",
+        "title": "Ultrafast Read Alignment with Minimizer Sketches"
+      }
+    },
+    {
+      "id": "pos-25-arxiv-with-journal-doi-and-arxiv-url",
+      "same_work": true,
+      "category": "preprint_published",
+      "a": {
+        "source": "arxiv",
+        "id": "2402.00025v1",
+        "title": "Differentially Private Convex Optimization"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0025",
+        "doi": "10.1145/3600025",
+        "url": "https://arxiv.org/abs/2402.00025v2",
+        "title": "Differentially Private Convex Optimization"
+      }
+    },
+    {
+      "id": "pos-26-pubmed-legacy-ncbi-url",
+      "same_work": true,
+      "category": "pmid_url",
+      "a": {
+        "source": "web",
+        "url": "https://www.ncbi.nlm.nih.gov/pubmed/38100026",
+        "title": "Epigenetic Clocks in Human Aging"
+      },
+      "b": {
+        "source": "pubmed",
+        "id": "38100026",
+        "title": "Epigenetic Clocks in Human Aging"
+      }
+    },
+    {
+      "id": "pos-27-doi-with-parentheses-and-slashes",
+      "same_work": true,
+      "category": "doi_special_chars",
+      "a": {
+        "source": "pubmed",
+        "id": "38100027",
+        "doi": "10.1002/(SICI)1097-0258(202401)43:1<1::AID-SIM027>3.0.CO;2-A",
+        "title": "Meta-Analysis of Survival Curves"
+      },
+      "b": {
+        "provider": "semantic_scholar",
+        "provider_id": "s2-paper-0027",
+        "doi": "10.1002/(sici)1097-0258(202401)43:1<1::aid-sim027>3.0.co;2-a",
+        "title": "Meta-Analysis of Survival Curves"
+      }
+    },
+    {
+      "id": "pos-28-arxiv-prefix-in-id-without-source",
+      "same_work": true,
+      "category": "prefixed_id",
+      "a": {
+        "id": "arXiv:2402.00028v1",
+        "title": "Zero-Knowledge Proofs for Matrix Factorization"
+      },
+      "b": {
+        "source": "arxiv",
+        "id": "2402.00028v4",
+        "title": "Zero-Knowledge Proofs for Matrix Factorization"
+      }
+    },
+    {
+      "id": "pos-29-pmid-prefix-in-id-without-source",
+      "same_work": true,
+      "category": "prefixed_id",
+      "a": {
+        "id": "pmid:38100029",
+        "title": "Immunotherapy Resistance in Melanoma"
+      },
+      "b": {
+        "provider": "pubmed",
+        "provider_id": "38100029",
+        "title": "Immunotherapy Resistance in Melanoma"
+      }
+    },
+    {
+      "id": "pos-30-arxiv-doi-and-journal-doi-via-arxiv-bridge",
+      "same_work": true,
+      "category": "arxiv_doi_bridge",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0030a",
+        "doi": "10.48550/arxiv.2403.00030",
+        "title": "Formal Verification of Rust Smart Pointers"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0030b",
+        "doi": "10.1145/3610030",
+        "arxiv": "2403.00030v1",
+        "title": "Formal Verification of Rust Smart Pointers"
+      }
+    },
+    {
+      "id": "pos-31-doi-and-pmid-different-title-punctuation",
+      "same_work": true,
+      "category": "title_variation_same_doi",
+      "a": {
+        "source": "pubmed",
+        "id": "38100031",
+        "doi": "10.1038/s41591-024-00031-0",
+        "title": "AI-Assisted Triage in Emergency Medicine: A Multicenter Study."
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-paper-0031",
+        "doi": "10.1038/s41591-024-00031-0",
+        "title": "AI assisted triage in emergency medicine — a multicenter study"
+      }
+    },
+    {
+      "id": "pos-32-pubmed-and-arxiv-same-doi",
+      "same_work": true,
+      "category": "doi_cross_provider",
+      "a": {
+        "source": "arxiv",
+        "id": "2403.00032v2",
+        "doi": "10.1371/journal.pcbi.1010032",
+        "title": "Bayesian Phylogenetics at Pandemic Scale"
+      },
+      "b": {
+        "source": "pubmed",
+        "id": "38100032",
+        "doi": "https://dx.doi.org/10.1371/journal.pcbi.1010032",
+        "title": "Bayesian Phylogenetics at Pandemic Scale"
+      }
+    },
+    {
+      "id": "neg-01-same-title-different-dois",
+      "same_work": false,
+      "category": "same_title_diff_doi",
+      "a": {
+        "source": "pubmed",
+        "id": "39100001",
+        "title": "A Survey of Deep Learning for Healthcare",
+        "authors": ["J. Smith", "A. Lee"],
+        "year": 2024,
+        "doi": "10.1000/healthcare.2024.001"
+      },
+      "b": {
+        "source": "pubmed",
+        "id": "39100002",
+        "title": "A Survey of Deep Learning for Healthcare",
+        "authors": ["J. Smith", "A. Lee"],
+        "year": 2024,
+        "doi": "10.1000/healthcare.2024.002"
+      }
+    },
+    {
+      "id": "neg-02-same-author-year-different-pmids",
+      "same_work": false,
+      "category": "same_author_year_diff_pmid",
+      "a": {
+        "source": "pubmed",
+        "id": "39100003",
+        "title": "Outcomes of Targeted Therapy in Lung Cancer",
+        "authors": ["M. Chen"],
+        "year": 2023
+      },
+      "b": {
+        "source": "pubmed",
+        "id": "39100004",
+        "title": "Outcomes of Targeted Therapy in Lung Cancer",
+        "authors": ["M. Chen"],
+        "year": 2023
+      }
+    },
+    {
+      "id": "neg-03-identical-title-and-abstract-different-dois",
+      "same_work": false,
+      "category": "identical_bytes_diff_doi",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-0003a",
+        "title": "Erratum",
+        "abstract": "The authors regret an error in Figure 2.",
+        "doi": "10.1016/j.cell.2024.0001"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-0003b",
+        "title": "Erratum",
+        "abstract": "The authors regret an error in Figure 2.",
+        "doi": "10.1016/j.cell.2024.0002"
+      }
+    },
+    {
+      "id": "neg-04-adjacent-arxiv-ids",
+      "same_work": false,
+      "category": "adjacent_arxiv",
+      "a": {
+        "source": "arxiv",
+        "id": "2401.10001v1",
+        "title": "Scaling Transformers for Code Generation"
+      },
+      "b": {
+        "source": "arxiv",
+        "id": "2401.10002v1",
+        "title": "Scaling Transformers for Code Generation"
+      }
+    },
+    {
+      "id": "neg-05-same-arxiv-number-different-month",
+      "same_work": false,
+      "category": "similar_arxiv",
+      "a": {
+        "source": "arxiv",
+        "id": "2401.00500v1",
+        "title": "Graph Classification Benchmarks"
+      },
+      "b": {
+        "source": "arxiv",
+        "id": "2402.00500v1",
+        "title": "Graph Classification Benchmarks"
+      }
+    },
+    {
+      "id": "neg-06-old-style-arxiv-different-archive",
+      "same_work": false,
+      "category": "old_style_archive_collision",
+      "a": {
+        "source": "arxiv",
+        "id": "hep-th/9901001v1",
+        "title": "Supersymmetric Wilson Loops"
+      },
+      "b": {
+        "source": "arxiv",
+        "id": "hep-ph/9901001v1",
+        "title": "Supersymmetric Wilson Loops"
+      }
+    },
+    {
+      "id": "neg-07-substring-pmid",
+      "same_work": false,
+      "category": "substring_pmid",
+      "a": {
+        "source": "pubmed",
+        "id": "3810001",
+        "title": "Cardiac Imaging Cohort Study"
+      },
+      "b": {
+        "source": "pubmed",
+        "id": "38100010",
+        "title": "Cardiac Imaging Cohort Study"
+      }
+    },
+    {
+      "id": "neg-08-prefix-doi-overlap",
+      "same_work": false,
+      "category": "prefix_doi",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-08a",
+        "title": "Climate Tipping Points",
+        "doi": "10.1038/s41558-024-001"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-08b",
+        "title": "Climate Tipping Points",
+        "doi": "10.1038/s41558-024-0010"
+      }
+    },
+    {
+      "id": "neg-09-doi-supplement-suffix",
+      "same_work": false,
+      "category": "supplement_doi",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-09a",
+        "title": "Genome Assembly of Alpine Flora",
+        "doi": "10.1186/s13059-024-0009"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-09b",
+        "title": "Genome Assembly of Alpine Flora",
+        "doi": "10.1186/s13059-024-0009/suppl1"
+      }
+    },
+    {
+      "id": "neg-10-unlinked-preprint-and-journal-same-title",
+      "same_work": false,
+      "category": "no_shared_id_no_title_merge",
+      "a": {
+        "source": "arxiv",
+        "id": "2404.00010v1",
+        "title": "Deterministic Evaluation of LLM Reasoning",
+        "authors": ["A. Patel", "B. Gomez"],
+        "year": 2024
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-10b",
+        "title": "Deterministic Evaluation of LLM Reasoning",
+        "authors": ["A. Patel", "B. Gomez"],
+        "year": 2024,
+        "doi": "10.1162/tacl_a_00999"
+      }
+    },
+    {
+      "id": "neg-11-commentary-and-original-paper",
+      "same_work": false,
+      "category": "commentary_pair",
+      "a": {
+        "source": "pubmed",
+        "id": "39100011",
+        "title": "Statins for Primary Prevention in Older Adults",
+        "doi": "10.1056/NEJMoa2400111"
+      },
+      "b": {
+        "source": "pubmed",
+        "id": "39100012",
+        "title": "Statins for Primary Prevention in Older Adults",
+        "doi": "10.1056/NEJMe2400111"
+      }
+    },
+    {
+      "id": "neg-12-retraction-notice-and-original",
+      "same_work": false,
+      "category": "retraction_pair",
+      "a": {
+        "source": "pubmed",
+        "id": "39100013",
+        "title": "Room-Temperature Ambient-Pressure Superconductivity",
+        "doi": "10.1038/s41586-023-05742-0"
+      },
+      "b": {
+        "source": "pubmed",
+        "id": "39100014",
+        "title": "Retraction Note: Room-Temperature Ambient-Pressure Superconductivity",
+        "doi": "10.1038/s41586-023-06774-2"
+      }
+    },
+    {
+      "id": "neg-13-url-only-same-title",
+      "same_work": false,
+      "category": "no_identifiers",
+      "a": {
+        "source": "web",
+        "title": "Annual Report on AI Safety",
+        "url": "https://example.org/reports/ai-safety-2023"
+      },
+      "b": {
+        "source": "web",
+        "title": "Annual Report on AI Safety",
+        "url": "https://example.org/reports/ai-safety-2024"
+      }
+    },
+    {
+      "id": "neg-14-url-only-identical-url-no-id",
+      "same_work": false,
+      "category": "no_identifiers",
+      "a": {
+        "source": "web",
+        "title": "Department Seminar Series",
+        "url": "https://example.edu/seminars"
+      },
+      "b": {
+        "source": "web",
+        "title": "Department Seminar Series",
+        "url": "https://example.edu/seminars"
+      }
+    },
+    {
+      "id": "neg-15-semantic-scholar-only-no-doi",
+      "same_work": false,
+      "category": "s2_no_standard_id",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "abcdef0123456789abcdef0123456789",
+        "title": "Workshop on Machine Learning for Chemistry",
+        "year": 2024
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "abcdef0123456789abcdef0123456789",
+        "title": "Workshop on Machine Learning for Chemistry",
+        "year": 2024
+      }
+    },
+    {
+      "id": "neg-16-same-title-s2-different-ids-no-doi",
+      "same_work": false,
+      "category": "s2_no_standard_id",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "11111111111111111111111111111111",
+        "title": "Benchmarking Retrieval-Augmented Generation"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "22222222222222222222222222222222",
+        "title": "Benchmarking Retrieval-Augmented Generation"
+      }
+    },
+    {
+      "id": "neg-17-part-1-and-part-2-dois",
+      "same_work": false,
+      "category": "series_parts",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-17a",
+        "title": "Foundations of Bayesian Nonparametrics I",
+        "doi": "10.1214/24-STS017A"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-17b",
+        "title": "Foundations of Bayesian Nonparametrics II",
+        "doi": "10.1214/24-STS017B"
+      }
+    },
+    {
+      "id": "neg-18-different-years-same-title-diff-pmid",
+      "same_work": false,
+      "category": "annual_update",
+      "a": {
+        "source": "pubmed",
+        "id": "37100018",
+        "title": "Cancer Statistics",
+        "authors": ["R. Siegel"],
+        "year": 2023
+      },
+      "b": {
+        "source": "pubmed",
+        "id": "38100018",
+        "title": "Cancer Statistics",
+        "authors": ["R. Siegel"],
+        "year": 2024
+      }
+    },
+    {
+      "id": "neg-19-conference-and-journal-different-dois",
+      "same_work": false,
+      "category": "conf_vs_journal_no_shared_id",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-19a",
+        "title": "Robust Federated Learning Against Byzantine Clients",
+        "doi": "10.1109/SP.2023.00019"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-19b",
+        "title": "Robust Federated Learning Against Byzantine Clients",
+        "doi": "10.1109/TIFS.2024.00019"
+      }
+    },
+    {
+      "id": "neg-20-arxiv-doi-vs-different-arxiv-id",
+      "same_work": false,
+      "category": "arxiv_doi_mismatch",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-20a",
+        "doi": "10.48550/arXiv.2405.00020",
+        "title": "Sparse Autoencoders for Interpretability"
+      },
+      "b": {
+        "source": "arxiv",
+        "id": "2405.00021v1",
+        "title": "Sparse Autoencoders for Interpretability"
+      }
+    },
+    {
+      "id": "neg-21-same-doi-prefix-different-registrant",
+      "same_work": false,
+      "category": "different_registrant",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-21a",
+        "doi": "10.1000/paper-21",
+        "title": "Quantum Sensing with NV Centers"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-21b",
+        "doi": "10.1001/paper-21",
+        "title": "Quantum Sensing with NV Centers"
+      }
+    },
+    {
+      "id": "neg-22-malformed-doi-no-merge",
+      "same_work": false,
+      "category": "malformed_identifiers",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-22a",
+        "doi": "not-a-real-doi",
+        "title": "Malaria Vaccine Field Trial"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-22b",
+        "doi": "not-a-real-doi",
+        "title": "Malaria Vaccine Field Trial"
+      }
+    },
+    {
+      "id": "neg-23-arxiv-id-digits-vs-same-digits-pmid",
+      "same_work": false,
+      "category": "cross_scheme_collision",
+      "a": {
+        "source": "pubmed",
+        "id": "24010023",
+        "title": "Protein Folding Dynamics"
+      },
+      "b": {
+        "source": "arxiv",
+        "id": "2401.00023v1",
+        "title": "Protein Folding Dynamics"
+      }
+    },
+    {
+      "id": "neg-24-same-title-pubmed-vs-arxiv-no-shared-id",
+      "same_work": false,
+      "category": "cross_provider_no_shared_id",
+      "a": {
+        "source": "pubmed",
+        "id": "39100024",
+        "title": "Spatial Transcriptomics in Alzheimer Disease"
+      },
+      "b": {
+        "source": "arxiv",
+        "id": "2406.00024v1",
+        "title": "Spatial Transcriptomics in Alzheimer Disease"
+      }
+    },
+    {
+      "id": "neg-25-preprint-v1-vs-unrelated-doi-same-authors",
+      "same_work": false,
+      "category": "same_authors_diff_work",
+      "a": {
+        "source": "arxiv",
+        "id": "2406.00025v1",
+        "title": "Low-Rank Adaptation of Vision Models",
+        "authors": ["L. Zhang", "K. Kim"],
+        "year": 2024
+      },
+      "b": {
+        "source": "pubmed",
+        "id": "39100025",
+        "title": "Low-Rank Adaptation of Vision Models",
+        "authors": ["L. Zhang", "K. Kim"],
+        "year": 2024,
+        "doi": "10.1109/CVPR.2024.00025"
+      }
+    },
+    {
+      "id": "neg-26-corrigendum-different-pmid-and-doi",
+      "same_work": false,
+      "category": "corrigendum",
+      "a": {
+        "source": "pubmed",
+        "id": "39100026",
+        "doi": "10.1093/nar/gkae026",
+        "title": "RNA Secondary Structure Prediction"
+      },
+      "b": {
+        "source": "pubmed",
+        "id": "39100027",
+        "doi": "10.1093/nar/gkae027",
+        "title": "Corrigendum: RNA Secondary Structure Prediction"
+      }
+    },
+    {
+      "id": "neg-27-same-title-different-case-doi-different-suffix",
+      "same_work": false,
+      "category": "near_identical_doi",
+      "a": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-27a",
+        "doi": "10.1038/s41467-024-45027-x",
+        "title": "Single-Atom Catalysis for CO2 Reduction"
+      },
+      "b": {
+        "source": "semantic_scholar",
+        "id": "s2-neg-27b",
+        "doi": "10.1038/s41467-024-45027-y",
+        "title": "Single-Atom Catalysis for CO2 Reduction"
+      }
+    },
+    {
+      "id": "neg-28-zero-pmid-invalid",
+      "same_work": false,
+      "category": "malformed_identifiers",
+      "a": {
+        "source": "pubmed",
+        "id": "0",
+        "title": "Placeholder Clinical Note"
+      },
+      "b": {
+        "source": "pubmed",
+        "id": "0",
+        "title": "Placeholder Clinical Note"
+      }
+    },
+    {
+      "id": "neg-29-non-numeric-pubmed-id-invalid",
+      "same_work": false,
+      "category": "malformed_identifiers",
+      "a": {
+        "source": "pubmed",
+        "id": "PMC1234567",
+        "title": "Open Access PMC Record Without PMID"
+      },
+      "b": {
+        "source": "pubmed",
+        "id": "PMC1234567",
+        "title": "Open Access PMC Record Without PMID"
+      }
+    },
+    {
+      "id": "neg-30-arxiv-invalid-short-id",
+      "same_work": false,
+      "category": "malformed_identifiers",
+      "a": {
+        "source": "arxiv",
+        "id": "2",
+        "title": "Malformed arXiv Record A"
+      },
+      "b": {
+        "source": "arxiv",
+        "id": "2",
+        "title": "Malformed arXiv Record B"
+      }
+    },
+    {
+      "id": "neg-31-different-arxiv-subject-same-number",
+      "same_work": false,
+      "category": "old_style_subject_collision",
+      "a": {
+        "source": "arxiv",
+        "id": "math.AG/0401031v1",
+        "title": "Moduli Spaces of Vector Bundles"
+      },
+      "b": {
+        "source": "arxiv",
+        "id": "math.DG/0401031v1",
+        "title": "Moduli Spaces of Vector Bundles"
+      }
+    },
+    {
+      "id": "neg-32-different-four-vs-five-digit-arxiv",
+      "same_work": false,
+      "category": "four_vs_five_digit_arxiv",
+      "a": {
+        "source": "arxiv",
+        "id": "1501.0032v1",
+        "title": "Numerical Weather Prediction Ensemble"
+      },
+      "b": {
+        "source": "arxiv",
+        "id": "1501.00032v1",
+        "title": "Numerical Weather Prediction Ensemble"
+      }
+    }
+  ]
+}
