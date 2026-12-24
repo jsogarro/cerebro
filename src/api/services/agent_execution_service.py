@@ -25,6 +25,7 @@ from structlog import get_logger
 from ...agents.base import BaseAgent
 from ...agents.factory import AgentFactory
 from ...agents.integrations.mcp_integration import MCPIntegration
+from ...agents.integrations.mcp_tool_specs import TOOL_SOURCE_FETCH
 from ...agents.llm_worker_base import (
     UPSTREAM_PAYLOAD_LIMIT_BYTES,
     UPSTREAM_RESULTS_KEY,
@@ -60,6 +61,9 @@ logger = get_logger()
 _FAILED_STATUSES = {"failed", "timeout"}
 _MAX_SOURCES_MIN = 1
 _MAX_SOURCES_MAX = 100
+# Direct executions have no durable run or evidence owner, so tools that write
+# persistent snapshots to disk stay excluded from direct self-issued grants.
+_DIRECT_PERSISTING_TOOLS: frozenset[str] = frozenset({TOOL_SOURCE_FETCH})
 
 
 def _validate_lifted_parameters(
@@ -1328,12 +1332,16 @@ class AgentExecutionService:
         assignment = _select_worker_assignment(authority, worker_type)
         if assignment is None or authority is None:
             return {}
+        allowed_tools = (
+            frozenset(str(tool) for tool in assignment.tool_allowlist)
+            - _DIRECT_PERSISTING_TOOLS
+        )
         return {
             "mcp_integration": MCPIntegration(
                 identity=ToolCallIdentity.from_agent_task(task),
                 enable_fallback=False,
                 self_issue_limits=SelfIssueLimits(
-                    tools=frozenset(str(tool) for tool in assignment.tool_allowlist),
+                    tools=allowed_tools,
                     hosts=frozenset(assignment.allowed_outbound_hosts),
                     not_after=authority.deadline,
                 ),

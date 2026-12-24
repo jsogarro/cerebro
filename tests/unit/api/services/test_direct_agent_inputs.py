@@ -352,6 +352,73 @@ async def test_1_direct_literature_search_runs_inside_authority(
     assert response.output["source_evidence"] == {"enabled": False}
 
 
+@pytest.mark.asyncio
+async def test_1_1_direct_search_excludes_source_fetch_when_evidence_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct search never invokes source.fetch or writes snapshots when source evidence is disabled."""
+    from src.api.services.workflow_catalog import default_workflow_entries
+    from src.core.acquisition.fetch_tool import HardenedHttpFetcher
+    from src.core.acquisition.snapshots import FilesystemSnapshotStore
+
+    monkeypatch.setattr(settings, "MCP_TOOL_PATH_ENABLED", True)
+    record = _two_search_records()[0]
+    record["url"] = "https://arxiv.org/abs/2401.00001"
+    search_tool, _ = _stub_toolset(monkeypatch, search=_StubAcademicSearch([[record]]))
+    monkeypatch.setattr(
+        LiteratureReviewAgent,
+        "_generate_with_routing",
+        AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
+    )
+
+    fetch_calls: list[str] = []
+    put_calls: list[bytes] = []
+
+    async def spy_fetch(self: Any, request: Any, context: Any) -> Any:
+        del self, context
+        fetch_calls.append(str(request.source_uri))
+        raise AssertionError("source.fetch must not execute on direct path")
+
+    def spy_put(self: Any, data: bytes) -> Any:
+        del self
+        put_calls.append(data)
+        raise AssertionError("FilesystemSnapshotStore.put must not be called")
+
+    monkeypatch.setattr(HardenedHttpFetcher, "__call__", spy_fetch)
+    monkeypatch.setattr(FilesystemSnapshotStore, "put", spy_put)
+
+    entry = default_workflow_entries()[0]
+    authority = _binding(
+        workers=(
+            _worker(
+                "lit-1",
+                "literature_review",
+                tools=entry.tool_allowlist,
+                hosts=entry.allowed_outbound_hosts,
+                scopes=entry.permission_scopes,
+            ),
+        )
+    )
+    service = AgentExecutionService()
+    response = await service.execute_single_agent(
+        AgentType.LITERATURE_REVIEW,
+        AgentExecutionRequest(
+            query="neural calibration",
+            organization_id=_ORG_ID,
+        ),
+        authority=authority,
+    )
+
+    assert response.status == "success", response.output
+    assert len(search_tool.calls) == 1
+    assert response.output["source_evidence"] == {"enabled": False}
+    assert fetch_calls == []
+    assert put_calls == []
+    full_text = response.output.get("full_text") or []
+    assert full_text
+    assert all(item["status"] == "denied" for item in full_text)
+
+
 def test_1a_authority_threads_through_routes_kernel_and_registered_callables() -> None:
     """1a: All three routes pass the resolved binding through kernel + registered callables."""
     authority = _binding(
