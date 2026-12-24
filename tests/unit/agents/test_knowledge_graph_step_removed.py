@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 from copy import deepcopy
@@ -776,3 +777,219 @@ async def test_comparative_preserves_statistical_rankings_and_confidence_without
     assert "overall_with_confidence" in result.output["statistical_rankings"]
     assert result.output["statistical_rankings"]["tests_used"] == []
     assert _BEFORE_COMPARATIVE_CONFIDENCE - result.confidence == pytest.approx(0.05)
+
+
+class _InMemoryCache:
+    def __init__(self, initial: dict[str, str] | None = None) -> None:
+        self.store: dict[str, str] = dict(initial or {})
+
+    async def get(self, key: str) -> str | None:
+        return self.store.get(key)
+
+    async def setex(self, key: str, _ttl: int, value: str) -> None:
+        self.store[key] = value
+
+
+@pytest.mark.asyncio
+async def test_comparative_cache_ignores_pre_k1_entries_and_isolates_tenant_and_input() -> (
+    None
+):
+    """Pre-K1 cached results must never replay, and cache keys isolate tenant and inputs."""
+    items = ["PostgreSQL", "SQLite"]
+    criteria = ["latency", "concurrency"]
+    legacy_key = hashlib.md5(
+        "|".join(
+            [
+                "comparative_analysis",
+                str(sorted(items)),
+                str(sorted(criteria)),
+                "False",
+            ]
+        ).encode()
+    ).hexdigest()
+    pre_k1_payload = json.dumps(
+        {
+            "task_id": "k1-cache-legacy",
+            "status": "success",
+            "output": deepcopy(_BEFORE_COMPARATIVE_OUTPUT),
+            "confidence": _BEFORE_COMPARATIVE_CONFIDENCE,
+            "execution_time": 0.0,
+            "metadata": {},
+        }
+    )
+    cache = _InMemoryCache({legacy_key: pre_k1_payload})
+    stub = _RecordingMCPIntegration(
+        search_result={"success": False, "sources": [], "total_found": 0},
+        stats_result={"success": False, "error": "stats failed"},
+    )
+    agent = ComparativeAnalysisAgent(
+        cache_client=cache,
+        config={"mcp_integration": stub},
+    )
+    agent._generate_with_routing = AsyncMock(return_value=(_comparative_reply(), 0.9))
+
+    task = AgentTask(
+        id="k1-cache-legacy",
+        agent_type="comparative_analysis",
+        input_data={"items": items, "criteria": criteria},
+        context={},
+    )
+    result = await agent.execute(task)
+
+    assert result.status == "success"
+    assert "relationship_insights" not in result.output
+    assert result.output["data_source"] == "fallback"
+    assert _BEFORE_COMPARATIVE_CONFIDENCE - result.confidence == pytest.approx(0.05)
+    assert "search_academic_sources" in stub.calls
+
+    # Cache key isolates tenant (organization_id), comparison_data, input context, and worker scope.
+    from src.agents.delegation_contract import (
+        DELEGATION_BRIEF_CONTEXT_KEY,
+        DelegationContract,
+    )
+    from src.agents.llm_worker_base import REVISION_FEEDBACK_CONTEXT_KEY
+
+    brief = DelegationContract(
+        objective="Compare storage engines.",
+        output_format="JSON",
+        tool_guidance="Use statistical summaries only.",
+        task_boundaries="Compare latency and concurrency.",
+    )
+    base_task = AgentTask(
+        id="k1-key-1",
+        agent_type="comparative_analysis",
+        input_data={"items": items, "criteria": criteria},
+        context={"organization_id": "org-a"},
+    )
+    variants = [
+        base_task,
+        AgentTask(
+            id="k1-key-1",
+            agent_type="comparative_analysis",
+            input_data={"items": items, "criteria": criteria},
+            context={"organization_id": "org-b"},
+        ),
+        AgentTask(
+            id="k1-key-1",
+            agent_type="comparative_analysis",
+            input_data={"items": items, "criteria": criteria},
+            context={},
+        ),
+        AgentTask(
+            id="k1-key-1",
+            agent_type="comparative_analysis",
+            input_data={
+                "items": items,
+                "criteria": criteria,
+                "comparison_data": {"latency": [0.1, 0.2]},
+            },
+            context={"organization_id": "org-a"},
+        ),
+        AgentTask(
+            id="k1-key-1",
+            agent_type="comparative_analysis",
+            input_data={
+                "items": items,
+                "criteria": criteria,
+                "context": "embedded workload",
+            },
+            context={"organization_id": "org-a"},
+        ),
+        AgentTask(
+            id="k1-key-1",
+            agent_type="comparative_analysis",
+            input_data={"items": items, "criteria": criteria},
+            context={
+                "organization_id": "org-a",
+                REVISION_FEEDBACK_CONTEXT_KEY: "tighten trade-offs",
+            },
+        ),
+        AgentTask(
+            id="k1-key-1",
+            agent_type="comparative_analysis",
+            input_data={"items": items, "criteria": criteria},
+            context={
+                "organization_id": "org-a",
+                DELEGATION_BRIEF_CONTEXT_KEY: brief,
+            },
+        ),
+        AgentTask(
+            id="k1-key-1",
+            agent_type="comparative_analysis",
+            input_data={"items": items, "criteria": criteria},
+            context={"organization_id": "org-a", "worker_scope": "plan-1:w-2"},
+        ),
+    ]
+    keys = [agent._generate_cache_key(t) for t in variants]
+    assert len(set(keys)) == len(variants)
+    assert agent._generate_cache_key(base_task) == agent._generate_cache_key(
+        AgentTask(
+            id="k1-key-1",
+            agent_type="comparative_analysis",
+            input_data={"items": items, "criteria": criteria},
+            context={"organization_id": "org-a"},
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_comparative_bypasses_cache_for_mediated_and_durable_tasks() -> None:
+    """Mediated MCPIntegration and durable tenant-scoped tasks must bypass result caching."""
+    mediated_cache = _InMemoryCache()
+    client = _comparative_stub_client()
+    mediated_mcp = MCPIntegration(mcp_client=client, enable_fallback=False)
+    mediated_agent = ComparativeAnalysisAgent(
+        cache_client=mediated_cache,
+        config={"mcp_integration": mediated_mcp},
+    )
+    mediated_agent._generate_with_routing = AsyncMock(
+        return_value=(_comparative_reply(), 0.9)
+    )
+    mediated_task = AgentTask(
+        id="k1-mediated-1",
+        agent_type="comparative_analysis",
+        input_data={
+            "items": ["PostgreSQL", "SQLite"],
+            "criteria": ["latency", "concurrency"],
+        },
+        context={},
+    )
+    first = await mediated_agent.execute(mediated_task)
+    second = await mediated_agent.execute(mediated_task)
+    assert first.status == "success"
+    assert second.status == "success"
+    assert client.search_academic.await_count == 2
+    assert mediated_cache.store == {}
+
+    durable_cache = _InMemoryCache()
+    stub = _RecordingMCPIntegration(
+        search_result={"success": True, "sources": [], "total_found": 0},
+        stats_result={"success": False, "error": "stats failed"},
+    )
+    durable_agent = ComparativeAnalysisAgent(
+        cache_client=durable_cache,
+        config={"mcp_integration": stub},
+    )
+    durable_agent._generate_with_routing = AsyncMock(
+        return_value=(_comparative_reply(), 0.9)
+    )
+    durable_task = AgentTask(
+        id="k1-durable-1",
+        agent_type="comparative_analysis",
+        input_data={
+            "items": ["PostgreSQL", "SQLite"],
+            "criteria": ["latency", "concurrency"],
+        },
+        context={
+            "run_id": "run-1",
+            "task_id": "task-1",
+            "attempt_id": "att-1",
+            "organization_id": "org-a",
+        },
+    )
+    durable_first = await durable_agent.execute(durable_task)
+    durable_second = await durable_agent.execute(durable_task)
+    assert durable_first.status == "success"
+    assert durable_second.status == "success"
+    assert stub.calls.count("search_academic_sources") == 2
+    assert durable_cache.store == {}

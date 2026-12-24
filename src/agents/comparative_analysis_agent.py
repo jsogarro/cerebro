@@ -10,14 +10,22 @@ import math
 from collections.abc import Sequence
 from typing import Any
 
+import orjson
 from structlog import get_logger
 
 from src.agents.comparative_insight_synthesizer import ComparativeInsightSynthesizer
 from src.agents.comparative_matrix_builder import ComparisonMatrixBuilder
 from src.agents.comparative_similarity_analyzer import SimilarityAnalyzer
 from src.agents.comparative_theory_extractor import TheoryExtractor
+from src.agents.delegation_contract import (
+    DELEGATION_BRIEF_CONTEXT_KEY,
+    DelegationContract,
+)
 from src.agents.integrations.mcp_integration import MCPIntegration
-from src.agents.llm_worker_base import LLMWorkerAgentBase
+from src.agents.llm_worker_base import (
+    REVISION_FEEDBACK_CONTEXT_KEY,
+    LLMWorkerAgentBase,
+)
 from src.agents.models import AgentResult, AgentTask
 from src.agents.tools.mediation import ToolCallIdentity
 from src.core.acquisition.tabular import TabularDataset
@@ -115,11 +123,15 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
                     task, ValueError("Comparison criteria required")
                 )
 
-            cache_key = self._generate_cache_key(task)
-            cached_result = await self.get_cached_result(cache_key)
-            if cached_result:
-                self.log_info(f"Using cached result for task {task.id}")
-                return cached_result
+            call_identity = self._resolve_call_identity(task)
+
+            cache_key: str | None = None
+            if self._should_use_result_cache(task, identity=call_identity):
+                cache_key = self._generate_cache_key(task, identity=call_identity)
+                cached_result = await self.get_cached_result(cache_key)
+                if cached_result:
+                    self.log_info(f"Using cached result for task {task.id}")
+                    return cached_result
 
             # Step 1: Gather comparative research using MCP tools
             comparative_research = await self._search_comparative_studies(
@@ -255,10 +267,10 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
                 ),
             )
 
-            # Cache the result
-            await self.cache_result(
-                cache_key, result, ttl=LONG_TERM_CACHE_TTL
-            )  # 24 hours
+            if cache_key is not None:
+                await self.cache_result(
+                    cache_key, result, ttl=LONG_TERM_CACHE_TTL
+                )  # 24 hours
 
             return result
 
@@ -674,24 +686,64 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
             "data_quality": "high" if comparison_data else "limited",
         }
 
-    def _generate_cache_key(self, task: AgentTask) -> str:
-        """
-        Generate a cache key for the task.
+    def _resolve_call_identity(self, task: AgentTask) -> ToolCallIdentity:
+        """Resolve task identity once against any bound integration scope."""
+        bound = (
+            self.mcp_integration.identity
+            if isinstance(self.mcp_integration, MCPIntegration)
+            else None
+        )
+        return ToolCallIdentity.from_agent_task(task, bound=bound)
 
-        Args:
-            task: The task to generate key for
+    def _should_use_result_cache(
+        self, task: AgentTask, *, identity: ToolCallIdentity | None = None
+    ) -> bool:
+        """Disable whole-result caching for mediated or durable scopes."""
+        if not self.cache_client:
+            return False
+        if isinstance(self.mcp_integration, MCPIntegration):
+            return False
+        resolved = (
+            identity if identity is not None else self._resolve_call_identity(task)
+        )
+        return not resolved.durable
 
-        Returns:
-            Cache key string
-        """
-        key_parts = [
-            self.get_agent_type(),
-            str(sorted(task.input_data.get("items", []))),
-            str(sorted(task.input_data.get("criteria", []))),
-            str(task.input_data.get("generate_visual", False)),
-        ]
-        key_string = "|".join(key_parts)
-        return hashlib.md5(key_string.encode()).hexdigest()
+    def _generate_cache_key(
+        self, task: AgentTask, *, identity: ToolCallIdentity | None = None
+    ) -> str:
+        """Generate a versioned, tenant- and input-isolated cache key."""
+        resolved = (
+            identity if identity is not None else self._resolve_call_identity(task)
+        )
+        context = task.context or {}
+        raw_feedback = context.get(REVISION_FEEDBACK_CONTEXT_KEY)
+        revision_feedback = (
+            raw_feedback
+            if isinstance(raw_feedback, str) and raw_feedback.strip()
+            else None
+        )
+        raw_brief = context.get(DELEGATION_BRIEF_CONTEXT_KEY)
+        delegation_brief = (
+            raw_brief.render()
+            if isinstance(raw_brief, DelegationContract) and not raw_brief.validate()
+            else None
+        )
+        payload = {
+            "v": 2,
+            "agent_type": self.get_agent_type(),
+            "agent_task_id": task.id,
+            "input_data": task.input_data,
+            "revision_feedback": revision_feedback,
+            "delegation_brief": delegation_brief,
+            "organization_id": resolved.organization_id,
+            "run_id": resolved.run_id,
+            "task_id": resolved.task_id,
+            "attempt_id": resolved.attempt_id,
+            "worker_scope": resolved.worker_scope,
+        }
+        return hashlib.sha256(
+            orjson.dumps(payload, option=orjson.OPT_SORT_KEYS, default=str)
+        ).hexdigest()
 
     def _generate_mock_analysis(self, task: AgentTask) -> dict[str, Any]:
         """
