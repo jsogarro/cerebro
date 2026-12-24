@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -147,47 +146,86 @@ def _reset_tracing() -> None:
 async def test_leased_run_uses_one_trace_id_for_all_model_calls_and_distinct_per_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from src.repositories.model_call_reservation_repository import (
+        ModelCallReservationRepository,
+    )
+    from tests.test_provider_invocation_contract import _Journal
+
     monkeypatch.setattr(tracing, "_tracing_enabled", lambda: True)
     fake_client = _FakeLangfuseClient()
     monkeypatch.setattr(tracing, "get_langfuse_client", lambda: fake_client)
 
     service = _service(session_factory=object())
+    expected_alpha = tracing.run_trace_id("run-alpha")
+    expected_beta = tracing.run_trace_id("run-beta")
+    assert expected_alpha is not None and expected_beta is not None
+    assert expected_beta != expected_alpha
+
+    # Confirm the unpatched service pairs the durable journal with trace_parent.
+    unpatched_entry = service._invocation_context_entry(
+        _leased_status("run-alpha", _ledger())
+    )
+    unpatched_ctx = unpatched_entry[MODEL_INVOCATION_CONTEXT_KEY]
+    assert isinstance(unpatched_ctx.journal, ModelCallReservationRepository)
+    assert unpatched_ctx.trace_parent == expected_alpha
+
+    journals = {"run-alpha": _Journal(), "run-beta": _Journal()}
+    monkeypatch.setattr(
+        service, "_model_call_journal", lambda status: journals[status.run_id]
+    )
 
     ledger_1 = _ledger()
     entry_1 = service._invocation_context_entry(_leased_status("run-alpha", ledger_1))
     assert MODEL_INVOCATION_CONTEXT_KEY in entry_1
     worker_ctx_1 = _derive_worker_context(entry_1, ledger_1)
-    call_ctx_1 = replace(worker_ctx_1, journal=None)
+    assert worker_ctx_1.journal is journals["run-alpha"]
+    assert worker_ctx_1.ledger is ledger_1
+
+    outputs = iter(["answer-alpha-1", "answer-alpha-2", "answer-beta"])
 
     async def call_model(_remaining: float | None) -> Any:
-        return _provider_response()
+        return _provider_response(content=next(outputs))
 
-    await invoke_model(call_ctx_1, call_model, estimated_tokens=100, price=PRICE)
-    await invoke_model(call_ctx_1, call_model, estimated_tokens=100, price=PRICE)
+    res_1 = await invoke_model(worker_ctx_1, call_model, estimated_tokens=100, price=PRICE)
+    res_2 = await invoke_model(worker_ctx_1, call_model, estimated_tokens=100, price=PRICE)
 
-    expected_alpha = tracing.run_trace_id("run-alpha")
-    assert expected_alpha is not None
+    assert res_1.succeeded and res_1.content == "answer-alpha-1"
+    assert res_2.succeeded and res_2.content == "answer-alpha-2"
+    assert journals["run-alpha"].names == [
+        "reserve",
+        "mark",
+        "settle_known",
+        "reserve",
+        "mark",
+        "settle_known",
+    ]
+    assert ledger_1.tokens_used == 200
+    assert ledger_1.unknown_usage_calls == 0
     assert len(fake_client.spans) == 2
     assert [s.kwargs["trace_context"]["trace_id"] for s in fake_client.spans] == [
         expected_alpha,
         expected_alpha,
     ]
     assert all(
-        s.kwargs["name"] == "model_call" and s.kwargs["as_type"] == "generation"
+        s.kwargs["name"] == "model_call"
+        and s.kwargs["as_type"] == "generation"
+        and s.ended == 1
         for s in fake_client.spans
     )
 
     ledger_2 = _ledger()
     entry_2 = service._invocation_context_entry(_leased_status("run-beta", ledger_2))
     worker_ctx_2 = _derive_worker_context(entry_2, ledger_2)
-    call_ctx_2 = replace(worker_ctx_2, journal=None)
-    await invoke_model(call_ctx_2, call_model, estimated_tokens=100, price=PRICE)
+    assert worker_ctx_2.journal is journals["run-beta"]
+    res_3 = await invoke_model(worker_ctx_2, call_model, estimated_tokens=100, price=PRICE)
 
-    expected_beta = tracing.run_trace_id("run-beta")
-    assert expected_beta is not None
-    assert expected_beta != expected_alpha
+    assert res_3.succeeded and res_3.content == "answer-beta"
+    assert journals["run-beta"].names == ["reserve", "mark", "settle_known"]
+    assert ledger_2.tokens_used == 100
+    assert ledger_2.unknown_usage_calls == 0
     assert len(fake_client.spans) == 3
     assert fake_client.spans[2].kwargs["trace_context"]["trace_id"] == expected_beta
+    assert fake_client.spans[2].ended == 1
 
 
 @pytest.mark.asyncio
