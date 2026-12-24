@@ -1014,3 +1014,36 @@ async def test_missing_encryption_key_distinguishes_expired_from_live_upload(
         == AbsentEvidenceReason.RETRIEVAL_FAILED.value
     )
     assert "source_purged" not in live_rows[0].explanation
+
+
+async def test_excerpt_route_returns_retryable_503_when_document_key_missing_and_recovers(
+    client: httpx.AsyncClient,
+    factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing DOCUMENT_ENCRYPTION_KEY must yield 503 document_storage_unavailable, not 200 unavailable."""
+    await _seed_run(factory, run_id="run-key-503")
+    doc_id = await _upload(client)
+    attached = await client.post(
+        f"/api/v1/documents/{doc_id}/evidence",
+        json={"run_id": "run-key-503"},
+    )
+    assert attached.status_code == 201, attached.text
+    evidence_id = attached.json()["evidence_id"]
+
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", "")
+    missing_key_resp = await client.get(
+        f"/api/v1/runs/run-key-503/evidence/{evidence_id}/excerpt"
+    )
+    assert missing_key_resp.status_code == 503, missing_key_resp.text
+    assert missing_key_resp.headers.get("cache-control") == "no-store"
+    assert "document_storage_unavailable" in missing_key_resp.text
+
+    monkeypatch.setattr(settings, "DOCUMENT_ENCRYPTION_KEY", KEY)
+    recovered_resp = await client.get(
+        f"/api/v1/runs/run-key-503/evidence/{evidence_id}/excerpt"
+    )
+    assert recovered_resp.status_code == 200, recovered_resp.text
+    body = recovered_resp.json()
+    assert body["availability"] == "available"
+    assert body["excerpt"] == MANUSCRIPT_TEXT

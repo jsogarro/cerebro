@@ -26,7 +26,6 @@ from src.core.claims.run_citations import evidence_from_row
 from src.core.config import settings
 from src.core.contracts import ArtifactStatus
 from src.core.contracts.redaction import snapshot_digest
-from src.core.memory_encryption import DocumentEncryptionUnavailable
 from src.core.secret_settings import configured_secret_map, configured_secret_values
 from src.core.tools.secrets import MappingSecretProvider
 from src.models.db.artifact import AgentArtifact
@@ -340,7 +339,7 @@ async def read_run_evidence_excerpt(
                     evidence.locator,
                     configured_secret_values(),
                 )
-        except (OSError, LookupError, ValueError, DocumentEncryptionUnavailable) as exc:
+        except (OSError, LookupError, ValueError) as exc:
             logger.warning(
                 "Evidence excerpt unavailable",
                 extra={"evidence_id": evidence_id, "error_type": type(exc).__name__},
