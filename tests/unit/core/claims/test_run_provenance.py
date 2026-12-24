@@ -7340,3 +7340,151 @@ def test_secret_matcher_merges_overlapping_spans_across_secrets_and_patterns() -
         == "prefix [REDACTED] suffix"
     )
     assert marker_matcher.redact_text("[REDACTED]") == "[REDACTED]"
+
+
+@pytest.mark.asyncio
+async def test_begin_repeatable_read_tenant_transaction_lifecycle_guards() -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from sqlalchemy.ext.asyncio import AsyncConnection
+
+    from src.models.db.session import begin_repeatable_read_tenant_transaction
+
+    # 1. Invalid organization_id fails closed via normalize_organization_id before touching DB.
+    events: list[str] = []
+    pg_sess = _FakePgOrderSession(events, in_tx=True)
+    for bad_org in ("not-a-uuid", "", None):
+        with pytest.raises(ValueError):
+            await begin_repeatable_read_tenant_transaction(pg_sess, bad_org)  # type: ignore[arg-type]
+    assert events == []
+
+    # 2. Pending ORM state (new / dirty / deleted) is rejected without rolling back.
+    for attr in ("new", "dirty", "deleted"):
+        events.clear()
+        pending_sess = _FakePgOrderSession(events, in_tx=True)
+        setattr(pending_sess, attr, {object()})
+        with pytest.raises(RuntimeError, match="pending"):
+            await begin_repeatable_read_tenant_transaction(pending_sess, ORG_A)  # type: ignore[arg-type]
+        assert events == [], f"Unexpected rollback for pending {attr}: {events}"
+
+    # 3. AsyncConnection-bound sessions (active or clean) are rejected without rollback or option mutation.
+    class _FakePgConn(AsyncConnection):
+        def __init__(self, *, in_tx: bool) -> None:
+            self._in_tx = in_tx
+            self._opts: dict[str, Any] = {}
+            self.sync_connection = SimpleNamespace(
+                dialect=SimpleNamespace(name="postgresql"),
+                get_execution_options=lambda: dict(self._opts),
+            )
+
+        @property
+        def dialect(self) -> Any:
+            return self.sync_connection.dialect
+
+        def in_transaction(self) -> bool:
+            return self._in_tx
+
+    for conn_in_tx in (True, False):
+        events.clear()
+        fake_conn = _FakePgConn(in_tx=conn_in_tx)
+        bound_sess = _FakePgOrderSession(events, in_tx=conn_in_tx)
+        bound_sess.bind = fake_conn  # type: ignore[attr-defined]
+        with pytest.raises(RuntimeError, match="AsyncConnection"):
+            await begin_repeatable_read_tenant_transaction(bound_sess, ORG_A)  # type: ignore[arg-type]
+        assert events == []
+        assert fake_conn.sync_connection.get_execution_options() == {}
+
+    # 4. If set_config fails or is cancelled after connection(), rollback closes the opened tx.
+    class _FailingSetConfigSession(_FakePgOrderSession):
+        def __init__(
+            self,
+            ev: list[str],
+            *,
+            in_tx: bool,
+            fail_exc: BaseException,
+        ) -> None:
+            super().__init__(ev, in_tx=in_tx)
+            self._fail_exc = fail_exc
+
+        async def execute(self, stmt: Any, params: Any = None) -> Any:
+            if "set_config" in str(stmt):
+                raise self._fail_exc
+            return await super().execute(stmt, params)
+
+    for exc in (RuntimeError("set_config boom"), asyncio.CancelledError()):
+        events.clear()
+        failing_sess = _FailingSetConfigSession(events, in_tx=False, fail_exc=exc)
+        with pytest.raises(type(exc)):
+            await begin_repeatable_read_tenant_transaction(failing_sess, ORG_A)  # type: ignore[arg-type]
+        assert not failing_sess.in_transaction(), (
+            f"REPEATABLE READ tx leaked after {type(exc).__name__} in set_config"
+        )
+        assert events == ["connection:REPEATABLE READ", "rollback"]
+
+
+@pytest.mark.asyncio
+async def test_run_read_service_provenance_resets_release_flag_and_shields_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from src.api.routes.runs import _provenance_service
+    from src.core.claims import _provenance_loader
+    from src.middleware.tenant_context import TenantContext
+
+    records = _make_fixture_records()
+    events: list[str] = []
+
+    async def _fake_load(conn: Any, spec: Any) -> RunProvenanceRecords:
+        events.append("load")
+        return records
+
+    monkeypatch.setattr(_provenance_loader, "_load_records_on_connection", _fake_load)
+
+    # 1. Second provenance() call on the same service must NOT roll back a caller tx.
+    route_sess = _FakePgOrderSession(events, in_tx=True)
+    route_svc = await _provenance_service(
+        tenant_context=TenantContext(user_id="u-1", organization_id=str(ORG_A)),
+        session=route_sess,  # type: ignore[arg-type]
+    )
+    await route_svc.provenance("run-1")
+    assert not route_sess.in_transaction()
+
+    events.clear()
+    route_sess._in_tx = True
+    route_sess._isolation = "repeatable read"
+    await route_svc.provenance("run-1")
+    assert route_sess.in_transaction(), (
+        "second provenance() call wrongly rolled back caller transaction"
+    )
+    assert events == ["load"]
+
+    # 2. Rollback in finally: must be shielded across CancelledError.
+    rb_entered = asyncio.Event()
+    rb_release = asyncio.Event()
+    rb_finished = asyncio.Event()
+
+    class _SlowRollbackSession(_FakePgOrderSession):
+        async def rollback(self) -> None:
+            rb_entered.set()
+            await rb_release.wait()
+            rb_finished.set()
+            await super().rollback()
+
+    events.clear()
+    slow_sess = _SlowRollbackSession(events, in_tx=False)
+    slow_svc = await _provenance_service(
+        tenant_context=TenantContext(user_id="u-1", organization_id=str(ORG_A)),
+        session=slow_sess,  # type: ignore[arg-type]
+    )
+    task = asyncio.create_task(slow_svc.provenance("run-1"))
+    await asyncio.wait_for(rb_entered.wait(), timeout=5.0)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done(), "provenance() rollback aborted unshielded on cancellation"
+    rb_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5.0)
+    assert rb_finished.is_set()
+    assert not slow_sess.in_transaction()

@@ -25,6 +25,7 @@ from src.core.claims.run_provenance import (
 from src.core.contracts import ArtifactStatus, RunEventCursor
 from src.core.evaluation.registry import cached_default_registry, evaluation_states
 from src.core.secret_settings import configured_secret_values
+from src.models.db.session import await_uninterruptible
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.claim_support_repository import ClaimSupportRepository
 from src.repositories.evaluation_result_repository import EvaluationResultRepository
@@ -631,6 +632,8 @@ class RunReadService:
 
     async def provenance(self, run_id: str) -> dict[str, Any]:
         """Project a tenant-scoped run into a W3C PROV-JSON document."""
+        release_snapshot = self._release_provenance_snapshot
+        self._release_provenance_snapshot = False
         try:
             records = await load_run_provenance_records(
                 self._session,
@@ -638,8 +641,8 @@ class RunReadService:
                 organization_id=self._org,
             )
         finally:
-            if self._release_provenance_snapshot and self._session.in_transaction():
-                await self._session.rollback()
+            if release_snapshot and self._session.in_transaction():
+                await await_uninterruptible(self._session.rollback())
         if records is None:
             raise RunNotFoundError(run_id)
         return await asyncio.to_thread(

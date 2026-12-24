@@ -41,6 +41,7 @@ from src.models.db.claim_support import AgentClaimSupport
 from src.models.db.evidence import AgentEvidence
 from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
 from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
+from src.models.db.session import await_uninterruptible as _await_uninterruptible
 from src.models.db.tool_invocation import AgentToolInvocation
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 from src.repositories.tenant_scope import normalize_organization_id
@@ -292,34 +293,6 @@ async def _restore_postgres_connection_isolation(
     exec_opts = getattr(conn, "execution_options", None)
     if callable(exec_opts):
         await _await_uninterruptible(exec_opts(isolation_level=prior_isolation))
-
-
-async def _await_uninterruptible(coro: Any) -> Any:
-    """Shield and join an in-flight async driver call across cancellation.
-
-    Running cleanup driver calls in a child task and joining it before
-    propagating ``CancelledError`` ensures rollback and isolation restoration
-    complete cleanly without leaving the connection in an undefined state.
-    """
-    task: asyncio.Task[Any] = asyncio.create_task(coro)
-    cancelled: asyncio.CancelledError | None = None
-    while True:
-        try:
-            result = await asyncio.shield(task)
-        except asyncio.CancelledError as exc:
-            if task.done():
-                if not task.cancelled():
-                    task.exception()
-                raise
-            cancelled = exc
-        except BaseException:
-            if cancelled is not None:
-                raise cancelled from None
-            raise
-        else:
-            if cancelled is not None:
-                raise cancelled
-            return result
 
 
 async def _begin_sqlite_deferred_snapshot(conn: Any, driver_conn: Any) -> bool:
