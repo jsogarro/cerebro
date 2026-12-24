@@ -15,6 +15,7 @@ import hashlib
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC
 from typing import Final
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -118,7 +119,7 @@ async def bind_run_citations(
     evidence_rows = await EvidenceRepository(session).list_evidence_for_run(
         run_id, organization_id=organization_id
     )
-    evidence = {row.evidence_id: _evidence(row) for row in evidence_rows}
+    evidence = {row.evidence_id: evidence_from_row(row) for row in evidence_rows}
 
     draft: list[str] = []
     spans: list[ClaimSpan] = []
@@ -175,7 +176,12 @@ def _binding(row: AgentEvidence | AgentClaimSupport) -> PromptBinding | None:
     )
 
 
-def _evidence(row: AgentEvidence) -> Evidence:
+def evidence_from_row(row: AgentEvidence) -> Evidence:
+    acquired_at = (
+        row.acquired_at
+        if row.acquired_at.tzinfo is not None
+        else row.acquired_at.replace(tzinfo=UTC)
+    )
     return Evidence(
         evidence_id=row.evidence_id,
         run_id=row.run_id,
@@ -190,7 +196,7 @@ def _evidence(row: AgentEvidence) -> Evidence:
         prompt_binding=_binding(row),
         producer_tool_invocation_id=row.producer_tool_invocation_id,
         parent_evidence_ids=tuple(row.parent_evidence_ids or ()),
-        acquired_at=row.acquired_at,
+        acquired_at=acquired_at,
     )
 
 

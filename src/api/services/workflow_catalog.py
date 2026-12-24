@@ -33,6 +33,7 @@ from src.core.contracts.base import ContractId, ContractModel
 from src.core.kernel.component_keys import AGENT_KEYS
 from src.core.tools.outbound import (
     ACADEMIC_SEARCH_OUTBOUND_HOSTS,
+    ARXIV_PDF_HOST,
     CITATION_OUTBOUND_HOSTS,
 )
 
@@ -284,10 +285,13 @@ def default_workflow_entries() -> tuple[WorkflowCatalogEntry, ...]:
                 "mcp.academic_search",
                 "mcp.build_knowledge_graph",
                 "mcp.format_citations",
+                "citation.resolve_doi",
+                "source.fetch",
             ),
             allowed_outbound_hosts=(
                 *ACADEMIC_SEARCH_OUTBOUND_HOSTS,
                 *CITATION_OUTBOUND_HOSTS,
+                ARXIV_PDF_HOST,
             ),
         ),
     )

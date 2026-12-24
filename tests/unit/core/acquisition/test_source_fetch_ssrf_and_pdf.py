@@ -1263,3 +1263,115 @@ class TestReviewHardeningRegressions:
         )
         assert artifacts.created == []
         assert evidence.rows == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("recorded_identity", "expected_version"),
+        [
+            (
+                {
+                    "extracted_text_extractor_id": "pypdf",
+                    "extracted_text_extractor_version": "7.1.1",
+                },
+                "7.1.1",
+            ),
+            ({}, "unrecorded"),
+        ],
+    )
+    async def test_replayed_extraction_keeps_the_recorded_extractor_identity(
+        self,
+        tmp_path: Path,
+        recorded_identity: dict[str, str],
+        expected_version: str,
+    ) -> None:
+        from src.core.acquisition.fetch_tool import SourceFetchOutput
+        from src.core.acquisition.sources import LicenseDeclaration
+        from src.core.tools.spec import ToolSpec
+
+        store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+        raw_pdf = b"%PDF-1.7 raw bytes"
+        text = b"valid text"
+        raw_uri = store.put(raw_pdf)
+        extracted_uri = store.put(text)
+
+        async def replayed_handler(_payload: Any, _ctx: Any) -> dict[str, Any]:
+            return {
+                "content_sha256": snapshot_digest(raw_pdf),
+                "storage_uri": raw_uri,
+                "media_type": "application/pdf",
+                "byte_length": len(raw_pdf),
+                "final_uri": "https://arxiv.org/pdf/2401.00001.pdf",
+                "license_identifier": None,
+                "license_declared_by": LicenseDeclaration.UNDECLARED.value,
+                "license_statement": None,
+                "content_kind": "full_text",
+                "extracted_text_sha256": snapshot_digest(text),
+                "extracted_text_storage_uri": extracted_uri,
+                "extracted_text_locator": "bytes:0-10",
+                "extracted_text_byte_length": len(text),
+                "extracted_page_count": 1,
+                "extracted_pages": [{"page": 1, "start": 0, "end": 10}],
+                **recorded_identity,
+            }
+
+        registry = PromptRegistry()
+        registry.register(
+            PromptTemplate(
+                prompt_id="literature.acquire",
+                version="1.0.0",
+                source="Acquire $topic.",
+            )
+        )
+        prompt = PromptRenderer(
+            registry=registry, secret_provider=NullSecretProvider()
+        ).render(
+            prompt_id="literature.acquire",
+            version="1.0.0",
+            variables={"topic": "physics"},
+        )
+        boundary = ToolBoundary(
+            secret_provider=NullSecretProvider(),
+            audit_store=FakeAuditStore(),
+            event_publisher=NullEventPublisher(),
+            clock=lambda: NOW,
+            prompt_verifier=PromptIdentityVerifier(registry=registry),
+        )
+        boundary.register(
+            ToolSpec(
+                name=SOURCE_FETCH_TOOL,
+                version="1.0.0",
+                sensitivity=SensitivityClass.EXTERNAL_READ,
+                input_model=SourceFetchInput,
+                output_model=SourceFetchOutput,
+                timeout_seconds=30.0,
+                handler=replayed_handler,
+                outbound_hosts=("arxiv.org",),
+            )
+        )
+        service = SourceAcquisitionService(
+            boundary=boundary,
+            store=store,
+            artifacts=FakeArtifactRepository(),  # type: ignore[arg-type]
+            evidence=FakeEvidenceRepository(),  # type: ignore[arg-type]
+            secret_provider=NullSecretProvider(),
+            clock=lambda: NOW,
+            source_types={SOURCE_FETCH_TOOL: SourceType.ACADEMIC_PAPER},
+        )
+        grant = _grant(allowed_hosts=("arxiv.org",), now=NOW)
+
+        outcome = await service.acquire(
+            run_id="run-1",
+            task_id="task-1",
+            attempt_id="att-1",
+            organization_id="org-1",
+            source_uri="https://arxiv.org/pdf/2401.00001.pdf",
+            capability_scope=grant.capability_scope,
+            grants=(grant,),
+            prompt=prompt,
+            excerpts=[ExcerptRequest("bytes", 0, len(raw_pdf))],
+        )
+
+        assert outcome.extracted_text_artifact is not None, outcome
+        metadata = outcome.extracted_text_artifact.metadata
+        assert metadata["extractor_version"] == expected_version
+        assert metadata["extractor_id"] == "pypdf"

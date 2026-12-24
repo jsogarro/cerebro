@@ -5,7 +5,6 @@ This module provides comprehensive fixtures and utilities for integration testin
 with real PostgreSQL, Redis, and Temporal instances using Docker containers.
 """
 
-import os
 import uuid
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
@@ -20,7 +19,6 @@ from httpx import AsyncClient
 from httpx_ws.transport import ASGIWebSocketTransport
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
-from testcontainers.compose import DockerCompose
 
 from src.api.main import app
 from src.api.services.direct_execution_service import (
@@ -76,29 +74,6 @@ class IntegrationTestConfig:
     TEST_USER_ID = "00000000-0000-0000-0000-000000000001"
     TEST_ADMIN_ID = "00000000-0000-0000-0000-000000000002"
     TEST_ORG_ID = "00000000-0000-0000-0000-000000000100"
-
-
-@pytest.fixture(scope="session")
-def docker_compose_file():
-    """Path to docker-compose file for integration tests."""
-    return os.path.join(os.path.dirname(__file__), "docker-compose.test.yml")
-
-
-@pytest.fixture(scope="session")
-def docker_compose(docker_compose_file):
-    """Start Docker Compose services for integration tests."""
-    compose = DockerCompose(
-        filepath=os.path.dirname(docker_compose_file),
-        compose_file_name=os.path.basename(docker_compose_file),
-        pull=True,
-    )
-    try:
-        compose.start()
-        compose.wait_for("postgres")
-        compose.wait_for("redis")
-        yield compose
-    finally:
-        compose.stop()
 
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")

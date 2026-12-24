@@ -97,9 +97,15 @@ def document_cipher() -> MemoryEncryption:
     """Return the cipher for uploaded-document columns, or fail closed."""
     from src.core.config import settings
 
-    cipher = MemoryEncryption(
-        settings.DOCUMENT_ENCRYPTION_KEY.strip(), env_fallback=False
-    )
+    raw_key = (settings.DOCUMENT_ENCRYPTION_KEY or "").strip()
+    if not raw_key:
+        raise DocumentEncryptionUnavailable("DOCUMENT_ENCRYPTION_KEY is not set")
+    try:
+        cipher = MemoryEncryption(raw_key, env_fallback=False)
+    except (TypeError, ValueError) as exc:
+        raise DocumentEncryptionUnavailable(
+            "DOCUMENT_ENCRYPTION_KEY is not a valid Fernet key"
+        ) from exc
     if not cipher.enabled:
         raise DocumentEncryptionUnavailable("DOCUMENT_ENCRYPTION_KEY is not set")
     return cipher

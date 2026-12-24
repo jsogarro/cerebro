@@ -5,28 +5,29 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import uuid
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
 
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.acquisition.resolution import resolve as resolve_locator
+from src.core.acquisition.resolution import resolve_redacted_excerpt
+from src.core.acquisition.service import SourceAcquisitionService
 from src.core.acquisition.snapshots import (
     UPLOADED_DOCUMENT_URI_PREFIX,
     FilesystemSnapshotStore,
 )
 from src.core.acquisition.sources import SourceType
+from src.core.claims.run_citations import evidence_from_row
 from src.core.config import settings
 from src.core.contracts import ArtifactStatus
-from src.core.contracts.redaction import (
-    MIN_REDACTABLE_SECRET_LENGTH,
-    redact,
-    snapshot_digest,
-)
+from src.core.contracts.redaction import snapshot_digest
+from src.core.secret_settings import configured_secret_map, configured_secret_values
+from src.core.tools.secrets import MappingSecretProvider
 from src.models.db.artifact import AgentArtifact
 from src.models.db.evidence import AgentEvidence
 from src.models.db.session import tenant_session
@@ -43,20 +44,7 @@ MAX_EVIDENCE_LIMIT: Final[int] = 500
 MAX_EXCERPT_CHARS: Final[int] = 4096
 MAX_SNAPSHOT_BYTES: Final[int] = 10 * 1024 * 1024
 
-_SECRET_SETTING_NAMES: Final[tuple[str, ...]] = (
-    "SECRET_KEY",
-    "JWT_SECRET_KEY",
-    "DOCUMENT_ENCRYPTION_KEY",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GOOGLE_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "OPENROUTER_API_KEY",
-    "TAVILY_API_KEY",
-    "PERPLEXITY_API_KEY",
-    "OPENALEX_API_KEY",
-    "LANGFUSE_SECRET_KEY",
-)
+logger = logging.getLogger(__name__)
 
 
 class RunNotFoundError(LookupError):
@@ -270,16 +258,8 @@ async def list_run_evidence_with_factory(
         )
 
 
-def _configured_secret_values() -> frozenset[str]:
-    values: set[str] = set()
-    for name in _SECRET_SETTING_NAMES:
-        candidate = getattr(settings, name, None)
-        if (
-            isinstance(candidate, str)
-            and len(candidate) >= MIN_REDACTABLE_SECRET_LENGTH
-        ):
-            values.add(candidate)
-    return frozenset(values)
+def _configured_secrets() -> dict[str, str]:
+    return configured_secret_map()
 
 
 def _read_redacted_excerpt(
@@ -292,9 +272,9 @@ def _read_redacted_excerpt(
     raw = store.get(storage_uri, max_bytes=MAX_SNAPSHOT_BYTES)
     if snapshot_digest(raw) != expected_sha256:
         return None
-    resolved = resolve_locator(locator, raw).decode("utf-8", errors="replace")
-    redacted = redact(resolved, known_secret_values=known_secret_values)
-    text = redacted if isinstance(redacted, str) else resolved
+    text = resolve_redacted_excerpt(
+        locator, raw, known_secret_values=known_secret_values
+    )
     return text[:MAX_EXCERPT_CHARS]
 
 
@@ -312,13 +292,15 @@ async def read_run_evidence_excerpt(
     if run_org is None or run_org != normalized_org:
         raise RunNotFoundError("Run not found")
 
-    evidence = await EvidenceRepository(session).get_evidence(
+    evidence_repo = EvidenceRepository(session)
+    evidence = await evidence_repo.get_evidence(
         evidence_id, organization_id=normalized_org
     )
     if evidence is None or evidence.run_id != run_id:
         raise EvidenceNotFoundError("Evidence not found")
 
-    snapshot = await ArtifactRepository(session).get_artifact(
+    artifact_repo = ArtifactRepository(session)
+    snapshot = await artifact_repo.get_artifact(
         evidence.snapshot_artifact_id, organization_id=normalized_org
     )
     excerpt: str | None = None
@@ -332,16 +314,36 @@ async def read_run_evidence_excerpt(
         store = FilesystemSnapshotStore(
             root=snapshot_root or Path(settings.SOURCE_SNAPSHOT_DIR)
         )
+        secrets = _configured_secrets()
         try:
-            excerpt = await asyncio.to_thread(
-                _read_redacted_excerpt,
-                store,
-                snapshot.storage_uri,
-                evidence.content_sha256,
-                evidence.locator,
-                _configured_secret_values(),
+            if snapshot.storage_uri.startswith(UPLOADED_DOCUMENT_URI_PREFIX):
+                acquisition = SourceAcquisitionService(
+                    boundary=None,
+                    store=store,
+                    artifacts=artifact_repo,
+                    evidence=evidence_repo,
+                    secret_provider=MappingSecretProvider(secrets),
+                    clock=lambda: datetime.now(UTC),
+                )
+                resolved = await acquisition.read_excerpt(
+                    evidence_from_row(evidence),
+                    organization_id=str(normalized_org),
+                )
+                excerpt = resolved[:MAX_EXCERPT_CHARS]
+            else:
+                excerpt = await asyncio.to_thread(
+                    _read_redacted_excerpt,
+                    store,
+                    snapshot.storage_uri,
+                    evidence.content_sha256,
+                    evidence.locator,
+                    configured_secret_values(),
+                )
+        except (OSError, LookupError, ValueError) as exc:
+            logger.warning(
+                "Evidence excerpt unavailable",
+                extra={"evidence_id": evidence_id, "error_type": type(exc).__name__},
             )
-        except (OSError, LookupError, ValueError):
             excerpt = None
 
     return RunEvidenceExcerpt(

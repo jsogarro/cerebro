@@ -224,6 +224,24 @@ def _invocation(
         ToolInvocationStatus.TIMED_OUT,
         ToolInvocationStatus.DENIED,
     }
+    from src.core.contracts.redaction import boundary_digest
+    from src.core.tools.boundary import _build_replay_scope_tag
+
+    payload: dict[str, Any] = {"query": "hello"}
+    scope_tag = _build_replay_scope_tag(
+        {
+            "attempt_id": ATTEMPT_ID,
+            "capability_scope": SCOPE,
+            "organization_id": ORG_ID,
+            "run_id": RUN_ID,
+            "task_id": TASK_ID,
+            "tool_name": TOOL_NAME,
+            "tool_version": TOOL_VERSION,
+            "worker_scope": None,
+        },
+        input_sha256=boundary_digest(payload),
+        raw_input_digest=None,
+    )
     return ToolInvocation(
         tool_invocation_id=invocation_id,
         run_id=RUN_ID,
@@ -234,7 +252,7 @@ def _invocation(
         status=status,
         capability_scope=SCOPE,
         idempotency_key=idempotency_key,
-        input={"query": "hello"},
+        input=payload,
         input_trust=TrustClassification.USER_SUPPLIED,
         producer_kind=ProducerKind.SYSTEM,
         error_code="unknown_after_lease_expired" if terminal else None,
@@ -243,6 +261,7 @@ def _invocation(
         completed_at=NOW if terminal else None,
         lease_owner_id=lease_owner_id if not terminal else None,
         lease_expires_at=lease_expires_at if not terminal else None,
+        replay_scope_tag=scope_tag,
     )
 
 

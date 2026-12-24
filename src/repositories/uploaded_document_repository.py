@@ -6,6 +6,7 @@ Every method takes the caller's organization and user and filters through
 decrypted.
 """
 
+import asyncio
 import json
 import uuid
 from collections.abc import Sequence
@@ -229,21 +230,25 @@ class UploadedDocumentRepository:
     ) -> ExtractedText | None:
         """Read and decrypt a live document's text at organization scope for evidence."""
         normalized_org = normalize_organization_id(organization_id)
-        query = select(UploadedDocument).where(
-            UploadedDocument.id == document_id,
-            UploadedDocument.organization_id == normalized_org,
-            UploadedDocument.expires_at > datetime.now(UTC),
+        query = (
+            select(UploadedDocument)
+            .where(
+                UploadedDocument.id == document_id,
+                UploadedDocument.organization_id == normalized_org,
+                UploadedDocument.expires_at > datetime.now(UTC),
+            )
+            .options(defer(UploadedDocument.pages))
         )
         row = (await self._session.execute(query)).scalar_one_or_none()
         if row is None:
             return None
         try:
-            body = self._decrypt(row.text_enc)
+            body = await asyncio.to_thread(self._decrypt, row.text_enc)
         except UndecryptableDocumentError:
             return None
         return ExtractedText(
             text=body,
-            pages=tuple(PageSpan(*span) for span in row.pages),
+            pages=(),
             text_sha256=row.text_sha256,
             source_sha256=row.source_sha256,
         )

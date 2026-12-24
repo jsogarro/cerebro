@@ -45,6 +45,9 @@ offending field visible.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -59,6 +62,11 @@ from pydantic import (
     model_validator,
 )
 
+from src.core.acquisition.doi import (
+    TITLE_MATCH_THRESHOLD,
+    _title_tokens,
+    is_valid_doi,
+)
 from src.core.acquisition.fetch_tool import (
     SOURCE_FETCH_TOOL,
     SourceFetcher,
@@ -68,6 +76,10 @@ from src.core.acquisition.snapshots import FilesystemSnapshotStore, SnapshotStor
 from src.core.config import settings
 from src.core.contracts.capabilities import SensitivityClass
 from src.core.tools import ToolCallContext, ToolSpec
+from src.core.tools.boundary import (
+    canonical_replay_hmac_key,
+    resolve_replay_hmac_keys,
+)
 from src.core.tools.outbound import (
     ACADEMIC_SEARCH_DATABASE_HOSTS,
     ACADEMIC_SEARCH_OUTBOUND_HOSTS,
@@ -79,6 +91,7 @@ from src.security.content_sanitizer import ContentSanitizer
 
 TOOL_ACADEMIC_SEARCH: Final[str] = "mcp.academic_search"
 TOOL_FORMAT_CITATIONS: Final[str] = "mcp.format_citations"
+TOOL_RESOLVE_DOI: Final[str] = "citation.resolve_doi"
 TOOL_ANALYZE_STATISTICS: Final[str] = "mcp.analyze_statistics"
 TOOL_BUILD_KNOWLEDGE_GRAPH: Final[str] = "mcp.build_knowledge_graph"
 TOOL_SOURCE_FETCH: Final[str] = SOURCE_FETCH_TOOL
@@ -109,6 +122,7 @@ MCP_TOOL_SENSITIVITIES: Final[Mapping[str, SensitivityClass]] = MappingProxyType
     {
         TOOL_ACADEMIC_SEARCH: MCP_OUTBOUND_SENSITIVITY,
         TOOL_FORMAT_CITATIONS: MCP_OUTBOUND_SENSITIVITY,
+        TOOL_RESOLVE_DOI: MCP_OUTBOUND_SENSITIVITY,
         TOOL_ANALYZE_STATISTICS: MCP_LOCAL_SENSITIVITY,
         TOOL_BUILD_KNOWLEDGE_GRAPH: MCP_LOCAL_SENSITIVITY,
         TOOL_SOURCE_FETCH: MCP_OUTBOUND_SENSITIVITY,
@@ -121,6 +135,7 @@ MCP_TOOL_OUTBOUND_HOSTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType
     {
         TOOL_ACADEMIC_SEARCH: ACADEMIC_SEARCH_OUTBOUND_HOSTS,
         TOOL_FORMAT_CITATIONS: CITATION_OUTBOUND_HOSTS,
+        TOOL_RESOLVE_DOI: CITATION_OUTBOUND_HOSTS,
         TOOL_ANALYZE_STATISTICS: (),
         TOOL_BUILD_KNOWLEDGE_GRAPH: (),
         TOOL_SOURCE_FETCH: SOURCE_FETCH_OUTBOUND_HOSTS,
@@ -249,6 +264,23 @@ class FormatCitationsOutput(_PermissiveOutput):
     total_sources: int = 0
 
 
+class ResolveDoiInput(_ClosedInput):
+    doi: str
+
+    @field_validator("doi")
+    @classmethod
+    def _validate_doi(cls, value: str) -> str:
+        if not is_valid_doi(value):
+            raise ValueError("invalid DOI format")
+        return value
+
+
+class ResolveDoiOutput(_PermissiveOutput):
+    resolved: bool
+    reason: str | None = None
+    record: dict[str, JsonValue] | None = None
+
+
 class AnalyzeStatisticsInput(_ClosedInput):
     """The parameter set ``statistics_analyzer`` publishes, declared.
 
@@ -338,6 +370,144 @@ class MCPToolError(RuntimeError):
     Distinct from a transport error so that "the tool said no" and "the tool
     could not be reached" are not the same event in a record.
     """
+
+
+_DOI_URI_PREFIX: Final[re.Pattern[str]] = re.compile(
+    r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE | re.ASCII
+)
+_ASCII_UPPER_TO_LOWER: Final[dict[int, int]] = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
+
+
+def ascii_lower_doi(value: str) -> str:
+    """Fold ASCII letters only (DOI case-insensitivity is ASCII-only per ISO 26324)."""
+    return value.translate(_ASCII_UPPER_TO_LOWER)
+
+
+def doi_lookup_key(value: object) -> str | None:
+    """Normalize a validated DOI for comparison without stripping trailing slashes."""
+    if not isinstance(value, str):
+        return None
+    cleaned = _DOI_URI_PREFIX.sub("", value.strip()).strip()
+    if not is_valid_doi(cleaned):
+        return None
+    return ascii_lower_doi(cleaned)
+
+
+_HEX_SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
+MAX_TITLE_FINGERPRINT_CHARS: Final[int] = 2048
+MAX_TITLE_FINGERPRINT_TOKENS: Final[int] = 128
+
+
+def _verification_hmac_keys() -> tuple[bytes, tuple[bytes, ...]]:
+    """Return ``(write_key, verify_keys)`` for opaque Crossref verification digests.
+
+    Shares the pinned replay HMAC key ring (``TOOL_BOUNDARY_REPLAY_HMAC_KEY``,
+    defaulting to exact ``SECRET_KEY`` bytes, plus
+    ``TOOL_BOUNDARY_REPLAY_HMAC_PREVIOUS_KEYS``) and fails closed on missing,
+    short, or malformed configuration rather than falling back to process-local
+    random bytes. Writing on the oldest retained key keeps mixed-deployment
+    workers aligned while verification accepts any retained generation.
+    """
+    active_key, previous_keys = resolve_replay_hmac_keys(require_durable=True)
+    write_key, alternate_keys = canonical_replay_hmac_key(active_key, previous_keys)
+    return write_key, (write_key, *alternate_keys)
+
+
+def is_valid_verification_digest(value: object) -> bool:
+    """Return True when ``value`` is an unredacted 64-char lowercase hex digest."""
+    return isinstance(value, str) and _HEX_SHA256_RE.match(value) is not None
+
+
+def _doi_verification_digest_for_key(canonical_doi_key: str, key: bytes) -> str:
+    return hmac.new(
+        key,
+        f"crossref-doi-v1:{canonical_doi_key}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def doi_verification_digest(
+    canonical_doi_key: str, *, hmac_key: bytes | None = None
+) -> str:
+    """Return a keyed opaque digest for an ASCII-folded validated DOI key."""
+    key = _verification_hmac_keys()[0] if hmac_key is None else hmac_key
+    return _doi_verification_digest_for_key(canonical_doi_key, key)
+
+
+def match_doi_verification_digest(
+    stored_digest: object, canonical_doi_key: str
+) -> bytes | None:
+    """Return the retained HMAC key matching ``stored_digest``, or None if unverified."""
+    _, verify_keys = _verification_hmac_keys()
+    if not isinstance(stored_digest, str) or not is_valid_verification_digest(
+        stored_digest
+    ):
+        return None
+    for key in verify_keys:
+        if hmac.compare_digest(
+            stored_digest, _doi_verification_digest_for_key(canonical_doi_key, key)
+        ):
+            return key
+    return None
+
+
+def _title_token_fingerprints_for_key(tokens: set[str], key: bytes) -> list[str]:
+    return sorted(
+        hmac.new(key, f"title-token-v1:{token}".encode(), hashlib.sha256).hexdigest()
+        for token in tokens
+    )
+
+
+def title_token_fingerprints(
+    title: object, *, hmac_key: bytes | None = None
+) -> list[str]:
+    """Return sorted keyed opaque digests for normalized title tokens, failing closed on oversized input."""
+    key = _verification_hmac_keys()[0] if hmac_key is None else hmac_key
+    if not isinstance(title, str) or len(title) > MAX_TITLE_FINGERPRINT_CHARS:
+        return []
+    tokens = _title_tokens(title)
+    if not tokens or len(tokens) > MAX_TITLE_FINGERPRINT_TOKENS:
+        return []
+    return _title_token_fingerprints_for_key(tokens, key)
+
+
+def title_fingerprints_match(
+    source_title: str | None,
+    stored_fingerprints: object,
+    *,
+    hmac_key: bytes | None = None,
+) -> bool:
+    """Return True when source title tokens match stored fingerprints under one retained key with Jaccard >= 0.8."""
+    candidate_keys = (
+        (hmac_key,) if hmac_key is not None else _verification_hmac_keys()[1]
+    )
+    if (
+        not isinstance(stored_fingerprints, list | tuple)
+        or not stored_fingerprints
+        or len(stored_fingerprints) > MAX_TITLE_FINGERPRINT_TOKENS
+    ):
+        return False
+    target: set[str] = set()
+    for item in stored_fingerprints:
+        if not isinstance(item, str) or not is_valid_verification_digest(item):
+            return False
+        target.add(item)
+    if (
+        not isinstance(source_title, str)
+        or len(source_title) > MAX_TITLE_FINGERPRINT_CHARS
+    ):
+        return False
+    tokens = _title_tokens(source_title)
+    if not tokens or len(tokens) > MAX_TITLE_FINGERPRINT_TOKENS or not target:
+        return False
+    for key in candidate_keys:
+        source_fps = set(_title_token_fingerprints_for_key(tokens, key))
+        if len(source_fps & target) / len(source_fps | target) >= TITLE_MATCH_THRESHOLD:
+            return True
+    return False
 
 
 def sanitize(sanitizer: ContentSanitizer, value: Any) -> Any:
@@ -452,6 +622,50 @@ def build_specs(
             "formatted_citations": sanitize(sanitizer, result.get("citations", [])),
             "style": params.style,
             "total_sources": len(params.sources),
+        }
+
+    async def resolve_doi(
+        params: BaseModel, context: ToolCallContext
+    ) -> dict[str, JsonValue]:
+        if not isinstance(params, ResolveDoiInput):
+            raise TypeError(f"Expected ResolveDoiInput, got {type(params).__name__}")
+        connected = await client()
+        if isinstance(connected, ResearchToolSet):
+            raw = await connected.citation.resolve_doi_record(
+                params.doi,
+                allowed_hosts=context.allowed_hosts,
+            )
+        else:
+            raw = await connected.resolve_doi(
+                doi=params.doi,
+                allowed_hosts=context.allowed_hosts,
+            )
+        if not isinstance(raw, dict):
+            raise MCPToolError(
+                f"DOI resolution returned {type(raw).__name__}, not a result"
+            )
+        raw_record = raw.get("record")
+        sanitized_record = sanitize(sanitizer, raw_record)
+        if isinstance(raw_record, dict) and isinstance(sanitized_record, dict):
+            requested_key = doi_lookup_key(params.doi)
+            crossref_key = doi_lookup_key(raw_record.get("crossref_doi"))
+            sanitized_record["doi_matched"] = (
+                requested_key is not None
+                and crossref_key is not None
+                and crossref_key == requested_key
+            )
+            sanitized_record["crossref_doi_digest"] = (
+                doi_verification_digest(crossref_key)
+                if crossref_key is not None
+                else None
+            )
+            sanitized_record["title_fingerprints"] = title_token_fingerprints(
+                raw_record.get("title")
+            )
+        return {
+            "resolved": bool(raw.get("resolved", False)),
+            "reason": sanitize(sanitizer, raw.get("reason")),
+            "record": sanitized_record,
         }
 
     async def analyze_statistics(
@@ -601,6 +815,16 @@ def build_specs(
             outbound_hosts=MCP_TOOL_OUTBOUND_HOSTS[TOOL_FORMAT_CITATIONS],
         ),
         ToolSpec(
+            name=TOOL_RESOLVE_DOI,
+            version=TOOL_VERSION,
+            sensitivity=MCP_TOOL_SENSITIVITIES[TOOL_RESOLVE_DOI],
+            input_model=ResolveDoiInput,
+            output_model=ResolveDoiOutput,
+            timeout_seconds=timeout_seconds,
+            handler=resolve_doi,
+            outbound_hosts=MCP_TOOL_OUTBOUND_HOSTS[TOOL_RESOLVE_DOI],
+        ),
+        ToolSpec(
             name=TOOL_ANALYZE_STATISTICS,
             version=TOOL_VERSION,
             sensitivity=MCP_TOOL_SENSITIVITIES[TOOL_ANALYZE_STATISTICS],
@@ -662,6 +886,7 @@ __all__ = [
     "TOOL_BUILD_KNOWLEDGE_GRAPH",
     "TOOL_DATETIME_INFO",
     "TOOL_FORMAT_CITATIONS",
+    "TOOL_RESOLVE_DOI",
     "TOOL_SOURCE_FETCH",
     "TOOL_UNIT_CONVERSION",
     "TOOL_VERSION",
@@ -678,8 +903,12 @@ __all__ = [
     "FormatCitationsOutput",
     "MCPToolError",
     "ResearchToolSet",
+    "ResolveDoiInput",
+    "ResolveDoiOutput",
     "UnitConversionInput",
     "UnitConversionOutput",
+    "ascii_lower_doi",
     "build_specs",
+    "doi_lookup_key",
     "sanitize",
 ]

@@ -33,7 +33,7 @@ from tests.integration.test_direct_execution_run_persistence import (
 @pytest_asyncio.fixture
 async def sqlite_engine(tmp_path: Any) -> AsyncIterator[AsyncEngine]:
     # File-backed SQLite gives each AsyncSession its own connection so polling
-    # sessions never observe uncommitted mid-transaction state on a shared StaticPool.
+    # sessions never observe uncommitted mid-transaction state on a shared connection.
     db_path = tmp_path / "grammar_record.db"
     engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}")
     async with engine.begin() as conn:

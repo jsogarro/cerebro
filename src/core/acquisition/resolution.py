@@ -43,11 +43,18 @@ from src.core.contracts.locators import (
     canonical_span,
     parse_locator,
 )
+from src.core.contracts.redaction import (
+    REDACTION_MARKER,
+    merge_sensitive_spans,
+    redact_text_span,
+    sensitive_spans,
+)
 
 __all__ = [
     "UnresolvableLocatorError",
     "locate",
     "resolve",
+    "resolve_redacted_excerpt",
 ]
 
 
@@ -150,21 +157,130 @@ def _resolve_bytes(span: CanonicalSpan, snapshot_bytes: bytes) -> bytes:
     return snapshot_bytes[span.start : span.end]
 
 
-def _resolve_chars(span: CanonicalSpan, snapshot_bytes: bytes) -> bytes:
+def _intersect_char_spans_as_byte_spans(
+    full_text: str,
+    char_spans: Sequence[tuple[int, int]],
+    b_start: int,
+    b_end: int,
+) -> list[tuple[int, int]]:
+    byte_spans: list[tuple[int, int]] = []
+    char_cursor = 0
+    byte_cursor = 0
+    for char_start, char_end in char_spans:
+        if char_start > char_cursor:
+            byte_cursor += len(
+                full_text[char_cursor:char_start].encode(
+                    "utf-8", errors="surrogateescape"
+                )
+            )
+        sb_start = byte_cursor
+        byte_cursor += len(
+            full_text[char_start:char_end].encode("utf-8", errors="surrogateescape")
+        )
+        sb_end = byte_cursor
+        char_cursor = char_end
+        if sb_end <= b_start:
+            continue
+        if sb_start >= b_end:
+            break
+        byte_spans.append((max(sb_start, b_start), min(sb_end, b_end)))
+    return byte_spans
+
+
+def _mask_byte_slice(
+    snapshot_bytes: bytes,
+    b_start: int,
+    b_end: int,
+    byte_spans: Sequence[tuple[int, int]],
+) -> str:
+    out: list[str] = []
+    cursor = b_start
+    for cut_start, cut_end in byte_spans:
+        if cut_start > cursor:
+            out.append(
+                snapshot_bytes[cursor:cut_start].decode("utf-8", errors="replace")
+            )
+        out.append(REDACTION_MARKER)
+        cursor = cut_end
+    if cursor < b_end:
+        out.append(snapshot_bytes[cursor:b_end].decode("utf-8", errors="replace"))
+    return "".join(out)
+
+
+def resolve_redacted_excerpt(
+    locator: str,
+    snapshot_bytes: bytes,
+    *,
+    known_secret_values: frozenset[str] = frozenset(),
+) -> str:
+    """Resolve ``locator`` against ``snapshot_bytes`` and mask any intersecting secrets.
+
+    Offsets are always resolved against the unredacted ``snapshot_bytes`` so
+    locator coordinates stay stable; sensitive ranges are detected across the
+    full source so a locator that begins or ends inside a secret cannot reveal
+    a partial fragment.
+    """
+    span = parse_locator(locator).canonical
+    if span.scheme == "char":
+        text = _decode_utf8_for_char_span(span, snapshot_bytes)
+        _refuse_beyond(span, len(text), "characters")
+        return redact_text_span(
+            text, span.start, span.end, known_secret_values=known_secret_values
+        )
+    if span.scheme == "bytes":
+        _refuse_beyond(span, len(snapshot_bytes), "bytes")
+        b_start, b_end = span.start, span.end
+    else:
+        b_start, b_end = _resolve_line_bounds(span, snapshot_bytes)
+
+    full_text = snapshot_bytes.decode("utf-8", errors="surrogateescape")
+    char_spans = sensitive_spans(full_text, known_secret_values=known_secret_values)
+    byte_spans = (
+        _intersect_char_spans_as_byte_spans(full_text, char_spans, b_start, b_end)
+        if char_spans
+        else []
+    )
+    if b_start > 0 or b_end < len(snapshot_bytes):
+        slice_text = snapshot_bytes[b_start:b_end].decode(
+            "utf-8", errors="surrogateescape"
+        )
+        slice_char_spans = sensitive_spans(
+            slice_text, known_secret_values=known_secret_values
+        )
+        if slice_char_spans:
+            slice_byte_spans = [
+                (b_start + s, b_start + e)
+                for s, e in _intersect_char_spans_as_byte_spans(
+                    slice_text, slice_char_spans, 0, b_end - b_start
+                )
+            ]
+            byte_spans = merge_sensitive_spans([*byte_spans, *slice_byte_spans])
+    return (
+        _mask_byte_slice(snapshot_bytes, b_start, b_end, byte_spans)
+        if byte_spans
+        else snapshot_bytes[b_start:b_end].decode("utf-8", errors="replace")
+    )
+
+
+def _decode_utf8_for_char_span(span: CanonicalSpan, snapshot_bytes: bytes) -> str:
     try:
-        text = snapshot_bytes.decode("utf-8")
+        return snapshot_bytes.decode("utf-8")
     except UnicodeDecodeError as error:
         raise UnresolvableLocatorError(
             f"locator {span} asks for a character span of a snapshot that is "
             "not valid UTF-8; only byte spans resolve against binary content"
         ) from error
+
+
+def _resolve_chars(span: CanonicalSpan, snapshot_bytes: bytes) -> bytes:
+    text = _decode_utf8_for_char_span(span, snapshot_bytes)
     _refuse_beyond(span, len(text), "characters")
     # Re-encoding is lossless: the text was decoded strictly from these bytes,
     # so the result is exactly the corresponding byte subrange.
     return text[span.start : span.end].encode("utf-8")
 
 
-def _resolve_lines(span: CanonicalSpan, snapshot_bytes: bytes) -> bytes:
+def _resolve_line_bounds(span: CanonicalSpan, snapshot_bytes: bytes) -> tuple[int, int]:
     starts = _line_starts(snapshot_bytes)
     _refuse_beyond(span, len(starts) + 1, "lines")
     # Line offsets are 1-based, so line N begins at index N-1 of `starts`. The
@@ -172,6 +288,11 @@ def _resolve_lines(span: CanonicalSpan, snapshot_bytes: bytes) -> bytes:
     # span reaching the end of the snapshot is spelled.
     first = starts[span.start - 1]
     last = starts[span.end - 1] if span.end - 1 < len(starts) else len(snapshot_bytes)
+    return first, last
+
+
+def _resolve_lines(span: CanonicalSpan, snapshot_bytes: bytes) -> bytes:
+    first, last = _resolve_line_bounds(span, snapshot_bytes)
     return snapshot_bytes[first:last]
 
 
