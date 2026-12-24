@@ -16,7 +16,7 @@ Language-model calls go through two layers. `GeminiService` is the default clien
 | Gemini provider | Active | `ModelRouter` (plan-backed route naming `gemini`) | `src/ai_brain/providers/gemini_provider.py` (`GeminiProvider`) |
 | OpenRouter slug validation | Active | `OpenRouterProvider.load_configuration` | `src/ai_brain/providers/openrouter_provider.py` (`validate_model_slugs`) |
 | LLM call metrics | Active | `BaseProvider._postprocess_response` | `src/core/observability.py` (`record_llm_call`) |
-| Provider-call Langfuse spans | Not wired | `OpenRouterProvider.generate` | `src/core/tracing.py` (`trace_provider_call`) |
+| Model-call Langfuse generations | Off by default | `invoke_model` (`DirectExecutionService._invocation_context_entry`, `LANGFUSE_ENABLED=true`) | `src/services/model_invocation.py`, `src/core/tracing.py` (`run_trace_id`, `start_model_attempt`) |
 
 ## Gemini service
 
@@ -91,11 +91,9 @@ Request defaults on the router routes are `max_tokens=2000` and `temperature=0.7
 
 ## Redaction and cost signals
 
-- **Redaction.** `redact_pii` (`src/core/pii_redactor.py`) replaces e-mail addresses, phone numbers, US social security numbers and card-like digit runs with placeholders. Among providers, only `OpenRouterProvider` uses it, on the error text sent to a Langfuse span. Prompts and responses are not redacted on any provider call.
+- **Redaction.** `redact_pii` (`src/core/pii_redactor.py`) replaces e-mail addresses, phone numbers, US social security numbers and card-like digit runs with placeholders. Prompts and responses are not redacted on any provider call.
 - **Metrics.** Every provider's `_postprocess_response` calls `record_llm_call`, which updates the Prometheus metrics `llm_call_duration_seconds`, `llm_tokens_total` and `llm_cost_usd_total` and logs `llm_call_completed`. Direct `GeminiService` calls also call `record_llm_call` by default (`record_metrics=True`), recording tokens and latency with `cost_usd=0.0`; `GeminiProvider` passes `record_metrics=False`, so responses that reach `_postprocess_response` (including a `success=False` fallback response when `gemini_service` is unset) are recorded once while validation rejections, unsupported-model rejections and SDK exceptions return `_create_error_response` without calling `record_llm_call`. Per-request cost drift (`llm_request_cost_drift_ratio`, `llm_cost_drift_events_total`) is computed from the same call records.
-- **Langfuse.** `invoke_model` opens one `model_call` generation per real attempt when its context carries a `trace_parent` (metadata and usage only; see [model invocation contract](16-model-invocation-contract.md)); no production owner sets one yet. `OpenRouterProvider.generate` opens a generation span only when `request.metadata["_langfuse_trace"]` holds a parent observation. No code in `src` sets that key.
-
-> **Not wired.** Provider-call Langfuse spans exist in `OpenRouterProvider.generate` through `trace_provider_call`. Nothing populates the `_langfuse_trace` metadata key they require, so no provider-call spans are produced even with `LANGFUSE_ENABLED=true`.
+- **Langfuse.** When `LANGFUSE_ENABLED=true`, `invoke_model` opens one `model_call` generation per real attempt when its context carries a `trace_parent` (metadata and usage only; see [model invocation contract](16-model-invocation-contract.md)). For durable research runs, `DirectExecutionService._invocation_context_entry` sets `trace_parent` to `run_trace_id(run_id)`, grouping every governed model call of a run under one trace id; in-memory runs have no journal and stay untraced.
 
 See [security, audit and observability](12-security-audit-observability.md) for the metrics endpoint and the middleware that records cost drift.
 
@@ -114,4 +112,4 @@ See [security, audit and observability](12-security-audit-observability.md) for 
 - `src/agents/llm_worker_base.py`: route selection and budget-metered generation
 - `src/core/pii_redactor.py`: `redact_pii`
 - `src/core/observability.py`: `record_llm_call` and LLM metrics
-- `src/core/tracing.py`: Langfuse client and provider-call spans
+- `src/core/tracing.py`: Langfuse client, `run_trace_id`, `start_model_attempt` and `end_model_attempt`
