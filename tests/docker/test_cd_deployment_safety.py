@@ -3948,18 +3948,56 @@ def test_health_checks_use_ingress_hostname_with_resolve_and_require_exact_200_n
 # ---------------------------------------------------------------------------
 
 
+# Committed snapshot of the pre-N13 cd.yml workflow shape (no concurrency group,
+# single shared GCP_SA_KEY across build/deploy/rollback) so the old-tag rerun
+# regression test stays self-contained in shallow CI checkouts and after merge.
+_LEGACY_PRE_N13_CD_YAML = """
+name: CD Pipeline
+on:
+  push:
+    tags:
+      - 'v*'
+jobs:
+  build-image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+  deploy-staging:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+      - name: Deploy to staging
+        run: kustomize build k8s/ | kubectl apply -f -
+  deploy-production:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+      - name: Deploy new version
+        run: kustomize build . | kubectl apply -f -
+  rollback:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+"""
+
+
 def test_legacy_workflow_credential_and_inflight_run_fence_blocks_old_tag_rerun(
     tmp_path: Path,
 ) -> None:
     """First cutover must drain in-flight legacy cd.yml runs, switch to GCP_FENCED_DEPLOY_SA_KEY, and revoke legacy GCP_SA_KEY so old-tag reruns cannot mutate the cluster."""
-    legacy_yaml = subprocess.run(
-        ["git", "show", "origin/main:.github/workflows/cd.yml"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    legacy_cd = yaml.safe_load(legacy_yaml)
+    legacy_cd = yaml.safe_load(_LEGACY_PRE_N13_CD_YAML)
     assert "concurrency" not in legacy_cd, (
         "Legacy origin/main cd.yml has no concurrency group and runs outside N13's fence"
     )
