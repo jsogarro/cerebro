@@ -9,8 +9,14 @@ from src.core.config import settings
 from src.models.db import session as db_session
 
 SRC = Path(__file__).resolve().parents[1] / "src"
-# Modules allowed to ask for the cross-tenant connection.
-MAINTENANCE_USERS = {"src/api/main.py", "src/models/db/session.py"}
+# Modules allowed to ask for the cross-tenant connection (API lifespan and
+# operator CLI backfill that resolves agent_runs.organization_id before opening
+# tenant-scoped sessions).
+MAINTENANCE_USERS = {
+    "src/api/main.py",
+    "src/cli/commands/library.py",
+    "src/models/db/session.py",
+}
 
 
 @pytest.fixture(autouse=True)

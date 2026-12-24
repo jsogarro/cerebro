@@ -127,7 +127,7 @@ docker run -d --name "${PG_CONTAINER}" \
     -e POSTGRES_PASSWORD=research123 \
     -e POSTGRES_DB=research_db \
     -p "127.0.0.1:${PG_PORT}:5432" \
-    postgres:16-alpine >/dev/null
+    pgvector/pgvector:pg16 >/dev/null
 
 docker run -d --name "${REDIS_CONTAINER}" \
     -p "127.0.0.1:${REDIS_PORT}:6379" \

@@ -140,7 +140,7 @@ def _role_url(admin_url: str, role: str) -> str:
 
 @pytest.fixture(name="pg_server", scope="module")
 def pg_server_fixture() -> Iterator[PostgresContainer]:
-    with PostgresContainer(image="postgres:16-alpine") as container:
+    with PostgresContainer(image="pgvector/pgvector:pg16") as container:
         yield container
 
 

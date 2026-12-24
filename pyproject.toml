@@ -53,6 +53,7 @@ dependencies = [
 vector = [
     "qdrant-client>=1.7.0",
     "sentence-transformers>=2.5.0",
+    "pgvector>=0.3.0",
 ]
 mcp = [
     "fastmcp>=4.2,<5",

@@ -80,7 +80,7 @@ pytestmark = [pytest.mark.integration]
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
 async def _postgres() -> AsyncGenerator[PostgresContainer, None]:
     with managed_postgres_container(
-        image="postgres:16-alpine",
+        image="pgvector/pgvector:pg16",
         username="test_user",
         password="test_password",
         dbname="test_research_db",

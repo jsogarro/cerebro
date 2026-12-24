@@ -45,7 +45,7 @@ def _with_session_label(kwargs: dict[str, Any], session_id: str) -> dict[str, An
 @contextmanager
 def managed_postgres_container(
     *,
-    image: str = "postgres:16-alpine",
+    image: str = "pgvector/pgvector:pg16",
     session_id: str | None = None,
     **kwargs: Any,
 ) -> Iterator[PostgresContainer]:

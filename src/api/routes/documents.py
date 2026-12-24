@@ -7,14 +7,17 @@ organization and user; a miss is always 404.
 import asyncio
 import json
 import uuid
+from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Message
+from structlog import get_logger
 
 from src.agents.comparative_analysis_agent import ComparativeAnalysisAgent
 from src.agents.integrations.mcp_integration import MCPIntegration
@@ -23,6 +26,7 @@ from src.core.acquisition.tabular import (
     extract_tabular_from_document,
 )
 from src.core.config import settings
+from src.core.library.ingestion import ingest_document
 from src.core.memory_encryption import MemoryEncryption
 from src.mcp.tools.statistics_tool import (
     CORRELATION_DISCLAIMER,
@@ -35,7 +39,7 @@ from src.middleware.tenant_context import (
     owner_ids,
     set_postgres_tenant_context,
 )
-from src.models.db.session import SessionDep
+from src.models.db.session import SessionDep, await_uninterruptible, get_session_factory
 from src.repositories.uploaded_document_repository import (
     DocumentMeta,
     UploadedDocumentRepository,
@@ -57,6 +61,7 @@ from src.services.document_ingestion import (
 from src.services.document_jobs import cancel_all
 
 router = APIRouter(prefix="/documents", tags=["documents"])
+logger = get_logger()
 
 _NO_STORE = "no-store"
 _BODY_SLACK = 64 * 1024
@@ -209,11 +214,71 @@ def _parse_authors(raw: object) -> list[str]:
     return authors
 
 
+def get_upload_library_session_factory() -> Callable[[], AsyncSession] | None:
+    """Return the durable session factory when initialized, else ``None``."""
+    try:
+        return get_session_factory()
+    except RuntimeError:
+        return None
+
+
+async def _run_upload_library_ingestion(
+    document_id: uuid.UUID,
+    *,
+    organization_id: uuid.UUID,
+    session_factory: Callable[[], AsyncSession],
+) -> None:
+    try:
+        await ingest_document(
+            document_id,
+            organization_id=organization_id,
+            session_factory=session_factory,
+        )
+    except asyncio.CancelledError:
+        raise
+    except (SQLAlchemyError, OSError, DocumentEncryptionUnavailable) as exc:
+        logger.warning(
+            "library_upload_background_ingest_failed",
+            document_id=str(document_id),
+            error_type=type(exc).__name__,
+        )
+
+
+def _schedule_upload_library_ingestion(
+    request: Request,
+    *,
+    document_id: uuid.UUID,
+    organization_id: uuid.UUID,
+    session_factory: Callable[[], AsyncSession] | None,
+) -> None:
+    if session_factory is None:
+        return
+    jobs = getattr(request.app.state, "document_jobs", None)
+    if not isinstance(jobs, set):
+        return
+    task = asyncio.create_task(
+        _run_upload_library_ingestion(
+            document_id,
+            organization_id=organization_id,
+            session_factory=session_factory,
+        ),
+        name=f"library-ingest:{document_id}",
+    )
+    jobs.add(task)
+    task.add_done_callback(jobs.discard)
+
+
+_LibrarySessionFactoryDep = Depends(get_upload_library_session_factory)
+
+
 @router.post("", status_code=status.HTTP_201_CREATED, response_model=DocumentOut)
 async def upload_document(
     request: Request,
     session: AsyncSession = SessionDep,
     tenant: TenantContext = Depends(get_tenant_context),
+    library_session_factory: Callable[[], AsyncSession] | None = (
+        _LibrarySessionFactoryDep
+    ),
 ) -> DocumentOut:
     _require_enabled()
     _require_retention(request)
@@ -273,7 +338,17 @@ async def upload_document(
     )
     if meta is None:
         raise _error(status.HTTP_500_INTERNAL_SERVER_ERROR, "document_missing")
-    await session.commit()
+
+    async def _commit_and_schedule() -> None:
+        await session.commit()
+        _schedule_upload_library_ingestion(
+            request,
+            document_id=row.id,
+            organization_id=ids.organization_id,
+            session_factory=library_session_factory,
+        )
+
+    await await_uninterruptible(_commit_and_schedule())
     return DocumentOut.of(meta)
 
 

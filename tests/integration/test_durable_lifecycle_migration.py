@@ -145,7 +145,7 @@ async def _table_names(database_url: str) -> set[str]:
 @pytest.fixture(name="postgres_server", scope="module")
 def postgres_server_fixture() -> Iterator[PostgresContainer]:
     """A dedicated, empty PostgreSQL server for migration runs."""
-    with managed_postgres_container(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="pgvector/pgvector:pg16") as container:
         yield container
 
 

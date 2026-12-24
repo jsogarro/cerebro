@@ -80,7 +80,7 @@ class IntegrationTestConfig:
 async def postgres_container():
     """Start PostgreSQL container for integration tests."""
     with managed_postgres_container(
-        image="postgres:16-alpine",
+        image="pgvector/pgvector:pg16",
         username=IntegrationTestConfig.TEST_DB_USER,
         password=IntegrationTestConfig.TEST_DB_PASSWORD,
         dbname=IntegrationTestConfig.TEST_DB_NAME,

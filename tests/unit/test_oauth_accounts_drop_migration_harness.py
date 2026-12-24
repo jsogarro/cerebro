@@ -2331,7 +2331,7 @@ def test_persistence_doc_inventory_matches_all_registered_orm_tables() -> None:
         if "organization_id" in table.columns
     }
 
-    assert len(expected_all_tables) == 43
+    assert len(expected_all_tables) == 44
     assert "personal_access_tokens" in expected_all_tables
 
     tables_section = _extract_markdown_section(doc, "Tables")
@@ -2358,8 +2358,8 @@ def test_persistence_doc_inventory_matches_all_registered_orm_tables() -> None:
     assert "Nineteen tables extend `Base` directly" in base_section
 
     tenancy_section = _extract_markdown_section(doc, "Tenancy in the data layer")
-    assert len(expected_tenant_tables) == 37
-    assert "Thirty-three tables carry an `organization_id` column" in tenancy_section
+    assert len(expected_tenant_tables) == 38
+    assert "Thirty-eight tables carry an `organization_id` column" in tenancy_section
 
 
 def _load_oauth_drop_migration_module() -> Any:
@@ -2598,7 +2598,7 @@ def test_persistence_doc_migration_inventory_chains_oauth_drop_after_parent() ->
     migrations_section = _extract_markdown_section(doc, "Migrations")
     assert "has a single head, `e2b4d6f8a1c3`:" in migrations_section
     revisions = _extract_first_column_backtick_tables(migrations_section)
-    assert revisions[-2:] == ["c7e1a3b9d4f2", "e2b4d6f8a1c3"]
+    assert revisions[-2:] == ["c3d4e5f6a7b8", "e2b4d6f8a1c3"]
 
 
 class _RefusalFakeConn:

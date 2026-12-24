@@ -3250,7 +3250,7 @@ async def test_drain_and_rollback_queries_under_forced_rls_cerebro_app_vs_migrat
     org_a = uuid.UUID("00000000-0000-0000-0000-0000000000a1")
     org_b = uuid.UUID("00000000-0000-0000-0000-0000000000b2")
 
-    with managed_postgres_container(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="pgvector/pgvector:pg16") as container:
         host = container.get_container_host_ip()
         port = container.get_exposed_port(5432)
         admin_url = (
