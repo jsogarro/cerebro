@@ -432,16 +432,18 @@ async def test_tracing_failure_does_not_fail_model_call(
 async def test_openrouter_provider_generate_opens_no_direct_langfuse_span(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import inspect
     from unittest.mock import AsyncMock
 
     from src.ai_brain.providers import openrouter_provider
     from src.ai_brain.providers.base_provider import ModelRequest
     from src.ai_brain.providers.openrouter_provider import OpenRouterProvider
 
-    assert not hasattr(tracing, "trace_provider_call")
-    assert not hasattr(tracing, "record_provider_metrics")
-    assert not hasattr(openrouter_provider, "trace_provider_call")
-    assert not hasattr(openrouter_provider, "record_provider_metrics")
+    assert "src.core.tracing" not in inspect.getsource(openrouter_provider)
+    assert not any(
+        getattr(obj, "__module__", "") == tracing.__name__
+        for obj in vars(openrouter_provider).values()
+    )
 
     monkeypatch.setattr(tracing, "_tracing_enabled", lambda: True)
     get_client = MagicMock(
@@ -467,14 +469,24 @@ async def test_openrouter_provider_generate_opens_no_direct_langfuse_span(
     )
 
     parent_spy = MagicMock(name="ParentObservation")
+
+    class _TrackingMetadata(dict[str, Any]):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.looked_up: list[str] = []
+
+        def get(self, key: str, default: Any = None) -> Any:
+            self.looked_up.append(key)
+            if "langfuse" in key:
+                return parent_spy
+            return super().get(key, default)
+
+    meta = _TrackingMetadata(tier="simple")
     response = await provider.generate(
-        ModelRequest(
-            prompt="hi",
-            max_tokens=20,
-            metadata={"tier": "simple", "_langfuse_trace": parent_spy},
-        )
+        ModelRequest(prompt="hi", max_tokens=20, metadata=meta)
     )
     assert response.success is True
     assert response.content == "hello"
+    assert not any("langfuse" in key for key in meta.looked_up)
     parent_spy.start_observation.assert_not_called()
     get_client.assert_not_called()
