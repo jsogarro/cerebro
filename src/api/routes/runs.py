@@ -6,10 +6,19 @@ Mounted next to ``run_stream`` (``/runs/{id}/events``, the live SSE feed);
 
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Annotated, TypeVar
+from typing import Annotated, Any, TypeVar
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
@@ -39,9 +48,13 @@ from src.api.services.workflow_launch_service import (
     WorkflowLaunchService,
     get_application_workflow_launch_service,
 )
+from src.core.claims.run_provenance import ProvenanceTooLargeError
 from src.core.contracts.states import RunStatus
 from src.middleware.tenant_context import TenantContext, get_tenant_context
-from src.models.db.session import SessionDep
+from src.models.db.session import (
+    SessionDep,
+    begin_repeatable_read_tenant_transaction,
+)
 from src.models.research_project import ResearchProject, ResearchQuery
 from src.repositories.research_repository import ResearchRepository
 
@@ -93,13 +106,35 @@ def _service(
     return RunReadService(session, tenant_context.organization_id)
 
 
-async def _read(call: Callable[[], Awaitable[_T]]) -> _T:
+async def _provenance_service(
+    tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
+    session: AsyncSession = SessionDep,
+) -> RunReadService:
+    opened_snapshot = await begin_repeatable_read_tenant_transaction(
+        session, tenant_context.organization_id
+    )
+    return RunReadService(
+        session,
+        tenant_context.organization_id,
+        release_provenance_snapshot=opened_snapshot,
+    )
+
+
+async def _read(
+    call: Callable[[], Awaitable[_T]],
+    *,
+    headers: dict[str, str] | None = None,
+) -> _T:
     try:
         return await call()
     except RunNotFoundError as error:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Run not found") from error
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, "Run not found", headers=headers
+        ) from error
     except InvalidCursorError as error:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid cursor") from error
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, "Invalid cursor", headers=headers
+        ) from error
 
 
 @router.post(
@@ -269,3 +304,29 @@ async def run_event_history(
     return await _read(
         lambda: service.event_history(run_id, limit=limit, cursor=cursor)
     )
+
+
+@router.get("/{run_id}/provenance")
+async def run_provenance(
+    run_id: str,
+    response: Response,
+    service: Annotated[RunReadService, Depends(_provenance_service)],
+) -> dict[str, Any]:
+    no_store = {"Cache-Control": "no-store"}
+    response.headers.update(no_store)
+    try:
+        return await _read(lambda: service.provenance(run_id), headers=no_store)
+    except ProvenanceTooLargeError as error:
+        raise HTTPException(
+            413,
+            detail={
+                "code": "PROVENANCE_TOO_LARGE",
+                "message": str(error),
+                "details": {
+                    "limit": error.limit,
+                    "total_nodes": error.total_nodes,
+                    "counts": error.counts,
+                },
+            },
+            headers=no_store,
+        ) from error
