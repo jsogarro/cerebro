@@ -157,6 +157,68 @@ def test_select_bounded_sources_preserves_trailing_slash_and_non_ascii_doi_disti
     )
 
 
+def test_select_bounded_sources_ranks_exact_non_ascii_doi_provider_id_match_only() -> (
+    None
+):
+    from src.core.acquisition.search_result import canonical_provider_id
+
+    sources = [
+        {
+            "id": "10.1234/Étem",
+            "source": "crossref",
+            "title": "Study Alpha",
+            "abstract": "First study with uppercase accented DOI suffix.",
+            "url": "https://a.example/upper",
+            "doi": "10.1234/Étem",
+        },
+        {
+            "id": "10.1234/étem",
+            "source": "crossref",
+            "title": "Study Beta",
+            "abstract": "Second study with lowercase accented DOI suffix.",
+            "url": "https://b.example/lower",
+            "doi": "10.1234/étem",
+        },
+    ]
+
+    result = select_bounded_sources(
+        sources,
+        query="10.1234/étem",
+        evidence_budget_tokens=4000,
+    )
+
+    assert len(result.eligible_sources) == 2
+    assert [entry.ref for entry in result.prompt_entries] == [
+        "doi:10.1234/étem",
+        "doi:10.1234/Étem",
+    ]
+    assert result.prompt_entries[0].query_score == 1.0
+    assert result.prompt_entries[1].query_score < 1.0
+
+    assert canonical_provider_id(
+        {"source": "crossref", "id": "10.1234/Étem"}
+    ) != canonical_provider_id({"source": "crossref", "id": "10.1234/étem"})
+    assert canonical_provider_id(
+        {"source": "crossref", "id": "10.1234/ITEM"}
+    ) == canonical_provider_id({"source": "crossref", "id": "10.1234/item"})
+
+    ascii_pid_only = [
+        {
+            "id": "10.1234/ITEM",
+            "source": "crossref",
+            "title": "ASCII DOI Provider ID",
+            "abstract": "Record carrying a DOI only in the provider id field.",
+            "url": "https://a.example/ascii",
+        }
+    ]
+    ascii_result = select_bounded_sources(
+        ascii_pid_only,
+        query="10.1234/item",
+        evidence_budget_tokens=4000,
+    )
+    assert ascii_result.prompt_entries[0].query_score == 1.0
+
+
 def test_duplicate_swap_records_displaced_loser_not_winner_in_omitted_sources() -> None:
     sources = [
         {

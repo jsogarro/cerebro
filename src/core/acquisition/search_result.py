@@ -271,6 +271,8 @@ def canonical_provider_id(source: Mapping[str, Any]) -> tuple[str, str] | None:
     if not provider or not provider_id:
         return None
     norm_provider = provider.lower()
+    if (pid_doi := canonical_doi(provider_id)) is not None:
+        return (norm_provider, pid_doi)
     norm_id = (
         _ARXIV_VERSION.sub("", provider_id) if norm_provider == "arxiv" else provider_id
     )
@@ -441,9 +443,14 @@ def _source_matches_query_id(source: Mapping[str, Any], query_ids: set[str]) -> 
             return True
         pid = _text(rec.get("id") or rec.get("provider_id"))
         if pid:
-            norm = pid.lower()
-            if norm in query_ids or _ARXIV_VERSION.sub("", norm) in query_ids:
-                return True
+            pid_doi = canonical_doi(pid)
+            if pid_doi is not None:
+                if pid_doi in query_ids:
+                    return True
+            else:
+                norm = pid.lower()
+                if norm in query_ids or _ARXIV_VERSION.sub("", norm) in query_ids:
+                    return True
     return False
 
 
