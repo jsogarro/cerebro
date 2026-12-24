@@ -902,3 +902,120 @@ async def test_backfill_pending_recovers_partially_indexed_run_and_distinct_span
         assert embedder.received_texts == []
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_transient_snapshot_oserror_is_not_acknowledged_and_recovers_on_retry(
+    tmp_path: Path,
+) -> None:
+    backing_store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+    factory, engine = await _make_db(tmp_path, name="flaky_store.db")
+    org_id = uuid.uuid4()
+    body = b"Snapshot text that fails transiently on first read."
+
+    class _FlakyOnceStore:
+        def __init__(self) -> None:
+            self.reads = 0
+
+        def put(self, data: bytes) -> str:
+            return backing_store.put(data)
+
+        def get(self, storage_uri: str) -> bytes:
+            self.reads += 1
+            if self.reads == 1:
+                raise OSError("temporary filesystem blip")
+            return backing_store.get(storage_uri)
+
+    flaky_store = _FlakyOnceStore()
+
+    try:
+        async with factory() as s:
+            await _seed_run(s, org_id=org_id, run_id="run-flaky", task_id="task-flaky")
+            await _seed_public_evidence(
+                s,
+                store=backing_store,
+                org_id=org_id,
+                run_id="run-flaky",
+                task_id="task-flaky",
+                content=body,
+            )
+            await RunEventRepository(s).append_event(
+                run_id="run-flaky",
+                organization_id=org_id,
+                event_id="evt-flaky-1",
+                aggregate_type="run",
+                aggregate_id="run-flaky",
+                event_type=EVALUATION_TRIGGER_EVENT,
+                event_type_version="1",
+                occurred_at=NOW,
+                producer="direct_execution_service",
+                deduplication_key="dedup-flaky-1",
+                payload={"workers_used": 1},
+            )
+            await s.commit()
+
+        embedder = _StubEmbedder()
+        publisher = AsyncMock()
+        publisher.publish_run_event = AsyncMock(return_value=True)
+        relay = OutboxRelay(
+            session_factory=factory,
+            event_publisher=publisher,
+            handlers={
+                LIBRARY_INGESTION_DESTINATION: LibraryIngestionOutboxHandler(
+                    session_factory=factory,
+                    options=IngestionOptions(
+                        embedder=embedder, snapshot_store=flaky_store
+                    ),
+                ),
+                "adaptive_outcome": AsyncMock(return_value=True),
+            },
+        )
+
+        # First delivery hits transient OSError: must NOT be acknowledged.
+        await relay.run_once()
+        async with factory() as s:
+            row = (
+                await s.execute(
+                    select(AgentRunEventOutbox).where(
+                        AgentRunEventOutbox.run_id == "run-flaky",
+                        AgentRunEventOutbox.destination
+                        == LIBRARY_INGESTION_DESTINATION,
+                    )
+                )
+            ).scalar_one()
+            passages = await LibraryPassageRepository(s).list_passages(
+                organization_id=org_id, embedding_space=DEFAULT_EMBEDDING_SPACE
+            )
+            assert row.status != "delivered"
+            assert passages == []
+
+            # Make immediately eligible for redelivery.
+            await s.execute(
+                text(
+                    "UPDATE agent_run_event_outbox "
+                    "SET available_at = :now "
+                    "WHERE id = :row_id"
+                ),
+                {"now": NOW, "row_id": row.id},
+            )
+            await s.commit()
+
+        # Redelivery succeeds and stores the passage.
+        await relay.run_once()
+        async with factory() as s:
+            row = (
+                await s.execute(
+                    select(AgentRunEventOutbox).where(
+                        AgentRunEventOutbox.run_id == "run-flaky",
+                        AgentRunEventOutbox.destination
+                        == LIBRARY_INGESTION_DESTINATION,
+                    )
+                )
+            ).scalar_one()
+            passages = await LibraryPassageRepository(s).list_passages(
+                organization_id=org_id, embedding_space=DEFAULT_EMBEDDING_SPACE
+            )
+            assert row.status == "delivered"
+            assert len(passages) == 1
+    finally:
+        await engine.dispose()

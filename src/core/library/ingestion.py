@@ -194,10 +194,18 @@ async def _load_pending_passages_for_row(
             SnapshotNotFoundError,
             SnapshotIntegrityError,
             SourcePurgedError,
-            OSError,
         ) as exc:
             logger.warning(
                 "library_run_evidence_unreadable",
+                run_id=row.run_id,
+                evidence_id=row.evidence_id,
+                error_type=type(exc).__name__,
+            )
+            return []
+        except OSError as exc:
+            counters.incomplete = True
+            logger.warning(
+                "library_run_evidence_transient_read_error",
                 run_id=row.run_id,
                 evidence_id=row.evidence_id,
                 error_type=type(exc).__name__,
