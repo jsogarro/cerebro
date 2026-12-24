@@ -1068,6 +1068,56 @@ async def test_unpriced_model_is_refused_with_zero_calls(
     assert await _reservations(factory, owner_id=f"critique:{critique_id}") == []
 
 
+async def test_changing_critique_model_id_alone_does_not_inherit_flash_pricing(
+    factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Changing CRITIQUE_MODEL_ID alone must leave the new ID unpriced and produce zero sends."""
+    from pathlib import Path
+
+    source = Path(critique_service.__file__).read_text()
+    target = f'CRITIQUE_MODEL_ID = "{CRITIQUE_MODEL_ID}"'
+    assert target in source
+    modified = source.replace(target, 'CRITIQUE_MODEL_ID = "gemini-2.5-pro"', 1)
+
+    namespace: dict[str, Any] = {"__name__": "_critique_service_pricing_probe"}
+    exec(compile(modified, critique_service.__file__, "exec"), namespace)
+
+    assert namespace["CRITIQUE_MODEL_ID"] == "gemini-2.5-pro"
+    assert "gemini-2.5-pro" not in namespace["DOCUMENT_MODEL_PRICING"]
+    assert "gemini-2.5-flash" in namespace["DOCUMENT_MODEL_PRICING"]
+
+    doc_id = await _seed_document(factory)
+    critique_id = await _seed_critique(factory, doc_id, status="running")
+    sends: list[str] = []
+
+    async def fake_ainvoke(self: Any, prompt: str, *a: Any, **kw: Any) -> AIMessage:
+        sends.append(prompt)
+        return AIMessage(content="never")
+
+    monkeypatch.setattr(ChatGoogleGenerativeAI, "ainvoke", fake_ainvoke)
+    journal = ModelCallReservationRepository(
+        factory,
+        organization_id=ORG_A,
+        owner=DocumentJobJournalOwner(
+            "critique",
+            critique_id,
+            max_tokens=1_000_000,
+            max_cost_usd=Decimal("10.00"),
+        ),
+    )
+    new_model_id = namespace["CRITIQUE_MODEL_ID"]
+    govern = namespace["make_document_job_governor"](
+        journal=journal, model_id=new_model_id
+    )
+    model = GeminiReviewModel(_chat(new_model_id), _serial_limiter()).governed(govern)
+
+    with pytest.raises(ProviderCallError) as exc_info:
+        await model.complete("hello")
+    assert str(exc_info.value) == "BudgetExceededError"
+    assert sends == []
+    assert await _reservations(factory, owner_id=f"critique:{critique_id}") == []
+
+
 # ---- Test 7: Exact reservation and settlement -----------------------------
 
 

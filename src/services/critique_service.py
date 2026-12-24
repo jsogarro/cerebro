@@ -89,7 +89,7 @@ class ModelPricing:
 # Source: https://ai.google.dev/gemini-api/docs/pricing and
 # https://ai.google.dev/gemini-api/docs/models (checked 2026-12-24).
 DOCUMENT_MODEL_PRICING: dict[str, ModelPricing] = {
-    CRITIQUE_MODEL_ID: ModelPricing(
+    "gemini-2.5-flash": ModelPricing(
         input_usd_per_token=Decimal("0.30") / Decimal(1_000_000),
         output_usd_per_token=Decimal("2.50") / Decimal(1_000_000),
         max_output_tokens=65_536,
