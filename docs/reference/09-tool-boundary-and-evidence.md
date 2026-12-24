@@ -116,7 +116,7 @@ Idempotency is enforced by the partial unique index `uq_agent_tool_invocation_id
 
 When enabled (the default), `MASRSupervisorBridge._execute_plan_worker` builds, per plan worker, an `MCPIntegration` with `enable_fallback=False`, the worker's grants filtered to its `tool_allowlist`, the task's identity, the run's budget ledger, and (when backed by `SessionToolAuditStore`) the same `SearchEvidenceRecorder` instance for both `evidence_recorder` and `source_recorder`. The audit store is the configured one or `SessionToolAuditStore(session_factory)`.
 
-`MCPIntegration` registers eight tools, each version `1.0.0`, with a 45-second default deadline (`tool_timeout_seconds` in its config). Outbound tools (`mcp.academic_search`, `mcp.format_citations`, `citation.resolve_doi`, `source.fetch`) declare `external_read` sensitivity and pinned outbound host sets; local tools (`mcp.analyze_statistics`, `mcp.build_knowledge_graph`, `datetime_info`, `unit_conversion`) declare `read_only` with no outbound hosts:
+`MCPIntegration` registers seven tools, each version `1.0.0`, with a 45-second default deadline (`tool_timeout_seconds` in its config). Outbound tools (`mcp.academic_search`, `mcp.format_citations`, `citation.resolve_doi`, `source.fetch`) declare `external_read` sensitivity and pinned outbound host sets; local tools (`mcp.analyze_statistics`, `datetime_info`, `unit_conversion`) declare `read_only` with no outbound hosts:
 
 | Boundary tool | Method | Sensitivity | Implementation |
 |---|---|---|---|
@@ -124,7 +124,6 @@ When enabled (the default), `MASRSupervisorBridge._execute_plan_worker` builds, 
 | `mcp.format_citations` | `format_citations` | `external_read` | `CitationTool` |
 | `citation.resolve_doi` | `resolve_doi` | `external_read` | `CitationTool.resolve_doi_record` |
 | `mcp.analyze_statistics` | `analyze_statistics` | `read_only` | `StatisticsTool` |
-| `mcp.build_knowledge_graph` | `build_knowledge_graph` | `read_only` | `KnowledgeGraphTool` |
 | `source.fetch` | `fetch_source` | `external_read` | `hardened_source_fetch_tool` / `HardenedHttpFetcher` |
 | `datetime_info` | `get_datetime_info` | `read_only` | `DatetimeTool` |
 | `unit_conversion` | `convert_units` | `read_only` | `UnitConversionTool` |
@@ -133,7 +132,7 @@ When enabled (the default), `MASRSupervisorBridge._execute_plan_worker` builds, 
 
 Output trust is declared `external_untrusted`. A failed call returns `success=false`, `degraded=true` and the outcome's `error_code` and `retry`; with `enable_fallback=False` the stand-in payload is empty rather than invented. The default input trust is `user_supplied`.
 
-`MCPIntegration` dispatches directly to `AcademicSearchTool`, `CitationTool`, `StatisticsTool` and `KnowledgeGraphTool` through `ResearchToolSet` (constructed lazily inside the boundary handlers). No standalone MCP server process or compose service exists.
+`MCPIntegration` dispatches directly to `AcademicSearchTool`, `CitationTool` and `StatisticsTool` through `ResearchToolSet` (constructed lazily inside the boundary handlers). No standalone MCP server process or compose service exists.
 
 Bridge construction: `DirectExecutionService` creates its bridge with its `session_factory`, so the path has a durable store there. `TalkHierSessionService`, `MASRRoutingService` and `SupervisorCoordinationService` construct `MASRSupervisorBridge(component_registry=...)` with neither a session factory nor an audit store; they never call `execute_execution_plan`, the method that reaches `_execute_plan_worker`. `AgentFactory.resolve_agent` also builds an `MCPIntegration` when an agent config contains `mcp.enabled`, using an in-memory store; no code under `src/` sets that key.
 
@@ -189,7 +188,7 @@ Trust labels (`TrustClassification`) are ordered `trusted_control`, `application
 
 ## Research tools
 
-The four tool classes in `src/mcp/tools/` are `AcademicSearchTool`, `CitationTool`, `StatisticsTool` and `KnowledgeGraphTool`. `src/agents/integrations/mcp_tool_specs.py` binds them to their boundary `ToolSpec` definitions (`mcp.academic_search`, `mcp.format_citations`, `citation.resolve_doi`, `mcp.analyze_statistics`, `mcp.build_knowledge_graph`), enforcing closed input schemas, capability checks, deadlines, redaction, and audit logging.
+The three tool classes in `src/mcp/tools/` are `AcademicSearchTool`, `CitationTool` and `StatisticsTool`. `src/agents/integrations/mcp_tool_specs.py` binds them to their boundary `ToolSpec` definitions (`mcp.academic_search`, `mcp.format_citations`, `citation.resolve_doi`, `mcp.analyze_statistics`), enforcing closed input schemas, capability checks, deadlines, redaction, and audit logging.
 
 ## MCP server
 
