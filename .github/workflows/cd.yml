@@ -388,14 +388,19 @@ jobs:
         uses: actions/github-script@v9
         with:
           script: |
-            await github.rest.repos.createDeploymentStatus({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              deployment_id: context.payload.deployment.id,
-              state: 'success',
-              environment_url: `http://staging.research-platform.io`,
-              description: 'Deployment to staging successful'
-            });
+            const deploymentId = context.payload?.deployment?.id;
+            if (deploymentId) {
+              await github.rest.repos.createDeploymentStatus({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                deployment_id: deploymentId,
+                state: 'success',
+                environment_url: 'https://staging.research-platform.io',
+                description: 'Deployment to staging successful',
+              });
+            } else {
+              core.notice(`Deployment to staging (${context.ref} @ ${context.sha}) successful.`);
+            }
 
   deploy-production:
     name: Deploy to Production

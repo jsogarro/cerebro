@@ -179,49 +179,122 @@ jobs:
           path: artifacts/
       
       - name: Create release
+        env:
+          RELEASE_VERSION: ${{ needs.validate-version.outputs.version }}
+          IS_PRERELEASE: ${{ needs.validate-version.outputs.is_prerelease }}
         uses: actions/github-script@v9
         with:
           script: |
             const fs = require('fs');
             const path = require('path');
-            
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const tag = process.env.RELEASE_VERSION;
+            const isPrerelease = process.env.IS_PRERELEASE === 'true';
+
             // Read changelog
             const changelogPath = path.join('artifacts', 'changelog', 'changelog.md');
             const changelog = fs.readFileSync(changelogPath, 'utf8');
-            
-            // Create release
-            const release = await github.rest.repos.createRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              tag_name: '${{ needs.validate-version.outputs.version }}',
-              name: 'Release ${{ needs.validate-version.outputs.version }}',
-              body: changelog,
-              draft: false,
-              prerelease: ${{ needs.validate-version.outputs.is_prerelease }},
-              generate_release_notes: true
-            });
-            
-            console.log(`Created release: ${release.data.html_url}`);
-            
-            // Upload release assets
-            const artifactDirs = fs.readdirSync('artifacts').filter(d => d.startsWith('release-artifacts-'));
-            
+
+            const ensureRelease = async () => {
+              try {
+                const existing = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+                const updated = await github.rest.repos.updateRelease({
+                  owner,
+                  repo,
+                  release_id: existing.data.id,
+                  name: `Release ${tag}`,
+                  body: changelog,
+                  draft: false,
+                  prerelease: isPrerelease,
+                });
+                console.log(`Updated existing release: ${updated.data.html_url}`);
+                return updated.data;
+              } catch (err) {
+                if (err.status !== 404) {
+                  throw err;
+                }
+              }
+
+              try {
+                const created = await github.rest.repos.createRelease({
+                  owner,
+                  repo,
+                  tag_name: tag,
+                  name: `Release ${tag}`,
+                  body: changelog,
+                  draft: false,
+                  prerelease: isPrerelease,
+                  generate_release_notes: true,
+                });
+                console.log(`Created release: ${created.data.html_url}`);
+                return created.data;
+              } catch (err) {
+                const alreadyExists =
+                  err.status === 422 &&
+                  Array.isArray(err.response?.data?.errors) &&
+                  err.response.data.errors.some((e) => e.code === 'already_exists');
+                if (!alreadyExists) {
+                  throw err;
+                }
+                const existing = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+                const updated = await github.rest.repos.updateRelease({
+                  owner,
+                  repo,
+                  release_id: existing.data.id,
+                  name: `Release ${tag}`,
+                  body: changelog,
+                  draft: false,
+                  prerelease: isPrerelease,
+                });
+                console.log(`Updated concurrently created release: ${updated.data.html_url}`);
+                return updated.data;
+              }
+            };
+
+            const collectFiles = (dirPath) => {
+              const collected = [];
+              for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+                const fullPath = path.join(dirPath, entry.name);
+                if (entry.isDirectory()) {
+                  collected.push(...collectFiles(fullPath));
+                } else if (entry.isFile()) {
+                  collected.push(fullPath);
+                }
+              }
+              return collected;
+            };
+
+            const release = await ensureRelease();
+            const existingAssets = (
+              await github.rest.repos.listReleaseAssets({ owner, repo, release_id: release.id })
+            ).data;
+            const assetsByName = new Map(existingAssets.map((a) => [a.name, a.id]));
+
+            // Upload release assets (recursing into dist/ and replacing stale duplicates)
+            const artifactDirs = fs
+              .readdirSync('artifacts')
+              .filter((d) => d.startsWith('release-artifacts-'));
+
             for (const dir of artifactDirs) {
-              const dirPath = path.join('artifacts', dir);
-              const files = fs.readdirSync(dirPath);
-              
-              for (const file of files) {
-                const filePath = path.join(dirPath, file);
+              for (const filePath of collectFiles(path.join('artifacts', dir))) {
+                const assetName = path.basename(filePath);
+                if (assetsByName.has(assetName)) {
+                  await github.rest.repos.deleteReleaseAsset({
+                    owner,
+                    repo,
+                    asset_id: assetsByName.get(assetName),
+                  });
+                }
                 const data = fs.readFileSync(filePath);
-                
-                console.log(`Uploading ${file}...`);
-                
+                console.log(`Uploading ${assetName}...`);
                 await github.rest.repos.uploadReleaseAsset({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  release_id: release.data.id,
-                  name: file,
-                  data: data
+                  owner,
+                  repo,
+                  release_id: release.id,
+                  name: assetName,
+                  data,
                 });
               }
             }

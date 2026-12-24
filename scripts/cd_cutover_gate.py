@@ -1298,6 +1298,50 @@ def _parse_present_pg_or_fail(
     return parsed
 
 
+def kubectl_get_optional_secret(ns: str, name: str) -> dict[str, Any] | None:
+    """Read one named Secret with managedFields; fail closed on errors, return None only if absent."""
+    proc = subprocess.run(  # nosec B603
+        [
+            "kubectl",
+            "get",
+            "secret",
+            name,
+            "-n",
+            ns,
+            "--show-managed-fields",
+            "-o",
+            "json",
+            "--ignore-not-found",
+        ],  # nosec B607
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"ERROR: kubectl get secret {name} -n {ns} failed (exit {proc.returncode}): "
+            f"{proc.stderr.strip()}"
+        )
+    raw = proc.stdout.strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(
+            f"ERROR: kubectl get secret {name} -n {ns} returned malformed JSON: {exc}"
+        ) from exc
+    if (
+        not isinstance(parsed, dict)
+        or parsed.get("kind") != "Secret"
+        or (parsed.get("metadata") or {}).get("name") != name
+    ):
+        raise SystemExit(
+            f"ERROR: kubectl get secret {name} -n {ns} returned unexpected JSON shape"
+        )
+    return parsed
+
+
 def namespace_secrets_and_identities(
     ns: str,
     cluster: ClusterIndex,
@@ -1305,20 +1349,9 @@ def namespace_secrets_and_identities(
     require_migration_secret: bool,
     fail_on_invalid_present_urls: bool = False,
 ) -> dict[str, Any] | None:
-    """Read target Secrets in ``ns`` and canonicalize PG/Redis identities."""
-    secrets = kubectl_json("get", "secrets", "-n", ns, "--show-managed-fields")["items"]
-    app_sec = next(
-        (s for s in secrets if (s.get("metadata") or {}).get("name") == "research-platform-secrets"),
-        None,
-    )
-    mig_sec = next(
-        (
-            s
-            for s in secrets
-            if (s.get("metadata") or {}).get("name") == "research-platform-migration-secrets"
-        ),
-        None,
-    )
+    """Read only the two named target Secrets in ``ns`` and canonicalize PG/Redis identities."""
+    app_sec = kubectl_get_optional_secret(ns, "research-platform-secrets")
+    mig_sec = kubectl_get_optional_secret(ns, "research-platform-migration-secrets")
     db_url = decode_secret_str(app_sec, "DATABASE_URL")
     redis_url = decode_secret_str(app_sec, "REDIS_URL")
     mig_url = decode_secret_str(mig_sec, "MIGRATION_DATABASE_URL")

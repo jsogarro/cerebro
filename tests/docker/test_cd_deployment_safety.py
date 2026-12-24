@@ -8363,3 +8363,384 @@ def test_postgres_runbook_converts_sqlalchemy_uri_to_libpq_for_psql() -> None:
             check=False,
         )
         assert proc.returncode != 0, f"Conversion must reject invalid URL {bad_url!r}"
+
+
+# ---------------------------------------------------------------------------
+# Wave B Step 4D: Release idempotency, staging notification safety, named Secret privacy
+# ---------------------------------------------------------------------------
+
+
+def _run_github_script_js(
+    script_body: str,
+    harness_prefix: str,
+    cwd: Path,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    wrapped = (
+        f"{harness_prefix}\n"
+        "(async () => {\n"
+        f"{script_body}\n"
+        "})().then(() => {\n"
+        "  console.log('__HARNESS_RESULT__=' + JSON.stringify(__calls));\n"
+        "}).catch((err) => {\n"
+        "  console.error(err && err.stack ? err.stack : String(err));\n"
+        "  process.exit(1);\n"
+        "});\n"
+    )
+    return subprocess.run(
+        ["node", "-e", wrapped],
+        cwd=cwd,
+        env={**os.environ, **(extra_env or {})},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "cd_created_release_first",
+        "concurrent_422_already_exists_race",
+        "fresh_release_creation",
+    ],
+)
+def test_release_workflow_create_release_handles_cd_first_existing_release_and_assets(
+    tmp_path: Path,
+    scenario: str,
+) -> None:
+    """release.yml create-release must succeed when cd.yml created the GitHub Release first (or races 422) and upload nested dist/ + CLI assets idempotently."""
+    release_wf = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    )
+    step = next(
+        s
+        for s in release_wf["jobs"]["create-release"]["steps"]
+        if s.get("name") == "Create release"
+    )
+    script = str(step["with"]["script"])
+    script = script.replace("${{ needs.validate-version.outputs.version }}", "v1.2.3")
+    script = script.replace("${{ needs.validate-version.outputs.is_prerelease }}", "false")
+
+    # Populate artifacts matching build-release-artifacts upload layout (dist/ subdir + CLI binary).
+    work = tmp_path / scenario
+    (work / "artifacts" / "changelog").mkdir(parents=True)
+    (work / "artifacts" / "changelog" / "changelog.md").write_text(
+        "## What's Changed\n- feat: release\n", encoding="utf-8"
+    )
+    linux_dir = work / "artifacts" / "release-artifacts-Linux"
+    (linux_dir / "dist").mkdir(parents=True)
+    (linux_dir / "dist" / "research_platform-1.2.3-py3-none-any.whl").write_bytes(b"wheel")
+    (linux_dir / "research-cli-Linux").write_bytes(b"cli-bin")
+
+    harness = f"""
+const __scenario = {json.dumps(scenario)};
+const __calls = [];
+let __getCount = 0;
+const context = {{
+  repo: {{ owner: 'acme', repo: 'cerebro' }},
+  ref: 'refs/tags/v1.2.3',
+  sha: 'abcdef123456',
+}};
+const github = {{
+  rest: {{
+    repos: {{
+      async getReleaseByTag(params) {{
+        __calls.push({{ fn: 'getReleaseByTag', params }});
+        __getCount += 1;
+        if (__scenario === 'cd_created_release_first') {{
+          return {{
+            data: {{
+              id: 42,
+              html_url: 'https://github.com/acme/cerebro/releases/tag/v1.2.3',
+              assets: [{{ id: 99, name: 'research-cli-Linux' }}],
+            }},
+          }};
+        }}
+        if (__scenario === 'concurrent_422_already_exists_race' && __getCount >= 2) {{
+          return {{
+            data: {{
+              id: 77,
+              html_url: 'https://github.com/acme/cerebro/releases/tag/v1.2.3',
+              assets: [],
+            }},
+          }};
+        }}
+        const e = new Error('Not Found');
+        e.status = 404;
+        throw e;
+      }},
+      async createRelease(params) {{
+        __calls.push({{ fn: 'createRelease', params }});
+        if (__scenario === 'cd_created_release_first' || __scenario === 'concurrent_422_already_exists_race') {{
+          const e = new Error('Validation Failed');
+          e.status = 422;
+          e.response = {{ data: {{ errors: [{{ code: 'already_exists' }}] }} }};
+          throw e;
+        }}
+        return {{
+          data: {{
+            id: 88,
+            html_url: 'https://github.com/acme/cerebro/releases/tag/v1.2.3',
+            assets: [],
+          }},
+        }};
+      }},
+      async updateRelease(params) {{
+        __calls.push({{ fn: 'updateRelease', params }});
+        return {{
+          data: {{
+            id: params.release_id,
+            html_url: 'https://github.com/acme/cerebro/releases/tag/v1.2.3',
+            assets: __scenario === 'cd_created_release_first' ? [{{ id: 99, name: 'research-cli-Linux' }}] : [],
+          }},
+        }};
+      }},
+      async listReleaseAssets(params) {{
+        __calls.push({{ fn: 'listReleaseAssets', params }});
+        return {{
+          data: __scenario === 'cd_created_release_first' ? [{{ id: 99, name: 'research-cli-Linux' }}] : [],
+        }};
+      }},
+      async deleteReleaseAsset(params) {{
+        __calls.push({{ fn: 'deleteReleaseAsset', params }});
+        return {{}};
+      }},
+      async uploadReleaseAsset(params) {{
+        __calls.push({{ fn: 'uploadReleaseAsset', release_id: params.release_id, name: params.name }});
+        return {{ data: {{ name: params.name }} }};
+      }},
+    }},
+  }},
+}};
+"""
+    proc = _run_github_script_js(
+        script,
+        harness,
+        work,
+        extra_env={"RELEASE_VERSION": "v1.2.3", "IS_PRERELEASE": "false"},
+    )
+    assert proc.returncode == 0, (
+        f"release.yml Create release failed on {scenario}!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    result_line = next(
+        line for line in proc.stdout.splitlines() if line.startswith("__HARNESS_RESULT__=")
+    )
+    calls = json.loads(result_line.split("=", 1)[1])
+    uploaded = [c["name"] for c in calls if c["fn"] == "uploadReleaseAsset"]
+    assert set(uploaded) == {
+        "research_platform-1.2.3-py3-none-any.whl",
+        "research-cli-Linux",
+    }, f"Expected both wheel and CLI binary uploaded; got {uploaded}"
+    if scenario == "cd_created_release_first":
+        assert not any(c["fn"] == "createRelease" for c in calls)
+        assert any(c["fn"] == "updateRelease" and c["params"]["release_id"] == 42 for c in calls)
+        assert any(c["fn"] == "deleteReleaseAsset" and c["params"]["asset_id"] == 99 for c in calls)
+    elif scenario == "concurrent_422_already_exists_race":
+        assert any(c["fn"] == "updateRelease" and c["params"]["release_id"] == 77 for c in calls)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "payload"),
+    [
+        ("workflow_dispatch_missing_deployment_payload", {}),
+        ("deployment_event_payload_present", {"deployment": {"id": 555}}),
+    ],
+)
+def test_staging_deploy_notification_handles_missing_deployment_payload(
+    tmp_path: Path,
+    scenario: str,
+    payload: dict[str, Any],
+) -> None:
+    """deploy-staging Notify deployment success must not crash when context.payload.deployment is absent (workflow_dispatch/push) and must use HTTPS when present."""
+    cd = _load_cd()
+    step = _step_by_name(cd, "deploy-staging", "Notify deployment success")
+    script = str(step["with"]["script"])
+    harness = f"""
+const __calls = [];
+const context = {{
+  repo: {{ owner: 'acme', repo: 'cerebro' }},
+  ref: 'refs/heads/develop',
+  sha: '1234567890ab',
+  payload: {json.dumps(payload)},
+}};
+const core = {{
+  notice(msg) {{ __calls.push({{ fn: 'notice', msg }}); }},
+  info(msg) {{ __calls.push({{ fn: 'info', msg }}); }},
+}};
+const github = {{
+  rest: {{
+    repos: {{
+      async createDeploymentStatus(params) {{
+        __calls.push({{ fn: 'createDeploymentStatus', params }});
+        return {{}};
+      }},
+    }},
+  }},
+}};
+"""
+    proc = _run_github_script_js(script, harness, tmp_path)
+    assert proc.returncode == 0, (
+        f"deploy-staging Notify deployment success failed on {scenario}!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    result_line = next(
+        line for line in proc.stdout.splitlines() if line.startswith("__HARNESS_RESULT__=")
+    )
+    calls = json.loads(result_line.split("=", 1)[1])
+    if scenario == "workflow_dispatch_missing_deployment_payload":
+        assert not [c for c in calls if c["fn"] == "createDeploymentStatus"]
+        assert [c for c in calls if c["fn"] in ("notice", "info")]
+    else:
+        status_calls = [c for c in calls if c["fn"] == "createDeploymentStatus"]
+        assert len(status_calls) == 1
+        assert status_calls[0]["params"]["deployment_id"] == 555
+        assert status_calls[0]["params"]["environment_url"].startswith("https://")
+
+
+def test_cutover_gate_reads_only_named_secrets_never_lists_namespace_secrets(
+    tmp_path: Path,
+) -> None:
+    """Cutover gate must fetch only named research-platform-secrets and research-platform-migration-secrets, never listing all Secrets in target or peer namespaces, and must fail closed on Forbidden."""
+    cd = _load_cd()
+    staging_gate = _step_by_name(cd, "deploy-staging", "Fail-closed staging cutover")
+    rendered_staging = _render_k8s_manifest(tmp_path, "staging")
+
+    matching_ann = {
+        "cerebro.research-platform.io/secrets-resource-version": "200",
+        "cerebro.research-platform.io/secrets-sync-token": "prior-sync-token",
+    }
+    prod_dep = _make_deployment(
+        "production",
+        replicas=3,
+        status_replicas=3,
+        template_annotations=matching_ann,
+    )
+    prod_dep["spec"]["template"]["spec"]["containers"] = _valid_api_containers()
+    base_state = {
+        "namespaces": ["staging", "production"],
+        "deployments": [
+            _make_deployment("staging", replicas=0),
+            prod_dep,
+        ],
+        "pods": [
+            _make_pod(
+                "production",
+                "research-api-prod-1",
+                annotations=matching_ann,
+                creation_timestamp="2026-12-03T10:05:00Z",
+                containers=_valid_api_containers(),
+            )
+        ],
+        "hpas": [_make_hpa("production")],
+        "jobs": [],
+        "services": [],
+        "externalsecrets": (
+            _default_external_secrets_bundle("staging")
+            + _default_external_secrets_bundle(
+                "production",
+                store_name="prod-secret-store",
+                key_prefix="prod-only",
+                refresh_time="2026-12-03T10:00:00Z",
+            )
+        ),
+        "secrets": (
+            _default_secrets_bundle(
+                "staging",
+                db_url="postgresql+asyncpg://u1:p1@[2001:db8::1]:5432/staging",
+                redis_url="redis://:p1@[2001:db8::11]:6379/0",
+            )
+            + _default_secrets_bundle(
+                "production",
+                db_url="postgresql+asyncpg://u2:p2@[2001:db8::2]:5432/prod",
+                redis_url="redis://:p2@[2001:db8::12]:6379/0",
+                resource_version="200",
+            )
+            + [
+                _make_secret(
+                    "production",
+                    "unrelated-third-party-tls",
+                    {"tls.key": "PRIVATE-UNRELATED-SECRET"},
+                )
+            ]
+        ),
+    }
+
+    # 1. Listing all secrets (`get secrets`) is explicitly forbidden; named `get secret <name>` succeeds.
+    named_only_state = {
+        **base_state,
+        "fail_rules": [
+            {
+                "match": "get secrets",
+                "stderr": "Error from server (Forbidden): secrets is forbidden: cannot list resource",
+                "code": 1,
+            }
+        ],
+    }
+    ok_dir = tmp_path / "named-secrets-only"
+    bin_dir, _, log_file = _write_stub_kubectl(ok_dir, named_only_state)
+    proc, _ = _run_bash_step(
+        staging_gate["run"],
+        bin_dir,
+        ok_dir,
+        {
+            "TARGET_NAMESPACE": "staging",
+            "RENDERED_MANIFEST": str(rendered_staging),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true",
+            "REQUIRE_SECRET_DIGEST_PROOF": "1",
+        },
+    )
+    assert proc.returncode == 0, (
+        "Cutover gate MUST read only named secrets without listing all namespace secrets!\n"
+        f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    )
+    calls = _read_calls(log_file)
+    secret_gets = [
+        c["argv"]
+        for c in calls
+        if c["cmd"] == "get"
+        and any(tok in ("secret", "secrets") or tok.startswith("secret/") for tok in c["argv"])
+    ]
+    assert secret_gets, "Expected named secret get calls"
+    allowed_names = {"research-platform-secrets", "research-platform-migration-secrets"}
+    for argv in secret_gets:
+        assert "secrets" not in argv, f"Must never list all secrets: {argv}"
+        assert any(name in argv or f"secret/{name}" in argv for name in allowed_names), (
+            f"Unexpected secret get argv: {argv}"
+        )
+
+    # 2. Forbidden error on a named peer secret read (even optional migration secret) MUST fail closed.
+    forbidden_named_state = {
+        **base_state,
+        "fail_rules": [
+            {
+                "match": "secret research-platform-migration-secrets -n production",
+                "stderr": "Error from server (Forbidden): cannot get migration secret",
+                "code": 1,
+            }
+        ],
+    }
+    bad_dir = tmp_path / "forbidden-named-secret"
+    bin_dir_b, _, _ = _write_stub_kubectl(bad_dir, forbidden_named_state)
+    proc_b, _ = _run_bash_step(
+        staging_gate["run"],
+        bin_dir_b,
+        bad_dir,
+        {
+            "TARGET_NAMESPACE": "staging",
+            "RENDERED_MANIFEST": str(rendered_staging),
+            "CONFIRM_DRAINED_CUTOVER": "true",
+            "CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE": "true",
+            "REQUIRE_STAGING_ISOLATION_CONFIRMATION": "true",
+            "REQUIRE_SECRET_DIGEST_PROOF": "1",
+        },
+    )
+    assert proc_b.returncode != 0, (
+        "Forbidden named secret read MUST fail closed!"
+    )
+    assert "forbidden" in proc_b.stderr.lower(), (
+        f"Expected Forbidden failure on optional peer migration secret read; got: {proc_b.stderr!r}"
+    )
