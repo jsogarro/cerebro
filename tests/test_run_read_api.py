@@ -8599,6 +8599,105 @@ async def test_run_provenance_sqlite_shared_connection_concurrency_and_waiter_ca
         await engine.dispose()
 
 
+class _ShieldTestPgConn:
+    """Fake PostgreSQL AsyncConnection that pauses on a chosen setup phase."""
+
+    def __init__(
+        self,
+        *,
+        cancel_phase: str,
+        entered: Any,
+        release: Any,
+        completed: Any,
+    ) -> None:
+        from types import SimpleNamespace
+
+        self._cancel_phase = cancel_phase
+        self._entered = entered
+        self._release = release
+        self._completed = completed
+        self._in_tx = False
+        is_autocommit = cancel_phase == "autocommit_session_connection"
+        self.sync_connection = SimpleNamespace(
+            dialect=SimpleNamespace(name="postgresql", connection_characteristics=None),
+            get_execution_options=lambda: (
+                {"isolation_level": "AUTOCOMMIT"} if is_autocommit else {}
+            ),
+        )
+        self.restored_iso: str | None = None
+
+    @property
+    def closed(self) -> bool:
+        return False
+
+    @property
+    def invalidated(self) -> bool:
+        return False
+
+    @property
+    def dialect(self) -> Any:
+        return self.sync_connection.dialect
+
+    def in_transaction(self) -> bool:
+        return self._in_tx
+
+    async def begin(self) -> Any:
+        from types import SimpleNamespace
+
+        if self._cancel_phase == "bound_begin":
+            self._entered.set()
+            await self._release.wait()
+            self._completed.set()
+        self._in_tx = True
+        return SimpleNamespace()
+
+    async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        from types import SimpleNamespace
+
+        if self._cancel_phase == "bound_set_isolation":
+            self._entered.set()
+            await self._release.wait()
+            self._completed.set()
+        return SimpleNamespace()
+
+    async def rollback(self) -> None:
+        self._in_tx = False
+
+    async def execution_options(self, **opt: Any) -> Any:
+        self.restored_iso = opt.get("isolation_level")
+        return self
+
+
+class _ShieldTestBoundPgSession:
+    def __init__(self, fake_conn: Any) -> None:
+        from types import SimpleNamespace
+
+        self.bind = fake_conn
+        self._in_tx = False
+        self.sync_session = SimpleNamespace(execution_options={}, identity_map={})
+
+    def get_bind(self) -> Any:
+        return self.bind
+
+    def in_transaction(self) -> bool:
+        return self._in_tx
+
+    async def connection(self, **kwargs: Any) -> Any:
+        if self.bind._cancel_phase in {
+            "bound_session_connection",
+            "autocommit_session_connection",
+        }:
+            self.bind._entered.set()
+            await self.bind._release.wait()
+            self.bind._completed.set()
+        self._in_tx = True
+        return self.bind
+
+    async def rollback(self) -> None:
+        self._in_tx = False
+        self.bind._in_tx = False
+
+
 @pytest.mark.parametrize(
     "cancel_phase",
     [
@@ -8615,100 +8714,24 @@ async def test_run_provenance_postgres_caller_bound_setup_calls_are_shielded(
     during setup must join the in-flight driver call before propagating cancellation.
     """
     import asyncio
-    from types import SimpleNamespace
 
     from sqlalchemy.ext.asyncio import AsyncConnection
 
     from src.core.claims.run_provenance import load_run_provenance_records
 
+    class _FakePgAsyncConn(_ShieldTestPgConn, AsyncConnection):
+        pass
+
     entered = asyncio.Event()
     release = asyncio.Event()
     completed = asyncio.Event()
-    is_autocommit = cancel_phase == "autocommit_session_connection"
-
-    class _FakePgAsyncConn(AsyncConnection):
-        def __init__(self) -> None:
-            self._in_tx = False
-            self.sync_connection = SimpleNamespace(
-                dialect=SimpleNamespace(
-                    name="postgresql", connection_characteristics=None
-                ),
-                get_execution_options=lambda: (
-                    {"isolation_level": "AUTOCOMMIT"} if is_autocommit else {}
-                ),
-            )
-            self.restored_iso: str | None = None
-
-        @property
-        def closed(self) -> bool:
-            return False
-
-        @property
-        def invalidated(self) -> bool:
-            return False
-
-        @property
-        def dialect(self) -> Any:
-            return self.sync_connection.dialect
-
-        def in_transaction(self) -> bool:
-            return self._in_tx
-
-        async def begin(self) -> Any:  # type: ignore[override]
-            if cancel_phase == "bound_begin":
-                entered.set()
-                await release.wait()
-                completed.set()
-            self._in_tx = True
-            return SimpleNamespace()
-
-        async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
-            if cancel_phase == "bound_set_isolation":
-                entered.set()
-                await release.wait()
-                completed.set()
-            return SimpleNamespace()
-
-        async def rollback(self) -> None:
-            self._in_tx = False
-
-        async def execution_options(self, **opt: Any) -> Any:  # type: ignore[override]
-            self.restored_iso = opt.get("isolation_level")
-            return self
-
-    fake_conn = _FakePgAsyncConn()
-
-    class _FakeBoundPgSession:
-        def __init__(self) -> None:
-            self.bind = fake_conn
-            self._in_tx = False
-            self.sync_session = SimpleNamespace(
-                execution_options={},
-                identity_map={},
-            )
-
-        def get_bind(self) -> Any:
-            return fake_conn
-
-        def in_transaction(self) -> bool:
-            return self._in_tx
-
-        async def connection(self, **kwargs: Any) -> Any:
-            if cancel_phase in {
-                "bound_session_connection",
-                "autocommit_session_connection",
-            }:
-                entered.set()
-                await release.wait()
-                completed.set()
-            self._in_tx = True
-            return fake_conn
-
-        async def rollback(self) -> None:
-            self._in_tx = False
-            fake_conn._in_tx = False
-
-    fake_sess = _FakeBoundPgSession()
+    fake_conn = _FakePgAsyncConn(
+        cancel_phase=cancel_phase,
+        entered=entered,
+        release=release,
+        completed=completed,
+    )
+    fake_sess = _ShieldTestBoundPgSession(fake_conn)
     task = asyncio.create_task(
         load_run_provenance_records(
             fake_sess,  # type: ignore[arg-type]
@@ -8728,7 +8751,7 @@ async def test_run_provenance_postgres_caller_bound_setup_calls_are_shielded(
     assert completed.is_set(), f"Phase {cancel_phase!r} did not finish before unwind"
     assert not fake_sess.in_transaction()
     assert not fake_conn.in_transaction()
-    if is_autocommit:
+    if cancel_phase == "autocommit_session_connection":
         assert fake_conn.restored_iso == "AUTOCOMMIT"
 
 

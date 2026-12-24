@@ -433,6 +433,36 @@ async def _cleanup_sqlite_before_lock(
 
 
 @asynccontextmanager
+async def _sqlite_bound_connection_snapshot(
+    session: AsyncSession,
+    bind: Any,
+    driver_conn: Any,
+) -> AsyncIterator[tuple[Any, bool]]:
+    async with _lock_for_sqlite_target(driver_conn):
+        caller_owns_tx = (
+            session.in_transaction()
+            or _bind_in_transaction(bind)
+            or bool(getattr(driver_conn, "in_transaction", False))
+        )
+        preexisting_keys = (
+            frozenset() if caller_owns_tx else _identity_map_keys(session)
+        )
+        try:
+            conn = await _await_uninterruptible(session.connection())
+            started = await _begin_sqlite_deferred_snapshot(conn, driver_conn)
+            if not caller_owns_tx and not started:
+                caller_owns_tx = True
+            yield conn, True
+        finally:
+            await _cleanup_loader_snapshot(
+                session,
+                caller_owns_tx=caller_owns_tx,
+                driver_conn=driver_conn,
+                preexisting_keys=preexisting_keys,
+            )
+
+
+@asynccontextmanager
 async def _sqlite_read_snapshot(
     session: AsyncSession,
 ) -> AsyncIterator[tuple[Any, bool]]:
@@ -447,28 +477,10 @@ async def _sqlite_read_snapshot(
         raw = await _await_uninterruptible(session_bind.get_raw_connection())
         driver_conn = getattr(raw, "driver_connection", None)
         if driver_conn is not None:
-            async with _lock_for_sqlite_target(driver_conn):
-                caller_owns_tx = (
-                    session.in_transaction()
-                    or _bind_in_transaction(bind)
-                    or bool(getattr(driver_conn, "in_transaction", False))
-                )
-                preexisting_keys = (
-                    frozenset() if caller_owns_tx else _identity_map_keys(session)
-                )
-                try:
-                    conn = await _await_uninterruptible(session.connection())
-                    started = await _begin_sqlite_deferred_snapshot(conn, driver_conn)
-                    if not caller_owns_tx and not started:
-                        caller_owns_tx = True
-                    yield conn, True
-                finally:
-                    await _cleanup_loader_snapshot(
-                        session,
-                        caller_owns_tx=caller_owns_tx,
-                        driver_conn=driver_conn,
-                        preexisting_keys=preexisting_keys,
-                    )
+            async with _sqlite_bound_connection_snapshot(
+                session, bind, driver_conn
+            ) as bound_snapshot:
+                yield bound_snapshot
             return
 
     caller_owns_conn = isinstance(session_bind, AsyncConnection)

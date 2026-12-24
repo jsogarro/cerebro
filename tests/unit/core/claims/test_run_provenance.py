@@ -7321,8 +7321,10 @@ def test_secret_matcher_merges_overlapping_spans_across_secrets_and_patterns() -
     )
 
     # 4. Configured secret overlapping a bare JWT prefix.
-    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.sig_secret_tail_999"
-    s_jwt = "tag-eyJhbGciOiJIUzI1NiJ9"
+    jwt_hdr = "eyJhbGciOiJIUzI1NiJ9"
+    jwt_pay = "eyJzdWIiOiJ1c2VyLTEifQ"
+    jwt = ".".join((jwt_hdr, jwt_pay, "sig_secret_tail_999"))
+    s_jwt = f"tag-{jwt_hdr}"
     jwt_matcher = _SecretMatcher.build(frozenset({s_jwt}))
     assert jwt_matcher.redact_text(f"tag-{jwt}") == "[REDACTED]"
     assert jwt_matcher.redact_text(f"{jwt}={jwt}") == "[REDACTED]=[REDACTED]"
@@ -7342,10 +7344,47 @@ def test_secret_matcher_merges_overlapping_spans_across_secrets_and_patterns() -
     assert marker_matcher.redact_text("[REDACTED]") == "[REDACTED]"
 
 
+class _FakePgConnForTxGuard:
+    """Minimal AsyncConnection test double for begin_repeatable_read_tenant_transaction."""
+
+    def __init__(self, *, in_tx: bool) -> None:
+        from types import SimpleNamespace
+
+        self._in_tx = in_tx
+        self._opts: dict[str, Any] = {}
+        self.sync_connection = SimpleNamespace(
+            dialect=SimpleNamespace(name="postgresql"),
+            get_execution_options=lambda: dict(self._opts),
+        )
+
+    @property
+    def dialect(self) -> Any:
+        return self.sync_connection.dialect
+
+    def in_transaction(self) -> bool:
+        return self._in_tx
+
+
+class _FailingSetConfigSession(_FakePgOrderSession):
+    def __init__(
+        self,
+        ev: list[str],
+        *,
+        in_tx: bool,
+        fail_exc: BaseException,
+    ) -> None:
+        super().__init__(ev, in_tx=in_tx)
+        self._fail_exc = fail_exc
+
+    async def execute(self, stmt: Any, params: Any = None) -> Any:
+        if "set_config" in str(stmt):
+            raise self._fail_exc
+        return await super().execute(stmt, params)
+
+
 @pytest.mark.asyncio
 async def test_begin_repeatable_read_tenant_transaction_lifecycle_guards() -> None:
     import asyncio
-    from types import SimpleNamespace
 
     from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -7369,49 +7408,20 @@ async def test_begin_repeatable_read_tenant_transaction_lifecycle_guards() -> No
         assert events == [], f"Unexpected rollback for pending {attr}: {events}"
 
     # 3. AsyncConnection-bound sessions (active or clean) are rejected without rollback or option mutation.
-    class _FakePgConn(AsyncConnection):
-        def __init__(self, *, in_tx: bool) -> None:
-            self._in_tx = in_tx
-            self._opts: dict[str, Any] = {}
-            self.sync_connection = SimpleNamespace(
-                dialect=SimpleNamespace(name="postgresql"),
-                get_execution_options=lambda: dict(self._opts),
-            )
-
-        @property
-        def dialect(self) -> Any:
-            return self.sync_connection.dialect
-
-        def in_transaction(self) -> bool:
-            return self._in_tx
+    class _FakePgConn(_FakePgConnForTxGuard, AsyncConnection):
+        pass
 
     for conn_in_tx in (True, False):
         events.clear()
         fake_conn = _FakePgConn(in_tx=conn_in_tx)
         bound_sess = _FakePgOrderSession(events, in_tx=conn_in_tx)
         bound_sess.bind = fake_conn  # type: ignore[attr-defined]
-        with pytest.raises(RuntimeError, match="AsyncConnection"):
+        with pytest.raises(TypeError, match="AsyncConnection"):
             await begin_repeatable_read_tenant_transaction(bound_sess, ORG_A)  # type: ignore[arg-type]
         assert events == []
         assert fake_conn.sync_connection.get_execution_options() == {}
 
     # 4. If set_config fails or is cancelled after connection(), rollback closes the opened tx.
-    class _FailingSetConfigSession(_FakePgOrderSession):
-        def __init__(
-            self,
-            ev: list[str],
-            *,
-            in_tx: bool,
-            fail_exc: BaseException,
-        ) -> None:
-            super().__init__(ev, in_tx=in_tx)
-            self._fail_exc = fail_exc
-
-        async def execute(self, stmt: Any, params: Any = None) -> Any:
-            if "set_config" in str(stmt):
-                raise self._fail_exc
-            return await super().execute(stmt, params)
-
     for exc in (RuntimeError("set_config boom"), asyncio.CancelledError()):
         events.clear()
         failing_sess = _FailingSetConfigSession(events, in_tx=False, fail_exc=exc)

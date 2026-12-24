@@ -5,6 +5,7 @@ Provides utilities for managing database connections and sessions.
 """
 
 import asyncio
+import inspect
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -244,14 +245,24 @@ def scope_to_organization(
     event.listen(session.sync_session, "after_begin", _scope_to(str(organization_id)))
 
 
-async def await_uninterruptible(coro: Any) -> Any:
+def _as_coroutine(awaitable: Any) -> Any:
+    if inspect.iscoroutine(awaitable):
+        return awaitable
+
+    async def _await_target() -> Any:
+        return await awaitable
+
+    return _await_target()
+
+
+async def await_uninterruptible(awaitable: Any) -> Any:
     """Shield and join an in-flight async driver call across cancellation.
 
     Running cleanup or caller-owned driver calls in a child task and joining it
     before propagating ``CancelledError`` ensures rollback and isolation
     restoration complete cleanly without leaving the connection undefined.
     """
-    task: asyncio.Task[Any] = asyncio.create_task(coro)
+    task: asyncio.Task[Any] = asyncio.create_task(_as_coroutine(awaitable))
     cancelled: asyncio.CancelledError | None = None
     while True:
         try:
@@ -288,7 +299,7 @@ async def begin_repeatable_read_tenant_transaction(
     if bind is None or bind.dialect.name != "postgresql":
         return False
     if isinstance(getattr(session, "bind", None), AsyncConnection):
-        raise RuntimeError(
+        raise TypeError(
             "begin_repeatable_read_tenant_transaction requires an engine-bound "
             "AsyncSession, not an AsyncConnection-bound session"
         )

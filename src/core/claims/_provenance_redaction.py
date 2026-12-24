@@ -131,7 +131,6 @@ def _mask_with_offsets(
 ) -> tuple[str, list[tuple[int, int, int, bool]], list[int]]:
     marker_len = len(REDACTION_MARKER)
     pieces: list[str] = []
-    # (masked_start, orig_start, orig_end, is_marker)
     segments: list[tuple[int, int, int, bool]] = []
     starts: list[int] = []
     src_pos = 0
