@@ -1,14 +1,14 @@
 """Pin the current behavior of the individual network-calling MCP tools.
 
-`AcademicSearchTool`, `CitationTool`, and `KnowledgeGraphTool` were gated here
-behind `scipy`, not `fastmcp` — and none of them import `scipy` themselves.
+`AcademicSearchTool` and `CitationTool` were gated here behind `scipy`, not
+`fastmcp` — and neither of them imports `scipy` themselves.
 The dependency came from `src/mcp/tools/__init__.py`, which unconditionally
 did `from src.mcp.tools.statistics_tool import StatisticsTool` alongside the
-other three. Because Python must execute a package's `__init__.py` before
+other tools. Because Python must execute a package's `__init__.py` before
 any of its submodules, `from src.mcp.tools.citation_tool import CitationTool`
 transitively required `scipy` even though `citation_tool.py` never imports
 it — confirmed by importing each tool module alone, in a fresh process, with
-`scipy` absent: all three failed with the identical
+`scipy` absent: both failed with the identical
 `ModuleNotFoundError: No module named 'scipy'` traceback rooted in
 `src/mcp/tools/__init__.py`, not in the tool's own file. That package now
 resolves its exports lazily, so these tests execute in the gate environment
@@ -31,7 +31,6 @@ import pytest
 
 from src.mcp.tools.academic_search_tool import AcademicSearchTool
 from src.mcp.tools.citation_tool import CitationTool
-from src.mcp.tools.knowledge_graph_tool import KnowledgeGraphTool
 
 
 class TestFailureShapesNeverRaise:
@@ -79,19 +78,6 @@ class TestFailureShapesNeverRaise:
             result = await tool.execute(doi="10.9999/missing")
 
         assert result == {"success": False, "error": "DOI not found: 10.9999/missing"}
-
-    @pytest.mark.asyncio
-    async def test_knowledge_graph_analyze_before_build_is_a_clean_error(self) -> None:
-        """No persisted graph state exists yet — pins that `analyze_graph`
-        depends entirely on in-process instance state (`self.graph`) set by
-        a prior `build_graph` call on the *same* tool instance; nothing
-        durable backs it.
-        """
-        tool = KnowledgeGraphTool()
-
-        result = await tool.execute(operation="analyze_graph")
-
-        assert result == {"success": False, "error": "No graph built yet"}
 
 
 class TestNoTimeoutNoRetryAtThisLayer:

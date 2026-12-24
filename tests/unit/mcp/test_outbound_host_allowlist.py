@@ -3,7 +3,7 @@
 Verifies that:
 1. Outbound research tools (``AcademicSearchTool``, ``CitationTool``) declare
    ``SensitivityClass.EXTERNAL_READ`` and their pinned outbound hosts, while
-   local compute tools (``StatisticsTool``, ``KnowledgeGraphTool``) remain
+   local compute tools (``StatisticsTool``) remain
    ``SensitivityClass.READ_ONLY`` with no outbound hosts.
 2. A canary string passed as a search query (or DOI) reaches ZERO hosts the
    admitted execution authority has not pre-approved.
@@ -35,7 +35,6 @@ from src.agents.integrations.mcp_integration import MCPIntegration
 from src.agents.integrations.mcp_tool_specs import (
     TOOL_ACADEMIC_SEARCH,
     TOOL_ANALYZE_STATISTICS,
-    TOOL_BUILD_KNOWLEDGE_GRAPH,
     TOOL_FORMAT_CITATIONS,
     TOOL_VERSION,
     ResearchToolSet,
@@ -473,7 +472,6 @@ class TestSensitivityClassificationAndDocstringTruthfulness:
         search_spec = integration.boundary.specification(TOOL_ACADEMIC_SEARCH)
         citation_spec = integration.boundary.specification(TOOL_FORMAT_CITATIONS)
         stats_spec = integration.boundary.specification(TOOL_ANALYZE_STATISTICS)
-        kg_spec = integration.boundary.specification(TOOL_BUILD_KNOWLEDGE_GRAPH)
 
         assert search_spec.sensitivity is SensitivityClass.EXTERNAL_READ
         assert set(search_spec.outbound_hosts) == {
@@ -487,9 +485,6 @@ class TestSensitivityClassificationAndDocstringTruthfulness:
 
         assert stats_spec.sensitivity is SensitivityClass.READ_ONLY
         assert stats_spec.outbound_hosts == ()
-
-        assert kg_spec.sensitivity is SensitivityClass.READ_ONLY
-        assert kg_spec.outbound_hosts == ()
 
     def test_mcp_tool_specs_module_has_no_false_no_outbound_claim(self) -> None:
         source = (
@@ -594,7 +589,6 @@ class TestCapabilityContractAndIssuerHostEnforcement:
                 TOOL_ACADEMIC_SEARCH,
                 TOOL_FORMAT_CITATIONS,
                 TOOL_ANALYZE_STATISTICS,
-                TOOL_BUILD_KNOWLEDGE_GRAPH,
                 "arithmetic",
             ),
             allowed_outbound_hosts=("export.arxiv.org", "unrecognized.example"),
@@ -620,11 +614,6 @@ class TestCapabilityContractAndIssuerHostEnforcement:
 
         assert grants[TOOL_ANALYZE_STATISTICS].sensitivity is SensitivityClass.READ_ONLY
         assert grants[TOOL_ANALYZE_STATISTICS].allowed_hosts == ()
-
-        assert (
-            grants[TOOL_BUILD_KNOWLEDGE_GRAPH].sensitivity is SensitivityClass.READ_ONLY
-        )
-        assert grants[TOOL_BUILD_KNOWLEDGE_GRAPH].allowed_hosts == ()
 
         assert grants["arithmetic"].sensitivity is SensitivityClass.READ_ONLY
         assert grants["arithmetic"].allowed_hosts == ()

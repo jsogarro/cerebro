@@ -283,7 +283,6 @@ def default_workflow_entries() -> tuple[WorkflowCatalogEntry, ...]:
             permission_scopes=("research:read",),
             tool_allowlist=(
                 "mcp.academic_search",
-                "mcp.build_knowledge_graph",
                 "mcp.format_citations",
                 "citation.resolve_doi",
                 "source.fetch",

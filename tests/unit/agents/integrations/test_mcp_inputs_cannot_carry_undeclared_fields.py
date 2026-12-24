@@ -35,7 +35,6 @@ from src.agents.integrations.mcp_tool_specs import (
     TOOL_VERSION,
     AcademicSearchInput,
     AnalyzeStatisticsInput,
-    BuildKnowledgeGraphInput,
     FormatCitationsInput,
 )
 from src.agents.tools.mediation import InMemoryToolAuditStore, ToolCallIdentity
@@ -236,7 +235,6 @@ class TestEveryShippedInputModelIsClosed:
             (AcademicSearchInput, {"query": "q"}),
             (FormatCitationsInput, {"sources": [], "style": "APA"}),
             (AnalyzeStatisticsInput, {"operation": "mean", "data": [1, 2]}),
-            (BuildKnowledgeGraphInput, {"text": "t"}),
         ],
     )
     def test_an_undeclared_field_is_a_validation_error(

@@ -93,7 +93,6 @@ TOOL_ACADEMIC_SEARCH: Final[str] = "mcp.academic_search"
 TOOL_FORMAT_CITATIONS: Final[str] = "mcp.format_citations"
 TOOL_RESOLVE_DOI: Final[str] = "citation.resolve_doi"
 TOOL_ANALYZE_STATISTICS: Final[str] = "mcp.analyze_statistics"
-TOOL_BUILD_KNOWLEDGE_GRAPH: Final[str] = "mcp.build_knowledge_graph"
 TOOL_SOURCE_FETCH: Final[str] = SOURCE_FETCH_TOOL
 TOOL_DATETIME_INFO: Final[str] = "datetime_info"
 TOOL_UNIT_CONVERSION: Final[str] = "unit_conversion"
@@ -112,8 +111,8 @@ explicitly allowlist every target host.
 """
 
 MCP_LOCAL_SENSITIVITY: Final[SensitivityClass] = SensitivityClass.READ_ONLY
-"""Pure local compute tools (``StatisticsTool``, ``KnowledgeGraphTool``,
-``DatetimeTool``, ``UnitConversionTool``).
+"""Pure local compute tools (``StatisticsTool``, ``DatetimeTool``,
+``UnitConversionTool``).
 
 These operations execute in-process with no outbound network access.
 """
@@ -124,7 +123,6 @@ MCP_TOOL_SENSITIVITIES: Final[Mapping[str, SensitivityClass]] = MappingProxyType
         TOOL_FORMAT_CITATIONS: MCP_OUTBOUND_SENSITIVITY,
         TOOL_RESOLVE_DOI: MCP_OUTBOUND_SENSITIVITY,
         TOOL_ANALYZE_STATISTICS: MCP_LOCAL_SENSITIVITY,
-        TOOL_BUILD_KNOWLEDGE_GRAPH: MCP_LOCAL_SENSITIVITY,
         TOOL_SOURCE_FETCH: MCP_OUTBOUND_SENSITIVITY,
         TOOL_DATETIME_INFO: MCP_LOCAL_SENSITIVITY,
         TOOL_UNIT_CONVERSION: MCP_LOCAL_SENSITIVITY,
@@ -137,7 +135,6 @@ MCP_TOOL_OUTBOUND_HOSTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType
         TOOL_FORMAT_CITATIONS: CITATION_OUTBOUND_HOSTS,
         TOOL_RESOLVE_DOI: CITATION_OUTBOUND_HOSTS,
         TOOL_ANALYZE_STATISTICS: (),
-        TOOL_BUILD_KNOWLEDGE_GRAPH: (),
         TOOL_SOURCE_FETCH: SOURCE_FETCH_OUTBOUND_HOSTS,
         TOOL_DATETIME_INFO: (),
         TOOL_UNIT_CONVERSION: (),
@@ -164,7 +161,7 @@ degraded state.
 
 
 class ResearchToolSet:
-    """Direct in-process access to the four research tools, constructed lazily."""
+    """Direct in-process access to the three research tools, constructed lazily."""
 
     def __init__(
         self,
@@ -172,12 +169,10 @@ class ResearchToolSet:
         academic_search: Any | None = None,
         citation: Any | None = None,
         statistics: Any | None = None,
-        knowledge_graph: Any | None = None,
     ) -> None:
         self._academic_search = academic_search
         self._citation = citation
         self._statistics = statistics
-        self._knowledge_graph = knowledge_graph
 
     @property
     def academic_search(self) -> Any:
@@ -202,14 +197,6 @@ class ResearchToolSet:
 
             self._statistics = StatisticsTool()
         return self._statistics
-
-    @property
-    def knowledge_graph(self) -> Any:
-        if self._knowledge_graph is None:
-            from src.mcp.tools.knowledge_graph_tool import KnowledgeGraphTool
-
-            self._knowledge_graph = KnowledgeGraphTool()
-        return self._knowledge_graph
 
 
 class _PermissiveOutput(BaseModel):
@@ -307,18 +294,6 @@ class AnalyzeStatisticsOutput(_PermissiveOutput):
     analysis: dict[str, JsonValue] = Field(default_factory=dict)
     operation: str = ""
     data_points: int = 0
-
-
-class BuildKnowledgeGraphInput(_ClosedInput):
-    text: str | None = None
-    entities: list[JsonValue] | None = None
-    relationships: list[JsonValue] | None = None
-
-
-class BuildKnowledgeGraphOutput(_PermissiveOutput):
-    graph: dict[str, JsonValue] = Field(default_factory=dict)
-    entities: list[JsonValue] = Field(default_factory=list)
-    relationships: list[JsonValue] = Field(default_factory=list)
 
 
 class DatetimeInfoInput(_ClosedInput):
@@ -711,47 +686,6 @@ def build_specs(
             "data_points": len(params.data) if params.data else 0,
         }
 
-    async def build_knowledge_graph(
-        params: BaseModel, _context: ToolCallContext
-    ) -> dict[str, JsonValue]:
-        assert isinstance(params, BuildKnowledgeGraphInput)
-        connected = await client()
-        if isinstance(connected, ResearchToolSet):
-            kg_tool = connected.knowledge_graph
-            entities = params.entities
-            if params.text:
-                extracted = await kg_tool.execute(
-                    operation="extract_entities", text=params.text
-                )
-                if extracted.get("success") and extracted.get("entities"):
-                    entities = [
-                        {"id": str(i), "text": e["text"], "type": e["type"]}
-                        for i, e in enumerate(extracted["entities"])
-                    ]
-            if not entities:
-                raw: dict[str, Any] = {
-                    "success": False,
-                    "error": "No entities provided or extracted",
-                }
-            else:
-                raw = await kg_tool.execute(
-                    operation="build_graph",
-                    entities=entities,
-                    relationships=params.relationships or [],
-                )
-        else:
-            raw = await connected.build_knowledge_graph(
-                text=params.text,
-                entities=params.entities,
-                relationships=params.relationships,
-            )
-        result = _require_success(raw, operation="knowledge graph building")
-        return {
-            "graph": sanitize(sanitizer, result.get("graph", {})),
-            "entities": sanitize(sanitizer, result.get("entities", [])),
-            "relationships": sanitize(sanitizer, result.get("relationships", [])),
-        }
-
     async def datetime_info(
         params: BaseModel, _context: ToolCallContext
     ) -> dict[str, JsonValue]:
@@ -834,16 +768,6 @@ def build_specs(
             handler=analyze_statistics,
             outbound_hosts=MCP_TOOL_OUTBOUND_HOSTS[TOOL_ANALYZE_STATISTICS],
         ),
-        ToolSpec(
-            name=TOOL_BUILD_KNOWLEDGE_GRAPH,
-            version=TOOL_VERSION,
-            sensitivity=MCP_TOOL_SENSITIVITIES[TOOL_BUILD_KNOWLEDGE_GRAPH],
-            input_model=BuildKnowledgeGraphInput,
-            output_model=BuildKnowledgeGraphOutput,
-            timeout_seconds=timeout_seconds,
-            handler=build_knowledge_graph,
-            outbound_hosts=MCP_TOOL_OUTBOUND_HOSTS[TOOL_BUILD_KNOWLEDGE_GRAPH],
-        ),
         hardened_source_fetch_tool(
             store=active_store,
             timeout_seconds=timeout_seconds,
@@ -883,7 +807,6 @@ __all__ = [
     "MCP_TOOL_SENSITIVITIES",
     "TOOL_ACADEMIC_SEARCH",
     "TOOL_ANALYZE_STATISTICS",
-    "TOOL_BUILD_KNOWLEDGE_GRAPH",
     "TOOL_DATETIME_INFO",
     "TOOL_FORMAT_CITATIONS",
     "TOOL_RESOLVE_DOI",
@@ -894,8 +817,6 @@ __all__ = [
     "AcademicSearchOutput",
     "AnalyzeStatisticsInput",
     "AnalyzeStatisticsOutput",
-    "BuildKnowledgeGraphInput",
-    "BuildKnowledgeGraphOutput",
     "ClientProvider",
     "DatetimeInfoInput",
     "DatetimeInfoOutput",

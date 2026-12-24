@@ -12,7 +12,6 @@ from src.agents.tools.mediation import InMemoryToolAuditStore, ToolCallIdentity
 from src.core.contracts.provenance import ToolInvocationStatus
 from src.mcp.tools.academic_search_tool import AcademicSearchTool
 from src.mcp.tools.citation_tool import CitationTool
-from src.mcp.tools.knowledge_graph_tool import KnowledgeGraphTool
 from src.mcp.tools.statistics_tool import StatisticsTool
 
 _IDENTITY = ToolCallIdentity("run-1", "task-1", "attempt-1", None)
@@ -113,14 +112,3 @@ async def test_tool_execute_propagates_unexpected_exceptions() -> None:
         pytest.raises(RuntimeError, match="stats boom"),
     ):
         await stats_tool.execute(operation="descriptive", data=[1, 2, 3])
-
-    kg = KnowledgeGraphTool()
-    with (
-        patch.object(
-            kg,
-            "_build_graph",
-            side_effect=RuntimeError("kg boom"),
-        ),
-        pytest.raises(RuntimeError, match="kg boom"),
-    ):
-        await kg.execute(operation="build_graph", entities=[{"id": "1"}])

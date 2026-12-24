@@ -475,23 +475,6 @@ class TestEveryOperationSanitizesUntrustedToolOutput:
         assert result["formatted_citations"] != [INJECTION]
 
     @pytest.mark.asyncio
-    async def test_knowledge_graph_entities_are_sanitized(self) -> None:
-        client = _healthy_client()
-        client.build_knowledge_graph.return_value = {
-            "success": True,
-            "graph": {"nodes": 1, "edges": 0},
-            "entities": [{"text": INJECTION}],
-        }
-        integration = MCPIntegration(mcp_client=client)
-
-        result = await integration.build_knowledge_graph(
-            text="Apple Inc.", identity=_identity()
-        )
-
-        assert result["success"] is True
-        assert result["entities"] != [{"text": INJECTION}]
-
-    @pytest.mark.asyncio
     async def test_statistics_labels_are_sanitized(self) -> None:
         client = _healthy_client()
         client.analyze_statistics.return_value = {
@@ -920,7 +903,6 @@ class TestTheGrantWindowOutlivesTheCallBudget:
                     "mcp.academic_search",
                     "mcp.format_citations",
                     "mcp.analyze_statistics",
-                    "mcp.build_knowledge_graph",
                 ],
             ),
             (registry.boundary, ["arithmetic", "datetime_info", "unit_conversion"]),
