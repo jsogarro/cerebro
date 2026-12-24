@@ -1569,7 +1569,9 @@ def test_staging_cutover_gate_fails_closed_without_confirmations_or_isolation_pr
         status_replicas=3,
         template_annotations=prod_pod_gen_ann,
     )
-    prod_isolated_dep["spec"]["template"]["spec"]["containers"] = _valid_api_containers()
+    prod_isolated_dep["spec"]["template"]["spec"]["containers"] = (
+        _valid_api_containers()
+    )
     proven_isolated_state = {
         "namespaces": ["staging", "production"],
         "deployments": [
@@ -2267,7 +2269,9 @@ def test_deployment_guide_externalsecret_command_and_walkthroughs_match_eso_v1be
         for block in re.findall(r"```bash\n(.*?)\n\s*```", guide, re.DOTALL)
         if "force-sync" in block and "research-platform-secrets" in block
     ]
-    assert len(es_blocks) == 1, f"Expected 1 ExternalSecret operator bash block, found {len(es_blocks)}"
+    assert len(es_blocks) == 1, (
+        f"Expected 1 ExternalSecret operator bash block, found {len(es_blocks)}"
+    )
     op_cmd = es_blocks[0]
     assert ".status.syncedResourceVersion" in op_cmd
     assert ".status.refreshTime" in op_cmd
@@ -2275,14 +2279,18 @@ def test_deployment_guide_externalsecret_command_and_walkthroughs_match_eso_v1be
     assert "resourceVersion" in op_cmd
 
     py_match = re.search(r"python3 -c '\n(.*?)\n'", op_cmd, re.DOTALL)
-    assert py_match, "Expected executable python3 target-Secret verification snippet in operator bash block"
+    assert py_match, (
+        "Expected executable python3 target-Secret verification snippet in operator bash block"
+    )
     py_snippet = py_match.group(1)
 
     canary_hmac = "CANARY_GUIDE_HMAC_VALUE_1234567890"
     canary_prev = '["CANARY_GUIDE_PREV_VALUE_1234567890"]'
     token = "2026-12-24T01:30:00Z"
 
-    def _run_secret_check(secret_obj: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+    def _run_secret_check(
+        secret_obj: dict[str, Any],
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, "-c", py_snippet],
             input=json.dumps(secret_obj),
@@ -2346,7 +2354,11 @@ def test_deployment_guide_externalsecret_command_and_walkthroughs_match_eso_v1be
         "",
     )
     production_line = next(
-        (line for line in guide.splitlines() if line.startswith("4. `deploy-production`")),
+        (
+            line
+            for line in guide.splitlines()
+            if line.startswith("4. `deploy-production`")
+        ),
         "",
     )
     assert staging_line and production_line, (
@@ -4920,7 +4932,10 @@ def test_cd_workflow_run_steps_stay_within_github_actions_21000_char_limit() -> 
     for job_id, job in cd.get("jobs", {}).items():
         for idx, step in enumerate(job.get("steps", [])):
             run_block = step.get("run")
-            if isinstance(run_block, str) and len(run_block) > GITHUB_ACTIONS_MAX_STEP_RUN_CHARS:
+            if (
+                isinstance(run_block, str)
+                and len(run_block) > GITHUB_ACTIONS_MAX_STEP_RUN_CHARS
+            ):
                 oversized.append(
                     (job_id, str(step.get("name", f"step[{idx}]")), len(run_block))
                 )
@@ -5069,9 +5084,13 @@ def test_sqlalchemy_asyncpg_driver_targets_query_database_override() -> None:
     from sqlalchemy.engine import make_url
 
     runtime_raw = "postgresql+asyncpg://cerebro_app:p1@prod-db:5432/research"
-    migration_raw = "postgresql://cerebro_migrator:p2@prod-db:5432/research?database=archive"
+    migration_raw = (
+        "postgresql://cerebro_migrator:p2@prod-db:5432/research?database=archive"
+    )
     # Match alembic/env.py normalization of postgresql:// -> postgresql+asyncpg://.
-    migration_effective = migration_raw.replace("postgresql://", "postgresql+asyncpg://", 1)
+    migration_effective = migration_raw.replace(
+        "postgresql://", "postgresql+asyncpg://", 1
+    )
 
     dialect = sa_asyncpg.PGDialect_asyncpg()
     _, runtime_params = dialect.create_connect_args(make_url(runtime_raw))
@@ -5084,8 +5103,18 @@ def test_sqlalchemy_asyncpg_driver_targets_query_database_override() -> None:
 @pytest.mark.parametrize(
     "target_spec",
     [
-        ("deploy-staging", "Deploy to staging", "Fail-closed staging cutover", "staging"),
-        ("deploy-production", "Deploy new version", "Fail-closed cutover gate", "production"),
+        (
+            "deploy-staging",
+            "Deploy to staging",
+            "Fail-closed staging cutover",
+            "staging",
+        ),
+        (
+            "deploy-production",
+            "Deploy new version",
+            "Fail-closed cutover gate",
+            "production",
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -5253,11 +5282,15 @@ def test_migrator_parity_gate_rejects_asyncpg_database_override_and_routing_quer
     )
 
 
-def test_parse_pg_target_unit_accepts_clean_urls_and_rejects_routing_overrides() -> None:
+def test_parse_pg_target_unit_accepts_clean_urls_and_rejects_routing_overrides() -> (
+    None
+):
     """Direct unit checks on scripts/cd_cutover_gate.parse_pg_target edge cases."""
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("cd_cutover_gate_unit", GATE_SCRIPT_PATH)
+    spec = importlib.util.spec_from_file_location(
+        "cd_cutover_gate_unit", GATE_SCRIPT_PATH
+    )
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules["cd_cutover_gate_unit"] = mod
@@ -5804,14 +5837,18 @@ def _isolated_redis_services_and_endpoints() -> tuple[
                     "staging",
                     "staging-db-slice",
                     "staging-db",
-                    endpoints=[{"addresses": ["10.244.9.5"], "conditions": {"ready": True}}],
+                    endpoints=[
+                        {"addresses": ["10.244.9.5"], "conditions": {"ready": True}}
+                    ],
                     ports=[{"port": 5432, "protocol": "TCP"}],
                 ),
                 _make_endpoint_slice(
                     "production",
                     "prod-db-slice",
                     "prod-db",
-                    endpoints=[{"addresses": ["10.244.9.5"], "conditions": {"ready": True}}],
+                    endpoints=[
+                        {"addresses": ["10.244.9.5"], "conditions": {"ready": True}}
+                    ],
                     ports=[{"port": 5432, "protocol": "TCP"}],
                 ),
             ],
@@ -5971,14 +6008,18 @@ def _isolated_redis_services_and_endpoints() -> tuple[
                     "staging",
                     "staging-db-slice",
                     "staging-db",
-                    endpoints=[{"addresses": ["10.244.1.10"], "conditions": {"ready": True}}],
+                    endpoints=[
+                        {"addresses": ["10.244.1.10"], "conditions": {"ready": True}}
+                    ],
                     ports=[{"port": None, "protocol": "TCP"}],
                 ),
                 _make_endpoint_slice(
                     "production",
                     "prod-db-slice",
                     "prod-db",
-                    endpoints=[{"addresses": ["10.244.2.10"], "conditions": {"ready": True}}],
+                    endpoints=[
+                        {"addresses": ["10.244.2.10"], "conditions": {"ready": True}}
+                    ],
                     ports=[{"port": 5432, "protocol": "TCP"}],
                 ),
             ],
@@ -6628,11 +6669,7 @@ def test_backend_isolation_passes_for_disjoint_services_with_resolved_endpoints_
                                         "name": "research-platform-migration-secrets"
                                     }
                                 },
-                                {
-                                    "configMapRef": {
-                                        "name": "research-platform-config"
-                                    }
-                                },
+                                {"configMapRef": {"name": "research-platform-config"}},
                             ],
                         }
                     ],
@@ -6661,11 +6698,7 @@ def test_backend_isolation_passes_for_disjoint_services_with_resolved_endpoints_
                                         "name": "research-platform-migration-secrets"
                                     }
                                 },
-                                {
-                                    "configMapRef": {
-                                        "name": "research-platform-config"
-                                    }
-                                },
+                                {"configMapRef": {"name": "research-platform-config"}},
                             ],
                         }
                     ],
@@ -6715,11 +6748,7 @@ def test_backend_isolation_passes_for_disjoint_services_with_resolved_endpoints_
                         {
                             "name": "migrate",
                             "envFrom": [
-                                {
-                                    "configMapRef": {
-                                        "name": "research-platform-config"
-                                    }
-                                },
+                                {"configMapRef": {"name": "research-platform-config"}},
                                 {
                                     "secretRef": {
                                         "name": "research-platform-migration-secrets"
@@ -7236,7 +7265,9 @@ def test_cd_cutover_gate_service_and_env_precedence_unit_edge_cases() -> None:
     """Direct unit checks for selector disjointness, ClusterIP Service overlap, FQDN EndpointSlices, and env precedence edge cases."""
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("cd_cutover_gate_wave_b", GATE_SCRIPT_PATH)
+    spec = importlib.util.spec_from_file_location(
+        "cd_cutover_gate_wave_b", GATE_SCRIPT_PATH
+    )
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules["cd_cutover_gate_wave_b"] = mod
@@ -7260,10 +7291,18 @@ def test_cd_cutover_gate_service_and_env_precedence_unit_edge_cases() -> None:
 
         # 2. ClusterIP-only URLs pointing to two overlapping same-ns Services still trigger pairwise check.
         svc_a = _make_service(
-            "data", "stg-pg", selector={"app": "postgres"}, port=5432, cluster_ip="10.96.10.1"
+            "data",
+            "stg-pg",
+            selector={"app": "postgres"},
+            port=5432,
+            cluster_ip="10.96.10.1",
         )
         svc_b = _make_service(
-            "data", "prod-pg", selector={"tier": "db"}, port=5432, cluster_ip="10.96.10.2"
+            "data",
+            "prod-pg",
+            selector={"tier": "db"},
+            port=5432,
+            cluster_ip="10.96.10.2",
         )
         ep_a = _make_endpoints(
             "data", "stg-pg", addresses=[{"ip": "10.244.1.1"}], ports=[{"port": 5432}]
@@ -7276,8 +7315,12 @@ def test_cd_cutover_gate_service_and_env_precedence_unit_edge_cases() -> None:
             [svc_a, svc_b],
             all_endpoints=[ep_a, ep_b],
         )
-        t_pg = mod.parse_pg_target("postgresql+asyncpg://u:p@10.96.10.1:5432/stg", "staging", idx)
-        o_pg = mod.parse_pg_target("postgresql+asyncpg://u:p@10.96.10.2:5432/prod", "production", idx)
+        t_pg = mod.parse_pg_target(
+            "postgresql+asyncpg://u:p@10.96.10.1:5432/stg", "staging", idx
+        )
+        o_pg = mod.parse_pg_target(
+            "postgresql+asyncpg://u:p@10.96.10.2:5432/prod", "production", idx
+        )
         assert t_pg is not None and o_pg is not None
         ok_redis = {
             "ids": {("ip", "10.244.9.1", 6379)},
@@ -7338,7 +7381,9 @@ def test_cd_cutover_gate_service_and_env_precedence_unit_edge_cases() -> None:
                     "ephemeralContainers": [
                         {
                             "name": "debug",
-                            "env": [{"name": "DATABASE_URL", "value": "postgresql://bad/db"}],
+                            "env": [
+                                {"name": "DATABASE_URL", "value": "postgresql://bad/db"}
+                            ],
                         }
                     ],
                 },
@@ -8317,17 +8362,25 @@ def test_make_k8s_deploy_orders_namespace_es_migration_before_api_and_hpa(
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, f"make k8s-deploy failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    assert proc.returncode == 0, (
+        f"make k8s-deploy failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    )
 
     calls = _read_calls(log_file)
     ns_idx = next(
-        i for i, c in enumerate(calls) if c["cmd"] == "apply" and "Namespace" in c.get("kinds", [])
+        i
+        for i, c in enumerate(calls)
+        if c["cmd"] == "apply" and "Namespace" in c.get("kinds", [])
     )
     es_idx = next(
-        i for i, c in enumerate(calls) if c["cmd"] == "apply" and "ExternalSecret" in c.get("kinds", [])
+        i
+        for i, c in enumerate(calls)
+        if c["cmd"] == "apply" and "ExternalSecret" in c.get("kinds", [])
     )
     job_idx = next(
-        i for i, c in enumerate(calls) if c["cmd"] == "apply" and "Job" in c.get("kinds", [])
+        i
+        for i, c in enumerate(calls)
+        if c["cmd"] == "apply" and "Job" in c.get("kinds", [])
     )
     wait_job_idx = next(
         i
@@ -8335,7 +8388,9 @@ def test_make_k8s_deploy_orders_namespace_es_migration_before_api_and_hpa(
         if c["cmd"] == "wait" and "job/research-db-migrate" in c.get("argv", [])
     )
     dep_idx = next(
-        i for i, c in enumerate(calls) if c["cmd"] == "apply" and "Deployment" in c.get("kinds", [])
+        i
+        for i, c in enumerate(calls)
+        if c["cmd"] == "apply" and "Deployment" in c.get("kinds", [])
     )
     hpa_idx = next(
         i
@@ -8343,9 +8398,13 @@ def test_make_k8s_deploy_orders_namespace_es_migration_before_api_and_hpa(
         if c["cmd"] == "apply" and "HorizontalPodAutoscaler" in c.get("kinds", [])
     )
     rollout_idx = next(
-        i for i, c in enumerate(calls) if c["cmd"] == "rollout" and "status" in c.get("argv", [])
+        i
+        for i, c in enumerate(calls)
+        if c["cmd"] == "rollout" and "status" in c.get("argv", [])
     )
-    assert ns_idx < es_idx < job_idx < wait_job_idx < dep_idx <= hpa_idx < rollout_idx, (
+    assert (
+        ns_idx < es_idx < job_idx < wait_job_idx < dep_idx <= hpa_idx < rollout_idx
+    ), (
         f"Expected strict Namespace -> ExternalSecret -> Job -> wait -> Deployment/HPA -> rollout ordering, "
         f"got indices ns={ns_idx}, es={es_idx}, job={job_idx}, wait={wait_job_idx}, dep={dep_idx}, hpa={hpa_idx}, rollout={rollout_idx}"
     )
@@ -8364,7 +8423,11 @@ def test_make_k8s_deploy_fails_closed_on_placeholder_failed_migration_or_unfence
     case_name: str,
 ) -> None:
     """scripts/k8s_deploy.py must refuse placeholder digests, failed migrations, and unfenced target workloads."""
-    k8s_dir = REPO_ROOT / "k8s" if case_name == "placeholder_digest_rejected_before_apply" else _prepare_pinned_k8s_dir(tmp_path)
+    k8s_dir = (
+        REPO_ROOT / "k8s"
+        if case_name == "placeholder_digest_rejected_before_apply"
+        else _prepare_pinned_k8s_dir(tmp_path)
+    )
     state: dict[str, Any] = {
         "namespaces": ["research-platform"],
         "deployments": (
@@ -8383,7 +8446,9 @@ def test_make_k8s_deploy_fails_closed_on_placeholder_failed_migration_or_unfence
         "externalsecrets": [],
         "secrets": _default_secrets_bundle("research-platform"),
         "refresh_behavior": "advance",
-        "job_behavior": "fail" if case_name == "failed_migration_job_blocks_api_and_hpa_apply" else "complete",
+        "job_behavior": "fail"
+        if case_name == "failed_migration_job_blocks_api_and_hpa_apply"
+        else "complete",
     }
     case_dir = tmp_path / case_name
     bin_dir, _, log_file = _write_stub_kubectl(case_dir, state)
@@ -8418,14 +8483,18 @@ def test_make_k8s_deploy_fails_closed_on_placeholder_failed_migration_or_unfence
         c for c in calls if c["cmd"] == "apply" and "Deployment" in c.get("kinds", [])
     ], f"Deployment/research-api must never be applied on {case_name}"
     assert not [
-        c for c in calls if c["cmd"] == "apply" and "HorizontalPodAutoscaler" in c.get("kinds", [])
+        c
+        for c in calls
+        if c["cmd"] == "apply" and "HorizontalPodAutoscaler" in c.get("kinds", [])
     ], f"HPA must never be applied on {case_name}"
     if case_name != "failed_migration_job_blocks_api_and_hpa_apply":
         assert not [
             c for c in calls if c["cmd"] == "apply" and "Job" in c.get("kinds", [])
         ], f"Job/research-db-migrate must never be applied on {case_name}"
         assert not [
-            c for c in calls if c["cmd"] == "apply" and "ExternalSecret" in c.get("kinds", [])
+            c
+            for c in calls
+            if c["cmd"] == "apply" and "ExternalSecret" in c.get("kinds", [])
         ], f"ExternalSecret must never be applied on {case_name}"
 
 
@@ -8434,11 +8503,27 @@ def test_make_k8s_deploy_fails_closed_on_placeholder_failed_migration_or_unfence
     [
         ("pre_migration_peer_shared_es_blocks_job", "shares externalsecret", False),
         ("pre_migration_peer_shared_db_blocks_job", "shares verified", False),
-        ("pre_migration_db_identity_mismatch_blocks_job", "does not match runtime database_url", False),
-        ("pre_migration_secret_drift_blocks_job", "drifted during pre-migration", False),
+        (
+            "pre_migration_db_identity_mismatch_blocks_job",
+            "does not match runtime database_url",
+            False,
+        ),
+        (
+            "pre_migration_secret_drift_blocks_job",
+            "drifted during pre-migration",
+            False,
+        ),
         ("post_migration_peer_shared_db_blocks_api", "shares verified", True),
-        ("post_migration_db_identity_mismatch_blocks_api", "does not match runtime database_url", True),
-        ("post_migration_secret_drift_blocks_api", "drifted during post-migration", True),
+        (
+            "post_migration_db_identity_mismatch_blocks_api",
+            "does not match runtime database_url",
+            True,
+        ),
+        (
+            "post_migration_secret_drift_blocks_api",
+            "drifted during post-migration",
+            True,
+        ),
     ],
 )
 def test_make_k8s_deploy_reuses_cd_pre_and_post_migration_safety_checks(
@@ -8583,7 +8668,9 @@ def test_make_k8s_deploy_reuses_cd_pre_and_post_migration_safety_checks(
         f"Expected {expected_err!r} in stderr for {case_name}; got: {proc.stderr!r}"
     )
     calls = _read_calls(log_file)
-    job_applied = any(c["cmd"] == "apply" and "Job" in c.get("kinds", []) for c in calls)
+    job_applied = any(
+        c["cmd"] == "apply" and "Job" in c.get("kinds", []) for c in calls
+    )
     assert job_applied is expect_job_applied, (
         f"Expected Job applied={expect_job_applied} for {case_name}, got {job_applied}"
     )
@@ -8591,7 +8678,8 @@ def test_make_k8s_deploy_reuses_cd_pre_and_post_migration_safety_checks(
         c["cmd"] == "apply" and "Deployment" in c.get("kinds", []) for c in calls
     ), f"Deployment/research-api must never be applied on {case_name}"
     assert not any(
-        c["cmd"] == "apply" and "HorizontalPodAutoscaler" in c.get("kinds", []) for c in calls
+        c["cmd"] == "apply" and "HorizontalPodAutoscaler" in c.get("kinds", [])
+        for c in calls
     ), f"HPA must never be applied on {case_name}"
 
 
@@ -8661,7 +8749,9 @@ def test_make_k8s_deploy_rejects_unpinned_or_mismatched_migration_job_image_befo
     try:
         gate_spec.loader.exec_module(gate_mod)
         with pytest.raises(SystemExit) as exc_info:
-            gate_mod._verify_rendered_target_workloads(rendered_docs, "research-platform")
+            gate_mod._verify_rendered_target_workloads(
+                rendered_docs, "research-platform"
+            )
         assert expected_err in str(exc_info.value).lower()
     finally:
         sys.modules.pop("cd_cutover_gate_job_image_test", None)
@@ -8712,7 +8802,9 @@ def test_make_k8s_deploy_rejects_unpinned_or_mismatched_migration_job_image_befo
 # ---------------------------------------------------------------------------
 
 
-def test_build_image_job_uses_registry_only_credential_never_cluster_deploy_secret() -> None:
+def test_build_image_job_uses_registry_only_credential_never_cluster_deploy_secret() -> (
+    None
+):
     """build-image runs outside protected environments and must consume only registry-scoped GCP_IMAGE_PUSH_SA_KEY, never cluster-capable GCP_FENCED_DEPLOY_SA_KEY."""
     cd = _load_cd()
     build_job = cd["jobs"]["build-image"]
@@ -8730,7 +8822,10 @@ def test_build_image_job_uses_registry_only_credential_never_cluster_deploy_secr
         if str(step.get("uses", "")).startswith("google-github-actions/auth")
     ]
     assert len(auth_steps) == 1
-    assert auth_steps[0]["with"]["credentials_json"] == "${{ secrets.GCP_IMAGE_PUSH_SA_KEY }}"
+    assert (
+        auth_steps[0]["with"]["credentials_json"]
+        == "${{ secrets.GCP_IMAGE_PUSH_SA_KEY }}"
+    )
 
     for jname, job in cd["jobs"].items():
         if "GCP_FENCED_DEPLOY_SA_KEY" in yaml.safe_dump(job):
@@ -8738,14 +8833,18 @@ def test_build_image_job_uses_registry_only_credential_never_cluster_deploy_secr
                 f"Job {jname} references GCP_FENCED_DEPLOY_SA_KEY outside a protected environment"
             )
 
-    guide = (REPO_ROOT / "docs" / "deployment-monitoring-guide.md").read_text(encoding="utf-8")
+    guide = (REPO_ROOT / "docs" / "deployment-monitoring-guide.md").read_text(
+        encoding="utf-8"
+    )
     assert "GCP_IMAGE_PUSH_SA_KEY" in guide
     assert "build-image` authenticates with `GCP_FENCED_DEPLOY_SA_KEY`" not in guide
 
     # google-github-actions/auth writes gha-creds-*.json into the workspace before Docker build.
     dockerignore_lines = [
         line.strip()
-        for line in (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        for line in (REPO_ROOT / ".dockerignore")
+        .read_text(encoding="utf-8")
+        .splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
     assert "gha-creds-*.json" in dockerignore_lines, (
@@ -8769,9 +8868,13 @@ def test_build_image_job_uses_registry_only_credential_never_cluster_deploy_secr
 # ---------------------------------------------------------------------------
 
 
-def test_postgres_runbook_converts_sqlalchemy_uri_to_libpq_for_psql(tmp_path: Path) -> None:
+def test_postgres_runbook_converts_sqlalchemy_uri_to_libpq_for_psql(
+    tmp_path: Path,
+) -> None:
     """Upgrade and rollback runbooks must convert SQLAlchemy postgresql+<driver>:// URLs to libpq URIs and chain psql on successful conversion."""
-    guide = (REPO_ROOT / "docs" / "deployment-monitoring-guide.md").read_text(encoding="utf-8")
+    guide = (REPO_ROOT / "docs" / "deployment-monitoring-guide.md").read_text(
+        encoding="utf-8"
+    )
     assert 'psql "$MIGRATION_DATABASE_URL"' not in guide, (
         "Runbook must not pass raw SQLAlchemy MIGRATION_DATABASE_URL (e.g. postgresql+asyncpg://) directly to psql"
     )
@@ -8799,7 +8902,9 @@ def test_postgres_runbook_converts_sqlalchemy_uri_to_libpq_for_psql(tmp_path: Pa
         "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n",
         encoding="utf-8",
     )
-    psql_stub.chmod(psql_stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    psql_stub.chmod(
+        psql_stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+    )
 
     base_env = {k: v for k, v in os.environ.items() if k != "MIGRATION_DATABASE_URL"}
     base_env["PATH"] = f"{bin_dir}:{base_env.get('PATH', '')}"
@@ -8843,7 +8948,11 @@ def test_postgres_runbook_converts_sqlalchemy_uri_to_libpq_for_psql(tmp_path: Pa
             assert proc.returncode == 0, (
                 f"Block {block_idx} failed for valid URL {raw_url!r}: {proc.stderr}"
             )
-            calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
+            calls = [
+                json.loads(line)
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+                if line
+            ]
             assert calls == [[expected, "-v", "ON_ERROR_STOP=1"]], (
                 f"Block {block_idx} passed unexpected psql args for {raw_url!r}: {calls}"
             )
@@ -8868,7 +8977,11 @@ def test_postgres_runbook_converts_sqlalchemy_uri_to_libpq_for_psql(tmp_path: Pa
             assert proc.returncode != 0, (
                 f"Block {block_idx} MUST exit non-zero for {bad_label} MIGRATION_DATABASE_URL"
             )
-            calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
+            calls = [
+                json.loads(line)
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+                if line
+            ]
             assert calls == [], (
                 f"Block {block_idx} MUST NOT invoke psql when URL conversion fails ({bad_label}); got {calls}"
             )
@@ -8921,7 +9034,9 @@ def test_release_workflow_create_release_handles_cd_first_existing_release_and_a
 ) -> None:
     """release.yml must build Python distributions once, retain both OS CLI binaries, and upload the complete two-OS asset set idempotently on first publication and retry."""
     release_wf = yaml.safe_load(
-        (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+            encoding="utf-8"
+        )
     )
     build_job = release_wf["jobs"]["build-release-artifacts"]
     matrix_oses = build_job["strategy"]["matrix"]["os"]
@@ -8933,7 +9048,9 @@ def test_release_workflow_create_release_handles_cd_first_existing_release_and_a
     cli_step = next(
         s for s in build_job["steps"] if s.get("name") == "Build CLI binary"
     )
-    assert "if" not in cli_step, "CLI binary must still be built on both Linux and macOS"
+    assert "if" not in cli_step, (
+        "CLI binary must still be built on both Linux and macOS"
+    )
 
     dist_if = str(dist_step.get("if", "")).strip()
     builds_dist_on_linux = (
@@ -8959,7 +9076,9 @@ def test_release_workflow_create_release_handles_cd_first_existing_release_and_a
     )
     script = str(step["with"]["script"])
     script = script.replace("${{ needs.validate-version.outputs.version }}", "v1.2.3")
-    script = script.replace("${{ needs.validate-version.outputs.is_prerelease }}", "false")
+    script = script.replace(
+        "${{ needs.validate-version.outputs.is_prerelease }}", "false"
+    )
 
     # Populate a realistic two-OS artifact layout matching build-release-artifacts.
     work = tmp_path / scenario
@@ -8970,14 +9089,18 @@ def test_release_workflow_create_release_handles_cd_first_existing_release_and_a
     linux_dir = work / "artifacts" / "release-artifacts-Linux"
     (linux_dir / "dist").mkdir(parents=True)
     if builds_dist_on_linux:
-        (linux_dir / "dist" / "research_platform-1.2.3-py3-none-any.whl").write_bytes(b"wheel")
+        (linux_dir / "dist" / "research_platform-1.2.3-py3-none-any.whl").write_bytes(
+            b"wheel"
+        )
         (linux_dir / "dist" / "research_platform-1.2.3.tar.gz").write_bytes(b"sdist")
     (linux_dir / "dist" / "research-cli-Linux").write_bytes(b"cli-linux")
 
     macos_dir = work / "artifacts" / "release-artifacts-macOS"
     (macos_dir / "dist").mkdir(parents=True)
     if builds_dist_on_macos:
-        (macos_dir / "dist" / "research_platform-1.2.3-py3-none-any.whl").write_bytes(b"wheel")
+        (macos_dir / "dist" / "research_platform-1.2.3-py3-none-any.whl").write_bytes(
+            b"wheel"
+        )
         (macos_dir / "dist" / "research_platform-1.2.3.tar.gz").write_bytes(b"sdist")
     (macos_dir / "dist" / "research-cli-macOS").write_bytes(b"cli-macos")
 
@@ -9110,7 +9233,9 @@ const github = {{
         f"stdout={proc.stdout}\nstderr={proc.stderr}"
     )
     result_line = next(
-        line for line in proc.stdout.splitlines() if line.startswith("__HARNESS_RESULT__=")
+        line
+        for line in proc.stdout.splitlines()
+        if line.startswith("__HARNESS_RESULT__=")
     )
     calls = json.loads(result_line.split("=", 1)[1])
     uploaded = [c["name"] for c in calls if c["fn"] == "uploadReleaseAsset"]
@@ -9122,14 +9247,25 @@ const github = {{
     )
     if scenario == "cd_created_release_first":
         assert not any(c["fn"] == "createRelease" for c in calls)
-        assert any(c["fn"] == "updateRelease" and c["params"]["release_id"] == 42 for c in calls)
-        assert any(c["fn"] == "deleteReleaseAsset" and c["params"]["asset_id"] == 99 for c in calls)
+        assert any(
+            c["fn"] == "updateRelease" and c["params"]["release_id"] == 42
+            for c in calls
+        )
+        assert any(
+            c["fn"] == "deleteReleaseAsset" and c["params"]["asset_id"] == 99
+            for c in calls
+        )
     elif scenario == "retry_existing_complete_assets":
         assert not any(c["fn"] == "createRelease" for c in calls)
-        deleted_ids = {c["params"]["asset_id"] for c in calls if c["fn"] == "deleteReleaseAsset"}
+        deleted_ids = {
+            c["params"]["asset_id"] for c in calls if c["fn"] == "deleteReleaseAsset"
+        }
         assert deleted_ids == {101, 102, 103, 104}
     elif scenario == "concurrent_422_already_exists_race":
-        assert any(c["fn"] == "updateRelease" and c["params"]["release_id"] == 77 for c in calls)
+        assert any(
+            c["fn"] == "updateRelease" and c["params"]["release_id"] == 77
+            for c in calls
+        )
 
 
 def test_release_workflow_rejects_duplicate_asset_basenames_and_passes_actionlint(
@@ -9137,7 +9273,9 @@ def test_release_workflow_rejects_duplicate_asset_basenames_and_passes_actionlin
 ) -> None:
     """create-release must fail fast on duplicate artifact basenames across OS trees, and release.yml must pass actionlint/ShellCheck cleanly."""
     release_wf = yaml.safe_load(
-        (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+            encoding="utf-8"
+        )
     )
     step = next(
         s
@@ -9146,11 +9284,15 @@ def test_release_workflow_rejects_duplicate_asset_basenames_and_passes_actionlin
     )
     script = str(step["with"]["script"])
     script = script.replace("${{ needs.validate-version.outputs.version }}", "v1.2.3")
-    script = script.replace("${{ needs.validate-version.outputs.is_prerelease }}", "false")
+    script = script.replace(
+        "${{ needs.validate-version.outputs.is_prerelease }}", "false"
+    )
 
     work = tmp_path / "dup-basename"
     (work / "artifacts" / "changelog").mkdir(parents=True)
-    (work / "artifacts" / "changelog" / "changelog.md").write_text("notes\n", encoding="utf-8")
+    (work / "artifacts" / "changelog" / "changelog.md").write_text(
+        "notes\n", encoding="utf-8"
+    )
     for os_name in ("Linux", "macOS"):
         d = work / "artifacts" / f"release-artifacts-{os_name}" / "dist"
         d.mkdir(parents=True)
@@ -9207,7 +9349,9 @@ def test_release_validate_version_uses_env_vars_read_only_perms_and_blocks_injec
 ) -> None:
     """validate-version must restrict permissions to contents: read, pass dispatch/tag values via env vars, and reject injection-shaped versions without executing shell payloads."""
     release_wf = yaml.safe_load(
-        (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(
+            encoding="utf-8"
+        )
     )
     validate_job = release_wf["jobs"]["validate-version"]
     assert validate_job.get("permissions") == {"contents": "read"}, (
@@ -9216,9 +9360,7 @@ def test_release_validate_version_uses_env_vars_read_only_perms_and_blocks_injec
     )
 
     step = next(
-        s
-        for s in validate_job["steps"]
-        if s.get("name") == "Determine version"
+        s for s in validate_job["steps"] if s.get("name") == "Determine version"
     )
     run_script = str(step["run"])
     assert "${{" not in run_script, (
@@ -9279,9 +9421,7 @@ def test_release_validate_version_uses_env_vars_read_only_perms_and_blocks_injec
             f"Shell injection executed for dispatch payload {payload!r}"
         )
 
-        proc_tag, out_tag = _run_validate(
-            "push", "", payload, f"tag-inj-{idx}"
-        )
+        proc_tag, out_tag = _run_validate("push", "", payload, f"tag-inj-{idx}")
         assert proc_tag.returncode != 0, (
             f"Injection-shaped tag {payload!r} must be rejected"
         )
@@ -9290,7 +9430,9 @@ def test_release_validate_version_uses_env_vars_read_only_perms_and_blocks_injec
             f"Shell injection executed for tag payload {payload!r}"
         )
 
-    proc_rel, out_rel = _run_validate("workflow_dispatch", "v1.2.3", "main", "valid-rel")
+    proc_rel, out_rel = _run_validate(
+        "workflow_dispatch", "v1.2.3", "main", "valid-rel"
+    )
     assert proc_rel.returncode == 0, proc_rel.stderr
     assert out_rel == {"version": "v1.2.3", "is_prerelease": "false"}
 
@@ -9344,7 +9486,9 @@ const github = {{
         f"stdout={proc.stdout}\nstderr={proc.stderr}"
     )
     result_line = next(
-        line for line in proc.stdout.splitlines() if line.startswith("__HARNESS_RESULT__=")
+        line
+        for line in proc.stdout.splitlines()
+        if line.startswith("__HARNESS_RESULT__=")
     )
     calls = json.loads(result_line.split("=", 1)[1])
     if scenario == "workflow_dispatch_missing_deployment_payload":
@@ -9460,15 +9604,18 @@ def test_cutover_gate_reads_only_named_secrets_never_lists_namespace_secrets(
         c["argv"]
         for c in calls
         if c["cmd"] == "get"
-        and any(tok in ("secret", "secrets") or tok.startswith("secret/") for tok in c["argv"])
+        and any(
+            tok in ("secret", "secrets") or tok.startswith("secret/")
+            for tok in c["argv"]
+        )
     ]
     assert secret_gets, "Expected named secret get calls"
     allowed_names = {"research-platform-secrets", "research-platform-migration-secrets"}
     for argv in secret_gets:
         assert "secrets" not in argv, f"Must never list all secrets: {argv}"
-        assert any(name in argv or f"secret/{name}" in argv for name in allowed_names), (
-            f"Unexpected secret get argv: {argv}"
-        )
+        assert any(
+            name in argv or f"secret/{name}" in argv for name in allowed_names
+        ), f"Unexpected secret get argv: {argv}"
 
     # 2. Forbidden error on a named peer secret read (even optional migration secret) MUST fail closed.
     forbidden_named_state = {
@@ -9496,9 +9643,7 @@ def test_cutover_gate_reads_only_named_secrets_never_lists_namespace_secrets(
             "REQUIRE_SECRET_DIGEST_PROOF": "1",
         },
     )
-    assert proc_b.returncode != 0, (
-        "Forbidden named secret read MUST fail closed!"
-    )
+    assert proc_b.returncode != 0, "Forbidden named secret read MUST fail closed!"
     assert "forbidden" in proc_b.stderr.lower(), (
         f"Expected Forbidden failure on optional peer migration secret read; got: {proc_b.stderr!r}"
     )

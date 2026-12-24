@@ -509,7 +509,9 @@ def test_external_secret_remote_ref_paths_documented_and_gated_before_rollout() 
         pre_mig_idx = run_deploy_body.find('recheck_phase="pre-migration"')
         mig_job_idx = run_deploy_body.find("_run_migration_job(")
         post_mig_idx = run_deploy_body.find('recheck_phase="post-migration"')
-        apply_all_idx = run_deploy_body.find("_apply_remaining_manifests_and_wait_rollout(")
+        apply_all_idx = run_deploy_body.find(
+            "_apply_remaining_manifests_and_wait_rollout("
+        )
         assert (
             -1
             < ns_call_idx
@@ -775,7 +777,10 @@ def test_k8s_workloads_source_database_and_redis_urls_with_provable_secret_prece
                 expected_ref_name="research-platform-secrets",
                 primary_container_name="api",
                 required_vars=("DATABASE_URL", "REDIS_URL"),
-                forbidden_env_vars=("MIGRATION_DATABASE_URL", "ROLES_ADMIN_DATABASE_URL"),
+                forbidden_env_vars=(
+                    "MIGRATION_DATABASE_URL",
+                    "ROLES_ADMIN_DATABASE_URL",
+                ),
                 disallow_unverified_vars=("DATABASE_URL", "REDIS_URL"),
                 verified_secret_keys=frozenset({"DATABASE_URL", "REDIS_URL"}),
                 live_secret_keys=frozenset({"DATABASE_URL", "REDIS_URL"}),
@@ -789,7 +794,11 @@ def test_k8s_workloads_source_database_and_redis_urls_with_provable_secret_prece
                 expected_ref_name="research-platform-migration-secrets",
                 primary_container_name="migrate",
                 required_vars=("MIGRATION_DATABASE_URL",),
-                forbidden_env_vars=("DATABASE_URL", "REDIS_URL", "ROLES_ADMIN_DATABASE_URL"),
+                forbidden_env_vars=(
+                    "DATABASE_URL",
+                    "REDIS_URL",
+                    "ROLES_ADMIN_DATABASE_URL",
+                ),
                 disallow_unverified_vars=(
                     "MIGRATION_DATABASE_URL",
                     "DATABASE_URL",
