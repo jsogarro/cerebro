@@ -8,26 +8,41 @@ from typing import Final
 from urllib.parse import quote
 
 __all__ = [
+    "DOI_URI_PREFIX",
     "MAX_DOI_LENGTH",
     "TITLE_MATCH_THRESHOLD",
+    "ascii_lower_doi",
     "encode_doi_path",
     "is_valid_doi",
+    "normalize_doi",
     "titles_match",
 ]
 
 MAX_DOI_LENGTH: Final[int] = 256
 TITLE_MATCH_THRESHOLD: Final[float] = 0.8
 _DOI_STRUCTURE: Final[re.Pattern[str]] = re.compile(r"^10\.\d+/(.+)$", re.ASCII)
+DOI_URI_PREFIX: Final[re.Pattern[str]] = re.compile(
+    r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE | re.ASCII
+)
+_ASCII_UPPER_TO_LOWER: Final[dict[int, int]] = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
 
 
-def is_valid_doi(value: object) -> bool:
+def ascii_lower_doi(value: str) -> str:
+    """Fold ASCII letters only (DOI case-insensitivity is ASCII-only per ISO 26324)."""
+    return value.translate(_ASCII_UPPER_TO_LOWER)
+
+
+def is_valid_doi(value: object, *, max_length: int = MAX_DOI_LENGTH) -> bool:
     """Return True when ``value`` is a well-formed bare DOI string.
 
     Requires the ``10.<digits>/<suffix>`` form with no whitespace or control
-    characters, no ``.`` or ``..`` path segment, and length at most 256
-    characters.
+    characters, no ``.`` or ``..`` path segment, and length at most ``max_length``
+    characters (default 256).
     """
-    if not isinstance(value, str) or not value or len(value) > MAX_DOI_LENGTH:
+    if not isinstance(value, str) or not value or len(value) > max_length:
         return False
     for ch in value:
         if ch.isspace() or unicodedata.category(ch).startswith("C"):
@@ -37,6 +52,16 @@ def is_valid_doi(value: object) -> bool:
         return False
     suffix = match.group(1)
     return not any(seg in {".", ".."} for seg in suffix.replace("\\", "/").split("/"))
+
+
+def normalize_doi(value: object, *, max_length: int = MAX_DOI_LENGTH) -> str | None:
+    """Normalize a validated DOI for comparison without stripping trailing slashes."""
+    if not isinstance(value, str):
+        return None
+    cleaned = DOI_URI_PREFIX.sub("", value.strip()).strip()
+    if not is_valid_doi(cleaned, max_length=max_length):
+        return None
+    return ascii_lower_doi(cleaned)
 
 
 def encode_doi_path(doi: str) -> str:

@@ -91,6 +91,70 @@ def test_duplicate_doi_collapses_once_and_retains_provenance() -> None:
     )
 
 
+def test_select_bounded_sources_preserves_trailing_slash_and_non_ascii_doi_distinctions() -> None:
+    from src.agents.integrations.mcp_tool_specs import doi_lookup_key
+
+    assert canonical_doi("10.1234/item") == doi_lookup_key("10.1234/item")
+    assert canonical_doi("10.1234/item/") == doi_lookup_key("10.1234/item/")
+    assert canonical_doi("10.1234/item") != canonical_doi("10.1234/item/")
+    assert canonical_doi("10.1234/ITEM/") == canonical_doi("10.1234/item/")
+
+    assert canonical_doi("10.1234/Étem") == doi_lookup_key("10.1234/Étem")
+    assert canonical_doi("10.1234/étem") == doi_lookup_key("10.1234/étem")
+    assert canonical_doi("10.1234/Étem") != canonical_doi("10.1234/étem")
+    assert canonical_doi("10.1234/\u212a") != canonical_doi("10.1234/k")
+
+    trailing_slash_pair = [
+        {
+            "title": "Paper one about x",
+            "abstract": "Detailed abstract about x.",
+            "url": "https://a.example/1",
+            "doi": "10.1234/item",
+        },
+        {
+            "title": "Paper two about y",
+            "abstract": "Detailed abstract about y.",
+            "url": "https://b.example/2",
+            "doi": "10.1234/item/",
+        },
+    ]
+    slash_result = select_bounded_sources(
+        trailing_slash_pair,
+        query="x y",
+        evidence_budget_tokens=4000,
+    )
+    assert len(slash_result.eligible_sources) == 2
+    assert (
+        slash_result.diagnostics.reason_counts.get(SelectionReason.DUPLICATE_DOI, 0)
+        == 0
+    )
+
+    non_ascii_pair = [
+        {
+            "title": "Paper one about Étem",
+            "abstract": "Detailed abstract about uppercase accented suffix.",
+            "url": "https://a.example/3",
+            "doi": "10.1234/Étem",
+        },
+        {
+            "title": "Paper two about étem",
+            "abstract": "Detailed abstract about lowercase accented suffix.",
+            "url": "https://b.example/4",
+            "doi": "10.1234/étem",
+        },
+    ]
+    unicode_result = select_bounded_sources(
+        non_ascii_pair,
+        query="Étem étem",
+        evidence_budget_tokens=4000,
+    )
+    assert len(unicode_result.eligible_sources) == 2
+    assert (
+        unicode_result.diagnostics.reason_counts.get(SelectionReason.DUPLICATE_DOI, 0)
+        == 0
+    )
+
+
 def test_duplicate_swap_records_displaced_loser_not_winner_in_omitted_sources() -> None:
     sources = [
         {
