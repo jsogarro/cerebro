@@ -6,12 +6,14 @@ so the downgrade is compared directly against the live parent revision's schema.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import math
 import os
 import re
 import subprocess
 import sys
+import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
@@ -900,4 +902,136 @@ async def test_oauth_accounts_drop_migration_offline_sql_preserves_populated_tab
                 )
                 await _assert_oauth_schema_absent(conn)
         finally:
+            await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_oauth_accounts_drop_migration_refuses_concurrent_uncommitted_insert(
+    migration_server: _MigrationServer,
+) -> None:
+    async with _disposable_database(
+        migration_server.url,
+        allow_role_creation=migration_server.is_ephemeral,
+    ) as disposable_url:
+        _run_alembic(disposable_url, "upgrade", PARENT_REVISION)
+
+        engine = create_async_engine(_to_async_url(disposable_url), poolclass=NullPool)
+        writer_conn: asyncpg.Connection | None = None
+        observer_conn: asyncpg.Connection | None = None
+        proc: subprocess.Popen[str] | None = None
+        try:
+            user_id = uuid.uuid4()
+            oauth_id = uuid.uuid4()
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO users "
+                        "(id, email, username, hashed_password, is_active, "
+                        "is_superuser, is_verified, login_count) "
+                        "VALUES (:id, :email, :username, :pw, true, false, true, 0)"
+                    ),
+                    {
+                        "id": user_id,
+                        "email": "oauth-concurrent@example.test",
+                        "username": "oauth_concurrent_user",
+                        "pw": "not-a-real-hash",
+                    },
+                )
+
+            writer_conn = await asyncpg.connect(disposable_url)
+            observer_conn = await asyncpg.connect(disposable_url)
+            writer_pid = int(await writer_conn.fetchval("SELECT pg_backend_pid()"))
+            tx = writer_conn.transaction()
+            await tx.start()
+            await writer_conn.execute(
+                "INSERT INTO oauth_accounts "
+                "(id, user_id, provider, provider_user_id, access_token, "
+                "is_primary, is_active, is_verified, connection_count, error_count) "
+                "VALUES ($1, $2, 'google'::oauth_provider, $3, $4, true, true, true, 1, 0)",
+                oauth_id,
+                user_id,
+                "google-concurrent-sub-1",
+                "concurrent-placeholder-token",
+            )
+
+            proc = subprocess.Popen(
+                [str(ALEMBIC), "-c", str(ALEMBIC_CONFIG), "upgrade", DROP_REVISION],
+                cwd=REPO_ROOT,
+                env=_alembic_env(disposable_url),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            blocked_query: str | None = None
+            blocked_relation: str | None = None
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                row = await observer_conn.fetchrow(
+                    "SELECT a.query, l.relation::regclass::text AS relname "
+                    "FROM pg_locks l "
+                    "JOIN pg_stat_activity a ON a.pid = l.pid "
+                    "WHERE l.relation IN ("
+                    "    SELECT 'public.oauth_accounts'::regclass "
+                    "    UNION "
+                    "    SELECT indexrelid FROM pg_index "
+                    "    WHERE indrelid = 'public.oauth_accounts'::regclass"
+                    ") "
+                    "AND l.mode = 'AccessExclusiveLock' "
+                    "AND NOT l.granted "
+                    "AND l.pid NOT IN ($1, pg_backend_pid()) "
+                    "LIMIT 1",
+                    writer_pid,
+                )
+                if row is not None:
+                    blocked_query = str(row["query"])
+                    blocked_relation = str(row["relname"])
+                    break
+                await asyncio.sleep(0.05)
+
+            assert blocked_query is not None, (
+                "Expected migration to block waiting for AccessExclusiveLock on oauth_accounts"
+            )
+
+            await tx.commit()
+            stdout, stderr = await asyncio.to_thread(proc.communicate, 60)
+            combined_output = f"{stdout}\n{stderr}"
+
+            assert proc.returncode != 0, (
+                "Migration succeeded and dropped a concurrently committed row "
+                f"(blocked on {blocked_relation}: {blocked_query})"
+            )
+            assert blocked_relation == "oauth_accounts", blocked_relation
+            assert "LOCK TABLE" in blocked_query.upper(), blocked_query
+            assert "RuntimeError" in combined_output
+            assert "oauth_accounts" in combined_output
+            assert re.search(r"\b1\s+row", combined_output)
+
+            async with engine.connect() as conn:
+                assert (
+                    await conn.scalar(text("SELECT version_num FROM alembic_version"))
+                    == PARENT_REVISION
+                )
+                assert (
+                    await conn.scalar(
+                        text("SELECT to_regclass('public.oauth_accounts')")
+                    )
+                    is not None
+                )
+                saved_rows = (
+                    await conn.execute(
+                        text("SELECT id, provider_user_id FROM oauth_accounts")
+                    )
+                ).all()
+                assert saved_rows == [(oauth_id, "google-concurrent-sub-1")]
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+            if observer_conn is not None and not observer_conn.is_closed():
+                await observer_conn.close()
+            if writer_conn is not None and not writer_conn.is_closed():
+                await writer_conn.close()
             await engine.dispose()

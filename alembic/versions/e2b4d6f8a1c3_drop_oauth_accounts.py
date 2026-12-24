@@ -4,15 +4,18 @@ Revision ID: e2b4d6f8a1c3
 Revises: c7e4f1a2b9d0
 Create Date: 2026-12-03
 
-No route or service reads or writes ``oauth_accounts``. In online mode,
-``upgrade()`` verifies ``SELECT count(*) FROM oauth_accounts`` is 0 before
-dropping anything and raises ``RuntimeError`` naming the table and row count if
-rows exist. In offline (``--sql``) mode on PostgreSQL, ``upgrade()`` emits a
-``DO $$ ... RAISE EXCEPTION ... $$`` guard before the first drop so applying
-the script to a populated table aborts the transaction and preserves both rows
-and the parent revision. The downgrade restores the exact parent schema
-(including the ``first_connected_at`` ``now()`` default from ``a9c3e5f7b1d2``);
-rows dropped on upgrade are not recovered by downgrade.
+No route or service reads or writes ``oauth_accounts``. On PostgreSQL,
+``upgrade()`` acquires ``ACCESS EXCLUSIVE`` on ``oauth_accounts`` before
+counting rows and holds the lock through the drop so concurrent uncommitted
+inserts cannot bypass the zero-row gate. In online mode, ``upgrade()`` verifies
+``SELECT count(*) FROM oauth_accounts`` is 0 before dropping anything and raises
+``RuntimeError`` naming the table and row count if rows exist. In offline
+(``--sql``) mode on PostgreSQL, ``upgrade()`` emits a
+``DO $$ ... LOCK TABLE ... RAISE EXCEPTION ... $$`` guard before the first drop
+so applying the script to a populated table aborts the transaction and preserves
+both rows and the parent revision. The downgrade restores the exact parent
+schema (including the ``first_connected_at`` ``now()`` default from
+``a9c3e5f7b1d2``); rows dropped on upgrade are not recovered by downgrade.
 """
 
 from collections.abc import Sequence
@@ -32,6 +35,7 @@ DO $$
 DECLARE
     row_count BIGINT;
 BEGIN
+    LOCK TABLE oauth_accounts IN ACCESS EXCLUSIVE MODE;
     SELECT count(*) INTO row_count FROM oauth_accounts;
     IF row_count > 0 THEN
         RAISE EXCEPTION USING MESSAGE =
@@ -57,6 +61,8 @@ def _assert_oauth_accounts_empty() -> None:
             )
         op.execute(_OFFLINE_POSTGRES_EMPTY_GUARD_SQL)
         return
+    if _is_postgresql():
+        op.execute("LOCK TABLE oauth_accounts IN ACCESS EXCLUSIVE MODE")
     row_count = int(
         op.get_bind()
         .execute(sa.text("SELECT count(*) FROM oauth_accounts"))

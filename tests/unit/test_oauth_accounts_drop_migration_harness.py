@@ -2312,7 +2312,7 @@ def test_upgrade_in_offline_sql_mode_emits_postgres_empty_guard_before_first_dro
 
     sql = buffer.getvalue()
     guard_match = re.search(
-        r"DO\s+\$\$.*?SELECT\s+count\(\*\).*?FROM\s+oauth_accounts.*?RAISE\s+EXCEPTION.*?\$\$",
+        r"DO\s+\$\$.*?LOCK\s+TABLE\s+oauth_accounts\s+IN\s+ACCESS\s+EXCLUSIVE\s+MODE\s*;.*?SELECT\s+count\(\*\).*?FROM\s+oauth_accounts.*?RAISE\s+EXCEPTION.*?\$\$",
         sql,
         flags=re.IGNORECASE | re.DOTALL,
     )
@@ -2327,6 +2327,52 @@ def test_upgrade_in_offline_sql_mode_emits_postgres_empty_guard_before_first_dro
     assert "e2b4d6f8a1c3" in guard_match.group(0)
     assert "DROP TABLE oauth_accounts" in sql
     assert "DROP TYPE oauth_provider" in sql
+
+
+def test_upgrade_online_postgresql_locks_oauth_accounts_access_exclusive_before_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    migration = _load_oauth_drop_migration_module()
+    executed_sql: list[str] = []
+
+    class _FakeScalarResult:
+        def scalar_one(self) -> int:
+            return 1
+
+    class _FakeConnection:
+        def execute(self, statement: Any, *_args: Any, **_kwargs: Any) -> Any:
+            executed_sql.append(str(statement))
+            return _FakeScalarResult()
+
+    class _FakeDialect:
+        name = "postgresql"
+
+    class _FakeContext:
+        as_sql = False
+        dialect = _FakeDialect()
+
+    monkeypatch.setattr(migration.op, "get_context", lambda: _FakeContext())
+    monkeypatch.setattr(migration.op, "get_bind", lambda: _FakeConnection())
+    monkeypatch.setattr(
+        migration.op,
+        "execute",
+        lambda sqltext, *_a, **_kw: executed_sql.append(str(sqltext)),
+    )
+
+    with pytest.raises(RuntimeError, match="1 row"):
+        migration.upgrade()
+
+    assert len(executed_sql) == 2, executed_sql
+    assert re.fullmatch(
+        r"LOCK\s+TABLE\s+oauth_accounts\s+IN\s+ACCESS\s+EXCLUSIVE\s+MODE",
+        executed_sql[0].strip(),
+        flags=re.IGNORECASE,
+    ), executed_sql
+    assert re.search(
+        r"SELECT\s+count\(\*\)\s+FROM\s+oauth_accounts",
+        executed_sql[1],
+        flags=re.IGNORECASE,
+    ), executed_sql
 
 
 def test_upgrade_in_offline_sql_mode_rejects_non_postgresql_dialect() -> None:
