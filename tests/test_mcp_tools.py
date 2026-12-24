@@ -318,8 +318,13 @@ class TestCitationTool:
 
         result = await tool.execute(doi="10.1234/test", style="APA")
 
-        assert result["success"]
-        assert "citation" in result
+        assert result["success"] is True
+        assert result["metadata"]["title"] == "Resolved Article"
+        assert result["metadata"]["authors"] == ["Smith, John"]
+        assert result["metadata"]["year"] == 2024
+        assert "Resolved Article" in result["citation"]
+        assert "Smith, John" in result["citation"]
+        assert "2024" in result["citation"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
