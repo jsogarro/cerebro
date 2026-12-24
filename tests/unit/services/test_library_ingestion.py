@@ -1019,3 +1019,156 @@ async def test_transient_snapshot_oserror_is_not_acknowledged_and_recovers_on_re
             assert len(passages) == 1
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_registers_library_handler_when_evaluation_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+
+    from src.ai_brain.router.masr import MASRouter
+    from src.api import main as api_main
+    from src.api.services import (
+        agent_execution_service,
+        masr_routing_service,
+        supervisor_coordination_service,
+        talkhier_session_service,
+    )
+    from src.api.services import outbox_relay as outbox_relay_mod
+    from src.core.library import ingestion as ingestion_mod
+    from src.models.db import session as db_session_module
+
+    snap_root = tmp_path / "snaps"
+    store = FilesystemSnapshotStore(root=snap_root)
+    sqlite_url = f"sqlite+aiosqlite:///{tmp_path / 'lifespan_lib.db'}"
+
+    saved_db_state = (
+        db_session_module._engine,
+        db_session_module._async_session_factory,
+        db_session_module._maintenance_engine,
+        db_session_module._maintenance_session_factory,
+    )
+    db_session_module._engine = None
+    db_session_module._async_session_factory = None
+    db_session_module._maintenance_engine = None
+    db_session_module._maintenance_session_factory = None
+
+    monkeypatch.setattr(api_main.settings, "DATABASE_URL", sqlite_url)
+    monkeypatch.setattr(api_main.settings, "MAINTENANCE_DATABASE_URL", "")
+    monkeypatch.setattr(api_main.settings, "GEMINI_API_KEY", "")
+    monkeypatch.setattr(api_main.settings, "EVALUATION_DISPATCH_ENABLED", False)
+    monkeypatch.setattr(api_main.settings, "SOURCE_SNAPSHOT_DIR", str(snap_root))
+
+    embedder = _StubEmbedder()
+    monkeypatch.setattr(ingestion_mod, "default_embedder", lambda: embedder)
+
+    router = MASRouter(config={"adaptive_routing_enabled": False})
+
+    class _Runtime:
+        def __init__(self) -> None:
+            self.router = router
+
+        async def close(self) -> None:
+            return None
+
+    class _StubService:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        async def close(self) -> None:
+            return None
+
+    captured_relays: list[OutboxRelay] = []
+
+    class _CapturedRelay(OutboxRelay):
+        def start(self) -> None:
+            captured_relays.append(self)
+
+        async def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        api_main.MASRRuntime, "create", AsyncMock(return_value=_Runtime())
+    )
+    monkeypatch.setattr(api_main.event_publisher, "initialize", AsyncMock())
+    monkeypatch.setattr(api_main.event_publisher, "shutdown", AsyncMock())
+    monkeypatch.setattr(api_main.event_publisher, "redis_subscriber", None)
+    monkeypatch.setattr(
+        api_main.event_publisher, "publish_run_event", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(
+        agent_execution_service,
+        "configure_agent_execution_service",
+        lambda **_kwargs: AsyncMock(),
+    )
+    monkeypatch.setattr(masr_routing_service, "MASRRoutingService", _StubService)
+    monkeypatch.setattr(
+        talkhier_session_service, "TalkHierSessionService", _StubService
+    )
+    monkeypatch.setattr(
+        supervisor_coordination_service,
+        "SupervisorCoordinationService",
+        _StubService,
+    )
+    monkeypatch.setattr(outbox_relay_mod, "OutboxRelay", _CapturedRelay)
+
+    org_id = uuid.uuid4()
+    test_app = FastAPI(lifespan=api_main.lifespan)
+    test_app.state.execution_authority_resolver = SimpleNamespace()
+    try:
+        async with api_main.lifespan(test_app):
+            assert len(captured_relays) == 1
+            relay = captured_relays[0]
+            assert LIBRARY_INGESTION_DESTINATION in relay.handlers
+            assert EVALUATION_DESTINATION not in relay.handlers
+
+            assert db_session_module._engine is not None
+            async with db_session_module._engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+
+            factory = db_session_module.get_session_factory()
+            async with factory() as s:
+                await _seed_run(
+                    s, org_id=org_id, run_id="run-life", task_id="task-life"
+                )
+                await _seed_public_evidence(
+                    s,
+                    store=store,
+                    org_id=org_id,
+                    run_id="run-life",
+                    task_id="task-life",
+                    content=b"Production lifespan outbox registration check.",
+                )
+                await RunEventRepository(s).append_event(
+                    run_id="run-life",
+                    organization_id=org_id,
+                    event_id="evt-life-1",
+                    aggregate_type="run",
+                    aggregate_id="run-life",
+                    event_type=EVALUATION_TRIGGER_EVENT,
+                    event_type_version="1",
+                    occurred_at=NOW,
+                    producer="direct_execution_service",
+                    deduplication_key="dedup-life-1",
+                    payload={"workers_used": 1},
+                )
+                await s.commit()
+
+            await relay.run_once()
+
+            async with factory() as s:
+                passages = await LibraryPassageRepository(s).list_passages(
+                    organization_id=org_id, embedding_space=DEFAULT_EMBEDDING_SPACE
+                )
+                assert len(passages) == 1
+                assert passages[0].first_seen_run_id == "run-life"
+    finally:
+        (
+            db_session_module._engine,
+            db_session_module._async_session_factory,
+            db_session_module._maintenance_engine,
+            db_session_module._maintenance_session_factory,
+        ) = saved_db_state
