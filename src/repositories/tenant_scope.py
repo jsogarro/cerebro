@@ -22,7 +22,7 @@ from sqlalchemy.orm import InstrumentedAttribute
 
 from src.models.db.run_lifecycle import AgentRun
 
-_SelectT = TypeVar("_SelectT", bound=Select[Any])
+_SelectT = TypeVar("_SelectT", bound=Select[*tuple[Any, ...]])
 
 
 def scope_to_organization(

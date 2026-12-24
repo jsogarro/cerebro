@@ -768,10 +768,11 @@ class AdaptiveAllocationEngine:
 
         variants = list(config.initial_allocation.keys())
 
-        performance = {
+        variant_metrics: dict[str, dict[str, Any]] = {}
+        performance: dict[str, Any] = {
             "experiment_id": experiment_id,
             "strategy": config.strategy.value,
-            "variants": {},
+            "variants": variant_metrics,
             "total_samples": sum(getattr(bandit, "arm_counts", [])),
             "regret": getattr(bandit, "regret", 0.0),
             "current_allocation": config.initial_allocation.copy(),
@@ -780,7 +781,7 @@ class AdaptiveAllocationEngine:
         if hasattr(bandit, "arm_values") and hasattr(bandit, "arm_counts"):
             for i, variant in enumerate(variants):
                 if i < len(bandit.arm_values):
-                    performance["variants"][variant] = {
+                    variant_metrics[variant] = {
                         "average_reward": bandit.arm_values[i],
                         "sample_count": bandit.arm_counts[i]
                         if i < len(bandit.arm_counts)
