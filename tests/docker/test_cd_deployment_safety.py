@@ -8609,8 +8609,8 @@ def test_build_image_job_uses_registry_only_credential_never_cluster_deploy_secr
 # ---------------------------------------------------------------------------
 
 
-def test_postgres_runbook_converts_sqlalchemy_uri_to_libpq_for_psql() -> None:
-    """Upgrade and rollback runbooks must convert SQLAlchemy postgresql+<driver>:// URLs to libpq URIs before invoking psql."""
+def test_postgres_runbook_converts_sqlalchemy_uri_to_libpq_for_psql(tmp_path: Path) -> None:
+    """Upgrade and rollback runbooks must convert SQLAlchemy postgresql+<driver>:// URLs to libpq URIs and chain psql on successful conversion."""
     guide = (REPO_ROOT / "docs" / "deployment-monitoring-guide.md").read_text(encoding="utf-8")
     assert 'psql "$MIGRATION_DATABASE_URL"' not in guide, (
         "Runbook must not pass raw SQLAlchemy MIGRATION_DATABASE_URL (e.g. postgresql+asyncpg://) directly to psql"
@@ -8619,11 +8619,30 @@ def test_postgres_runbook_converts_sqlalchemy_uri_to_libpq_for_psql() -> None:
         "Both upgrade and rollback drain checks must invoke psql with the converted PSQL_MIGRATION_URL"
     )
 
-    conv_matches = re.findall(r'^\s*(PSQL_MIGRATION_URL="\$\(.*\))"$', guide, re.MULTILINE)
-    assert len(conv_matches) >= 2, (
-        "Expected executable PSQL_MIGRATION_URL conversion commands in upgrade and rollback runbook sections"
+    bash_blocks = [
+        textwrap.dedent(block).strip()
+        for block in re.findall(r"```bash\n(.*?)\n\s*```", guide, re.DOTALL)
+        if "PSQL_MIGRATION_URL" in block
+    ]
+    assert len(bash_blocks) == 2, (
+        f"Expected 2 executable drain-check bash blocks (upgrade and rollback), found {len(bash_blocks)}"
     )
-    conversion_cmd = f'{conv_matches[0]}"\nprintf "%s" "$PSQL_MIGRATION_URL"'
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    log_path = tmp_path / "psql_calls.jsonl"
+    psql_stub = bin_dir / "psql"
+    psql_stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        f"with open({str(log_path)!r}, 'a', encoding='utf-8') as fh:\n"
+        "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+        encoding="utf-8",
+    )
+    psql_stub.chmod(psql_stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    base_env = {k: v for k, v in os.environ.items() if k != "MIGRATION_DATABASE_URL"}
+    base_env["PATH"] = f"{bin_dir}:{base_env.get('PATH', '')}"
 
     valid_cases = [
         (
@@ -8651,27 +8670,48 @@ def test_postgres_runbook_converts_sqlalchemy_uri_to_libpq_for_psql() -> None:
             "postgres://cerebro_migrator:p@10.0.0.5:5432/research",
         ),
     ]
-    for raw_url, expected in valid_cases:
-        proc = subprocess.run(
-            ["bash", "-c", f"set -euo pipefail\n{conversion_cmd}"],
-            env={**os.environ, "MIGRATION_DATABASE_URL": raw_url},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode == 0, f"Conversion failed for {raw_url!r}: {proc.stderr}"
-        assert proc.stdout == expected, f"Expected {expected!r}, got {proc.stdout!r}"
-        assert "+" not in proc.stdout.split("://", 1)[0]
+    for block_idx, block in enumerate(bash_blocks):
+        for raw_url, expected in valid_cases:
+            log_path.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                ["bash", "-c", block],
+                env={**base_env, "MIGRATION_DATABASE_URL": raw_url},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, (
+                f"Block {block_idx} failed for valid URL {raw_url!r}: {proc.stderr}"
+            )
+            calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
+            assert calls == [[expected, "-v", "ON_ERROR_STOP=1"]], (
+                f"Block {block_idx} passed unexpected psql args for {raw_url!r}: {calls}"
+            )
+            assert "+" not in calls[0][0].split("://", 1)[0]
 
-    for bad_url in ("", "mysql://u:p@host/db", "http://host/db"):
-        proc = subprocess.run(
-            ["bash", "-c", f"set -euo pipefail\n{conversion_cmd}"],
-            env={**os.environ, "MIGRATION_DATABASE_URL": bad_url},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert proc.returncode != 0, f"Conversion must reject invalid URL {bad_url!r}"
+        # Run WITHOUT set -e (matching interactive operator shells): unset and malformed URLs
+        # must fail non-zero and NEVER invoke psql.
+        for bad_label, bad_env in (
+            ("unset", base_env),
+            ("empty", {**base_env, "MIGRATION_DATABASE_URL": ""}),
+            ("mysql", {**base_env, "MIGRATION_DATABASE_URL": "mysql://u:p@host/db"}),
+            ("http", {**base_env, "MIGRATION_DATABASE_URL": "http://host/db"}),
+        ):
+            log_path.write_text("", encoding="utf-8")
+            proc = subprocess.run(
+                ["bash", "-c", block],
+                env=bad_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode != 0, (
+                f"Block {block_idx} MUST exit non-zero for {bad_label} MIGRATION_DATABASE_URL"
+            )
+            calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line]
+            assert calls == [], (
+                f"Block {block_idx} MUST NOT invoke psql when URL conversion fails ({bad_label}); got {calls}"
+            )
 
 
 # ---------------------------------------------------------------------------

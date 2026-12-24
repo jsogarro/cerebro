@@ -155,8 +155,8 @@ A rolling upgrade or automatic `kubectl rollout undo` is **not safe** across the
 4. Verify in PostgreSQL **as `cerebro_migrator` (`MIGRATION_DATABASE_URL`, `BYPASSRLS`) or a database superuser** — **NEVER as `cerebro_app` (`DATABASE_URL`) or `cerebro_maint`** — that zero non-terminal runs, attempts, or pending tool invocations remain across **all** tenants (or cancel/terminalize and fence affected attempts before proceeding). All tenant tables enforce `FORCE ROW LEVEL SECURITY`, so running a bare `SELECT` as `cerebro_app` silently returns `0` (or only a single tenant's rows) and hides active work in other tenants. Because `MIGRATION_DATABASE_URL` may carry a SQLAlchemy driver suffix (such as `postgresql+asyncpg://`) that `libpq`/`psql` rejects, normalize it first via the environment and run with `psql "$PSQL_MIGRATION_URL" -v ON_ERROR_STOP=1`:
 
    ```bash
-   PSQL_MIGRATION_URL="$(python3 -c 'import os, re; m = re.match(r"^(postgres(?:ql)?)(?:\+[A-Za-z0-9_.-]+)?(://.+)$", os.environ["MIGRATION_DATABASE_URL"].strip(), re.I); assert m, "Invalid PostgreSQL URL"; print(m.group(1).lower() + m.group(2))')"
-   psql "$PSQL_MIGRATION_URL" -v ON_ERROR_STOP=1
+   PSQL_MIGRATION_URL="$(python3 -c 'import os, re; m = re.match(r"^(postgres(?:ql)?)(?:\+[A-Za-z0-9_.-]+)?(://.+)$", os.environ["MIGRATION_DATABASE_URL"].strip(), re.I); assert m, "Invalid PostgreSQL URL"; print(m.group(1).lower() + m.group(2))')" && \
+     psql "$PSQL_MIGRATION_URL" -v ON_ERROR_STOP=1
    ```
 
    ```sql
@@ -197,8 +197,8 @@ After N13's `Job/research-db-migrate` runs `alembic upgrade head` as `cerebro_mi
 2. Verify in PostgreSQL **as `cerebro_migrator` (`MIGRATION_DATABASE_URL`, `BYPASSRLS`) or a database superuser** (NEVER `cerebro_app`, which silently hides rows under forced RLS) that zero non-terminal attempts exist across all tenants and that no non-terminal attempt holds N13-tagged invocations (`replay_scope_tag IS NOT NULL`); fence/terminalize any affected attempt before starting `origin/main` pods so a legacy worker cannot retry an attempt that already wrote under N13. Normalize any SQLAlchemy driver suffix (such as `postgresql+asyncpg://`) before running `psql "$PSQL_MIGRATION_URL" -v ON_ERROR_STOP=1`:
 
    ```bash
-   PSQL_MIGRATION_URL="$(python3 -c 'import os, re; m = re.match(r"^(postgres(?:ql)?)(?:\+[A-Za-z0-9_.-]+)?(://.+)$", os.environ["MIGRATION_DATABASE_URL"].strip(), re.I); assert m, "Invalid PostgreSQL URL"; print(m.group(1).lower() + m.group(2))')"
-   psql "$PSQL_MIGRATION_URL" -v ON_ERROR_STOP=1
+   PSQL_MIGRATION_URL="$(python3 -c 'import os, re; m = re.match(r"^(postgres(?:ql)?)(?:\+[A-Za-z0-9_.-]+)?(://.+)$", os.environ["MIGRATION_DATABASE_URL"].strip(), re.I); assert m, "Invalid PostgreSQL URL"; print(m.group(1).lower() + m.group(2))')" && \
+     psql "$PSQL_MIGRATION_URL" -v ON_ERROR_STOP=1
    ```
 
    ```sql
