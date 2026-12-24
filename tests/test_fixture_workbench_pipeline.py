@@ -239,7 +239,7 @@ async def test_fixture_workbench_full_pipeline_containment_restart_and_cancel(
 ) -> None:
     client, factory, exec_service = fixture_workbench_stack
 
-    # 1. Launch fixture dry-run through real POST /api/v1/runs.
+    # 1. Launch live-mode run against fixture providers through real POST /api/v1/runs.
     launched = await client.post(
         "/api/v1/runs",
         headers=_auth(ORG_A, USER_A, idem_key="fixture-golden-1"),

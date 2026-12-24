@@ -1,4 +1,4 @@
-"""J1: sign in, find a workflow, start a dry run, inspect it, produce a report.
+"""J1: sign in, find a workflow, start a live run against fixture providers, inspect it, produce a report.
 
 Steps that main cannot serve yet are strict defect records, one per step, each
 failing on the assertion that checks the missing feature.

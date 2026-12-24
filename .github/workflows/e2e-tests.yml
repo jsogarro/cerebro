@@ -50,8 +50,9 @@ jobs:
 
     - name: Start services with Docker Compose
       env:
-        # Fake keys: no journey makes a provider call. A journey that would
-        # need a model is a strict xfail until the dry-run packet lands.
+        # Fake keys: e2e runs execute live-mode requests against deterministic
+        # fixture providers installed by tests.e2e.stack_app, so no external
+        # provider call is made.
         SECRET_KEY: ci-test-secret-key-32-bytes-of-entropy-for-jwt-signing-only
         JWT_SECRET_KEY: ci-test-jwt-secret-key-32-bytes-of-entropy-for-signing
         GEMINI_API_KEY: ci-test-gemini-key-not-used-by-e2e-suite
