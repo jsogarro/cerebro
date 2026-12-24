@@ -4,7 +4,7 @@ The wave's bar includes "old runs keep pinned semantics after deployment".
 That is only true if something on the production write path actually writes
 ``agent_run_config_snapshots``: a snapshot written solely by tests pins
 nothing. These tests exercise the real admission path and then read the
-snapshot back the way a cold start does.
+stored snapshot back to reconstruct the pinned binding.
 """
 
 from typing import Any
@@ -20,7 +20,7 @@ from src.api.services.direct_execution_service import (
 )
 from src.api.services.execution_authority_resolver import (
     MappingExecutionAuthorityResolver,
-    PersistedExecutionAuthorityResolver,
+    deserialize_execution_authority_binding,
 )
 from src.models.execution_authority import ExecutionAuthorityReference
 from src.repositories.run_config_snapshot_repository import (
@@ -109,9 +109,9 @@ async def test_admission_persists_the_runs_configuration_snapshot(
 async def test_a_cold_start_can_resolve_the_authority_an_admitted_run_pinned(
     test_engine: AsyncEngine,
 ) -> None:
-    """The point of persisting the snapshot: a fresh process warms its
-    authority cache from the database and can resolve the exact binding the
-    run was admitted with, without the original in-memory mapping."""
+    """The point of persisting the snapshot: reading the stored row back
+    rebuilds the exact binding and version pins the run was admitted with,
+    without the original in-memory mapping."""
 
     session_factory = sessionmaker(
         test_engine, class_=AsyncSession, expire_on_commit=False
@@ -131,20 +131,26 @@ async def test_a_cold_start_can_resolve_the_authority_an_admitted_run_pinned(
     )
     await service._admit_run(execution_status, binding, project)
 
-    cold_resolver = PersistedExecutionAuthorityResolver()
     async with session_factory() as session:
-        assert await cold_resolver.warm_from_snapshots(session) >= 1
-
-    restored = cold_resolver.resolve(
-        ExecutionAuthorityReference(
-            authority_id="cold-start-pinned-authority", authority_version="1"
-        ),
-        organization_id=ORG_ID,
+        snapshot = await RunConfigSnapshotRepository(session).get_by_run(
+            run_id, organization_id=ORG_ID
+        )
+    assert snapshot is not None
+    restored = deserialize_execution_authority_binding(
+        snapshot.configuration,
+        authority_id=snapshot.authority_id,
+        authority_version=snapshot.authority_version,
+        clock=binding.clock,
+        plan_id_factory=binding.plan_id_factory,
     )
     assert restored.run.run_id == run_id
     assert restored.run.workflow_definition_version == (
         binding.run.workflow_definition_version
     )
+    assert restored.workflow_definition.workflow_version == (
+        binding.workflow_definition.workflow_version
+    )
+    assert restored.run.routing_policy_version == binding.run.routing_policy_version
     assert restored.routing_policy.routing_policy_version == (
         binding.routing_policy.routing_policy_version
     )

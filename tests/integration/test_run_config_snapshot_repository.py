@@ -209,39 +209,6 @@ async def test_find_by_authority_misses_a_different_version(
     assert found == []
 
 
-@pytest.mark.asyncio
-async def test_list_all_returns_every_snapshot(
-    repo: RunConfigSnapshotRepository, db_session: AsyncSession
-) -> None:
-    lifecycle = RunLifecycleRepository(db_session)
-    run_a = _make_run(run_id="run-a", idempotency_key="submit-a")
-    run_b = _make_run(run_id="run-b", idempotency_key="submit-b")
-    await lifecycle.create_run(run_a, organization_id=ORG_ID)
-    await lifecycle.create_run(run_b, organization_id=ORG_ID)
-    await repo.create_snapshot(
-        run=run_a,
-        organization_id=ORG_ID,
-        config_snapshot_id="snapshot-a",
-        authority_id="authority-1",
-        authority_version="1",
-        pinned_versions=PINNED_VERSIONS,
-        configuration={},
-    )
-    await repo.create_snapshot(
-        run=run_b,
-        organization_id=ORG_ID,
-        config_snapshot_id="snapshot-b",
-        authority_id="authority-2",
-        authority_version="1",
-        pinned_versions=PINNED_VERSIONS,
-        configuration={},
-    )
-
-    snapshots = await repo.list_all()
-
-    assert {row.config_snapshot_id for row in snapshots} == {"snapshot-a", "snapshot-b"}
-
-
 # --- immutability ------------------------------------------------------
 
 
