@@ -113,12 +113,22 @@ def test_k8s_api_emptydir_volumes_have_size_limits() -> None:
 
 
 def test_prod_compose_api_has_pids_limit() -> None:
-    # masr-router was removed when MASR moved in-process into api (#315).
-    api = _load_prod_compose()["services"]["api"]
-    pids_limit = api.get("pids_limit")
+    # Compose v2.29+ rejects top-level pids_limit alongside deploy.resources.limits,
+    # so keep the PID limit under deploy.resources.limits.pids with no obsolete version key.
+    compose = _load_prod_compose()
+    assert "version" not in compose, (
+        "docker-compose.production.yml must not declare the obsolete top-level 'version' key"
+    )
+    api = compose["services"]["api"]
+    assert "pids_limit" not in api, (
+        "use deploy.resources.limits.pids instead of top-level pids_limit when "
+        "deploy.resources.limits is set"
+    )
+    limits = ((api.get("deploy") or {}).get("resources") or {}).get("limits") or {}
+    pids = limits.get("pids")
 
-    assert type(pids_limit) is int and pids_limit == 256, (
-        f"expected pids_limit == 256 on api, got {pids_limit!r}"
+    assert type(pids) is int and pids == 256, (
+        f"expected deploy.resources.limits.pids == 256 on api, got {pids!r}"
     )
 
 

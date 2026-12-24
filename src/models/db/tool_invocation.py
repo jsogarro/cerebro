@@ -148,6 +148,7 @@ class AgentToolInvocation(BaseModel, OptionalPromptBindingMixin):
     lease_expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    replay_scope_tag: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     contract_schema_version: Mapped[str] = mapped_column(
         String(20),

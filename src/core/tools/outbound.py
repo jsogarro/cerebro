@@ -7,7 +7,8 @@ share one source of truth without cross-layer eager imports.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import AsyncIterator, Collection, Mapping
+from contextlib import asynccontextmanager
 from types import MappingProxyType
 from typing import Any, Final
 
@@ -52,6 +53,7 @@ OUTBOUND_TOOL_HOSTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
     {
         "mcp.academic_search": ACADEMIC_SEARCH_OUTBOUND_HOSTS,
         "mcp.format_citations": CITATION_OUTBOUND_HOSTS,
+        "citation.resolve_doi": CITATION_OUTBOUND_HOSTS,
         "source.fetch": SOURCE_FETCH_OUTBOUND_HOSTS,
     }
 )
@@ -139,6 +141,30 @@ async def checked_get(
     return await client.get(url, **kwargs)
 
 
+@asynccontextmanager
+async def checked_stream_get(
+    client: Any,
+    url: str,
+    *,
+    declared_hosts: Collection[str],
+    allowed_hosts: Collection[str] | None,
+    headers: Mapping[str, str] | None = None,
+) -> AsyncIterator[Any]:
+    """Validate ``url`` against host allowlists and open a non-redirecting streamed GET."""
+    require_allowed_outbound_host(
+        url,
+        declared_hosts=declared_hosts,
+        allowed_hosts=allowed_hosts,
+    )
+    kwargs: dict[str, Any] = {}
+    if headers is not None:
+        kwargs["headers"] = headers
+    if isinstance(client, httpx.AsyncClient):
+        kwargs["follow_redirects"] = False
+    async with client.stream("GET", url, **kwargs) as response:
+        yield response
+
+
 __all__ = [
     "ACADEMIC_SEARCH_DATABASE_HOSTS",
     "ACADEMIC_SEARCH_OUTBOUND_HOSTS",
@@ -155,5 +181,6 @@ __all__ = [
     "SOURCE_FETCH_OUTBOUND_HOSTS",
     "OutboundHostNotAllowedError",
     "checked_get",
+    "checked_stream_get",
     "require_allowed_outbound_host",
 ]

@@ -21,12 +21,22 @@ on:
         required: false
         default: false
         type: boolean
+      confirm_drained_cutover:
+        description: 'Confirm active attempts are drained/fenced, HPA removed, and research-api scaled to 0 before non-overlapping cutover (required for every production v* tag including same-generation releases, and for staging)'
+        required: false
+        default: false
+        type: boolean
+      confirm_staging_isolation_or_shared_fence:
+        description: 'Required for staging: confirm staging uses an isolated DB/Redis/secret path OR every namespace sharing the backend (including production) is drained and fenced'
+        required: false
+        default: false
+        type: boolean
 
-env:
-  GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
-  GKE_CLUSTER_NAME: ${{ secrets.GKE_CLUSTER_NAME }}
-  GKE_ZONE: ${{ secrets.GKE_ZONE }}
-  REGISTRY: gcr.io
+# Serialize staging deploy, production deploy, release publication, and emergency
+# rollback under one shared deployment fence so concurrent runs cannot race.
+concurrency:
+  group: cd-deployment-fence
+  cancel-in-progress: false
 
 jobs:
   determine-environment:
@@ -35,23 +45,28 @@ jobs:
     outputs:
       environment: ${{ steps.determine.outputs.environment }}
       namespace: ${{ steps.determine.outputs.namespace }}
-    
+
     steps:
       - name: Determine environment
         id: determine
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ENVIRONMENT: ${{ github.event.inputs.environment }}
+          GITHUB_REF_VAL: ${{ github.ref }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "environment=${{ github.event.inputs.environment }}" >> $GITHUB_OUTPUT
-            echo "namespace=${{ github.event.inputs.environment }}" >> $GITHUB_OUTPUT
-          elif [[ "${{ github.ref }}" == "refs/heads/develop" ]]; then
-            echo "environment=staging" >> $GITHUB_OUTPUT
-            echo "namespace=staging" >> $GITHUB_OUTPUT
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            echo "environment=production" >> $GITHUB_OUTPUT
-            echo "namespace=production" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            echo "environment=${INPUT_ENVIRONMENT}" >> "$GITHUB_OUTPUT"
+            echo "namespace=${INPUT_ENVIRONMENT}" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF_VAL" == "refs/heads/develop" ]]; then
+            echo "environment=staging" >> "$GITHUB_OUTPUT"
+            echo "namespace=staging" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF_VAL" == refs/tags/v* ]]; then
+            echo "environment=production" >> "$GITHUB_OUTPUT"
+            echo "namespace=production" >> "$GITHUB_OUTPUT"
           else
-            echo "environment=staging" >> $GITHUB_OUTPUT
-            echo "namespace=staging" >> $GITHUB_OUTPUT
+            echo "environment=staging" >> "$GITHUB_OUTPUT"
+            echo "namespace=staging" >> "$GITHUB_OUTPUT"
           fi
 
   pre-deployment-checks:
@@ -59,30 +74,30 @@ jobs:
     needs: determine-environment
     runs-on: ubuntu-latest
     if: github.event.inputs.skip_tests != 'true'
-    
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-      
+
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-      
+
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
           version: '0.13.7'
           enable-cache: true
-      
+
       - name: Install dependencies
         run: |
           UV_SYSTEM_PYTHON=1 scripts/install-locked.sh --extra dev
-      
+
       - name: Run smoke tests
         run: |
           pytest tests/test_api.py::TestHealthEndpoints -v
-      
+
       - name: Validate Kubernetes manifests
         run: |
           curl -s "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash
@@ -95,6 +110,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+      REGISTRY: gcr.io
     outputs:
       digest: ${{ steps.build.outputs.digest }}
 
@@ -104,17 +122,22 @@ jobs:
 
       - name: Get image tag
         id: image-tags
+        env:
+          GITHUB_REF_VAL: ${{ github.ref }}
+          GITHUB_REF_NAME_VAL: ${{ github.ref_name }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
         run: |
-          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            echo "tag=${{ github.ref_name }}" >> $GITHUB_OUTPUT
+          set -euo pipefail
+          if [[ "$GITHUB_REF_VAL" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME_VAL}" >> "$GITHUB_OUTPUT"
           else
-            echo "tag=${{ github.sha }}" >> $GITHUB_OUTPUT
+            echo "tag=${GITHUB_SHA_VAL}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Authenticate to Google Cloud
+      - name: Authenticate to Google Cloud (registry push only)
         uses: google-github-actions/auth@v3
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          credentials_json: ${{ secrets.GCP_IMAGE_PUSH_SA_KEY }}
 
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v3
@@ -143,30 +166,38 @@ jobs:
     if: needs.determine-environment.outputs.environment == 'staging'
     runs-on: ubuntu-latest
     environment: staging
-    
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+      GKE_CLUSTER_NAME: ${{ secrets.GKE_CLUSTER_NAME }}
+      GKE_ZONE: ${{ secrets.GKE_ZONE }}
+      REGISTRY: gcr.io
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-      
+
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
-      
+          credentials_json: ${{ secrets.GCP_FENCED_DEPLOY_SA_KEY }}
+
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v3
-      
+
       - name: Configure kubectl
         run: |
-          gcloud container clusters get-credentials ${{ env.GKE_CLUSTER_NAME }} \
-            --zone ${{ env.GKE_ZONE }} \
-            --project ${{ env.GCP_PROJECT_ID }}
-      
+          gcloud container clusters get-credentials "$GKE_CLUSTER_NAME" \
+            --zone "$GKE_ZONE" \
+            --project "$GCP_PROJECT_ID"
+
       - name: Install kustomize
         run: |
           curl -s "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash
           sudo mv kustomize /usr/local/bin/
-      
+
       - name: Set up Python for manifest validation
         uses: actions/setup-python@v7
         with:
@@ -179,88 +210,243 @@ jobs:
         env:
           IMAGE_DIGEST: ${{ needs.build-image.outputs.digest }}
         run: |
+          set -euo pipefail
           # `kustomize edit set image X=Y@` with an empty digest exits 0 and
           # drops the digest, which would deploy :latest.
           [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || {
             echo "invalid image digest: '$IMAGE_DIGEST'" >&2; exit 1; }
           cd k8s
           kustomize edit set image \
-            gcr.io/PROJECT_ID/research-platform-api=${{ env.REGISTRY }}/${{ env.GCP_PROJECT_ID }}/research-platform-api@"$IMAGE_DIGEST"
+            "gcr.io/PROJECT_ID/research-platform-api=${REGISTRY}/${GCP_PROJECT_ID}/research-platform-api@${IMAGE_DIGEST}"
           kustomize edit set namespace staging
           cd ..
           python scripts/verify_deployment_assets.py k8s
-      
-      - name: Deploy to staging
+          kustomize build k8s/ > /tmp/rendered-k8s-staging.yaml
+          IMAGE_DIGEST="$IMAGE_DIGEST" python3 - <<'PY'
+          import os
+          import yaml
+
+          digest = os.environ["IMAGE_DIGEST"]
+          with open("/tmp/rendered-k8s-staging.yaml", encoding="utf-8") as fh:
+              docs = [d for d in yaml.safe_load_all(fh) if d]
+
+          deps = [d for d in docs if d.get("kind") == "Deployment" and (d.get("metadata") or {}).get("name") == "research-api"]
+          if len(deps) != 1 or (deps[0].get("spec") or {}).get("strategy", {}).get("type") != "Recreate":
+              raise SystemExit("Deployment/research-api must specify strategy.type=Recreate for non-overlapping cutover")
+
+          api_containers = ((deps[0].get("spec") or {}).get("template") or {}).get("spec", {}).get("containers") or []
+          api_c = next((c for c in api_containers if c.get("name") == "api"), None)
+          if api_c is None:
+              raise SystemExit("Deployment/research-api missing api container")
+          api_env = {item.get("name"): str(item.get("value", "")) for item in (api_c.get("env") or [])}
+          if api_env.get("SKIP_MIGRATIONS") != "1":
+              raise SystemExit("Rendered Deployment/research-api must set SKIP_MIGRATIONS=1 (API runs as cerebro_app)")
+          if "MIGRATION_DATABASE_URL" in api_env or "ROLES_ADMIN_DATABASE_URL" in api_env:
+              raise SystemExit("Rendered Deployment/research-api must not hold migrator/admin database URLs")
+          api_secret_refs = {
+              src["secretRef"]["name"]
+              for src in (api_c.get("envFrom") or [])
+              if isinstance(src, dict) and "secretRef" in src
+          }
+          if "research-platform-migration-secrets" in api_secret_refs:
+              raise SystemExit("Rendered Deployment/research-api must not mount research-platform-migration-secrets")
+
+          jobs = [d for d in docs if d.get("kind") == "Job" and (d.get("metadata") or {}).get("name") == "research-db-migrate"]
+          if len(jobs) != 1:
+              raise SystemExit("Rendered manifest must include exactly one Job/research-db-migrate")
+          job_spec = jobs[0].get("spec") or {}
+          if job_spec.get("parallelism") != 1 or job_spec.get("completions") != 1 or job_spec.get("backoffLimit") != 0:
+              raise SystemExit("Job/research-db-migrate must set parallelism=1, completions=1, backoffLimit=0")
+          job_tpl = job_spec.get("template") or {}
+          job_labels = (job_tpl.get("metadata") or {}).get("labels") or {}
+          if job_labels.get("app") != "research-db-migrate":
+              raise SystemExit("Job/research-db-migrate pod template must set label app=research-db-migrate")
+          job_containers = (job_tpl.get("spec") or {}).get("containers") or []
+          if len(job_containers) != 1:
+              raise SystemExit("Job/research-db-migrate must define exactly one container")
+          mig_c = job_containers[0]
+          if not str(mig_c.get("image") or "").endswith(f"@{digest}"):
+              raise SystemExit("Job/research-db-migrate must be pinned to the exact built IMAGE_DIGEST")
+          if mig_c.get("command") != ["alembic"] or mig_c.get("args") != ["upgrade", "head"]:
+              raise SystemExit("Job/research-db-migrate must run alembic upgrade head")
+          mig_secret_refs = {
+              src["secretRef"]["name"]
+              for src in (mig_c.get("envFrom") or [])
+              if isinstance(src, dict) and "secretRef" in src
+          }
+          if "research-platform-migration-secrets" not in mig_secret_refs or "research-platform-secrets" in mig_secret_refs:
+              raise SystemExit("Job/research-db-migrate must mount only research-platform-migration-secrets")
+          PY
+
+      - name: Fail-closed staging cutover and backend isolation gate
+        env:
+          TARGET_NAMESPACE: staging
+          RENDERED_MANIFEST: /tmp/rendered-k8s-staging.yaml
+          CONFIRM_DRAINED_CUTOVER: ${{ github.event.inputs.confirm_drained_cutover }}
+          CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE: ${{ github.event.inputs.confirm_staging_isolation_or_shared_fence }}
+          REQUIRE_STAGING_ISOLATION_CONFIRMATION: 'true'
+          REQUIRE_SECRET_DIGEST_PROOF: '0'
+          LEGACY_GCP_SA_KEY_PRESENT: ${{ secrets.GCP_SA_KEY != '' }}
+          FENCED_DEPLOY_KEY_PRESENT: ${{ secrets.GCP_FENCED_DEPLOY_SA_KEY != '' }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
         run: |
-          kustomize build k8s/ | kubectl apply -f -
-          kubectl rollout status deployment/research-api -n staging --timeout=5m
-      
+          set -euo pipefail
+          python3 scripts/cd_cutover_gate.py
+
+      - name: Deploy to staging
+        env:
+          TARGET_NAMESPACE: staging
+          RENDERED_MANIFEST: /tmp/rendered-k8s-staging.yaml
+          CONFIRM_DRAINED_CUTOVER: ${{ github.event.inputs.confirm_drained_cutover }}
+          CONFIRM_STAGING_ISOLATION_OR_SHARED_FENCE: ${{ github.event.inputs.confirm_staging_isolation_or_shared_fence }}
+          REQUIRE_STAGING_ISOLATION_CONFIRMATION: 'true'
+          LEGACY_GCP_SA_KEY_PRESENT: ${{ secrets.GCP_SA_KEY != '' }}
+          FENCED_DEPLOY_KEY_PRESENT: ${{ secrets.GCP_FENCED_DEPLOY_SA_KEY != '' }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          EXTERNAL_SECRET_SYNC_TIMEOUT_SECONDS: '120'
+          EXTERNAL_SECRET_POLL_INTERVAL_SECONDS: '2'
+        run: |
+          set -euo pipefail
+          python3 scripts/cd_deploy.py --rollout-timeout 5m
+
       - name: Run smoke tests
         run: |
-          STAGING_URL=$(kubectl get ingress research-platform-ingress -n staging -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
-          
-          # Wait for service to be ready
-          for i in {1..30}; do
-            if curl -f "http://$STAGING_URL/health"; then
+          set -euo pipefail
+          INGRESS_JSON="$(kubectl get ingress research-platform-ingress -n staging -o json)"
+          INGRESS_PAIR="$(INGRESS_JSON="$INGRESS_JSON" python3 - <<'PY'
+          import json
+          import os
+          import re
+
+          doc = json.loads(os.environ["INGRESS_JSON"])
+          rules = (doc.get("spec") or {}).get("rules") or []
+          host = (rules[0].get("host") if rules and isinstance(rules[0], dict) else "") or ""
+          ing = ((doc.get("status") or {}).get("loadBalancer") or {}).get("ingress") or []
+          ip = (ing[0].get("ip") if ing and isinstance(ing[0], dict) else "") or ""
+          if not host or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+              raise SystemExit(f"ERROR: ingress/research-platform-ingress in staging missing valid spec.rules[0].host: {host!r}")
+          if not ip or not re.fullmatch(r"[0-9A-Fa-f:.]+", ip):
+              raise SystemExit(f"ERROR: ingress/research-platform-ingress in staging missing valid LoadBalancer IP: {ip!r}")
+          print(host, ip)
+          PY
+          )"
+          read -r INGRESS_HOST INGRESS_IP <<< "$INGRESS_PAIR"
+          HEALTHCHECK_PORT="${HEALTHCHECK_PORT:-443}"
+          HEALTHCHECK_MAX_ATTEMPTS="${HEALTHCHECK_MAX_ATTEMPTS:-30}"
+          HEALTHCHECK_SLEEP_SECONDS="${HEALTHCHECK_SLEEP_SECONDS:-10}"
+          BASE_URL="https://${INGRESS_HOST}"
+          if [[ "$HEALTHCHECK_PORT" != "443" ]]; then
+            BASE_URL="https://${INGRESS_HOST}:${HEALTHCHECK_PORT}"
+          fi
+
+          check_exact_200() {
+            local path="$1"
+            local -a curl_args=(
+              --silent --show-error --max-time 10
+              --resolve "${INGRESS_HOST}:${HEALTHCHECK_PORT}:${INGRESS_IP}"
+              --output /dev/null --write-out '%{http_code}'
+            )
+            if [[ -n "${CURL_CA_BUNDLE:-}" ]]; then
+              curl_args+=(--cacert "$CURL_CA_BUNDLE")
+            fi
+            local code
+            code="$(curl "${curl_args[@]}" "${BASE_URL}${path}")" || return 1
+            if [[ "$code" != "200" ]]; then
+              echo "ERROR: ${BASE_URL}${path} returned HTTP ${code} (expected exact 200, no redirects)" >&2
+              return 1
+            fi
+          }
+
+          ready=0
+          for ((attempt = 1; attempt <= HEALTHCHECK_MAX_ATTEMPTS; attempt++)); do
+            if check_exact_200 "/health"; then
+              ready=1
               echo "Service is ready"
               break
             fi
-            echo "Waiting for service..."
-            sleep 10
+            if (( attempt < HEALTHCHECK_MAX_ATTEMPTS )); then
+              echo "Waiting for service..."
+              sleep "$HEALTHCHECK_SLEEP_SECONDS"
+            fi
           done
-          
-          # Run smoke tests against staging
-          curl -f "http://$STAGING_URL/health" || exit 1
-          curl -f "http://$STAGING_URL/ready" || exit 1
-      
+          if [[ "$ready" != "1" ]]; then
+            echo "ERROR: staging /health never returned exact HTTP 200" >&2
+            exit 1
+          fi
+
+          check_exact_200 "/health"
+          check_exact_200 "/ready"
+
       - name: Notify deployment success
         if: success()
         uses: actions/github-script@v9
         with:
           script: |
-            await github.rest.repos.createDeploymentStatus({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              deployment_id: context.payload.deployment.id,
-              state: 'success',
-              environment_url: `http://staging.research-platform.io`,
-              description: 'Deployment to staging successful'
-            });
+            const deploymentId = context.payload?.deployment?.id;
+            if (deploymentId) {
+              await github.rest.repos.createDeploymentStatus({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                deployment_id: deploymentId,
+                state: 'success',
+                environment_url: 'https://staging.research-platform.io',
+                description: 'Deployment to staging successful',
+              });
+            } else {
+              core.notice(`Deployment to staging (${context.ref} @ ${context.sha}) successful.`);
+            }
 
   deploy-production:
     name: Deploy to Production
     needs: [determine-environment, pre-deployment-checks, build-image]
+    # Applies to every production v* tag, including same-generation releases:
+    # automatic tag pushes build the image and then fail closed at the cutover
+    # gate without mutating the cluster; operators trigger workflow_dispatch
+    # with confirm_drained_cutover=true after draining/fencing active attempts.
     if: needs.determine-environment.outputs.environment == 'production' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: production
-    
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+      GKE_CLUSTER_NAME: ${{ secrets.GKE_CLUSTER_NAME }}
+      GKE_ZONE: ${{ secrets.GKE_ZONE }}
+      REGISTRY: gcr.io
+    outputs:
+      deployment_applied: ${{ steps.deploy.outputs.deployment_applied }}
+      health_verified: ${{ steps.verify.outputs.health_verified }}
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
-      
+
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
-      
+          credentials_json: ${{ secrets.GCP_FENCED_DEPLOY_SA_KEY }}
+
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v3
-      
+
       - name: Configure kubectl
         run: |
-          gcloud container clusters get-credentials ${{ env.GKE_CLUSTER_NAME }} \
-            --zone ${{ env.GKE_ZONE }} \
-            --project ${{ env.GCP_PROJECT_ID }}
-      
+          gcloud container clusters get-credentials "$GKE_CLUSTER_NAME" \
+            --zone "$GKE_ZONE" \
+            --project "$GCP_PROJECT_ID"
+
       - name: Install kustomize
         run: |
           curl -s "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash
           sudo mv kustomize /usr/local/bin/
-      
-      - name: Create production namespace if not exists
-        run: |
-          kubectl create namespace production --dry-run=client -o yaml | kubectl apply -f -
-      
+
       - name: Set up Python for manifest validation
         uses: actions/setup-python@v7
         with:
@@ -269,90 +455,352 @@ jobs:
       - name: Install manifest validator dependency
         run: pip install pyyaml==6.0.4
 
-      - name: Deploy new version
+      - name: Update Kubernetes manifests
         env:
           IMAGE_DIGEST: ${{ needs.build-image.outputs.digest }}
         run: |
+          set -euo pipefail
           [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || {
             echo "invalid image digest: '$IMAGE_DIGEST'" >&2; exit 1; }
           cd k8s
-
           kustomize edit set image \
-            gcr.io/PROJECT_ID/research-platform-api=${{ env.REGISTRY }}/${{ env.GCP_PROJECT_ID }}/research-platform-api@"$IMAGE_DIGEST"
+            "gcr.io/PROJECT_ID/research-platform-api=${REGISTRY}/${GCP_PROJECT_ID}/research-platform-api@${IMAGE_DIGEST}"
           kustomize edit set namespace production
-
           # The edited overlay must carry a real digest, not the placeholder.
           python ../scripts/verify_deployment_assets.py .
+          kustomize build . > /tmp/rendered-k8s-production.yaml
+          # Enforce Recreate + SKIP_MIGRATIONS=1 on Deployment/research-api and single fenced Job/research-db-migrate.
+          IMAGE_DIGEST="$IMAGE_DIGEST" python3 - <<'PY'
+          import os
+          import yaml
 
-          kustomize build . | kubectl apply -f -
+          digest = os.environ["IMAGE_DIGEST"]
+          with open("/tmp/rendered-k8s-production.yaml", encoding="utf-8") as fh:
+              docs = [d for d in yaml.safe_load_all(fh) if d]
 
-          # The Deployment rolls pods gradually and keeps the previous
-          # ReplicaSet, which the rollback job restores with `rollout undo`.
-          kubectl rollout status deployment/research-api -n production --timeout=10m
+          deps = [d for d in docs if d.get("kind") == "Deployment" and (d.get("metadata") or {}).get("name") == "research-api"]
+          if len(deps) != 1 or (deps[0].get("spec") or {}).get("strategy", {}).get("type") != "Recreate":
+              raise SystemExit("Deployment/research-api must specify strategy.type=Recreate for non-overlapping cutover")
+
+          api_containers = ((deps[0].get("spec") or {}).get("template") or {}).get("spec", {}).get("containers") or []
+          api_c = next((c for c in api_containers if c.get("name") == "api"), None)
+          if api_c is None:
+              raise SystemExit("Deployment/research-api missing api container")
+          api_env = {item.get("name"): str(item.get("value", "")) for item in (api_c.get("env") or [])}
+          if api_env.get("SKIP_MIGRATIONS") != "1":
+              raise SystemExit("Rendered Deployment/research-api must set SKIP_MIGRATIONS=1 (API runs as cerebro_app)")
+          if "MIGRATION_DATABASE_URL" in api_env or "ROLES_ADMIN_DATABASE_URL" in api_env:
+              raise SystemExit("Rendered Deployment/research-api must not hold migrator/admin database URLs")
+          api_secret_refs = {
+              src["secretRef"]["name"]
+              for src in (api_c.get("envFrom") or [])
+              if isinstance(src, dict) and "secretRef" in src
+          }
+          if "research-platform-migration-secrets" in api_secret_refs:
+              raise SystemExit("Rendered Deployment/research-api must not mount research-platform-migration-secrets")
+
+          jobs = [d for d in docs if d.get("kind") == "Job" and (d.get("metadata") or {}).get("name") == "research-db-migrate"]
+          if len(jobs) != 1:
+              raise SystemExit("Rendered manifest must include exactly one Job/research-db-migrate")
+          job_spec = jobs[0].get("spec") or {}
+          if job_spec.get("parallelism") != 1 or job_spec.get("completions") != 1 or job_spec.get("backoffLimit") != 0:
+              raise SystemExit("Job/research-db-migrate must set parallelism=1, completions=1, backoffLimit=0")
+          job_tpl = job_spec.get("template") or {}
+          job_labels = (job_tpl.get("metadata") or {}).get("labels") or {}
+          if job_labels.get("app") != "research-db-migrate":
+              raise SystemExit("Job/research-db-migrate pod template must set label app=research-db-migrate")
+          job_containers = (job_tpl.get("spec") or {}).get("containers") or []
+          if len(job_containers) != 1:
+              raise SystemExit("Job/research-db-migrate must define exactly one container")
+          mig_c = job_containers[0]
+          if not str(mig_c.get("image") or "").endswith(f"@{digest}"):
+              raise SystemExit("Job/research-db-migrate must be pinned to the exact built IMAGE_DIGEST")
+          if mig_c.get("command") != ["alembic"] or mig_c.get("args") != ["upgrade", "head"]:
+              raise SystemExit("Job/research-db-migrate must run alembic upgrade head")
+          mig_secret_refs = {
+              src["secretRef"]["name"]
+              for src in (mig_c.get("envFrom") or [])
+              if isinstance(src, dict) and "secretRef" in src
+          }
+          if "research-platform-migration-secrets" not in mig_secret_refs or "research-platform-secrets" in mig_secret_refs:
+              raise SystemExit("Job/research-db-migrate must mount only research-platform-migration-secrets")
+          PY
+
+      - name: Fail-closed cutover gate (non-overlap and drained/fenced attempts)
+        env:
+          TARGET_NAMESPACE: production
+          RENDERED_MANIFEST: /tmp/rendered-k8s-production.yaml
+          CONFIRM_DRAINED_CUTOVER: ${{ github.event.inputs.confirm_drained_cutover }}
+          REQUIRE_STAGING_ISOLATION_CONFIRMATION: 'false'
+          REQUIRE_SECRET_DIGEST_PROOF: '0'
+          LEGACY_GCP_SA_KEY_PRESENT: ${{ secrets.GCP_SA_KEY != '' }}
+          FENCED_DEPLOY_KEY_PRESENT: ${{ secrets.GCP_FENCED_DEPLOY_SA_KEY != '' }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # Every production v* tag (including same-generation releases) must pass this
+          # fail-closed gate until automated generation/attempt-fence detection exists.
+          python3 scripts/cd_cutover_gate.py
+
+      - name: Deploy new version
+        id: deploy
+        env:
+          TARGET_NAMESPACE: production
+          RENDERED_MANIFEST: /tmp/rendered-k8s-production.yaml
+          CONFIRM_DRAINED_CUTOVER: ${{ github.event.inputs.confirm_drained_cutover }}
+          REQUIRE_STAGING_ISOLATION_CONFIRMATION: 'false'
+          LEGACY_GCP_SA_KEY_PRESENT: ${{ secrets.GCP_SA_KEY != '' }}
+          FENCED_DEPLOY_KEY_PRESENT: ${{ secrets.GCP_FENCED_DEPLOY_SA_KEY != '' }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          EXTERNAL_SECRET_SYNC_TIMEOUT_SECONDS: '120'
+          EXTERNAL_SECRET_POLL_INTERVAL_SECONDS: '2'
+        run: |
+          set -euo pipefail
+          python3 scripts/cd_deploy.py --rollout-timeout 10m --emit-deployment-applied
 
       - name: Verify production deployment
+        id: verify
         run: |
-          PROD_URL=$(kubectl get ingress research-platform-ingress -n production -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+          set -euo pipefail
+          INGRESS_JSON="$(kubectl get ingress research-platform-ingress -n production -o json)"
+          INGRESS_PAIR="$(INGRESS_JSON="$INGRESS_JSON" python3 - <<'PY'
+          import json
+          import os
+          import re
 
-          curl -f "http://$PROD_URL/health" || exit 1
-          curl -f "http://$PROD_URL/ready" || exit 1
+          doc = json.loads(os.environ["INGRESS_JSON"])
+          rules = (doc.get("spec") or {}).get("rules") or []
+          host = (rules[0].get("host") if rules and isinstance(rules[0], dict) else "") or ""
+          ing = ((doc.get("status") or {}).get("loadBalancer") or {}).get("ingress") or []
+          ip = (ing[0].get("ip") if ing and isinstance(ing[0], dict) else "") or ""
+          if not host or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+              raise SystemExit(f"ERROR: ingress/research-platform-ingress in production missing valid spec.rules[0].host: {host!r}")
+          if not ip or not re.fullmatch(r"[0-9A-Fa-f:.]+", ip):
+              raise SystemExit(f"ERROR: ingress/research-platform-ingress in production missing valid LoadBalancer IP: {ip!r}")
+          print(host, ip)
+          PY
+          )"
+          read -r INGRESS_HOST INGRESS_IP <<< "$INGRESS_PAIR"
+          HEALTHCHECK_PORT="${HEALTHCHECK_PORT:-443}"
+          HEALTHCHECK_MAX_ATTEMPTS="${HEALTHCHECK_MAX_ATTEMPTS:-6}"
+          HEALTHCHECK_SLEEP_SECONDS="${HEALTHCHECK_SLEEP_SECONDS:-5}"
+          BASE_URL="https://${INGRESS_HOST}"
+          if [[ "$HEALTHCHECK_PORT" != "443" ]]; then
+            BASE_URL="https://${INGRESS_HOST}:${HEALTHCHECK_PORT}"
+          fi
 
-      - name: Create GitHub Release
-        if: success()
+          check_exact_200() {
+            local path="$1"
+            local -a curl_args=(
+              --silent --show-error --max-time 10
+              --resolve "${INGRESS_HOST}:${HEALTHCHECK_PORT}:${INGRESS_IP}"
+              --output /dev/null --write-out '%{http_code}'
+            )
+            if [[ -n "${CURL_CA_BUNDLE:-}" ]]; then
+              curl_args+=(--cacert "$CURL_CA_BUNDLE")
+            fi
+            local code
+            code="$(curl "${curl_args[@]}" "${BASE_URL}${path}")" || return 1
+            if [[ "$code" != "200" ]]; then
+              echo "ERROR: ${BASE_URL}${path} returned HTTP ${code} (expected exact 200, no redirects)" >&2
+              return 1
+            fi
+          }
+
+          ready=0
+          for ((attempt = 1; attempt <= HEALTHCHECK_MAX_ATTEMPTS; attempt++)); do
+            if check_exact_200 "/health"; then
+              ready=1
+              break
+            fi
+            if (( attempt < HEALTHCHECK_MAX_ATTEMPTS )); then
+              sleep "$HEALTHCHECK_SLEEP_SECONDS"
+            fi
+          done
+          if [[ "$ready" != "1" ]]; then
+            echo "ERROR: production /health never returned exact HTTP 200" >&2
+            exit 1
+          fi
+
+          check_exact_200 "/health"
+          check_exact_200 "/ready"
+          echo "health_verified=true" >> "$GITHUB_OUTPUT"
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: deploy-production
+    if: success() && needs.deploy-production.outputs.health_verified == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Create or confirm GitHub Release
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         uses: actions/github-script@v9
         with:
           script: |
-            const release = await github.rest.repos.createRelease({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              tag_name: '${{ github.ref_name }}',
-              name: 'Release ${{ github.ref_name }}',
-              body: 'Production deployment of Research Platform ${{ github.ref_name }}',
-              draft: false,
-              prerelease: false
-            });
-            
-            console.log(`Created release: ${release.data.html_url}`);
+            const tag = process.env.RELEASE_TAG;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            try {
+              const existing = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+              console.log(`Release already exists: ${existing.data.html_url}`);
+              return;
+            } catch (err) {
+              if (err.status !== 404) {
+                throw err;
+              }
+            }
+            try {
+              const release = await github.rest.repos.createRelease({
+                owner,
+                repo,
+                tag_name: tag,
+                name: `Release ${tag}`,
+                body: `Production deployment of Research Platform ${tag}`,
+                draft: false,
+                prerelease: false,
+              });
+              console.log(`Created release: ${release.data.html_url}`);
+            } catch (err) {
+              const alreadyExists =
+                err.status === 422 &&
+                Array.isArray(err.response?.data?.errors) &&
+                err.response.data.errors.some((e) => e.code === 'already_exists');
+              if (alreadyExists) {
+                const existing = await github.rest.repos.getReleaseByTag({ owner, repo, tag });
+                console.log(`Release created concurrently: ${existing.data.html_url}`);
+                return;
+              }
+              throw err;
+            }
 
   rollback:
     name: Rollback Production
     runs-on: ubuntu-latest
     environment: production
-    if: failure() && needs.deploy-production.result == 'failure'
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+      GKE_CLUSTER_NAME: ${{ secrets.GKE_CLUSTER_NAME }}
+      GKE_ZONE: ${{ secrets.GKE_ZONE }}
+      REGISTRY: gcr.io
+    if: failure() && needs.deploy-production.result == 'failure' && needs.deploy-production.outputs.deployment_applied == 'true' && needs.deploy-production.outputs.health_verified != 'true'
     needs: deploy-production
-    
+
     steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
-      
+          credentials_json: ${{ secrets.GCP_FENCED_DEPLOY_SA_KEY }}
+
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v3
-      
+
       - name: Configure kubectl
         run: |
-          gcloud container clusters get-credentials ${{ env.GKE_CLUSTER_NAME }} \
-            --zone ${{ env.GKE_ZONE }} \
-            --project ${{ env.GCP_PROJECT_ID }}
-      
-      - name: Perform rollback
-        run: |
-          kubectl rollout undo deployment/research-api -n production
-          kubectl rollout status deployment/research-api -n production --timeout=10m
+          gcloud container clusters get-credentials "$GKE_CLUSTER_NAME" \
+            --zone "$GKE_ZONE" \
+            --project "$GCP_PROJECT_ID"
 
-      - name: Notify rollback
+      - name: Halt production API (fail-closed rollback gate)
+        run: |
+          set -euo pipefail
+          # Automatic rollback is intentionally blocked: reverting across boundary
+          # generations without draining/fencing active attempts can double-dispatch
+          # redacted tool calls, and rolling back to a legacy image after Alembic
+          # revision b2c3d4e5f6a7 fails entrypoint startup on unknown revision.
+          # Halt at 0 replicas fail-closed and require manual drained rollback.
+          kubectl delete hpa/research-api-hpa -n production --ignore-not-found
+          python3 - <<'PY'
+          import json
+          import subprocess
+
+          def kubectl_json(*args: str) -> dict:
+              proc = subprocess.run(
+                  ["kubectl", *args, "-o", "json"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if proc.returncode != 0:
+                  raise SystemExit(f"ERROR: kubectl {' '.join(args)} failed (exit {proc.returncode}): {proc.stderr.strip()}")
+              parsed = json.loads(proc.stdout)
+              if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
+                  raise SystemExit(f"ERROR: kubectl {' '.join(args)} returned unexpected JSON shape")
+              return parsed
+
+          for hpa in kubectl_json("get", "hpa", "-n", "production")["items"]:
+              meta = hpa.get("metadata") or {}
+              ref = (hpa.get("spec") or {}).get("scaleTargetRef") or {}
+              if meta.get("name") == "research-api-hpa" or (
+                  ref.get("kind") == "Deployment" and ref.get("name") == "research-api"
+              ):
+                  del_proc = subprocess.run(
+                      ["kubectl", "delete", f"hpa/{meta['name']}", "-n", "production", "--ignore-not-found"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  if del_proc.returncode != 0:
+                      raise SystemExit(f"ERROR: failed deleting HPA/{meta['name']}: {del_proc.stderr.strip()}")
+
+          deps = kubectl_json("get", "deployments", "-n", "production")["items"]
+          if any((d.get("metadata") or {}).get("name") == "research-api" for d in deps):
+              scale_proc = subprocess.run(
+                  ["kubectl", "scale", "deployment/research-api", "-n", "production", "--replicas=0"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if scale_proc.returncode != 0:
+                  raise SystemExit(f"ERROR: failed scaling deployment/research-api to 0: {scale_proc.stderr.strip()}")
+
+          pods = kubectl_json("get", "pods", "-n", "production", "-l", "app=research-api")["items"]
+          if pods:
+              wait_proc = subprocess.run(
+                  ["kubectl", "wait", "--for=delete", "pod", "-l", "app=research-api", "-n", "production", "--timeout=5m"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if wait_proc.returncode != 0:
+                  raise SystemExit(f"ERROR: waiting for pod termination failed: {wait_proc.stderr.strip()}")
+
+          remaining = kubectl_json("get", "pods", "-n", "production", "-l", "app=research-api")["items"]
+          if remaining:
+              names = [(p.get("metadata") or {}).get("name") for p in remaining]
+              raise SystemExit(f"ERROR: research-api pods still running after halt: {names}")
+          PY
+
+      - name: Notify manual rollback required
         uses: actions/github-script@v9
         with:
           script: |
             await github.rest.issues.create({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              title: 'Production deployment failed - Rollback executed',
-              body: `The production deployment for ${context.ref} failed and was automatically rolled back.
-              
-              Please investigate the failure before attempting another deployment.
-              
+              title: 'Production deployment failed - API halted for manual drained rollback',
+              body: `The production deployment for ${context.ref} failed during apply or health verification. To avoid overlapping boundary generations or double-dispatching redacted tool calls, automatic rollback is disabled and deployment/research-api has been halted at 0 replicas (HPA removed).
+
+              Before rolling back to a previous release:
+              1. Verify zero live research-api pods and zero active research-db-migrate jobs/pods, and fence every namespace sharing PostgreSQL/Redis.
+              2. Connect to PostgreSQL as cerebro_migrator (MIGRATION_DATABASE_URL, BYPASSRLS — NEVER cerebro_app, which silently hides cross-tenant rows under forced RLS) and drain/fence any non-terminal attempts and pending tool invocations per docs/deployment-monitoring-guide.md.
+              3. Account for N13 Alembic revision b2c3d4e5f6a7 (unknown to origin/main images) and runtime-role separation (API runs as cerebro_app with SKIP_MIGRATIONS=1 while Job/research-db-migrate runs migrations as cerebro_migrator): either use SKIP_MIGRATIONS=1 ONLY after explicitly verifying alembic_version as cerebro_migrator is strictly additive above a1f4c8e2d9b7, or run a fenced controlled \`alembic downgrade a1f4c8e2d9b7\` as cerebro_migrator from an N13 image before starting legacy pods.
+
               Workflow run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
               labels: ['deployment', 'production', 'incident']
             });
