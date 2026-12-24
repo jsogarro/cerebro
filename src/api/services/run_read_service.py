@@ -11,16 +11,11 @@ import base64
 import binascii
 import hashlib
 import json
-import os
-import re
 import uuid
 from datetime import UTC, datetime
-from typing import Any, Final, Generic, TypeVar
-from urllib.parse import unquote, unquote_plus, urlsplit
+from typing import Any, Generic, TypeVar
 
 from pydantic import BaseModel, Field
-from sqlalchemy.engine.url import make_url
-from sqlalchemy.exc import ArgumentError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.claims.run_provenance import (
@@ -28,10 +23,9 @@ from src.core.claims.run_provenance import (
     build_run_provenance,
     load_run_provenance_records,
 )
-from src.core.config import settings
 from src.core.contracts import ArtifactStatus, RunEventCursor
-from src.core.contracts.redaction import MIN_REDACTABLE_SECRET_LENGTH
 from src.core.evaluation.registry import cached_default_registry, evaluation_states
+from src.core.secret_settings import configured_secret_values
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.claim_support_repository import ClaimSupportRepository
 from src.repositories.evaluation_result_repository import EvaluationResultRepository
@@ -46,145 +40,6 @@ DEFAULT_PAGE = 50
 MAX_STATE_ROWS = 5000
 MAX_INLINE_ARTIFACT_CONTENT_BYTES = 512 * 1024
 RESEARCH_REPORT_ARTIFACT_KIND = "research_report"
-
-_PROVENANCE_SECRET_NAMES: Final[tuple[str, ...]] = (
-    "SECRET_KEY",
-    "JWT_SECRET_KEY",
-    "DOCUMENT_ENCRYPTION_KEY",
-    "MEMORY_ENCRYPTION_KEY",
-    "DB_PASSWORD",
-    "REDIS_PASSWORD",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "GOOGLE_API_KEY",
-    "GEMINI_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "OPENROUTER_API_KEY",
-    "TAVILY_API_KEY",
-    "PERPLEXITY_API_KEY",
-    "OPENALEX_API_KEY",
-    "LANGFUSE_SECRET_KEY",
-)
-_PROVENANCE_SECRET_URL_NAMES: Final[tuple[str, ...]] = (
-    "DATABASE_URL",
-    "MAINTENANCE_DATABASE_URL",
-    "EVAL_RUN_DATABASE_URL",
-    "REDIS_URL",
-)
-_URL_PASSWORD_QUERY_KEYS: Final[frozenset[str]] = frozenset(
-    {"password", "passwd", "pwd", "sslpassword", "ssl_password"}
-)
-_REDIS_URL_SCHEMES: Final[frozenset[str]] = frozenset({"redis", "rediss", "unix"})
-_SA_AUTH_PASSWORD_RE: Final[re.Pattern[str]] = re.compile(r"^[\w+]+://[^:/]*:([^@]*)@")
-
-
-def _add_secret_candidate(values: set[str], raw: str) -> None:
-    cleaned = raw.strip()
-    if len(cleaned) >= MIN_REDACTABLE_SECRET_LENGTH:
-        values.add(cleaned)
-
-
-def _add_query_password_variants(values: set[str], raw_value: str) -> None:
-    _add_secret_candidate(values, raw_value)
-    _add_secret_candidate(values, unquote(raw_value))
-    _add_secret_candidate(values, unquote_plus(raw_value))
-
-
-def _add_query_password_candidates(values: set[str], raw_query: str) -> None:
-    for item in raw_query.split("&"):
-        matched_full = False
-        if "=" in item:
-            raw_key, raw_value = item.split("=", 1)
-            if (
-                raw_value
-                and unquote_plus(raw_key).strip().lower() in _URL_PASSWORD_QUERY_KEYS
-            ):
-                _add_query_password_variants(values, raw_value)
-                matched_full = True
-        if ";" in item:
-            sub_items = item.split(";")[1:] if matched_full else item.split(";")
-            for sub in sub_items:
-                if "=" not in sub:
-                    continue
-                sub_key, sub_value = sub.split("=", 1)
-                if (
-                    sub_value
-                    and unquote_plus(sub_key).strip().lower()
-                    in _URL_PASSWORD_QUERY_KEYS
-                ):
-                    _add_query_password_variants(values, sub_value)
-
-
-def _add_sqlalchemy_url_password_candidates(
-    values: set[str], cleaned_url: str
-) -> tuple[bool, str]:
-    try:
-        sa_url = make_url(cleaned_url)
-    except (ArgumentError, ValueError):
-        return False, cleaned_url.split("://", 1)[1]
-
-    if sa_url.password:
-        _add_secret_candidate(values, sa_url.password)
-        _add_secret_candidate(values, unquote(sa_url.password))
-    for key, value in sa_url.query.items():
-        if key.strip().lower() not in _URL_PASSWORD_QUERY_KEYS:
-            continue
-        raw_items = (value,) if isinstance(value, str) else value
-        for item in raw_items:
-            if isinstance(item, str):
-                _add_secret_candidate(values, item)
-
-    auth_match = _SA_AUTH_PASSWORD_RE.match(cleaned_url)
-    if auth_match is not None and sa_url.password is not None:
-        raw_pw = auth_match.group(1)
-        _add_secret_candidate(values, raw_pw)
-        _add_secret_candidate(values, unquote(raw_pw))
-        return True, cleaned_url[auth_match.end() :]
-    return True, cleaned_url.split("://", 1)[1]
-
-
-def _add_urlsplit_password_candidates(values: set[str], cleaned_url: str) -> None:
-    try:
-        parsed = urlsplit(cleaned_url)
-    except ValueError:
-        return
-    if parsed.password:
-        _add_secret_candidate(values, parsed.password)
-        _add_secret_candidate(values, unquote(parsed.password))
-    if parsed.query:
-        _add_query_password_candidates(values, parsed.query)
-
-
-def _add_url_password_candidates(values: set[str], raw_url: str) -> None:
-    cleaned_url = raw_url.strip()
-    if "://" not in cleaned_url:
-        return
-    scheme = cleaned_url.split("://", 1)[0].lower()
-    if scheme in _REDIS_URL_SCHEMES:
-        _add_urlsplit_password_candidates(values, cleaned_url)
-        return
-
-    parsed_ok, after_auth = _add_sqlalchemy_url_password_candidates(values, cleaned_url)
-    if "?" in after_auth:
-        _add_query_password_candidates(values, after_auth.split("?", 1)[1])
-    if not parsed_ok:
-        _add_urlsplit_password_candidates(values, cleaned_url)
-
-
-def _configured_secret_values() -> frozenset[str]:
-    values: set[str] = set()
-    for name in _PROVENANCE_SECRET_NAMES:
-        for raw in (getattr(settings, name, None), os.getenv(name)):
-            if not isinstance(raw, str):
-                continue
-            parts = raw.split(",") if name.endswith("_ENCRYPTION_KEY") else (raw,)
-            for part in parts:
-                _add_secret_candidate(values, part)
-    for url_name in _PROVENANCE_SECRET_URL_NAMES:
-        for raw_url in (getattr(settings, url_name, None), os.getenv(url_name)):
-            if isinstance(raw_url, str):
-                _add_url_password_candidates(values, raw_url)
-    return frozenset(values)
 
 
 # The writers record fixed reasons and, on one failure path, ``str(exception)``,
@@ -780,7 +635,7 @@ class RunReadService:
         return await asyncio.to_thread(
             build_run_provenance,
             records,
-            known_secret_values=_configured_secret_values(),
+            known_secret_values=configured_secret_values(),
         )
 
 

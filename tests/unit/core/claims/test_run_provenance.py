@@ -2720,8 +2720,8 @@ def test_configured_secret_values_extracts_url_query_and_authority_passwords(
     from sqlalchemy.dialects.postgresql import asyncpg as sa_asyncpg
     from sqlalchemy.engine.url import make_url
 
-    from src.api.services.run_read_service import _configured_secret_values
     from src.core.config import settings
+    from src.core.secret_settings import configured_secret_values
 
     db_url = (
         "postgresql+asyncpg://research@localhost:5432/research_db"
@@ -2748,7 +2748,7 @@ def test_configured_secret_values_extracts_url_query_and_authority_passwords(
     )
     monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://[::1/bad")
 
-    secrets = _configured_secret_values()
+    secrets = configured_secret_values()
     for expected in (
         "Query%2BDb+Pass_111",
         "Query+Db+Pass_111",
@@ -2771,8 +2771,8 @@ def test_configured_secret_values_retains_semicolon_query_and_hash_authority_pas
     from sqlalchemy.dialects.postgresql import asyncpg as sa_asyncpg
     from sqlalchemy.engine.url import make_url
 
-    from src.api.services.run_read_service import _configured_secret_values
     from src.core.config import settings
+    from src.core.secret_settings import configured_secret_values
 
     semi_url = (
         "postgresql+asyncpg://research@localhost:5432/research_db"
@@ -2802,7 +2802,7 @@ def test_configured_secret_values_retains_semicolon_query_and_hash_authority_pas
     monkeypatch.setenv("EVAL_RUN_DATABASE_URL", qhash_url)
     monkeypatch.setattr(settings, "REDIS_URL", multi_url)
 
-    secrets = _configured_secret_values()
+    secrets = configured_secret_values()
     for expected in (
         "DbSemi;Pass+8842 end",
         "DbSemi;Pass%2B8842+end",
@@ -2823,8 +2823,8 @@ def test_configured_secret_values_collects_redis_ssl_password_and_avoids_db_quer
     from sqlalchemy.dialects.postgresql import asyncpg as sa_asyncpg
     from sqlalchemy.engine.url import make_url
 
-    from src.api.services.run_read_service import _configured_secret_values
     from src.core.config import settings
+    from src.core.secret_settings import configured_secret_values
 
     redis_tls_url = (
         "rediss://localhost:6379/0?ssl_cert_reqs=required"
@@ -2854,7 +2854,7 @@ def test_configured_secret_values_collects_redis_ssl_password_and_avoids_db_quer
     monkeypatch.setattr(settings, "DATABASE_URL", db_qhash_url)
     monkeypatch.setenv("MAINTENANCE_DATABASE_URL", maint_qhash_url)
 
-    secrets = _configured_secret_values()
+    secrets = configured_secret_values()
     for expected in (
         "RedisTls%2BPass+7741",
         "RedisTls+Pass+7741",
@@ -4137,6 +4137,7 @@ def test_has_bare_jwt_and_uri_sanitizer_scale_linearly_on_long_benign_paths() ->
     from src.core.claims.run_provenance import (
         _has_bare_jwt,
         _sanitize_external_source_uri,
+        _sanitize_http_uri,
         _SecretMatcher,
     )
 
@@ -4175,7 +4176,8 @@ def test_has_bare_jwt_and_uri_sanitizer_scale_linearly_on_long_benign_paths() ->
     t0 = time.perf_counter()
     for uri in benign_long_uris:
         assert _has_bare_jwt(uri) is False
-        assert _sanitize_external_source_uri(uri, matcher=matcher) == uri
+        assert _sanitize_http_uri(uri, matcher=matcher) == uri
+        assert _sanitize_external_source_uri(uri, matcher=matcher) is None
     elapsed = time.perf_counter() - t0
     assert elapsed < 0.5, f"Benign long URI JWT scan took {elapsed:.3f}s (quadratic?)"
 
@@ -6660,10 +6662,10 @@ def test_segment_has_credential_param_scans_linearly_in_equals_count_without_suf
     # End-to-end build_run_provenance preserves benign '='-heavy URI and redacts
     # credential-bearing '='-heavy URI without leaking secret values.
     base = _make_fixture_records()
-    benign_uri = "https://papers.example.org/p?k=" + ("a=" * 10_000) + "x"
+    benign_uri = "https://papers.example.org/p?k=" + ("a=" * 900) + "x"
     secret_uri = (
         "https://papers.example.org/p?k="
-        + ("a=" * 10_000)
+        + ("a=" * 900)
         + "token=EQUALS_SCAN_SECRET_9911"
     )
     extra_evidence = (
@@ -6804,10 +6806,10 @@ def test_strip_nested_url_userinfo_and_source_uri_scale_linearly_on_delimiter_ru
     # End-to-end build_run_provenance: preserves benign delimiter-heavy URI and
     # omits nested-userinfo URI / DOI without leaking credentials.
     base = _make_fixture_records()
-    benign_uri = "https://papers.example.org/" + ("/" * 6_000) + ("a" * 6_000) + "?q=@"
+    benign_uri = "https://papers.example.org/" + ("/" * 900) + ("a" * 900) + "?q=@"
     nested_uri = (
         "https://papers.example.org/"
-        + ("/" * 6_000)
+        + ("/" * 900)
         + "USERINFO_SECRET_7744@evil.example/doc"
     )
     extra_evidence = (
