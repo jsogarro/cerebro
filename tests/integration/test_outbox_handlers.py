@@ -283,10 +283,15 @@ async def test_append_event_requests_evaluation_only_when_enabled(
             ).all()
         return sorted(r[0] for r in rows)
 
-    assert await destinations("a-off", False) == ["adaptive_outcome", "redis"]
+    assert await destinations("a-off", False) == [
+        "adaptive_outcome",
+        "library_ingestion",
+        "redis",
+    ]
     assert await destinations("a-on", True) == [
         "adaptive_outcome",
         "evaluation",
+        "library_ingestion",
         "redis",
     ]
 

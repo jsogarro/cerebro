@@ -127,7 +127,7 @@ def _apply_roles(url: str) -> None:
 
 @pytest.fixture(name="pg_server", scope="module")
 def pg_server_fixture() -> Iterator[PostgresContainer]:
-    with managed_postgres_container(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="pgvector/pgvector:pg16") as container:
         yield container
 
 

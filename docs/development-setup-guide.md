@@ -25,6 +25,15 @@ pre-commit install
 
 The `dev` extra in `pyproject.toml` contains pytest and its plugins, `ruff`, `black`, `mypy`, `pre-commit`, `testcontainers`, `locust`, `playwright`, `factory-boy`, `faker`, `aiosqlite` and the `mcp` and `stats` extras (`fastmcp`, `scipy`) that some tests import.
 
+To enable local passage embeddings for the persistent library, install the optional `vector` extra (`qdrant-client`, `sentence-transformers`, `pgvector`) and cache the pinned embedding model once before running ingestion:
+
+```bash
+uv pip install -e ".[vector]"
+research-cli library pull-model
+```
+
+`pull-model` is the only library command that downloads from the network; runtime ingestion loads the cached model strictly in offline mode with remote code disabled.
+
 ## Configure
 
 ```bash
@@ -71,7 +80,7 @@ Services in `docker-compose.yml` and their host ports:
 | Service | Host port | Notes |
 |---|---|---|
 | `api` | `${API_HOST_PORT:-8000}` | Built from the `development` stage of `Dockerfile`; runs `uvicorn src.api.main:app` on container port 8000; healthcheck `curl http://localhost:8000/health` |
-| `postgres` | `${POSTGRES_HOST_PORT:-5432}` | `postgres:16-alpine`, database `research_db`, user `research` |
+| `postgres` | `${POSTGRES_HOST_PORT:-5432}` | `pgvector/pgvector:pg16`, database `research_db`, user `research` |
 | `redis` | `${REDIS_HOST_PORT:-6379}` | `redis:7-alpine` with append-only persistence |
 | `web` | `${WEB_HOST_PORT:-3000}` | Static build of `cerebro/web`, served by an unprivileged nginx on container port 8080. It has no `/api` proxy. |
 | `nginx` | `${NGINX_HTTP_HOST_PORT:-80}` and `${NGINX_HTTPS_HOST_PORT:-443}` | Reverse proxy from `docker/nginx/nginx.conf`: `/api/`, `/ws`, `/health` and `/ready` go to `api:8000`; `/docs` is served from nginx's own static root and returns 404 (FastAPI's `/docs` is not reachable through the proxy); everything else goes to `web:8080` |

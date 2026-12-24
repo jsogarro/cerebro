@@ -120,7 +120,7 @@ services:
 
   # PostgreSQL Database (Production)
   postgres:
-    image: postgres:16-alpine
+    image: pgvector/pgvector:pg16
     container_name: cerebro-postgres-prod
     restart: always
     environment:

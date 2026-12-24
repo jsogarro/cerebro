@@ -32,6 +32,7 @@ from src.agents.critique.model import ModelReply, ReviewModel
 from src.models.db.document_critique import CritiqueFinding, DocumentCritique
 from src.models.db.document_revision import DocumentRevision, RevisionItem
 from src.models.db.job_constants import ACTIVE_STATUSES
+from src.models.db.library_passage import LibraryPassage
 from src.models.db.session import tenant_session
 from src.models.db.similarity_check import SimilarityCheck, SimilarityMatch
 from src.models.db.uploaded_document import UploadedDocument
@@ -308,10 +309,14 @@ async def _delete_derived_records(
         await session.execute(
             delete(SimilarityCheck).where(SimilarityCheck.id.in_(check_ids))
         )
+    await session.execute(
+        delete(LibraryPassage).where(LibraryPassage.document_id.in_(document_ids))
+    )
     return (
         *(f"critique:{i}" for i in critique_ids),
         *(f"revision:{i}:" for i in critique_ids),
         *(f"similarity:{i}" for i in check_ids),
+        *(f"library-ingest:{doc_id}" for doc_id in document_ids),
     )
 
 

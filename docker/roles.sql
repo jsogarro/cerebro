@@ -36,6 +36,9 @@ BEGIN
 END
 $$;
 
+-- Ensure pgvector is available before cerebro_migrator (NOSUPERUSER) runs migrations.
+CREATE EXTENSION IF NOT EXISTS vector;
+
 GRANT USAGE, CREATE ON SCHEMA public TO cerebro_migrator;
 GRANT USAGE ON SCHEMA public TO cerebro_app, cerebro_maint;
 
