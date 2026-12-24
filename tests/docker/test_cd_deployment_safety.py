@@ -3337,15 +3337,28 @@ def test_legacy_workflow_credential_and_inflight_run_fence_blocks_old_tag_rerun(
     assert legacy_auth_secrets == {"${{ secrets.GCP_SA_KEY }}"}
 
     cd = _load_cd()
-    n13_auth_secrets = {
-        step.get("with", {}).get("credentials_json")
-        for job in cd["jobs"].values()
-        for step in job.get("steps", [])
-        if str(step.get("uses", "")).startswith("google-github-actions/auth")
-    }
-    assert n13_auth_secrets == {"${{ secrets.GCP_FENCED_DEPLOY_SA_KEY }}"}, (
-        f"Every N13 GCP auth step must use GCP_FENCED_DEPLOY_SA_KEY (not legacy GCP_SA_KEY); got {n13_auth_secrets}"
-    )
+    deploy_job_names = {"deploy-staging", "deploy-production", "rollback"}
+    for jname, job in cd["jobs"].items():
+        auth_secrets = {
+            step.get("with", {}).get("credentials_json")
+            for step in job.get("steps", [])
+            if str(step.get("uses", "")).startswith("google-github-actions/auth")
+        }
+        assert "${{ secrets.GCP_SA_KEY }}" not in auth_secrets, (
+            f"Job {jname} must never authenticate with legacy GCP_SA_KEY"
+        )
+        if jname in deploy_job_names:
+            assert auth_secrets == {"${{ secrets.GCP_FENCED_DEPLOY_SA_KEY }}"}, (
+                f"Cluster-mutating job {jname} must use GCP_FENCED_DEPLOY_SA_KEY; got {auth_secrets}"
+            )
+            assert job.get("environment") in ("staging", "production"), (
+                f"Cluster-mutating job {jname} must run inside a protected GitHub environment"
+            )
+        elif auth_secrets:
+            assert auth_secrets == {"${{ secrets.GCP_IMAGE_PUSH_SA_KEY }}"}, (
+                f"Non-deploy job {jname} outside protected environments must use registry-only "
+                f"GCP_IMAGE_PUSH_SA_KEY, never cluster-capable GCP_FENCED_DEPLOY_SA_KEY; got {auth_secrets}"
+            )
 
     prod_gate = _step_by_name(cd, "deploy-production", "Fail-closed cutover gate")
     rendered_prod = _render_k8s_manifest(tmp_path, "production")
@@ -8244,3 +8257,39 @@ def test_make_k8s_deploy_fails_closed_on_placeholder_failed_migration_or_unfence
         assert not [
             c for c in calls if c["cmd"] == "apply" and "ExternalSecret" in c.get("kinds", [])
         ], f"ExternalSecret must never be applied on {case_name}"
+
+
+# ---------------------------------------------------------------------------
+# Wave B Step 4B: Build-job cluster credential scope
+# ---------------------------------------------------------------------------
+
+
+def test_build_image_job_uses_registry_only_credential_never_cluster_deploy_secret() -> None:
+    """build-image runs outside protected environments and must consume only registry-scoped GCP_IMAGE_PUSH_SA_KEY, never cluster-capable GCP_FENCED_DEPLOY_SA_KEY."""
+    cd = _load_cd()
+    build_job = cd["jobs"]["build-image"]
+    build_dump = yaml.safe_dump(build_job)
+    assert "GCP_FENCED_DEPLOY_SA_KEY" not in build_dump, (
+        "build-image must never reference cluster-capable GCP_FENCED_DEPLOY_SA_KEY outside protected environments"
+    )
+    assert "GCP_SA_KEY" not in build_dump, (
+        "build-image must never reference legacy GCP_SA_KEY"
+    )
+    assert "GKE_CLUSTER_NAME" not in build_dump and "get-credentials" not in build_dump
+    auth_steps = [
+        step
+        for step in build_job.get("steps", [])
+        if str(step.get("uses", "")).startswith("google-github-actions/auth")
+    ]
+    assert len(auth_steps) == 1
+    assert auth_steps[0]["with"]["credentials_json"] == "${{ secrets.GCP_IMAGE_PUSH_SA_KEY }}"
+
+    for jname, job in cd["jobs"].items():
+        if "GCP_FENCED_DEPLOY_SA_KEY" in yaml.safe_dump(job):
+            assert job.get("environment") in ("staging", "production"), (
+                f"Job {jname} references GCP_FENCED_DEPLOY_SA_KEY outside a protected environment"
+            )
+
+    guide = (REPO_ROOT / "docs" / "deployment-monitoring-guide.md").read_text(encoding="utf-8")
+    assert "GCP_IMAGE_PUSH_SA_KEY" in guide
+    assert "build-image` authenticates with `GCP_FENCED_DEPLOY_SA_KEY`" not in guide
