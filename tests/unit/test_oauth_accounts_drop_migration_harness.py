@@ -12,7 +12,9 @@ Verifies without Docker or any live database connection:
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
+import io
 import os
 import re
 import subprocess
@@ -27,6 +29,9 @@ from urllib.parse import urlsplit
 
 import asyncpg
 import pytest
+import sqlalchemy as sa
+from alembic.operations import Operations
+from alembic.runtime.migration import MigrationContext
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_engine_from_config, create_async_engine
@@ -75,6 +80,8 @@ class _FakeAsyncConnection:
         existing_roles: set[str] | None = None,
         dropped_dbs: set[str] | None = None,
         events: list[tuple[str, str | None, str]] | None = None,
+        oauth_rows_by_db: dict[str, int] | None = None,
+        revisions_by_db: dict[str, str] | None = None,
     ) -> None:
         self._url = url
         self._db_name = make_url(url).database
@@ -85,6 +92,8 @@ class _FakeAsyncConnection:
         )
         self._dropped_dbs = dropped_dbs if dropped_dbs is not None else set()
         self._events = events
+        self._oauth_rows_by_db = oauth_rows_by_db
+        self._revisions_by_db = revisions_by_db
         self._closed = False
 
     def _ensure_not_force_dropped(self) -> None:
@@ -111,6 +120,13 @@ class _FakeAsyncConnection:
         )
         if drop_match:
             self._dropped_dbs.add(drop_match.group(1))
+        if self._oauth_rows_by_db is not None and self._db_name is not None:
+            if "INSERT INTO oauth_accounts" in sql:
+                self._oauth_rows_by_db[self._db_name] = (
+                    self._oauth_rows_by_db.get(self._db_name, 0) + 1
+                )
+            elif "DELETE FROM oauth_accounts" in sql:
+                self._oauth_rows_by_db[self._db_name] = 0
         responses: list[tuple[bool, list[tuple[Any, ...]]]] = [
             (
                 "FROM pg_roles" in sql and "rolname" in sql,
@@ -163,22 +179,49 @@ class _FakeAsyncConnection:
                 return _FakeResult(rows)
         return _FakeResult([])
 
+    def _oauth_table_present(self) -> bool:
+        return (
+            self._revisions_by_db is not None
+            and self._db_name is not None
+            and self._revisions_by_db.get(self._db_name) != drop_mod.DROP_REVISION
+        )
+
     async def scalar(self, statement: Any, params: dict[str, Any] | None = None) -> Any:
         self._ensure_not_force_dropped()
         sql = str(statement)
         self._executed.append((self._url, sql, params))
         if self._events is not None:
             self._events.append(("sql", self._db_name, sql))
-        if "to_regclass('public.oauth_accounts')" in sql:
-            return None
-        if "pg_backend_pid()" in sql:
-            return (
-                4242
-                if self._db_name and not self._db_name.startswith("oauth_drop_test_")
-                else 9191
-            )
-        if "current_database()" in sql:
-            return self._db_name
+        db_name = self._db_name
+        table_present = self._oauth_table_present()
+        pid = 4242 if db_name and not db_name.startswith("oauth_drop_test_") else 9191
+        revision = (
+            self._revisions_by_db.get(db_name, drop_mod.PARENT_REVISION)
+            if self._revisions_by_db is not None and db_name is not None
+            else drop_mod.PARENT_REVISION
+        )
+        oauth_rows = (
+            self._oauth_rows_by_db.get(db_name, 0)
+            if self._oauth_rows_by_db is not None and db_name is not None
+            else 0
+        )
+        scalar_responses: tuple[tuple[str, Any], ...] = (
+            ("SELECT version_num FROM alembic_version", revision),
+            ("SELECT count(*) FROM oauth_accounts", oauth_rows),
+            (
+                "to_regclass('public.oauth_accounts')",
+                "oauth_accounts" if table_present else None,
+            ),
+            (
+                "SELECT count(*) FROM pg_type WHERE typname = 'oauth_provider'",
+                1 if table_present else 0,
+            ),
+            ("pg_backend_pid()", pid),
+            ("current_database()", db_name),
+        )
+        for token, value in scalar_responses:
+            if token in sql:
+                return value
         return 0
 
     async def close(self) -> None:
@@ -217,6 +260,8 @@ class _FakeAsyncEngine:
         existing_roles: set[str] | None = None,
         dropped_dbs: set[str] | None = None,
         events: list[tuple[str, str | None, str]] | None = None,
+        oauth_rows_by_db: dict[str, int] | None = None,
+        revisions_by_db: dict[str, str] | None = None,
     ) -> None:
         self.connect_args = _effective_asyncpg_connect_args(url)
         self.url = url
@@ -227,6 +272,8 @@ class _FakeAsyncEngine:
         self._existing_roles = existing_roles
         self._dropped_dbs = dropped_dbs
         self._events = events
+        self._oauth_rows_by_db = oauth_rows_by_db
+        self._revisions_by_db = revisions_by_db
 
     def connect(self) -> _FakeAsyncConnectContext:
         return _FakeAsyncConnectContext(
@@ -237,8 +284,13 @@ class _FakeAsyncEngine:
                 existing_roles=self._existing_roles,
                 dropped_dbs=self._dropped_dbs,
                 events=self._events,
+                oauth_rows_by_db=self._oauth_rows_by_db,
+                revisions_by_db=self._revisions_by_db,
             )
         )
+
+    def begin(self) -> _FakeAsyncConnectContext:
+        return self.connect()
 
     async def dispose(self) -> None:
         self._disposed.append(self.url)
@@ -1107,6 +1159,7 @@ def test_external_migration_tests_do_not_resolve_conftest_container_fixtures_and
         "tests/integration/test_oauth_accounts_drop_migration.py::test_oauth_accounts_drop_migration_is_repeatable_on_reused_server_url",
         "tests/integration/test_oauth_accounts_drop_migration.py::test_oauth_accounts_drop_migration_ignores_inherited_migration_database_url",
         "tests/integration/test_oauth_accounts_drop_migration.py::test_oauth_accounts_drop_migration_force_drops_live_target_and_preserves_sibling",
+        "tests/integration/test_oauth_accounts_drop_migration.py::test_oauth_accounts_drop_migration_refuses_non_empty_table",
     )
     forbidden_fixtures = {
         "postgres_container",
@@ -1189,7 +1242,9 @@ def test_external_migration_tests_execute_without_starting_any_container_fixture
         "    drop_mod.managed_postgres_container = _forbid_container  # type: ignore[assignment]\n\n"
         "    executed: list[tuple[str, str, dict[str, Any] | None]] = []\n"
         "    disposed: list[str] = []\n"
-        "    dropped_dbs: set[str] = set()\n\n"
+        "    dropped_dbs: set[str] = set()\n"
+        "    oauth_rows_by_db: dict[str, int] = {}\n"
+        "    revisions_by_db: dict[str, str] = {}\n\n"
         "    def fake_engine(url: str, **kwargs: Any) -> _FakeAsyncEngine:\n"
         "        return _FakeAsyncEngine(\n"
         "            url,\n"
@@ -1198,10 +1253,26 @@ def test_external_migration_tests_execute_without_starting_any_container_fixture
         "            disposed,\n"
         "            existing_roles={'cerebro_app', 'cerebro_maint'},\n"
         "            dropped_dbs=dropped_dbs,\n"
+        "            oauth_rows_by_db=oauth_rows_by_db,\n"
+        "            revisions_by_db=revisions_by_db,\n"
         "        )\n\n"
         "    real_run = subprocess.run\n\n"
         "    def fake_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:\n"
         "        if isinstance(cmd, list) and cmd and Path(str(cmd[0])).name == 'alembic':\n"
+        "            env = kwargs.get('env') or {}\n"
+        "            db_url = env.get('MIGRATION_DATABASE_URL') or env.get('DATABASE_URL') or ''\n"
+        "            db_name = db_url.rsplit('/', 1)[-1].split('?', 1)[0]\n"
+        "            target = str(cmd[-1])\n"
+        "            if 'upgrade' in cmd and target == drop_mod.DROP_REVISION:\n"
+        "                rows = oauth_rows_by_db.get(db_name, 0)\n"
+        "                if rows > 0:\n"
+        "                    return SimpleNamespace(\n"
+        "                        returncode=1,\n"
+        "                        stdout='',\n"
+        "                        stderr=f'RuntimeError: Refusing to drop oauth_accounts: found {rows} row(s).',\n"
+        "                    )\n"
+        "            if 'upgrade' in cmd or 'downgrade' in cmd:\n"
+        "                revisions_by_db[db_name] = target\n"
         "            return SimpleNamespace(returncode=0, stdout='', stderr='')\n"
         "        return real_run(cmd, *args, **kwargs)\n\n"
         "    sa_asyncio.create_async_engine = fake_engine  # type: ignore[assignment]\n"
@@ -1224,7 +1295,7 @@ def test_external_migration_tests_execute_without_starting_any_container_fixture
     output = f"{proc.stdout}\n{proc.stderr}"
 
     assert proc.returncode == 0, output
-    assert "4 passed" in output
+    assert "5 passed" in output
     assert "S3CR3T_EXT_PW" not in output
 
 
@@ -2092,3 +2163,162 @@ def test_persistence_doc_inventory_matches_all_registered_orm_tables() -> None:
     tenancy_section = _extract_markdown_section(doc, "Tenancy in the data layer")
     assert len(expected_tenant_tables) == 33
     assert "Thirty-three tables carry an `organization_id` column" in tenancy_section
+
+
+def _load_oauth_drop_migration_module() -> Any:
+    path = REPO_ROOT / "alembic" / "versions" / "e2b4d6f8a1c3_drop_oauth_accounts.py"
+    spec = importlib.util.spec_from_file_location("oauth_drop_migration_mod", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _create_sqlite_oauth_accounts_schema(conn: sa.Connection) -> None:
+    conn.execute(
+        sa.text(
+            "CREATE TABLE oauth_accounts ("
+            "id TEXT PRIMARY KEY, "
+            "user_id TEXT NOT NULL, "
+            "provider TEXT NOT NULL, "
+            "provider_email TEXT, "
+            "access_token_expires_at TEXT, "
+            "is_active INTEGER NOT NULL, "
+            "deleted_at TEXT)"
+        )
+    )
+    for ddl in (
+        "CREATE INDEX ix_oauth_accounts_user_id ON oauth_accounts (user_id)",
+        "CREATE INDEX ix_oauth_accounts_provider ON oauth_accounts (provider)",
+        "CREATE INDEX ix_oauth_accounts_is_active ON oauth_accounts (is_active)",
+        "CREATE INDEX ix_oauth_accounts_deleted_at ON oauth_accounts (deleted_at)",
+        "CREATE INDEX idx_oauth_account_user_provider ON oauth_accounts (user_id, provider, is_active)",
+        "CREATE INDEX idx_oauth_account_token_expiry ON oauth_accounts (access_token_expires_at)",
+        "CREATE INDEX idx_oauth_account_provider_email ON oauth_accounts (provider, provider_email)",
+    ):
+        conn.execute(sa.text(ddl))
+
+
+@pytest.mark.parametrize("row_count", [1, 2])
+def test_upgrade_refuses_non_empty_oauth_accounts_in_online_mode(
+    row_count: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    migration = _load_oauth_drop_migration_module()
+    engine = sa.create_engine("sqlite:///:memory:")
+    executed_sql: list[str] = []
+    real_execute = migration.op.execute
+
+    def record_execute(sqltext: Any, *args: Any, **kwargs: Any) -> Any:
+        executed_sql.append(str(sqltext))
+        if str(sqltext).strip().upper() == "DROP TYPE OAUTH_PROVIDER":
+            return None
+        return real_execute(sqltext, *args, **kwargs)
+
+    try:
+        with engine.begin() as conn:
+            _create_sqlite_oauth_accounts_schema(conn)
+            for idx in range(row_count):
+                conn.execute(
+                    sa.text(
+                        "INSERT INTO oauth_accounts "
+                        "(id, user_id, provider, is_active) "
+                        "VALUES (:id, :uid, 'google', 1)"
+                    ),
+                    {"id": f"oa-{idx}", "uid": f"u-{idx}"},
+                )
+
+            ctx = MigrationContext.configure(connection=conn)
+            monkeypatch.setattr(migration.op, "execute", record_execute)
+            with Operations.context(ctx), pytest.raises(RuntimeError) as exc_info:
+                migration.upgrade()
+
+            message = str(exc_info.value)
+            assert "oauth_accounts" in message
+            assert re.search(rf"\b{row_count}\s+row", message), message
+            assert executed_sql == []
+
+            remaining_rows = conn.execute(
+                sa.text("SELECT count(*) FROM oauth_accounts")
+            ).scalar_one()
+            assert remaining_rows == row_count
+            indexes = {
+                row[0]
+                for row in conn.execute(
+                    sa.text(
+                        "SELECT name FROM sqlite_master "
+                        "WHERE type = 'index' AND tbl_name = 'oauth_accounts'"
+                    )
+                )
+            }
+            assert {
+                "ix_oauth_accounts_user_id",
+                "ix_oauth_accounts_provider",
+                "ix_oauth_accounts_is_active",
+                "ix_oauth_accounts_deleted_at",
+                "idx_oauth_account_user_provider",
+                "idx_oauth_account_token_expiry",
+                "idx_oauth_account_provider_email",
+            } <= indexes
+    finally:
+        engine.dispose()
+
+
+def test_upgrade_drops_empty_oauth_accounts_in_online_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    migration = _load_oauth_drop_migration_module()
+    engine = sa.create_engine("sqlite:///:memory:")
+    executed_sql: list[str] = []
+    real_execute = migration.op.execute
+
+    def record_execute(sqltext: Any, *args: Any, **kwargs: Any) -> Any:
+        executed_sql.append(str(sqltext))
+        if str(sqltext).strip().upper() == "DROP TYPE OAUTH_PROVIDER":
+            return None
+        return real_execute(sqltext, *args, **kwargs)
+
+    try:
+        with engine.begin() as conn:
+            _create_sqlite_oauth_accounts_schema(conn)
+            ctx = MigrationContext.configure(connection=conn)
+            monkeypatch.setattr(migration.op, "execute", record_execute)
+            with Operations.context(ctx):
+                migration.upgrade()
+
+            table_exists = conn.execute(
+                sa.text(
+                    "SELECT count(*) FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'oauth_accounts'"
+                )
+            ).scalar_one()
+            assert table_exists == 0
+            assert executed_sql == ["DROP TYPE oauth_provider"]
+    finally:
+        engine.dispose()
+
+
+def test_upgrade_in_offline_sql_mode_emits_no_row_count_check() -> None:
+    migration = _load_oauth_drop_migration_module()
+    buffer = io.StringIO()
+    ctx = MigrationContext.configure(
+        dialect_name="postgresql",
+        opts={"as_sql": True, "output_buffer": buffer},
+    )
+    with Operations.context(ctx):
+        migration.upgrade()
+
+    sql = buffer.getvalue()
+    assert "DROP TABLE oauth_accounts" in sql
+    assert "DROP TYPE oauth_provider" in sql
+    assert "SELECT" not in sql.upper()
+    assert "COUNT(" not in sql.upper()
+
+
+def test_persistence_doc_documents_oauth_drop_row_count_guard() -> None:
+    doc = PERSISTENCE_DOC.read_text(encoding="utf-8")
+    migrations_section = _extract_markdown_section(doc, "Migrations")
+    assert "e2b4d6f8a1c3" in migrations_section
+    assert "RuntimeError" in migrations_section
+    assert "SELECT count(*) FROM oauth_accounts" in migrations_section
+    assert "--sql" in migrations_section

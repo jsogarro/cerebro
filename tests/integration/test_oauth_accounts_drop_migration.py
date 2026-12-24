@@ -364,8 +364,8 @@ async def _disposable_database(
         await admin_engine.dispose()
 
 
-def _run_alembic(url: str, *args: str) -> str:
-    result = subprocess.run(
+def _run_alembic_raw(url: str, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         [str(ALEMBIC), "-c", str(ALEMBIC_CONFIG), *args],
         cwd=REPO_ROOT,
         env=_alembic_env(url),
@@ -374,6 +374,10 @@ def _run_alembic(url: str, *args: str) -> str:
         timeout=300,
         check=False,
     )
+
+
+def _run_alembic(url: str, *args: str) -> str:
+    result = _run_alembic_raw(url, *args)
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
     return result.stdout
 
@@ -702,3 +706,89 @@ async def test_oauth_accounts_drop_migration_force_drops_live_target_and_preserv
             with suppress(Exception):
                 await target_engine.dispose()
         await sibling_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_oauth_accounts_drop_migration_refuses_non_empty_table(
+    migration_server: _MigrationServer,
+) -> None:
+    async with _disposable_database(
+        migration_server.url,
+        allow_role_creation=migration_server.is_ephemeral,
+    ) as disposable_url:
+        _run_alembic(disposable_url, "upgrade", PARENT_REVISION)
+
+        engine = create_async_engine(_to_async_url(disposable_url), poolclass=NullPool)
+        try:
+            user_id = uuid.uuid4()
+            oauth_id = uuid.uuid4()
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "INSERT INTO users "
+                        "(id, email, username, hashed_password, is_active, "
+                        "is_superuser, is_verified, login_count) "
+                        "VALUES (:id, :email, :username, :pw, true, false, true, 0)"
+                    ),
+                    {
+                        "id": user_id,
+                        "email": "oauth-guard@example.test",
+                        "username": "oauth_guard_user",
+                        "pw": "not-a-real-hash",
+                    },
+                )
+                await conn.execute(
+                    text(
+                        "INSERT INTO oauth_accounts "
+                        "(id, user_id, provider, provider_user_id, access_token, "
+                        "is_primary, is_active, is_verified, connection_count, error_count) "
+                        "VALUES (:id, :user_id, CAST('google' AS oauth_provider), "
+                        ":provider_user_id, :token, true, true, true, 1, 0)"
+                    ),
+                    {
+                        "id": oauth_id,
+                        "user_id": user_id,
+                        "provider_user_id": "google-sub-1",
+                        "token": "placeholder-token",
+                    },
+                )
+
+            refused = _run_alembic_raw(disposable_url, "upgrade", DROP_REVISION)
+            refused_output = f"{refused.stdout}\n{refused.stderr}"
+            assert refused.returncode != 0, refused_output
+            assert "RuntimeError" in refused_output
+            assert "oauth_accounts" in refused_output
+            assert re.search(r"\b1\s+row", refused_output), refused_output
+
+            async with engine.connect() as conn:
+                assert (
+                    await conn.scalar(text("SELECT version_num FROM alembic_version"))
+                    == PARENT_REVISION
+                )
+                assert (
+                    await conn.scalar(
+                        text("SELECT to_regclass('public.oauth_accounts')")
+                    )
+                    is not None
+                )
+                assert (
+                    await conn.scalar(text("SELECT count(*) FROM oauth_accounts")) == 1
+                )
+                assert (
+                    await conn.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_type WHERE typname = 'oauth_provider'"
+                        )
+                    )
+                    == 1
+                )
+
+            async with engine.begin() as conn:
+                await conn.execute(text("DELETE FROM oauth_accounts"))
+
+            _run_alembic(disposable_url, "upgrade", DROP_REVISION)
+
+            async with engine.connect() as conn:
+                await _assert_oauth_schema_absent(conn)
+        finally:
+            await engine.dispose()

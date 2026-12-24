@@ -252,7 +252,7 @@ Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DA
 | `d8f2a9c4b6e1` | `organization_id` and FORCE row-level security on the five experiment tables, tenant-scoped `uq_experiments_org_name`, `experiment_results.run_id`, and partial unique index `uq_experiment_result_exp_metric_run` |
 | `a1f4c8e2d9b7` | extends `uploaded_documents.media_type` CHECK constraint (`ck_uploaded_documents_media_type`) to allow `'csv'` |
 | `b2c3d4e5f6a7` | adds nullable `replay_scope_tag` column to `agent_tool_invocations` |
-| `e2b4d6f8a1c3` | drops `oauth_accounts`, its seven indexes and the `oauth_provider` enum |
+| `e2b4d6f8a1c3` | drops `oauth_accounts`, its seven indexes and the `oauth_provider` enum; online `upgrade()` refuses with `RuntimeError` naming `oauth_accounts` and the row count if any rows exist (offline `--sql` mode emits no data check, so operators must run `SELECT count(*) FROM oauth_accounts` first) |
 
 Migrations that create row-level security or triggers do so inside an `_is_postgresql()` guard; on another dialect they create tables and indexes only.
 

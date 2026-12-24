@@ -126,6 +126,7 @@ def test_oauth_drop_migration_offline_upgrade_drops_only_oauth_accounts_and_enum
     assert result.returncode == 0, output
     assert "DROP TABLE oauth_accounts" in output
     assert "DROP TYPE oauth_provider" in output
+    assert "SELECT" not in output.upper()
     dropped_tables = re.findall(
         r"DROP TABLE\s+(?:IF EXISTS\s+)?([^\s;(]+)",
         output,

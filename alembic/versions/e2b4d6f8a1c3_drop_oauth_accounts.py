@@ -4,9 +4,14 @@ Revision ID: e2b4d6f8a1c3
 Revises: b2c3d4e5f6a7
 Create Date: 2026-12-03
 
-No route or service reads or writes ``oauth_accounts``. The downgrade restores
-the exact parent schema (including the ``first_connected_at`` ``now()`` default
-from ``a9c3e5f7b1d2``); rows dropped on upgrade are not recovered by downgrade.
+No route or service reads or writes ``oauth_accounts``. In online mode,
+``upgrade()`` verifies ``SELECT count(*) FROM oauth_accounts`` is 0 before
+dropping anything and raises ``RuntimeError`` naming the table and row count if
+rows exist. Offline (``--sql``) mode emits no data check; operators generating
+offline SQL must run ``SELECT count(*) FROM oauth_accounts`` before applying
+the script. The downgrade restores the exact parent schema (including the
+``first_connected_at`` ``now()`` default from ``a9c3e5f7b1d2``); rows dropped
+on upgrade are not recovered by downgrade.
 """
 
 from collections.abc import Sequence
@@ -22,7 +27,23 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 
+def _assert_oauth_accounts_empty() -> None:
+    if op.get_context().as_sql:
+        return
+    row_count = int(
+        op.get_bind()
+        .execute(sa.text("SELECT count(*) FROM oauth_accounts"))
+        .scalar_one()
+    )
+    if row_count > 0:
+        raise RuntimeError(
+            f"Refusing to drop oauth_accounts: table contains {row_count} row(s). "
+            "Export or delete remaining rows before applying migration e2b4d6f8a1c3."
+        )
+
+
 def upgrade() -> None:
+    _assert_oauth_accounts_empty()
     op.drop_index(op.f("ix_oauth_accounts_user_id"), table_name="oauth_accounts")
     op.drop_index(op.f("ix_oauth_accounts_provider"), table_name="oauth_accounts")
     op.drop_index(op.f("ix_oauth_accounts_is_active"), table_name="oauth_accounts")
