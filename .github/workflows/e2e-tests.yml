@@ -58,6 +58,10 @@ jobs:
         # Every e2e request shares one client IP, so the default 100 per
         # window throttles the suite itself; no test asserts that limit.
         MAX_REQUESTS_PER_MINUTE: "1000"
+        # No e2e test goes through nginx; unprivileged ports keep a runner
+        # that already holds 80 or 443 from failing the whole stack.
+        NGINX_HTTP_HOST_PORT: "18080"
+        NGINX_HTTPS_HOST_PORT: "18443"
       run: |
         docker compose -f docker-compose.yml -f docker-compose.e2e.yml up -d
         timeout 90 bash -c 'until curl -fsS http://localhost:8000/health; do sleep 2; done'

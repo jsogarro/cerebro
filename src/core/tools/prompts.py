@@ -266,8 +266,23 @@ class PromptRenderer:
 
         template = self._registry.get(prompt_id, version)
         filled = template.substitute(variables or {})
+        return self._mint(template, filled)
+
+    def bind(
+        self,
+        *,
+        prompt_id: str,
+        version: str | None = None,
+        rendered_text: str,
+    ) -> RenderedPrompt:
+        """Bind already-rendered text to a registered template and redact it."""
+
+        template = self._registry.get(prompt_id, version)
+        return self._mint(template, rendered_text)
+
+    def _mint(self, template: PromptTemplate, text: str) -> RenderedPrompt:
         redacted = redact(
-            filled, known_secret_values=self._secret_provider.secret_values()
+            text, known_secret_values=self._secret_provider.secret_values()
         )
         if not isinstance(redacted, str):  # pragma: no cover - redact is total on str
             raise TypeError("redacting prompt text must yield text")
