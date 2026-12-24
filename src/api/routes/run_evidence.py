@@ -16,6 +16,7 @@ from src.api.services.evidence_service import (
     list_run_evidence,
     read_run_evidence_excerpt,
 )
+from src.core.memory_encryption import DocumentEncryptionUnavailable
 from src.middleware.auth_middleware import get_current_token
 from src.middleware.tenant_context import TenantContext, get_tenant_context
 from src.models.db.session import SessionDep
@@ -91,6 +92,12 @@ async def get_run_evidence_excerpt(
             detail=str(exc),
             headers=_NO_STORE_HEADERS,
         ) from exc
+    except DocumentEncryptionUnavailable:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "document_storage_unavailable"},
+            headers=_NO_STORE_HEADERS,
+        ) from None
 
 
 __all__ = ["router"]

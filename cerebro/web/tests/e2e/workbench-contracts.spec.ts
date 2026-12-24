@@ -3070,4 +3070,111 @@ test.describe('workbench transport contracts', () => {
       purgeSeq ?? Number.POSITIVE_INFINITY,
     );
   });
+
+  test('treats 503 document_storage_unavailable on upload excerpt as retryable and recovers without remount', async () => {
+    const runId = 'run-upload-key-503-recovery';
+    const evidenceId = 'ev-upload-key-503';
+    const recoveredText = 'Recovered excerpt once DOCUMENT_ENCRYPTION_KEY is restored.';
+    let excerptAttempts = 0;
+
+    const adapter: AxiosAdapter = async (config) => {
+      const url = config.url ?? '';
+      if (url === `/runs/${runId}/evidence`) {
+        return buildAxiosResponse(config, {
+          run_id: runId,
+          items: [buildRawUploadMeta(runId, evidenceId)],
+          has_more: false,
+          next_cursor: null,
+        });
+      }
+      if (url === `/runs/${runId}/evidence/${evidenceId}/excerpt`) {
+        excerptAttempts += 1;
+        if (excerptAttempts === 1) {
+          throw new AxiosError(
+            'Request failed with status code 503',
+            AxiosError.ERR_BAD_RESPONSE,
+            config,
+            undefined,
+            {
+              data: { detail: { code: 'document_storage_unavailable' } },
+              status: 503,
+              statusText: 'Service Unavailable',
+              headers: { 'cache-control': 'no-store' },
+              config,
+            },
+          );
+        }
+        return buildAxiosResponse(config, {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'char:0-40',
+          content_sha256: 'c'.repeat(64),
+          availability: 'available',
+          excerpt: recoveredText,
+        });
+      }
+      throw buildAxiosStatusError(config, 404);
+    };
+
+    await withMockApiAdapter(adapter, async () => {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const queryKey = ['runs', 'detail', runId, 'evidence'] as const;
+      const observedIntervals: (number | false)[] = [];
+      let initialSnapshot: EvidenceCollectionContract | undefined;
+      const observer = new QueryObserver<EvidenceCollectionContract>(queryClient, {
+        queryKey,
+        queryFn: ({ signal }) =>
+          fetchRunEvidence(runId, signal, {
+            cachedEvidence: queryClient.getQueryData<EvidenceCollectionContract>(queryKey),
+          }),
+        refetchInterval: (query) => {
+          const interval = evidenceRefetchInterval(
+            'completed',
+            query.state.data,
+            query.state.fetchFailureCount,
+          );
+          if (query.state.data !== undefined) {
+            observedIntervals.push(interval);
+            if (initialSnapshot === undefined) initialSnapshot = query.state.data;
+          }
+          return interval;
+        },
+        structuralSharing: (previous, next) =>
+          reconcileEvidenceCollection(
+            previous as EvidenceCollectionContract | undefined,
+            next as EvidenceCollectionContract,
+          ),
+      });
+      const unsubscribe = observer.subscribe(() => undefined);
+      try {
+        await expect.poll(() => initialSnapshot).toBeDefined();
+
+        expect(initialSnapshot?.items[0]).toMatchObject({
+          id: evidenceId,
+          availability: 'unavailable',
+          excerpt: null,
+        });
+        expect(initialSnapshot?.hasRetryableExcerptErrors).toBe(true);
+        expect(initialSnapshot?.retryableUploadEvidenceIds).toEqual([evidenceId]);
+        expect(observedIntervals[0]).toBeGreaterThan(0);
+
+        // Trigger the scheduled refetch on the same observer without remounting.
+        await observer.refetch();
+
+        const recovered = queryClient.getQueryData<EvidenceCollectionContract>(queryKey);
+        expect(excerptAttempts).toBe(2);
+        expect(recovered?.items[0]).toMatchObject({
+          id: evidenceId,
+          availability: 'available',
+          excerpt: recoveredText,
+        });
+        expect(recovered?.hasRetryableExcerptErrors).toBeUndefined();
+      } finally {
+        unsubscribe();
+        queryClient.clear();
+      }
+    });
+  });
 });
