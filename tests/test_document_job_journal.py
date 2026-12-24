@@ -1439,6 +1439,56 @@ async def test_queue_fence_and_mark_ordering(
     assert row_c.dispatch_state == "may_have_sent"
     assert row_c.settlement_state == "settled_unknown"
 
+    # 9d: Document expires while waiting in reserve() -> rechecked before mark,
+    # unsent reservation is released and zero sends happen.
+    doc_d = await _seed_document(factory)
+    critique_d = await _seed_critique(factory, doc_d, status="running")
+    sends_d = 0
+
+    async def fake_d(self: Any, p: str, *a: Any, **kw: Any) -> AIMessage:
+        nonlocal sends_d
+        sends_d += 1
+        return AIMessage(content="must-not-send")
+
+    monkeypatch.setattr(ChatGoogleGenerativeAI, "ainvoke", fake_d)
+    real_journal_d = _journal(factory, job_kind="critique", job_id=critique_d)
+
+    class _ExpireDuringReserve:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(real_journal_d, name)
+
+        async def reserve(self, *args: Any, **kwargs: Any) -> None:
+            # Simulate document expiry while reserve waited for the daily-spend lock.
+            async with factory() as session:
+                await session.execute(
+                    update(UploadedDocument)
+                    .where(UploadedDocument.id == doc_d)
+                    .values(expires_at=datetime.now(UTC) - timedelta(seconds=1))
+                )
+                await session.commit()
+            await real_journal_d.reserve(*args, **kwargs)
+
+    model_d = GeminiReviewModel(_chat(), _serial_limiter()).governed(
+        make_document_job_governor(
+            journal=_ExpireDuringReserve(),  # type: ignore[arg-type]
+            model_id=CRITIQUE_MODEL_ID,
+            fence_check=lambda: is_fence_intact(
+                factory,
+                document_id=doc_d,
+                organization_id=ORG_A,
+                user_id=USER_A,
+                table=DOCUMENT_CRITIQUES,
+                job_id=critique_d,
+            ),
+        )
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await model_d.complete("expired-during-reserve")
+    assert sends_d == 0
+    (row_d,) = await _reservations(factory, owner_id=f"critique:{critique_d}")
+    assert row_d.dispatch_state == "reserved"
+    assert row_d.settlement_state == "released_unsent"
+
 
 # ---- Test 10: Exit path reconciles its own job only -----------------------
 

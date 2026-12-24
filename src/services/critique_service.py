@@ -333,6 +333,67 @@ def make_document_job_owner(
     )
 
 
+class _FencedCallJournal:
+    """Recheck the deletion fence after reservation, right before marking dispatch."""
+
+    def __init__(
+        self, inner: CallJournal, fence_check: Callable[[], Awaitable[bool]]
+    ) -> None:
+        self._inner = inner
+        self._fence_check = fence_check
+
+    async def reserve(
+        self,
+        call_id: str,
+        *,
+        tokens: int,
+        cost_usd: Decimal,
+        price_digest: str,
+        fencing_token: int | None = None,
+        attempt_ref: str | None = None,
+    ) -> None:
+        await self._inner.reserve(
+            call_id,
+            tokens=tokens,
+            cost_usd=cost_usd,
+            price_digest=price_digest,
+            fencing_token=fencing_token,
+            attempt_ref=attempt_ref,
+        )
+
+    async def mark_may_have_sent(
+        self, call_id: str, *, fencing_token: int | None = None
+    ) -> None:
+        if not await self._fence_check():
+            raise asyncio.CancelledError("document deletion fence invalidated")
+        await self._inner.mark_may_have_sent(call_id, fencing_token=fencing_token)
+
+    async def settle_known(
+        self,
+        call_id: str,
+        *,
+        tokens: int,
+        cost_usd: Decimal,
+        fencing_token: int | None = None,
+    ) -> bool:
+        return await self._inner.settle_known(
+            call_id,
+            tokens=tokens,
+            cost_usd=cost_usd,
+            fencing_token=fencing_token,
+        )
+
+    async def settle_unknown(
+        self, call_id: str, *, fencing_token: int | None = None
+    ) -> bool:
+        return await self._inner.settle_unknown(call_id, fencing_token=fencing_token)
+
+    async def release_unsent(
+        self, call_id: str, *, fencing_token: int | None = None
+    ) -> bool:
+        return await self._inner.release_unsent(call_id, fencing_token=fencing_token)
+
+
 def make_document_job_governor(
     *,
     journal: CallJournal,
@@ -340,11 +401,14 @@ def make_document_job_governor(
     fence_check: Callable[[], Awaitable[bool]] | None = None,
 ) -> ModelGovernor:
     """Wrap one review model send with deletion-fence re-check and ``invoke_model``."""
+    governed_journal: CallJournal = (
+        _FencedCallJournal(journal, fence_check) if fence_check is not None else journal
+    )
 
     async def govern(prompt: str, send: ModelSend) -> ModelReply:
         if fence_check is not None and not await fence_check():
             raise asyncio.CancelledError("document deletion fence invalidated")
-        ctx = ModelInvocationContext(journal=journal)
+        ctx = ModelInvocationContext(journal=governed_journal)
         pricing = DOCUMENT_MODEL_PRICING.get(model_id)
         if pricing is None:
 

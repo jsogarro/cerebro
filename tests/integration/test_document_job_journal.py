@@ -17,7 +17,7 @@ import pytest_asyncio
 from cryptography.fernet import Fernet
 from langchain_core.messages import AIMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from src.agents.critique.model import GeminiReviewModel
@@ -47,6 +47,7 @@ from src.services.critique_service import (
     make_document_job_governor,
     make_document_job_owner,
 )
+from src.services.document_fence import is_fence_intact
 from src.services.document_jobs import STALE_GRACE_S, run_job
 from src.services.gemini_limiter import RateLimiter
 from tests.integration.rls_fixtures import (
@@ -105,7 +106,11 @@ def _chat(model_id: str = CRITIQUE_MODEL_ID) -> ChatGoogleGenerativeAI:
 
 
 async def _seed_document(
-    factory: Factory, *, org: uuid.UUID, user: uuid.UUID
+    factory: Factory,
+    *,
+    org: uuid.UUID,
+    user: uuid.UUID,
+    expires_at: datetime | None = None,
 ) -> uuid.UUID:
     text = "Sample manuscript text for PostgreSQL journal testing."
     extracted = ExtractedText(text, (PageSpan(1, 0, len(text)),), "a" * 64, "b" * 64)
@@ -119,7 +124,7 @@ async def _seed_document(
             extractor_version="t",
             invisible_chars_removed=0,
             declared_authors=[],
-            expires_at=datetime.now(UTC) + timedelta(days=30),
+            expires_at=expires_at or (datetime.now(UTC) + timedelta(days=30)),
         )
         await session.commit()
         return doc.id
@@ -440,3 +445,108 @@ async def test_postgres_journal_round_trip_liveness_same_uuid_and_reconcile(
             .values(deletion_generation=UploadedDocument.deletion_generation)
         )
         await session.commit()
+
+
+async def test_document_expiry_while_waiting_on_spend_lock_releases_reservation_and_sends_nothing(
+    app: Factory, admin: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Holding the daily-spend lock across document expiry stops dispatch and releases the unsent row."""
+    expires_at = datetime.now(UTC) + timedelta(seconds=1.5)
+    doc_id = await _seed_document(app, org=ORG_A, user=USER_A, expires_at=expires_at)
+    critique_id = await _seed_critique(
+        app, doc_id, org=ORG_A, user=USER_A, status="running"
+    )
+    sends = 0
+
+    async def fake_ainvoke(self: Any, p: str, *a: Any, **kw: Any) -> AIMessage:
+        nonlocal sends
+        sends += 1
+        return AIMessage(content="must-not-send")
+
+    monkeypatch.setattr(ChatGoogleGenerativeAI, "ainvoke", fake_ainvoke)
+    journal = ModelCallReservationRepository(
+        app,
+        organization_id=ORG_A,
+        owner=make_document_job_owner(
+            "critique",
+            critique_id,
+            reserved_units=100_000,
+            model_id=CRITIQUE_MODEL_ID,
+        ),
+    )
+    model = GeminiReviewModel(
+        _chat(), RateLimiter(rate_limit=100, rate_period=60, max_concurrent=1)
+    ).governed(
+        make_document_job_governor(
+            journal=journal,
+            model_id=CRITIQUE_MODEL_ID,
+            fence_check=lambda: is_fence_intact(
+                app,
+                document_id=doc_id,
+                organization_id=ORG_A,
+                user_id=USER_A,
+                table=DOCUMENT_CRITIQUES,
+                job_id=critique_id,
+            ),
+        )
+    )
+
+    lock_acquired = asyncio.Event()
+    release_lock = asyncio.Event()
+
+    async def hold_spend_lock() -> None:
+        async with admin() as lock_session, lock_session.begin():
+            await lock_session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                {"key": f"daily-spend:{ORG_A}"},
+            )
+            lock_acquired.set()
+            await release_lock.wait()
+
+    lock_task = asyncio.create_task(hold_spend_lock())
+    await asyncio.wait_for(lock_acquired.wait(), timeout=10.0)
+    try:
+        call_task = asyncio.create_task(model.complete("expired-manuscript"))
+        # Wait until reserve() is waiting on the advisory lock (past the initial fence check).
+        waiting = 0
+        deadline = asyncio.get_running_loop().time() + 10.0
+        while asyncio.get_running_loop().time() < deadline:
+            async with admin() as probe:
+                waiting = int(
+                    await probe.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_locks "
+                            "WHERE locktype = 'advisory' AND NOT granted"
+                        )
+                    )
+                    or 0
+                )
+            if waiting:
+                break
+            await asyncio.sleep(0.02)
+        assert waiting > 0, "reserve() did not block on the daily-spend advisory lock"
+
+        # Hold the spend lock past the document's real wall-clock expiry.
+        remaining = (expires_at - datetime.now(UTC)).total_seconds()
+        if remaining > 0:
+            await asyncio.sleep(remaining + 0.1)
+    finally:
+        release_lock.set()
+        await asyncio.wait_for(lock_task, timeout=10.0)
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(call_task, timeout=10.0)
+
+    assert sends == 0
+    async with tenant_session(app, ORG_A) as session:
+        (row,) = list(
+            (
+                await session.execute(
+                    select(ModelCallReservation).where(
+                        ModelCallReservation.owner_id == f"critique:{critique_id}"
+                    )
+                )
+            ).scalars()
+        )
+    assert row.dispatch_state == "reserved"
+    assert row.settlement_state == "released_unsent"
