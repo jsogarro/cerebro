@@ -214,6 +214,16 @@ class UploadedDocumentRepository:
         row = (await self._session.execute(query)).scalar_one_or_none()
         if row is None:
             return None
+        # Re-check expiry after acquiring FOR SHARE: the query bound its
+        # timestamp before blocking, so a delayed attach could otherwise resume
+        # after the retention clear committed and attach to an expired upload.
+        expires_at = (
+            row.expires_at
+            if row.expires_at.tzinfo
+            else row.expires_at.replace(tzinfo=UTC)
+        )
+        if expires_at <= datetime.now(UTC):
+            return None
         try:
             body = self._decrypt(row.text_enc)
         except UndecryptableDocumentError:

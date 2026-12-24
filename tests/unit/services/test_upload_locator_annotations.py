@@ -36,6 +36,7 @@ from src.core.contracts import (
     ProducerKind,
     TrustClassification,
 )
+from src.core.memory_encryption import MemoryEncryption
 from src.core.tools.secrets import NullSecretProvider
 from src.middleware.auth_middleware import get_jwt_service
 from src.middleware.tenant_context import TenantContext, get_tenant_context
@@ -49,6 +50,10 @@ from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.evidence_repository import EvidenceRepository
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 from src.services import document_ingestion as di
+from src.services.document_evidence_service import (
+    DocumentEvidenceError,
+    attach_document_as_evidence,
+)
 
 TOKEN = "test-token"
 KEY = Fernet.generate_key().decode()
@@ -836,3 +841,65 @@ async def test_duplicate_span_annotations_do_not_block_deletion(
     dump = await _dump_agent_evidence(factory)
     assert SENTINEL not in dump
     assert "Sentinel-Heading-9b1c" not in dump
+
+
+async def test_delayed_attach_rechecks_expiry_after_lock_and_refuses_expired_upload(
+    client: httpx.AsyncClient,
+    factory: async_sessionmaker[AsyncSession],
+) -> None:
+    run_id = "run-r5-delayed-attach"
+    await _seed_run(factory, run_id=run_id)
+    doc_id = await _upload(client)
+
+    expires_at = datetime.now(UTC) + timedelta(milliseconds=80)
+    async with factory() as session:
+        await session.execute(
+            update(UploadedDocument)
+            .where(UploadedDocument.id == doc_id)
+            .values(expires_at=expires_at)
+        )
+        await session.commit()
+
+    cipher = MemoryEncryption(KEY, env_fallback=False)
+    delayed = False
+
+    async with factory() as attach_session:
+        real_execute = attach_session.execute
+
+        async def _delayed_execute(statement: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal delayed
+            if not delayed and "uploaded_documents" in str(statement):
+                delayed = True
+                # Advance past expires_at and commit the retention clear step
+                # after get_owned_for_share already bound its pre-lock timestamp.
+                while datetime.now(UTC) <= expires_at:
+                    await asyncio.sleep(0.02)
+                cleared = await di._clear_expired_upload_annotations(
+                    factory, [(doc_id, ORG_A)]
+                )
+                assert cleared == {doc_id}
+            return await real_execute(statement, *args, **kwargs)
+
+        attach_session.execute = _delayed_execute  # type: ignore[method-assign]
+        with pytest.raises(DocumentEvidenceError) as exc_info:
+            await attach_document_as_evidence(
+                attach_session,
+                cipher=cipher,
+                organization_id=ORG_A,
+                user_id=USER_A,
+                document_id=doc_id,
+                run_id=run_id,
+                locator=ANNOTATED_LOCATOR,
+            )
+        assert exc_info.value.code == "document_not_found"
+
+    assert delayed is True
+
+    # Maintenance purge removes the cleared document; no annotated row exists.
+    async with factory() as maint_session:
+        purged = await UploadedDocumentRepository(maint_session, None).purge_expired(
+            datetime.now(UTC), document_ids={doc_id}
+        )
+        await maint_session.commit()
+    assert int(purged) == 1
+    assert SENTINEL not in await _dump_agent_evidence(factory)
