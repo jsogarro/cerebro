@@ -188,12 +188,6 @@ class _StubCitationTool:
         return {"resolved": False, "reason": "not_found", "record": None}
 
 
-class _StubKnowledgeGraph:
-    async def execute(self, **kwargs: Any) -> dict[str, Any]:
-        del kwargs
-        return {"success": True, "graph": {"nodes": 0, "edges": 0}, "entities": []}
-
-
 class _StubJWTService:
     async def validate_token(self, token: str) -> TokenPayload:
         now = datetime.now(UTC)
@@ -214,13 +208,11 @@ def _stub_toolset(
 ) -> tuple[_StubAcademicSearch, _StubCitationTool]:
     search_tool = search or _StubAcademicSearch([[]])
     citation_tool = citation or _StubCitationTool()
-    kg_tool = _StubKnowledgeGraph()
     monkeypatch.setattr(
         "src.agents.integrations.mcp_integration.ResearchToolSet",
         lambda: ResearchToolSet(
             academic_search=search_tool,
             citation=citation_tool,
-            knowledge_graph=kg_tool,
         ),
     )
     return search_tool, citation_tool
