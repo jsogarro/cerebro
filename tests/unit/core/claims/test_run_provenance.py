@@ -1524,10 +1524,12 @@ async def test_run_read_service_provenance_postgres_repeatable_read_order(
     monkeypatch.setattr(_provenance_loader, "_load_records_on_connection", _fake_load)
 
     # Route-owned scope resets the empty get_tenant_context transaction into
-    # REPEATABLE READ + RLS, then service.provenance() preserves it.
+    # REPEATABLE READ + RLS, preserves it during the load, and closes it once
+    # records are detached.
+    route_sess = _FakePgOrderSession(events, in_tx=True)
     route_svc = await _provenance_service(
         tenant_context=TenantContext(user_id="u-1", organization_id=str(ORG_A)),
-        session=_FakePgOrderSession(events, in_tx=True),  # type: ignore[arg-type]
+        session=route_sess,  # type: ignore[arg-type]
     )
     doc = await route_svc.provenance("run-1")
     assert "prefix" in doc
@@ -1536,7 +1538,9 @@ async def test_run_read_service_provenance_postgres_repeatable_read_order(
         "connection:REPEATABLE READ",
         f"execute:{{'organization_id': '{ORG_A}'}}",
         "load",
+        "rollback",
     ]
+    assert not route_sess.in_transaction()
 
     # Direct service call with a clean session opens REPEATABLE READ without
     # installing a tenant GUC (preserving deny-all on unscoped sessions) and
@@ -7103,7 +7107,7 @@ async def test_begin_repeatable_read_tenant_transaction_helper() -> None:
     # Active PG transaction: rolls back, opens REPEATABLE READ, sets RLS org.
     events: list[str] = []
     pg_active = _FakePgOrderSession(events, in_tx=True)
-    await begin_repeatable_read_tenant_transaction(pg_active, ORG_A)  # type: ignore[arg-type]
+    assert await begin_repeatable_read_tenant_transaction(pg_active, ORG_A) is True  # type: ignore[arg-type]
     assert events == [
         "rollback",
         "connection:REPEATABLE READ",
@@ -7113,7 +7117,7 @@ async def test_begin_repeatable_read_tenant_transaction_helper() -> None:
     # Clean PG session: skips rollback, opens REPEATABLE READ, sets RLS org.
     events.clear()
     pg_clean = _FakePgOrderSession(events, in_tx=False)
-    await begin_repeatable_read_tenant_transaction(pg_clean, str(ORG_A))  # type: ignore[arg-type]
+    assert await begin_repeatable_read_tenant_transaction(pg_clean, str(ORG_A)) is True  # type: ignore[arg-type]
     assert events == [
         "connection:REPEATABLE READ",
         f"execute:{{'organization_id': '{ORG_A}'}}",
@@ -7127,5 +7131,104 @@ async def test_begin_repeatable_read_tenant_transaction_helper() -> None:
             return SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
 
     sqlite_sess = _FakeSqliteSession(sqlite_events, in_tx=True)
-    await begin_repeatable_read_tenant_transaction(sqlite_sess, ORG_A)  # type: ignore[arg-type]
+    assert await begin_repeatable_read_tenant_transaction(sqlite_sess, ORG_A) is False  # type: ignore[arg-type]
     assert sqlite_events == []
+
+
+@pytest.mark.asyncio
+async def test_route_provenance_closes_postgres_snapshot_before_builder_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import threading
+
+    from src.api.routes.runs import _provenance_service
+    from src.api.services import run_read_service as svc_mod
+    from src.core.claims import _provenance_loader
+    from src.middleware.tenant_context import TenantContext
+
+    records = _make_fixture_records()
+    events: list[str] = []
+
+    async def _fake_load(conn: Any, spec: Any) -> RunProvenanceRecords:
+        events.append("load")
+        return records
+
+    monkeypatch.setattr(_provenance_loader, "_load_records_on_connection", _fake_load)
+
+    loop = asyncio.get_running_loop()
+    in_builder = asyncio.Event()
+    release_builder = threading.Event()
+
+    def _blocked_build(
+        recs: RunProvenanceRecords, *, known_secret_values: frozenset[str] = frozenset()
+    ) -> dict[str, Any]:
+        loop.call_soon_threadsafe(in_builder.set)
+        assert release_builder.wait(timeout=5.0), "builder release timed out"
+        return build_run_provenance(recs, known_secret_values=known_secret_values)
+
+    monkeypatch.setattr(svc_mod, "build_run_provenance", _blocked_build)
+
+    # 1. Route-owned PostgreSQL snapshot must be closed BEFORE builder starts.
+    route_sess = _FakePgOrderSession(events, in_tx=True)
+    route_svc = await _provenance_service(
+        tenant_context=TenantContext(user_id="u-1", organization_id=str(ORG_A)),
+        session=route_sess,  # type: ignore[arg-type]
+    )
+    task = asyncio.create_task(route_svc.provenance("run-1"))
+    await asyncio.wait_for(in_builder.wait(), timeout=5.0)
+    try:
+        assert not route_sess.in_transaction(), (
+            "route-owned PostgreSQL snapshot stayed open while builder ran"
+        )
+        assert events == [
+            "rollback",
+            "connection:REPEATABLE READ",
+            f"execute:{{'organization_id': '{ORG_A}'}}",
+            "load",
+            "rollback",
+        ]
+    finally:
+        release_builder.set()
+    doc = await task
+    assert "prefix" in doc
+    assert not route_sess.in_transaction()
+
+    # 2. Direct caller with active REPEATABLE READ tx must remain untouched while
+    # builder runs and after provenance() returns.
+    events.clear()
+    in_builder.clear()
+    release_builder.clear()
+    direct_sess = _FakePgOrderSession(events, in_tx=True, isolation="repeatable read")
+    direct_svc = svc_mod.RunReadService(direct_sess, str(ORG_A))  # type: ignore[arg-type]
+    direct_task = asyncio.create_task(direct_svc.provenance("run-1"))
+    await asyncio.wait_for(in_builder.wait(), timeout=5.0)
+    try:
+        assert direct_sess.in_transaction()
+        assert events == ["load"]
+    finally:
+        release_builder.set()
+    doc_direct = await direct_task
+    assert "prefix" in doc_direct
+    assert direct_sess.in_transaction()
+    assert events == ["load"]
+
+    # 3. Route-owned snapshot is also closed when the run is not found.
+    events.clear()
+
+    async def _fake_load_none(conn: Any, spec: Any) -> None:
+        events.append("load_none")
+        return None
+
+    monkeypatch.setattr(
+        _provenance_loader, "_load_records_on_connection", _fake_load_none
+    )
+    not_found_sess = _FakePgOrderSession(events, in_tx=True)
+    not_found_svc = await _provenance_service(
+        tenant_context=TenantContext(user_id="u-1", organization_id=str(ORG_A)),
+        session=not_found_sess,  # type: ignore[arg-type]
+    )
+    with pytest.raises(svc_mod.RunNotFoundError):
+        await not_found_svc.provenance("missing-run")
+    assert not not_found_sess.in_transaction()
+    assert events[-2:] == ["load_none", "rollback"]

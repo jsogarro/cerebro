@@ -6661,8 +6661,8 @@ async def test_run_provenance_postgres_service_preserves_caller_tx_and_route_use
     assert not clean_sess.in_transaction()
 
     # Case 4: Route-owned provenance dependency resets the empty transaction opened by
-    # get_tenant_context into a REPEATABLE READ + RLS snapshot, and service.provenance()
-    # then preserves that transaction without rolling back again.
+    # get_tenant_context into a REPEATABLE READ + RLS snapshot, preserves it during the
+    # load, and releases it once records are detached before building.
     route_sess = _FakePgRouteSession(in_tx=True)
     route_dep = getattr(runs_route, "_provenance_service", None)
     assert route_dep is not None, (
@@ -6683,7 +6683,8 @@ async def test_run_provenance_postgres_service_preserves_caller_tx_and_route_use
     assert (
         doc4["activity"]["cerebro:run.pg-unit-run"]["cerebro:run_id"] == "pg-unit-run"
     )
-    assert route_sess.events == [("connection", None)]
+    assert route_sess.events == [("connection", None), ("rollback",)]
+    assert not route_sess.in_transaction()
 
 
 async def test_run_provenance_api_redacts_configured_secret_in_claim_id_and_crb_pat_in_uri(

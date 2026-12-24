@@ -110,10 +110,14 @@ async def _provenance_service(
     tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
     session: AsyncSession = SessionDep,
 ) -> RunReadService:
-    await begin_repeatable_read_tenant_transaction(
+    opened_snapshot = await begin_repeatable_read_tenant_transaction(
         session, tenant_context.organization_id
     )
-    return RunReadService(session, tenant_context.organization_id)
+    return RunReadService(
+        session,
+        tenant_context.organization_id,
+        release_provenance_snapshot=opened_snapshot,
+    )
 
 
 async def _read(

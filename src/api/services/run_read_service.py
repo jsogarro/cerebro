@@ -312,9 +312,16 @@ def _verified_report_content(artifact: Any) -> Any | None:
 
 
 class RunReadService:
-    def __init__(self, session: AsyncSession, organization_id: str) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        organization_id: str,
+        *,
+        release_provenance_snapshot: bool = False,
+    ) -> None:
         self._session = session
         self._org = uuid.UUID(organization_id)
+        self._release_provenance_snapshot = release_provenance_snapshot
         self._runs = RunLifecycleRepository(session)
         self._snapshots = RunConfigSnapshotRepository(session)
         self._artifacts = ArtifactRepository(session)
@@ -624,11 +631,15 @@ class RunReadService:
 
     async def provenance(self, run_id: str) -> dict[str, Any]:
         """Project a tenant-scoped run into a W3C PROV-JSON document."""
-        records = await load_run_provenance_records(
-            self._session,
-            run_id=run_id,
-            organization_id=self._org,
-        )
+        try:
+            records = await load_run_provenance_records(
+                self._session,
+                run_id=run_id,
+                organization_id=self._org,
+            )
+        finally:
+            if self._release_provenance_snapshot and self._session.in_transaction():
+                await self._session.rollback()
         if records is None:
             raise RunNotFoundError(run_id)
         return await asyncio.to_thread(
