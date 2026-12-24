@@ -7045,3 +7045,40 @@ def test_build_run_provenance_scales_with_1kb_percent_encoded_queries() -> None:
         doc["entity"]["cerebro:evidence.ev-pct-0"]["cerebro:source_uri"]
         == evidence_rows[0].source_uri
     )
+
+
+@pytest.mark.asyncio
+async def test_begin_repeatable_read_tenant_transaction_helper() -> None:
+    from types import SimpleNamespace
+
+    from src.models.db.session import begin_repeatable_read_tenant_transaction
+
+    # Active PG transaction: rolls back, opens REPEATABLE READ, sets RLS org.
+    events: list[str] = []
+    pg_active = _FakePgOrderSession(events, in_tx=True)
+    await begin_repeatable_read_tenant_transaction(pg_active, ORG_A)  # type: ignore[arg-type]
+    assert events == [
+        "rollback",
+        "connection:REPEATABLE READ",
+        f"execute:{{'organization_id': '{ORG_A}'}}",
+    ]
+
+    # Clean PG session: skips rollback, opens REPEATABLE READ, sets RLS org.
+    events.clear()
+    pg_clean = _FakePgOrderSession(events, in_tx=False)
+    await begin_repeatable_read_tenant_transaction(pg_clean, str(ORG_A))  # type: ignore[arg-type]
+    assert events == [
+        "connection:REPEATABLE READ",
+        f"execute:{{'organization_id': '{ORG_A}'}}",
+    ]
+
+    # Non-PostgreSQL dialect: no-op.
+    sqlite_events: list[str] = []
+
+    class _FakeSqliteSession(_FakePgOrderSession):
+        def get_bind(self) -> Any:
+            return SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
+
+    sqlite_sess = _FakeSqliteSession(sqlite_events, in_tx=True)
+    await begin_repeatable_read_tenant_transaction(sqlite_sess, ORG_A)  # type: ignore[arg-type]
+    assert sqlite_events == []

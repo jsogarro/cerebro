@@ -241,6 +241,28 @@ def scope_to_organization(
     event.listen(session.sync_session, "after_begin", _scope_to(str(organization_id)))
 
 
+async def begin_repeatable_read_tenant_transaction(
+    session: AsyncSession,
+    organization_id: str | uuid.UUID,
+) -> None:
+    """Open a PostgreSQL REPEATABLE READ transaction with RLS tenant context set.
+
+    No-op on non-PostgreSQL dialects. If ``session`` already holds an empty
+    transaction (such as one opened by ``get_tenant_context``), it is rolled
+    back first so the isolation level takes effect before the snapshot begins.
+    """
+    bind = session.get_bind()
+    if bind is None or bind.dialect.name != "postgresql":
+        return
+    if session.in_transaction():
+        await session.rollback()
+    await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+    await session.execute(
+        text("SELECT set_config('app.current_org_id', :organization_id, true)"),
+        {"organization_id": str(organization_id)},
+    )
+
+
 def _scope_to(organization_id: str) -> Callable[[Any, Any, Any], None]:
     def apply(_session: Any, _transaction: Any, connection: Any) -> None:
         if connection.dialect.name == "postgresql":
@@ -280,6 +302,7 @@ SessionDep = Depends(get_session, scope="function")
 
 __all__ = [
     "SessionDep",
+    "begin_repeatable_read_tenant_transaction",
     "close_db",
     "get_maintenance_session_factory",
     "get_session",

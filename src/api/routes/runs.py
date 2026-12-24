@@ -50,12 +50,11 @@ from src.api.services.workflow_launch_service import (
 )
 from src.core.claims.run_provenance import ProvenanceTooLargeError
 from src.core.contracts.states import RunStatus
-from src.middleware.tenant_context import (
-    TenantContext,
-    get_tenant_context,
-    set_postgres_tenant_context,
+from src.middleware.tenant_context import TenantContext, get_tenant_context
+from src.models.db.session import (
+    SessionDep,
+    begin_repeatable_read_tenant_transaction,
 )
-from src.models.db.session import SessionDep
 from src.models.research_project import ResearchProject, ResearchQuery
 from src.repositories.research_repository import ResearchRepository
 
@@ -112,16 +111,9 @@ async def _provenance_service(
     tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
     session: AsyncSession = SessionDep,
 ) -> RunReadService:
-    bind = session.get_bind()
-    if bind is not None and bind.dialect.name == "postgresql":
-        # Reset the empty transaction opened by get_tenant_context so this
-        # route-owned read runs in one REPEATABLE READ snapshot with RLS set.
-        if session.in_transaction():
-            await session.rollback()
-        await session.connection(
-            execution_options={"isolation_level": "REPEATABLE READ"}
-        )
-        await set_postgres_tenant_context(session, tenant_context.organization_id)
+    await begin_repeatable_read_tenant_transaction(
+        session, tenant_context.organization_id
+    )
     return RunReadService(session, tenant_context.organization_id)
 
 
@@ -156,34 +148,29 @@ async def create_run(
         )
         project: ResearchProject | None = None
         if payload.project_id is not None:
-            try:
-                db_project = await ResearchRepository(session).get_for_user(
-                    payload.project_id,
-                    user_id=tenant_context.user_id,
-                    organization_id=tenant_context.organization_id,
+            db_project = await ResearchRepository(session).get_for_user(
+                payload.project_id,
+                user_id=tenant_context.user_id,
+                organization_id=tenant_context.organization_id,
+            )
+            if db_project is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail={
+                        "code": "PROJECT_NOT_FOUND",
+                        "message": "Project was not found",
+                    },
                 )
-                if db_project is None:
-                    raise HTTPException(
-                        status_code=status.HTTP_404_NOT_FOUND,
-                        detail={
-                            "code": "PROJECT_NOT_FOUND",
-                            "message": "Project was not found",
-                        },
-                    )
-                domains = [str(d) for d in (db_project.domains or []) if str(d).strip()]
-                project = ResearchProject(
-                    id=db_project.id,
-                    title=db_project.title,
-                    query=ResearchQuery(
-                        text=payload.objective.strip() or db_project.title,
-                        domains=domains or ["research"],
-                    ),
-                    user_id=tenant_context.user_id,
-                )
-            finally:
-                # Release the validation read snapshot and pooled checkout
-                # before WorkflowLaunchService opens its own tenant_session.
-                await session.rollback()
+            domains = [str(d) for d in (db_project.domains or []) if str(d).strip()]
+            project = ResearchProject(
+                id=db_project.id,
+                title=db_project.title,
+                query=ResearchQuery(
+                    text=payload.objective.strip() or db_project.title,
+                    domains=domains or ["research"],
+                ),
+                user_id=tenant_context.user_id,
+            )
 
         launch_request = WorkflowLaunchRequest(
             workflow_id=payload.workflow_id,
@@ -206,6 +193,11 @@ async def create_run(
             payload.project_id
         ):
             raise WorkflowIdempotencyConflictError()
+
+        # Release any read snapshot opened for project_id validation so the
+        # freshly committed run rows from WorkflowLaunchService are visible.
+        if payload.project_id is not None:
+            await session.rollback()
 
         summary = await RunReadService(session, tenant_context.organization_id).get_run(
             launch_result.run_id
