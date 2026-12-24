@@ -860,8 +860,17 @@ class TestReviewHardeningRegressions:
         assert b"host: arxiv.org\r\n" in sent_wire
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "content_length_headers",
+        [
+            [("content-length", "400")],
+            [("content-length", "10"), ("content-length", "400")],
+            [("content-length", "10, 400")],
+        ],
+        ids=["single", "repeated-headers", "comma-separated"],
+    )
     async def test_streaming_rejects_oversized_content_length_without_reading_body(
-        self,
+        self, content_length_headers: list[tuple[str, str]]
     ) -> None:
         from src.core.tools.spec import ToolCallContext
 
@@ -870,7 +879,10 @@ class TestReviewHardeningRegressions:
             transport=httpx.MockTransport(
                 lambda _req: httpx.Response(
                     200,
-                    headers={"content-length": "400", "content-type": "text/plain"},
+                    headers=[
+                        *content_length_headers,
+                        ("content-type", "text/plain"),
+                    ],
                     stream=stream,
                 )
             )
