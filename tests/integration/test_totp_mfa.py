@@ -87,7 +87,7 @@ class _AuditSpy:
 
 @pytest.fixture(name="url", scope="module")
 def url_fixture() -> Iterator[str]:
-    with managed_postgres_container(image="postgres:16-alpine") as server:
+    with managed_postgres_container(image="pgvector/pgvector:pg16") as server:
         host, port = server.get_container_host_ip(), server.get_exposed_port(5432)
         url = f"postgresql://{server.username}:{server.password}@{host}:{port}/{server.dbname}"
         result = subprocess.run(

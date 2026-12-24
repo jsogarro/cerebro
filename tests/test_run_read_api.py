@@ -8794,7 +8794,7 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
     )
     from tests.integration.container_lifecycle import managed_postgres_container
 
-    with managed_postgres_container(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="pgvector/pgvector:pg16") as container:
         pg_url = (
             f"postgresql+asyncpg://{container.username}:{container.password}@"
             f"{container.get_container_host_ip()}:{container.get_exposed_port(5432)}"
