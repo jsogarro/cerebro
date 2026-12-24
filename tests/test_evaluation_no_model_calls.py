@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import httpx2
 import pytest
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -60,6 +61,51 @@ def _write_pinned(tmp_path: Path, name: str, payload: object) -> tuple[str, str]
     path = tmp_path / name
     path.write_text(text)
     return str(path), hashlib.sha256(text.encode()).hexdigest()
+
+
+def _install_transport_counter(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    transport_calls: list[str] = []
+
+    async def count_async_httpx(
+        self: Any, request: Any, *args: Any, **kw: Any
+    ) -> Any:
+        transport_calls.append(f"{type(self).__module__}.{type(self).__name__}:{request.url}")
+        raise AssertionError(f"unexpected async HTTP call to {request.url}")
+
+    def count_sync_httpx(self: Any, request: Any, *args: Any, **kw: Any) -> Any:
+        transport_calls.append(f"{type(self).__module__}.{type(self).__name__}:{request.url}")
+        raise AssertionError(f"unexpected sync HTTP call to {request.url}")
+
+    def count_urlopen(url: Any, *args: Any, **kw: Any) -> Any:
+        transport_calls.append(f"urllib:{url}")
+        raise AssertionError(f"unexpected urllib call to {url}")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", count_async_httpx)
+    monkeypatch.setattr(httpx.Client, "send", count_sync_httpx)
+    monkeypatch.setattr(httpx2.AsyncClient, "send", count_async_httpx)
+    monkeypatch.setattr(httpx2.Client, "send", count_sync_httpx)
+    monkeypatch.setattr(urllib.request, "urlopen", count_urlopen)
+    return transport_calls
+
+
+async def test_transport_counter_intercepts_gemini_sdk_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Positive control: Gemini SDK async and sync requests reach the transport counter without network."""
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    transport_calls = _install_transport_counter(monkeypatch)
+    chat = ChatGoogleGenerativeAI(
+        model="gemini-2.5-flash",
+        google_api_key="test-key",
+        max_retries=1,
+    )
+    with pytest.raises(AssertionError, match="unexpected async HTTP call"):
+        await chat.ainvoke("probe-async")
+    with pytest.raises(AssertionError, match="unexpected sync HTTP call"):
+        chat.invoke("probe-sync")
+    assert len(transport_calls) == 2
+    assert all("generativelanguage.googleapis.com" in c for c in transport_calls)
 
 
 async def test_standalone_evaluators_make_zero_transport_calls(
@@ -200,25 +246,7 @@ async def test_standalone_evaluators_make_zero_transport_calls(
             )
             await session.commit()
 
-        transport_calls: list[str] = []
-
-        async def count_async_httpx(
-            self: Any, request: Any, *args: Any, **kw: Any
-        ) -> Any:
-            transport_calls.append(f"httpx.AsyncClient:{request.url}")
-            raise AssertionError(f"unexpected async HTTP call to {request.url}")
-
-        def count_sync_httpx(self: Any, request: Any, *args: Any, **kw: Any) -> Any:
-            transport_calls.append(f"httpx.Client:{request.url}")
-            raise AssertionError(f"unexpected sync HTTP call to {request.url}")
-
-        def count_urlopen(url: Any, *args: Any, **kw: Any) -> Any:
-            transport_calls.append(f"urllib:{url}")
-            raise AssertionError(f"unexpected urllib call to {url}")
-
-        monkeypatch.setattr(httpx.AsyncClient, "send", count_async_httpx)
-        monkeypatch.setattr(httpx.Client, "send", count_sync_httpx)
-        monkeypatch.setattr(urllib.request, "urlopen", count_urlopen)
+        transport_calls = _install_transport_counter(monkeypatch)
 
         dispatcher = EvaluationDispatcher(
             session_factory=factory, registry=registry, clock=lambda: NOW
