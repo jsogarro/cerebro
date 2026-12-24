@@ -522,7 +522,7 @@ def _migration_server() -> Iterator[_MigrationServer]:
         yield _MigrationServer(url=_normalize_server_url(url), is_ephemeral=False)
         return
 
-    with managed_postgres_container(image="postgres:16-alpine") as container:
+    with managed_postgres_container(image="pgvector/pgvector:pg16") as container:
         raw_url = (
             f"postgresql://{container.username}:{container.password}"
             f"@{container.get_container_host_ip()}:{container.get_exposed_port(5432)}"
