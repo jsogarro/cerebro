@@ -102,6 +102,16 @@ literature_selection_tokens_total = Counter(
     ["category"],
 )
 
+work_identity_conflicts_total = Counter(
+    "cerebro_work_identity_conflicts_total",
+    "Work identity resolutions skipped because identifiers pointed at multiple works",
+)
+
+work_identity_resolution_failures_total = Counter(
+    "cerebro_work_identity_resolution_failures_total",
+    "Work identity resolution attempts that raised inside the recorder savepoint",
+)
+
 
 @dataclass(frozen=True)
 class LLMCallMetrics:
