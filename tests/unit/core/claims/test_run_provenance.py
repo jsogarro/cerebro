@@ -6084,9 +6084,9 @@ def test_build_run_provenance_fails_closed_on_deeply_nested_jose_header_recursio
 
 
 @pytest.mark.asyncio
-async def test_postgres_autocommit_detection_and_restore_real_async_connection() -> (
-    None
-):
+async def test_postgres_autocommit_detection_and_restore_real_async_connection(
+    tmp_path: Any,
+) -> None:
     from sqlalchemy.ext.asyncio import create_async_engine
 
     from src.core.claims._provenance_loader import (
@@ -6095,7 +6095,9 @@ async def test_postgres_autocommit_detection_and_restore_real_async_connection()
     )
 
     # 1. Default engine + explicit connection AUTOCOMMIT detects AUTOCOMMIT and restores it.
-    default_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    default_engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'autocommit_default.db'}"
+    )
     try:
         async with default_engine.connect() as conn:
             assert not hasattr(conn, "get_execution_options")
@@ -6119,7 +6121,8 @@ async def test_postgres_autocommit_detection_and_restore_real_async_connection()
 
     # 2. Engine default AUTOCOMMIT + explicit connection SERIALIZABLE is NOT autocommit.
     ac_engine = create_async_engine(
-        "sqlite+aiosqlite:///:memory:", isolation_level="AUTOCOMMIT"
+        f"sqlite+aiosqlite:///{tmp_path / 'autocommit_eng.db'}",
+        isolation_level="AUTOCOMMIT",
     )
     try:
         async with ac_engine.connect() as conn:
@@ -6132,7 +6135,9 @@ async def test_postgres_autocommit_detection_and_restore_real_async_connection()
 
     # 3. Engine created via execution_options(isolation_level="AUTOCOMMIT") detects
     # AUTOCOMMIT by default and respects per-connection override to SERIALIZABLE.
-    base_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    base_engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'autocommit_base.db'}"
+    )
     try:
         opt_ac_engine = base_engine.execution_options(isolation_level="AUTOCOMMIT")
         async with opt_ac_engine.connect() as conn:
@@ -6341,9 +6346,9 @@ async def test_load_run_provenance_records_rejects_active_pg_autocommit_even_whe
 
 
 @pytest.mark.asyncio
-async def test_begin_postgres_repeatable_read_on_connection_orders_before_existing_after_begin() -> (
-    None
-):
+async def test_begin_postgres_repeatable_read_on_connection_orders_before_existing_after_begin(
+    tmp_path: Any,
+) -> None:
     from sqlalchemy import event, text
     from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
     from sqlalchemy.orm import Session as SyncSession
@@ -6352,7 +6357,7 @@ async def test_begin_postgres_repeatable_read_on_connection_orders_before_existi
         _begin_postgres_repeatable_read_on_connection,
     )
 
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'rr_order.db'}")
     try:
         async with engine.connect() as conn:
             executed: list[str] = []
@@ -6447,6 +6452,7 @@ async def _reset_session_and_conn(sess: Any, conn: Any) -> None:
 @pytest.mark.parametrize("join_mode", ("conditional_savepoint", "create_savepoint"))
 async def test_begin_postgres_repeatable_read_on_connection_handles_session_level_isolation_level_and_restores_on_failure(
     join_mode: str,
+    tmp_path: Any,
 ) -> None:
     from sqlalchemy import event, text
     from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
@@ -6456,7 +6462,9 @@ async def test_begin_postgres_repeatable_read_on_connection_handles_session_leve
         _begin_postgres_repeatable_read_on_connection,
     )
 
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / f'rr_iso_{join_mode}.db'}"
+    )
     try:
         async with engine.connect() as conn:
             executed: list[str] = []

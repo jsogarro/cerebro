@@ -1694,3 +1694,164 @@ async def test_provenance_unscoped_tenant_session_stays_deny_all_and_direct_load
             await app_engine.dispose()
     finally:
         await admin.dispose()
+
+
+async def test_provenance_cancellation_cleans_up_loader_tx_and_preserves_caller_tx_on_postgres(
+    admin_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from datetime import UTC, datetime
+
+    from sqlalchemy import select
+
+    from src.core.claims.run_provenance import load_run_provenance_records
+    from src.middleware.tenant_context import set_postgres_tenant_context
+    from src.models.db.run_lifecycle import AgentRun
+    from src.models.db.session import tenant_session
+    from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+
+    admin = create_async_engine(
+        admin_url.replace("postgresql://", "postgresql+asyncpg://")
+    )
+    org_a_uuid = uuid.UUID(ORG_A)
+    t0 = datetime(2026, 11, 7, tzinfo=UTC)
+    try:
+        async with async_sessionmaker(admin, expire_on_commit=False)() as seed:
+            await seed.execute(text("SET session_replication_role = replica"))
+            await _seed_provenance_run(
+                seed,
+                ORG_A,
+                "prov-rls-cancel-target",
+                upload_uri="uploaded-document://eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+            )
+            await _seed_provenance_run(
+                seed,
+                ORG_A,
+                "prov-rls-cancel-other",
+                upload_uri="uploaded-document://ffffffff-ffff-ffff-ffff-ffffffffffff",
+            )
+            await seed.commit()
+
+        app_engine = create_async_engine(_role_url(admin_url, "cerebro_app"))
+        factory = async_sessionmaker(app_engine, expire_on_commit=False)
+        orig_get_run = RunLifecycleRepository.get_run
+        try:
+            # 1) Loader-owned REPEATABLE READ snapshot cancelled mid-load rolls back
+            # cleanly and preserves unrelated caller-loaded identity-map objects.
+            entered = asyncio.Event()
+            armed = [True]
+
+            async def _cancel_on_get_run(
+                self: RunLifecycleRepository,
+                run_id: str,
+                *,
+                organization_id: object = None,
+            ) -> object:
+                if armed[0] and run_id == "prov-rls-cancel-target":
+                    armed[0] = False
+                    entered.set()
+                    await asyncio.Future()
+                return await orig_get_run(
+                    self,
+                    run_id,
+                    organization_id=organization_id,  # type: ignore[arg-type]
+                )
+
+            with monkeypatch.context() as mp:
+                mp.setattr(RunLifecycleRepository, "get_run", _cancel_on_get_run)
+
+                async with tenant_session(factory, ORG_A) as sess:
+                    other = (
+                        await sess.execute(
+                            select(AgentRun).where(
+                                AgentRun.run_id == "prov-rls-cancel-other"
+                            )
+                        )
+                    ).scalar_one()
+                    await sess.commit()
+                    assert not sess.in_transaction()
+
+                    task = asyncio.create_task(
+                        load_run_provenance_records(
+                            sess,
+                            run_id="prov-rls-cancel-target",
+                            organization_id=ORG_A,
+                        )
+                    )
+                    await asyncio.wait_for(entered.wait(), timeout=5.0)
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+
+                    assert not sess.in_transaction()
+                    assert other in sess
+                    assert other.status == "succeeded"
+
+                    loaded = await load_run_provenance_records(
+                        sess,
+                        run_id="prov-rls-cancel-target",
+                        organization_id=ORG_A,
+                    )
+                    assert loaded is not None
+                    assert loaded.run.run_id == "prov-rls-cancel-target"
+                    assert not sess.in_transaction()
+
+            # 2) Caller-owned REPEATABLE READ transaction cancelled mid-load is NOT
+            # rolled back, so flushed writes survive and commit cleanly.
+            entered.clear()
+            armed[0] = True
+            with monkeypatch.context() as mp:
+                mp.setattr(RunLifecycleRepository, "get_run", _cancel_on_get_run)
+
+                async with factory() as rr_sess:
+                    await rr_sess.connection(
+                        execution_options={"isolation_level": "REPEATABLE READ"}
+                    )
+                    await set_postgres_tenant_context(rr_sess, ORG_A)
+                    rr_sess.add(
+                        AgentRun(
+                            run_id="prov-rls-cancel-keep",
+                            tenant_id=ORG_A,
+                            organization_id=org_a_uuid,
+                            workflow_definition_id="wf.cancel",
+                            workflow_definition_version="1.0",
+                            routing_policy_id="rp.cancel",
+                            routing_policy_version="1.0",
+                            idempotency_key="prov-rls-cancel-keep",
+                            requested_by="caller-user",
+                            status="running",
+                            created_at=t0,
+                            updated_at=t0,
+                        )
+                    )
+                    await rr_sess.flush()
+
+                    task = asyncio.create_task(
+                        load_run_provenance_records(
+                            rr_sess,
+                            run_id="prov-rls-cancel-target",
+                            organization_id=ORG_A,
+                        )
+                    )
+                    await asyncio.wait_for(entered.wait(), timeout=5.0)
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+
+                    assert rr_sess.in_transaction()
+                    await rr_sess.commit()
+
+            async with tenant_session(factory, ORG_A) as verify_db:
+                kept = (
+                    await verify_db.execute(
+                        select(AgentRun.run_id).where(
+                            AgentRun.run_id == "prov-rls-cancel-keep"
+                        )
+                    )
+                ).scalar_one_or_none()
+                assert kept == "prov-rls-cancel-keep"
+        finally:
+            await app_engine.dispose()
+    finally:
+        await admin.dispose()

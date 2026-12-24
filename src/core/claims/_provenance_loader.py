@@ -6,7 +6,6 @@ import asyncio
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Final
 from weakref import WeakKeyDictionary
@@ -33,7 +32,6 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from sqlalchemy.orm import aliased, defer, load_only
 from sqlalchemy.orm.attributes import set_committed_value
-from sqlalchemy.pool import StaticPool
 from sqlalchemy.util import immutabledict
 
 from src.core.acquisition.service import SNAPSHOT_ARTIFACT_KIND
@@ -43,11 +41,6 @@ from src.models.db.claim_support import AgentClaimSupport
 from src.models.db.evidence import AgentEvidence
 from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
 from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
-from src.models.db.session import (
-    sqlite_static_pool_active_checkouts,
-    sqlite_static_pool_lock,
-    sqlite_static_pool_session_checkouts,
-)
 from src.models.db.tool_invocation import AgentToolInvocation
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 from src.repositories.tenant_scope import normalize_organization_id
@@ -57,9 +50,6 @@ _SNAPSHOT_ISOLATION_LEVELS: Final[frozenset[str]] = frozenset(
     {"repeatable read", "serializable"}
 )
 _SQLITE_CONNECTION_LOCKS: WeakKeyDictionary[Any, asyncio.Lock] = WeakKeyDictionary()
-_CANCEL_REQUESTED: ContextVar[list[bool] | None] = ContextVar(
-    "_provenance_cancel_requested", default=None
-)
 
 
 class ProvenanceSnapshotIsolationError(RuntimeError):
@@ -100,17 +90,8 @@ class RunProvenanceRecords:
     claim_supports: tuple[AgentClaimSupport, ...] = ()
 
 
-def _check_cancelled() -> None:
-    flag = _CANCEL_REQUESTED.get()
-    if flag is not None and flag[0]:
-        raise asyncio.CancelledError()
-
-
 async def _execute_query(session: AsyncSession, stmt: Any) -> Any:
-    _check_cancelled()
-    result = await session.execute(stmt)
-    _check_cancelled()
-    return result
+    return await session.execute(stmt)
 
 
 async def _scalar_count(session: AsyncSession, stmt: Any) -> int:
@@ -124,14 +105,6 @@ def _lock_for_sqlite_target(target: Any) -> asyncio.Lock:
         lock = asyncio.Lock()
         _SQLITE_CONNECTION_LOCKS[target] = lock
     return lock
-
-
-def _static_pool_in_transaction(pool: StaticPool) -> bool:
-    conn_rec = pool.__dict__.get("connection")
-    if conn_rec is None:
-        return False
-    driver_conn = getattr(conn_rec, "driver_connection", None)
-    return bool(getattr(driver_conn, "in_transaction", False))
 
 
 def _bind_in_transaction(bind: Any) -> bool:
@@ -312,12 +285,9 @@ async def _restore_postgres_connection_isolation(
 async def _await_uninterruptible(coro: Any) -> Any:
     """Shield and join an in-flight async driver call across cancellation.
 
-    Cancelling an awaited SQLAlchemy/aiosqlite cursor call unwinds
-    ``CancelledError`` through SQLAlchemy's DBAPI exception handler, which
-    invalidates and closes the underlying connection (destroying ``:memory:``
-    SQLite ``StaticPool`` databases). Running the driver call in a child task and
-    joining it before propagating ``CancelledError`` keeps the physical checkout
-    held until driver work completes and avoids connection invalidation.
+    Running cleanup driver calls in a child task and joining it before
+    propagating ``CancelledError`` ensures rollback and isolation restoration
+    complete cleanly without leaving the connection in an undefined state.
     """
     task: asyncio.Task[Any] = asyncio.create_task(coro)
     cancelled: asyncio.CancelledError | None = None
@@ -343,12 +313,6 @@ async def _await_uninterruptible(coro: Any) -> Any:
 async def _begin_sqlite_deferred_snapshot(conn: Any, driver_conn: Any) -> bool:
     if getattr(driver_conn, "in_transaction", False):
         return False
-    if _CANCEL_REQUESTED.get() is not None:
-        await conn.exec_driver_sql("BEGIN DEFERRED")
-        _check_cancelled()
-        (await conn.exec_driver_sql("SELECT 1 FROM sqlite_master LIMIT 1")).first()
-        _check_cancelled()
-        return True
     await _await_uninterruptible(conn.exec_driver_sql("BEGIN DEFERRED"))
 
     async def _pin_snapshot() -> None:
@@ -441,9 +405,6 @@ async def _cleanup_loader_snapshot(
         if _driver_needs_rollback(driver_conn):
             await driver_conn.rollback()
 
-    if _CANCEL_REQUESTED.get() is not None:
-        await _rollback()
-        return
     await _await_uninterruptible(_rollback())
 
 
@@ -455,88 +416,9 @@ class _ProvenanceLoadSpec:
     edge_limit: int
 
 
-async def _await_shielded_worker(
-    worker_task: asyncio.Task[RunProvenanceRecords | None],
-    cancel_requested: list[bool],
-) -> RunProvenanceRecords | None:
-    cancelled: asyncio.CancelledError | None = None
-    while True:
-        try:
-            result = await asyncio.shield(worker_task)
-        except asyncio.CancelledError as exc:
-            cancel_requested[0] = True
-            if worker_task.done():
-                if not worker_task.cancelled():
-                    worker_task.exception()
-                raise
-            cancelled = exc
-        except BaseException:
-            if cancelled is not None:
-                raise cancelled from None
-            raise
-        else:
-            if cancelled is not None:
-                raise cancelled
-            return result
-
-
-async def _run_static_pool_load(
-    session: AsyncSession,
-    pool: StaticPool,
-    spec: _ProvenanceLoadSpec,
-    *,
-    caller_owns_tx: bool,
-    preexisting_keys: frozenset[Any],
-) -> RunProvenanceRecords | None:
-    """Run one StaticPool snapshot load inside a single shielded worker task.
-
-    Keeping connection acquisition (including checkout pre-ping), snapshot
-    setup, queries, and cleanup in one uninterruptible child task preserves
-    O(1) checkout-task ownership across the entire checkout lifetime while
-    cooperatively stopping between phases if the caller is cancelled.
-    """
-    async with sqlite_static_pool_lock(session):
-        active_checkouts = sqlite_static_pool_active_checkouts(pool)
-        session_checkouts = sqlite_static_pool_session_checkouts(session)
-        if active_checkouts > session_checkouts or (
-            session_checkouts == 0 and _static_pool_in_transaction(pool)
-        ):
-            raise RuntimeError(
-                "Cannot start an isolated SQLite provenance read snapshot while "
-                "another session holds an open checkout on the shared StaticPool connection"
-            )
-
-        cancel_requested = [False]
-
-        async def _worker() -> RunProvenanceRecords | None:
-            nonlocal caller_owns_tx
-            driver_conn: Any = None
-            token = _CANCEL_REQUESTED.set(cancel_requested)
-            try:
-                conn = await session.connection()
-                raw = await conn.get_raw_connection()
-                driver_conn = getattr(raw, "driver_connection", None)
-                if not caller_owns_tx and getattr(driver_conn, "in_transaction", False):
-                    caller_owns_tx = True
-                _check_cancelled()
-                await _begin_sqlite_deferred_snapshot(conn, driver_conn)
-                return await _load_records_on_connection(conn, spec)
-            finally:
-                await _cleanup_loader_snapshot(
-                    session,
-                    caller_owns_tx=caller_owns_tx,
-                    driver_conn=driver_conn,
-                    preexisting_keys=preexisting_keys,
-                )
-                _CANCEL_REQUESTED.reset(token)
-
-        worker_task = asyncio.create_task(_worker())
-        return await _await_shielded_worker(worker_task, cancel_requested)
-
-
 @asynccontextmanager
 async def _sqlite_read_snapshot(session: AsyncSession) -> AsyncIterator[Any]:
-    """Pin one non-StaticPool SQLite read snapshot across the load scope."""
+    """Pin one SQLite read snapshot across the load scope."""
     bind = session.get_bind()
     if bind is None or bind.dialect.name != "sqlite":
         yield None
@@ -1213,11 +1095,9 @@ async def _load_records_on_connection(
         join_transaction_mode="rollback_only",
     )
     try:
-        _check_cancelled()
         run = await RunLifecycleRepository(read_session).get_run(
             spec.run_id, organization_id=spec.organization_id
         )
-        _check_cancelled()
         if run is None:
             return None
 
@@ -1372,21 +1252,6 @@ async def load_run_provenance_records_with_limit(
         edge_limit=edge_limit,
     )
     bind = session.get_bind()
-    if bind is not None and bind.dialect.name == "sqlite":
-        pool = getattr(getattr(bind, "engine", None), "pool", None)
-        if isinstance(pool, StaticPool):
-            caller_owns_tx = session.in_transaction() or _bind_in_transaction(bind)
-            preexisting_keys = (
-                frozenset() if caller_owns_tx else _identity_map_keys(session)
-            )
-            return await _run_static_pool_load(
-                session,
-                pool,
-                spec,
-                caller_owns_tx=caller_owns_tx,
-                preexisting_keys=preexisting_keys,
-            )
-
     if bind is not None and bind.dialect.name == "postgresql":
         if session.in_transaction() or _bind_in_transaction(bind):
             return await _load_postgres_in_caller_transaction(session, spec)
