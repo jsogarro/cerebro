@@ -42,14 +42,14 @@ _ALLOWED_SOURCE_TYPES: Final[tuple[str, ...]] = tuple(
 )
 
 # Portable canonical-span CHECK (PostgreSQL + SQLite): accepts exactly one
-# canonical numeric span (`bytes:S-E`, `char:S-E`, or `line:S-E`) with
-# canonical decimal offsets, no leading zeros, 1-based line start, non-zero
-# end, and no `|annotation` segment.
+# canonical numeric span (`bytes:S-E`, `char:S-E`, or `line:S-E`) with exact
+# lowercase scheme, canonical decimal offsets (no leading zeros), 1-based line
+# start, strictly increasing endpoints (E > S), and no `|annotation` segment.
 _SPAN_ARG_SQL: Final[str] = (
     "CASE "
-    "WHEN locator LIKE 'bytes:%' THEN substr(locator, 7) "
-    "WHEN locator LIKE 'char:%' THEN substr(locator, 6) "
-    "WHEN locator LIKE 'line:%' THEN substr(locator, 6) "
+    "WHEN substr(locator, 1, 6) = 'bytes:' THEN substr(locator, 7) "
+    "WHEN substr(locator, 1, 5) = 'char:' THEN substr(locator, 6) "
+    "WHEN substr(locator, 1, 5) = 'line:' THEN substr(locator, 6) "
     "ELSE '' END"
 )
 _STRIPPED_DIGITS_SQL: Final[str] = (
@@ -57,18 +57,22 @@ _STRIPPED_DIGITS_SQL: Final[str] = (
     f"replace({_SPAN_ARG_SQL}, '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), "
     f"'5', ''), '6', ''), '7', ''), '8', ''), '9', '')"
 )
+_SPAN_START_SQL: Final[str] = f"rtrim(rtrim({_SPAN_ARG_SQL}, '0123456789'), '-')"
+_SPAN_END_SQL: Final[str] = f"ltrim(ltrim({_SPAN_ARG_SQL}, '0123456789'), '-')"
 CANONICAL_LOCATOR_CHECK_SQL: Final[str] = (
     "locator NOT LIKE '%|%' "
-    "AND (locator LIKE 'bytes:%-%' OR locator LIKE 'char:%-%' OR locator LIKE 'line:%-%') "
-    "AND locator NOT LIKE 'line:0-%' "
-    f"AND {_SPAN_ARG_SQL} LIKE '%-%' "
-    f"AND {_SPAN_ARG_SQL} NOT LIKE '%-%-%' "
-    f"AND {_SPAN_ARG_SQL} NOT LIKE '-%' "
-    f"AND {_SPAN_ARG_SQL} NOT LIKE '%-' "
-    f"AND {_SPAN_ARG_SQL} NOT LIKE '0_%-%' "
-    f"AND {_SPAN_ARG_SQL} NOT LIKE '%-0_%' "
-    f"AND {_SPAN_ARG_SQL} NOT LIKE '%-0' "
-    f"AND {_STRIPPED_DIGITS_SQL} = '-'"
+    "AND (substr(locator, 1, 6) = 'bytes:' "
+    "OR substr(locator, 1, 5) = 'char:' "
+    "OR substr(locator, 1, 5) = 'line:') "
+    f"AND {_STRIPPED_DIGITS_SQL} = '-' "
+    f"AND length({_SPAN_START_SQL}) > 0 "
+    f"AND length({_SPAN_END_SQL}) > 0 "
+    f"AND ({_SPAN_START_SQL} = '0' OR substr({_SPAN_START_SQL}, 1, 1) <> '0') "
+    f"AND substr({_SPAN_END_SQL}, 1, 1) <> '0' "
+    f"AND (substr(locator, 1, 5) <> 'line:' OR {_SPAN_START_SQL} <> '0') "
+    f"AND (length({_SPAN_END_SQL}) > length({_SPAN_START_SQL}) "
+    f"OR (length({_SPAN_END_SQL}) = length({_SPAN_START_SQL}) "
+    f"AND {_SPAN_END_SQL} > {_SPAN_START_SQL}))"
 )
 
 

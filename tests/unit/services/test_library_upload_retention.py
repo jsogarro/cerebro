@@ -766,6 +766,68 @@ async def test_constraints_and_isolation_on_sqlite(tmp_path: Path) -> None:
                     )
                     await s.flush()
 
+            # Direct SQL inserts must reject non-increasing endpoints, uppercase schemes,
+            # leading zeros, and 0-based line locators without relying on repository checks.
+            vec_literal = "[" + ",".join(str(x) for x in vec) + "]"
+            for bad_locator in (
+                "char:9-2",
+                "bytes:8-8",
+                "CHAR:1-2",
+                "BYTES:0-1",
+                "Line:1-2",
+                "line:0-2",
+                "bytes:01-2",
+                "bytes:0-02",
+                "bytes:10-9",
+                "char:0-0",
+                "bytes:abc-def",
+                "bytes:0-10|heading:Intro",
+            ):
+                with pytest.raises(IntegrityError, match=r".+"):
+                    async with s.begin_nested():
+                        await s.execute(
+                            text(
+                                "INSERT INTO library_passages "
+                                "(id, organization_id, content_sha256, locator, passage_sha256, "
+                                "source_type, embedding, embedding_space) "
+                                "VALUES (:id, :org, :c, :loc, :p, 'academic_paper', :e, :s)"
+                            ),
+                            {
+                                "id": str(uuid.uuid4()),
+                                "org": str(org_id),
+                                "c": digest,
+                                "loc": bad_locator,
+                                "p": p_digest,
+                                "e": vec_literal,
+                                "s": space,
+                            },
+                        )
+
+            for good_locator in (
+                "bytes:0-1",
+                "char:9-10",
+                "line:1-2",
+                "bytes:100-1000",
+            ):
+                async with s.begin_nested():
+                    await s.execute(
+                        text(
+                            "INSERT INTO library_passages "
+                            "(id, organization_id, content_sha256, locator, passage_sha256, "
+                            "source_type, embedding, embedding_space) "
+                            "VALUES (:id, :org, :c, :loc, :p, 'academic_paper', :e, :s)"
+                        ),
+                        {
+                            "id": str(uuid.uuid4()),
+                            "org": str(org_id),
+                            "c": digest,
+                            "loc": good_locator,
+                            "p": p_digest,
+                            "e": vec_literal,
+                            "s": "model@locator-check",
+                        },
+                    )
+
             # Two uploads and one public source with identical bytes hold three separate rows.
             repo = LibraryPassageRepository(s)
             await repo.upsert_public_passages(
