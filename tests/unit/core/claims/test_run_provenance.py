@@ -1936,11 +1936,13 @@ def test_secret_matcher_equal_length_overlapping_secrets_are_hash_seed_determini
     s_b = "1111BBBBCCCC"
     assert len(s_a) == len(s_b)
 
-    matcher = run_provenance._SecretMatcher.build(frozenset({s_a, s_b}))
+    from src.core.claims import _provenance_redaction as prov_redaction
+
+    matcher = prov_redaction._SecretMatcher.build(frozenset({s_a, s_b}))
     assert matcher.raw_longest_first == (s_b, s_a)
 
     script = (
-        "from src.core.claims.run_provenance import _SecretMatcher\n"
+        "from src.core.claims._provenance_redaction import _SecretMatcher\n"
         "m = _SecretMatcher.build(frozenset({'AAAA1111BBBB', '1111BBBBCCCC'}))\n"
         "print(m.raw_longest_first, m.redact_text('pre-AAAA1111BBBBCCCC-post'))\n"
     )
@@ -4134,7 +4136,7 @@ def test_has_bare_jwt_and_uri_sanitizer_scale_linearly_on_long_benign_paths() ->
     import base64
     import time
 
-    from src.core.claims.run_provenance import (
+    from src.core.claims._provenance_redaction import (
         _has_bare_jwt,
         _sanitize_external_source_uri,
         _sanitize_http_uri,
@@ -4758,11 +4760,13 @@ def test_build_run_provenance_redacts_bare_jwt_and_jwe_in_external_ids_injective
     assert (claim_jwt_node, benign_node) in wib_pairs
     _assert_no_dangling_references(doc)
 
+    from src.core.claims import _provenance_redaction as prov_redaction
+
     # Linear-time scaling check on long hyphenated benign strings.
     long_hyphen_benign = ("a-" * 16_000) + ".bbb.ccc"
     t0 = time.perf_counter()
-    assert run_provenance._redact_bare_jwts(long_hyphen_benign) == long_hyphen_benign
-    assert run_provenance._has_bare_jwt(long_hyphen_benign) is False
+    assert prov_redaction._redact_bare_jwts(long_hyphen_benign) == long_hyphen_benign
+    assert prov_redaction._has_bare_jwt(long_hyphen_benign) is False
     assert time.perf_counter() - t0 < 0.5
 
 
@@ -5166,11 +5170,13 @@ def test_build_run_provenance_redacts_adjacent_prefixed_jwt_in_run_id_and_preser
     assert ("cerebro:report.report-1", expected_run_node) in wgb_activities
     _assert_no_dangling_references(doc)
 
+    from src.core.claims import _provenance_redaction as prov_redaction
+
     # Preserve hyphenated prefix, whitespace-padded adjacent headers, adjacent JWE, and URI fail-closed.
     hyphen_jwt = f"run-{hdr}.{pay}.{sig}"
-    assert run_provenance._redact_bare_jwts(hyphen_jwt) == "run-[REDACTED]"
+    assert prov_redaction._redact_bare_jwts(hyphen_jwt) == "run-[REDACTED]"
     assert (
-        run_provenance._redact_bare_jwts(f"run-eyJ1234.{pay}.{sig}") == "run-[REDACTED]"
+        prov_redaction._redact_bare_jwts(f"run-eyJ1234.{pay}.{sig}") == "run-[REDACTED]"
     )
 
     ws_after_hdr = _b64u(b'{ "alg":"HS256"}')
@@ -5179,31 +5185,31 @@ def test_build_run_provenance_redacts_adjacent_prefixed_jwt_in_run_id_and_preser
     ws_tabnl_hdr = _b64u(b'\t\n{"alg":"HS256"}')
     jwe_hdr = _b64u(b'{"alg":"RSA-OAEP-256","enc":"A256GCM"}')
     assert (
-        run_provenance._redact_bare_jwts(f"run{ws_after_hdr}.{pay}.{sig}")
+        prov_redaction._redact_bare_jwts(f"run{ws_after_hdr}.{pay}.{sig}")
         == "run[REDACTED]"
     )
     assert (
-        run_provenance._redact_bare_jwts(f"run{ws_lead1_hdr}.{pay}.{sig}")
+        prov_redaction._redact_bare_jwts(f"run{ws_lead1_hdr}.{pay}.{sig}")
         == "run[REDACTED]"
     )
     assert (
-        run_provenance._redact_bare_jwts(f"runey{ws_lead1_hdr}.{pay}.{sig}")
+        prov_redaction._redact_bare_jwts(f"runey{ws_lead1_hdr}.{pay}.{sig}")
         == "runey[REDACTED]"
     )
     assert (
-        run_provenance._redact_bare_jwts(f"run{ws_lead2_hdr}.{pay}.{sig}")
+        prov_redaction._redact_bare_jwts(f"run{ws_lead2_hdr}.{pay}.{sig}")
         == "run[REDACTED]"
     )
     assert (
-        run_provenance._redact_bare_jwts(f"run{ws_tabnl_hdr}.{pay}.{sig}")
+        prov_redaction._redact_bare_jwts(f"run{ws_tabnl_hdr}.{pay}.{sig}")
         == "run[REDACTED]"
     )
     assert (
-        run_provenance._redact_bare_jwts(f"run123{jwe_hdr}.EKEY_1.IV_1.CT_1.TAG_1")
+        prov_redaction._redact_bare_jwts(f"run123{jwe_hdr}.EKEY_1.IV_1.CT_1.TAG_1")
         == "run123[REDACTED]"
     )
-    assert run_provenance._redact_bare_jwts(f"run{hdr}%2E{pay}%2E{sig}") == "[REDACTED]"
-    matcher = run_provenance._SecretMatcher.build(frozenset())
+    assert prov_redaction._redact_bare_jwts(f"run{hdr}%2E{pay}%2E{sig}") == "[REDACTED]"
+    matcher = prov_redaction._SecretMatcher.build(frozenset())
     assert matcher.redact_uri(f"https://example.org/runs/{run_id}") is None
 
     # Benign dotted words containing eyJ/eyA/IHs must not be redacted.
@@ -5213,8 +5219,8 @@ def test_build_run_provenance_redacts_adjacent_prefixed_jwt_in_run_id_and_preser
         "keyAccess.v2.txt",
         "run-v1.2.3-plain",
     ):
-        assert run_provenance._has_bare_jwt(benign) is False
-        assert run_provenance._redact_bare_jwts(benign) == benign
+        assert prov_redaction._has_bare_jwt(benign) is False
+        assert prov_redaction._redact_bare_jwts(benign) == benign
 
     # Preserve strictly linear scaling on long benign and adversarial repeated-eyJ inputs.
     adversarial_inputs = [
@@ -5225,8 +5231,8 @@ def test_build_run_provenance_redacts_adjacent_prefixed_jwt_in_run_id_and_preser
     ]
     t0 = time.perf_counter()
     for sample in adversarial_inputs:
-        assert run_provenance._has_bare_jwt(sample) is False
-        assert run_provenance._redact_bare_jwts(sample) == sample
+        assert prov_redaction._has_bare_jwt(sample) is False
+        assert prov_redaction._redact_bare_jwts(sample) == sample
     assert time.perf_counter() - t0 < 0.25
 
 
@@ -5271,7 +5277,9 @@ def test_build_run_provenance_omits_source_uri_on_long_jose_header_and_exhausted
         json.dumps({"alg": "HS256", "pad": "aa" + (" { " * 24)}).encode("utf-8")
     )
     assert len(budget_exhaust_hdr) < 4096
-    assert run_provenance._parse_jwt_header_dict(budget_exhaust_hdr) is not None
+    from src.core.claims._provenance_redaction import _parse_jwt_header_dict
+
+    assert _parse_jwt_header_dict(budget_exhaust_hdr) is not None
 
     pay = _b64u(b'{"sub":"LONG_JOSE_URI_LEAK_USER"}')
     sig = "LONG_JOSE_URI_SIG_99887766"
@@ -6609,7 +6617,7 @@ def test_segment_has_credential_param_scans_linearly_in_equals_count_without_suf
 ):
     from dataclasses import replace
 
-    from src.core.claims.run_provenance import _segment_has_credential_param
+    from src.core.claims._provenance_redaction import _segment_has_credential_param
 
     class _CopyTrackingStr(str):
         copied_chars = 0
@@ -6728,7 +6736,7 @@ def test_strip_nested_url_userinfo_and_source_uri_scale_linearly_on_delimiter_ru
     import time
     from dataclasses import replace
 
-    from src.core.claims.run_provenance import _strip_nested_url_userinfo
+    from src.core.claims._provenance_redaction import _strip_nested_url_userinfo
 
     # Behavioral parity for nested-userinfo detection and stripping across schemes,
     # slash runs, authority delimiters, and percent-encoded variants.
@@ -6865,7 +6873,7 @@ def test_strip_nested_url_userinfo_and_source_uri_scale_linearly_on_delimiter_ru
         not in doc["entity"]["cerebro:evidence.ev-slash-nested-secret"]
     )
     # DOI path also uses the single-pass nested-userinfo scanner.
-    from src.core.claims.run_provenance import _sanitize_doi, _SecretMatcher
+    from src.core.claims._provenance_redaction import _sanitize_doi, _SecretMatcher
 
     matcher = _SecretMatcher.build(frozenset())
     assert _sanitize_doi("doi:10.1000/http:user@evil.example", matcher=matcher) is None
@@ -6937,7 +6945,7 @@ async def test_run_read_service_provenance_offloads_build_off_event_loop(
 def test_sanitize_external_source_uri_caps_length_at_2048_chars() -> None:
     from dataclasses import replace
 
-    from src.core.claims.run_provenance import (
+    from src.core.claims._provenance_redaction import (
         _sanitize_external_source_uri,
         _SecretMatcher,
     )
