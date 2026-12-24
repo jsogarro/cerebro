@@ -33,7 +33,6 @@ from sqlalchemy.ext.asyncio import (
 )
 from testcontainers.postgres import PostgresContainer
 
-import src.agents.literature_review_agent as lit_agent_module
 import src.ai_brain.integration.execution_plan_topology as topology_module
 import src.ai_brain.integration.masr_supervisor_bridge as bridge_module
 import src.core.tracing as tracing
@@ -413,9 +412,7 @@ async def _run_literature_worker(
     )
     monkeypatch.setattr(bridge_module.settings, "MULTI_PROVIDER_ROUTING_ENABLED", False)
     monkeypatch.setattr(ModelRouter, "route_and_generate", _forbid_live_provider)
-    monkeypatch.setattr(
-        LiteratureReviewAgent, "_generate_with_routing", _wrapped_generate
-    )
+    monkeypatch.setattr(LiteratureReviewAgent, "_send_with_routing", _wrapped_generate)
 
     gemini = AsyncMock()
     gemini.generate_structured_content = AsyncMock(
@@ -914,12 +911,8 @@ async def test_changed_prompt_source_and_evaluator_invalidate_pinned_results(
                 "generate_literature_agent_prompt",
                 _revised_literature_agent_prompt,
             )
-            mp.setattr(
-                lit_agent_module,
-                "generate_literature_agent_prompt",
-                _revised_literature_agent_prompt,
-            )
             get_agent_prompt_pin.cache_clear()
+            agent_prompts_module.build_agent_prompt_registry.cache_clear()
             svc_prompt, _, run_prompt, prompts_v2 = await _run_literature_worker(
                 monkeypatch,
                 session_factory,
@@ -930,6 +923,7 @@ async def test_changed_prompt_source_and_evaluator_invalidate_pinned_results(
             )
     finally:
         get_agent_prompt_pin.cache_clear()
+        agent_prompts_module.build_agent_prompt_registry.cache_clear()
         if svc_prompt is not None:
             await svc_prompt.close()
 

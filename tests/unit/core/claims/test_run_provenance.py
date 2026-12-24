@@ -7141,12 +7141,12 @@ def test_build_run_provenance_scales_with_1kb_percent_encoded_queries() -> None:
         doc = build_run_provenance(records)
         return time.perf_counter() - t0, doc
 
-    plain, _ = timed(records_with(plain_pairs, "plain"))
+    plain_records = records_with(plain_pairs, "plain")
     encoded_records = records_with(encoded_pairs, "enc")
-    encoded, doc = timed(encoded_records)
-
-    # Measured against same-size plain URIs on the same machine, so a slow CI
-    # runner does not fail it; decoding currently costs about 3x.
+    # Best of three on the same machine: load only ever adds time, so the
+    # minimum is the least noisy estimate. Encoded URIs cost about 2.5x plain.
+    plain = min(timed(plain_records)[0] for _ in range(3))
+    encoded, doc = min((timed(encoded_records) for _ in range(3)), key=lambda r: r[0])
     assert encoded / plain < 6, (
         f"1000 percent-encoded URIs took {encoded:.2f}s vs {plain:.2f}s plain "
         f"({encoded / plain:.1f}x)"

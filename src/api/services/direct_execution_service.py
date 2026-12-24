@@ -119,7 +119,11 @@ from ...ai_brain.router.routing_types import (
     RoutingExecutionPolicy,
     WorkflowShape,
 )
-from ...core.capabilities import CAPABILITY_GRANTS_CONTEXT_KEY, PlanCapabilityIssuer
+from ...core.capabilities import (
+    CAPABILITY_GRANTS_CONTEXT_KEY,
+    PINNED_VERSIONS_CONTEXT_KEY,
+    PlanCapabilityIssuer,
+)
 from ...core.claims import build_inventory
 from ...core.claims.recording import ClaimSupportRecorder
 from ...core.claims.resolution import ClaimSupportResolution, ClaimSupportResolver
@@ -507,6 +511,7 @@ class ExecutionStatus:
     capability_grants: tuple[CapabilityGrant, ...] = field(
         default_factory=tuple, repr=False
     )
+    pinned_versions: PinnedVersions | None = field(default=None, repr=False)
 
     # The terminal status this execution really reached, set only while the
     # durable layer has not accepted it yet. ``status`` deliberately stays
@@ -934,6 +939,8 @@ class DirectExecutionService:
             ORGANIZATION_ID_CONTEXT_KEY: execution_status._run.tenant_id,
         }
         context[CAPABILITY_GRANTS_CONTEXT_KEY] = execution_status.capability_grants
+        if execution_status.pinned_versions is not None:
+            context[PINNED_VERSIONS_CONTEXT_KEY] = execution_status.pinned_versions
         return context
 
     async def _admit_run_in_session(
@@ -948,7 +955,7 @@ class DirectExecutionService:
         ready_task: Task,
         now: datetime,
         snapshot_metadata: Mapping[str, Any] | None = None,
-    ) -> tuple[int | None, tuple[CapabilityGrant, ...]]:
+    ) -> tuple[int | None, tuple[CapabilityGrant, ...], PinnedVersions]:
         """Write every admission row and acquire the P03 ownership lease inside ``session``."""
         repo = RunLifecycleRepository(session)
         await repo.create_run(binding.run, organization_id=binding.run.tenant_id)
@@ -1032,7 +1039,7 @@ class DirectExecutionService:
             effective_snapshot_metadata = merged_metadata
             admitted_payload["experiment_assignment"] = experiment_meta
 
-        await self._persist_config_snapshot(
+        pinned_versions = await self._persist_config_snapshot(
             session, binding, extra_configuration=effective_snapshot_metadata
         )
         await self._append_event(
@@ -1042,7 +1049,7 @@ class DirectExecutionService:
             payload=admitted_payload,
             occurred_at=now,
         )
-        return fencing_token, capability_grants
+        return fencing_token, capability_grants, pinned_versions
 
     async def _admit_run(
         self,
@@ -1084,7 +1091,11 @@ class DirectExecutionService:
         lease_sent_at = time.monotonic()
 
         if session is not None:
-            fencing_token, capability_grants = await self._admit_run_in_session(
+            (
+                fencing_token,
+                capability_grants,
+                pinned_versions,
+            ) = await self._admit_run_in_session(
                 session,
                 execution_status=execution_status,
                 binding=binding,
@@ -1104,12 +1115,17 @@ class DirectExecutionService:
             execution_status._task = ready_task
             execution_status._attempt = attempt
             execution_status.capability_grants = capability_grants
+            execution_status.pinned_versions = pinned_versions
             return
 
         try:
             async with self._tenant_session(binding.run.tenant_id) as own_session:
                 try:
-                    fencing_token, capability_grants = await self._admit_run_in_session(
+                    (
+                        fencing_token,
+                        capability_grants,
+                        pinned_versions,
+                    ) = await self._admit_run_in_session(
                         own_session,
                         execution_status=execution_status,
                         binding=binding,
@@ -1134,6 +1150,7 @@ class DirectExecutionService:
             execution_status._task = ready_task
             execution_status._attempt = attempt
             execution_status.capability_grants = capability_grants
+            execution_status.pinned_versions = pinned_versions
             self._execution_ids_by_run_id[queued_run.run_id] = (
                 execution_status.execution_id
             )
@@ -1190,7 +1207,7 @@ class DirectExecutionService:
         binding: ExecutionAuthorityBinding,
         *,
         extra_configuration: Mapping[str, Any] | None = None,
-    ) -> None:
+    ) -> PinnedVersions:
         """Freeze the configuration and concrete prompt pins this run was admitted with.
 
         Records concrete prompt template versions and SHA-256 digests for all
@@ -1230,7 +1247,7 @@ class DirectExecutionService:
                 if "extra_configuration" in sig.parameters:
                     register_kwargs["extra_configuration"] = snapshot_extra
             await register(session, **register_kwargs)
-            return
+            return pinned_versions
         configuration = serialize_execution_authority_binding(binding)
         for key, value in snapshot_extra.items():
             if key in configuration:
@@ -1247,6 +1264,7 @@ class DirectExecutionService:
             pinned_versions=pinned_versions,
             configuration=configuration,
         )
+        return pinned_versions
 
     async def _append_event(
         self,
