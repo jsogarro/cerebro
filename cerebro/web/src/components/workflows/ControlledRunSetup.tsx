@@ -10,7 +10,11 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { generateIdempotencyKey, useCreateRun } from '@/api/runs';
-import type { Workflow } from '@/api/workbench';
+import {
+  compareDecimalStrings,
+  parseNonNegativeDecimal,
+  type Workflow,
+} from '@/api/workbench';
 import { describeQueryError } from '@/components/runs/format';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -46,12 +50,17 @@ function describeSubmissionError(error: unknown): string {
   return describeQueryError(error);
 }
 
-function describeBudgetPreflight(params: { maxCost: string; cost: number; costValid: boolean; ceiling: number | null }): string {
-  const { maxCost, cost, costValid, ceiling } = params;
+function describeBudgetPreflight(params: {
+  maxCost: string;
+  costValid: boolean;
+  costExceedsCeiling: boolean;
+  ceiling: string | null;
+}): string {
+  const { maxCost, costValid, costExceedsCeiling, ceiling } = params;
   if (costValid) {
     return `Model-call budget is ${maxCost.trim()} USD. Reported provider costs can exceed this limit if an unpriced call overshoots; deadlines come from catalog policy.`;
   }
-  if (ceiling !== null && Number.isFinite(cost) && cost > ceiling) {
+  if (ceiling !== null && costExceedsCeiling) {
     return `Model-call budget cannot exceed the workflow ceiling of ${ceiling} USD.`;
   }
   return 'Model-call budget must be a non-negative USD amount.';
@@ -114,7 +123,7 @@ export function ControlledRunSetup({
   const createRun = useCreateRun();
   const submissionGeneration = useRef(0);
   const submissionIntent = useRef<{ fingerprint: string; key: string } | null>(null);
-  const [maxCost, setMaxCost] = useState(() => (workflow.maxCostUsd === null ? '' : String(workflow.maxCostUsd)));
+  const [maxCost, setMaxCost] = useState(() => workflow.maxCostUsd ?? '');
   const isCanonicalCorpusWorkflow = workflow.id === CANONICAL_WORKFLOW_ID;
   const [customObjective, setCustomObjective] = useState(DEFAULT_CATALOG_OBJECTIVE);
 
@@ -123,17 +132,26 @@ export function ControlledRunSetup({
     onSubmissionStateChange(false);
   }, [onSubmissionStateChange]);
 
-  const cost = Number(maxCost);
-  const costWithinCeiling = workflow.maxCostUsd === null || cost <= workflow.maxCostUsd;
-  const costValid = maxCost.trim().length > 0 && Number.isFinite(cost) && cost >= 0 && costWithinCeiling;
+  const normalizedMaxCost = parseNonNegativeDecimal(maxCost);
+  const ceilingComparison =
+    normalizedMaxCost !== null && workflow.maxCostUsd !== null
+      ? compareDecimalStrings(normalizedMaxCost, workflow.maxCostUsd)
+      : null;
+  const costExceedsCeiling = ceilingComparison !== null && ceilingComparison > 0;
+  const costValid = normalizedMaxCost !== null && !costExceedsCeiling;
   const isCanonicalWorkflow = isCanonicalCorpusWorkflow ? workflow.version === CANONICAL_WORKFLOW_VERSION : true;
   const effectiveObjective = isCanonicalCorpusWorkflow ? FIXED_OBJECTIVE : customObjective.trim();
 
   const costErrorMessage =
-    workflow.maxCostUsd !== null && Number.isFinite(cost) && cost > workflow.maxCostUsd
+    workflow.maxCostUsd !== null && costExceedsCeiling
       ? `Enter a non-negative cost limit up to ${workflow.maxCostUsd} USD.`
       : 'Enter a non-negative cost limit.';
-  const budgetDetail = describeBudgetPreflight({ maxCost, cost, costValid, ceiling: workflow.maxCostUsd });
+  const budgetDetail = describeBudgetPreflight({
+    maxCost,
+    costValid,
+    costExceedsCeiling,
+    ceiling: workflow.maxCostUsd,
+  });
 
   const checks = useMemo(
     () => buildPreflightChecks({
@@ -152,7 +170,7 @@ export function ControlledRunSetup({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!preflightReady || createRun.isPending) return;
+    if (!preflightReady || createRun.isPending || normalizedMaxCost === null) return;
     const submission = ++submissionGeneration.current;
     const inputs = isCanonicalCorpusWorkflow
       ? { source_pack_id: APPROVED_SOURCE_PACK, source_count: APPROVED_SOURCE_COUNT }
@@ -162,7 +180,7 @@ export function ControlledRunSetup({
       workflowVersion: workflow.version,
       objective: effectiveObjective,
       inputs,
-      maxCostUsd: maxCost.trim(),
+      maxCostUsd: normalizedMaxCost,
     });
     const idempotencyKey =
       submissionIntent.current?.fingerprint === fingerprint
@@ -176,7 +194,7 @@ export function ControlledRunSetup({
         workflowVersion: workflow.version,
         objective: effectiveObjective,
         inputs,
-        budget: { maxCostUsd: cost },
+        budget: { maxCostUsd: normalizedMaxCost },
         idempotencyKey,
       });
       if (contract.value !== null) {

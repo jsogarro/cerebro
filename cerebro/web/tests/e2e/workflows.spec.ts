@@ -51,7 +51,7 @@ test.describe('workflow discovery and controlled start', () => {
     expect(request.postDataJSON()).toMatchObject({
       workflow_id: 'comparative-research-live-only',
       dry_run: false,
-      budget: { max_cost_usd: 1 },
+      budget: { max_cost_usd: '1.00' },
     });
     await expect(page).toHaveURL(/\/app\/runs\/run-controlled-fixture-001$/);
     await expect(page.getByText('Live', { exact: true }).first()).toBeVisible();
@@ -120,7 +120,7 @@ test.describe('workflow discovery and controlled start', () => {
       },
       dry_run: false,
       budget: {
-        max_cost_usd: 1,
+        max_cost_usd: '1.00',
       },
     });
     contractApi.releaseCreateRun();
@@ -411,12 +411,113 @@ test.describe('workflow discovery and controlled start', () => {
       inputs: {},
       dry_run: false,
       budget: {
-        max_cost_usd: 0.125,
+        max_cost_usd: '0.125',
       },
     });
 
     await expect(page).toHaveURL(/\/app\/runs\/run-live-fractional-001$/);
     await expect(page.getByText('Live', { exact: true }).first()).toBeVisible();
+  });
+
+  test('preserves high-precision decimal budget ceilings beyond JS float precision without rounding', async ({
+    page,
+  }) => {
+    const highPrecisionCeiling = '0.124999999999999999';
+    const workflow = {
+      workflow_id: 'research.high-precision-ceiling',
+      workflow_version: '1',
+      name: 'High Precision Ceiling Workflow',
+      description: 'Live workflow with a decimal ceiling beyond IEEE-754 double precision.',
+      task_types: ['research'],
+      input_schema: { type: 'object', properties: { objective: { type: 'string' } } },
+      output_schema: { type: 'object' },
+      routing_policy_id: 'research.precision.policy',
+      supports_dry_run: false,
+      max_cost_usd: highPrecisionCeiling,
+    };
+    const createdRun = {
+      run_id: 'run-high-precision-001',
+      workflow_id: workflow.workflow_id,
+      workflow_version: workflow.workflow_version,
+      objective: 'Summarize recent literature on sleep and memory.',
+      inputs: {},
+      dry_run: false,
+      status: 'pending',
+      created_at: '2026-12-24T00:00:00Z',
+      started_at: null,
+      updated_at: '2026-12-24T00:00:00Z',
+      completed_at: null,
+      provider_policy_snapshot: null,
+      task_ids: [],
+      artifact_ids: [],
+      evidence_ids: [],
+      evaluation_ids: [],
+      warnings: [],
+      failure_summary: null,
+    };
+
+    await page.route('**/api/v1/workflows', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ catalog_hash: '0'.repeat(64), workflows: [workflow] }),
+      });
+    });
+    await page.route('**/api/v1/runs**', async (route) => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname.replace('/api/v1', '');
+      if (req.method() === 'POST' && path === '/runs') {
+        await route.fulfill({
+          status: 201,
+          contentType: 'application/json',
+          body: JSON.stringify(createdRun),
+        });
+        return;
+      }
+      if (req.method() === 'GET' && path === `/runs/${createdRun.run_id}`) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(createdRun),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ items: [] }),
+      });
+    });
+
+    await page.goto('/app/workflows');
+
+    const costInput = page.getByLabel('Cost limit');
+    await expect(costInput).toHaveValue(highPrecisionCeiling);
+
+    // 0.125 exceeds 0.124999999999999999 even though JS Number() rounds both to 0.125.
+    await costInput.fill('0.125');
+    await expect(costInput).toHaveAttribute('aria-invalid', 'true');
+    await expect(page.getByRole('button', { name: 'Resolve blocked checks' })).toBeDisabled();
+
+    await costInput.fill(highPrecisionCeiling);
+    await expect(costInput).toHaveAttribute('aria-invalid', 'false');
+
+    const createRequest = page.waitForRequest(
+      (req) => req.method() === 'POST' && new URL(req.url()).pathname === '/api/v1/runs',
+    );
+    await page.getByRole('button', { name: 'Start live run' }).click();
+    const request = await createRequest;
+    expect(request.postDataJSON()).toEqual({
+      workflow_id: 'research.high-precision-ceiling',
+      workflow_version: '1',
+      objective: 'Summarize recent literature on sleep and memory.',
+      inputs: {},
+      dry_run: false,
+      budget: {
+        max_cost_usd: highPrecisionCeiling,
+      },
+    });
+    await expect(page).toHaveURL(/\/app\/runs\/run-high-precision-001$/);
   });
 
   for (const viewport of [

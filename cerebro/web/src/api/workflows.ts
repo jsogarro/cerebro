@@ -6,6 +6,7 @@ import {
   listPayload,
   normalizeToken,
   parseExecutionMode,
+  parseNonNegativeDecimal,
   presentation,
   readRecord,
   readString,
@@ -55,16 +56,12 @@ function parseMaturity(value: unknown): {
 }
 
 function parseCostCeiling(value: unknown): {
-  value: number | null;
+  value: string | null;
   invalid: boolean;
 } {
   if (value === undefined || value === null) return { value: null, invalid: false };
-  if (typeof value !== 'number' && typeof value !== 'string') {
-    return { value: null, invalid: true };
-  }
-  const raw = typeof value === 'string' ? value.trim() : value;
-  const parsed = raw === '' ? Number.NaN : Number(raw);
-  if (Number.isFinite(parsed) && parsed >= 0) return { value: parsed, invalid: false };
+  const parsed = parseNonNegativeDecimal(value);
+  if (parsed !== null) return { value: parsed, invalid: false };
   return { value: null, invalid: true };
 }
 

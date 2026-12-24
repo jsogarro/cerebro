@@ -133,9 +133,9 @@ export interface CreateRunInput {
   objective: string;
   inputs: Readonly<Record<string, unknown>>;
   budget?: {
-    maxCostUsd?: number;
+    maxCostUsd?: string | number;
     maxTotalTokens?: number;
-    maxCost?: number;
+    maxCost?: string | number;
   };
   providerPolicyId?: string;
   parentRunId?: string;
@@ -931,10 +931,10 @@ export function generateIdempotencyKey(): string {
 
 export async function createRun(input: CreateRunInput): Promise<ResourceContract<Run>> {
   const idempotencyKey = input.idempotencyKey?.trim() || generateIdempotencyKey();
-  const budget: { max_cost_usd?: number; max_total_tokens?: number } = {};
+  const budget: { max_cost_usd?: string | number; max_total_tokens?: number } = {};
   const maxCostUsd = input.budget?.maxCostUsd ?? input.budget?.maxCost;
   if (maxCostUsd !== undefined) {
-    budget.max_cost_usd = maxCostUsd;
+    budget.max_cost_usd = typeof maxCostUsd === 'string' ? maxCostUsd.trim() : maxCostUsd;
   }
   if (input.budget?.maxTotalTokens !== undefined) {
     budget.max_total_tokens = input.budget.maxTotalTokens;
