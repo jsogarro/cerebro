@@ -243,15 +243,44 @@ def _check_es_status_ready(
     srv_gen, srv_hash = _parse_synced_rv(srv)
 
     checks: list[tuple[bool, str]] = [
-        (ann_token != force_sync_token, f"force-sync annotation not observed ({ann_token!r} != {force_sync_token!r})"),
-        (tpl_token != force_sync_token, f"spec.target.template sync-token not observed ({tpl_token!r} != {force_sync_token!r})"),
-        (not cd_cutover_gate.is_pos_int(gen) or gen < applied_gen, f"invalid or regressed metadata.generation ({gen!r} < applied {applied_gen})"),
-        (ready_cond is None or ready_cond.get("status") != "True" or ready_cond.get("reason") != "SecretSynced", f"Ready condition not synced: {ready_cond!r}"),
-        (srv_gen is None or not srv_hash, f"missing or invalid ESO v1beta1 status.syncedResourceVersion ({srv!r}) for generation {gen}"),
-        (srv_gen != gen, f"stale status.syncedResourceVersion ({srv!r}) does not match generation {gen}"),
-        (bool(prior_srv) and srv == prior_srv, f"unchanged status.syncedResourceVersion ({srv!r})"),
-        (refresh_dt is None, f"missing or invalid status.refreshTime ({status.get('refreshTime')!r})"),
-        (prior_dt is not None and refresh_dt is not None and refresh_dt <= prior_dt, f"stale status.refreshTime ({refresh_dt.isoformat() if refresh_dt else None} <= prior {prior_dt.isoformat() if prior_dt else None})"),
+        (
+            ann_token != force_sync_token,
+            f"force-sync annotation not observed ({ann_token!r} != {force_sync_token!r})",
+        ),
+        (
+            tpl_token != force_sync_token,
+            f"spec.target.template sync-token not observed ({tpl_token!r} != {force_sync_token!r})",
+        ),
+        (
+            not cd_cutover_gate.is_pos_int(gen) or gen < applied_gen,
+            f"invalid or regressed metadata.generation ({gen!r} < applied {applied_gen})",
+        ),
+        (
+            ready_cond is None
+            or ready_cond.get("status") != "True"
+            or ready_cond.get("reason") != "SecretSynced",
+            f"Ready condition not synced: {ready_cond!r}",
+        ),
+        (
+            srv_gen is None or not srv_hash,
+            f"missing or invalid ESO v1beta1 status.syncedResourceVersion ({srv!r}) for generation {gen}",
+        ),
+        (
+            srv_gen != gen,
+            f"stale status.syncedResourceVersion ({srv!r}) does not match generation {gen}",
+        ),
+        (
+            bool(prior_srv) and srv == prior_srv,
+            f"unchanged status.syncedResourceVersion ({srv!r})",
+        ),
+        (
+            refresh_dt is None,
+            f"missing or invalid status.refreshTime ({status.get('refreshTime')!r})",
+        ),
+        (
+            prior_dt is not None and refresh_dt is not None and refresh_dt <= prior_dt,
+            f"stale status.refreshTime ({refresh_dt.isoformat() if refresh_dt else None} <= prior {prior_dt.isoformat() if prior_dt else None})",
+        ),
     ]
     for failed, reason in checks:
         if failed:
@@ -265,7 +294,9 @@ def _check_target_secret_ready(
     sync_ctx: ExternalSecretSyncContext,
 ) -> tuple[str | None, str]:
     """Return ``(reconciled_rv, "")`` on fresh Secret proof, else ``(None, reason)``."""
-    prior_sec_rv = str((sync_ctx.prior_sec_map.get(es) or {}).get("resourceVersion") or "")
+    prior_sec_rv = str(
+        (sync_ctx.prior_sec_map.get(es) or {}).get("resourceVersion") or ""
+    )
     sec_proc = subprocess.run(  # nosec B603
         ["kubectl", "get", "secret", es, "-n", sync_ctx.target_ns, "-o", "json"],  # nosec B607
         capture_output=True,
@@ -279,7 +310,9 @@ def _check_target_secret_ready(
         )
     sec_obj = json.loads(sec_proc.stdout)
     sec_meta = sec_obj.get("metadata") or {}
-    sec_tok = (sec_meta.get("annotations") or {}).get("cerebro.research-platform.io/sync-token")
+    sec_tok = (sec_meta.get("annotations") or {}).get(
+        "cerebro.research-platform.io/sync-token"
+    )
     sec_rv = str(sec_meta.get("resourceVersion") or "")
     sec_data = sec_obj.get("data") or {}
     missing = [k for k in keys if k not in sec_data]
@@ -315,7 +348,16 @@ def _poll_one_external_secret(
     prior_es = sync_ctx.prior_es_map.get(es) or {}
     while True:
         proc = subprocess.run(  # nosec B603
-            ["kubectl", "get", "externalsecret", es, "-n", sync_ctx.target_ns, "-o", "json"],  # nosec B607
+            [
+                "kubectl",
+                "get",
+                "externalsecret",
+                es,
+                "-n",
+                sync_ctx.target_ns,
+                "-o",
+                "json",
+            ],  # nosec B607
             capture_output=True,
             text=True,
             check=False,
@@ -328,7 +370,9 @@ def _poll_one_external_secret(
         try:
             obj = json.loads(proc.stdout)
         except json.JSONDecodeError as exc:
-            raise SystemExit(f"ERROR: malformed JSON for externalsecret/{es}: {exc}") from exc
+            raise SystemExit(
+                f"ERROR: malformed JSON for externalsecret/{es}: {exc}"
+            ) from exc
 
         es_reason = _check_es_status_ready(
             obj,
@@ -396,11 +440,16 @@ def _run_migration_job(
             "ERROR: Rendered manifest must contain exactly one Job/research-db-migrate"
         )
     tpl_meta = (
-        job_docs[0].setdefault("spec", {}).setdefault("template", {}).setdefault("metadata", {})
+        job_docs[0]
+        .setdefault("spec", {})
+        .setdefault("template", {})
+        .setdefault("metadata", {})
     )
     tpl_ann = tpl_meta.setdefault("annotations", {})
     tpl_ann["cerebro.research-platform.io/migration-secrets-resource-version"] = mig_rv
-    tpl_ann["cerebro.research-platform.io/migration-secrets-sync-token"] = force_sync_token
+    tpl_ann["cerebro.research-platform.io/migration-secrets-sync-token"] = (
+        force_sync_token
+    )
     _kubectl_apply_docs(job_docs)
 
     _kubectl_run(
@@ -446,20 +495,22 @@ def _apply_remaining_manifests_and_wait_rollout(
         raise SystemExit(
             "ERROR: Missing reconciled resourceVersion for research-platform-secrets"
         )
-    remaining_docs = [
-        d for d in docs if d.get("kind") not in ("Job", "ExternalSecret")
-    ]
+    remaining_docs = [d for d in docs if d.get("kind") not in ("Job", "ExternalSecret")]
     for d in remaining_docs:
         if (
             d.get("kind") == "Deployment"
             and (d.get("metadata") or {}).get("name") == "research-api"
         ):
             tpl_meta = (
-                d.setdefault("spec", {}).setdefault("template", {}).setdefault("metadata", {})
+                d.setdefault("spec", {})
+                .setdefault("template", {})
+                .setdefault("metadata", {})
             )
             tpl_ann = tpl_meta.setdefault("annotations", {})
             tpl_ann["cerebro.research-platform.io/secrets-resource-version"] = app_rv
-            tpl_ann["cerebro.research-platform.io/secrets-sync-token"] = cfg.force_sync_token
+            tpl_ann["cerebro.research-platform.io/secrets-sync-token"] = (
+                cfg.force_sync_token
+            )
     _kubectl_apply_docs(remaining_docs)
     _kubectl_run(
         [

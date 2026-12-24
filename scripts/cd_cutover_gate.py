@@ -73,14 +73,19 @@ _SENSITIVE_ENV_OVERRIDES: frozenset[str] = frozenset(
     {"DATABASE_URL", "REDIS_URL", "MIGRATION_DATABASE_URL", "ROLES_ADMIN_DATABASE_URL"}
 )
 _API_REQUIRED_ENV_VARS: tuple[str, ...] = ("DATABASE_URL", "REDIS_URL")
-_API_FORBIDDEN_ENV_VARS: tuple[str, ...] = ("MIGRATION_DATABASE_URL", "ROLES_ADMIN_DATABASE_URL")
+_API_FORBIDDEN_ENV_VARS: tuple[str, ...] = (
+    "MIGRATION_DATABASE_URL",
+    "ROLES_ADMIN_DATABASE_URL",
+)
 _MIG_REQUIRED_ENV_VARS: tuple[str, ...] = ("MIGRATION_DATABASE_URL",)
 _MIG_FORBIDDEN_ENV_VARS: tuple[str, ...] = (
     "DATABASE_URL",
     "REDIS_URL",
     "ROLES_ADMIN_DATABASE_URL",
 )
-_ENV_FROM_ALLOWED_KEYS: frozenset[str] = frozenset({"prefix", "configMapRef", "secretRef"})
+_ENV_FROM_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"prefix", "configMapRef", "secretRef"}
+)
 _IMAGE_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 _PLACEHOLDER_DIGEST = "@sha256:" + "0" * 64
 
@@ -113,10 +118,12 @@ class ClusterIndex:
     endpoints_by_key: Mapping[tuple[str, str], dict[str, Any]] = dataclass_field(
         default_factory=dict
     )
-    endpointslices_by_service: Mapping[tuple[str, str], list[dict[str, Any]]] = dataclass_field(
+    endpointslices_by_service: Mapping[tuple[str, str], list[dict[str, Any]]] = (
+        dataclass_field(default_factory=dict)
+    )
+    pods_by_namespace: Mapping[str, list[dict[str, Any]]] = dataclass_field(
         default_factory=dict
     )
-    pods_by_namespace: Mapping[str, list[dict[str, Any]]] = dataclass_field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -204,13 +211,16 @@ def _is_migration_job(job: Mapping[str, Any], ns: str) -> bool:
     if not isinstance(meta, dict) or meta.get("namespace") != ns:
         return False
     labels = meta.get("labels") or {}
-    tpl_labels = (((job.get("spec") or {}).get("template") or {}).get("metadata") or {}).get(
-        "labels"
-    ) or {}
+    tpl_labels = (
+        ((job.get("spec") or {}).get("template") or {}).get("metadata") or {}
+    ).get("labels") or {}
     return bool(
         meta.get("name") == "research-db-migrate"
         or (isinstance(labels, dict) and labels.get("app") == "research-db-migrate")
-        or (isinstance(tpl_labels, dict) and tpl_labels.get("app") == "research-db-migrate")
+        or (
+            isinstance(tpl_labels, dict)
+            and tpl_labels.get("app") == "research-db-migrate"
+        )
     )
 
 
@@ -243,15 +253,25 @@ def is_job_potentially_active(job: Mapping[str, Any]) -> bool:
     if _job_has_terminal_condition(status):
         return False
     if "completions" in spec:
-        req_completions = spec["completions"] if is_pos_int(spec["completions"]) else None
+        req_completions = (
+            spec["completions"] if is_pos_int(spec["completions"]) else None
+        )
     else:
         req_completions = 1 if spec.get("parallelism") in (None, 1) else None
     succeeded = status.get("succeeded")
-    if req_completions is not None and _is_nonneg_int(succeeded) and succeeded >= req_completions:
+    if (
+        req_completions is not None
+        and _is_nonneg_int(succeeded)
+        and succeeded >= req_completions
+    ):
         return False
     backoff_limit = spec.get("backoffLimit")
     failed = status.get("failed")
-    return not (_is_nonneg_int(backoff_limit) and _is_nonneg_int(failed) and failed > backoff_limit)
+    return not (
+        _is_nonneg_int(backoff_limit)
+        and _is_nonneg_int(failed)
+        and failed > backoff_limit
+    )
 
 
 def _verify_confirmations(
@@ -325,8 +345,15 @@ def _fetch_github_workflow_runs(
             )
         parsed = json.loads(body)
         if not isinstance(parsed, dict):
-            raise SystemExit("ERROR: Unexpected GitHub Actions workflow runs JSON shape")
-    except (http.client.HTTPException, OSError, json.JSONDecodeError, ValueError) as exc:
+            raise SystemExit(
+                "ERROR: Unexpected GitHub Actions workflow runs JSON shape"
+            )
+    except (
+        http.client.HTTPException,
+        OSError,
+        json.JSONDecodeError,
+        ValueError,
+    ) as exc:
         raise SystemExit(
             f"ERROR: Failed querying active cd.yml workflow runs ({status_name}): {exc}"
         ) from exc
@@ -347,7 +374,11 @@ def verify_no_other_active_cd_runs(
     gh_api = env.get("GITHUB_API_URL", "").rstrip("/")
     raw_run_id = env.get("GITHUB_RUN_ID", "")
     if not (gh_token and gh_repo and gh_api and raw_run_id.isdigit()):
-        label = f"{recheck_phase} run fence" if recheck_phase else "active cd.yml runs check"
+        label = (
+            f"{recheck_phase} run fence"
+            if recheck_phase
+            else "active cd.yml runs check"
+        )
         raise SystemExit(
             "ERROR: Missing GitHub Actions context "
             f"(GH_TOKEN/GITHUB_REPOSITORY/GITHUB_API_URL/GITHUB_RUN_ID) required for {label}."
@@ -365,7 +396,9 @@ def verify_no_other_active_cd_runs(
         runs = payload.get("workflow_runs")
         total_count = payload.get("total_count")
         if not isinstance(runs, list) or not isinstance(total_count, int):
-            raise SystemExit("ERROR: Unexpected GitHub Actions workflow runs JSON shape")
+            raise SystemExit(
+                "ERROR: Unexpected GitHub Actions workflow runs JSON shape"
+            )
         if total_count > len(runs):
             raise SystemExit(
                 f"ERROR: Truncated active cd.yml workflow run list for status={status_name} "
@@ -384,7 +417,10 @@ def is_completed_target_migration_pod(pod: dict[str, Any]) -> bool:
     pmeta = pod.get("metadata") or {}
     plabels = pmeta.get("labels") or {}
     pstatus = pod.get("status") or {}
-    if pstatus.get("phase") != "Succeeded" or plabels.get("job-name") != "research-db-migrate":
+    if (
+        pstatus.get("phase") != "Succeeded"
+        or plabels.get("job-name") != "research-db-migrate"
+    ):
         return False
     cstatuses = pstatus.get("containerStatuses")
     if isinstance(cstatuses, list) and cstatuses:
@@ -413,7 +449,11 @@ def _deployment_fence_violations(ns: str, deps: list[dict[str, Any]]) -> list[st
         if meta.get("namespace") != ns or meta.get("name") != "research-api":
             continue
         spec = dep.get("spec") or {}
-        if "replicas" not in spec or type(spec["replicas"]) is not int or spec["replicas"] != 0:
+        if (
+            "replicas" not in spec
+            or type(spec["replicas"]) is not int
+            or spec["replicas"] != 0
+        ):
             violations.append(
                 f"Deployment/research-api in namespace {ns} has "
                 f"spec.replicas={spec.get('replicas')!r} (must be explicit 0)"
@@ -478,7 +518,9 @@ def find_fence_violations(
         if (p.get("metadata") or {}).get("namespace") == ns
     ]
     if live_pods:
-        violations.append(f"research-api pods still present in namespace {ns}: {live_pods}")
+        violations.append(
+            f"research-api pods still present in namespace {ns}: {live_pods}"
+        )
     violations.extend(
         _migration_fence_violations(
             ns,
@@ -513,24 +555,22 @@ def _normalize_ip(raw_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address 
     return ip_obj
 
 
-def _build_cluster_index(
+def _collect_known_namespaces(
     target_ns: str,
-    all_services: list[dict[str, Any]],
-    *resource_lists: list[dict[str, Any]],
-    all_endpoints: list[dict[str, Any]] | None = None,
-    all_endpointslices: list[dict[str, Any]] | None = None,
-    all_cluster_pods: list[dict[str, Any]] | None = None,
-) -> ClusterIndex:
-    endpoints_list = all_endpoints or []
-    slices_list = all_endpointslices or []
-    pods_list = all_cluster_pods or []
+    resource_groups: tuple[list[dict[str, Any]], ...],
+) -> frozenset[str]:
     known_namespaces: set[str] = {target_ns}
-    for items in (*resource_lists, all_services, endpoints_list, slices_list, pods_list):
+    for items in resource_groups:
         for item in items:
             ns_name = (item.get("metadata") or {}).get("namespace")
             if ns_name:
                 known_namespaces.add(str(ns_name))
+    return frozenset(known_namespaces)
 
+
+def _index_services(
+    all_services: list[dict[str, Any]],
+) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, list[dict[str, Any]]]]:
     services_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     services_by_ip: dict[str, list[dict[str, Any]]] = {}
     for svc in all_services:
@@ -545,7 +585,18 @@ def _build_cluster_index(
                 ip_obj = _normalize_ip(cip)
                 if ip_obj is not None:
                     services_by_ip.setdefault(ip_obj.compressed, []).append(svc)
+    return services_by_key, services_by_ip
 
+
+def _index_service_backends(
+    endpoints_list: list[dict[str, Any]],
+    slices_list: list[dict[str, Any]],
+    pods_list: list[dict[str, Any]],
+) -> tuple[
+    dict[tuple[str, str], dict[str, Any]],
+    dict[tuple[str, str], list[dict[str, Any]]],
+    dict[str, list[dict[str, Any]]],
+]:
     endpoints_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for ep in endpoints_list:
         emeta = ep.get("metadata") or {}
@@ -558,7 +609,9 @@ def _build_cluster_index(
     for eslice in slices_list:
         smeta = eslice.get("metadata") or {}
         ens = str(smeta.get("namespace") or "").lower()
-        svc_label = str((smeta.get("labels") or {}).get("kubernetes.io/service-name") or "").lower()
+        svc_label = str(
+            (smeta.get("labels") or {}).get("kubernetes.io/service-name") or ""
+        ).lower()
         if ens and svc_label:
             endpointslices_by_service.setdefault((ens, svc_label), []).append(eslice)
 
@@ -568,8 +621,29 @@ def _build_cluster_index(
         if pns:
             pods_by_namespace.setdefault(pns, []).append(pod)
 
+    return endpoints_by_key, endpointslices_by_service, pods_by_namespace
+
+
+def _build_cluster_index(
+    target_ns: str,
+    all_services: list[dict[str, Any]],
+    *resource_lists: list[dict[str, Any]],
+    all_endpoints: list[dict[str, Any]] | None = None,
+    all_endpointslices: list[dict[str, Any]] | None = None,
+    all_cluster_pods: list[dict[str, Any]] | None = None,
+) -> ClusterIndex:
+    endpoints_list = all_endpoints or []
+    slices_list = all_endpointslices or []
+    pods_list = all_cluster_pods or []
+    services_by_key, services_by_ip = _index_services(all_services)
+    endpoints_by_key, endpointslices_by_service, pods_by_namespace = (
+        _index_service_backends(endpoints_list, slices_list, pods_list)
+    )
     return ClusterIndex(
-        known_namespaces=frozenset(known_namespaces),
+        known_namespaces=_collect_known_namespaces(
+            target_ns,
+            (*resource_lists, all_services, endpoints_list, slices_list, pods_list),
+        ),
         services_by_key=services_by_key,
         services_by_ip=services_by_ip,
         endpoints_by_key=endpoints_by_key,
@@ -603,7 +677,9 @@ def _is_valid_port(val: object) -> TypeGuard[int]:
     return isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= 65535
 
 
-def _parse_target_port_value(raw_tp: object, default_port: int) -> tuple[bool, int | None, str | None]:
+def _parse_target_port_value(
+    raw_tp: object, default_port: int
+) -> tuple[bool, int | None, str | None]:
     if raw_tp is None:
         return True, default_port, None
     if _is_valid_port(raw_tp):
@@ -622,7 +698,9 @@ def _parse_service_port(sspec: Mapping[str, Any], port: int) -> _ServicePortSpec
     raw_ports = sspec.get("ports") or []
     if not raw_ports:
         if sspec.get("clusterIP") == "None":
-            return _ServicePortSpec(known=True, name="", target_num=port, target_name=None)
+            return _ServicePortSpec(
+                known=True, name="", target_num=port, target_name=None
+            )
         return _ServicePortSpec(known=False, name="", target_num=None, target_name=None)
     matches = [
         p
@@ -634,7 +712,9 @@ def _parse_service_port(sspec: Mapping[str, Any], port: int) -> _ServicePortSpec
     if len(matches) != 1:
         return _ServicePortSpec(known=False, name="", target_num=None, target_name=None)
     matched = matches[0]
-    known, target_num, target_name = _parse_target_port_value(matched.get("targetPort"), port)
+    known, target_num, target_name = _parse_target_port_value(
+        matched.get("targetPort"), port
+    )
     return _ServicePortSpec(
         known=known,
         name=str(matched.get("name") or "") if known else "",
@@ -723,10 +803,15 @@ def _collect_v1_endpoints(
         if not isinstance(subset, dict):
             ambiguous = True
             continue
-        addrs = [*(subset.get("addresses") or []), *(subset.get("notReadyAddresses") or [])]
+        addrs = [
+            *(subset.get("addresses") or []),
+            *(subset.get("notReadyAddresses") or []),
+        ]
         if not addrs:
             continue
-        ports, port_ambiguous = _match_endpoint_ports(subset.get("ports") or [], port_spec)
+        ports, port_ambiguous = _match_endpoint_ports(
+            subset.get("ports") or [], port_spec
+        )
         ambiguous = ambiguous or port_ambiguous
         acc.resolved_ports.update(ports)
         for addr in addrs:
@@ -756,7 +841,9 @@ def _collect_endpointslices(
         if str(eslice.get("addressType") or "") not in ("IPv4", "IPv6"):
             ambiguous = True
             continue
-        ports, port_ambiguous = _match_endpoint_ports(eslice.get("ports") or [], port_spec)
+        ports, port_ambiguous = _match_endpoint_ports(
+            eslice.get("ports") or [], port_spec
+        )
         ambiguous = ambiguous or port_ambiguous
         acc.resolved_ports.update(ports)
         for ep_entry in slice_endpoints:
@@ -785,7 +872,9 @@ def _pod_named_ports(pod: dict[str, Any], target_port_name: str) -> list[int]:
     ]
 
 
-def _resolve_pod_ports(pod: dict[str, Any], port_spec: _ServicePortSpec) -> tuple[list[int], bool]:
+def _resolve_pod_ports(
+    pod: dict[str, Any], port_spec: _ServicePortSpec
+) -> tuple[list[int], bool]:
     if port_spec.target_num is not None:
         return [port_spec.target_num], False
     if port_spec.target_name is not None:
@@ -816,7 +905,9 @@ def _record_selected_pod(
         if puid:
             acc.ids.add(("k8s-pod-uid", puid, bport))
     raw_ips = [pstatus.get("podIP")] + [
-        item.get("ip") for item in (pstatus.get("podIPs") or []) if isinstance(item, dict)
+        item.get("ip")
+        for item in (pstatus.get("podIPs") or [])
+        if isinstance(item, dict)
     ]
     for raw_ip in raw_ips:
         if isinstance(raw_ip, str) and raw_ip.strip():
@@ -842,6 +933,53 @@ def _collect_selected_pods(
     return ambiguous
 
 
+def _parse_service_selector(
+    raw_sel: object,
+) -> tuple[bool, tuple[tuple[str, str], ...]]:
+    if (
+        isinstance(raw_sel, dict)
+        and bool(raw_sel)
+        and all(
+            isinstance(k, str) and k and isinstance(v, str) for k, v in raw_sel.items()
+        )
+    ):
+        return True, tuple(sorted((str(k), str(v)) for k, v in raw_sel.items()))
+    return False, ()
+
+
+def _record_cluster_ip_endpoints(
+    sspec: Mapping[str, Any],
+    port: int,
+    acc: _EndpointAccumulator,
+) -> bool:
+    for cip in (sspec.get("clusterIP"), *(sspec.get("clusterIPs") or [])):
+        if isinstance(cip, str) and cip and cip != "None":
+            ip_obj = _normalize_ip(cip)
+            if ip_obj is None:
+                return False
+            acc.ids.add(("ip", ip_obj.compressed, port))
+    return True
+
+
+def _record_selector_endpoints(
+    sns: str,
+    sel_key: tuple[tuple[str, str], ...],
+    port_spec: _ServicePortSpec,
+    acc: _EndpointAccumulator,
+    primary: set[tuple[Any, ...]],
+) -> None:
+    if port_spec.target_num is not None:
+        sel_ep = ("k8s-selector", sns, sel_key, port_spec.target_num)
+        acc.ids.add(sel_ep)
+        primary.add(sel_ep)
+    elif port_spec.target_name is not None:
+        named_ep = ("k8s-selector-named", sns, sel_key, port_spec.target_name)
+        acc.ids.add(named_ep)
+        primary.add(named_ep)
+        for bport in acc.resolved_ports:
+            acc.ids.add(("k8s-selector", sns, sel_key, bport))
+
+
 def resolve_service(
     svc: dict[str, Any],
     port: int,
@@ -859,28 +997,14 @@ def resolve_service(
         ext = str(sspec.get("externalName") or "").strip()
         return canonicalize_host(ext, port, sns, cluster, depth + 1) if ext else None
 
-    raw_sel = sspec.get("selector")
-    if (
-        isinstance(raw_sel, dict)
-        and bool(raw_sel)
-        and all(isinstance(k, str) and k and isinstance(v, str) for k, v in raw_sel.items())
-    ):
-        sel_valid = True
-        sel_key = tuple(sorted((str(k), str(v)) for k, v in raw_sel.items()))
-    else:
-        sel_valid = False
-        sel_key = ()
+    sel_valid, sel_key = _parse_service_selector(sspec.get("selector"))
     port_spec = _parse_service_port(sspec, port)
 
     svc_ep = ("k8s-svc", sns, sname, port)
     acc = _EndpointAccumulator(ids={svc_ep})
     primary: set[tuple[Any, ...]] = {svc_ep}
-    for cip in (sspec.get("clusterIP"), *(sspec.get("clusterIPs") or [])):
-        if isinstance(cip, str) and cip and cip != "None":
-            ip_obj = _normalize_ip(cip)
-            if ip_obj is None:
-                return None
-            acc.ids.add(("ip", ip_obj.compressed, port))
+    if not _record_cluster_ip_endpoints(sspec, port, acc):
+        return None
 
     ep_found, ep_ambig = _collect_v1_endpoints(
         cluster.endpoints_by_key.get((sns, sname)), sns, port_spec, acc
@@ -901,16 +1025,7 @@ def resolve_service(
     )
 
     if sel_valid:
-        if port_spec.target_num is not None:
-            sel_ep = ("k8s-selector", sns, sel_key, port_spec.target_num)
-            acc.ids.add(sel_ep)
-            primary.add(sel_ep)
-        elif port_spec.target_name is not None:
-            named_ep = ("k8s-selector-named", sns, sel_key, port_spec.target_name)
-            acc.ids.add(named_ep)
-            primary.add(named_ep)
-            for bport in acc.resolved_ports:
-                acc.ids.add(("k8s-selector", sns, sel_key, bport))
+        _record_selector_endpoints(sns, sel_key, port_spec, acc, primary)
 
     svc_info = ResolvedServiceInfo(
         namespace=sns,
@@ -987,7 +1102,9 @@ def _classify_hostname_service(
         idx = labels.index("svc")
         return (labels[idx - 1], labels[idx - 2]), False
     if len(labels) == 2:
-        if (labels[1], labels[0]) in cluster.services_by_key or labels[1] in cluster.known_namespaces:
+        if (labels[1], labels[0]) in cluster.services_by_key or labels[
+            1
+        ] in cluster.known_namespaces:
             return (labels[1], labels[0]), False
         return None, True
     return None, False
@@ -1011,7 +1128,12 @@ def _canonicalize_dns_or_service(
         if matched_svc is not None:
             return resolve_service(matched_svc, port, cluster, depth + 1)
         ep = ("k8s-svc", svc_ref[0], svc_ref[1], port)
-        return {"ids": {ep}, "primary": {ep}, "families": {"k8s-svc"}, "provable": False}
+        return {
+            "ids": {ep},
+            "primary": {ep},
+            "families": {"k8s-svc"},
+            "provable": False,
+        }
     dns_ep = ("dns", h, port)
     ids: set[tuple[Any, ...]] = {dns_ep}
     if ambiguous_two:
@@ -1027,7 +1149,12 @@ def canonicalize_host(
     depth: int = 0,
 ) -> dict[str, Any] | None:
     """Canonicalize an IP literal, Kubernetes Service alias, or DNS hostname."""
-    if depth > 5 or not host or any(ord(c) <= 32 or ord(c) >= 127 for c in host) or "%" in host:
+    if (
+        depth > 5
+        or not host
+        or any(ord(c) <= 32 or ord(c) >= 127 for c in host)
+        or "%" in host
+    ):
         return None
     h = host.strip().lower().rstrip(".")
     if not h or h in ("localhost", "localhost.localdomain") or h.endswith(".localhost"):
@@ -1046,7 +1173,12 @@ def canonicalize_socket(raw_path: str) -> dict[str, Any] | None:
     m = _CLOUDSQL_SOCKET_RE.fullmatch(p)
     if m:
         ep = ("cloudsql", m.group(1), None)
-        return {"ids": {ep}, "primary": {ep}, "families": {"cloudsql"}, "provable": True}
+        return {
+            "ids": {ep},
+            "primary": {ep},
+            "families": {"cloudsql"},
+            "provable": True,
+        }
     ep = ("socket", p, None)
     return {"ids": {ep}, "primary": {ep}, "families": {"socket"}, "provable": False}
 
@@ -1234,7 +1366,9 @@ def parse_pg_target(
     if parsed is None or parsed.fragment:
         return None
     scheme = parsed.scheme.lower()
-    if scheme not in ("postgres", "postgresql") and not scheme.startswith("postgresql+"):
+    if scheme not in ("postgres", "postgresql") and not scheme.startswith(
+        "postgresql+"
+    ):
         return None
     qs = _parse_pg_query_params(parsed.query)
     if qs is None:
@@ -1390,7 +1524,9 @@ def namespace_secrets_and_identities(
             cluster,
             fail_on_invalid=fail_on_invalid_present_urls,
         )
-        pg_combined = merge_endpoint_infos([app_pg, mig_pg]) if mig_pg is not None else None
+        pg_combined = (
+            merge_endpoint_infos([app_pg, mig_pg]) if mig_pg is not None else None
+        )
     elif require_migration_secret:
         pg_combined = None
     if pg_combined is None:
@@ -1435,7 +1571,11 @@ def _apply_env_from_secret_ref(
     policy: EnvSourcePolicy,
     ctx_label: str,
 ) -> None:
-    if not isinstance(sref, dict) or not isinstance(sref.get("name"), str) or not sref["name"].strip():
+    if (
+        not isinstance(sref, dict)
+        or not isinstance(sref.get("name"), str)
+        or not sref["name"].strip()
+    ):
         raise SystemExit(f"ERROR: {ctx_label} has malformed envFrom secretRef")
     opt = sref.get("optional", False)
     if not isinstance(opt, bool):
@@ -1461,7 +1601,11 @@ def _apply_env_from_configmap_ref(
     state: dict[str, str],
     ctx_label: str,
 ) -> None:
-    if not isinstance(cmref, dict) or not isinstance(cmref.get("name"), str) or not cmref["name"].strip():
+    if (
+        not isinstance(cmref, dict)
+        or not isinstance(cmref.get("name"), str)
+        or not cmref["name"].strip()
+    ):
         raise SystemExit(f"ERROR: {ctx_label} has malformed envFrom configMapRef")
     for var in state:
         if var.startswith(prefix):
@@ -1478,7 +1622,9 @@ def _apply_env_from_entry(
         raise SystemExit(f"ERROR: {ctx_label} has malformed envFrom entry")
     unknown = set(ef.keys()) - _ENV_FROM_ALLOWED_KEYS
     if unknown:
-        raise SystemExit(f"ERROR: {ctx_label} has unsupported envFrom fields {sorted(unknown)}")
+        raise SystemExit(
+            f"ERROR: {ctx_label} has unsupported envFrom fields {sorted(unknown)}"
+        )
     raw_prefix = ef.get("prefix")
     if raw_prefix is not None and not isinstance(raw_prefix, str):
         raise SystemExit(f"ERROR: {ctx_label} has non-string envFrom prefix")
@@ -1547,7 +1693,11 @@ def _evaluate_container_env_sources(
     ctx_label = f"{workload_label} container {cname!r} in {ns} (drain/fence {ns} first)"
     watched = tuple(
         dict.fromkeys(
-            (*policy.required_vars, *policy.disallow_unverified_vars, *policy.forbidden_env_vars)
+            (
+                *policy.required_vars,
+                *policy.disallow_unverified_vars,
+                *policy.forbidden_env_vars,
+            )
         )
     )
     state: dict[str, str] = dict.fromkeys(watched, "unset")
@@ -1600,14 +1750,21 @@ def verify_workload_env_sources(
                 )
             for cont in extra_list:
                 _evaluate_container_env_sources(
-                    cont, policy, ns=ns, workload_label=f"{workload_label} ({extra_key})"
+                    cont,
+                    policy,
+                    ns=ns,
+                    workload_label=f"{workload_label} ({extra_key})",
                 )
 
     evaluated = [
-        _evaluate_container_env_sources(cont, policy, ns=ns, workload_label=workload_label)
+        _evaluate_container_env_sources(
+            cont, policy, ns=ns, workload_label=workload_label
+        )
         for cont in containers
     ]
-    primary_matches = [st for cname, st in evaluated if cname == policy.primary_container_name]
+    primary_matches = [
+        st for cname, st in evaluated if cname == policy.primary_container_name
+    ]
     target_states = primary_matches if primary_matches else [st for _, st in evaluated]
     if not any(
         all(st[var] == "verified_secret" for var in policy.required_vars)
@@ -1682,7 +1839,10 @@ def _verify_peer_deployments(
             )
         tpl = dspec.get("template") or {}
         tpl_ann = (tpl.get("metadata") or {}).get("annotations") or {}
-        if tpl_ann.get("cerebro.research-platform.io/secrets-resource-version") != sec_rv:
+        if (
+            tpl_ann.get("cerebro.research-platform.io/secrets-resource-version")
+            != sec_rv
+        ):
             raise SystemExit(
                 f"ERROR: Active peer Deployment/research-api in {other_ns} lacks matching "
                 f"secrets-resource-version ({tpl_ann.get('cerebro.research-platform.io/secrets-resource-version')!r} != {sec_rv!r}); "
@@ -1690,7 +1850,8 @@ def _verify_peer_deployments(
             )
         if (
             sec_sync_tok
-            and tpl_ann.get("cerebro.research-platform.io/secrets-sync-token") != sec_sync_tok
+            and tpl_ann.get("cerebro.research-platform.io/secrets-sync-token")
+            != sec_sync_tok
         ):
             raise SystemExit(
                 f"ERROR: Active peer Deployment/research-api in {other_ns} lacks matching "
@@ -1732,7 +1893,11 @@ def _verify_peer_external_secret_synced(
             f"missing valid refreshTime; drain/fence {other_ns} first"
         )
     ready_cond = next(
-        (c for c in (status.get("conditions") or []) if isinstance(c, dict) and c.get("type") == "Ready"),
+        (
+            c
+            for c in (status.get("conditions") or [])
+            if isinstance(c, dict) and c.get("type") == "Ready"
+        ),
         None,
     )
     if (
@@ -1789,11 +1954,18 @@ def _secret_last_mutated_at(
     return max(es_refresh_dt, creation_dt) if creation_dt is not None else es_refresh_dt
 
 
+@dataclass(frozen=True)
+class _SecretAttestation:
+    """Attested resourceVersion, sync token, and last-mutation timestamp for a peer Secret."""
+
+    resource_version: str
+    sync_token: str | None
+    last_mutated_at: datetime.datetime
+
+
 def _verify_peer_api_pods(
     other_ns: str,
-    sec_rv: str,
-    sec_sync_tok: str | None,
-    secret_mtime: datetime.datetime,
+    attestation: _SecretAttestation,
     pods: list[dict[str, Any]],
     api_policy: EnvSourcePolicy,
 ) -> None:
@@ -1803,26 +1975,30 @@ def _verify_peer_api_pods(
             continue
         pname = str(pmeta.get("name", "<unnamed>"))
         pann = pmeta.get("annotations") or {}
-        if pann.get("cerebro.research-platform.io/secrets-resource-version") != sec_rv:
+        if (
+            pann.get("cerebro.research-platform.io/secrets-resource-version")
+            != attestation.resource_version
+        ):
             raise SystemExit(
                 f"ERROR: Running peer Pod/{pname} in {other_ns} lacks matching "
-                f"secrets-resource-version ({pann.get('cerebro.research-platform.io/secrets-resource-version')!r} != {sec_rv!r}); "
+                f"secrets-resource-version ({pann.get('cerebro.research-platform.io/secrets-resource-version')!r} != {attestation.resource_version!r}); "
                 f"envFrom values may be stale — drain/fence {other_ns} first"
             )
         if (
-            sec_sync_tok
-            and pann.get("cerebro.research-platform.io/secrets-sync-token") != sec_sync_tok
+            attestation.sync_token
+            and pann.get("cerebro.research-platform.io/secrets-sync-token")
+            != attestation.sync_token
         ):
             raise SystemExit(
                 f"ERROR: Running peer Pod/{pname} in {other_ns} lacks matching "
                 f"secrets-sync-token; drain/fence {other_ns} first"
             )
         pcreated = parse_ts(pmeta.get("creationTimestamp", ""))
-        if pcreated is None or pcreated < secret_mtime:
+        if pcreated is None or pcreated < attestation.last_mutated_at:
             raise SystemExit(
                 f"ERROR: Running peer Pod/{pname} in {other_ns} creationTimestamp "
                 f"({pmeta.get('creationTimestamp')!r}) predates Secret last modification time "
-                f"({secret_mtime.isoformat()}); drain/fence {other_ns} first"
+                f"({attestation.last_mutated_at.isoformat()}); drain/fence {other_ns} first"
             )
         verify_workload_env_sources(
             other_ns,
@@ -1844,7 +2020,9 @@ def _verify_peer_migrations(
         if _is_migration_job(j, other_ns) and is_job_potentially_active(j)
     ]
     live_pods = [
-        p for p in workloads.mig_pods if (p.get("metadata") or {}).get("namespace") == other_ns
+        p
+        for p in workloads.mig_pods
+        if (p.get("metadata") or {}).get("namespace") == other_ns
     ]
     if not active_jobs and not live_pods:
         return
@@ -1853,7 +2031,11 @@ def _verify_peer_migrations(
     mig_sync_tok = (mig_meta.get("annotations") or {}).get(
         "cerebro.research-platform.io/sync-token"
     )
-    if not isinstance(mig_rv, str) or not mig_rv.strip() or other_info["mig_pg"] is None:
+    if (
+        not isinstance(mig_rv, str)
+        or not mig_rv.strip()
+        or other_info["mig_pg"] is None
+    ):
         raise SystemExit(
             f"ERROR: Active peer migration workload in {other_ns} lacks verifiable "
             f"migration Secret/ExternalSecret generation; drain/fence {other_ns} first"
@@ -1862,21 +2044,28 @@ def _verify_peer_migrations(
         other_ns, "research-platform-migration-secrets", other_mig_es
     )
     mig_secret_mtime = _secret_last_mutated_at(
-        other_ns, "research-platform-migration-secrets", other_info["mig_sec"], mig_refresh_dt
+        other_ns,
+        "research-platform-migration-secrets",
+        other_info["mig_sec"],
+        mig_refresh_dt,
     )
     mig_policy = _mig_env_policy(other_info["mig_sec"])
     for j in active_jobs:
         jname = str((j.get("metadata") or {}).get("name", "<unnamed>"))
         jtpl_obj = (j.get("spec") or {}).get("template") or {}
         jtpl = (jtpl_obj.get("metadata") or {}).get("annotations") or {}
-        if jtpl.get("cerebro.research-platform.io/migration-secrets-resource-version") != mig_rv:
+        if (
+            jtpl.get("cerebro.research-platform.io/migration-secrets-resource-version")
+            != mig_rv
+        ):
             raise SystemExit(
                 f"ERROR: Active peer Job in {other_ns} lacks matching "
                 f"migration-secrets-resource-version; drain/fence {other_ns} first"
             )
         if (
             mig_sync_tok
-            and jtpl.get("cerebro.research-platform.io/migration-secrets-sync-token") != mig_sync_tok
+            and jtpl.get("cerebro.research-platform.io/migration-secrets-sync-token")
+            != mig_sync_tok
         ):
             raise SystemExit(
                 f"ERROR: Active peer Job in {other_ns} lacks matching "
@@ -1892,14 +2081,18 @@ def _verify_peer_migrations(
         mpmeta = mp.get("metadata") or {}
         mpname = str(mpmeta.get("name", "<unnamed>"))
         mpann = mpmeta.get("annotations") or {}
-        if mpann.get("cerebro.research-platform.io/migration-secrets-resource-version") != mig_rv:
+        if (
+            mpann.get("cerebro.research-platform.io/migration-secrets-resource-version")
+            != mig_rv
+        ):
             raise SystemExit(
                 f"ERROR: Active peer migration Pod/{mpname} in {other_ns} "
                 f"lacks matching migration-secrets-resource-version; drain/fence {other_ns} first"
             )
         if (
             mig_sync_tok
-            and mpann.get("cerebro.research-platform.io/migration-secrets-sync-token") != mig_sync_tok
+            and mpann.get("cerebro.research-platform.io/migration-secrets-sync-token")
+            != mig_sync_tok
         ):
             raise SystemExit(
                 f"ERROR: Active peer migration Pod/{mpname} in {other_ns} "
@@ -1946,7 +2139,16 @@ def verify_peer_pod_generation(
     )
     api_policy = _api_env_policy(other_info["app_sec"])
     _verify_peer_deployments(other_ns, sec_rv, sec_sync_tok, workloads, api_policy)
-    _verify_peer_api_pods(other_ns, sec_rv, sec_sync_tok, secret_mtime, workloads.pods, api_policy)
+    _verify_peer_api_pods(
+        other_ns,
+        _SecretAttestation(
+            resource_version=sec_rv,
+            sync_token=sec_sync_tok,
+            last_mutated_at=secret_mtime,
+        ),
+        workloads.pods,
+        api_policy,
+    )
     _verify_peer_migrations(other_ns, other_mig_es, other_info, workloads)
 
 
@@ -1993,7 +2195,9 @@ def _verify_target_secret_drift(
     ):
         smeta = (sec_obj or {}).get("metadata") or {}
         cur_rv = str(smeta.get("resourceVersion") or "")
-        cur_tok = (smeta.get("annotations") or {}).get("cerebro.research-platform.io/sync-token")
+        cur_tok = (smeta.get("annotations") or {}).get(
+            "cerebro.research-platform.io/sync-token"
+        )
         if cur_rv != reconciled_rvs.get(sec_key) or cur_tok != expected_sync_token:
             raise SystemExit(
                 f"ERROR: Target Secret/{sec_key} in {target_ns} drifted during {recheck_phase} "
@@ -2128,7 +2332,9 @@ def _verify_one_peer_namespace(
         )
     other_refs = es_refs(other_es)
     shared_keys = [
-        k for k in BACKEND_KEYS if k not in other_refs or other_refs[k] == ctx.target_refs.get(k)
+        k
+        for k in BACKEND_KEYS
+        if k not in other_refs or other_refs[k] == ctx.target_refs.get(k)
     ]
     if shared_keys:
         raise SystemExit(
@@ -2164,7 +2370,9 @@ def _verify_one_peer_namespace(
     _verify_peer_backend_isolation(
         other_ns, ctx.target_info, other_info, other_violations, ctx.target_ns
     )
-    verify_peer_pod_generation(other_ns, other_es, other_mig_es, other_info, snapshot.workloads)
+    verify_peer_pod_generation(
+        other_ns, other_es, other_mig_es, other_info, snapshot.workloads
+    )
 
 
 def _snapshot_cluster(target_ns: str) -> ClusterSnapshot:
@@ -2172,7 +2380,9 @@ def _snapshot_cluster(target_ns: str) -> ClusterSnapshot:
     all_pods = kubectl_json("get", "pods", "-A", "-l", "app=research-api")["items"]
     all_hpas = kubectl_json("get", "hpa", "-A")["items"]
     all_jobs = kubectl_json("get", "jobs", "-A")["items"]
-    all_mig_pods = kubectl_json("get", "pods", "-A", "-l", "app=research-db-migrate")["items"]
+    all_mig_pods = kubectl_json("get", "pods", "-A", "-l", "app=research-db-migrate")[
+        "items"
+    ]
     all_es = kubectl_json("get", "externalsecrets", "-A")["items"]
     all_services = kubectl_json("get", "services", "-A")["items"]
     all_endpoints = kubectl_json("get", "endpoints", "-A")["items"]
@@ -2219,7 +2429,9 @@ def _verified_workload_image_digest(workload_label: str, pod_spec: object) -> st
         image = cont.get("image") if isinstance(cont, dict) else None
         match = _IMAGE_DIGEST_RE.search(image) if isinstance(image, str) else None
         if match is None:
-            raise SystemExit(f"ERROR: {workload_label} image {image!r} is not pinned by digest")
+            raise SystemExit(
+                f"ERROR: {workload_label} image {image!r} is not pinned by digest"
+            )
         digest = match.group(0)
         if digest == _PLACEHOLDER_DIGEST:
             raise SystemExit(
@@ -2227,7 +2439,9 @@ def _verified_workload_image_digest(workload_label: str, pod_spec: object) -> st
             )
         digests.add(digest)
     if len(digests) != 1:
-        raise SystemExit(f"ERROR: {workload_label} containers use mismatched image digests")
+        raise SystemExit(
+            f"ERROR: {workload_label} containers use mismatched image digests"
+        )
     return next(iter(digests))
 
 
@@ -2282,13 +2496,20 @@ def _verify_rendered_target_workloads(
             primary_container_name="migrate",
             required_vars=_MIG_REQUIRED_ENV_VARS,
             forbidden_env_vars=_MIG_FORBIDDEN_ENV_VARS,
-            disallow_unverified_vars=(*_MIG_REQUIRED_ENV_VARS, *_MIG_FORBIDDEN_ENV_VARS),
+            disallow_unverified_vars=(
+                *_MIG_REQUIRED_ENV_VARS,
+                *_MIG_FORBIDDEN_ENV_VARS,
+            ),
             verified_secret_keys=frozenset(_MIG_REQUIRED_ENV_VARS),
             live_secret_keys=frozenset(_MIG_REQUIRED_ENV_VARS),
         ),
     )
-    api_digest = _verified_workload_image_digest("Deployment/research-api", dep_pod_spec)
-    mig_digest = _verified_workload_image_digest("Job/research-db-migrate", job_pod_spec)
+    api_digest = _verified_workload_image_digest(
+        "Deployment/research-api", dep_pod_spec
+    )
+    mig_digest = _verified_workload_image_digest(
+        "Job/research-db-migrate", job_pod_spec
+    )
     if mig_digest != api_digest:
         raise SystemExit(
             f"ERROR: Job/research-db-migrate image digest {mig_digest!r} does not match "
@@ -2315,7 +2536,8 @@ def _extract_target_external_secret_refs(
             d
             for d in rendered_docs
             if d.get("kind") == "ExternalSecret"
-            and (d.get("metadata") or {}).get("name") == "research-platform-migration-secrets"
+            and (d.get("metadata") or {}).get("name")
+            == "research-platform-migration-secrets"
         ),
         None,
     )
@@ -2326,7 +2548,10 @@ def _extract_target_external_secret_refs(
         )
     target_refs = es_refs(rendered_es)
     target_mig_refs = es_refs(rendered_mig_es)
-    if not all(k in target_refs for k in BACKEND_KEYS) or "MIGRATION_DATABASE_URL" not in target_mig_refs:
+    if (
+        not all(k in target_refs for k in BACKEND_KEYS)
+        or "MIGRATION_DATABASE_URL" not in target_mig_refs
+    ):
         raise SystemExit(
             "ERROR: Rendered ExternalSecrets missing required backend/replay/migration keys"
         )
@@ -2356,10 +2581,14 @@ def verify_cluster_cutover_safety(
     require_digest_proof = ctx.require_digest_proof
     target_workloads = WorkloadResources(
         deps=kubectl_json("get", "deployments", "-n", target_ns)["items"],
-        pods=kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-api")["items"],
+        pods=kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-api")[
+            "items"
+        ],
         hpas=kubectl_json("get", "hpa", "-n", target_ns)["items"],
         jobs=kubectl_json("get", "jobs", "-n", target_ns)["items"],
-        mig_pods=kubectl_json("get", "pods", "-n", target_ns, "-l", "app=research-db-migrate")["items"],
+        mig_pods=kubectl_json(
+            "get", "pods", "-n", target_ns, "-l", "app=research-db-migrate"
+        )["items"],
     )
     target_violations = find_fence_violations(
         target_ns,
@@ -2374,7 +2603,9 @@ def verify_cluster_cutover_safety(
         )
         raise SystemExit(f"{prefix}:\n- " + "\n- ".join(target_violations))
 
-    target_refs, target_mig_refs = _extract_target_external_secret_refs(rendered_docs, target_ns)
+    target_refs, target_mig_refs = _extract_target_external_secret_refs(
+        rendered_docs, target_ns
+    )
     snapshot = _snapshot_cluster(target_ns)
 
     target_info = namespace_secrets_and_identities(
@@ -2432,12 +2663,15 @@ def run_cutover_gate(
     active_env = os.environ if env is None else env
     target_ns = active_env["TARGET_NAMESPACE"]
     manifest_path = active_env["RENDERED_MANIFEST"]
-    require_staging_confirm = active_env.get("REQUIRE_STAGING_ISOLATION_CONFIRMATION") == "true"
+    require_staging_confirm = (
+        active_env.get("REQUIRE_STAGING_ISOLATION_CONFIRMATION") == "true"
+    )
     if require_digest_proof_override is not None:
         require_digest_proof = require_digest_proof_override
     else:
         require_digest_proof = (
-            recheck_phase is not None or active_env.get("REQUIRE_SECRET_DIGEST_PROOF") == "1"
+            recheck_phase is not None
+            or active_env.get("REQUIRE_SECRET_DIGEST_PROOF") == "1"
         )
 
     _verify_confirmations(
