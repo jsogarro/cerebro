@@ -81,7 +81,7 @@ class TestResearchAgentsMigration:
         )
 
         with patch.object(
-            agent, "_generate_with_routing", return_value=(analysis, 0.8)
+            agent, "_send_with_routing", return_value=(analysis, 0.8)
         ) as mock_routing:
             task = AgentTask(
                 id="test",
@@ -107,7 +107,7 @@ class TestResearchAgentsMigration:
 
         with patch.object(
             agent,
-            "_generate_with_routing",
+            "_send_with_routing",
             return_value=(
                 '{"comparison_matrix": {}, "trade_offs": [], "recommendations": []}',
                 0.8,
