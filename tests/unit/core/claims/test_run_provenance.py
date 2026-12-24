@@ -6432,6 +6432,169 @@ async def test_begin_postgres_repeatable_read_on_connection_orders_before_existi
         await engine.dispose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("join_mode", ("conditional_savepoint", "create_savepoint"))
+async def test_begin_postgres_repeatable_read_on_connection_handles_session_level_isolation_level_and_restores_on_failure(
+    join_mode: str,
+) -> None:
+    from sqlalchemy import event, text
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+    from sqlalchemy.orm import Session as SyncSession
+
+    from src.core.claims._provenance_loader import (
+        _begin_postgres_repeatable_read_on_connection,
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.connect() as conn:
+            executed: list[str] = []
+            fail_set_tx = False
+            orig_execute = conn.sync_connection.execute
+            target_sync_conn = conn.sync_connection
+
+            def _recording_execute(stmt: Any, *args: Any, **kwargs: Any) -> Any:
+                sql = str(stmt).strip()
+                executed.append(sql)
+                if sql.upper() == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ":
+                    if fail_set_tx:
+                        raise RuntimeError("boom-set-tx")
+                    return orig_execute(text("SELECT 0"))
+                return orig_execute(stmt, *args, **kwargs)
+
+            conn.sync_connection.execute = _recording_execute  # type: ignore[method-assign]
+
+            def _class_after_begin(_s: Any, _tx: Any, sync_conn: Any) -> None:
+                if sync_conn is target_sync_conn:
+                    sync_conn.execute(text("SELECT 1"))
+
+            event.listen(SyncSession, "after_begin", _class_after_begin)
+            try:
+                async with AsyncSession(
+                    bind=conn,
+                    expire_on_commit=False,
+                    join_transaction_mode=join_mode,  # type: ignore[arg-type]
+                    execution_options={
+                        "isolation_level": "SERIALIZABLE",
+                        "logging_token": "req-iso",
+                    },
+                ) as sess:
+
+                    def _instance_after_begin(
+                        _s: Any, _tx: Any, sync_conn: Any
+                    ) -> None:
+                        sync_conn.execute(text("SELECT 2"))
+
+                    event.listen(
+                        sess.sync_session, "after_begin", _instance_after_begin
+                    )
+
+                    # 1. Success path: no InvalidRequestError, SET TRANSACTION runs
+                    # before savepoint and after_begin hooks, connection stays
+                    # unpinned, non-transactional option applies, and session
+                    # execution_options are preserved.
+                    pg_conn = await _begin_postgres_repeatable_read_on_connection(sess)
+                    assert pg_conn is conn
+                    expected = (
+                        [
+                            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+                            "SAVEPOINT sa_savepoint_1",
+                            "SELECT 1",
+                            "SELECT 2",
+                        ]
+                        if join_mode == "create_savepoint"
+                        else [
+                            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+                            "SELECT 1",
+                            "SELECT 2",
+                        ]
+                    )
+                    assert executed == expected
+                    assert (
+                        "isolation_level"
+                        not in conn.sync_connection.get_execution_options()
+                    )
+                    assert (
+                        conn.sync_connection.get_execution_options().get(
+                            "logging_token"
+                        )
+                        == "req-iso"
+                    )
+                    assert dict(sess.sync_session.execution_options) == {
+                        "isolation_level": "SERIALIZABLE",
+                        "logging_token": "req-iso",
+                    }
+                    await sess.rollback()
+                    if conn.in_transaction():
+                        await conn.rollback()
+                    assert not sess.in_transaction()
+                    assert not conn.in_transaction()
+
+                    # 2. Failure inside after_begin: session execution_options are
+                    # still restored and connection remains unpinned.
+                    def _failing_after_begin(
+                        _s: Any, _tx: Any, _sync_conn: Any
+                    ) -> None:
+                        raise RuntimeError("boom-after-begin")
+
+                    event.listen(
+                        sess.sync_session, "after_begin", _failing_after_begin
+                    )
+                    try:
+                        with pytest.raises(RuntimeError, match="boom-after-begin"):
+                            await _begin_postgres_repeatable_read_on_connection(sess)
+                    finally:
+                        event.remove(
+                            sess.sync_session, "after_begin", _failing_after_begin
+                        )
+                    assert dict(sess.sync_session.execution_options) == {
+                        "isolation_level": "SERIALIZABLE",
+                        "logging_token": "req-iso",
+                    }
+                    if sess.in_transaction():
+                        await sess.rollback()
+                    if conn.in_transaction():
+                        await conn.rollback()
+                    assert (
+                        "isolation_level"
+                        not in conn.sync_connection.get_execution_options()
+                    )
+
+                    # 3. Failure in SET TRANSACTION before session joins: rolls back
+                    # bound_conn and preserves session execution_options.
+                    fail_set_tx = True
+                    try:
+                        with pytest.raises(RuntimeError, match="boom-set-tx"):
+                            await _begin_postgres_repeatable_read_on_connection(sess)
+                    finally:
+                        fail_set_tx = False
+                    assert not sess.in_transaction()
+                    assert not conn.in_transaction()
+                    assert dict(sess.sync_session.execution_options) == {
+                        "isolation_level": "SERIALIZABLE",
+                        "logging_token": "req-iso",
+                    }
+
+                    # 4. Subsequent normal transaction on the same session applies
+                    # the session-level isolation_level cleanly.
+                    executed.clear()
+                    await sess.connection()
+                    assert executed == ["SELECT 1", "SELECT 2"]
+                    assert (
+                        conn.sync_connection.get_execution_options().get(
+                            "isolation_level"
+                        )
+                        == "SERIALIZABLE"
+                    )
+                    await sess.rollback()
+                    if conn.in_transaction():
+                        await conn.rollback()
+            finally:
+                event.remove(SyncSession, "after_begin", _class_after_begin)
+    finally:
+        await engine.dispose()
+
+
 def test_segment_has_credential_param_scans_linearly_in_equals_count_without_suffix_copying() -> (
     None
 ):

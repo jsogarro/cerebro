@@ -10591,14 +10591,24 @@ class _BoundPgConnStub(AsyncConnection):
 
 
 class _BoundPgSessionStub:
-    def __init__(self, conn: Any) -> None:
+    def __init__(
+        self,
+        conn: Any,
+        *,
+        execution_options: dict[str, Any] | None = None,
+    ) -> None:
         from types import SimpleNamespace
+
+        from sqlalchemy.util import immutabledict
 
         self.bind = conn
         self._in_tx = False
         self._sync_bind = SimpleNamespace(
             dialect=SimpleNamespace(name="postgresql"),
             in_transaction=conn.in_transaction,
+        )
+        self.sync_session = SimpleNamespace(
+            execution_options=immutabledict(execution_options or {}),
         )
 
     def get_bind(self) -> Any:
@@ -10610,7 +10620,10 @@ class _BoundPgSessionStub:
     async def connection(
         self, *, execution_options: dict[str, Any] | None = None
     ) -> Any:
-        iso = (execution_options or {}).get("isolation_level")
+        merged: dict[str, Any] = dict(self.sync_session.execution_options)
+        if execution_options:
+            merged.update(execution_options)
+        iso = merged.get("isolation_level")
         if iso is not None:
             await self.bind.execution_options(isolation_level=iso)
         self._in_tx = True
@@ -10764,6 +10777,64 @@ async def test_run_provenance_clean_postgres_bound_connection_restores_prior_iso
         conn_override.sync_connection.get_execution_options().get("isolation_level")
         == "SERIALIZABLE"
     )
+
+    # 5. Caller-bound session with session-level isolation_level succeeds without
+    # reapplying the option inside an active tx, keeps connection unpinned, and
+    # restores session execution_options on both success and failure.
+    for sess_iso in ("READ COMMITTED", "SERIALIZABLE", "AUTOCOMMIT"):
+        fail_load = False
+        conn_sess_ok = _BoundPgConnStub(prior_opt_iso=None, live_iso="READ COMMITTED")
+        sess_opt_ok = _BoundPgSessionStub(
+            conn_sess_ok, execution_options={"isolation_level": sess_iso}
+        )
+        loaded_opt = await load_run_provenance_records_with_limit(
+            sess_opt_ok,  # type: ignore[arg-type]
+            run_id="pg-bound-iso-run",
+            organization_id=ORG_A,
+            limit=100,
+            edge_limit=100,
+        )
+        assert loaded_opt is not None
+        assert not sess_opt_ok.in_transaction()
+        assert not conn_sess_ok.in_transaction()
+        assert conn_sess_ok.iso_changes == []
+        assert (
+            "isolation_level"
+            not in conn_sess_ok.sync_connection.get_execution_options()
+        )
+        assert conn_sess_ok.tx_sql == ["SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"]
+        assert (
+            sess_opt_ok.sync_session.execution_options.get("isolation_level")
+            == sess_iso
+        )
+
+        fail_load = True
+        conn_sess_err = _BoundPgConnStub(prior_opt_iso=None, live_iso="READ COMMITTED")
+        sess_opt_err = _BoundPgSessionStub(
+            conn_sess_err, execution_options={"isolation_level": sess_iso}
+        )
+        with pytest.raises(ProvenanceTooLargeError):
+            await load_run_provenance_records_with_limit(
+                sess_opt_err,  # type: ignore[arg-type]
+                run_id="pg-bound-iso-run",
+                organization_id=ORG_A,
+                limit=1,
+                edge_limit=100,
+            )
+        assert not sess_opt_err.in_transaction()
+        assert not conn_sess_err.in_transaction()
+        assert conn_sess_err.iso_changes == []
+        assert (
+            "isolation_level"
+            not in conn_sess_err.sync_connection.get_execution_options()
+        )
+        assert conn_sess_err.tx_sql == [
+            "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+        ]
+        assert (
+            sess_opt_err.sync_session.execution_options.get("isolation_level")
+            == sess_iso
+        )
 
 
 async def test_load_run_provenance_includes_same_run_invocation_only_tasks_and_excludes_foreign_references() -> (
@@ -11392,6 +11463,172 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
                     "isolation_level"
                     not in caller_conn.sync_connection.get_execution_options()
                 )
+
+                # 4b-iv) Caller-bound session configured with a session-level
+                # isolation_level succeeds without InvalidRequestError, runs the
+                # export in REPEATABLE READ (before class-level after_begin hooks),
+                # keeps caller_conn unpinned, and restores session options on both
+                # success and failure.
+                for sess_iso, expected_next_iso in (
+                    ("READ COMMITTED", "read committed"),
+                    ("SERIALIZABLE", "serializable"),
+                    ("AUTOCOMMIT", None),
+                ):
+                    sess_iso_observed: list[str] = []
+
+                    def _sess_iso_class_after_begin(
+                        _s: Any,
+                        _tx: Any,
+                        sync_conn: Any,
+                        *,
+                        _target: Any = caller_conn.sync_connection,
+                        _sink: list[str] = sess_iso_observed,
+                    ) -> None:
+                        if sync_conn is not _target:
+                            return
+                        iso_val = sync_conn.execute(
+                            text("SHOW transaction_isolation")
+                        ).scalar_one()
+                        _sink.append(str(iso_val))
+
+                    event.listen(
+                        SyncSession, "after_begin", _sess_iso_class_after_begin
+                    )
+                    try:
+                        async with AsyncSession(
+                            bind=caller_conn,
+                            expire_on_commit=False,
+                            execution_options={"isolation_level": sess_iso},
+                        ) as opt_sess:
+                            rec_opt = await load_run_provenance_records(
+                                opt_sess,
+                                run_id="pg-fresh-run",
+                                organization_id=ORG_A,
+                            )
+                            assert rec_opt is not None
+                            assert not opt_sess.in_transaction()
+                            assert not caller_conn.in_transaction()
+                            assert (
+                                opt_sess.sync_session.execution_options.get(
+                                    "isolation_level"
+                                )
+                                == sess_iso
+                            )
+                            assert (
+                                "isolation_level"
+                                not in caller_conn.sync_connection.get_execution_options()
+                            )
+
+                            # Failure path (ProvenanceTooLargeError) also preserves
+                            # session options and unpinned connection isolation.
+                            with pytest.raises(ProvenanceTooLargeError):
+                                await load_run_provenance_records(
+                                    opt_sess,
+                                    run_id="pg-fresh-run",
+                                    organization_id=ORG_A,
+                                    max_nodes=1,
+                                )
+                            assert not opt_sess.in_transaction()
+                            assert not caller_conn.in_transaction()
+                            assert (
+                                opt_sess.sync_session.execution_options.get(
+                                    "isolation_level"
+                                )
+                                == sess_iso
+                            )
+                            assert (
+                                "isolation_level"
+                                not in caller_conn.sync_connection.get_execution_options()
+                            )
+
+                            # Failure inside after_begin also cleans up and restores
+                            # session options without pinning caller_conn.
+                            def _boom_after_begin(
+                                _s: Any, _tx: Any, _sync_conn: Any
+                            ) -> None:
+                                raise RuntimeError("boom-pg-after-begin")
+
+                            event.listen(
+                                opt_sess.sync_session,
+                                "after_begin",
+                                _boom_after_begin,
+                            )
+                            try:
+                                with pytest.raises(
+                                    RuntimeError, match="boom-pg-after-begin"
+                                ):
+                                    await load_run_provenance_records(
+                                        opt_sess,
+                                        run_id="pg-fresh-run",
+                                        organization_id=ORG_A,
+                                    )
+                            finally:
+                                event.remove(
+                                    opt_sess.sync_session,
+                                    "after_begin",
+                                    _boom_after_begin,
+                                )
+                            assert not opt_sess.in_transaction()
+                            assert not caller_conn.in_transaction()
+                            assert (
+                                opt_sess.sync_session.execution_options.get(
+                                    "isolation_level"
+                                )
+                                == sess_iso
+                            )
+                            assert (
+                                "isolation_level"
+                                not in caller_conn.sync_connection.get_execution_options()
+                            )
+                    finally:
+                        event.remove(
+                            SyncSession, "after_begin", _sess_iso_class_after_begin
+                        )
+                    assert sess_iso_observed
+                    assert all(
+                        iso == "repeatable read" for iso in sess_iso_observed
+                    )
+
+                    # Confirm a subsequent normal session transaction on a fresh
+                    # connection honors the restored session-level isolation_level.
+                    async with (
+                        engine.connect() as verify_conn,
+                        AsyncSession(
+                            bind=verify_conn,
+                            expire_on_commit=False,
+                            execution_options={"isolation_level": sess_iso},
+                        ) as verify_sess,
+                    ):
+                            with pytest.raises(ProvenanceTooLargeError):
+                                await load_run_provenance_records(
+                                    verify_sess,
+                                    run_id="pg-fresh-run",
+                                    organization_id=ORG_A,
+                                    max_nodes=1,
+                                )
+                            assert (
+                                verify_sess.sync_session.execution_options.get(
+                                    "isolation_level"
+                                )
+                                == sess_iso
+                            )
+                            if expected_next_iso is not None:
+                                async with verify_sess.begin():
+                                    next_sess_iso = (
+                                        await verify_sess.execute(
+                                            text("SHOW transaction_isolation")
+                                        )
+                                    ).scalar_one()
+                                    assert str(next_sess_iso) == expected_next_iso
+                            else:
+                                await verify_sess.execute(text("SELECT 1"))
+                                assert (
+                                    verify_conn.sync_connection.get_execution_options().get(
+                                        "isolation_level"
+                                    )
+                                    == "AUTOCOMMIT"
+                                )
+                                await verify_sess.rollback()
 
                 # 4c) Explicit SERIALIZABLE restored on both success and failure.
                 await caller_conn.execution_options(isolation_level="SERIALIZABLE")

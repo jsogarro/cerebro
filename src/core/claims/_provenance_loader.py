@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from sqlalchemy.orm import aliased, defer, load_only
 from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.util import immutabledict
 
 from src.core.acquisition.service import SNAPSHOT_ARTIFACT_KIND
 from src.core.claims.materiality import DELIVERABLE_ARTIFACT_KINDS
@@ -222,6 +223,21 @@ def _postgres_connection_is_autocommit(
     )
 
 
+def _transactional_characteristic_names(conn: Any) -> frozenset[str]:
+    sync_conn = getattr(conn, "sync_connection", None)
+    dialect = getattr(sync_conn, "dialect", None)
+    characteristics = getattr(dialect, "connection_characteristics", None)
+    if isinstance(characteristics, Mapping):
+        names = frozenset(
+            name
+            for name, char in characteristics.items()
+            if getattr(char, "transactional", False)
+        )
+        if names:
+            return names
+    return frozenset({"isolation_level"})
+
+
 async def _begin_postgres_repeatable_read_on_connection(
     session: AsyncSession,
     caller_conn: AsyncConnection | None = None,
@@ -231,11 +247,48 @@ async def _begin_postgres_repeatable_read_on_connection(
         caller_conn if caller_conn is not None else getattr(session, "bind", None)
     )
     if isinstance(bound_conn, AsyncConnection):
-        await bound_conn.begin()
-        await bound_conn.execute(
-            text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        sync_session: Any = getattr(session, "sync_session", None)
+        orig_exec_opts: Any = getattr(sync_session, "execution_options", None)
+        transactional_keys = _transactional_characteristic_names(bound_conn)
+        mask_session_opts = (
+            sync_session is not None
+            and isinstance(orig_exec_opts, Mapping)
+            and any(key in transactional_keys for key in orig_exec_opts)
         )
-        return await session.connection()
+        instance_dict = getattr(sync_session, "__dict__", None)
+        had_instance_opts = (
+            isinstance(instance_dict, dict) and "execution_options" in instance_dict
+        )
+        began = False
+        try:
+            await bound_conn.begin()
+            began = True
+            await bound_conn.execute(
+                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            )
+            if mask_session_opts:
+                sync_session.execution_options = immutabledict(
+                    {
+                        key: val
+                        for key, val in orig_exec_opts.items()
+                        if key not in transactional_keys
+                    }
+                )
+            return await session.connection()
+        except BaseException:
+            if (
+                began
+                and not session.in_transaction()
+                and _bind_in_transaction(bound_conn)
+            ):
+                await _await_uninterruptible(bound_conn.rollback())
+            raise
+        finally:
+            if mask_session_opts:
+                if had_instance_opts or not isinstance(instance_dict, dict):
+                    sync_session.execution_options = orig_exec_opts
+                else:
+                    instance_dict.pop("execution_options", None)
     pg_conn = await session.connection()
     await pg_conn.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
     return pg_conn
