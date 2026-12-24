@@ -348,6 +348,22 @@ def _fixed_clock(timestamp: datetime) -> Callable[[], datetime]:
     return _now
 
 
+def _extract_backfill_record(
+    artifact: AgentArtifact, unlinked_digests: set[str]
+) -> tuple[Mapping[str, Any], str | None] | None:
+    meta = artifact.metadata_
+    if not isinstance(meta, Mapping):
+        return None
+    bibliography = meta.get("bibliography")
+    if not isinstance(bibliography, Mapping) or not bibliography:
+        return None
+    if artifact.content_sha256.strip().lower() in unlinked_digests:
+        return None
+    raw_source_uri = meta.get("source_uri")
+    source_uri = raw_source_uri if isinstance(raw_source_uri, str) else None
+    return bibliography, source_uri
+
+
 async def backfill_works(
     session: AsyncSession,
     *,
@@ -380,27 +396,23 @@ async def backfill_works(
     }
 
     scanned = 0
-    works_created = 0
-    works_matched = 0
+    status_counts: dict[WorkResolutionStatus, int] = {
+        WorkResolutionStatus.CREATED: 0,
+        WorkResolutionStatus.MATCHED: 0,
+        WorkResolutionStatus.NO_IDENTIFIERS: 0,
+        WorkResolutionStatus.CONFLICT: 0,
+    }
     snapshots_linked = 0
     identifiers_attached = 0
-    no_identifiers = 0
-    identity_conflict = 0
     errors = 0
 
     for artifact in artifacts:
-        meta = artifact.metadata_
-        if not isinstance(meta, Mapping):
+        extracted = _extract_backfill_record(artifact, unlinked_digests)
+        if extracted is None:
             continue
-        bibliography = meta.get("bibliography")
-        if not isinstance(bibliography, Mapping) or not bibliography:
-            continue
-        if artifact.content_sha256.strip().lower() in unlinked_digests:
-            continue
+        bibliography, source_uri = extracted
 
         scanned += 1
-        raw_source_uri = meta.get("source_uri")
-        source_uri = raw_source_uri if isinstance(raw_source_uri, str) else None
         try:
             async with session.begin_nested():
                 artifact_repo = WorkRepository(
@@ -424,27 +436,19 @@ async def backfill_works(
             )
             continue
 
-        if outcome.status is WorkResolutionStatus.CREATED:
-            works_created += 1
-        elif outcome.status is WorkResolutionStatus.MATCHED:
-            works_matched += 1
-        elif outcome.status is WorkResolutionStatus.NO_IDENTIFIERS:
-            no_identifiers += 1
-        elif outcome.status is WorkResolutionStatus.CONFLICT:
-            identity_conflict += 1
-
+        status_counts[outcome.status] += 1
         if outcome.snapshot_linked:
             snapshots_linked += 1
         identifiers_attached += len(outcome.attached_identifiers)
 
     return BackfillWorksSummary(
         artifacts_scanned=scanned,
-        works_created=works_created,
-        works_matched=works_matched,
+        works_created=status_counts[WorkResolutionStatus.CREATED],
+        works_matched=status_counts[WorkResolutionStatus.MATCHED],
         snapshots_linked=snapshots_linked,
         identifiers_attached=identifiers_attached,
-        no_identifiers=no_identifiers,
-        identity_conflict=identity_conflict,
+        no_identifiers=status_counts[WorkResolutionStatus.NO_IDENTIFIERS],
+        identity_conflict=status_counts[WorkResolutionStatus.CONFLICT],
         errors=errors,
     )
 

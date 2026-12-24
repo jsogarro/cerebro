@@ -1237,9 +1237,7 @@ async def test_redacted_metadata_parity_and_redaction_marker_excluded(
         attempt_id="att-redact",
         invocation_id="inv-redact",
     )
-    secrets = MappingSecretProvider(
-        {"s1": "private-example", "s2": "other-secret-val"}
-    )
+    secrets = MappingSecretProvider({"s1": "private-example", "s2": "other-secret-val"})
     recorder = SearchEvidenceRecorder(
         session_factory=session_factory,
         store=FilesystemSnapshotStore(root=tmp_path / "snap"),

@@ -228,9 +228,7 @@ class SearchEvidenceRecorder:
                 metadata=redacted_metadata,
             )
             if evidence is not None:
-                raw_uri = redact(
-                    evidence.source_uri, known_secret_values=known_secrets
-                )
+                raw_uri = redact(evidence.source_uri, known_secret_values=known_secrets)
                 redacted_uri = (
                     raw_uri if isinstance(raw_uri, str) else evidence.source_uri
                 )

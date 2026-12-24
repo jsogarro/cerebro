@@ -401,9 +401,7 @@ class AcademicSearchTool:
 
             for paper in data.get("data", []):
                 raw_external = paper.get("externalIds")
-                external_ids = (
-                    raw_external if isinstance(raw_external, Mapping) else {}
-                )
+                external_ids = raw_external if isinstance(raw_external, Mapping) else {}
                 results.append(
                     _compact(
                         {

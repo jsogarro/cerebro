@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import CheckConstraint, select, text
+from sqlalchemy import CheckConstraint, func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -309,9 +309,7 @@ async def test_valid_rows_constraints_and_uniqueness(
                 )
                 await session.flush()
 
-        with pytest.raises(
-            IntegrityError, match="uq_work_snapshot_unlinks_org_digest"
-        ):
+        with pytest.raises(IntegrityError, match="uq_work_snapshot_unlinks_org_digest"):
             async with session.begin_nested():
                 session.add(
                     WorkSnapshotUnlink(
@@ -427,10 +425,11 @@ async def test_app_role_rls_isolates_reads_and_blocks_cross_tenant_inserts(
             assert tuple(role_flags) == ("cerebro_app", False, False)
 
             # Empty/unset tenant context sees 0 rows on every table.
-            for table in NEW_TABLES:
+            work_models = (Work, WorkIdentifier, WorkSnapshot, WorkSnapshotUnlink)
+            for model in work_models:
                 assert (
-                    await conn.scalar(text(f"SELECT count(*) FROM {table}")) == 0
-                ), table
+                    await conn.scalar(select(func.count()).select_from(model)) == 0
+                ), model.__tablename__
 
         # Scoped to org_a: reads only org_a rows across all 4 tables.
         async with app_engine.begin() as conn:
@@ -438,11 +437,9 @@ async def test_app_role_rls_isolates_reads_and_blocks_cross_tenant_inserts(
                 text("SELECT set_config('app.current_org_id', :o, true)"),
                 {"o": str(org_a)},
             )
-            for table in NEW_TABLES:
-                rows = (
-                    await conn.execute(text(f"SELECT organization_id FROM {table}"))
-                ).all()
-                assert [r[0] for r in rows] == [org_a], table
+            for model in work_models:
+                rows = (await conn.execute(select(model.organization_id))).all()
+                assert [r[0] for r in rows] == [org_a], model.__tablename__
 
             # Cross-tenant inserts for org_b are blocked by RLS on every table.
             cross_tenant_inserts: list[tuple[str, dict[str, object]]] = [
