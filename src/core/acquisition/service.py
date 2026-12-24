@@ -72,7 +72,12 @@ from src.repositories.tenant_scope import normalize_organization_id
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 
 from .fetch_tool import SOURCE_FETCH_TOOL, SourceFetchOutput
-from .pdf_text import ExtractedText, PageSpan, build_extracted_text_artifact
+from .pdf_text import (
+    EXTRACTOR_ID,
+    ExtractedText,
+    PageSpan,
+    build_extracted_text_artifact,
+)
 from .resolution import (
     UnresolvableLocatorError,
     locate,
@@ -521,6 +526,12 @@ class SourceAcquisitionService:
                     content_kind=handle.content_kind or "full_text",
                     source_uri=handle.final_uri,
                     locator=handle.extracted_text_locator,
+                    # A replayed result was extracted when it was recorded, not now;
+                    # results recorded before the identity was stored cannot claim one.
+                    extractor_id=handle.extracted_text_extractor_id or EXTRACTOR_ID,
+                    extractor_version=(
+                        handle.extracted_text_extractor_version or "unrecorded"
+                    ),
                 )
             except (
                 UnicodeDecodeError,
