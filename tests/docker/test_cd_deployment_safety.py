@@ -2019,8 +2019,28 @@ def test_cd_workflow_serializes_deploy_and_rollback_with_shared_concurrency_fenc
 def test_rollback_halt_fails_closed_on_forbidden_kubectl_and_halts_on_healthy_cluster(
     tmp_path: Path,
 ) -> None:
-    """Rollback halt must never swallow forbidden kubectl reads and must scale to 0 + delete HPA + wait for pods."""
+    """Rollback must check out before Google auth, never swallow forbidden kubectl reads, and scale to 0 + delete HPA + wait for pods."""
     cd = _load_cd()
+    rollback_steps = cd["jobs"]["rollback"]["steps"]
+    checkout_indices = [
+        i
+        for i, step in enumerate(rollback_steps)
+        if str(step.get("uses", "")).startswith("actions/checkout@")
+    ]
+    auth_indices = [
+        i
+        for i, step in enumerate(rollback_steps)
+        if str(step.get("uses", "")).startswith("google-github-actions/auth@")
+    ]
+    assert checkout_indices, (
+        "rollback job must run actions/checkout before google-github-actions/auth"
+    )
+    assert auth_indices, "rollback job must authenticate to Google Cloud"
+    assert checkout_indices[0] < auth_indices[0], (
+        f"rollback must check out before Google auth "
+        f"(checkout={checkout_indices}, auth={auth_indices})"
+    )
+
     halt_step = _step_by_name(cd, "rollback", "Halt production API")
 
     # 1. Forbidden deployment read -> fail closed (never silently succeed!).
