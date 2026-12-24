@@ -17,7 +17,7 @@ from src.core.acquisition.search_result import (
     SourceRecordingOutcome,
 )
 from src.core.acquisition.service import retrieved_source_evidence_id
-from src.core.acquisition.snapshots import FilesystemSnapshotStore
+from src.core.acquisition.snapshots import FilesystemSnapshotStore, snapshot_digest
 from src.core.contracts.provenance import ToolInvocation, ToolInvocationStatus
 from src.core.contracts.trust import TrustClassification
 
@@ -212,3 +212,90 @@ async def test_losing_a_concurrent_write_race_still_reports_the_stable_id(
     (outcome,) = again["sources"]
     assert outcome["disposition"] == "already_recorded"
     assert outcome["evidence_id"] == first["recorded"][0]
+
+
+@pytest.mark.parametrize(
+    ("recorded_identity", "expected_id", "expected_version"),
+    [
+        (
+            {
+                "extracted_text_extractor_id": "pypdf",
+                "extracted_text_extractor_version": "7.1.1",
+            },
+            "pypdf",
+            "7.1.1",
+        ),
+        (
+            {
+                "extracted_text_extractor_id": "pypdf-legacy",
+                "extracted_text_extractor_version": "5.0.0",
+            },
+            "pypdf-legacy",
+            "5.0.0",
+        ),
+        ({}, "pypdf", "unrecorded"),
+    ],
+)
+async def test_record_fetched_preserves_recorded_extractor_identity_on_replay(
+    recorder: _Recorder,
+    recorded_identity: dict[str, str],
+    expected_id: str,
+    expected_version: str,
+) -> None:
+    raw_pdf = b"%PDF-1.7 raw bytes"
+    extracted_text = b"valid extracted text"
+    raw_uri = recorder._store.put(raw_pdf)
+    extracted_uri = recorder._store.put(extracted_text)
+
+    invocation = ToolInvocation(
+        tool_invocation_id="inv-fetch-1",
+        run_id="run-1",
+        task_id="task-1",
+        attempt_id="attempt-1",
+        tool_name="source.fetch",
+        tool_version="1.0.0",
+        status=ToolInvocationStatus.SUCCEEDED,
+        capability_scope="source.fetch",
+        idempotency_key="key-fetch-1",
+        input={
+            "source_uri": "https://arxiv.org/pdf/2401.00001.pdf",
+            "source_type": "academic_paper",
+        },
+        input_trust=TrustClassification.USER_SUPPLIED,
+        output={
+            "content_sha256": snapshot_digest(raw_pdf),
+            "storage_uri": raw_uri,
+            "media_type": "application/pdf",
+            "byte_length": len(raw_pdf),
+            "final_uri": "https://arxiv.org/pdf/2401.00001.pdf",
+            "license_identifier": None,
+            "license_declared_by": "undeclared",
+            "license_statement": None,
+            "content_kind": "full_text",
+            "extracted_text_sha256": snapshot_digest(extracted_text),
+            "extracted_text_storage_uri": extracted_uri,
+            "extracted_text_locator": f"bytes:0-{len(extracted_text)}",
+            "extracted_text_byte_length": len(extracted_text),
+            "extracted_page_count": 1,
+            "extracted_pages": [
+                {"page": 1, "start": 0, "end": len(extracted_text)}
+            ],
+            **recorded_identity,
+        },
+        output_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+        requested_at=NOW,
+        completed_at=NOW,
+    )
+
+    result = await recorder.record_fetched(invocation, ORG)
+
+    assert result["status"] == "recorded", result
+    extracted_artifacts = [
+        artifact
+        for artifact in recorder.artifacts.created
+        if artifact.kind == "extracted_text"
+    ]
+    assert len(extracted_artifacts) == 1
+    metadata = extracted_artifacts[0].metadata
+    assert metadata["extractor_id"] == expected_id
+    assert metadata["extractor_version"] == expected_version
