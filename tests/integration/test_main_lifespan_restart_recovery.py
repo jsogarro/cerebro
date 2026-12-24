@@ -1,18 +1,16 @@
 """Proves ``src/api/main.py``'s actual lifespan wiring — not just the
 primitives it calls — closes the Wave 3 Packet 3C restart hazard.
 
-Packet 3B's own integration test already proves
-``PersistedExecutionAuthorityResolver.warm_from_snapshots`` rebuilds a cache
-after a restart, and this packet's
 ``tests/integration/test_direct_execution_restart_recovery.py`` proves
 ``DirectExecutionService.restore_active_executions`` rehydrates
-``active_executions``. Neither proves ``src/api/main.py`` actually wires
-those two calls into the real lifespan in the right order before the app
-starts serving — that is what this test targets: durable state seeded
-before "the process disappears" (module-level DB globals reset, so
-``init_db()`` reinitializes as if from cold), read back by a brand-new
-``FastAPI`` app entering ``main.lifespan`` for the first time, exactly as
-happens on a real restart.
+``active_executions``, and ``PersistedExecutionAuthorityResolver.resolve_async``
+resolves persisted authorities on demand from the database. Neither proves
+``src/api/main.py`` actually wires the resolver and restart recovery into the
+real lifespan in the right order before the app starts serving — that is what
+this test targets: durable state seeded before "the process disappears"
+(module-level DB globals reset, so ``init_db()`` reinitializes as if from
+cold), read back by a brand-new ``FastAPI`` app entering ``main.lifespan`` for
+the first time, exactly as happens on a real restart.
 """
 
 import uuid
@@ -181,7 +179,7 @@ async def _seed_pre_restart_state(
 
 
 @pytest.mark.asyncio
-async def test_main_lifespan_warms_authority_and_restores_active_executions(
+async def test_main_lifespan_resolves_authority_and_restores_active_executions(
     test_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from src.api import main
@@ -260,8 +258,8 @@ async def test_main_lifespan_warms_authority_and_restores_active_executions(
     # Deliberately do NOT set ``test_app.state.execution_authority_resolver``
     # — that override branch is what every other lifespan test exercises.
     # Leaving it unset forces the real ``PersistedExecutionAuthorityResolver``
-    # path, which must NOT warm all historical snapshots at startup and instead
-    # resolves persisted authorities on demand via ``resolve_async``.
+    # path, which starts with an empty cache and resolves persisted authorities
+    # on demand via ``resolve_async``.
 
     try:
         with TestClient(test_app) as client:  # triggers lifespan
