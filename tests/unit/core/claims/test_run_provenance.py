@@ -6711,3 +6711,154 @@ def test_segment_has_credential_param_scans_linearly_in_equals_count_without_suf
         doc["entity"]["cerebro:evidence.ev-eq-secret"]["cerebro:source_uri"]
         == "https://papers.example.org/p?k=[REDACTED]"
     )
+
+
+def test_strip_nested_url_userinfo_and_source_uri_scale_linearly_on_delimiter_runs() -> (
+    None
+):
+    import time
+    from dataclasses import replace
+
+    from src.core.claims.run_provenance import _strip_nested_url_userinfo
+
+    # Behavioral parity for nested-userinfo detection and stripping across schemes,
+    # slash runs, authority delimiters, and percent-encoded variants.
+    must_reject = (
+        "http:user@host",
+        "HTTPS:user@host",
+        "http:/user@host",
+        "http:///user@host",
+        "http:\\user@host",
+        "http:@",
+        "//user@host",
+        "///user@host",
+        "\\\\user@host",
+        "/\\user@host",
+        "///@",
+        "foo?http:user@host",
+        "foo#//user@host",
+        "http:a/https:/user@host",
+        "http:http:/user@host",
+        "r?next=%2F%2Fuser%40evil.example",
+        "https://user@",
+    )
+    for sample in must_reject:
+        assert _strip_nested_url_userinfo(sample) is None, sample
+
+    must_preserve = (
+        "/user@host",
+        "http:a/b@c",
+        "//a/b@c",
+        "//a?b@c",
+        "//a#b@c",
+        "//a b@c",
+        "httpss:user@host",
+        "path/to/paper?contact=alice@example.org",
+    )
+    for sample in must_preserve:
+        assert _strip_nested_url_userinfo(sample) == sample, sample
+
+    assert (
+        _strip_nested_url_userinfo("r?next=https://alice:secret@evil.example/doc")
+        == "r?next=https://evil.example/doc"
+    )
+
+    # Scaling assertion: 10x input growth on adversarial slash/scheme delimiter runs
+    # (both with and without '@' so a fast-path check cannot mask quadratic behavior)
+    # must stay linear (< 25x time; quadratic regex blows up by ~100x).
+    n_small = 600
+    n_large = 6_000
+    for label, make_sample in (
+        ("slashes_with_at", lambda n: "/" * n + "a" * n + "?@"),
+        ("scheme_slashes_with_at", lambda n: "http:" + "/" * n + "a" * n + "?@"),
+        ("slashes_no_at", lambda n: "/" * n + "a" * n),
+    ):
+        small = make_sample(n_small)
+        large = make_sample(n_large)
+
+        def _best_time(val: str) -> float:
+            best = float("inf")
+            for _ in range(3):
+                t0 = time.perf_counter()
+                out = _strip_nested_url_userinfo(val)
+                dt = time.perf_counter() - t0
+                assert out == val
+                if dt < best:
+                    best = dt
+            return best
+
+        t_small = _best_time(small)
+        t_large = _best_time(large)
+        ratio = t_large / max(t_small, 1e-6)
+        assert ratio < 25.0, (
+            f"{label}: expected linear scaling for 10x input, got {ratio:.1f}x "
+            f"(small={t_small * 1000:.3f}ms, large={t_large * 1000:.3f}ms)"
+        )
+
+    # End-to-end build_run_provenance: preserves benign delimiter-heavy URI and
+    # omits nested-userinfo URI / DOI without leaking credentials.
+    base = _make_fixture_records()
+    benign_uri = "https://papers.example.org/" + ("/" * 6_000) + ("a" * 6_000) + "?q=@"
+    nested_uri = (
+        "https://papers.example.org/"
+        + ("/" * 6_000)
+        + "USERINFO_SECRET_7744@evil.example/doc"
+    )
+    extra_evidence = (
+        AgentEvidence(
+            evidence_id="ev-slash-benign",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="search_result",
+            source_uri=benign_uri,
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:0-10",
+            locator_scheme="bytes",
+            locator_start=0,
+            locator_end=10,
+            trust="external_untrusted",
+            producer_kind="system",
+            producer_tool_invocation_id="inv-1",
+            parent_evidence_ids=[],
+            acquired_at=T0 + timedelta(seconds=42),
+        ),
+        AgentEvidence(
+            evidence_id="ev-slash-nested-secret",
+            run_id="run-1",
+            task_id="task-1",
+            organization_id=ORG_A,
+            source_type="search_result",
+            source_uri=nested_uri,
+            snapshot_artifact_id="snap-2",
+            content_sha256=DIGEST_B,
+            locator="bytes:10-20",
+            locator_scheme="bytes",
+            locator_start=10,
+            locator_end=20,
+            trust="external_untrusted",
+            producer_kind="system",
+            producer_tool_invocation_id="inv-1",
+            parent_evidence_ids=[],
+            acquired_at=T0 + timedelta(seconds=43),
+        ),
+    )
+    doc = build_run_provenance(
+        replace(base, evidence=(*base.evidence, *extra_evidence))
+    )
+    assert "USERINFO_SECRET_7744" not in json.dumps(doc)
+    assert (
+        doc["entity"]["cerebro:evidence.ev-slash-benign"]["cerebro:source_uri"]
+        == benign_uri
+    )
+    assert (
+        "cerebro:source_uri"
+        not in doc["entity"]["cerebro:evidence.ev-slash-nested-secret"]
+    )
+    # DOI path also uses the single-pass nested-userinfo scanner.
+    from src.core.claims.run_provenance import _sanitize_doi, _SecretMatcher
+
+    matcher = _SecretMatcher.build(frozenset())
+    assert _sanitize_doi("doi:10.1000/http:user@evil.example", matcher=matcher) is None
+    assert _sanitize_doi("doi:10.1000/%2F%2Fuser%40evil.example", matcher=matcher) is None

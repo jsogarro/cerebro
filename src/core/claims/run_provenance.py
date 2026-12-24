@@ -79,9 +79,6 @@ _EPOCH: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
 _AUTHORITY_DELIMITERS: Final[str] = "/?#&; \t\r\n"
 _MAX_PERCENT_DECODE_ROUNDS: Final[int] = 3
 _ASCII_WHITESPACE: Final[str] = " \t\n\r"
-_NESTED_USERINFO_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?i)(?:https?:[\\/]*|[\\/]{2,})[^\\/?#\s]*@"
-)
 _QUERY_CREDENTIAL_EXACT: Final[frozenset[str]] = frozenset(
     {"sig", "jwt", "session", "key", "tempurlsig", "code", "ticket"}
 )
@@ -741,6 +738,45 @@ def _sanitize_fragment(fragment: str) -> str | None:
     return f"{cleaned_before}?{cleaned_after}"
 
 
+def _has_nested_userinfo(text: str) -> bool:
+    if "@" not in text:
+        return False
+    in_authority = False
+    accept_slashes = False
+    slash_run = 0
+    for idx, ch in enumerate(text):
+        if ch == "@":
+            if in_authority:
+                return True
+            slash_run = 0
+            accept_slashes = False
+            continue
+        if ch in "/\\":
+            slash_run += 1
+            if accept_slashes:
+                in_authority = True
+            elif slash_run >= 2:
+                in_authority = True
+                accept_slashes = True
+            else:
+                in_authority = False
+            continue
+        slash_run = 0
+        if ch in "?#" or ch.isspace():
+            in_authority = False
+            accept_slashes = False
+            continue
+        if ch == ":" and (
+            (idx >= 4 and text[idx - 4 : idx].lower() == "http")
+            or (idx >= 5 and text[idx - 5 : idx].lower() == "https")
+        ):
+            in_authority = True
+            accept_slashes = True
+            continue
+        accept_slashes = False
+    return False
+
+
 def _strip_nested_url_userinfo(text: str) -> str | None:
     if not text:
         return text
@@ -766,10 +802,10 @@ def _strip_nested_url_userinfo(text: str) -> str | None:
             out.append(authority)
         pos = auth_end
     result = "".join(out)
-    if _NESTED_USERINFO_RE.search(result):
+    if _has_nested_userinfo(result):
         return None
     variants, converged = _decode_variants(result)
-    if not converged or any(_NESTED_USERINFO_RE.search(v) for v in variants):
+    if not converged or any(_has_nested_userinfo(v) for v in variants):
         return None
     return result
 
@@ -899,7 +935,7 @@ def _has_unsafe_doi_content(text: str, *, matcher: _SecretMatcher) -> bool:
     return any(
         matcher.has_known_secret(candidate, case_insensitive=True)
         or _has_credential_value_pattern(candidate, fail_closed_on_exhausted=True)
-        or _NESTED_USERINFO_RE.search(candidate) is not None
+        or _has_nested_userinfo(candidate)
         or _text_has_unredacted_credential_param(candidate)
         for candidate in (text, *variants)
     )
