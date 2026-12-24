@@ -428,8 +428,14 @@ async def test_openrouter_provider_generate_opens_no_direct_langfuse_span(
 ) -> None:
     from unittest.mock import AsyncMock
 
+    from src.ai_brain.providers import openrouter_provider
     from src.ai_brain.providers.base_provider import ModelRequest
     from src.ai_brain.providers.openrouter_provider import OpenRouterProvider
+
+    assert not hasattr(tracing, "trace_provider_call")
+    assert not hasattr(tracing, "record_provider_metrics")
+    assert not hasattr(openrouter_provider, "trace_provider_call")
+    assert not hasattr(openrouter_provider, "record_provider_metrics")
 
     monkeypatch.setattr(tracing, "_tracing_enabled", lambda: True)
     get_client = MagicMock(
@@ -454,9 +460,15 @@ async def test_openrouter_provider_generate_opens_no_direct_langfuse_span(
         ),
     )
 
+    parent_spy = MagicMock(name="ParentObservation")
     response = await provider.generate(
-        ModelRequest(prompt="hi", max_tokens=20, metadata={"tier": "simple"})
+        ModelRequest(
+            prompt="hi",
+            max_tokens=20,
+            metadata={"tier": "simple", "_langfuse_trace": parent_spy},
+        )
     )
     assert response.success is True
     assert response.content == "hello"
+    parent_spy.start_observation.assert_not_called()
     get_client.assert_not_called()
