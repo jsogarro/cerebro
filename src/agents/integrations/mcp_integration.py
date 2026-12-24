@@ -63,8 +63,10 @@ from src.agents.integrations.mcp_tool_specs import (
     build_specs,
 )
 from src.agents.tools.mediation import (
+    DEFAULT_GRANT_TTL,
     InMemoryToolAuditStore,
     SelfIssuedPolicy,
+    SelfIssueLimits,
     ToolCallIdentity,
     build_tool_boundary,
     plain,
@@ -170,6 +172,7 @@ class MCPIntegration:
         boundary: ToolBoundary | None = None,
         audit_store: ToolAuditStore | None = None,
         grants: Sequence[CapabilityGrant] | None = None,
+        self_issue_limits: SelfIssueLimits | None = None,
         evidence_recorder: EvidenceRecorder | None = None,
         source_recorder: SourceRecorder | None = None,
         budget: BudgetLedger | None = None,
@@ -207,6 +210,7 @@ class MCPIntegration:
         self._initialized = False
         self._identity = identity
         self._grants = list(grants) if grants is not None else None
+        self._self_issue_limits = self_issue_limits
 
         # S3: Content sanitizer for prompt injection defense at external boundaries
         self._content_sanitizer = ContentSanitizer(enable_logging=True)
@@ -795,10 +799,33 @@ class MCPIntegration:
         spec = self._boundary.specification(tool_name)
         grants = self._grants
         if grants is None:
-            grants = (
-                []
-                if call_identity.durable
-                else [
+            if call_identity.durable:
+                grants = []
+            elif self._self_issue_limits is not None:
+                limits = self._self_issue_limits
+                if tool_name not in limits.tools or limits.not_after <= now:
+                    grants = []
+                else:
+                    allowed_hosts = tuple(
+                        host for host in spec.outbound_hosts if host in limits.hosts
+                    )
+                    effective_ttl = min(DEFAULT_GRANT_TTL, limits.not_after - now)
+                    grants = [
+                        self_issued_grant(
+                            tool_name=spec.name,
+                            policy=SelfIssuedPolicy(
+                                sensitivity=spec.sensitivity,
+                                max_input_trust=MCP_MAX_INPUT_TRUST,
+                                tool_versions=(spec.version,),
+                                allowed_hosts=allowed_hosts,
+                            ),
+                            identity=call_identity,
+                            now=now,
+                            ttl=effective_ttl,
+                        )
+                    ]
+            else:
+                grants = [
                     self_issued_grant(
                         tool_name=spec.name,
                         policy=SelfIssuedPolicy(
@@ -811,7 +838,6 @@ class MCPIntegration:
                         now=now,
                     )
                 ]
-            )
         matching_grant = next(
             (grant for grant in grants if grant.tool_name == tool_name), None
         )

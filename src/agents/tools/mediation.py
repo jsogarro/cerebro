@@ -344,6 +344,16 @@ class SelfIssuedPolicy:
     allowed_hosts: tuple[str, ...] = ()
 
 
+@final
+@dataclass(frozen=True, slots=True)
+class SelfIssueLimits:
+    """Authority limits applied to a non-durable self-issued grant."""
+
+    tools: frozenset[str]
+    hosts: frozenset[str]
+    not_after: datetime
+
+
 def self_issued_grant(
     *,
     tool_name: str,
@@ -622,6 +632,7 @@ __all__ = [
     "UNBOUND_RUN_PREFIX",
     "WORKER_SCOPE_CONTEXT_KEY",
     "InMemoryToolAuditStore",
+    "SelfIssueLimits",
     "SelfIssuedPolicy",
     "ToolCallIdentity",
     "build_tool_boundary",
