@@ -9042,6 +9042,103 @@ const github = {
         )
 
 
+def test_release_validate_version_uses_env_vars_read_only_perms_and_blocks_injection(
+    tmp_path: Path,
+) -> None:
+    """validate-version must restrict permissions to contents: read, pass dispatch/tag values via env vars, and reject injection-shaped versions without executing shell payloads."""
+    release_wf = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    )
+    validate_job = release_wf["jobs"]["validate-version"]
+    assert validate_job.get("permissions") == {"contents": "read"}, (
+        "validate-version must explicitly restrict permissions to contents: read "
+        f"(got {validate_job.get('permissions')!r})"
+    )
+
+    step = next(
+        s
+        for s in validate_job["steps"]
+        if s.get("name") == "Determine version"
+    )
+    run_script = str(step["run"])
+    assert "${{" not in run_script, (
+        "Determine version must not interpolate GitHub expressions directly into shell source"
+    )
+
+    step_env = step.get("env")
+    assert isinstance(step_env, dict), "Determine version must pass inputs via step env"
+    expr_to_var = {str(v).strip(): k for k, v in step_env.items()}
+    event_var = expr_to_var.get("${{ github.event_name }}")
+    input_var = expr_to_var.get("${{ github.event.inputs.version }}")
+    ref_var = expr_to_var.get("${{ github.ref_name }}")
+    assert event_var and input_var and ref_var, (
+        "Determine version env must map github.event_name, github.event.inputs.version, "
+        f"and github.ref_name; got {step_env!r}"
+    )
+
+    def _run_validate(
+        event_name: str, input_version: str, ref_name: str, label: str
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+        out_file = tmp_path / f"{label}.out"
+        out_file.write_text("", encoding="utf-8")
+        proc = subprocess.run(
+            ["bash", "-c", run_script],
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "GITHUB_OUTPUT": str(out_file),
+                event_var: event_name,
+                input_var: input_version,
+                ref_var: ref_name,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        outputs: dict[str, str] = {}
+        for line in out_file.read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                outputs[k] = v
+        return proc, outputs
+
+    canary = tmp_path / "pwned-canary"
+    injection_payloads = [
+        f'v1.0.0$(touch "{canary}")',
+        f'v1.0.0"; touch "{canary}"; #',
+        f"`touch {canary}`",
+    ]
+    for idx, payload in enumerate(injection_payloads):
+        proc_dispatch, out_dispatch = _run_validate(
+            "workflow_dispatch", payload, "main", f"dispatch-inj-{idx}"
+        )
+        assert proc_dispatch.returncode != 0, (
+            f"Injection-shaped dispatch version {payload!r} must be rejected"
+        )
+        assert out_dispatch == {}
+        assert not canary.exists(), (
+            f"Shell injection executed for dispatch payload {payload!r}"
+        )
+
+        proc_tag, out_tag = _run_validate(
+            "push", "", payload, f"tag-inj-{idx}"
+        )
+        assert proc_tag.returncode != 0, (
+            f"Injection-shaped tag {payload!r} must be rejected"
+        )
+        assert out_tag == {}
+        assert not canary.exists(), (
+            f"Shell injection executed for tag payload {payload!r}"
+        )
+
+    proc_rel, out_rel = _run_validate("workflow_dispatch", "v1.2.3", "main", "valid-rel")
+    assert proc_rel.returncode == 0, proc_rel.stderr
+    assert out_rel == {"version": "v1.2.3", "is_prerelease": "false"}
+
+    proc_pre, out_pre = _run_validate("push", "", "v2.0.0-rc1", "valid-pre")
+    assert proc_pre.returncode == 0, proc_pre.stderr
+    assert out_pre == {"version": "v2.0.0-rc1", "is_prerelease": "true"}
+
+
 @pytest.mark.parametrize(
     ("scenario", "payload"),
     [
