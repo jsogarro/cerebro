@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import fnmatch
 import http.server
 import json
 import os
@@ -8622,6 +8623,27 @@ def test_build_image_job_uses_registry_only_credential_never_cluster_deploy_secr
     guide = (REPO_ROOT / "docs" / "deployment-monitoring-guide.md").read_text(encoding="utf-8")
     assert "GCP_IMAGE_PUSH_SA_KEY" in guide
     assert "build-image` authenticates with `GCP_FENCED_DEPLOY_SA_KEY`" not in guide
+
+    # google-github-actions/auth writes gha-creds-*.json into the workspace before Docker build.
+    dockerignore_lines = [
+        line.strip()
+        for line in (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert "gha-creds-*.json" in dockerignore_lines, (
+        ".dockerignore must exclude google-github-actions/auth credential files (gha-creds-*.json)"
+    )
+    sample_cred = "gha-creds-0123456789abcdef.json"
+    excluded = False
+    for pattern in dockerignore_lines:
+        if pattern.startswith("!"):
+            if fnmatch.fnmatchcase(sample_cred, pattern[1:]):
+                excluded = False
+        elif fnmatch.fnmatchcase(sample_cred, pattern):
+            excluded = True
+    assert excluded, (
+        f".dockerignore must exclude {sample_cred!r} without re-including it via a later negation rule"
+    )
 
 
 # ---------------------------------------------------------------------------
