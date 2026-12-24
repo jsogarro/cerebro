@@ -31,11 +31,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog import get_logger
 
 from src.core.contracts.base import _thaw_json_value
-from src.core.contracts.provenance import ToolInvocation
+from src.core.contracts.provenance import Evidence, ToolInvocation
+from src.core.observability import work_identity_resolution_failures_total
 from src.core.tools.secrets import NullSecretProvider, SecretProvider
 from src.models.db.session import tenant_session
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.evidence_repository import EvidenceRepository
+from src.repositories.work_repository import WorkRepository
 
 from .fetch_tool import SourceFetchOutput
 from .search_result import (
@@ -215,8 +217,42 @@ class SearchEvidenceRecorder:
                 content=content,
                 metadata=metadata,
             )
+            if evidence is not None:
+                await self._resolve_work_isolated(
+                    session=session,
+                    evidence=evidence,
+                    organization_id=organization_id,
+                    metadata=metadata,
+                )
             await session.commit()
         return None if evidence is None else evidence.evidence_id
+
+    async def _resolve_work_isolated(
+        self,
+        *,
+        session: AsyncSession,
+        evidence: Evidence,
+        organization_id: str | None,
+        metadata: Mapping[str, Any],
+    ) -> None:
+        try:
+            async with session.begin_nested():
+                await WorkRepository(session, clock=self._clock).resolve_work(
+                    record=metadata,
+                    organization_id=organization_id,
+                    content_sha256=evidence.content_sha256,
+                    source_uri=evidence.source_uri,
+                    run_id=evidence.run_id,
+                )
+        except Exception as error:
+            work_identity_resolution_failures_total.inc()
+            logger.warning(
+                "work_identity_resolution_failed",
+                run_id=evidence.run_id,
+                content_sha256=evidence.content_sha256,
+                error=type(error).__name__,
+                exc_info=True,
+            )
 
     async def _exists(
         self,
