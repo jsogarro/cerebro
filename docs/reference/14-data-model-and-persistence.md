@@ -9,7 +9,7 @@ The persistence layer is SQLAlchemy 2.1 over an async engine (`asyncpg` on Postg
 | Async engine and session factory | Active | `init_db()` in the API lifespan | `src/models/db/session.py` (`init_db`, `get_session_factory`) |
 | Request-scoped session | Active | `SessionDep` | `src/models/db/session.py` (`get_session`) |
 | Soft-delete base model | Active | every `BaseModel` table | `src/models/db/base.py` (`BaseModel`) |
-| Append-only guard (ORM, plus a PostgreSQL trigger on four of the five) | Active | five durable tables | `src/models/db/append_only.py` (`register_append_only`) |
+| Append-only guard (ORM, plus a PostgreSQL trigger on four of the five; `agent_evidence` admits one update: reducing an upload row's locator to its stored span) | Active | five durable tables | `src/models/db/append_only.py` (`register_append_only`) |
 | Tenant filter in repositories | Active | every repository read and write | `src/repositories/base.py` (`BaseRepository.apply_organization_scope`), `src/repositories/tenant_scope.py` (`scope_to_organization`) |
 | PostgreSQL row-level security policies | Active (PostgreSQL only) | migrations; context set by `get_tenant_context` | `alembic/versions/`, `src/middleware/tenant_context.py` (`set_postgres_tenant_context`) |
 | Alembic migrations at container start | Active | `docker/entrypoint.sh` | `alembic/env.py`, `alembic/versions/` |
@@ -48,7 +48,7 @@ Seventeen tables extend `Base` directly and carry their own columns:
 | `agent_run_config_snapshots` | `id`, `PortableUUID` | yes |
 | `agent_run_events` | `id`, `PortableUUID` | yes |
 | `agent_run_event_outbox` | `id`, `BigInteger` autoincrement (`Integer` on SQLite) | no, mutable by design |
-| `agent_evidence` | `id`, `PortableUUID` | yes |
+| `agent_evidence` | `id`, `PortableUUID` | yes (admits reducing an upload row's locator to its stored span) |
 | `agent_claim_supports` | `id`, `PortableUUID` | yes |
 | `agent_execution_authorities` | `id`, `PortableUUID` | yes (ORM guard only) |
 | `uploaded_documents` | `id`, `PortableUUID` | no |
@@ -65,7 +65,7 @@ Seventeen tables extend `Base` directly and carry their own columns:
 
 The other 21 tables extend `BaseModel`, so they have soft deletion. `generated_reports` and `report_formats` redeclare `id` as `postgresql.UUID(as_uuid=True)` with `uuid4` as the default instead of `PortableUUID`.
 
-`register_append_only` (`src/models/db/append_only.py`) is a class decorator that registers `before_update` and `before_delete` listeners raising `AppendOnlyViolationError`. It covers ORM unit-of-work writes only. Migration `c3f5a1d7b209` installs the function `reject_append_only_mutation()` and `BEFORE UPDATE OR DELETE` triggers on `agent_run_events` and `agent_run_config_snapshots`; migration `5d04cec6c232` installs the same trigger on `agent_evidence` and `agent_claim_supports`; migration `c5a9e2f7d1b4` installs it on `agent_evaluation_results`. The triggers are created on PostgreSQL only. `agent_execution_authorities` is decorated too but has no trigger.
+`register_append_only` (`src/models/db/append_only.py`) is a class decorator that registers `before_update` and `before_delete` listeners raising `AppendOnlyViolationError`. It covers ORM unit-of-work writes only. Migration `c3f5a1d7b209` installs the function `reject_append_only_mutation()` and `BEFORE UPDATE OR DELETE` triggers on `agent_run_events` and `agent_run_config_snapshots`; migration `5d04cec6c232` installs the same trigger on `agent_evidence` and `agent_claim_supports`; migration `c5a9e2f7d1b4` installs it on `agent_evaluation_results`; migration `c7e4f1a2b9d0` replaces the `agent_evidence` trigger function with `reject_agent_evidence_mutation()`, which admits one `UPDATE` shape (reducing an `uploaded_document` row's `locator` to its stored span with no other column changed) and rejects every other update and every delete with the same error. The triggers are created on PostgreSQL only. `agent_execution_authorities` is decorated too but has no trigger.
 
 ## Tables
 
@@ -94,7 +94,7 @@ The models declare 38 tables.
 | `agent_tool_invocations` | `AgentToolInvocation` | `tool_invocation.py` | `organization_id`, nullable | `tenant_isolation_agent_tool_invocations` | no | tool boundary |
 | `model_call_reservations` | `ModelCallReservation` | `model_call_reservation.py` | `organization_id`, not null | `tenant_isolation_model_call_reservations` | no | model-call journal |
 | `agent_artifacts` | `AgentArtifact` | `artifact.py` | `organization_id`, nullable | `tenant_isolation_agent_artifacts` | no | tool boundary and evidence |
-| `agent_evidence` | `AgentEvidence` | `evidence.py` | `organization_id`, nullable | `tenant_isolation_agent_evidence` | yes | tool boundary and evidence |
+| `agent_evidence` | `AgentEvidence` | `evidence.py` | `organization_id`, nullable | `tenant_isolation_agent_evidence` | yes (admits reducing an upload row's locator to its stored span) | tool boundary and evidence |
 | `agent_claim_supports` | `AgentClaimSupport` | `claim_support.py` | `organization_id`, nullable | `tenant_isolation_agent_claim_supports` | yes | tool boundary and evidence |
 | `agent_execution_authorities` | `AgentExecutionAuthority` | `execution_authority.py` | `organization_id`, not null | `tenant_isolation_agent_execution_authorities` | yes (ORM only) | execution authority |
 | `uploaded_documents` | `UploadedDocument` | `uploaded_document.py` | `organization_id`, not null | `tenant_isolation_uploaded_documents` | no | document uploads |
@@ -210,7 +210,7 @@ The "session only" repositories take an `AsyncSession` in the constructor and `o
 
 ## Migrations
 
-Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `a1f4c8e2d9b7`:
+Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `c7e4f1a2b9d0`:
 
 | Revision | Purpose |
 |---|---|
@@ -248,6 +248,8 @@ Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DA
 | `f7b2c8d9e3a4` | partial index `idx_agent_artifact_org_upload_uri` on `agent_artifacts (organization_id, storage_uri)` for `uploaded-document://` evidence artifacts |
 | `d8f2a9c4b6e1` | `organization_id` and FORCE row-level security on the five experiment tables, tenant-scoped `uq_experiments_org_name`, `experiment_results.run_id`, and partial unique index `uq_experiment_result_exp_metric_run` |
 | `a1f4c8e2d9b7` | extends `uploaded_documents.media_type` CHECK constraint (`ck_uploaded_documents_media_type`) to allow `'csv'` |
+| `b2c3d4e5f6a7` | adds nullable `replay_scope_tag` column to `agent_tool_invocations` |
+| `c7e4f1a2b9d0` | replaces the `agent_evidence` append-only trigger function with `reject_agent_evidence_mutation()` so clearing upload locator annotations to the stored canonical span is permitted |
 
 Migrations that create row-level security or triggers do so inside an `_is_postgresql()` guard; on another dialect they create tables and indexes only.
 
