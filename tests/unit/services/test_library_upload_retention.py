@@ -1057,3 +1057,111 @@ async def test_upload_preparation_scans_full_text_once_and_runs_off_event_loop(
     finally:
         allow_prep_finish.set()
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_upserts_batch_above_driver_parameter_limit(tmp_path: Path) -> None:
+    from sqlalchemy import event
+
+    cipher = MemoryEncryption(KEY)
+    factory, engine = await _make_db(tmp_path, name="batch_upsert.db")
+    org_id = uuid.uuid4()
+    digest = "a" * 64
+    p_digest = "b" * 64
+    vec = [1.0] + [0.0] * (EMBEDDING_DIMENSIONS - 1)
+    space = "model@batch"
+    row_count = 4000
+    insert_param_counts: list[int] = []
+
+    def _record_params(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        parameters: Any,
+        _context: Any,
+        _executemany: bool,
+    ) -> None:
+        if "INSERT INTO library_passages" in statement:
+            insert_param_counts.append(len(parameters))
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _record_params)
+
+    try:
+        async with factory() as s:
+            user = await _seed_user(s, org_id=org_id)
+            doc = await _seed_upload(
+                s,
+                cipher=cipher,
+                org_id=org_id,
+                user_id=user.id,
+                text_body="Batch upsert document body.",
+                pages=(PageSpan(page=1, start=0, end=27),),
+            )
+            await s.commit()
+
+        upload_records = [
+            UploadPassageRecord(
+                content_sha256=digest,
+                locator=f"char:{i}-{i + 1}",
+                passage_sha256=p_digest,
+                embedding=vec,
+                embedding_space=space,
+            )
+            for i in range(row_count)
+        ]
+        public_records = [
+            PublicPassageRecord(
+                content_sha256=digest,
+                locator=f"bytes:{i}-{i + 1}",
+                passage_sha256=p_digest,
+                source_type="academic_paper",
+                embedding=vec,
+                embedding_space=space,
+            )
+            for i in range(row_count)
+        ]
+
+        async with factory() as s:
+            repo = LibraryPassageRepository(s)
+            inserted_upload = await repo.upsert_upload_passages(
+                upload_records,
+                organization_id=org_id,
+                document_id=doc.id,
+            )
+            inserted_public = await repo.upsert_public_passages(
+                public_records,
+                organization_id=org_id,
+            )
+            await s.commit()
+
+        assert inserted_upload == row_count
+        assert inserted_public == row_count
+        assert insert_param_counts
+        assert max(insert_param_counts) <= 32_767
+        assert len(insert_param_counts) >= 4
+
+        # Retry is idempotent across all batches.
+        async with factory() as s:
+            repo = LibraryPassageRepository(s)
+            assert (
+                await repo.upsert_upload_passages(
+                    upload_records,
+                    organization_id=org_id,
+                    document_id=doc.id,
+                )
+                == 0
+            )
+            assert (
+                await repo.upsert_public_passages(
+                    public_records,
+                    organization_id=org_id,
+                )
+                == 0
+            )
+            rows = await repo.list_passages(
+                organization_id=org_id,
+                embedding_space=space,
+            )
+            assert len(rows) == row_count * 2
+    finally:
+        await engine.dispose()

@@ -335,3 +335,84 @@ async def test_concurrent_delete_waits_for_ingestion_parent_lock_leaving_zero_ro
             )
         await app_engine.dispose()
         await admin_engine.dispose()
+
+
+async def test_large_upload_batches_above_asyncpg_param_limit_in_fenced_tx(
+    migrated_url: str,
+) -> None:
+    admin_engine = create_async_engine(
+        migrated_url.replace("postgresql://", "postgresql+asyncpg://")
+    )
+    app_engine = create_async_engine(_role_url(migrated_url, "cerebro_app"))
+    org_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    cipher = MemoryEncryption(KEY)
+    body = ("a" * 449 + ". ") * 4000
+    digest = snapshot_digest(body.encode("utf-8"))
+
+    try:
+        admin_factory = async_sessionmaker(admin_engine, expire_on_commit=False)
+        app_factory = async_sessionmaker(app_engine, expire_on_commit=False)
+
+        async with admin_factory() as s:
+            s.add(
+                User(
+                    id=user_id,
+                    email=f"{user_id}@example.com",
+                    username=f"u-{user_id.hex[:12]}",
+                    hashed_password="x",
+                    organization_id=org_id,
+                )
+            )
+            await s.commit()
+
+        async with tenant_session(app_factory, org_id) as s:
+            doc = await UploadedDocumentRepository(s, cipher).create(
+                organization_id=org_id,
+                user_id=user_id,
+                filename="large.txt",
+                media_type="plain",
+                extracted=ExtractedText(
+                    text=body,
+                    pages=(PageSpan(page=1, start=0, end=len(body)),),
+                    text_sha256=digest,
+                    source_sha256=digest,
+                ),
+                extractor_version="plain-1",
+                invisible_chars_removed=0,
+                declared_authors=[],
+                expires_at=datetime.now(UTC) + timedelta(days=1),
+                page_count=1,
+            )
+            await s.commit()
+
+        res = await ingest_document(
+            doc.id,
+            organization_id=org_id,
+            session_factory=app_factory,
+            options=IngestionOptions(embedder=_StubEmbedder(), cipher=cipher),
+        )
+        assert res.passages_stored >= 3500
+
+        async with tenant_session(app_factory, org_id) as s:
+            stored = await LibraryPassageRepository(s).existing_upload_locators(
+                organization_id=org_id,
+                document_id=doc.id,
+                embedding_space=DEFAULT_EMBEDDING_SPACE,
+            )
+            assert len(stored) == res.passages_stored
+    finally:
+        async with admin_engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM library_passages WHERE organization_id = :org"),
+                {"org": str(org_id)},
+            )
+            await conn.execute(
+                text("DELETE FROM uploaded_documents WHERE organization_id = :org"),
+                {"org": str(org_id)},
+            )
+            await conn.execute(
+                text("DELETE FROM users WHERE id = :uid"), {"uid": str(user_id)}
+            )
+        await app_engine.dispose()
+        await admin_engine.dispose()

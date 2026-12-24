@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any, Final, cast
 
 from sqlalchemy import exists, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -23,6 +23,10 @@ from src.models.db.uploaded_document import UploadedDocument
 from src.repositories.tenant_scope import normalize_organization_id
 
 OrganizationId = uuid.UUID | str | None
+
+# asyncpg caps bind parameters at 32,767 per statement; keep each multi-row
+# upsert well below that limit while bounding per-statement memory.
+_MAX_UPSERT_BIND_PARAMS: Final[int] = 10_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +76,31 @@ class LibraryPassageRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
+    async def _execute_batched_upsert(
+        self,
+        payloads: list[dict[str, Any]],
+        *,
+        index_elements: list[str],
+        index_where: Any,
+    ) -> int:
+        params_per_row = len(payloads[0])
+        batch_rows = max(1, _MAX_UPSERT_BIND_PARAMS // params_per_row)
+        total = 0
+        for offset in range(0, len(payloads), batch_rows):
+            chunk = payloads[offset : offset + batch_rows]
+            stmt = (
+                _dialect_insert(self.session)
+                .values(chunk)
+                .on_conflict_do_nothing(
+                    index_elements=index_elements,
+                    index_where=index_where,
+                )
+            )
+            result = await self.session.execute(stmt)
+            total += int(cast(CursorResult[Any], result).rowcount or 0)
+        await self.session.flush()
+        return total
+
     async def upsert_public_passages(
         self,
         records: Sequence[PublicPassageRecord],
@@ -103,22 +132,16 @@ class LibraryPassageRepository:
                     "document_id": None,
                 }
             )
-        stmt = (
-            _dialect_insert(self.session)
-            .values(payloads)
-            .on_conflict_do_nothing(
-                index_elements=[
-                    "organization_id",
-                    "content_sha256",
-                    "locator",
-                    "embedding_space",
-                ],
-                index_where=LibraryPassage.document_id.is_(None),
-            )
+        return await self._execute_batched_upsert(
+            payloads,
+            index_elements=[
+                "organization_id",
+                "content_sha256",
+                "locator",
+                "embedding_space",
+            ],
+            index_where=LibraryPassage.document_id.is_(None),
         )
-        result = await self.session.execute(stmt)
-        await self.session.flush()
-        return int(cast(CursorResult[Any], result).rowcount or 0)
 
     async def upsert_upload_passages(
         self,
@@ -148,21 +171,15 @@ class LibraryPassageRepository:
                     "document_id": document_id,
                 }
             )
-        stmt = (
-            _dialect_insert(self.session)
-            .values(payloads)
-            .on_conflict_do_nothing(
-                index_elements=[
-                    "document_id",
-                    "locator",
-                    "embedding_space",
-                ],
-                index_where=LibraryPassage.document_id.is_not(None),
-            )
+        return await self._execute_batched_upsert(
+            payloads,
+            index_elements=[
+                "document_id",
+                "locator",
+                "embedding_space",
+            ],
+            index_where=LibraryPassage.document_id.is_not(None),
         )
-        result = await self.session.execute(stmt)
-        await self.session.flush()
-        return int(cast(CursorResult[Any], result).rowcount or 0)
 
     async def existing_public_locators(
         self,
