@@ -112,11 +112,18 @@ class CLIConfig(BaseModel):
         return cls(**config_dict)
 
     def save_to_file(self, path: Path | None = None) -> None:
-        """Save configuration to file with owner-only (0600) permissions."""
+        """Save configuration to file with owner-only (0600) permissions.
+
+        The 0600 permission guarantee applies on POSIX platforms (macOS/Linux).
+        """
         if path is None:
             path = Path.home() / ".research-cli.env"
 
         target = Path(path)
+        if target.is_symlink():
+            raise ValueError(
+                f"Refusing to save configuration to symlink destination: {target}"
+            )
         tmp_path = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
         fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:

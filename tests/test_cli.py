@@ -454,6 +454,35 @@ class TestCLIConfig:
         assert mode == 0o600
         assert "RESEARCH_AUTH_TOKEN=secret-bearer-token\n" in config_file.read_text()
 
+    def test_config_save_rejects_symlink_destination(self, tmp_path):
+        """Saving to a symlink must fail clearly without writing or replacing the link."""
+        cfg = CLIConfig(
+            api_url="http://test-api.local",
+            auth_token="secret-bearer-token",
+        )
+        real_target = tmp_path / "real.env"
+        real_target.write_text("RESEARCH_API_URL=http://original.local\n")
+        symlink_path = tmp_path / ".research-cli.env"
+        symlink_path.symlink_to(real_target)
+
+        with pytest.raises(ValueError, match="symlink"):
+            cfg.save_to_file(symlink_path)
+
+        assert symlink_path.is_symlink()
+        assert real_target.read_text() == "RESEARCH_API_URL=http://original.local\n"
+        assert list(tmp_path.glob("*.tmp")) == []
+
+        dangling_target = tmp_path / "missing.env"
+        dangling_link = tmp_path / "dangling.env"
+        dangling_link.symlink_to(dangling_target)
+
+        with pytest.raises(ValueError, match="symlink"):
+            cfg.save_to_file(dangling_link)
+
+        assert dangling_link.is_symlink()
+        assert not dangling_target.exists()
+        assert list(tmp_path.glob("*.tmp")) == []
+
 
 class TestAPIClient:
     """Test API client."""
