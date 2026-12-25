@@ -1686,3 +1686,87 @@ def test_live_eval_refuses_tampered_and_non_public_passages_before_provider_call
     assert rc_good in (0, 1)
     assert len(good_provider.calls) == 1
     assert authentic_text in good_provider.calls[0][0].prompt
+
+
+def test_scorer_requires_40_distinct_passages_to_pass_merge_gate(
+    tmp_path: Path,
+) -> None:
+    """Finding 4: fewer than 40 distinct passages (or duplicated passage ids) cannot pass the L6 Part A gate."""
+    from scripts import eval_l6_entity_extraction as scorer
+    from src.core.library.entity_extraction import VerifiedMention
+
+    def _make_passage(pid: str) -> tuple[scorer.LabelledPassage, VerifiedMention]:
+        text_body = f"Passage {pid}: We evaluate BERT on SQuAD."
+        start = text_body.index("BERT")
+        end = start + 4
+        return (
+            scorer.LabelledPassage(
+                passage_id=pid,
+                text=text_body,
+                labels=(
+                    scorer.LabelledSpan(
+                        type="method", start=start, end=end, surface="BERT"
+                    ),
+                ),
+            ),
+            VerifiedMention(
+                type="method",
+                start=start,
+                end=end,
+                surface="BERT",
+                normalized="bert",
+                surface_sha256=hashlib.sha256(b"BERT").hexdigest(),
+            ),
+        )
+
+    ctx = scorer.ScoreContext(
+        mode="live",
+        provider="deepseek",
+        model="deepseek-chat",
+        total_tokens=100,
+        total_cost_usd=Decimal("0.0010"),
+        bootstrap_samples=200,
+    )
+
+    # Single perfectly predicted passage must NOT pass the 40-passage gate.
+    p1, m1 = _make_passage("p-01")
+    report_one = scorer.score_predictions([p1], {"p-01": (m1,)}, context=ctx)
+    assert report_one.passed_gate is False
+
+    # 39 distinct perfectly predicted passages must NOT pass.
+    pairs_39 = [_make_passage(f"p-{i:02d}") for i in range(39)]
+    report_39 = scorer.score_predictions(
+        [p for p, _ in pairs_39],
+        {p.passage_id: (m,) for p, m in pairs_39},
+        context=ctx,
+    )
+    assert report_39.passed_gate is False
+
+    # 40 duplicated copies of one passage_id must NOT pass.
+    report_dup = scorer.score_predictions([p1] * 40, {"p-01": (m1,)}, context=ctx)
+    assert report_dup.passed_gate is False
+
+    # load_labelled_passages rejects duplicate passage_id entries.
+    dup_file = tmp_path / "dup.json"
+    dup_file.write_text(
+        json.dumps(
+            {
+                "passages": [
+                    {"passage_id": "dup-1", "text": p1.text, "labels": []},
+                    {"passage_id": "dup-1", "text": p1.text, "labels": []},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate passage_id"):
+        scorer.load_labelled_passages(dup_file)
+
+    # 40 distinct perfectly predicted passages DO pass.
+    pairs_40 = [_make_passage(f"p-{i:02d}") for i in range(40)]
+    report_40 = scorer.score_predictions(
+        [p for p, _ in pairs_40],
+        {p.passage_id: (m,) for p, m in pairs_40},
+        context=ctx,
+    )
+    assert report_40.passed_gate is True

@@ -72,6 +72,7 @@ from src.models.db.session import (  # noqa: E402
 
 EXACT_PRECISION_GATE = 0.75
 EXACT_RECALL_GATE = 0.60
+MIN_GATE_PASSAGES = 40
 DEFAULT_BOOTSTRAP_SAMPLES = 10_000
 DEFAULT_BOOTSTRAP_SEED = 20261225
 WILSON_Z_95 = 1.959963984540054
@@ -302,6 +303,7 @@ def score_predictions(
     )
 
     n_passages = len(passages)
+    distinct_passages = len({p.passage_id for p in passages})
     cost_per_1k = (
         (context.total_cost_usd * Decimal("1000") / Decimal(n_passages)).quantize(
             Decimal("0.0001")
@@ -310,7 +312,9 @@ def score_predictions(
         else Decimal("0.0000")
     )
     passed = (
-        exact_prec_boot >= EXACT_PRECISION_GATE
+        distinct_passages >= MIN_GATE_PASSAGES
+        and distinct_passages == n_passages
+        and exact_prec_boot >= EXACT_PRECISION_GATE
         and exact_rec_boot >= EXACT_RECALL_GATE
         and span_rate == 1.0
     )
@@ -354,7 +358,7 @@ def format_report_table(report: EvaluationReport) -> str:
 
     lines = [
         f"L6 Part A Entity Extraction Gate ({report.mode} | {report.provider}:{report.model})",
-        f"Passages: {report.passage_count} | Gold mentions: {report.gold_total} | Stored mentions: {report.predicted_total}",
+        f"Passages: {report.passage_count} (min required: {MIN_GATE_PASSAGES}) | Gold mentions: {report.gold_total} | Stored mentions: {report.predicted_total}",
         "",
         "| Metric | Exact | Exact 95% Boot LB | Exact Wilson LB (ref) | Overlap | Overlap 95% Boot LB | Baseline | Threshold | Gate |",
         "|---|---|---|---|---|---|---|---|---|",
@@ -412,10 +416,14 @@ def load_labelled_passages(path: Path) -> list[LabelledPassage]:
     if not isinstance(items, list) or not items:
         raise ValueError("labels file must contain a non-empty 'passages' list")
     parsed: list[LabelledPassage] = []
+    seen_ids: set[str] = set()
     for idx, entry in enumerate(items):
         if not isinstance(entry, dict):
             raise TypeError(f"passage entry {idx} must be an object")
         pid = str(entry.get("passage_id") or f"p-{idx}")
+        if pid in seen_ids:
+            raise ValueError(f"duplicate passage_id {pid!r} in labels file")
+        seen_ids.add(pid)
         text = entry.get("text")
         if not isinstance(text, str) or not text:
             raise ValueError(f"passage {pid!r} missing non-empty text")
