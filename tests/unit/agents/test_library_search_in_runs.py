@@ -2423,6 +2423,89 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                 cite_invs = [i for i in invs if i.tool_name == "mcp.format_citations"]
                 assert cite_invs == []
 
+            # Journal the successful worker result through DirectExecutionService's
+            # real success transition before running the durable leak sweep.
+            from src.api.services.direct_execution_service import (
+                DirectExecutionService,
+                DurableWriteOutcome,
+                ExecutionStatus,
+            )
+            from src.models.db.run_lifecycle import AgentTaskAttempt
+
+            run_u_model = Run(
+                run_id="run-u1",
+                tenant_id=str(org_id),
+                workflow_definition_id="research.single-worker",
+                workflow_definition_version="1",
+                routing_policy_id="research.single-worker.policy",
+                routing_policy_version="1",
+                idempotency_key="idem-run-u1",
+                requested_by=str(user_id),
+                status=RunStatus.RUNNING,
+                created_at=NOW,
+                updated_at=NOW,
+                started_at=NOW,
+            )
+            task_u_model = Task(
+                task_id="task-u1",
+                run_id="run-u1",
+                task_key="lit",
+                task_type="literature_review",
+                objective="Test objective",
+                idempotency_key="idem-task-u1",
+                assigned_worker_type="literature_review",
+                status=TaskStatus.RUNNING,
+                created_at=NOW,
+                updated_at=NOW,
+                started_at=NOW,
+            )
+            attempt_u_model = Attempt(
+                attempt_id="att-u1",
+                task_id="task-u1",
+                ordinal=1,
+                idempotency_key="idem-att-u1",
+                status=AttemptStatus.RUNNING,
+                created_at=NOW,
+                updated_at=NOW,
+                started_at=NOW,
+            )
+            des_u = DirectExecutionService(session_factory=session_factory)
+            exec_status_u = ExecutionStatus(
+                execution_id="exec-u1",
+                project_id="proj-u1",
+                status="running",
+                started_at=NOW,
+                organization_id=str(org_id),
+                run_id="run-u1",
+                final_output=res_u.output,
+                agent_results={"literature_review": res_u.output},
+                workers_used=1,
+                _run=run_u_model,
+                _task=task_u_model,
+                _attempt=attempt_u_model,
+            )
+            persist_outcome = await des_u._persist_transition(
+                exec_status_u,
+                run_target=RunStatus.SUCCEEDED,
+                task_target=TaskStatus.SUCCEEDED,
+                attempt_target=AttemptStatus.SUCCEEDED,
+                event_type="run.succeeded",
+                payload=des_u._terminal_payload(exec_status_u, workers_used=1),
+                fenced=False,
+            )
+            assert persist_outcome is DurableWriteOutcome.RECORDED
+            async with session_factory() as session:
+                att_row = (
+                    await session.execute(
+                        select(AgentTaskAttempt).where(
+                            AgentTaskAttempt.attempt_id == "att-u1"
+                        )
+                    )
+                ).scalar_one()
+                assert att_row.journaled_result is not None
+                assert "agent_results" in att_row.journaled_result
+                assert "literature_review" in att_row.journaled_result["agent_results"]
+
             # Test 24: full DB table sweep — neither upload_sentence nor upload_filename anywhere!
             await self._sweep_tables_for_upload_leaks(
                 session_factory, sentinels=(upload_sentence, upload_filename)
