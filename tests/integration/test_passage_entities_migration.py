@@ -40,6 +40,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.slow]
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ALEMBIC = Path(sys.executable).parent / "alembic"
 TABLE_NAME = "passage_entities"
+EXTRACTIONS_TABLE_NAME = "passage_entity_extractions"
 PREVIOUS_HEAD = "f4c8a2e6b9d1"
 PASSWORDS = {
     "cerebro_migrator": "migrator-pw",
@@ -148,36 +149,41 @@ def test_single_alembic_head_chains_on_previous_head() -> None:
 async def test_orm_checks_and_indexes_exist_in_migrated_database(
     connection: AsyncConnection,
 ) -> None:
-    table = Base.metadata.tables[TABLE_NAME]
-    declared_checks = {
-        c.name for c in table.constraints if isinstance(c, CheckConstraint) and c.name
-    }
-    declared_indexes = {idx.name for idx in table.indexes if idx.name}
-    found_checks = {
-        r[0]
-        for r in (
-            await connection.execute(
-                text(
-                    "SELECT con.conname FROM pg_constraint con "
-                    "JOIN pg_class rel ON rel.oid = con.conrelid "
-                    "WHERE rel.relname = 'passage_entities'"
+    for table_name in (TABLE_NAME, EXTRACTIONS_TABLE_NAME):
+        table = Base.metadata.tables[table_name]
+        declared_checks = {
+            c.name
+            for c in table.constraints
+            if isinstance(c, CheckConstraint) and c.name
+        }
+        declared_indexes = {idx.name for idx in table.indexes if idx.name}
+        found_checks = {
+            r[0]
+            for r in (
+                await connection.execute(
+                    text(
+                        "SELECT con.conname FROM pg_constraint con "
+                        "JOIN pg_class rel ON rel.oid = con.conrelid "
+                        "WHERE rel.relname = :tbl"
+                    ),
+                    {"tbl": table_name},
                 )
-            )
-        ).all()
-    }
-    found_indexes = {
-        r[0]
-        for r in (
-            await connection.execute(
-                text(
-                    "SELECT indexname FROM pg_indexes "
-                    "WHERE schemaname = 'public' AND tablename = 'passage_entities'"
+            ).all()
+        }
+        found_indexes = {
+            r[0]
+            for r in (
+                await connection.execute(
+                    text(
+                        "SELECT indexname FROM pg_indexes "
+                        "WHERE schemaname = 'public' AND tablename = :tbl"
+                    ),
+                    {"tbl": table_name},
                 )
-            )
-        ).all()
-    }
-    assert declared_checks and declared_checks <= found_checks
-    assert declared_indexes and declared_indexes <= found_indexes
+            ).all()
+        }
+        assert declared_checks and declared_checks <= found_checks
+        assert declared_indexes and declared_indexes <= found_indexes
 
 
 async def test_check_constraints_unique_constraint_and_cascade(
@@ -355,6 +361,25 @@ async def test_rls_isolation_and_role_privileges(migrated: str) -> None:
                 )
             )
             assert maint_priv is False
+
+            ext_rls_row = (
+                await conn.execute(
+                    text(
+                        "SELECT relrowsecurity, relforcerowsecurity "
+                        "FROM pg_class WHERE relname = 'passage_entity_extractions'"
+                    )
+                )
+            ).one()
+            assert ext_rls_row == (True, True)
+            ext_maint_priv = await conn.scalar(
+                text(
+                    "SELECT has_table_privilege('cerebro_maint', 'public.passage_entity_extractions', 'SELECT') "
+                    "OR has_table_privilege('cerebro_maint', 'public.passage_entity_extractions', 'DELETE') "
+                    "OR has_table_privilege('cerebro_maint', 'public.passage_entity_extractions', 'INSERT') "
+                    "OR has_table_privilege('cerebro_maint', 'public.passage_entity_extractions', 'UPDATE')"
+                )
+            )
+            assert ext_maint_priv is False
 
         digest = hashlib.sha256(b"rls-entity-passage").hexdigest()
         surf_sha = hashlib.sha256(b"BERT").hexdigest()

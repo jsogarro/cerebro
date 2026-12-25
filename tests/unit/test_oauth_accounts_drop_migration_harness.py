@@ -2333,7 +2333,7 @@ def test_persistence_doc_inventory_matches_all_registered_orm_tables() -> None:
         if "organization_id" in table.columns
     }
 
-    assert len(expected_all_tables) == 44
+    assert len(expected_all_tables) == 45
     assert "personal_access_tokens" in expected_all_tables
 
     tables_section = _extract_markdown_section(doc, "Tables")
@@ -2360,8 +2360,8 @@ def test_persistence_doc_inventory_matches_all_registered_orm_tables() -> None:
     assert f"{len(expected_direct_base)} tables extend `Base` directly" in base_section
 
     tenancy_section = _extract_markdown_section(doc, "Tenancy in the data layer")
-    assert len(expected_tenant_tables) == 38
-    assert "Thirty-eight tables carry an `organization_id` column" in tenancy_section
+    assert len(expected_tenant_tables) == 39
+    assert "Thirty-nine tables carry an `organization_id` column" in tenancy_section
 
 
 def _load_oauth_drop_migration_module() -> Any:

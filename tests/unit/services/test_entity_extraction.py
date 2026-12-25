@@ -1028,6 +1028,129 @@ async def test_batch_idempotent_for_same_version_and_adds_beside_for_new_version
     assert len(rows) == 2
 
 
+@pytest.mark.asyncio
+async def test_zero_mention_passage_marked_extracted_so_limited_reruns_advance(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """Finding 6: a passage returning zero mentions is recorded as extracted and skipped on limited reruns."""
+    org_id = uuid.uuid4()
+    store = FilesystemSnapshotStore(root=tmp_path / "snapshots")
+    text1 = "Background discussion with no scientific entities."
+    text2 = "We evaluate BERT on SQuAD 2.0."
+    bert_start = text2.index("BERT")
+
+    async with db_session_factory() as session:
+        p1 = await _seed_public_search_passage(
+            session, store=store, org_id=org_id, run_id="run-zero-1", text_body=text1
+        )
+        p2 = await _seed_public_search_passage(
+            session, store=store, org_id=org_id, run_id="run-zero-2", text_body=text2
+        )
+        p1.created_at = datetime(2026, 1, 1, tzinfo=UTC)
+        p2.created_at = datetime(2026, 1, 2, tzinfo=UTC)
+        await session.commit()
+
+    # Run 1 (limit=1): passage 1 returns zero mentions.
+    provider1 = _StubProvider([json.dumps({"mentions": []})])
+    first = await extract_entities_batch(
+        organization_id=org_id,
+        session_factory=db_session_factory,
+        config=EntityExtractionConfig(
+            provider_name="stub_provider",
+            model_name="stub-model",
+            max_cost_usd=Decimal("1.00"),
+            provider=provider1,
+            snapshot_store=store,
+            secret_provider=MappingSecretProvider({}),
+            extractor_version="v1",
+            limit=1,
+        ),
+    )
+    assert len(provider1.calls) == 1
+    assert text1 in provider1.calls[0][0].prompt
+    assert first.passages_extracted == 1
+    assert first.mentions_stored == 0
+
+    # Run 2 (limit=1, same version): passage 1 is skipped; passage 2 is extracted.
+    provider2 = _StubProvider(
+        [
+            json.dumps(
+                {
+                    "mentions": [
+                        {
+                            "type": "method",
+                            "start": bert_start,
+                            "end": bert_start + 4,
+                            "surface": "BERT",
+                        }
+                    ]
+                }
+            )
+        ]
+    )
+    second = await extract_entities_batch(
+        organization_id=org_id,
+        session_factory=db_session_factory,
+        config=EntityExtractionConfig(
+            provider_name="stub_provider",
+            model_name="stub-model",
+            max_cost_usd=Decimal("1.00"),
+            provider=provider2,
+            snapshot_store=store,
+            secret_provider=MappingSecretProvider({}),
+            extractor_version="v1",
+            limit=1,
+        ),
+    )
+    assert second.passages_skipped_existing == 1
+    assert second.passages_extracted == 1
+    assert second.mentions_stored == 1
+    assert len(provider2.calls) == 1
+    assert text2 in provider2.calls[0][0].prompt
+
+    # Run 3 (same version): both passages are skipped with zero provider calls.
+    provider3 = _StubProvider([json.dumps({"mentions": []})])
+    third = await extract_entities_batch(
+        organization_id=org_id,
+        session_factory=db_session_factory,
+        config=EntityExtractionConfig(
+            provider_name="stub_provider",
+            model_name="stub-model",
+            max_cost_usd=Decimal("1.00"),
+            provider=provider3,
+            snapshot_store=store,
+            secret_provider=MappingSecretProvider({}),
+            extractor_version="v1",
+            limit=1,
+        ),
+    )
+    assert third.passages_skipped_existing == 2
+    assert third.passages_extracted == 0
+    assert len(provider3.calls) == 0
+
+    # New extractor version still extracts passage 1.
+    provider4 = _StubProvider([json.dumps({"mentions": []})])
+    fourth = await extract_entities_batch(
+        organization_id=org_id,
+        session_factory=db_session_factory,
+        config=EntityExtractionConfig(
+            provider_name="stub_provider",
+            model_name="stub-model",
+            max_cost_usd=Decimal("1.00"),
+            provider=provider4,
+            snapshot_store=store,
+            secret_provider=MappingSecretProvider({}),
+            extractor_version="v2",
+            limit=1,
+        ),
+    )
+    assert fourth.passages_skipped_existing == 0
+    assert fourth.passages_extracted == 1
+    assert len(provider4.calls) == 1
+    assert text1 in provider4.calls[0][0].prompt
+
+
 # --- Test Step 6: Cascade ---
 
 

@@ -112,10 +112,60 @@ class PassageEntity(Base):
         )
 
 
+class PassageEntityExtraction(Base):
+    """Completion record for one ``(organization_id, passage_id, extractor_version)``."""
+
+    __tablename__ = "passage_entity_extractions"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(), primary_key=True, default=uuid.uuid4, nullable=False
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(), nullable=False)
+    passage_id: Mapped[uuid.UUID] = mapped_column(UUID(), nullable=False)
+    extractor: Mapped[str] = mapped_column(String(128), nullable=False)
+    extractor_version: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["passage_id", "organization_id"],
+            ["library_passages.id", "library_passages.organization_id"],
+            name="fk_passage_entity_extractions_passage_org",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint(
+            "organization_id",
+            "passage_id",
+            "extractor_version",
+            name="uq_passage_entity_extractions_org_passage_version",
+        ),
+        CheckConstraint(
+            "length(extractor) > 0 AND length(extractor_version) > 0",
+            name="ck_passage_entity_extractions_fields",
+        ),
+        Index(
+            "ix_passage_entity_extractions_org_version",
+            "organization_id",
+            "extractor_version",
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<PassageEntityExtraction(passage_id={self.passage_id}, "
+            f"extractor_version={self.extractor_version})>"
+        )
+
+
 __all__ = [
     "ENTITY_TYPES",
     "MAX_ENTITY_SPAN_CHARS",
     "MIN_ENTITY_SPAN_CHARS",
     "EntityType",
     "PassageEntity",
+    "PassageEntityExtraction",
 ]

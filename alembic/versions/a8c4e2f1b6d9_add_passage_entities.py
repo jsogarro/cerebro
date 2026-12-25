@@ -22,21 +22,22 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 TABLE_NAME = "passage_entities"
+EXTRACTIONS_TABLE_NAME = "passage_entity_extractions"
 
 
-def _enable_tenant_rls() -> None:
-    op.execute(f"ALTER TABLE {TABLE_NAME} ENABLE ROW LEVEL SECURITY")
+def _enable_tenant_rls(table_name: str) -> None:
+    op.execute(f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY")
     op.execute(
         f"""
-        CREATE POLICY tenant_isolation_{TABLE_NAME}
-        ON {TABLE_NAME}
+        CREATE POLICY tenant_isolation_{table_name}
+        ON {table_name}
         USING (
             organization_id
             = NULLIF(current_setting('app.current_org_id', true), '')::uuid
         )
         """
     )
-    op.execute(f"ALTER TABLE {TABLE_NAME} FORCE ROW LEVEL SECURITY")
+    op.execute(f"ALTER TABLE {table_name} FORCE ROW LEVEL SECURITY")
 
 
 def upgrade() -> None:
@@ -121,16 +122,62 @@ def upgrade() -> None:
         ["organization_id", "type"],
     )
 
-    if op.get_bind().dialect.name == "postgresql":
-        _enable_tenant_rls()
+    op.create_table(
+        EXTRACTIONS_TABLE_NAME,
+        sa.Column("id", sa.UUID(), primary_key=True, nullable=False),
+        sa.Column("organization_id", sa.UUID(), nullable=False),
+        sa.Column("passage_id", sa.UUID(), nullable=False),
+        sa.Column("extractor", sa.String(128), nullable=False),
+        sa.Column("extractor_version", sa.String(128), nullable=False),
+        sa.Column(
+            "created_at",
+            sa.DateTime(timezone=True),
+            nullable=False,
+            server_default=sa.func.now(),
+        ),
+        sa.ForeignKeyConstraint(
+            ["passage_id", "organization_id"],
+            ["library_passages.id", "library_passages.organization_id"],
+            name="fk_passage_entity_extractions_passage_org",
+            ondelete="CASCADE",
+        ),
+        sa.UniqueConstraint(
+            "organization_id",
+            "passage_id",
+            "extractor_version",
+            name="uq_passage_entity_extractions_org_passage_version",
+        ),
+        sa.CheckConstraint(
+            "length(extractor) > 0 AND length(extractor_version) > 0",
+            name="ck_passage_entity_extractions_fields",
+        ),
+    )
+    op.create_index(
+        "ix_passage_entity_extractions_org_version",
+        EXTRACTIONS_TABLE_NAME,
+        ["organization_id", "extractor_version"],
+    )
+
+    if dialect == "postgresql":
+        _enable_tenant_rls(TABLE_NAME)
+        _enable_tenant_rls(EXTRACTIONS_TABLE_NAME)
 
 
 def downgrade() -> None:
     dialect = op.get_bind().dialect.name
     if dialect == "postgresql":
         op.execute(
+            f"DROP POLICY IF EXISTS tenant_isolation_{EXTRACTIONS_TABLE_NAME} "
+            f"ON {EXTRACTIONS_TABLE_NAME}"
+        )
+        op.execute(
             f"DROP POLICY IF EXISTS tenant_isolation_{TABLE_NAME} ON {TABLE_NAME}"
         )
+    op.drop_index(
+        "ix_passage_entity_extractions_org_version",
+        table_name=EXTRACTIONS_TABLE_NAME,
+    )
+    op.drop_table(EXTRACTIONS_TABLE_NAME)
     op.drop_index("ix_passage_entities_org_type", table_name=TABLE_NAME)
     op.drop_index("ix_passage_entities_org_normalized", table_name=TABLE_NAME)
     op.drop_index("ix_passage_entities_org_passage", table_name=TABLE_NAME)

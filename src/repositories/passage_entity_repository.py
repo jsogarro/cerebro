@@ -20,6 +20,7 @@ from src.models.db.passage_entity import (
     MIN_ENTITY_SPAN_CHARS,
     EntityType,
     PassageEntity,
+    PassageEntityExtraction,
 )
 from src.models.db.work import Work, WorkSnapshot
 from src.repositories.tenant_scope import normalize_organization_id
@@ -67,13 +68,13 @@ class WorkEntitiesSummary:
     groups: dict[str, WorkEntityGroup]
 
 
-def _dialect_insert(session: AsyncSession) -> Any:
+def _dialect_insert(session: AsyncSession, model: type[Any] = PassageEntity) -> Any:
     dialect = session.get_bind().dialect.name
     if dialect == "postgresql":
-        return pg_insert(PassageEntity)
+        return pg_insert(model)
     if dialect == "sqlite":
-        return sqlite_insert(PassageEntity)
-    raise ValueError(f"unsupported dialect for passage_entities upsert: {dialect!r}")
+        return sqlite_insert(model)
+    raise ValueError(f"unsupported dialect for {model.__tablename__} upsert: {dialect!r}")
 
 
 class PassageEntityRepository:
@@ -140,15 +141,51 @@ class PassageEntityRepository:
         await self.session.flush()
         return total
 
+    async def mark_passage_extracted(
+        self,
+        *,
+        passage_id: uuid.UUID,
+        extractor: str,
+        extractor_version: str,
+        organization_id: OrganizationId,
+    ) -> None:
+        """Record completion for ``(organization_id, passage_id, extractor_version)``."""
+        org_id = normalize_organization_id(organization_id)
+        stmt = (
+            _dialect_insert(self.session, PassageEntityExtraction)
+            .values(
+                {
+                    "id": uuid.uuid4(),
+                    "organization_id": org_id,
+                    "passage_id": passage_id,
+                    "extractor": extractor,
+                    "extractor_version": extractor_version,
+                }
+            )
+            .on_conflict_do_nothing(
+                index_elements=["organization_id", "passage_id", "extractor_version"]
+            )
+        )
+        await self.session.execute(stmt)
+        await self.session.flush()
+
     async def list_extracted_passage_ids(
         self,
         *,
         organization_id: OrganizationId,
         extractor_version: str,
     ) -> set[uuid.UUID]:
-        """Return passage ids that already have rows for ``extractor_version``."""
+        """Return passage ids already completed or carrying rows for ``extractor_version``."""
         org_id = normalize_organization_id(organization_id)
-        stmt = (
+        completed_stmt = (
+            select(PassageEntityExtraction.passage_id)
+            .where(
+                PassageEntityExtraction.organization_id == org_id,
+                PassageEntityExtraction.extractor_version == extractor_version,
+            )
+            .distinct()
+        )
+        entity_stmt = (
             select(PassageEntity.passage_id)
             .where(
                 PassageEntity.organization_id == org_id,
@@ -156,7 +193,9 @@ class PassageEntityRepository:
             )
             .distinct()
         )
-        return set((await self.session.execute(stmt)).scalars().all())
+        completed = set((await self.session.execute(completed_stmt)).scalars().all())
+        with_entities = set((await self.session.execute(entity_stmt)).scalars().all())
+        return completed | with_entities
 
     async def get_work_entities(
         self,

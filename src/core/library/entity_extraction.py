@@ -877,13 +877,22 @@ async def _process_passage(
         )
         for mention in call_result.verification.verified
     ]
-    if records:
-        async with tenant_session(runtime.session_factory, runtime.org_id) as session:
-            stored = await PassageEntityRepository(session).upsert_entities(
-                records, organization_id=runtime.org_id
-            )
-            await session.commit()
-        counters.mentions_stored += stored
+    async with tenant_session(runtime.session_factory, runtime.org_id) as session:
+        repo = PassageEntityRepository(session)
+        stored = (
+            await repo.upsert_entities(records, organization_id=runtime.org_id)
+            if records
+            else 0
+        )
+        await repo.mark_passage_extracted(
+            passage_id=passage.id,
+            extractor=runtime.extractor.extractor_name,
+            extractor_version=runtime.extractor_version,
+            organization_id=runtime.org_id,
+        )
+        await session.commit()
+    extracted_ids.add(passage.id)
+    counters.mentions_stored += stored
     return True
 
 
