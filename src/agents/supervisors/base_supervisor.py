@@ -100,6 +100,7 @@ class SupervisionState:
 
     # TalkHier refinement
     refinement_round: int = 1
+    completed_passes: int = 0
     consensus_score: float = 0.0
     quality_score: float = 0.0
 
@@ -485,6 +486,7 @@ class BaseSupervisor(BaseAgent, ABC):
                 "consensus_achieved": state.consensus_score >= self.quality_threshold,
                 "final_consensus_score": state.consensus_score,
                 "refinement_rounds": state.refinement_round,
+                "completed_passes": state.completed_passes,
             },
             "coordination_metadata": {
                 "supervision_mode": state.supervision_mode.value,
@@ -507,6 +509,7 @@ class BaseSupervisor(BaseAgent, ABC):
             "supervision_mode": state.supervision_mode.value,
             "workers_coordinated": len(state.allocated_workers),
             "refinement_rounds": state.refinement_round,
+            "completed_passes": state.completed_passes,
             "grammar": state.supervision_metadata.get("grammar", {"status": "not_run"}),
         }
 

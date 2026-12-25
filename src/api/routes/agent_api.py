@@ -194,7 +194,7 @@ async def list_agents(
                 metrics["total_executions"]
                 for metrics in system_stats.get("agent_metrics", {}).values()
             ),
-            system_uptime_seconds=0.0,  # Would be calculated from service start time
+            system_uptime_seconds=None,
         )
 
     except Exception as e:
@@ -466,7 +466,7 @@ async def validate_agent_input(
             parameter_validation=parameter_validation,
             query_suitability=query_suitability,
             estimated_quality=min(validation_score + 0.1, 1.0),
-            estimated_cost=0.01,  # Would be calculated from MASR cost estimation
+            estimated_cost=None,
             recommendations=recommendations,
             parameter_suggestions={},
             validation_issues=[]
@@ -961,16 +961,17 @@ async def compare_agent_performance(
                 agent_type, organization_id=tenant_context.organization_id
             )
 
+            value: float | None
             if metric == "quality_score":
-                value = metrics.recent_average_quality
+                value = metrics.average_quality_score
             elif metric == "execution_time":
                 value = metrics.average_execution_time_ms
             elif metric == "success_rate":
-                value = metrics.recent_success_rate
+                value = metrics.success_rate
             elif metric == "cost_efficiency":
                 value = metrics.cost_efficiency_score
             else:
-                value = 0.0
+                value = None
 
             comparison_data[agent_type.value] = {
                 "value": value,
@@ -978,9 +979,14 @@ async def compare_agent_performance(
                 "recent_executions": metrics.recent_executions,
             }
 
+        ranked_agents: list[tuple[str, float]] = [
+            (agent_type, float(data["value"]))
+            for agent_type, data in comparison_data.items()
+            if data["value"] is not None
+        ]
         sorted_agents = sorted(
-            comparison_data.items(),
-            key=lambda x: x[1]["value"],
+            ranked_agents,
+            key=lambda x: x[1],
             reverse=metric != "execution_time",  # Lower is better for execution time
         )
 

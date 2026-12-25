@@ -358,6 +358,7 @@ class ContentSupervisor(BaseSupervisor):
             state.quality_score = base_score
 
         state.consensus_score = state.quality_score
+        state.completed_passes += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state

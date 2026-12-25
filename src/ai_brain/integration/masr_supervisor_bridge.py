@@ -126,7 +126,8 @@ class SupervisorExecutionResult:
     execution_time_seconds: float = 0.0
     actual_cost: float = 0.0
     workers_used: int = 0
-    refinement_rounds: int = 0
+    completed_passes: int | None = None
+    refinement_rounds: int | None = None
 
     # Quality assessment
     quality_score: float = 0.0
@@ -520,9 +521,14 @@ class SupervisorExecutor:
                 result.consensus_score = supervision_quality.get(
                     "final_consensus_score", 0.0
                 )
-                result.refinement_rounds = supervision_quality.get(
-                    "refinement_rounds", 0
+                raw_passes = supervision_quality.get("completed_passes")
+                completed_passes = (
+                    raw_passes
+                    if isinstance(raw_passes, int) and not isinstance(raw_passes, bool)
+                    else None
                 )
+                result.completed_passes = completed_passes
+                result.refinement_rounds = completed_passes
 
                 coordination_metadata = agent_result.output.get(
                     "coordination_metadata", {}

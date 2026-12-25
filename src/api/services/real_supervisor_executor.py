@@ -109,6 +109,7 @@ class RealSupervisorExecutor:
                         "quality_score": execution_result.quality_score,
                         "execution_time_seconds": execution_result.execution_time_seconds,
                         "workers_used": execution_result.workers_used,
+                        "completed_passes": execution_result.completed_passes,
                         "refinement_rounds": execution_result.refinement_rounds,
                         "grammar": grammar_meta,
                     }

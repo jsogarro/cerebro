@@ -275,7 +275,7 @@ class TalkHierSessionManager:
         )
 
         success_rate = successful_sessions / total_sessions if total_sessions > 0 else 0
-        timeout_rate = 0.0  # Would need timeout tracking
+        timeout_rate = None
 
         # Protocol usage
         protocol_usage: dict[str, int] = defaultdict(int)
@@ -283,8 +283,7 @@ class TalkHierSessionManager:
             if metrics.protocol_type:
                 protocol_usage[metrics.protocol_type.value] += 1
 
-        # Strategy performance
-        strategy_performance = self._calculate_strategy_performance(filtered_sessions)
+        strategy_performance: dict[str, dict[str, float]] = {}
 
         # Quality trends
         quality_trends = self._calculate_quality_trends(filtered_sessions)
@@ -431,7 +430,7 @@ class TalkHierSessionManager:
             "average_quality": 0.0,
             "average_consensus": 0.0,
             "success_rate": 0.0,
-            "timeout_rate": 0.0,
+            "timeout_rate": None,
             "protocol_usage": {},
             "strategy_performance": {},
             "quality_trends": [],
@@ -457,16 +456,6 @@ class TalkHierSessionManager:
             )
 
         return insights
-
-    def _calculate_strategy_performance(
-        self, sessions: list[SessionMetrics]
-    ) -> dict[str, dict[str, float]]:
-        # Simplified - would need strategy tracking
-        return {
-            "quality_focused": {"avg_quality": 0.88, "avg_rounds": 3.2},
-            "consensus_driven": {"avg_quality": 0.85, "avg_rounds": 2.8},
-            "efficiency_balanced": {"avg_quality": 0.82, "avg_rounds": 2.5},
-        }
 
     def _calculate_quality_trends(
         self, sessions: list[SessionMetrics]
@@ -502,5 +491,5 @@ class TalkHierSessionManager:
         return {
             "high_consensus_rate": high_consensus / len(sessions) if sessions else 0,
             "low_consensus_rate": low_consensus / len(sessions) if sessions else 0,
-            "average_rounds_to_consensus": 2.5,  # Would need actual calculation
+            "average_rounds_to_consensus": None,
         }

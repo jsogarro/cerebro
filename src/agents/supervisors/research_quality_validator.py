@@ -898,6 +898,7 @@ If a paper exists but with slightly different details, mark exists=true and prov
             state.consensus_score = 1.0
             state.quality_score = 0.0
 
+        state.completed_passes += 1
         state.refinement_round += 1
 
         langgraph_state["supervision_state"] = state
