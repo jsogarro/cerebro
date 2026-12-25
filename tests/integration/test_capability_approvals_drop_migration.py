@@ -39,7 +39,9 @@ class _ApprovalSchemaSnapshot:
     table_constraints: tuple[tuple[str, str, str], ...]
     table_indexes: tuple[tuple[str, str], ...]
     rls_flags: tuple[bool, bool]
-    rls_policies: tuple[tuple[str, str, str | None], ...]
+    rls_policies: tuple[
+        tuple[str, str, tuple[str, ...], str, str | None, str | None], ...
+    ]
     invocation_column: tuple[str, str, int | None, str] | None
     invocation_constraints: tuple[tuple[str, str, str], ...]
 
@@ -113,12 +115,23 @@ async def _snapshot_approval_schema(conn: AsyncConnection) -> _ApprovalSchemaSna
 
     pol_rows = await conn.execute(
         text(
-            "SELECT policyname, cmd, qual FROM pg_policies "
+            "SELECT policyname, permissive, roles, cmd, qual, with_check "
+            "FROM pg_policies "
             "WHERE schemaname = 'public' AND tablename = 'agent_capability_approvals' "
             "ORDER BY policyname"
         )
     )
-    rls_policies = tuple((str(r[0]), str(r[1]), r[2]) for r in pol_rows)
+    rls_policies = tuple(
+        (
+            str(r[0]),
+            str(r[1]),
+            tuple(str(role) for role in r[2]),
+            str(r[3]),
+            r[4],
+            r[5],
+        )
+        for r in pol_rows
+    )
 
     inv_col_row = (
         await conn.execute(
@@ -233,6 +246,7 @@ async def test_capability_approvals_drop_migration_round_trip(
 
         assert parent_snapshot.table_columns
         assert parent_snapshot.rls_flags == (True, True)
+        assert len(parent_snapshot.rls_policies) == 1
         assert parent_snapshot.invocation_column == (
             "capability_approval_id",
             "varchar",
