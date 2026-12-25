@@ -372,7 +372,7 @@ async def test_a_stalled_call_ends_the_run_partial_and_keeps_the_accepted_edits(
 ) -> None:
     from src.services.revision import core
 
-    monkeypatch.setattr(core, "REVISION_CALL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(core, "REVISION_CALL_TIMEOUT_S", 0.5)
     document_id, critique_id, revision_id, created_at = await seed(factory, 3)
     now = [0.0]
 
@@ -404,3 +404,259 @@ async def test_a_stalled_call_ends_the_run_partial_and_keeps_the_accepted_edits(
     assert row.status == "partial" and row.status_reason is None
     assert sum(i.outcome == "accepted" for i in items) == 2
     assert [i.reason for i in items if i.outcome == "flagged"] == ["generation_failed"]
+
+
+async def test_a_call_timeout_during_fence_check_does_not_lock_sqlite_commits(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A call timeout cancelling ``is_fence_intact`` mid-query must not leave a zombie SQLite lock."""
+    import contextlib
+    import contextvars
+    import sqlite3
+    import threading
+
+    import aiosqlite
+
+    from src.services.document_fence import FencedReviewModel
+    from src.services.revision import core
+
+    monkeypatch.setattr(
+        settings, "DOCUMENT_ENCRYPTION_KEY", Fernet.generate_key().decode()
+    )
+    db_path = tmp_path / "fence_timeout.db"
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_path}",
+        connect_args={"timeout": 0.2},
+    )
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+        document_id, critique_id, revision_id, created_at = await seed(factory, 3)
+
+        orig_execute = aiosqlite.Cursor.execute
+        orig_complete = FencedReviewModel.complete
+        stall_this_call: contextvars.ContextVar[bool] = contextvars.ContextVar(
+            "stall_this_call", default=False
+        )
+        selected_once = False
+        stalled_once = False
+        cursor_open = asyncio.Event()
+        release_worker = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        async def slow_first_fence_execute(
+            self: aiosqlite.Cursor, sql: str, parameters: Any = None
+        ) -> aiosqlite.Cursor:
+            nonlocal stalled_once
+            if (
+                stall_this_call.get()
+                and not stalled_once
+                and "expires_at" in sql
+                and "captured_deletion_generation" in sql
+            ):
+                stalled_once = True
+                future = loop.create_future()
+
+                def execute_then_hold() -> Any:
+                    res = self._cursor.execute(sql, parameters or [])
+                    # Signal the loop once the SQLite cursor is open and hold it
+                    # until cancellation has been delivered to the awaiting read.
+                    loop.call_soon_threadsafe(cursor_open.set)
+                    release_worker.wait(timeout=5.0)
+                    return res
+
+                self._conn._tx.put_nowait((future, execute_then_hold))
+                await future
+                return self
+            return await orig_execute(self, sql, parameters)
+
+        async def cancel_selected_call_when_cursor_opens(
+            self: FencedReviewModel, prompt: str
+        ) -> ModelReply:
+            nonlocal selected_once
+            if selected_once:
+                return await orig_complete(self, prompt)
+            selected_once = True
+            token = stall_this_call.set(True)
+            deadline = asyncio.timeout(None)
+
+            async def _cancel_on_open() -> None:
+                await cursor_open.wait()
+                deadline.reschedule(loop.time())
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                release_worker.set()
+
+            canceller = asyncio.create_task(_cancel_on_open())
+            try:
+                async with deadline:
+                    return await orig_complete(self, prompt)
+            finally:
+                stall_this_call.reset(token)
+                release_worker.set()
+                canceller.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await canceller
+
+        monkeypatch.setattr(aiosqlite.Cursor, "execute", slow_first_fence_execute)
+        monkeypatch.setattr(
+            FencedReviewModel, "complete", cancel_selected_call_when_cursor_opens
+        )
+        monkeypatch.setattr(core, "REVISION_CALL_TIMEOUT_S", 5.0)
+
+        now = [0.0]
+        await asyncio.wait_for(
+            service.run_revision(
+                session_factory=factory,
+                semaphore=asyncio.Semaphore(1),
+                revision_id=revision_id,
+                critique_id=critique_id,
+                document_id=document_id,
+                organization_id=ORG,
+                user_id=USER,
+                created_at=created_at,
+                model=Clocked(now, True),
+                verifier=Clocked(now, False),
+                clock=lambda: now[0],
+            ),
+            20,
+        )
+        assert stalled_once
+        # Read via an independent connection so an uncommitted pooled transaction
+        # cannot mask a failed commit or lingering lock.
+        conn = sqlite3.connect(db_path, timeout=0.2)
+        try:
+            status_row = conn.execute(
+                "SELECT status, status_reason FROM document_revisions"
+            ).fetchone()
+            item_rows = conn.execute(
+                "SELECT outcome, reason FROM revision_items"
+            ).fetchall()
+        finally:
+            conn.close()
+        assert status_row == ("partial", None)
+        assert sum(outcome == "accepted" for outcome, _ in item_rows) == 2
+        assert [reason for outcome, reason in item_rows if outcome == "flagged"] == [
+            "generation_failed"
+        ]
+    finally:
+        await engine.dispose()
+
+
+async def test_tenant_session_rolls_back_failed_commit_instead_of_leaking_write_lock(
+    tmp_path: Any,
+) -> None:
+    """When ``session.commit()`` fails inside ``tenant_session``, rollback releases its DB lock."""
+    import gc
+    import sqlite3
+
+    from sqlalchemy import text
+    from sqlalchemy.exc import OperationalError
+
+    from src.models.db.session import tenant_session
+
+    db_path = tmp_path / "rollback.db"
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_path}", connect_args={"timeout": 0.1}
+    )
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text("CREATE TABLE lock_probe (x INTEGER)"))
+            await connection.execute(text("INSERT INTO lock_probe VALUES (1)"))
+        factory = async_sessionmaker(engine, expire_on_commit=False)
+
+        # Hold an active SQLite read statement so commit() hits OperationalError.
+        reader = sqlite3.connect(db_path, timeout=0.1)
+        cursor = reader.cursor()
+        cursor.execute("SELECT x FROM lock_probe")
+
+        with pytest.raises(OperationalError):
+            async with tenant_session(factory, ORG) as session:
+                await session.execute(text("INSERT INTO lock_probe VALUES (2)"))
+                await session.commit()
+
+        cursor.close()
+        reader.close()
+        del cursor, reader
+        gc.collect()
+
+        # Once the external reader is gone, a new connection must read and write freely.
+        check = sqlite3.connect(db_path, timeout=0.2)
+        try:
+            assert check.execute("SELECT x FROM lock_probe").fetchall() == [(1,)]
+            check.execute("INSERT INTO lock_probe VALUES (3)")
+            check.commit()
+        finally:
+            check.close()
+    finally:
+        await engine.dispose()
+
+
+async def test_postgres_fence_check_cancels_while_blocked() -> None:
+    """PostgreSQL fence checks must cancel promptly while checkout or query is blocked."""
+    from src.services.document_fence import is_fence_intact
+
+    async def assert_cancels_while_blocked(
+        factory: Any, entered: asyncio.Event, release: asyncio.Event
+    ) -> None:
+        task = asyncio.create_task(
+            is_fence_intact(
+                factory,
+                document_id=uuid.uuid4(),
+                organization_id=ORG,
+                user_id=USER,
+                table=DocumentRevision.__table__,
+                job_id=uuid.uuid4(),
+            )
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=0.5)
+            assert task in done, (
+                "fence check remained blocked across cancellation instead of "
+                "cancelling promptly"
+            )
+            assert task.cancelled()
+            assert not release.is_set()
+        finally:
+            release.set()
+            if not task.done():
+                await asyncio.gather(task, return_exceptions=True)
+
+    # 1. Blocked session checkout / factory entry.
+    factory_entered = asyncio.Event()
+    factory_release = asyncio.Event()
+
+    class BlockedCheckout:
+        async def __aenter__(self) -> Any:
+            factory_entered.set()
+            await factory_release.wait()
+            raise AssertionError("blocked checkout should have been cancelled")
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+    await assert_cancels_while_blocked(
+        BlockedCheckout, factory_entered, factory_release
+    )
+
+    # 2. Blocked query on a PostgreSQL AsyncSession.
+    query_entered = asyncio.Event()
+    query_release = asyncio.Event()
+
+    class BlockedPgSession(AsyncSession):
+        async def execute(self, *args: Any, **kwargs: Any) -> Any:
+            query_entered.set()
+            await query_release.wait()
+            raise AssertionError("blocked query should have been cancelled")
+
+    engine = create_async_engine("postgresql+asyncpg://user:pass@localhost:5432/db")
+    try:
+        pg_factory = async_sessionmaker(
+            engine, class_=BlockedPgSession, expire_on_commit=False
+        )
+        await assert_cancels_while_blocked(pg_factory, query_entered, query_release)
+    finally:
+        await engine.dispose()

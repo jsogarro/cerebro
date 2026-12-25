@@ -33,7 +33,7 @@ from src.models.db.document_critique import CritiqueFinding, DocumentCritique
 from src.models.db.document_revision import DocumentRevision, RevisionItem
 from src.models.db.job_constants import ACTIVE_STATUSES
 from src.models.db.library_passage import LibraryPassage
-from src.models.db.session import tenant_session
+from src.models.db.session import await_uninterruptible, tenant_session
 from src.models.db.similarity_check import SimilarityCheck, SimilarityMatch
 from src.models.db.uploaded_document import UploadedDocument
 from src.repositories.artifact_repository import ArtifactRepository
@@ -72,6 +72,13 @@ async def lock_documents(
     return {row.id: row for row in rows}
 
 
+def _is_sqlite_session(session: Any) -> bool:
+    if not isinstance(session, AsyncSession):
+        return False
+    bind = session.get_bind()
+    return bind is not None and bind.dialect.name == "sqlite"
+
+
 async def is_fence_intact(
     session_factory: SessionFactory,
     *,
@@ -83,31 +90,40 @@ async def is_fence_intact(
 ) -> bool:
     """Short non-locking check before a provider/network call; never holds a DB lock."""
     now = datetime.now(UTC)
+    stmt = (
+        select(
+            UploadedDocument.expires_at,
+            table.c.status,
+        )
+        .select_from(UploadedDocument)
+        .join(
+            table,
+            (table.c.id == job_id)
+            & (table.c.organization_id == UploadedDocument.organization_id)
+            & (table.c.user_id == UploadedDocument.user_id)
+            & (
+                table.c.captured_deletion_generation
+                == UploadedDocument.deletion_generation
+            ),
+        )
+        .where(
+            UploadedDocument.id == document_id,
+            UploadedDocument.organization_id == organization_id,
+            UploadedDocument.user_id == user_id,
+        )
+    )
     async with tenant_session(session_factory, organization_id) as session:
-        row = (
-            await session.execute(
-                select(
-                    UploadedDocument.expires_at,
-                    table.c.status,
-                )
-                .select_from(UploadedDocument)
-                .join(
-                    table,
-                    (table.c.id == job_id)
-                    & (table.c.organization_id == UploadedDocument.organization_id)
-                    & (table.c.user_id == UploadedDocument.user_id)
-                    & (
-                        table.c.captured_deletion_generation
-                        == UploadedDocument.deletion_generation
-                    ),
-                )
-                .where(
-                    UploadedDocument.id == document_id,
-                    UploadedDocument.organization_id == organization_id,
-                    UploadedDocument.user_id == user_id,
-                )
-            )
-        ).first()
+
+        async def _fetch_row() -> Any:
+            return (await session.execute(stmt)).first()
+
+        if _is_sqlite_session(session):
+            # Joining the short SQLite read across cancellation ensures the
+            # aiosqlite cursor closes cleanly instead of terminating an
+            # in-flight connection mid-read and leaking a SHARED lock.
+            row = await await_uninterruptible(_fetch_row())
+        else:
+            row = await _fetch_row()
         return (
             row is not None
             and _aware(row.expires_at) > now
