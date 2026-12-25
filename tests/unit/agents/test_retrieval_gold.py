@@ -2318,3 +2318,98 @@ def test_long_document_slice_three_arms_meet_r4_gate() -> None:
         summaries["select_passages"].span_survival
         >= summaries["single_excerpt"].span_survival + 0.20
     )
+
+
+# --- L3 library search two-arm evaluation gate ---
+
+
+def test_library_search_two_arms_meet_l3_gate() -> None:
+    """L3 evaluation gate: live_only vs live_plus_library across existing, cross_run, upload, and negative_control slices."""
+    import sys
+
+    from tests.fixtures.retrieval_harness import (
+        evaluate_library_search_arms,
+        format_library_search_table,
+    )
+
+    fixture = load_fixture()
+    cross_run_cases = fixture["cross_run_cases"]
+    upload_cases = fixture["upload_cases"]
+    neg_lib = fixture["negative_control_library"]
+
+    assert len(cross_run_cases) >= 10
+    for case in cross_run_cases:
+        assert case["slice"] == "cross_run"
+        assert case["label_source"] == "authored"
+        live_keys = {str(s["key"]) for s in case["sources"]}
+        lib_keys = {str(s["key"]) for s in case["library_sources"]}
+        for rel_key in case["relevant_keys"]:
+            assert rel_key in lib_keys
+            assert rel_key not in live_keys
+
+    assert len(upload_cases) >= 5
+    for case in upload_cases:
+        assert case["slice"] == "upload"
+        assert case["label_source"] == "authored"
+        gold_doc = str(case["gold_document_id"])
+        gold_loc = str(case["gold_locator"])
+        assert any(
+            str(p["document_id"]) == gold_doc and str(p["locator"]) == gold_loc
+            for p in case["upload_passages"]
+        )
+
+    neg_ids = {
+        str(c["id"]) for c in fixture["cases"] if c["slice"] == "negative_control"
+    }
+    assert neg_ids.issubset(set(neg_lib))
+
+    result = evaluate_library_search_arms(fixture)
+    table = format_library_search_table(
+        result, min_human_cases=fixture["min_human_cases_for_claims"]
+    )
+    sys.stdout.write("\n" + table + "\n")
+
+    floor = fixture["ratchet_floor"]
+    for slice_name in REQUIRED_SLICES:
+        base_s = result.live_only.by_slice[slice_name]
+        lib_s = result.live_plus_library.by_slice[slice_name]
+        pinned = floor[slice_name]
+        if "recall_at_10" in pinned:
+            assert base_s.recall_at_10 is not None
+            assert lib_s.recall_at_10 is not None
+            assert lib_s.recall_at_10 >= pinned["recall_at_10"] - 1e-4
+        if "mrr" in pinned:
+            assert base_s.mrr is not None
+            assert lib_s.mrr is not None
+            assert lib_s.mrr >= pinned["mrr"] - 1e-4
+
+    # exact_id unchanged
+    assert result.live_plus_library.by_slice["exact_id"].recall_at_10 == pytest.approx(
+        result.live_only.by_slice["exact_id"].recall_at_10
+    )
+    # paraphrase improves by >= 0.10 absolute
+    base_para = result.live_only.by_slice["paraphrase"].recall_at_10
+    lib_para = result.live_plus_library.by_slice["paraphrase"].recall_at_10
+    assert base_para is not None and lib_para is not None
+    assert lib_para >= base_para + 0.10
+
+    # cross_run: 0 -> >= 0.80
+    assert result.cross_run_live_only_recall == pytest.approx(0.0)
+    assert result.cross_run_library_recall >= 0.80
+
+    # upload: 0 -> >= 0.80 (matched by exact document_id + locator)
+    assert result.upload_live_only_recall == pytest.approx(0.0)
+    assert result.upload_library_recall >= 0.80
+
+    # negative_control: share with zero library sources shown >= 0.80
+    assert result.negative_control_zero_library_share_live_only == pytest.approx(1.0)
+    assert result.negative_control_zero_library_share >= 0.80
+
+
+def test_library_search_removing_cutoff_fails_negative_control_gate() -> None:
+    """Mutation (i): removing the similarity cutoff causes negative_control to fail."""
+    from tests.fixtures.retrieval_harness import evaluate_library_search_arms
+
+    fixture = load_fixture()
+    no_cutoff = evaluate_library_search_arms(fixture, similarity_cutoff=0.0)
+    assert no_cutoff.negative_control_zero_library_share < 0.80
