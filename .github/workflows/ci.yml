@@ -113,7 +113,6 @@ jobs:
         env:
           DATABASE_URL: postgresql://test:test@localhost:5432/research_test
           REDIS_URL: redis://localhost:6379
-          TEMPORAL_HOST: localhost:7233
         run: |
           pytest --cov=src --cov-report=xml --cov-report=html --cov-report=term --ignore=tests/e2e \
             --junit-xml=test-results/junit-${{ matrix.python-version }}.xml
@@ -144,7 +143,7 @@ jobs:
       
       - name: Check coverage threshold
         run: |
-          coverage report --fail-under=25
+          coverage report --fail-under=84
 
 
   linux-sandbox:

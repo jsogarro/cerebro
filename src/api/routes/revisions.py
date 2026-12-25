@@ -319,9 +319,15 @@ async def start_revision(
         if isinstance(model, GeminiReviewModel) or isinstance(
             verifier, GeminiReviewModel
         ):
+            max_output_tokens = max(
+                m.max_output_tokens
+                for m in (model, verifier)
+                if isinstance(m, GeminiReviewModel)
+            )
             govern = critique_service.make_document_job_governor(
                 journal=journal,
                 model_id=row.model_id,
+                max_output_tokens=max_output_tokens,
                 fence_check=lambda: is_fence_intact(
                     session_factory,
                     document_id=critique.document_id,
