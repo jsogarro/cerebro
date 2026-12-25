@@ -21,6 +21,7 @@ The FastAPI application in `src/api/main.py` serves the HTTP and WebSocket API u
 | Workflow catalogue | Active | `GET /api/v1/workflows`, `GET /api/v1/workflows/{workflow_id}` | `src/api/routes/workflows.py` (`list_workflows`, `get_workflow`) |
 | Runs | Active | `POST /api/v1/runs`, `POST /api/v1/runs/{run_id}/cancel`, `GET /api/v1/runs`, `/runs/{run_id}` and its `/tasks`, `/artifacts`, `/evaluations`, `/event-history` | `src/api/routes/runs.py` (`router`) |
 | Costs | Active | `GET /api/v1/costs` | `src/api/routes/costs.py` (`router`) |
+| Library entities | Active | `GET /api/v1/library/works/{work_id}/entities` | `src/api/routes/library.py` (`router`) |
 | Run evidence | Active | `GET /api/v1/runs/{run_id}/evidence`, `GET /api/v1/runs/{run_id}/evidence/{evidence_id}/excerpt` | `src/api/routes/run_evidence.py` (`router`) |
 | Run event stream (SSE) | Active | `GET /api/v1/runs/{run_id}/events` | `src/api/routes/run_stream.py` (`stream_run_events`) |
 | WebSockets | Active | `/ws`, `/ws/projects/{project_id}`, `/ws/cli/{project_id}`, `/ws/runs/{run_id}` | `src/api/routes/websocket.py` (`router`) |
@@ -87,6 +88,7 @@ The domain routers add `get_current_token` as a router-level or route-level depe
 | `/api/v1` (`/workflows`) | `src/api/routes/workflows.py` | none; route uses `get_current_token` | no | [Workflows](#workflows) |
 | `/api/v1/runs` | `src/api/routes/runs.py` | none; `get_tenant_context` on each route | yes | [Run reads](#run-reads) |
 | `/api/v1/costs` | `src/api/routes/costs.py` | none; `get_tenant_context` on route | yes | [Costs](#costs) |
+| `/api/v1` (`/library/works/{work_id}/entities`) | `src/api/routes/library.py` | `get_current_token`; route uses `get_tenant_context` | yes | [Library](#library) |
 | `/api/v1` (`/runs/{run_id}/evidence`) | `src/api/routes/run_evidence.py` | `get_current_token`; route uses `get_tenant_context` | yes | [Run reads](#run-reads) |
 | `/api/v1` (`/runs/{run_id}/events`) | `src/api/routes/run_stream.py` | none; route uses `get_current_token` | yes | [Run events](#run-events) |
 | none (`/ws...`) | `src/api/routes/websocket.py` | none; query-token dependency on WebSocket routes | per route | [WebSockets](#websockets) |
@@ -482,10 +484,16 @@ These routes return values that do not come from live computation.
 - `GET /api/v1/query/routing/strategies` returns a literal description of five strategies (`speed_first`, `cost_efficient`, `quality_focused`, `balanced`, `adaptive`) and `default_strategy` `balanced`.
 - `POST /api/v1/masr/feedback` acknowledges a known routing id with `status: accepted`, `learning_updated: false`, `recorded: false` and `eligible: false`; the feedback values are discarded. An unknown routing id returns `400` `INVALID_FEEDBACK`.
 
+## Library
+
+| Method | Path | Purpose | Success status | Notable errors |
+|---|---|---|---|---|
+| `GET` | `/api/v1/library/works/{work_id}/entities` | Return verified scientific entity mentions (`method`, `dataset`, `metric`, `task`) for a tenant-owned work, grouped by type with counts; optional `extractor_version` query filter. Sets `Cache-Control: no-store`. | 200 | 401, 403, 404 unknown or foreign-tenant work, 422 |
+
 ## Source map
 
 - `src/api/main.py`: application, middleware registration, router mounts, exception handlers, `docs_url`.
-- `src/api/routes/`: one module per router: `health.py`, `users.py`, `research.py`, `reports.py`, `grammar.py`, `query_api.py`, `agent_api.py`, `masr_api.py`, `supervisor_api.py`, `talkhier_api.py`, `runs.py`, `costs.py`, `run_evidence.py`, `run_stream.py`, `workflows.py`, `websocket.py`.
+- `src/api/routes/`: one module per router: `health.py`, `users.py`, `research.py`, `reports.py`, `grammar.py`, `query_api.py`, `agent_api.py`, `masr_api.py`, `supervisor_api.py`, `talkhier_api.py`, `runs.py`, `costs.py`, `library.py`, `run_evidence.py`, `run_stream.py`, `workflows.py`, `websocket.py`.
 - `src/api/auth/auth_router.py`: `/api/v1/auth` routes.
 - `src/api/middleware/error_envelope.py`: error envelope, status-to-code map, handlers.
 - `src/api/middleware/idempotency.py`: `Idempotency-Key` handling and stores.

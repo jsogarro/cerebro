@@ -131,6 +131,7 @@ Notes on individual commands:
 | `unlink-snapshot` | `CONTENT_SHA256`; `--organization-id` (required UUID) | Removes the snapshot's `work_snapshots` rows and every `work_identifiers` row asserted by that digest, and records the unlink so `backfill-works` skips the digest. |
 | `pull-model` | `--model` (default `sentence-transformers/all-MiniLM-L6-v2`); `--revision` (default pinned commit hash) | One-time network download of the pinned embedding model into the local cache (`trust_remote_code=False`) |
 | `ingest` | exactly one of `--run ID`, `--pending`, or `--uploads`; optional `--organization-id` | Ingest public evidence for one run, backfill succeeded runs whose evidence has no passages in the active embedding space, or backfill live unexpired uploads with no passages; runs with no deadline |
+| `extract-entities` | `--provider P`; `--model M`; `--max-cost-usd N`; optional `--limit K`, `--organization-id`, `--extractor-version` | Owner-run batch extracting verified scientific entity mentions (`method`, `dataset`, `metric`, `task`) from public passages using only the named provider (no fallback) under a standalone pre-reserved USD budget |
 
 ### Output formats
 
