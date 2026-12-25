@@ -200,11 +200,11 @@ class GeminiService:
             raise GeminiCircuitOpenError("gemini circuit is open")
         requested_model = options.model_name if options is not None else None
         effective_model = requested_model or self.model_name
-        target_model = self._model_for(requested_model)
-        invoke_kwargs = _invoke_kwargs(options)
         epoch = self.circuit.epoch
         started = time.monotonic()
         try:
+            target_model = self._model_for(requested_model)
+            invoke_kwargs = _invoke_kwargs(options)
             async with self.rate_limiter.acquire():
                 message = await target_model.ainvoke(prompt, **invoke_kwargs)
             result = _result_from(message)

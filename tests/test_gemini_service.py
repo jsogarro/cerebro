@@ -402,3 +402,41 @@ class TestGeminiService:
         assert record.call_count == 2
         assert record.call_args_list[0].args[0].model == "gemini-ultra"
         assert record.call_args_list[1].args[0].model == "gemini-ultra"
+
+    async def test_model_construction_failure_releases_half_open_probe(
+        self, monkeypatch
+    ):
+        from datetime import UTC, datetime, timedelta
+
+        from src.core.tools.circuit import BreakerState, CircuitBreaker
+        from src.services import gemini_service as module
+
+        def fake_chat(**kwargs):
+            model_id = kwargs["model"]
+            if model_id == "bad-model":
+                raise ValueError("invalid model")
+            stub = MagicMock()
+            msg = MagicMock()
+            msg.content = f"from-{model_id}"
+            msg.response_metadata = {"finish_reason": "STOP"}
+            msg.usage_metadata = None
+            stub.ainvoke = AsyncMock(return_value=msg)
+            return stub
+
+        monkeypatch.setattr(module, "ChatGoogleGenerativeAI", fake_chat)
+        service = module.GeminiService(
+            api_key="test-key", model_name="gemini-2.5-flash"
+        )
+        service.circuit = CircuitBreaker(failure_threshold=1, cooldown_seconds=30.0)
+        service.circuit.record_failure(datetime.now(UTC) - timedelta(seconds=60))
+
+        with pytest.raises(ValueError, match="invalid model"):
+            await service.generate_content_result(
+                "p1",
+                options=module.GeminiGenerationOptions(model_name="bad-model"),
+            )
+
+        recovered = await service.generate_content_result("p2")
+
+        assert recovered.content == "from-gemini-2.5-flash"
+        assert service.circuit.state is BreakerState.CLOSED
