@@ -26,6 +26,7 @@ from src.models.db.experiment import (
 from src.models.db.generated_report import GeneratedReport, ReportFormat
 from src.models.db.library_passage import LibraryPassage
 from src.models.db.model_call_reservation import ModelCallReservation
+from src.models.db.passage_entity import PassageEntity
 from src.models.db.personal_access_token import PersonalAccessToken
 from src.models.db.research_project import ResearchProject
 from src.models.db.research_result import ResearchResult
@@ -89,6 +90,7 @@ __all__ = [
     "GeneratedReport",
     "LibraryPassage",
     "ModelCallReservation",
+    "PassageEntity",
     "PersonalAccessToken",
     "ReportFormat",
     "ResearchProject",
