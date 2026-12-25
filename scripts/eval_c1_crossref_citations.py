@@ -51,8 +51,7 @@ if "--live" not in sys.argv:
     os.environ.setdefault("SECRET_KEY", "x" * 32)
 else:
     if not any(
-        arg == "--database-url" or arg.startswith("--database-url=")
-        for arg in sys.argv
+        arg == "--database-url" or arg.startswith("--database-url=") for arg in sys.argv
     ) and not os.environ.get("DATABASE_URL"):
         sys.stderr.write(
             "Error: --live requires --database-url or DATABASE_URL in the environment.\n"
@@ -179,14 +178,19 @@ def _minted_rows_from_response(
     return rows
 
 
+@dataclass(frozen=True)
+class _OfflineRouteContext:
+    factory: Any
+    run_id: str
+    org_id: UUID
+    user_id: UUID
+    snapshot_root: Path
+
+
 async def _post_offline_run_report(
-    factory: Any,
+    ctx: _OfflineRouteContext,
     *,
-    run_id: str,
-    org_id: UUID,
-    user_id: UUID,
     report_dir: Path,
-    snapshot_root: Path,
     disable_crossref_source: bool = False,
 ) -> ReportResponse:
     report_settings = ReportSettings(
@@ -204,10 +208,10 @@ async def _post_offline_run_report(
             )
         )
         stack.enter_context(
-            patch.object(report_routes, "get_session_factory", lambda: factory)
+            patch.object(report_routes, "get_session_factory", lambda: ctx.factory)
         )
         stack.enter_context(
-            patch.object(settings, "SOURCE_SNAPSHOT_DIR", str(snapshot_root))
+            patch.object(settings, "SOURCE_SNAPSHOT_DIR", str(ctx.snapshot_root))
         )
         stack.enter_context(
             patch.object(settings, "CLAIM_SUPPORT_FIXTURE_MANIFEST", None)
@@ -226,20 +230,23 @@ async def _post_offline_run_report(
         request = CreateReportRequest(
             title="Offline Deterministic Route Check",
             query="surface codes",
-            run_id=run_id,
+            run_id=ctx.run_id,
             formats=["html", "markdown"],
         )
-        async with factory() as session:
+        async with ctx.factory() as session:
             tasks = BackgroundTasks()
             pending = await report_routes.generate_report(
-                request, tasks, session, TenantContext(str(user_id), str(org_id))
+                request,
+                tasks,
+                session,
+                TenantContext(str(ctx.user_id), str(ctx.org_id)),
             )
             await session.commit()
         for task in tasks.tasks:
             await task.func(*task.args, **task.kwargs)
-        async with factory() as session:
+        async with ctx.factory() as session:
             stored = await ReportRepository(session).get_report_with_formats(
-                pending.id, organization_id=org_id, user_id=user_id
+                pending.id, organization_id=ctx.org_id, user_id=ctx.user_id
             )
         if stored is None:
             raise RuntimeError("Offline route check failed to store report")
@@ -518,22 +525,21 @@ async def _run_offline_dry_check(max_citations: int) -> dict[str, Any]:
             )
             await session.commit()
 
-        before_response = await _post_offline_run_report(
-            factory,
+        route_ctx = _OfflineRouteContext(
+            factory=factory,
             run_id=run_id,
             org_id=org_id,
             user_id=user_id,
-            report_dir=Path(tmp) / "reports_before",
             snapshot_root=store.root,
+        )
+        before_response = await _post_offline_run_report(
+            route_ctx,
+            report_dir=Path(tmp) / "reports_before",
             disable_crossref_source=True,
         )
         after_response = await _post_offline_run_report(
-            factory,
-            run_id=run_id,
-            org_id=org_id,
-            user_id=user_id,
+            route_ctx,
             report_dir=Path(tmp) / "reports_after",
-            snapshot_root=store.root,
             disable_crossref_source=False,
         )
 

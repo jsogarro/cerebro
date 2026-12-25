@@ -271,9 +271,7 @@ class CitationGap(BaseModel):
     detail: str = ""
 
     @model_serializer(mode="wrap")
-    def _serialize_gap(
-        self, handler: SerializerFunctionWrapHandler
-    ) -> dict[str, Any]:
+    def _serialize_gap(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
         # Omit unset position so run-bound gaps keep their pre-C1 wire shape.
         data: dict[str, Any] = handler(self)
         if self.position is None:
