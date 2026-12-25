@@ -8,6 +8,8 @@ can tell a recorded source from a skipped or failed one and, on replay, still
 learns the stable evidence id.
 """
 
+from __future__ import annotations
+
 import hashlib
 import math
 import re
@@ -15,7 +17,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, JsonValue
@@ -24,6 +26,9 @@ from src.core.acquisition.doi import DOI_URI_PREFIX, normalize_doi
 from src.core.acquisition.resolution import locate
 from src.core.budget import estimate_prompt_tokens
 from src.security.content_sanitizer import escape_for_delimited_prompt
+
+if TYPE_CHECKING:
+    from src.core.acquisition.passages import SelectedPassage
 
 __all__ = [
     "DEFAULT_MAX_PROMPT_SOURCES",
@@ -39,10 +44,15 @@ __all__ = [
     "canonical_doi",
     "canonical_provider_id",
     "canonical_url",
+    "idf_weights",
+    "query_identifiers",
+    "render_fulltext_source_block",
+    "score_span",
     "select_bounded_sources",
     "source_ref",
     "source_text",
     "source_uri",
+    "tokenize",
 ]
 
 MAX_SOURCE_URI_LENGTH: Final[int] = 2048
@@ -172,7 +182,7 @@ class RetrievedSource(BaseModel):
     pmid: str | None = None
 
     @classmethod
-    def from_record(cls, record: Mapping[str, Any]) -> "RetrievedSource":
+    def from_record(cls, record: Mapping[str, Any]) -> RetrievedSource:
         authors = record.get("authors")
         ext_ids = _external_ids(record)
         return cls(
@@ -345,6 +355,8 @@ class PromptSourceEntry:
     duplicate_count: int
     rendered_block: str
     tokens_used: int
+    fulltext_evidence_id: str | None = None
+    passages: tuple[SelectedPassage, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,6 +379,8 @@ class SelectionDiagnostics:
     sources: tuple[dict[str, Any], ...]
     omitted_sources: tuple[dict[str, Any], ...]
     budget_cap_tokens: int | None = None
+    fulltext_sources: int = 0
+    passages_shown: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -384,6 +398,8 @@ class SelectionDiagnostics:
             "evidence_budget_tokens": self.evidence_budget_tokens,
             "evidence_tokens_used": self.evidence_tokens_used,
             "prompt_tokens_estimated": self.prompt_tokens_estimated,
+            "fulltext_sources": self.fulltext_sources,
+            "passages_shown": self.passages_shown,
             "sources": [dict(s) for s in self.sources],
             "omitted_sources": [dict(s) for s in self.omitted_sources],
         }
@@ -568,6 +584,12 @@ def _score_span(
     return score
 
 
+tokenize = _tokenize
+query_identifiers = _query_identifiers
+idf_weights = _idf_weights
+score_span = _score_span
+
+
 def _word_aligned_window(
     text: str,
     *,
@@ -684,6 +706,51 @@ def _render_source_block(
         lines.append(f"Digest: sha256:{digest}")
     if excerpt:
         lines.append(f"Abstract: {_escape_single_line(excerpt)}")
+    lines.append("</SOURCE>")
+    return "\n".join(lines)
+
+
+def _source_block_header_lines(
+    *,
+    index: int,
+    source: Mapping[str, Any],
+    ref: str,
+) -> list[str]:
+    lines = [f'<SOURCE index="{index}">']
+    lines.append(f"Title: {_escape_single_line(source.get('title', 'Unknown Title'))}")
+    authors = source.get("authors")
+    if authors:
+        lines.append(f"Authors: {_escape_single_line(', '.join(authors[:3]))}")
+    if source.get("year"):
+        lines.append(f"Year: {_escape_single_line(source['year'])}")
+    lines.append(f"Ref: {render_prompt_ref(ref)}")
+    return lines
+
+
+def _format_passage_locators(passages: Sequence[SelectedPassage]) -> str:
+    if passages and all(p.locator.startswith("bytes:") for p in passages):
+        ranges = ",".join(
+            _escape_single_line(p.locator.removeprefix("bytes:")) for p in passages
+        )
+        return f"bytes:{ranges}"
+    return ",".join(_escape_single_line(p.locator) for p in passages)
+
+
+def render_fulltext_source_block(
+    *,
+    index: int,
+    source: Mapping[str, Any],
+    ref: str,
+    fulltext_evidence_id: str,
+    passages: Sequence[SelectedPassage],
+) -> str:
+    """Render a source block whose body is selected full-text passages."""
+    lines = _source_block_header_lines(index=index, source=source, ref=ref)
+    if passages:
+        escaped_ev_id = _escape_single_line(fulltext_evidence_id)
+        locators = _format_passage_locators(passages)
+        body = " ".join(_escape_single_line(p.text) for p in passages)
+        lines.append(f"Evidence: {escaped_ev_id} @ {locators}: {body}")
     lines.append("</SOURCE>")
     return "\n".join(lines)
 

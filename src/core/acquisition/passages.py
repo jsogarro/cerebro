@@ -8,17 +8,61 @@ ever crossing a page boundary or splitting a character.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, final
 
 from src.core.acquisition.pdf_text import PageSpan
+from src.core.acquisition.search_result import (
+    idf_weights,
+    query_identifiers,
+    score_span,
+    tokenize,
+)
+from src.core.budget import estimate_prompt_tokens
 
 DEFAULT_WINDOW_CHARS: Final[int] = 900
 DEFAULT_OVERLAP_CHARS: Final[int] = 150
+DEFAULT_TOP_K_PASSAGES: Final[int] = 3
 
 _SENTENCE_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"(?<=[.!?])\s+|\n+")
 _WORD_BOUNDARY_RE: Final[re.Pattern[str]] = re.compile(r"\S+\s*|\s+")
+_HEX_RUN_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-fA-F]{16,}")
+_DENSE_TOKEN_UNIT_RE: Final[re.Pattern[str]] = re.compile(
+    r"[0-9a-fA-F]{16,}|[A-Za-z]+|[0-9]|[^\sA-Za-z0-9]"
+)
+
+
+def estimate_dense_tokens(text: str) -> int:
+    """Estimate subword tokens with BPE-aware pricing for dense passage text.
+
+    Models single-digit BPE tokenizers (e.g., DeepSeek V3, Llama 3, Qwen) and
+    cl100k/o200k without external files: lowercase/title-case words stay near
+    one token, while digits, hex identifiers, punctuation, acronyms, CamelCase,
+    and non-ASCII symbols count densely.
+    """
+    if not text:
+        return 0
+    total = 0
+    for match in _DENSE_TOKEN_UNIT_RE.finditer(text):
+        tok = match.group(0)
+        if (
+            len(tok) >= 16
+            and _HEX_RUN_RE.fullmatch(tok)
+            and any(ch.isdigit() for ch in tok)
+        ):
+            total += (len(tok) * 3 + 3) // 4
+        elif tok.isascii() and tok.isalpha():
+            n = len(tok)
+            if tok.islower() or (tok[0].isupper() and tok[1:].islower()):
+                total += 1 if n <= 8 else (n + 5) // 6
+            else:
+                total += (n + 1) // 2
+        elif tok.isascii():
+            total += 1
+        else:
+            total += len(tok.encode("utf-8"))
+    return max(1, total)
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +72,29 @@ class PassageWindow:
     start: int
     end: int
     text: str
+    page: int | None = None
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ReadPassage:
+    """One passage window resolved from an evidence snapshot."""
+
+    locator: str
+    passage_sha256: str
+    text: str
+    page: int | None = None
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class SelectedPassage:
+    """One passage selected by lexical relevance for prompt inclusion."""
+
+    locator: str
+    passage_sha256: str
+    text: str
+    score: float
     page: int | None = None
 
 
@@ -195,9 +262,77 @@ def passage_windows(
     return windows
 
 
+def select_passages(
+    query: str,
+    windows: Sequence[ReadPassage],
+    *,
+    k: int = DEFAULT_TOP_K_PASSAGES,
+    token_budget: int,
+    per_passage_overhead_tokens: int = 0,
+    token_counter: Callable[[str], int] = estimate_prompt_tokens,
+) -> list[SelectedPassage]:
+    """Select up to ``k`` lexically relevant passages within ``token_budget``.
+
+    Scores each window with :func:`score_span` using IDF computed over
+    ``windows``, breaks ties by document position, packs greedily within
+    ``token_budget``, and returns the chosen passages in document order.
+    """
+    if k <= 0 or token_budget <= 0 or not windows:
+        return []
+
+    query_terms = tokenize(query)
+    query_ids = query_identifiers(query)
+    idf = idf_weights(query_terms, [{"abstract": win.text} for win in windows])
+
+    scored = [
+        (
+            pos,
+            score_span(
+                win.text,
+                query_terms=query_terms,
+                query_ids=query_ids,
+                idf=idf,
+            ),
+            win,
+        )
+        for pos, win in enumerate(windows)
+    ]
+    scored.sort(key=lambda item: (-item[1], item[0]))
+
+    chosen: list[tuple[int, SelectedPassage]] = []
+    used_tokens = 0
+    for pos, score, win in scored:
+        if len(chosen) >= k:
+            break
+        cost = token_counter(win.text) + per_passage_overhead_tokens
+        if used_tokens + cost > token_budget:
+            continue
+        chosen.append(
+            (
+                pos,
+                SelectedPassage(
+                    locator=win.locator,
+                    passage_sha256=win.passage_sha256,
+                    text=win.text,
+                    score=score,
+                    page=win.page,
+                ),
+            )
+        )
+        used_tokens += cost
+
+    chosen.sort(key=lambda item: item[0])
+    return [passage for _, passage in chosen]
+
+
 __all__ = [
     "DEFAULT_OVERLAP_CHARS",
+    "DEFAULT_TOP_K_PASSAGES",
     "DEFAULT_WINDOW_CHARS",
     "PassageWindow",
+    "ReadPassage",
+    "SelectedPassage",
+    "estimate_dense_tokens",
     "passage_windows",
+    "select_passages",
 ]

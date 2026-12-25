@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import math
 import os
@@ -12,12 +14,28 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeGuard, get_args
 
+from src.core.acquisition.passages import (
+    ReadPassage,
+    SelectedPassage,
+    passage_windows,
+)
+from src.core.acquisition.pdf_text import PageSpan
+from src.core.acquisition.resolution import locate, resolve
 from src.core.acquisition.search_result import (
     PromptSourceEntry,
     _deduplicate_candidates,
+    _escape_single_line,
+    _extract_bounded_excerpt,
+    _source_block_header_lines,
+    idf_weights,
+    query_identifiers,
+    render_fulltext_source_block,
     select_bounded_sources,
     source_text,
+    tokenize,
 )
+from src.core.budget import estimate_prompt_tokens
+from src.core.contracts.redaction import snapshot_digest
 from tests.fixtures.retrieval_metrics import (
     Origin,
     ShownEntry,
@@ -37,12 +55,15 @@ __all__ = [
     "CaseEvaluation",
     "Cohort",
     "FixtureReport",
+    "LongDocumentArmSummary",
     "ShownEntry",
     "SliceSummary",
     "assert_ratchet_floor",
     "evaluate_arms",
     "evaluate_case",
     "evaluate_fixture_report",
+    "evaluate_long_document_slice",
+    "format_long_document_table",
     "format_slice_table",
     "load_fixture",
     "resolve_private_fixture_path",
@@ -842,3 +863,289 @@ def evaluate_fixture_report(
             resolved_fixture, base_cohorts, require_floor=require_floor
         )
     return FixtureReport(table=table, cohorts=cohorts)
+
+
+@dataclass(frozen=True, slots=True)
+class LongDocumentArmSummary:
+    """Span-survival summary for one arm on the ``long_document`` slice."""
+
+    name: str
+    survived_count: int
+    total_count: int
+    mean_tokens_used: float
+
+    @property
+    def span_survival(self) -> float:
+        return self.survived_count / self.total_count if self.total_count else 0.0
+
+
+def _long_doc_page_spans(
+    pages: Sequence[str],
+) -> tuple[str, bytes, tuple[PageSpan, ...]]:
+    spans: list[PageSpan] = []
+    cursor = 0
+    for idx, page_text in enumerate(pages, start=1):
+        spans.append(PageSpan(page=idx, start=cursor, end=cursor + len(page_text)))
+        cursor += len(page_text) + 1
+    full_text = "\n".join(pages)
+    return full_text, full_text.encode("utf-8"), tuple(spans)
+
+
+def _long_doc_baseline_entry(
+    case: Mapping[str, Any],
+) -> tuple[PromptSourceEntry, dict[str, Any], str]:
+    """Select the real abstract prompt entry and deterministic 49-char evidence ids."""
+    case_id = str(case["id"])
+    search_ev_id = (
+        f"evidence-{hashlib.sha256(f'search:{case_id}'.encode()).hexdigest()[:40]}"
+    )
+    ft_ev_id = (
+        f"evidence-{hashlib.sha256(f'fulltext:{case_id}'.encode()).hexdigest()[:40]}"
+    )
+    source = {
+        "id": case_id,
+        "source": "arxiv",
+        "title": str(case["title"]),
+        "abstract": str(case["abstract"]),
+        "url": f"https://arxiv.org/abs/2401.{case_id[-2:]}001",
+        "year": 2024,
+    }
+    source_evidence = {
+        "recorded": [search_ev_id],
+        "sources": [
+            {
+                "index": 0,
+                "disposition": "recorded",
+                "evidence_id": search_ev_id,
+            }
+        ],
+    }
+    selection = select_bounded_sources(
+        [source],
+        query=str(case["query"]),
+        evidence_budget_tokens=int(case["token_budget"]),
+        source_evidence=source_evidence,
+    )
+    return selection.prompt_entries[0], selection.eligible_sources[0], ft_ev_id
+
+
+def _eval_long_doc_abstract_only(case: Mapping[str, Any]) -> tuple[bool, int]:
+    entry, _source, _ft_ev_id = _long_doc_baseline_entry(case)
+    budget = int(case["token_budget"])
+    if entry.tokens_used > budget:
+        raise AssertionError(
+            f"abstract_only exceeded token budget: {entry.tokens_used} > {budget}"
+        )
+    survived = all(sent in entry.rendered_block for sent in case["gold_sentences"])
+    return survived, entry.tokens_used
+
+
+def _eval_long_doc_single_excerpt(case: Mapping[str, Any]) -> tuple[bool, int]:
+    entry, source, ft_ev_id = _long_doc_baseline_entry(case)
+    pages = list(case["pages"])
+    full_text, full_bytes, _spans = _long_doc_page_spans(pages)
+    header_lines = _source_block_header_lines(
+        index=entry.index, source=source, ref=entry.ref
+    )
+    skeleton = "\n".join([*header_lines, "</SOURCE>"])
+    max_block_chars = len(entry.rendered_block)
+    probe = SelectedPassage(
+        locator=locate("bytes", max(0, len(full_bytes) - 1), len(full_bytes)),
+        passage_sha256="0" * 64,
+        text="",
+        score=0.0,
+        page=1,
+    )
+    empty_block = render_fulltext_source_block(
+        index=entry.index,
+        source=source,
+        ref=entry.ref,
+        fulltext_evidence_id=ft_ev_id,
+        passages=[probe],
+    )
+    overhead = len(empty_block) - len(skeleton)
+    max_chars = max(1, max_block_chars - len(skeleton) - overhead)
+
+    query_terms = tokenize(str(case["query"]))
+    query_ids = query_identifiers(str(case["query"]))
+    idf = idf_weights(query_terms, [{"abstract": p} for p in pages])
+    start_c, end_c = _extract_bounded_excerpt(
+        full_text,
+        max_chars=max_chars,
+        query_terms=query_terms,
+        query_ids=query_ids,
+        idf=idf,
+    )
+    start_b = len(full_text[:start_c].encode("utf-8"))
+    end_b = len(full_text[:end_c].encode("utf-8"))
+    loc = locate("bytes", start_b, end_b)
+    raw_slice = resolve(loc, full_bytes)
+    passage = SelectedPassage(
+        locator=loc,
+        passage_sha256=snapshot_digest(raw_slice),
+        text=full_text[start_c:end_c],
+        score=1.0,
+        page=None,
+    )
+    rendered = render_fulltext_source_block(
+        index=entry.index,
+        source=source,
+        ref=entry.ref,
+        fulltext_evidence_id=ft_ev_id,
+        passages=[passage],
+    )
+    tokens = estimate_prompt_tokens(rendered)
+    if len(rendered) > max_block_chars or tokens > entry.tokens_used:
+        raise AssertionError(
+            f"single_excerpt exceeded entry budget: chars={len(rendered)}/{max_block_chars}, "
+            f"tokens={tokens}/{entry.tokens_used}"
+        )
+    survived = all(sent in rendered for sent in case["gold_sentences"])
+    return survived, tokens
+
+
+def _eval_long_doc_select_passages(case: Mapping[str, Any]) -> tuple[bool, int]:
+    from src.agents.literature_review_agent import (
+        LiteratureReviewAgent,
+        _FullTextRenderContext,
+    )
+    from src.agents.tools.mediation import ToolCallIdentity
+
+    entry, source, ft_ev_id = _long_doc_baseline_entry(case)
+    pages = list(case["pages"])
+    full_text, full_bytes, spans = _long_doc_page_spans(pages)
+
+    async def _reader(
+        _evidence_id: str,
+        *,
+        identity: ToolCallIdentity,
+        max_chars: int,
+        overlap_chars: int,
+    ) -> list[ReadPassage]:
+        del identity
+        raw_windows = passage_windows(
+            full_text, pages=spans, max_chars=max_chars, overlap_chars=overlap_chars
+        )
+        read_windows: list[ReadPassage] = []
+        for win in raw_windows:
+            start_b = len(full_text[: win.start].encode("utf-8"))
+            end_b = len(full_text[: win.end].encode("utf-8"))
+            read_windows.append(
+                ReadPassage(
+                    locator=locate("bytes", start_b, end_b),
+                    passage_sha256=snapshot_digest(full_bytes[start_b:end_b]),
+                    text=win.text,
+                    page=win.page,
+                )
+            )
+        return read_windows
+
+    agent = LiteratureReviewAgent()
+    ctx = _FullTextRenderContext(
+        query=str(case["query"]),
+        reader=_reader,
+        call_identity=ToolCallIdentity(
+            run_id="gold-run",
+            task_id="gold-task",
+            attempt_id="gold-attempt",
+            organization_id="gold-org",
+        ),
+    )
+    rerendered = asyncio.run(
+        agent._rerender_fulltext_entry(
+            entry=entry,
+            source=source,
+            fulltext_evidence_id=ft_ev_id,
+            ctx=ctx,
+        )
+    )
+    if rerendered is None:
+        return False, entry.tokens_used
+
+    if (
+        len(rerendered.rendered_block) > len(entry.rendered_block)
+        or rerendered.tokens_used > entry.tokens_used
+    ):
+        raise AssertionError(
+            f"select_passages exceeded entry budget: "
+            f"chars={len(rerendered.rendered_block)}/{len(entry.rendered_block)}, "
+            f"tokens={rerendered.tokens_used}/{entry.tokens_used}"
+        )
+    for passage in rerendered.passages:
+        raw_slice = resolve(passage.locator, full_bytes)
+        if snapshot_digest(raw_slice) != passage.passage_sha256:
+            raise AssertionError(
+                f"digest mismatch for passage locator {passage.locator!r}"
+            )
+        if (
+            _escape_single_line(raw_slice.decode("utf-8"))
+            not in rerendered.rendered_block
+        ):
+            raise AssertionError(
+                f"rendered block missing resolved passage {passage.locator!r}"
+            )
+    survived = all(sent in rerendered.rendered_block for sent in case["gold_sentences"])
+    return survived, rerendered.tokens_used
+
+
+def evaluate_long_document_slice(
+    cases: Sequence[Mapping[str, Any]],
+) -> dict[str, LongDocumentArmSummary]:
+    """Evaluate the three R4 arms on ``long_document`` cases at equal token budgets."""
+    arm_fns = {
+        "abstract_only": _eval_long_doc_abstract_only,
+        "single_excerpt": _eval_long_doc_single_excerpt,
+        "select_passages": _eval_long_doc_select_passages,
+    }
+    summaries: dict[str, LongDocumentArmSummary] = {}
+    for name, fn in arm_fns.items():
+        survived = 0
+        total_tokens = 0
+        for case in cases:
+            ok, toks = fn(case)
+            if ok:
+                survived += 1
+            total_tokens += toks
+        n = len(cases)
+        summaries[name] = LongDocumentArmSummary(
+            name=name,
+            survived_count=survived,
+            total_count=n,
+            mean_tokens_used=total_tokens / n if n else 0.0,
+        )
+    return summaries
+
+
+def format_long_document_table(
+    summaries: Mapping[str, LongDocumentArmSummary],
+    *,
+    min_human_cases: int = DEFAULT_MIN_HUMAN_CASES,
+) -> str:
+    """Format the 3-arm ``long_document`` comparison table for ``pytest -s``."""
+    first = next(iter(summaries.values()))
+    headers = [
+        "slice",
+        "n",
+        *(f"{name}:span" for name in summaries),
+        *(f"{name}:tok" for name in summaries),
+    ]
+    row = [
+        "long_document",
+        str(first.total_count),
+        *(
+            f"{s.span_survival:.4f} ({s.survived_count}/{s.total_count})"
+            for s in summaries.values()
+        ),
+        *(f"{s.mean_tokens_used:.1f}" for s in summaries.values()),
+    ]
+    widths = [max(len(headers[i]), len(row[i])) for i in range(len(headers))]
+    widths[0] = max(widths[0], 16)
+
+    def _fmt(cols: list[str]) -> str:
+        return f"{cols[0]:<{widths[0]}s} " + " ".join(
+            f"{cols[i]:>{widths[i]}s}" for i in range(1, len(cols))
+        )
+
+    banner = _table_banner(0, cohort="authored", min_human_cases=min_human_cases)
+    sep = "-" * len(_fmt(headers))
+    return "\n".join([banner, _fmt(headers), sep, _fmt(row)])

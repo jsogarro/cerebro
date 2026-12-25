@@ -30,17 +30,24 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog import get_logger
 
+from src.core.claims.run_citations import evidence_from_row
 from src.core.contracts.base import _thaw_json_value
 from src.core.contracts.provenance import Evidence, ToolInvocation
 from src.core.contracts.redaction import redact
 from src.core.observability import work_identity_resolution_failures_total
-from src.core.tools.secrets import NullSecretProvider, SecretProvider
+from src.core.secret_settings import configured_secret_map
+from src.core.tools.secrets import (
+    MappingSecretProvider,
+    NullSecretProvider,
+    SecretProvider,
+)
 from src.models.db.session import tenant_session
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.evidence_repository import EvidenceRepository
 from src.repositories.work_repository import WorkRepository
 
 from .fetch_tool import SourceFetchOutput
+from .passages import DEFAULT_WINDOW_CHARS, ReadPassage
 from .search_result import (
     MAX_SOURCE_URI_LENGTH,
     RetrievedSource,
@@ -105,15 +112,53 @@ class SearchEvidenceRecorder:
         self._secret_provider = secret_provider or NullSecretProvider()
         self._clock = clock or (lambda: datetime.now(UTC))
 
-    def _service(self, session: AsyncSession) -> SourceAcquisitionService:
+    def _service(
+        self,
+        session: AsyncSession,
+        *,
+        secret_provider: SecretProvider | None = None,
+    ) -> SourceAcquisitionService:
         return SourceAcquisitionService(
             boundary=None,
             store=self._store,
             artifacts=ArtifactRepository(session),
             evidence=EvidenceRepository(session),
-            secret_provider=self._secret_provider,
+            secret_provider=secret_provider or self._secret_provider,
             clock=self._clock,
         )
+
+    def _reading_secret_provider(self) -> SecretProvider:
+        # Reading text for prompts must redact configured secrets even when the
+        # recorder itself was constructed with NullSecretProvider.
+        merged = configured_secret_map()
+        for idx, value in enumerate(sorted(self._secret_provider.secret_values())):
+            merged[f"configured_provider:{idx}"] = value
+        return MappingSecretProvider(merged)
+
+    async def read_evidence_passages(
+        self,
+        evidence_id: str,
+        organization_id: str | None,
+        *,
+        max_chars: int = DEFAULT_WINDOW_CHARS,
+        overlap_chars: int = 0,
+    ) -> list[ReadPassage]:
+        """Read digest-checked, redacted passage windows for one evidence row."""
+        async with tenant_session(self._session_factory, organization_id) as session:
+            row = await EvidenceRepository(session).get_evidence(
+                evidence_id, organization_id=organization_id
+            )
+            if row is None:
+                return []
+            service = self._service(
+                session, secret_provider=self._reading_secret_provider()
+            )
+            return await service.read_passages(
+                evidence_from_row(row),
+                organization_id=organization_id,
+                max_chars=max_chars,
+                overlap_chars=overlap_chars,
+            )
 
     async def __call__(
         self, invocation: ToolInvocation, organization_id: str | None

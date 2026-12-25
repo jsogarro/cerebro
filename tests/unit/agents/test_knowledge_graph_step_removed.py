@@ -722,6 +722,8 @@ async def test_characterization_only_planned_keys_and_comparative_confidence_cha
             "instruction_tokens": 432,
             "evidence_budget_tokens": 97568,
             "prompt_tokens_estimated": 535,
+            "fulltext_sources": 0,
+            "passages_shown": 0,
             "findings_total": 1,
             "findings_grounded": 1,
             "refs_not_shown": 0,

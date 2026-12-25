@@ -77,6 +77,7 @@ from .fetch_tool import SOURCE_FETCH_TOOL, SourceFetchOutput
 from .passages import (
     DEFAULT_OVERLAP_CHARS,
     DEFAULT_WINDOW_CHARS,
+    ReadPassage,
     passage_windows,
 )
 from .pdf_text import (
@@ -232,17 +233,6 @@ class AcquisitionOutcome:
                 "excerpt; a failure with a body is how a fabricated source "
                 "reaches a caller"
             )
-
-
-@final
-@dataclass(frozen=True, slots=True)
-class ReadPassage:
-    """One passage window resolved from an evidence snapshot."""
-
-    locator: str
-    passage_sha256: str
-    text: str
-    page: int | None = None
 
 
 def _verify_snapshot_digest(data: bytes, evidence: Evidence) -> None:
@@ -1073,10 +1063,11 @@ class SourceAcquisitionService:
         row, data = await self._load_snapshot_for_evidence(
             evidence, organization_id=organization_id
         )
+        artifact_meta = getattr(row, "metadata_", None)
+        if artifact_meta is None:
+            artifact_meta = getattr(row, "artifact_metadata", None)
         effective_pages: Sequence[PageSpan] = (
-            pages
-            if pages is not None
-            else _pages_from_artifact_metadata(getattr(row, "artifact_metadata", None))
+            pages if pages is not None else _pages_from_artifact_metadata(artifact_meta)
         )
         secret_values = self._secret_provider.secret_values()
         return await asyncio.to_thread(
