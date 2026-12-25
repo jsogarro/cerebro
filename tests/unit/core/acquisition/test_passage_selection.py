@@ -68,7 +68,95 @@ def _windows_from_pages(
     return raw_bytes, tuple(spans), read_passages
 
 
-# Change 1: promoted helpers are exact aliases with byte-identical selector output
+# Literal rendered abstract blocks taken directly from origin/main for every
+# fixture case in literature_retrieval_fixtures.json (fit-whole & truncated).
+_EXPECTED_MAIN_RENDERED: dict[str, str] = {
+    "exact_id_doi_lookup": (
+        '<SOURCE index="1">\n'
+        "Title: Electrolyte Additive Screening\n"
+        "Year: 2024\n"
+        "Ref: doi:10.1038/s41586-024-07777-x\n"
+        "Locator: bytes:0-127\n"
+        "Digest: sha256:4f0d292655881ea8bfa4d8babc1749a99f9ef37ae135e9698a11a2e01a53179e\n"
+        "Abstract: Experimental cell longevity benchmark showing 4100 cycles before 80 percent capacity retention.\n"
+        "</SOURCE>\n\n"
+        '<SOURCE index="2">\n'
+        "Title: Battery Degradation Survey Across Cathode Chemistries\n"
+        "Year: 2024\n"
+        "Ref: doi:10.48550/arxiv.2401.99999\n"
+        "Locator: bytes:0-156\n"
+        "Digest: sha256:ffd2b9cfa2cda5f26fe65c731b6f3c9883149020d2ad5037530b232ff2f66196\n"
+        "Abstract: A broad overview of lithium battery degradation across multiple cathode materials and thermal cycles.\n"
+        "</SOURCE>"
+    ),
+    "conceptual_query_reranks_over_provider_order": (
+        '<SOURCE index="1">\n'
+        "Title: Weighted Conformal Prediction Under Covariate Shift\n"
+        "Year: 2024\n"
+        "Ref: doi:10.1000/conformal-1\n"
+        "Locator: bytes:0-179\n"
+        "Digest: sha256:e7d801a14c5612a8982c01870bc76f919b99ac78d95f03bd4724aa45d4a4bd29\n"
+        "Abstract: Likelihood-ratio weighting restores finite-sample marginal coverage guarantees for conformal prediction under covariate shift.\n"
+        "</SOURCE>\n\n"
+        '<SOURCE index="2">\n'
+        "Title: Clinical Prediction Intervals\n"
+        "Year: 2023\n"
+        "Ref: doi:10.1000/partial-1\n"
+        "Locator: bytes:0-101\n"
+        "Digest: sha256:a6039412c5e549a700ad95c698d16d9d56b94bbf2bfabc03abb46d2fc5462d76\n"
+        "Abstract: Prediction calibration in hospital triage cohorts with seasonal drift.\n"
+        "</SOURCE>\n\n"
+        '<SOURCE index="3">\n'
+        "Title: General Neural Optimization Tricks\n"
+        "Year: 2024\n"
+        "Ref: doi:10.1000/unrelated-1\n"
+        "Locator: bytes:0-121\n"
+        "Digest: sha256:2eb9321d83fa78a65cb64d83a052482135be96691664005a818b94a4f09378c3\n"
+        "Abstract: We review momentum schedules and learning rate warmup for image classification tasks.\n"
+        "</SOURCE>"
+    ),
+    "cross_provider_duplicates_collapsed_with_provenance": (
+        '<SOURCE index="1">\n'
+        "Title: Graph Neural Networks for Inflation Forecasting\n"
+        "Year: 2024\n"
+        "Ref: doi:10.1000/gnn.inflation\n"
+        "Locator: bytes:0-156\n"
+        "Digest: sha256:375ca4fb7eb9e3bd23d66c7566b4602aa1c99ae84d1cb244195ab19642783625\n"
+        "Abstract: Graph neural networks reduce core inflation forecasting RMSE by 18.4 percent over autoregressive baselines.\n"
+        "</SOURCE>\n\n"
+        '<SOURCE index="2">\n'
+        "Title: Supply Chain Price Dynamics\n"
+        "Year: 2023\n"
+        "Ref: url-sha256:85c7c864393c2f00\n"
+        "Locator: bytes:0-98\n"
+        "Digest: sha256:99486582eeb5affd0a758dcad19f3d0ef308995f35b6d2e147ea653b9576ff07\n"
+        "Abstract: Empirical study of regional price transmission across logistics hubs.\n"
+        "</SOURCE>"
+    ),
+    "late_answer_span_survives_under_tight_budget": (
+        '<SOURCE index="1">\n'
+        "Title: Long-Term Durability in Silicon-Perovskite Modules\n"
+        "Year: 2024\n"
+        "Ref: doi:10.1000/perovskite-late\n"
+        "Locator: bytes:439-587\n"
+        "Digest: sha256:0450113587208b626c5cc83cd65216c77f5b210352364cb48b914ab31ef46c3a\n"
+        "Abstract: After 1200 hours of damp-heat exposure, the perovskite tandem efficiency stabilization threshold reached 29.8 percent using fluorinated passivators.\n"
+        "</SOURCE>"
+    ),
+    "year_constraints_filter_out_of_range_and_unknown_year": (
+        '<SOURCE index="1">\n'
+        "Title: Genome-Wide Prime Editing Off-Target Detection\n"
+        "Year: 2023\n"
+        "Ref: doi:10.1000/crispr-2023\n"
+        "Locator: bytes:0-151\n"
+        "Digest: sha256:53428dea98826a88cf127b058aae8605cac2e443d6f329a92b04a3599c54fe74\n"
+        "Abstract: Sensitive genome-wide CRISPR prime editing off-target detection with 0.02 percent false discovery rate.\n"
+        "</SOURCE>"
+    ),
+}
+
+
+# Change 1: promoted helpers are exact aliases and abstract-only output matches main byte-for-byte
 def test_promoted_scoring_helpers_are_exact_aliases_and_selector_is_byte_identical() -> (
     None
 ):
@@ -79,8 +167,9 @@ def test_promoted_scoring_helpers_are_exact_aliases_and_selector_is_byte_identic
     cases: list[dict[str, Any]] = json.loads(FIXTURES_PATH.read_text(encoding="utf-8"))[
         "cases"
     ]
+    assert {str(case["id"]) for case in cases} == set(_EXPECTED_MAIN_RENDERED)
     for case in cases:
-        first = select_bounded_sources(
+        result = select_bounded_sources(
             case["sources"],
             query=case["query"],
             evidence_budget_tokens=case["evidence_budget_tokens"],
@@ -88,20 +177,9 @@ def test_promoted_scoring_helpers_are_exact_aliases_and_selector_is_byte_identic
             year_start=case["year_start"],
             year_end=case["year_end"],
         )
-        second = select_bounded_sources(
-            case["sources"],
-            query=case["query"],
-            evidence_budget_tokens=case["evidence_budget_tokens"],
-            max_prompt_sources=case["max_prompt_sources"],
-            year_start=case["year_start"],
-            year_end=case["year_end"],
-        )
-        assert first.rendered_sources.encode("utf-8") == second.rendered_sources.encode(
-            "utf-8"
-        )
-        assert [e.rendered_block for e in first.prompt_entries] == [
-            e.rendered_block for e in second.prompt_entries
-        ]
+        expected = _EXPECTED_MAIN_RENDERED[str(case["id"])]
+        assert result.rendered_sources.encode("utf-8") == expected.encode("utf-8")
+        assert "\n\n".join(e.rendered_block for e in result.prompt_entries) == expected
 
 
 # Step 2 + Mutation (f): two separated spans + IDF beats early-page common-word stuffing
