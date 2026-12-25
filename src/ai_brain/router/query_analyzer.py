@@ -23,6 +23,14 @@ from src.core.pii_redactor import redact_pii
 
 logger = get_logger()
 
+_FINANCIAL_STOCK_PHRASE_RE = re.compile(
+    r"(?:"
+    r"\bstocks?(?=\s+(?:prices?|markets?|tickers?|exchange|splits?|buybacks?)\b)"
+    r"|"
+    r"(?P<prefix>\b(?:common|preferred|penny|blue-chip)\s+)stocks?\b"
+    r")"
+)
+
 
 class ComplexityLevel(Enum):
     """Query complexity levels for routing decisions."""
@@ -223,6 +231,16 @@ class QueryComplexityAnalyzer:
         )
 
         return analysis
+
+    def domains_without_financial_stock(self, query: str) -> list[QueryDomain] | None:
+        """Re-identify domains after masking the stock token in financial phrases."""
+        cleaned = self._clean_query(query)
+        masked, count = _FINANCIAL_STOCK_PHRASE_RE.subn(
+            lambda match: match.group("prefix") or "", cleaned
+        )
+        if count == 0:
+            return None
+        return self._identify_domains(masked)
 
     def _clean_query(self, query: str) -> str:
         """Clean and normalize query text."""
