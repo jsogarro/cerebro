@@ -25,6 +25,10 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from src.core.acquisition.doi import DOI_URI_PREFIX, normalize_doi
 from src.core.acquisition.resolution import locate
 from src.core.budget import estimate_prompt_tokens
+from src.core.library.search import (
+    LIBRARY_SEMANTIC_BOOST_FLOOR,
+    LIBRARY_SIMILARITY_CUTOFF,
+)
 from src.security.content_sanitizer import escape_for_delimited_prompt
 
 if TYPE_CHECKING:
@@ -47,6 +51,7 @@ __all__ = [
     "idf_weights",
     "query_identifiers",
     "render_fulltext_source_block",
+    "render_selection_sources",
     "score_span",
     "select_bounded_sources",
     "source_ref",
@@ -266,6 +271,7 @@ class SelectionReason(StrEnum):
     DUPLICATE_URL = "duplicate_url"
     SOURCE_CAP = "source_cap"
     CONTEXT_BUDGET = "context_budget"
+    OMITTED_BUDGET = "omitted_budget"
     EXCERPT_TRUNCATED = "excerpt_truncated"
 
 
@@ -357,6 +363,8 @@ class PromptSourceEntry:
     tokens_used: int
     fulltext_evidence_id: str | None = None
     passages: tuple[SelectedPassage, ...] = ()
+    is_upload: bool = False
+    document_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -494,8 +502,26 @@ def _source_matches_query_id(source: Mapping[str, Any], query_ids: set[str]) -> 
     return False
 
 
+def _is_upload_source(source: Mapping[str, Any]) -> bool:
+    return source.get("retrieved_from") == "library_upload"
+
+
+def _upload_passage_text(
+    source: Mapping[str, Any], upload_texts: Mapping[str, str] | None
+) -> str:
+    if not upload_texts:
+        return ""
+    ev_id = source.get("evidence_id") or source.get("ref")
+    if not isinstance(ev_id, str) or not ev_id:
+        return ""
+    return upload_texts.get(ev_id, "")
+
+
 def _idf_weights(
-    query_terms: list[str], sources: Sequence[Mapping[str, Any]]
+    query_terms: list[str],
+    sources: Sequence[Mapping[str, Any]],
+    *,
+    upload_texts: Mapping[str, str] | None = None,
 ) -> dict[str, float]:
     unique_terms = list(dict.fromkeys(query_terms))
     if not unique_terms:
@@ -503,9 +529,12 @@ def _idf_weights(
     n_docs = len(sources)
     doc_freq: Counter[str] = Counter()
     for source in sources:
-        doc_tokens = set(
-            _tokenize(f"{source.get('title') or ''} {source.get('abstract') or ''}")
-        )
+        if _is_upload_source(source):
+            doc_tokens = set(_tokenize(_upload_passage_text(source, upload_texts)))
+        else:
+            doc_tokens = set(
+                _tokenize(f"{source.get('title') or ''} {source.get('abstract') or ''}")
+            )
         for term in unique_terms:
             if term in doc_tokens:
                 doc_freq[term] += 1
@@ -522,33 +551,52 @@ def _score_source(
     query_terms: list[str],
     query_ids: set[str],
     idf: Mapping[str, float],
+    upload_texts: Mapping[str, str] | None = None,
 ) -> float:
-    if _source_matches_query_id(source, query_ids):
+    if not _is_upload_source(source) and _source_matches_query_id(source, query_ids):
         return 1.0
-    if not query_terms or not idf:
-        return 0.0
-    title = str(source.get("title") or "")
-    abstract = str(source.get("abstract") or "")
-    title_counts = Counter(_tokenize(title))
-    abstract_counts = Counter(_tokenize(abstract))
-    total_weight = sum(idf.values())
-    if total_weight <= 0:
-        return 0.0
-    matched = 0.0
-    for term, weight in idf.items():
-        weighted_tf = 2.0 * title_counts.get(term, 0) + float(
-            abstract_counts.get(term, 0)
+    lexical = 0.0
+    if query_terms and idf:
+        if _is_upload_source(source):
+            title = ""
+            abstract = _upload_passage_text(source, upload_texts)
+        else:
+            title = str(source.get("title") or "")
+            abstract = str(source.get("abstract") or "")
+        title_counts = Counter(_tokenize(title))
+        abstract_counts = Counter(_tokenize(abstract))
+        total_weight = sum(idf.values())
+        if total_weight > 0:
+            matched = 0.0
+            for term, weight in idf.items():
+                weighted_tf = 2.0 * title_counts.get(term, 0) + float(
+                    abstract_counts.get(term, 0)
+                )
+                if weighted_tf > 0:
+                    matched += weight * (weighted_tf / (weighted_tf + 1.0))
+            base = matched / total_weight
+            phrase_bonus = 0.0
+            if len(query_terms) >= 2:
+                phrase = " ".join(query_terms)
+                combined = " ".join(_TOKEN_RE.findall(f"{title} {abstract}".lower()))
+                if phrase in combined or query_lower in f"{title} {abstract}".lower():
+                    phrase_bonus = 0.15
+            lexical = round(min(base + phrase_bonus, 0.999), 6)
+
+    raw_lib_score = source.get("library_score")
+    if (
+        isinstance(raw_lib_score, (int, float))
+        and not isinstance(raw_lib_score, bool)
+        and math.isfinite(float(raw_lib_score))
+        and float(raw_lib_score) >= LIBRARY_SEMANTIC_BOOST_FLOOR
+    ):
+        semantic = min(
+            0.999,
+            (float(raw_lib_score) - LIBRARY_SIMILARITY_CUTOFF)
+            / (1.0 - LIBRARY_SIMILARITY_CUTOFF),
         )
-        if weighted_tf > 0:
-            matched += weight * (weighted_tf / (weighted_tf + 1.0))
-    base = matched / total_weight
-    phrase_bonus = 0.0
-    if len(query_terms) >= 2:
-        phrase = " ".join(query_terms)
-        combined = " ".join(_TOKEN_RE.findall(f"{title} {abstract}".lower()))
-        if phrase in combined or query_lower in f"{title} {abstract}".lower():
-            phrase_bonus = 0.15
-    return round(min(base + phrase_bonus, 0.999), 6)
+        return max(lexical, round(semantic, 6))
+    return lexical
 
 
 def _sentence_spans(text: str) -> list[tuple[int, int, str]]:
@@ -695,6 +743,10 @@ def _render_source_block(
         lines.append(f"Authors: {_escape_single_line(', '.join(authors[:3]))}")
     if source.get("year"):
         lines.append(f"Year: {_escape_single_line(source['year'])}")
+    if source.get("retrieved_from") == "library" and source.get("first_acquired_at"):
+        lines.append(
+            f"Retrieved: {_escape_single_line(source['first_acquired_at'])} (from library)"
+        )
     lines.append(f"Ref: {render_prompt_ref(ref)}")
     if evidence_id and locator:
         lines.append(
@@ -723,6 +775,10 @@ def _source_block_header_lines(
         lines.append(f"Authors: {_escape_single_line(', '.join(authors[:3]))}")
     if source.get("year"):
         lines.append(f"Year: {_escape_single_line(source['year'])}")
+    if source.get("retrieved_from") == "library" and source.get("first_acquired_at"):
+        lines.append(
+            f"Retrieved: {_escape_single_line(source['first_acquired_at'])} (from library)"
+        )
     lines.append(f"Ref: {render_prompt_ref(ref)}")
     return lines
 
@@ -755,6 +811,54 @@ def render_fulltext_source_block(
     return "\n".join(lines)
 
 
+def _render_upload_source_block(
+    entry: PromptSourceEntry,
+    passage_text: str,
+) -> str:
+    lines = [
+        f'<SOURCE index="{entry.index}">',
+        "Title: Uploaded document",
+        "Source: your uploaded document",
+        f"Ref: {render_prompt_ref(entry.ref)}",
+    ]
+    if entry.evidence_id and entry.locator:
+        lines.append(
+            f"Evidence: {_escape_single_line(entry.evidence_id)} @ {_escape_single_line(entry.locator)}"
+        )
+    elif entry.locator:
+        lines.append(f"Locator: {_escape_single_line(entry.locator)}")
+    if entry.excerpt_sha256:
+        lines.append(f"Digest: sha256:{entry.excerpt_sha256}")
+    if passage_text:
+        lines.append(f"Passage: {_escape_single_line(passage_text)}")
+    lines.append("</SOURCE>")
+    return "\n".join(lines)
+
+
+def render_selection_sources(
+    selection: BoundedSelectionResult,
+    *,
+    upload_texts: Mapping[str, str] | None = None,
+) -> str:
+    """Render all selected prompt entries, reading upload passage text only from ``upload_texts``."""
+    if not selection.prompt_entries:
+        return "No sources found."
+    if not any(entry.is_upload for entry in selection.prompt_entries):
+        return selection.rendered_sources
+    blocks: list[str] = []
+    for entry in selection.prompt_entries:
+        if entry.is_upload:
+            passage_text = (
+                upload_texts.get(entry.evidence_id, "")
+                if upload_texts and entry.evidence_id
+                else ""
+            )
+            blocks.append(_render_upload_source_block(entry, passage_text))
+        else:
+            blocks.append(entry.rendered_block)
+    return "\n\n".join(blocks)
+
+
 def _deduplicate_candidates(
     candidates: list[dict[str, Any]],
     *,
@@ -765,8 +869,33 @@ def _deduplicate_candidates(
     doi_index: dict[str, int] = {}
     prov_index: dict[tuple[str, str], int] = {}
     url_index: dict[str, int] = {}
+    upload_index: dict[tuple[str, str], int] = {}
 
     for candidate in candidates:
+        if _is_upload_source(candidate):
+            upload_key = (
+                str(candidate.get("document_id") or candidate.get("evidence_id") or ""),
+                str(candidate.get("locator") or ""),
+            )
+            if upload_key in upload_index:
+                continue
+            idx = len(groups)
+            groups.append(
+                {
+                    **candidate,
+                    "provenance": [
+                        _provenance_entry(
+                            candidate,
+                            ref=candidate["ref"],
+                            evidence_id=candidate.get("evidence_id"),
+                        )
+                    ],
+                    "_duplicate_count": 0,
+                }
+            )
+            upload_index[upload_key] = idx
+            continue
+
         doi = _source_doi(candidate)
         prov = canonical_provider_id(candidate)
         url = canonical_url(_text(candidate.get("url")))
@@ -852,6 +981,16 @@ def _deduplicate_candidates(
         # Preserve canonical DOI if the non-winning duplicate carried it.
         if not _source_doi(merged) and (doi or _source_doi(existing)):
             merged["doi"] = doi or _source_doi(existing)
+        # Preserve best semantic library score if either duplicate came from library.
+        lib_scores = [
+            float(s)
+            for s in (existing.get("library_score"), candidate.get("library_score"))
+            if isinstance(s, (int, float))
+            and not isinstance(s, bool)
+            and math.isfinite(float(s))
+        ]
+        if lib_scores:
+            merged["library_score"] = max(lib_scores)
         groups[match_idx] = merged
         if doi and doi not in doi_index:
             doi_index[doi] = match_idx
@@ -982,6 +1121,66 @@ def _build_prompt_entry(
     return None
 
 
+def _build_upload_prompt_entry(
+    *,
+    index: int,
+    source: Mapping[str, Any],
+    upload_texts: Mapping[str, str] | None,
+    max_tokens: int,
+) -> PromptSourceEntry | None:
+    """Build a text-free upload ``PromptSourceEntry`` only if the passage fits whole."""
+    ref = str(source["ref"])
+    evidence_id = source.get("evidence_id")
+    locator = source.get("locator")
+    digest = source.get("passage_sha256")
+    passage_text = _upload_passage_text(source, upload_texts)
+    if not passage_text or not isinstance(locator, str) or not locator:
+        return None
+    passage_len = len(passage_text.encode("utf-8"))
+    raw_doc_id = source.get("document_id")
+    probe = PromptSourceEntry(
+        index=index,
+        ref=ref,
+        evidence_id=str(evidence_id) if evidence_id else None,
+        locator=locator,
+        # Upload text lives exclusively in the turn's in-memory map, never on selector entries.
+        excerpt="",
+        excerpt_sha256=str(digest) if digest else None,
+        original_bytes=passage_len,
+        excerpt_bytes=passage_len,
+        truncated=False,
+        query_score=float(source.get("selection_score", 0.0)),
+        relevance_rank=int(source.get("selection_rank", index)),
+        duplicate_count=int(source.get("_duplicate_count", 0)),
+        rendered_block="",
+        tokens_used=0,
+        is_upload=True,
+        document_id=str(raw_doc_id) if raw_doc_id is not None else None,
+    )
+    block = _render_upload_source_block(probe, passage_text)
+    full_tokens = estimate_prompt_tokens(block)
+    if full_tokens > max_tokens:
+        return None
+    return PromptSourceEntry(
+        index=probe.index,
+        ref=probe.ref,
+        evidence_id=probe.evidence_id,
+        locator=probe.locator,
+        excerpt="",
+        excerpt_sha256=probe.excerpt_sha256,
+        original_bytes=probe.original_bytes,
+        excerpt_bytes=probe.excerpt_bytes,
+        truncated=False,
+        query_score=probe.query_score,
+        relevance_rank=probe.relevance_rank,
+        duplicate_count=probe.duplicate_count,
+        rendered_block="",
+        tokens_used=full_tokens,
+        is_upload=True,
+        document_id=probe.document_id,
+    )
+
+
 def select_bounded_sources(
     sources: Sequence[Mapping[str, Any]],
     *,
@@ -995,6 +1194,7 @@ def select_bounded_sources(
     budget_cap_tokens: int | None = None,
     output_reserve_tokens: int = 0,
     instruction_tokens: int = 0,
+    upload_texts: Mapping[str, str] | None = None,
 ) -> BoundedSelectionResult:
     """Filter, deduplicate, rank, and budget sources for grounded analysis."""
     recording = source_evidence or {}
@@ -1012,6 +1212,47 @@ def select_bounded_sources(
 
     for index, raw in enumerate(sources):
         source = dict(raw)
+        if _is_upload_source(source):
+            if recorded_mode:
+                if index not in evidence_by_index:
+                    reason_counts[SelectionReason.NOT_RECORDED.value] += 1
+                    omitted_sources.append(
+                        {
+                            "ref": source.get("evidence_id"),
+                            "provider": "library_upload",
+                            "reason": SelectionReason.NOT_RECORDED.value,
+                        }
+                    )
+                    continue
+                ev_id = str(evidence_by_index[index])
+            else:
+                raw_ev = source.get("evidence_id")
+                if not isinstance(raw_ev, str) or not raw_ev.strip():
+                    reason_counts[SelectionReason.MISSING_IDENTITY.value] += 1
+                    omitted_sources.append(
+                        {
+                            "ref": None,
+                            "provider": "library_upload",
+                            "reason": SelectionReason.MISSING_IDENTITY.value,
+                        }
+                    )
+                    continue
+                ev_id = raw_ev.strip()
+            source["ref"] = ev_id
+            source["evidence_id"] = ev_id
+            if not _upload_passage_text(source, upload_texts):
+                reason_counts[SelectionReason.NOT_RECORDED.value] += 1
+                omitted_sources.append(
+                    {
+                        "ref": ev_id,
+                        "provider": "library_upload",
+                        "reason": SelectionReason.NOT_RECORDED.value,
+                    }
+                )
+                continue
+            eligible_raw.append(source)
+            continue
+
         if recorded_mode:
             if index not in evidence_by_index:
                 reason_counts[SelectionReason.NOT_RECORDED.value] += 1
@@ -1080,7 +1321,7 @@ def select_bounded_sources(
     query_lower = query.strip().lower()
     query_terms = _tokenize(query)
     query_ids = _query_identifiers(query)
-    idf = _idf_weights(query_terms, deduped)
+    idf = _idf_weights(query_terms, deduped, upload_texts=upload_texts)
 
     scored: list[tuple[int, float, dict[str, Any]]] = []
     for orig_idx, src in enumerate(deduped):
@@ -1090,6 +1331,7 @@ def select_bounded_sources(
             query_terms=query_terms,
             query_ids=query_ids,
             idf=idf,
+            upload_texts=upload_texts,
         )
         scored.append((orig_idx, q_score, src))
 
@@ -1123,9 +1365,18 @@ def select_bounded_sources(
         omitted_sources.append(
             {
                 "ref": src["ref"],
-                "provider": _text(src.get("source")),
+                "provider": (
+                    "library_upload"
+                    if _is_upload_source(src)
+                    else _text(src.get("source"))
+                ),
                 "reason": reason.value,
             }
+        )
+        orig_bytes = (
+            len(_upload_passage_text(src, upload_texts).encode("utf-8"))
+            if _is_upload_source(src)
+            else len(source_text(src).encode("utf-8"))
         )
         source_diags.append(
             {
@@ -1135,7 +1386,7 @@ def select_bounded_sources(
                 "reason": reason.value,
                 "locator": None,
                 "excerpt_sha256": None,
-                "original_bytes": len(source_text(src).encode("utf-8")),
+                "original_bytes": orig_bytes,
                 "excerpt_bytes": 0,
                 "relevance_rank": src["selection_rank"],
                 "query_score": src["selection_score"],
@@ -1143,18 +1394,36 @@ def select_bounded_sources(
             }
         )
 
+    def _entry_rendered_for_budget(entry: PromptSourceEntry) -> str:
+        if entry.is_upload:
+            passage_text = (
+                upload_texts.get(entry.evidence_id, "")
+                if upload_texts and entry.evidence_id
+                else ""
+            )
+            return _render_upload_source_block(entry, passage_text)
+        return entry.rendered_block
+
     if prompt_candidates and evidence_budget_tokens > 0:
         # Try fitting all prompt candidates intact first before truncating any.
         intact_entries: list[PromptSourceEntry] = []
         for idx, src in enumerate(prompt_candidates, start=1):
-            full_entry = _build_prompt_entry(
-                index=idx,
-                source=src,
-                query_terms=query_terms,
-                query_ids=query_ids,
-                idf=idf,
-                max_tokens=evidence_budget_tokens,
-            )
+            if _is_upload_source(src):
+                full_entry = _build_upload_prompt_entry(
+                    index=idx,
+                    source=src,
+                    upload_texts=upload_texts,
+                    max_tokens=evidence_budget_tokens,
+                )
+            else:
+                full_entry = _build_prompt_entry(
+                    index=idx,
+                    source=src,
+                    query_terms=query_terms,
+                    query_ids=query_ids,
+                    idf=idf,
+                    max_tokens=evidence_budget_tokens,
+                )
             if full_entry is None or full_entry.truncated:
                 intact_entries = []
                 break
@@ -1163,7 +1432,7 @@ def select_bounded_sources(
         if (
             intact_entries
             and estimate_prompt_tokens(
-                "\n\n".join(e.rendered_block for e in intact_entries)
+                "\n\n".join(_entry_rendered_for_budget(e) for e in intact_entries)
             )
             <= evidence_budget_tokens
         ):
@@ -1181,32 +1450,51 @@ def select_bounded_sources(
                     usable,
                     max(MIN_SOURCE_SHARE_TOKENS, usable // sources_left),
                 )
-                entry = _build_prompt_entry(
-                    index=len(prompt_entries) + 1,
-                    source=src,
-                    query_terms=query_terms,
-                    query_ids=query_ids,
-                    idf=idf,
-                    max_tokens=target,
-                )
-                if entry is None:
-                    # Fall back to full remaining budget when one source needs more than a share.
+                if _is_upload_source(src):
+                    entry = _build_upload_prompt_entry(
+                        index=len(prompt_entries) + 1,
+                        source=src,
+                        upload_texts=upload_texts,
+                        max_tokens=target,
+                    )
+                    if entry is None:
+                        _omit_ranked(src, SelectionReason.OMITTED_BUDGET)
+                        continue
+                else:
                     entry = _build_prompt_entry(
                         index=len(prompt_entries) + 1,
                         source=src,
                         query_terms=query_terms,
                         query_ids=query_ids,
                         idf=idf,
-                        max_tokens=usable,
+                        max_tokens=target,
                     )
-                if entry is None:
-                    _omit_ranked(src, SelectionReason.CONTEXT_BUDGET)
-                    continue
+                    if entry is None:
+                        # Fall back to full remaining budget when one source needs more than a share.
+                        entry = _build_prompt_entry(
+                            index=len(prompt_entries) + 1,
+                            source=src,
+                            query_terms=query_terms,
+                            query_ids=query_ids,
+                            idf=idf,
+                            max_tokens=usable,
+                        )
+                    if entry is None:
+                        _omit_ranked(src, SelectionReason.CONTEXT_BUDGET)
+                        continue
                 candidate_rendered = "\n\n".join(
-                    [*(e.rendered_block for e in prompt_entries), entry.rendered_block]
+                    [
+                        *(_entry_rendered_for_budget(e) for e in prompt_entries),
+                        _entry_rendered_for_budget(entry),
+                    ]
                 )
                 if estimate_prompt_tokens(candidate_rendered) > evidence_budget_tokens:
-                    _omit_ranked(src, SelectionReason.CONTEXT_BUDGET)
+                    _omit_ranked(
+                        src,
+                        SelectionReason.OMITTED_BUDGET
+                        if _is_upload_source(src)
+                        else SelectionReason.CONTEXT_BUDGET,
+                    )
                     continue
                 prompt_entries.append(entry)
                 remaining = evidence_budget_tokens - estimate_prompt_tokens(
@@ -1220,10 +1508,20 @@ def select_bounded_sources(
                     src["selection_rank"] not in included_ranks
                     and src["selection_rank"] not in already_recorded_ranks
                 ):
-                    _omit_ranked(src, SelectionReason.CONTEXT_BUDGET)
+                    _omit_ranked(
+                        src,
+                        SelectionReason.OMITTED_BUDGET
+                        if _is_upload_source(src)
+                        else SelectionReason.CONTEXT_BUDGET,
+                    )
     elif prompt_candidates:
         for src in prompt_candidates:
-            _omit_ranked(src, SelectionReason.CONTEXT_BUDGET)
+            _omit_ranked(
+                src,
+                SelectionReason.OMITTED_BUDGET
+                if _is_upload_source(src)
+                else SelectionReason.CONTEXT_BUDGET,
+            )
 
     for src in capped_sources:
         _omit_ranked(src, SelectionReason.SOURCE_CAP)
@@ -1251,14 +1549,20 @@ def select_bounded_sources(
 
     source_diags.sort(key=lambda d: d["relevance_rank"])
 
-    rendered_sources = (
-        "\n\n".join(entry.rendered_block for entry in prompt_entries)
-        if prompt_entries
-        else "No sources found."
-    )
-    evidence_tokens_used = (
-        estimate_prompt_tokens(rendered_sources) if prompt_entries else 0
-    )
+    has_upload = any(entry.is_upload for entry in prompt_entries)
+    if not prompt_entries:
+        rendered_sources = "No sources found."
+        evidence_tokens_used = 0
+    elif has_upload:
+        # Keep upload text out of BoundedSelectionResult; render_selection_sources
+        # reads upload_texts on demand when building the prompt.
+        evidence_tokens_used = estimate_prompt_tokens(
+            "\n\n".join(_entry_rendered_for_budget(entry) for entry in prompt_entries)
+        )
+        rendered_sources = ""
+    else:
+        rendered_sources = "\n\n".join(entry.rendered_block for entry in prompt_entries)
+        evidence_tokens_used = estimate_prompt_tokens(rendered_sources)
 
     # Strip internal counters before exposing sources to downstream steps.
     clean_eligible = [
