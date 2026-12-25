@@ -888,7 +888,7 @@ async def _generate_report_task(
                 )
                 if projection is None:
                     raise ReportStorageError(f"Project {project_id} is not available")
-            input_data = await generator._extract_input_data(request, projection)
+            run_citations = None
             if request.run_id is not None:
                 metadata_source = await _resolve_citation_metadata_source(
                     session, run_id=request.run_id, organization_id=organization_id
@@ -903,7 +903,10 @@ async def _generate_report_task(
                     raise ReportStorageError(
                         f"Run {request.run_id} has no verifiable final report"
                     )
-                input_data = {**input_data, **run_citation_input(request.run_id, bound)}
+                run_citations = run_citation_input(request.run_id, bound)
+            input_data = await generator._extract_input_data(
+                request, projection, run_citations
+            )
             report = await generator._build_report_structure(
                 input_data,
                 request.configuration,

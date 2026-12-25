@@ -75,7 +75,7 @@ from src.services.report_config import (
     ReportSettings,
     ReportTemplateConfig,
 )
-from src.services.report_generator import ReportGenerator
+from src.services.report_generator import ReportGenerationError, ReportGenerator
 from src.services.report_output_generator import ReportOutputGenerator
 
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
@@ -1579,3 +1579,43 @@ async def test_13_no_run_id_hostile_supplied_citation_never_reaches_output(
     assert "CleanAuthor, C." in md
     assert "1 reference not shown" in html
     assert "1 reference not shown" in md
+
+
+@pytest.mark.asyncio
+async def test_direct_report_generator_refuses_unbound_run_id_with_supplied_citations(
+    tmp_path: Path,
+) -> None:
+    """Direct ReportGenerator.generate_report with run_id must not print unconfirmed references."""
+    gen_settings = ReportSettings(
+        report_storage_path=str(tmp_path / "direct_run_id"),
+        template_path="src/templates/reports",
+    )
+    generator = ReportGenerator(gen_settings)
+    req = ReportGenerationRequest(
+        run_id="nonexistent-run-id",
+        workflow_data={
+            "title": "Direct Run ID Report",
+            "query": "citation safety",
+            "aggregated_results": {
+                "citations": [
+                    {
+                        "title": "Unconfirmed Supplied Book Without DOI",
+                        "authors": ["UnconfirmedAuthor"],
+                        "year": 2021,
+                    }
+                ]
+            },
+        },
+        configuration=ReportConfiguration(),
+        formats=[OutputFormat.HTML, OutputFormat.MARKDOWN],
+        save_to_storage=True,
+    )
+
+    resp = await generator.generate_report(req)
+
+    assert resp.status == "failed"
+    assert resp.formats_generated == []
+    assert any("run" in err.lower() for err in resp.errors)
+    assert not (tmp_path / "direct_run_id" / resp.report_id).exists()
+    with pytest.raises(ReportGenerationError, match="run"):
+        await generator._extract_input_data(req)

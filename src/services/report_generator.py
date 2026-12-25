@@ -158,12 +158,14 @@ class ReportGenerator:
         self,
         request: ReportGenerationRequest,
         projection: ReportSourceProjection | None = None,
+        run_citations: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Normalize the report's source into the shape the builder reads.
 
         A project request is built only from the repository projection loaded
-        under the authenticated owner; caller-supplied workflow_data never
-        stands in for stored results.
+        under the authenticated owner; a run-bound request requires its bound
+        run citations; caller-supplied workflow_data never stands in for stored
+        results or confirmed citations.
         """
         if request.project_id is not None:
             if projection is None:
@@ -179,9 +181,16 @@ class ReportGenerator:
             raise ReportGenerationError(
                 "No report content provided: workflow_data is required"
             )
-        if request.run_id is None:
-            return await self.prepare_citations(input_data)
-        return input_data
+        if request.run_id is not None:
+            if (
+                run_citations is None
+                or run_citations.get("citation_binding") != "run_bound"
+            ):
+                raise ReportGenerationError(
+                    "Run-bound report requires its run citations to be bound"
+                )
+            return {**input_data, **run_citations}
+        return await self.prepare_citations(input_data)
 
     def _validate_workflow_data(self, data: dict[str, Any]) -> dict[str, Any]:
         """Require the identifying fields; leave everything else as supplied."""
