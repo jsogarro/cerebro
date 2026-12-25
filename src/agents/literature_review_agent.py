@@ -8,13 +8,15 @@ searching academic sources, and identifying research gaps.
 import asyncio
 import contextvars
 import hashlib
+import inspect
 from collections import defaultdict
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final
 from urllib.parse import urlsplit
 
 import orjson
+from sqlalchemy.exc import SQLAlchemyError
 from structlog import get_logger
 
 from src.agents.delegation_contract import (
@@ -29,14 +31,28 @@ from src.agents.llm_worker_base import (
 from src.agents.models import AgentResult, AgentTask
 from src.agents.tools.mediation import ToolCallIdentity
 from src.core.acquisition.fetch_tool import is_valid_arxiv_id
+from src.core.acquisition.passages import (
+    DEFAULT_TOP_K_PASSAGES,
+    DEFAULT_WINDOW_CHARS,
+    SelectedPassage,
+    select_passages,
+)
 from src.core.acquisition.search_result import (
     DEFAULT_MAX_PROMPT_SOURCES,
     BoundedSelectionResult,
     PromptSourceEntry,
     RetrievedSource,
     SelectionReason,
+    _escape_single_line,
+    _source_block_header_lines,
+    render_fulltext_source_block,
     select_bounded_sources,
     source_ref,
+)
+from src.core.acquisition.snapshots import (
+    SnapshotIntegrityError,
+    SnapshotNotFoundError,
+    SourcePurgedError,
 )
 from src.core.acquisition.sources import SourceType
 from src.core.budget import (
@@ -67,6 +83,18 @@ DEFAULT_CONTEXT_WINDOW_TOKENS: Final[int] = 100_000
 DEFAULT_OUTPUT_TOKEN_RESERVE: Final[int] = MIN_WORKER_CALL_TOKENS
 _FULL_TEXT_FETCH_TIMEOUT_SECONDS: Final[float] = 30.0
 _FULL_TEXT_FETCH_CLEANUP_TIMEOUT_SECONDS: Final[float] = 2.0
+_MIN_MULTI_PASSAGE_CHARS: Final[int] = 180
+_MIN_SINGLE_PASSAGE_CHARS: Final[int] = 24
+_PASSAGE_READ_ERRORS: Final[tuple[type[BaseException], ...]] = (
+    LookupError,
+    OSError,
+    ValueError,
+    TypeError,
+    SQLAlchemyError,
+    SnapshotNotFoundError,
+    SnapshotIntegrityError,
+    SourcePurgedError,
+)
 _BACKGROUND_FETCH_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
 
 
@@ -149,6 +177,13 @@ def _source_ref(source: dict[str, Any]) -> str | None:
 
 
 @dataclass(frozen=True, slots=True)
+class _FullTextRenderContext:
+    query: str
+    reader: Any
+    call_identity: ToolCallIdentity
+
+
+@dataclass(frozen=True, slots=True)
 class ValidatedFindings:
     """Grounded and ungrounded findings validated against shown prompt entries."""
 
@@ -206,9 +241,10 @@ def _evaluate_finding_refs(
                 accepted_refs.append(canonical_ref)
             cited_norm.add(norm)
             for entry in entries:
-                if entry.evidence_id and entry.evidence_id not in seen_evidence_ids:
-                    seen_evidence_ids.add(entry.evidence_id)
-                    accepted_evidence_ids.append(entry.evidence_id)
+                for ev_id in (entry.evidence_id, entry.fulltext_evidence_id):
+                    if ev_id and ev_id not in seen_evidence_ids:
+                        seen_evidence_ids.add(ev_id)
+                        accepted_evidence_ids.append(ev_id)
         elif norm and norm in eligible_by_ref:
             not_shown += 1
         else:
@@ -407,6 +443,10 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 # Everything below sees only what the analysis was allowed to use.
                 grounded = {**academic_sources, "sources": selected}
                 full_text = await self._fetch_full_text_sources(selection, task)
+                selection = await self._apply_full_text_passages(
+                    selection, full_text, query, task
+                )
+                diagnostics = selection.diagnostics.as_dict()
                 try:
                     (
                         literature_analysis_dict,
@@ -1379,6 +1419,279 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 record["evidence_id"] = evidence_id
             full_text.append(record)
         return full_text
+
+    @staticmethod
+    def _choose_passage_window_chars(
+        body_chars: int, per_line_overhead: int, k: int
+    ) -> int | None:
+        for count in (k, 2):
+            if count > k or count < 2:
+                continue
+            avail = body_chars - count * per_line_overhead
+            if avail // count >= _MIN_MULTI_PASSAGE_CHARS:
+                return min(DEFAULT_WINDOW_CHARS, avail // count)
+        single_avail = body_chars - per_line_overhead
+        if single_avail >= _MIN_SINGLE_PASSAGE_CHARS:
+            return min(DEFAULT_WINDOW_CHARS, single_avail)
+        return None
+
+    @staticmethod
+    def _fit_passages_to_block(
+        *,
+        entry: PromptSourceEntry,
+        source: dict[str, Any],
+        fulltext_evidence_id: str,
+        selected: list[SelectedPassage],
+        max_block_chars: int,
+    ) -> tuple[list[SelectedPassage], str]:
+        chosen = list(selected)
+        rendered = render_fulltext_source_block(
+            index=entry.index,
+            source=source,
+            ref=entry.ref,
+            fulltext_evidence_id=fulltext_evidence_id,
+            passages=chosen,
+        )
+        while chosen and (
+            len(rendered) > max_block_chars
+            or estimate_prompt_tokens(rendered) > entry.tokens_used
+        ):
+            if len(chosen) == 1:
+                return [], rendered
+            drop_idx = min(
+                range(len(chosen)),
+                key=lambda i: (chosen[i].score, -i),
+            )
+            chosen.pop(drop_idx)
+            rendered = render_fulltext_source_block(
+                index=entry.index,
+                source=source,
+                ref=entry.ref,
+                fulltext_evidence_id=fulltext_evidence_id,
+                passages=chosen,
+            )
+        return chosen, rendered
+
+    async def _read_windows_safely(
+        self,
+        *,
+        fulltext_evidence_id: str,
+        max_chars: int,
+        ctx: _FullTextRenderContext,
+    ) -> list[Any]:
+        try:
+            windows: list[Any] = await ctx.reader(
+                fulltext_evidence_id,
+                identity=ctx.call_identity,
+                max_chars=max_chars,
+                overlap_chars=0,
+            )
+        except _PASSAGE_READ_ERRORS as error:
+            self.log_warning(
+                "fulltext_passage_read_failed",
+                evidence_id=fulltext_evidence_id,
+                error=type(error).__name__,
+            )
+            return []
+        return windows
+
+    async def _rerender_fulltext_entry(
+        self,
+        *,
+        entry: PromptSourceEntry,
+        source: dict[str, Any],
+        fulltext_evidence_id: str,
+        ctx: _FullTextRenderContext,
+    ) -> PromptSourceEntry | None:
+        header_lines = _source_block_header_lines(
+            index=entry.index, source=source, ref=entry.ref
+        )
+        skeleton = "\n".join([*header_lines, "</SOURCE>"])
+        max_block_chars = len(entry.rendered_block)
+        body_chars = max_block_chars - len(skeleton)
+        per_line_overhead = len(
+            f"\nEvidence: {_escape_single_line(fulltext_evidence_id)} "
+            f"@ bytes:9999999-9999999 (sha256:{'0' * 64}): "
+        )
+        window_max_chars = self._choose_passage_window_chars(
+            body_chars, per_line_overhead, DEFAULT_TOP_K_PASSAGES
+        )
+        if window_max_chars is None:
+            return None
+
+        windows = await self._read_windows_safely(
+            fulltext_evidence_id=fulltext_evidence_id,
+            max_chars=window_max_chars,
+            ctx=ctx,
+        )
+        body_token_budget = body_chars // 3 + 1
+        overhead_tokens = per_line_overhead // 3
+        selected = select_passages(
+            ctx.query,
+            windows,
+            k=DEFAULT_TOP_K_PASSAGES,
+            token_budget=body_token_budget,
+            per_passage_overhead_tokens=overhead_tokens,
+        )
+        if not selected:
+            return None
+
+        chosen, rendered = self._fit_passages_to_block(
+            entry=entry,
+            source=source,
+            fulltext_evidence_id=fulltext_evidence_id,
+            selected=selected,
+            max_block_chars=max_block_chars,
+        )
+        if not chosen:
+            # Escaping expanded a single passage past max_block_chars; tighten once.
+            overshoot = len(rendered) - max_block_chars
+            tight_chars = max(
+                _MIN_SINGLE_PASSAGE_CHARS, window_max_chars - overshoot - 16
+            )
+            if tight_chars < window_max_chars:
+                tight_windows = await self._read_windows_safely(
+                    fulltext_evidence_id=fulltext_evidence_id,
+                    max_chars=tight_chars,
+                    ctx=ctx,
+                )
+                tight_selected = select_passages(
+                    ctx.query,
+                    tight_windows,
+                    k=1,
+                    token_budget=body_token_budget,
+                    per_passage_overhead_tokens=overhead_tokens,
+                )
+                if tight_selected:
+                    chosen, rendered = self._fit_passages_to_block(
+                        entry=entry,
+                        source=source,
+                        fulltext_evidence_id=fulltext_evidence_id,
+                        selected=tight_selected,
+                        max_block_chars=max_block_chars,
+                    )
+        if not chosen:
+            return None
+
+        return replace(
+            entry,
+            locator=chosen[0].locator,
+            excerpt="\n".join(p.text for p in chosen),
+            excerpt_sha256=chosen[0].passage_sha256,
+            excerpt_bytes=sum(len(p.text.encode("utf-8")) for p in chosen),
+            rendered_block=rendered,
+            tokens_used=estimate_prompt_tokens(rendered),
+            fulltext_evidence_id=fulltext_evidence_id,
+            passages=tuple(chosen),
+        )
+
+    async def _apply_full_text_passages(
+        self,
+        selection: BoundedSelectionResult,
+        full_text: list[dict[str, Any]],
+        query: str,
+        task: AgentTask,
+    ) -> BoundedSelectionResult:
+        """Replace acquired full-text entries with lexically selected passages."""
+        reader = getattr(self.mcp_integration, "read_evidence_passages", None)
+        if not (
+            isinstance(self.mcp_integration, MCPIntegration)
+            or inspect.iscoroutinefunction(reader)
+        ):
+            return selection
+
+        acquired_by_idx = {
+            idx: str(rec["evidence_id"])
+            for idx, rec in enumerate(full_text)
+            if rec.get("status") == "acquired"
+            and isinstance(rec.get("evidence_id"), str)
+            and rec["evidence_id"]
+        }
+        if not acquired_by_idx:
+            return selection
+
+        source_by_ref = {
+            str(src["ref"]): src
+            for src in selection.eligible_sources
+            if isinstance(src.get("ref"), str)
+        }
+        render_ctx = _FullTextRenderContext(
+            query=query,
+            reader=reader,
+            call_identity=self._current_or_task_identity(task),
+        )
+
+        updated_entries: list[PromptSourceEntry] = []
+        replaced_by_rank: dict[int, PromptSourceEntry] = {}
+        fulltext_sources = 0
+        passages_shown = 0
+
+        for idx, entry in enumerate(selection.prompt_entries):
+            ft_evidence_id = acquired_by_idx.get(idx)
+            source = source_by_ref.get(entry.ref)
+            if ft_evidence_id is None or source is None:
+                updated_entries.append(entry)
+                continue
+            rerendered = await self._rerender_fulltext_entry(
+                entry=entry,
+                source=source,
+                fulltext_evidence_id=ft_evidence_id,
+                ctx=render_ctx,
+            )
+            if rerendered is None:
+                updated_entries.append(entry)
+                continue
+            updated_entries.append(rerendered)
+            replaced_by_rank[rerendered.relevance_rank] = rerendered
+            fulltext_sources += 1
+            passages_shown += len(rerendered.passages)
+
+        if fulltext_sources == 0:
+            return selection
+
+        rendered_sources = "\n\n".join(e.rendered_block for e in updated_entries)
+        evidence_tokens_used = estimate_prompt_tokens(rendered_sources)
+
+        updated_source_diags: list[dict[str, Any]] = []
+        for diag_entry in selection.diagnostics.sources:
+            rep = replaced_by_rank.get(int(diag_entry["relevance_rank"]))
+            if rep is None:
+                updated_source_diags.append(dict(diag_entry))
+            else:
+                updated_source_diags.append(
+                    {
+                        **diag_entry,
+                        "fulltext_evidence_id": rep.fulltext_evidence_id,
+                        "locator": rep.locator,
+                        "excerpt_sha256": rep.excerpt_sha256,
+                        "excerpt_bytes": rep.excerpt_bytes,
+                        "passages": [
+                            {
+                                "locator": p.locator,
+                                "passage_sha256": p.passage_sha256,
+                                "page": p.page,
+                            }
+                            for p in rep.passages
+                        ],
+                    }
+                )
+
+        updated_diagnostics = replace(
+            selection.diagnostics,
+            evidence_tokens_used=evidence_tokens_used,
+            prompt_tokens_estimated=(
+                selection.diagnostics.instruction_tokens + evidence_tokens_used
+            ),
+            fulltext_sources=fulltext_sources,
+            passages_shown=passages_shown,
+            sources=tuple(updated_source_diags),
+        )
+        return BoundedSelectionResult(
+            eligible_sources=selection.eligible_sources,
+            prompt_entries=updated_entries,
+            rendered_sources=rendered_sources,
+            diagnostics=updated_diagnostics,
+        )
 
     async def _format_source_citations(
         self,

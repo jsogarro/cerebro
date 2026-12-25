@@ -73,6 +73,7 @@ from src.agents.tools.mediation import (
 )
 from src.core.acquisition.doi import encode_doi_path
 from src.core.acquisition.fetch_tool import SourceFetcher
+from src.core.acquisition.passages import DEFAULT_WINDOW_CHARS, ReadPassage
 from src.core.acquisition.snapshots import SnapshotStore
 from src.core.acquisition.sources import SourceType
 from src.core.budget import BudgetExceededError, BudgetLedger
@@ -593,6 +594,27 @@ class MCPIntegration:
             fallback=dict,
             empty={},
         )
+
+    async def read_evidence_passages(
+        self,
+        evidence_id: str,
+        *,
+        identity: ToolCallIdentity | None = None,
+        max_chars: int = DEFAULT_WINDOW_CHARS,
+        overlap_chars: int = 0,
+    ) -> list[ReadPassage]:
+        """Read verified, redacted passage windows for a recorded evidence id."""
+        reader = getattr(self._source_recorder, "read_evidence_passages", None)
+        if not callable(reader):
+            return []
+        call_identity = self._resolve_identity(identity, tool_name=TOOL_SOURCE_FETCH)
+        result: list[ReadPassage] = await reader(
+            evidence_id,
+            call_identity.organization_id,
+            max_chars=max_chars,
+            overlap_chars=overlap_chars,
+        )
+        return result
 
     async def get_datetime_info(
         self,
