@@ -730,8 +730,35 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _validate_json_out(path: Path) -> Path:
+    resolved = path.resolve()
+    if resolved.is_relative_to(PROJECT_ROOT.resolve()):
+        raise ValueError("--json-out path must be outside the repository")
+    if resolved.exists():
+        raise FileExistsError(f"--json-out destination already exists: {resolved}")
+    return resolved
+
+
+def _write_output_safely(path: Path, payload: dict[str, Any]) -> None:
+    resolved = _validate_json_out(path)
+    resolved.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(
+        str(resolved),
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        0o600,
+    )
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, indent=2, default=str))
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    if args.json_out is not None:
+        try:
+            _validate_json_out(args.json_out)
+        except (ValueError, FileExistsError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 2
     if args.live:
         if not args.database_url:
             sys.stderr.write(
@@ -764,10 +791,11 @@ def main(argv: list[str] | None = None) -> int:
 
     _print_report(payload)
     if args.json_out is not None:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(
-            json.dumps(payload, indent=2, default=str), encoding="utf-8"
-        )
+        try:
+            _write_output_safely(args.json_out, payload)
+        except (ValueError, FileExistsError) as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 2
     return 0
 
 

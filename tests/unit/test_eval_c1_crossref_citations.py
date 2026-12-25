@@ -179,3 +179,25 @@ async def test_live_owner_check_scopes_session_for_rls(
     assert observed_after_begin_counts == [1]
     assert len(payload["no_run_projects"]) == 1
     assert payload["no_run_projects"][0]["project_id"] == str(project_id)
+
+
+def test_json_out_refuses_path_inside_repo() -> None:
+    rel_name = "c1-check-should-not-be-written.json"
+    in_repo_path = REPO_ROOT / rel_name
+    assert not in_repo_path.exists()
+    try:
+        proc = _run_script("--json-out", rel_name)
+        assert proc.returncode == 2
+        assert not in_repo_path.exists()
+        assert "repository" in proc.stderr.lower()
+    finally:
+        in_repo_path.unlink(missing_ok=True)
+
+
+def test_json_out_refuses_existing_destination(tmp_path: Path) -> None:
+    existing = tmp_path / "existing.json"
+    existing.write_text("SENTINEL-DO-NOT-OVERWRITE", encoding="utf-8")
+    proc = _run_script("--json-out", str(existing))
+    assert proc.returncode == 2
+    assert existing.read_text(encoding="utf-8") == "SENTINEL-DO-NOT-OVERWRITE"
+    assert "exist" in proc.stderr.lower()
