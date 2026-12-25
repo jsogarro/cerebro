@@ -223,6 +223,7 @@ class AnalyticsSupervisor(BaseSupervisor):
             )
             if response:
                 state.worker_results["data_analysis"] = response.talkhier_content
+                state.current_pass_worker_completions += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state
@@ -255,6 +256,7 @@ class AnalyticsSupervisor(BaseSupervisor):
             )
             if response:
                 state.worker_results["statistical_modeling"] = response.talkhier_content
+                state.current_pass_worker_completions += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state
@@ -282,6 +284,7 @@ class AnalyticsSupervisor(BaseSupervisor):
             )
             if response:
                 state.worker_results["insight_synthesis"] = response.talkhier_content
+                state.current_pass_worker_completions += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state
@@ -318,6 +321,9 @@ class AnalyticsSupervisor(BaseSupervisor):
             state.quality_score = base_score
 
         state.consensus_score = state.quality_score
+        if state.current_pass_worker_completions > 0:
+            state.completed_passes += 1
+        state.current_pass_worker_completions = 0
 
         langgraph_state["supervision_state"] = state
         return langgraph_state

@@ -471,7 +471,9 @@ class AnalyticsResponse(BaseModel):
     average_consensus: float = Field(..., description="Average consensus achievement")
 
     success_rate: float = Field(..., ge=0.0, le=1.0, description="Session success rate")
-    timeout_rate: float = Field(..., ge=0.0, le=1.0, description="Session timeout rate")
+    timeout_rate: float | None = Field(
+        default=None, ge=0.0, le=1.0, description="Session timeout rate"
+    )
 
     protocol_usage: dict[str, int] = Field(
         default_factory=dict, description="Usage count by protocol type"

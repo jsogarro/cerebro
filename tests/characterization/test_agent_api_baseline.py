@@ -315,7 +315,7 @@ async def test_agent_validation_is_local_heuristic_not_agent_execution():
     )
 
     assert response.valid is False
-    assert response.estimated_cost == 0.01
+    assert response.estimated_cost is None
     assert response.parameter_validation == {"max_sources": True, "unsupported": False}
     assert response.validation_issues == ["Query or parameters need improvement"]
 

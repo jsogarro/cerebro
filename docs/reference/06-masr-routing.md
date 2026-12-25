@@ -156,7 +156,7 @@ The models are in `src/models/masr_api_models.py`. The handlers are in `src/api/
 
 - `routing_id` is a new UUID, stored with the decision in an in-memory dictionary used by `/feedback`. It is not the router's internal `query_id`.
 - `domain` is the first detected domain, or `general`.
-- `supervisor_allocations` is always an empty list: the code reads a `supervisors` attribute that `AgentAllocation` does not have.
+- `supervisor_allocations` is `null`: routing decisions do not populate per-supervisor allocations.
 - `selected_models` is the entries of the router's active `RouterCatalogSnapshot` (falling back to a three-model table when the router exposes no snapshot) whose tier matches the chosen primary model's tier.
 - `alternatives` lists up to three other strategies with the current decision's cost and latency multiplied by 0.9 and a rejection reason; they are not separate routing runs.
 
@@ -170,7 +170,7 @@ The models are in `src/models/masr_api_models.py`. The handlers are in `src/api/
 
 ### `POST /analyze-complexity`
 
-`ComplexityAnalysisRequest` fields: `query`, `include_features` and `include_recommendations` (both default `true`). The service runs a full `route` call and reads its analysis. `ComplexityAnalysisResponse` fields: `complexity`, `complexity_score`, `features`, `recommended_approach` and `routing_recommendations`. `features` (`ComplexityFeatures`) has `query_length` (word count), `domain_count`, `reasoning_depth` (1, 2 or 3 from the level), `data_requirements`, `coordination_needs` and `uncertainty_level`; `uncertainty_level` is always 0.5 because the service reads an attribute the analysis does not have.
+`ComplexityAnalysisRequest` fields: `query`, `include_features` and `include_recommendations` (both default `true`). The service runs a full `route` call and reads its analysis. `ComplexityAnalysisResponse` fields: `complexity`, `complexity_score`, `features`, `recommended_approach` and `routing_recommendations`. `features` (`ComplexityFeatures`) has `query_length` (word count), `domain_count`, `reasoning_depth` (1, 2 or 3 from the level), `data_requirements`, `coordination_needs` and `uncertainty_level` (the analyzer's computed `uncertainty`).
 
 ### `GET /strategies` and `GET /models`
 
@@ -192,7 +192,7 @@ The models are in `src/models/masr_api_models.py`. The handlers are in `src/api/
 - `model_availability` comes from `_check_model_availability`, which maps `deepseek`, `gemini`, `llama` and `openrouter` to `false` when the provider is disabled or lacks a key, and to `null` (unknown) when it is configured: nothing probes providers, so a configured provider is never reported available.
 - `learning_metrics` is `MASRouter.get_adaptive_status()` (see [Adaptive routing](#adaptive-routing)).
 - `performance_metrics` has one entry per strategy with `requests`, `success_rate`, `avg_cost`, `avg_latency_ms` and `avg_quality`. Only `POST /route` updates `requests` and `success_rate` (a moving average with weight 0.1); the other three keep their initial values.
-- `active_supervisors` is always 0 because the bridge has no `active_supervisor_count` attribute.
+- `active_supervisors` is `null`: the router does not track active supervisor counts.
 
 ### Errors
 
