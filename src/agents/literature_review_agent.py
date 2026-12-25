@@ -1568,7 +1568,8 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         # Render with a sentinel space so the <RETRIEVED_SOURCES> wrapper is counted too.
         wrapper_prompt = self._with_brief(
             render_agent_prompt(
-                self.get_agent_type(), {**input_data, "found_sources": " "}
+                self.get_agent_type(),
+                {**input_data, "found_sources": " ", "has_upload_passages": False},
             ),
             task,
         )
@@ -1672,8 +1673,9 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         enhanced_input["found_sources"] = render_selection_sources(
             selection, upload_texts=upload_texts
         )
-        if any(entry.is_upload for entry in selection.prompt_entries):
-            enhanced_input["has_upload_passages"] = True
+        enhanced_input["has_upload_passages"] = any(
+            entry.is_upload for entry in selection.prompt_entries
+        )
 
         (
             content,
