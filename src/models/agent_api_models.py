@@ -190,8 +190,8 @@ class AgentInfo(BaseModel):
 
     # Performance characteristics
     average_execution_time_ms: int
-    reliability_score: float = Field(ge=0.0, le=1.0)
-    quality_score: float = Field(ge=0.0, le=1.0)
+    reliability_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    quality_score: float | None = Field(default=None, ge=0.0, le=1.0)
 
     # Resource requirements
     complexity_handling: list[str]  # simple, moderate, complex
@@ -220,7 +220,7 @@ class AgentExecutionResponse(BaseModel):
     cost_estimate: float | None = None
 
     # Refinement information (if enabled)
-    refinement_rounds: int = 0
+    refinement_rounds: int | None = None
     consensus_achieved: bool = False
 
     # Timestamps
@@ -327,14 +327,14 @@ class AgentMetricsResponse(BaseModel):
     average_quality_score: float = Field(ge=0.0, le=1.0)
 
     # Cost metrics
-    average_cost_per_execution: float
-    total_cost_last_30_days: float
-    cost_efficiency_score: float = Field(ge=0.0, le=1.0)
+    average_cost_per_execution: float | None = None
+    total_cost_last_30_days: float | None = None
+    cost_efficiency_score: float | None = Field(default=None, ge=0.0, le=1.0)
 
     # Usage patterns
-    peak_usage_hour: int = Field(ge=0, le=23)
-    most_common_domains: list[str]
-    complexity_distribution: dict[str, int]  # simple, moderate, complex
+    peak_usage_hour: int | None = Field(default=None, ge=0, le=23)
+    most_common_domains: list[str] | None = None
+    complexity_distribution: dict[str, int] | None = None  # simple, moderate, complex
 
     # Quality trends
     quality_trend_7_days: float  # Positive = improving, negative = declining
@@ -342,8 +342,8 @@ class AgentMetricsResponse(BaseModel):
 
     # Recent performance (last 24 hours)
     recent_executions: int
-    recent_success_rate: float = Field(ge=0.0, le=1.0)
-    recent_average_quality: float = Field(ge=0.0, le=1.0)
+    recent_success_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    recent_average_quality: float | None = Field(default=None, ge=0.0, le=1.0)
 
     # Metadata
     last_updated: datetime
@@ -367,7 +367,7 @@ class AgentListResponse(BaseModel):
     # System metrics
     system_health: str  # healthy, degraded, unhealthy
     total_system_executions: int
-    system_uptime_seconds: float
+    system_uptime_seconds: float | None = None
 
 
 # Validation and utility models
@@ -478,7 +478,7 @@ class AgentHealthStatus(BaseModel):
     status: str  # healthy, degraded, unhealthy, unavailable
 
     # Health metrics
-    success_rate_24h: float = Field(ge=0.0, le=1.0)
+    success_rate_24h: float | None = Field(default=None, ge=0.0, le=1.0)
     average_response_time_ms: float
     error_rate: float = Field(ge=0.0, le=1.0)
 

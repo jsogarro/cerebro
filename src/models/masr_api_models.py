@@ -147,8 +147,8 @@ class RoutingDecisionResponse(BaseModel):
     strategy: RoutingStrategy = Field(description="Selected routing strategy")
     collaboration_mode: CollaborationMode = Field(description="Collaboration mode")
 
-    supervisor_allocations: list[SupervisorAllocation] = Field(
-        description="Allocated supervisors and workers"
+    supervisor_allocations: list[SupervisorAllocation] | None = Field(
+        default=None, description="Allocated supervisors and workers"
     )
     selected_models: list[ModelInfo] = Field(
         description="Selected models for execution"
@@ -294,7 +294,9 @@ class RouterStatus(BaseModel):
     total_routes: int = Field(description="Total routing decisions made")
     average_latency_ms: float = Field(description="Average routing latency")
     success_rate: float = Field(ge=0, le=1, description="Routing success rate (0-1)")
-    active_supervisors: int = Field(description="Currently active supervisors")
+    active_supervisors: int | None = Field(
+        default=None, description="Currently active supervisors"
+    )
 
     performance_metrics: dict[str, dict[str, float]] = Field(
         description="Performance metrics by strategy"

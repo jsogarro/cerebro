@@ -124,7 +124,7 @@ Every worker call in a supervisor phase goes through `_send_worker_verified`, wh
 
 `src/qa/mast.py` (`MASTLabeler`) labels each verification result with failure modes and returns them in `AgentResult.metadata` (`mast_failures`, `mast_confidence`, `verification_rounds`, `revision_history`). The labels are `FM-1.1` (disobey task specification), `FM-1.3` (step repetition), `FM-1.5` (unaware of termination conditions), `FM-2.6` (reasoning-action mismatch) and `FM-3.2` (no or incomplete verification).
 
-Concrete supervisor graph phases call workers one at a time through `_send_worker_verified`. Content, analytics and finance graphs run one pass; the research graph runs its own bounded refinement loop via the `continue` edge after `evaluate_consensus`. On the supervisor API, `coordination_mode` shapes worker assignment on `/execute` and the coordination plan on `/coordinate`, while `supervision_strategy` sets response metadata and the estimated `refinement_rounds`; neither changes execution inside the supervisor graphs.
+Concrete supervisor graph phases call workers one at a time through `_send_worker_verified`. Content, analytics and finance graphs run one pass; the research graph runs its own bounded refinement loop via the `continue` edge after `evaluate_consensus`. On the supervisor API, `coordination_mode` shapes worker assignment on `/execute` and the coordination plan on `/coordinate`, while `supervision_strategy` sets response metadata; neither changes execution inside the supervisor graphs.
 
 ### Where supervisors run
 
@@ -165,9 +165,9 @@ Nothing else from `parameters` is lifted, and the six standard keys (`query`, `c
 
 **Convenience routes.** `/literature-review/search` passes `max_sources` and `domains` in `parameters`. `/citation/format` accepts `sources` as a list of source objects (`list[dict]`) and sends `style` in `parameters`. `/synthesis/combine` passes `findings` in `parameters` (delivered via the upstream adapter). `/workflows/literature-analysis` passes `domains` and `max_sources` in `parameters` for the chain `literature-review -> citation -> synthesis`. `/workflows/comprehensive-research` passes `domains` in `parameters` for the mixture.
 
-**Validation.** `POST /{agent_type}/validate` is a length-and-type heuristic: it returns `valid` when a score from the query length and parameter types reaches 0.7, with a constant `estimated_cost` of 0.01. It does not call the worker.
+**Validation.** `POST /{agent_type}/validate` is a length-and-type heuristic: it returns `valid` when a score from the query length and parameter types reaches 0.7, with `estimated_cost` set to `null`. It does not call the worker.
 
-**Monitoring.** Counters live in `AgentExecutionService` process memory and reset on restart. `GET /`, `GET /{agent_type}/metrics`, `GET /system/stats`, `GET /executions/active` and `GET /performance/comparison`, `GET /{agent_type}/health` and `GET /health/summary` read per-organization counters through `get_tenant_identity`, so a caller sees only its organization's executions. Several `AgentMetricsResponse` fields are constants (`average_cost_per_execution` 0.01, `cost_efficiency_score` 0.85, `peak_usage_hour` 14). The catalogue entries from `GET /` carry fixed reliability and quality scores.
+**Monitoring.** Counters live in `AgentExecutionService` process memory and reset on restart. `GET /`, `GET /{agent_type}/metrics`, `GET /system/stats`, `GET /executions/active` and `GET /performance/comparison`, `GET /{agent_type}/health` and `GET /health/summary` read per-organization counters through `get_tenant_identity`, so a caller sees only its organization's executions. Unmeasured `AgentMetricsResponse` fields (`average_cost_per_execution`, `total_cost_last_30_days`, `cost_efficiency_score`, `peak_usage_hour`, `most_common_domains`, `complexity_distribution`, `recent_success_rate` and `recent_average_quality`), `AgentInfo` catalogue scores (`reliability_score` and `quality_score`), `AgentListResponse.system_uptime_seconds`, `AgentExecutionResponse.refinement_rounds` and `AgentHealthStatus.success_rate_24h` return `null`. Agent health status and `error_rate` are derived from the measured lifetime `success_rate`, and `GET /performance/comparison` ranks measured lifetime metrics (`average_quality_score`, `success_rate`, `average_execution_time_ms`) while returning empty `rankings` and `best_performing: null` for `cost_efficiency`.
 
 ## Supervisor API
 
@@ -175,12 +175,12 @@ The router in `src/api/routes/supervisor_api.py` is mounted at `/api/v1/supervis
 
 | Route | Behaviour |
 |---|---|
-| `POST /{supervisor_type}/execute` | `SupervisorCoordinationService.execute_supervisor_task` assigns workers from a static catalogue, runs the supervisor through `RealSupervisorExecutor` and the MASR bridge and returns `SupervisorExecuteResponse`. `service` and `general` fall back to the `research` supervisor class. Sends a `task_completed` event to the caller's organization's WebSocket clients. In `SupervisorExecuteResponse`, `refinement_rounds` is an estimate derived from the quality score (`1` unless `supervision_strategy` is `iterative`), not a count of rounds run |
+| `POST /{supervisor_type}/execute` | `SupervisorCoordinationService.execute_supervisor_task` assigns workers from a static catalogue, runs the supervisor through `RealSupervisorExecutor` and the MASR bridge and returns `SupervisorExecuteResponse`. `service` and `general` fall back to the `research` supervisor class. Sends a `task_completed` event to the caller's organization's WebSocket clients. In `SupervisorExecuteResponse`, `refinement_rounds` is the number of completed worker passes, or `null` when the execution failed or reported no count |
 | `GET /`, `GET /{supervisor_type}`, `GET /{supervisor_type}/workers` | Static catalogue entries from `SupervisorRegistry` |
 | `POST /{supervisor_type}/coordinate` | Builds a coordination plan and executes it |
 | `POST /multi/orchestrate` | Runs each listed supervisor in sequence and synthesizes the results when `synthesis_required` is set |
-| `GET /{supervisor_type}/stats`, `GET /{supervisor_type}/health` | In-memory counters |
-| `POST /optimize-allocation` | Heuristic allocation by goal (`quality`, `speed`, `cost` or balanced) |
+| `GET /{supervisor_type}/stats`, `GET /{supervisor_type}/health` | In-memory counters; `cost_metrics` is `{}` |
+| `POST /optimize-allocation` | Heuristic allocation by goal (`quality`, `speed`, `cost` or balanced); `expected_performance` and `optimization_score` return `null` |
 | `POST /resolve-conflicts` | `majority_vote`, `quality_based` and `supervisor_override` with guidance are computed directly; other strategies ask a Gemini service and fall back to a concatenated consensus |
 | `GET /performance/compare` | Ranks supervisors by the in-memory counters |
 | `POST /experiment` | Returns 501 |
@@ -202,7 +202,7 @@ The router in `src/api/routes/talkhier_api.py` is mounted at `/api/v1/talkhier` 
 | `POST /sessions/{session_id}/close` | Closes the session |
 | `GET /protocols` | Five protocol types: `standard` (3 rounds), `fast_track` (2), `deep_analysis` (5), `collaborative` (3), `supervised` (3) |
 | `POST /validate` | Checks a message sequence against the protocol |
-| `GET /analytics` | Protocol analytics |
+| `GET /analytics` | Protocol analytics (`timeout_rate` and `consensus_patterns.average_rounds_to_consensus` return `null`; `strategy_performance` returns `{}`) |
 | `POST /coordinate` | Coordinates two or more sessions (`sequential`, `parallel` or `hierarchical`) |
 | `GET /health` | Active-session count for the caller |
 | `WS /sessions/{session_id}/live`, `WS /interactive`, `WS /coordination` | Live updates |
