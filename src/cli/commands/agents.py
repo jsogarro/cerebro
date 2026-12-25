@@ -163,11 +163,11 @@ def estimate_command(ctx: Context, query_text: str, domains: tuple[str, ...]) ->
 
                 breakdown = result.get("breakdown") or {}
                 table.add_row(
-                    "Model Inference", _format_cost(breakdown.get("model_costs", 0))
+                    "Model Inference", _format_cost(breakdown.get("model_costs"))
                 )
                 table.add_row(
                     "Agent Coordination",
-                    _format_cost(breakdown.get("coordination_overhead", 0)),
+                    _format_cost(breakdown.get("coordination_overhead")),
                 )
                 table.add_row(
                     "[bold]Total Estimate[/bold]",
