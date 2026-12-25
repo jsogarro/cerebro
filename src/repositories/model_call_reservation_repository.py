@@ -14,7 +14,7 @@ what proves the owner belongs to that organization.
 """
 
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -385,6 +385,40 @@ async def list_org_run_spend_breakdown(
     return results
 
 
+async def reconcile_locked_owners(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID | str | None,
+    owner_kind: str,
+    owner_ids: Sequence[str],
+) -> Reconciliation:
+    """Close open reservations for owners already locked ``FOR UPDATE`` in ``session``."""
+    if owner_kind not in OWNER_KINDS:
+        raise ValueError(f"unsupported journal owner {owner_kind!r}")
+    unique_ids = [oid for oid in dict.fromkeys(owner_ids) if oid]
+    if not unique_ids:
+        return Reconciliation(released_unsent=0, settled_unknown=0)
+    org = normalize_organization_id(organization_id)
+    counts: list[int] = []
+    for dispatch, state in (
+        (_RESERVED, "released_unsent"),
+        (_MAY_HAVE_SENT, "settled_unknown"),
+    ):
+        result = await session.execute(
+            update(ModelCallReservation)
+            .where(
+                ModelCallReservation.organization_id == org,
+                ModelCallReservation.owner_kind == owner_kind,
+                ModelCallReservation.owner_id.in_(unique_ids),
+                ModelCallReservation.settlement_state == _OPEN,
+                ModelCallReservation.dispatch_state == dispatch,
+            )
+            .values(settlement_state=state, settled_at=func.now())
+        )
+        counts.append(_rowcount(result))
+    return Reconciliation(released_unsent=counts[0], settled_unknown=counts[1])
+
+
 class ModelCallReservationRepository:
     def __init__(
         self,
@@ -659,22 +693,12 @@ class ModelCallReservationRepository:
         """
         async with self._tx(session) as tx:
             await self._owner.lock(tx, self._org)
-            counts: list[int] = []
-            for dispatch, state in (
-                (_RESERVED, "released_unsent"),
-                (_MAY_HAVE_SENT, "settled_unknown"),
-            ):
-                result = await tx.execute(
-                    update(ModelCallReservation)
-                    .where(
-                        *self._scope(),
-                        ModelCallReservation.settlement_state == _OPEN,
-                        ModelCallReservation.dispatch_state == dispatch,
-                    )
-                    .values(settlement_state=state, settled_at=func.now())
-                )
-                counts.append(_rowcount(result))
-            return Reconciliation(released_unsent=counts[0], settled_unknown=counts[1])
+            return await reconcile_locked_owners(
+                tx,
+                organization_id=self._org,
+                owner_kind=self._owner.kind,
+                owner_ids=(self._owner.owner_id,),
+            )
 
     async def entry(self, call_id: str) -> JournalEntry | None:
         async with self._tx(None) as tx:

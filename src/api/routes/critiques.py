@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.agents.critique.model import ReviewModel
+from src.agents.critique.model import GeminiReviewModel, ReviewModel
 from src.core.config import settings
 from src.core.memory_encryption import (
     DocumentEncryptionUnavailable,
@@ -41,6 +41,9 @@ from src.repositories.critique_repository import (
     FindingView,
     active_model_jobs,
 )
+from src.repositories.model_call_reservation_repository import (
+    ModelCallReservationRepository,
+)
 from src.repositories.similarity_repository import CheckView, SimilarityRepository
 from src.repositories.uploaded_document_repository import (
     DocumentMeta,
@@ -48,6 +51,7 @@ from src.repositories.uploaded_document_repository import (
 )
 from src.services import critique_service as service
 from src.services import revision_service
+from src.services.document_fence import is_fence_intact
 from src.services.document_jobs import (
     MODEL_ADMIT_LOCK,
     MODEL_JOB_KINDS,
@@ -335,6 +339,35 @@ async def start_critique(
             # rolls back with this request, so nothing is reserved.
             raise _missing() from None
         critique_id, created_at = row.id, row.created_at
+        journal = ModelCallReservationRepository(
+            session_factory,
+            organization_id=ids.organization_id,
+            owner=service.make_document_job_owner(
+                "critique",
+                critique_id,
+                reserved_units=row.reserved_units,
+                model_id=(
+                    model.model_id
+                    if isinstance(model, GeminiReviewModel)
+                    else row.model_id
+                ),
+            ),
+        )
+        if isinstance(model, GeminiReviewModel):
+            model = model.governed(
+                service.make_document_job_governor(
+                    journal=journal,
+                    model_id=model.model_id,
+                    fence_check=lambda: is_fence_intact(
+                        session_factory,
+                        document_id=document_id,
+                        organization_id=ids.organization_id,
+                        user_id=ids.user_id,
+                        table=DOCUMENT_CRITIQUES,
+                        job_id=critique_id,
+                    ),
+                )
+            )
 
         def schedule() -> None:
             task = asyncio.create_task(
@@ -348,6 +381,7 @@ async def start_critique(
                     deadline_s=CRITIQUE_DEADLINE_S,
                     session_factory=session_factory,
                     semaphore=state.critique_semaphore,
+                    journal=journal,
                     work=service.make_work(
                         session_factory=session_factory,
                         document_id=document_id,

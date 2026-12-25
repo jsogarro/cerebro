@@ -44,7 +44,13 @@ from src.services.critique_service import (
     build_review_model,
 )
 from src.services.document_fence import AsyncHook, FencedReviewModel
-from src.services.document_jobs import JobLimits, Outcome, SessionFactory, run_job
+from src.services.document_jobs import (
+    JobLimits,
+    Outcome,
+    ReconcilableJournal,
+    SessionFactory,
+    run_job,
+)
 from src.services.revision.core import (
     REVISION_CALL_CHARS,
     REVISION_MAX_FINDINGS,
@@ -357,6 +363,7 @@ async def run_revision(
     similarity_check_id: uuid.UUID | None = None,
     clock: Callable[[], float] = time.monotonic,
     on_parent_locked: AsyncHook | None = None,
+    journal: ReconcilableJournal | None = None,
 ) -> None:
     await run_job(
         table=DOCUMENT_REVISIONS,
@@ -370,6 +377,7 @@ async def run_revision(
         semaphore=semaphore,
         on_parent_locked=on_parent_locked,
         missing_parent_reason="critique_gone",
+        journal=journal,
         work=make_work(
             session_factory=session_factory,
             critique_id=critique_id,

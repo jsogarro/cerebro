@@ -685,6 +685,10 @@ class _Limiter:
 
 
 class TestGeminiReviewModel:
+    @staticmethod
+    async def _passthrough(prompt: str, send: Any) -> ModelReply:
+        return await send(prompt)
+
     def chat(self, retries: int) -> ChatGoogleGenerativeAI:
         return ChatGoogleGenerativeAI(
             model="m", google_api_key="x", max_retries=retries, temperature=0.2
@@ -719,8 +723,12 @@ class TestGeminiReviewModel:
 
         monkeypatch.setattr(ChatGoogleGenerativeAI, "ainvoke", fake)
         limiter = _Limiter()
-        got = asyncio.run(GeminiReviewModel(self.chat(1), limiter).complete("p"))
-        assert got == ModelReply("hello", "MAX_TOKENS", 4, 2)
+        got = asyncio.run(
+            GeminiReviewModel(self.chat(1), limiter)
+            .governed(self._passthrough)
+            .complete("p")
+        )
+        assert got == ModelReply("hello", "MAX_TOKENS", 4, 2, 6)
         assert calls == ["p"] and limiter.entered == 1
 
     def test_missing_finish_reason_is_empty(
@@ -732,7 +740,11 @@ class TestGeminiReviewModel:
             return AIMessage(content="x")
 
         monkeypatch.setattr(ChatGoogleGenerativeAI, "ainvoke", fake)
-        got = asyncio.run(GeminiReviewModel(self.chat(1), _Limiter()).complete("p"))
+        got = asyncio.run(
+            GeminiReviewModel(self.chat(1), _Limiter())
+            .governed(self._passthrough)
+            .complete("p")
+        )
         assert got.finish_reason == "" and got.input_tokens is None
 
     def test_missing_metadata_is_a_provider_error_not_an_attribute_error(
@@ -746,7 +758,11 @@ class TestGeminiReviewModel:
             )
 
         monkeypatch.setattr(ChatGoogleGenerativeAI, "ainvoke", fake)
-        got = asyncio.run(GeminiReviewModel(self.chat(1), _Limiter()).complete("p"))
+        got = asyncio.run(
+            GeminiReviewModel(self.chat(1), _Limiter())
+            .governed(self._passthrough)
+            .complete("p")
+        )
         assert got == ModelReply("x", "", None, None)
 
     def test_provider_exception_message_is_dropped(
@@ -757,7 +773,11 @@ class TestGeminiReviewModel:
 
         monkeypatch.setattr(ChatGoogleGenerativeAI, "ainvoke", fake)
         with pytest.raises(ProviderCallError) as info:
-            asyncio.run(GeminiReviewModel(self.chat(1), _Limiter()).complete("p"))
+            asyncio.run(
+                GeminiReviewModel(self.chat(1), _Limiter())
+                .governed(self._passthrough)
+                .complete("p")
+            )
         assert "SENTINEL" not in str(info.value) and info.value.__cause__ is None
         assert info.value.__suppress_context__
         assert str(info.value) == "RuntimeError"

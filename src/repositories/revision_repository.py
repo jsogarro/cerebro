@@ -31,6 +31,7 @@ from src.models.db.document_revision import (
 from src.models.db.job_constants import ACTIVE_STATUSES
 from src.models.db.similarity_check import SimilarityMatch
 from src.repositories.critique_repository import REVISION_DEADLINE_S
+from src.repositories.model_call_reservation_repository import reconcile_locked_owners
 from src.repositories.tenant_scope import normalize_organization_id, scope_to_owner
 from src.repositories.uploaded_document_repository import UndecryptableDocumentError
 from src.services.document_fence import lock_documents
@@ -464,6 +465,12 @@ class RevisionRepository:
         ).scalar_one_or_none()
         if row is None:
             return False
+        await reconcile_locked_owners(
+            self._session,
+            organization_id=organization_id,
+            owner_kind="document_job",
+            owner_ids=(f"revision:{revision_id}",),
+        )
         await self._session.delete(row)
         await self._session.flush()
         return True
