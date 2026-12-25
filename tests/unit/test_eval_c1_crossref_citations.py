@@ -493,3 +493,103 @@ async def test_coverage_minted_counts_total_not_truncated_sample(
     offline_payload = await mod._run_offline_dry_check(max_citations=0)
     assert offline_payload["minted_citations"] == []
     assert offline_payload["coverage"]["minted"] == 1
+
+
+@pytest.mark.asyncio
+async def test_live_owner_check_excludes_separate_budget_classes_from_agent_tool_count(
+    tmp_path: Path,
+) -> None:
+    """source.fetch and citation.resolve_doi have separate budgets and do not count as agent calls."""
+    mod = _load_script_module()
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    db_file = tmp_path / "live_tools.db"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+    org_id = uuid4()
+    run_id = "run-tool-counts"
+
+    engine = create_async_engine(db_url)
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(
+            Base.metadata.create_all,
+            tables=[
+                AgentRun.__table__,
+                AgentArtifact.__table__,
+                AgentToolInvocation.__table__,
+                AgentEvidence.__table__,
+                AgentClaimSupport.__table__,
+                ResearchProject.__table__,
+                ResearchResult.__table__,
+                WorkflowCheckpoint.__table__,
+            ],
+        )
+    async with factory() as session:
+        session.add(
+            AgentRun(
+                run_id=run_id,
+                tenant_id=str(org_id),
+                organization_id=org_id,
+                workflow_definition_id="research.single-worker",
+                workflow_definition_version="1.0.0",
+                routing_policy_id="default",
+                routing_policy_version="1.0.0",
+                idempotency_key="idem-tool-counts",
+                requested_by="eval-c1-test",
+                status="succeeded",
+            )
+        )
+        await session.flush()
+        repo = ToolInvocationRepository(session)
+        for idx, tool_name in enumerate(
+            ("academic_search.search", "source.fetch", TOOL_RESOLVE_DOI), 1
+        ):
+            inv_id = f"inv-tool-{idx}"
+            await repo.create_tool_invocation(
+                ToolInvocation(
+                    tool_invocation_id=inv_id,
+                    run_id=run_id,
+                    task_id="task-1",
+                    attempt_id="attempt-1",
+                    tool_name=tool_name,
+                    tool_version="1.0.0",
+                    status=ToolInvocationStatus.SUCCEEDED,
+                    capability_scope=tool_name,
+                    idempotency_key=f"idem-{inv_id}",
+                    input={},
+                    input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    output={},
+                    output_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    producer_kind=ProducerKind.SYSTEM,
+                    requested_at=now,
+                    completed_at=now,
+                ),
+                organization_id=org_id,
+                capability_decision=CapabilityDecision(
+                    effect=CapabilityDecisionEffect.ALLOW,
+                    grant_id=f"grant-{inv_id}",
+                    request_fingerprint=hashlib.sha256(inv_id.encode()).hexdigest(),
+                    decided_at=now,
+                ),
+            )
+        await session.commit()
+    await engine.dispose()
+
+    cfg = mod._LiveCheckConfig(
+        database_url=db_url,
+        snapshot_dir=tmp_path / "snapshots",
+        organization_id=org_id,
+        max_citations=30,
+        max_runs=10,
+        max_projects=20,
+    )
+    payload = await mod._run_live_owner_check(cfg)
+
+    assert payload["coverage"]["doi_lookups_total"] == 1
+    assert payload["coverage"]["agent_tool_invocations_total"] == 1
+    assert payload["coverage"]["per_run"] == [
+        {
+            "run_id": run_id,
+            "doi_lookups": 1,
+            "agent_tool_invocations": 1,
+        }
+    ]

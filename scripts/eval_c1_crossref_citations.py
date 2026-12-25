@@ -71,6 +71,7 @@ from src.agents.integrations.mcp_tool_specs import (  # noqa: E402
 )
 from src.core.acquisition.snapshots import FilesystemSnapshotStore  # noqa: E402
 from src.core.acquisition.sources import SourceType  # noqa: E402
+from src.core.budget import TOOL_BUDGET_CLASSES  # noqa: E402
 from src.core.claims.crossref_metadata import (  # noqa: E402
     confirm_unbound_citations,
     preload_run_crossref_metadata,
@@ -561,11 +562,14 @@ async def _screen_live_runs(
             .all()
         )
         doi_lookups = sum(1 for i in inv_rows if i.tool_name == TOOL_RESOLVE_DOI)
+        agent_tool_invocations = sum(
+            1 for i in inv_rows if i.tool_name not in TOOL_BUDGET_CLASSES
+        )
         run_stats.append(
             {
                 "run_id": run.run_id,
                 "doi_lookups": doi_lookups,
-                "agent_tool_invocations": len(inv_rows) - doi_lookups,
+                "agent_tool_invocations": agent_tool_invocations,
             }
         )
     return minted_rows, total_minted, run_stats, coverage_gaps
