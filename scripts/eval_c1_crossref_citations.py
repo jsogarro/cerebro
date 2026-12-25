@@ -439,7 +439,8 @@ async def _run_offline_dry_check(max_citations: int) -> dict[str, Any]:
 
     await engine.dispose()
 
-    minted_rows = _minted_rows_from_bound(run_id, after_bound)[:max_citations]
+    all_minted_rows = _minted_rows_from_bound(run_id, after_bound)
+    minted_rows = all_minted_rows[:max_citations]
 
     citation_tool = CitationTool()
     citation_tool.client = httpx.AsyncClient(
@@ -486,7 +487,7 @@ async def _run_offline_dry_check(max_citations: int) -> dict[str, Any]:
         "minted_citations": minted_rows,
         "coverage": {
             "runs_screened": 1,
-            "minted": len(minted_rows),
+            "minted": len(all_minted_rows),
             "doi_lookups_total": 1,
             "skipped_cap_total": 0,
             "agent_tool_invocations_total": 0,
@@ -507,8 +508,9 @@ async def _run_offline_dry_check(max_citations: int) -> dict[str, Any]:
 
 async def _screen_live_runs(
     session: AsyncSession, cfg: _LiveCheckConfig
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Counter[str]]:
+) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]], Counter[str]]:
     minted_rows: list[dict[str, Any]] = []
+    total_minted = 0
     run_stats: list[dict[str, Any]] = []
     coverage_gaps: Counter[str] = Counter()
 
@@ -539,11 +541,11 @@ async def _screen_live_runs(
             metadata_source=preloaded,
         )
         if bound is not None:
+            run_minted = _minted_rows_from_bound(run.run_id, bound)
+            total_minted += len(run_minted)
             remaining = cfg.max_citations - len(minted_rows)
             if remaining > 0:
-                minted_rows.extend(
-                    _minted_rows_from_bound(run.run_id, bound)[:remaining]
-                )
+                minted_rows.extend(run_minted[:remaining])
             coverage_gaps.update(gap.reason.value for gap in bound.result.gaps)
 
         inv_rows = list(
@@ -566,7 +568,7 @@ async def _screen_live_runs(
                 "agent_tool_invocations": len(inv_rows) - doi_lookups,
             }
         )
-    return minted_rows, run_stats, coverage_gaps
+    return minted_rows, total_minted, run_stats, coverage_gaps
 
 
 async def _screen_live_projects(
@@ -626,7 +628,9 @@ async def _run_live_owner_check(cfg: _LiveCheckConfig) -> dict[str, Any]:
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
     async with tenant_session(factory, cfg.organization_id) as session:
-        minted_rows, run_stats, coverage_gaps = await _screen_live_runs(session, cfg)
+        minted_rows, total_minted, run_stats, coverage_gaps = await _screen_live_runs(
+            session, cfg
+        )
         project_rows = await _screen_live_projects(session, cfg)
 
     await engine.dispose()
@@ -636,7 +640,7 @@ async def _run_live_owner_check(cfg: _LiveCheckConfig) -> dict[str, Any]:
         "minted_citations": minted_rows,
         "coverage": {
             "runs_screened": len(run_stats),
-            "minted": len(minted_rows),
+            "minted": total_minted,
             "gap_counts": dict(coverage_gaps),
             "doi_lookups_total": sum(r["doi_lookups"] for r in run_stats),
             "agent_tool_invocations_total": sum(
