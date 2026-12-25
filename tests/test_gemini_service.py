@@ -440,3 +440,30 @@ class TestGeminiService:
 
         assert recovered.content == "from-gemini-2.5-flash"
         assert service.circuit.state is BreakerState.CLOSED
+
+    async def test_structured_generation_forwards_max_output_tokens_on_every_attempt(
+        self, mock_gemini_model
+    ):
+        from pydantic import BaseModel
+
+        from src.services.gemini_service import GeminiService
+
+        class Shape(BaseModel):
+            value: int
+
+        service = GeminiService(api_key="test-key")
+        bad = MagicMock()
+        bad.content = "not json"
+        good = MagicMock()
+        good.content = '{"value": 7}'
+        mock_gemini_model.ainvoke.side_effect = [bad, good]
+        service.model = mock_gemini_model
+
+        parsed = await service.generate_structured_content(
+            "p", Shape, max_retries=1, max_output_tokens=64
+        )
+
+        assert parsed.value == 7
+        assert mock_gemini_model.ainvoke.call_count == 2
+        for call in mock_gemini_model.ainvoke.await_args_list:
+            assert call.kwargs == {"max_output_tokens": 64}

@@ -248,8 +248,10 @@ class GeminiService:
             )
         )
 
-    async def _generate_content(self, prompt: str) -> str:
-        return (await self.generate_content_result(prompt)).content
+    async def _generate_content(
+        self, prompt: str, *, options: GeminiGenerationOptions | None = None
+    ) -> str:
+        return (await self.generate_content_result(prompt, options=options)).content
 
     async def generate_content(self, prompt: str) -> str:
         """
@@ -266,7 +268,12 @@ class GeminiService:
         return await self._generate_content(prompt)
 
     async def generate_structured_content(
-        self, prompt: str, schema: type[Any], max_retries: int = 0
+        self,
+        prompt: str,
+        schema: type[Any],
+        max_retries: int = 0,
+        *,
+        max_output_tokens: int | None = None,
     ) -> Any:
         """
         Generate structured content from Gemini using Pydantic schema validation.
@@ -276,6 +283,8 @@ class GeminiService:
             schema: Pydantic model class for output validation.
             max_retries: Extra calls allowed after a parse failure; each is a new
                 billed request, so the default is none.
+            max_output_tokens: Optional per-call output token cap forwarded on
+                every attempt.
 
         Returns:
             Validated Pydantic model instance.
@@ -290,12 +299,19 @@ class GeminiService:
         # Enhance prompt with format instructions
         format_instructions = parser.get_format_instructions()
         enhanced_prompt = f"{prompt}\n\n{format_instructions}"
+        options = (
+            GeminiGenerationOptions(max_output_tokens=max_output_tokens)
+            if max_output_tokens is not None
+            else None
+        )
 
         last_error = None
         for attempt in range(max_retries + 1):
             try:
                 # One call per attempt; a re-ask is the caller's explicit choice
-                response = await self._generate_content(enhanced_prompt)
+                response = await self._generate_content(
+                    enhanced_prompt, options=options
+                )
 
                 parsed = parser.parse(response)
                 logger.debug(
