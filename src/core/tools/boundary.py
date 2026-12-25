@@ -674,6 +674,18 @@ class ToolBoundary:
                 detail=prepared.reason,
             )
 
+        if spec.validate_input is not None:
+            try:
+                spec.validate_input(prepared.validated_input, input_trust)
+            except ValueError as validation_error:
+                return await self._terminate(
+                    call,
+                    status=ToolOutcomeStatus.INVALID_INPUT,
+                    completed_at=now,
+                    decision=decision,
+                    detail=_redact_text(str(validation_error), call.secret_values),
+                )
+
         breaker = self._breakers.for_tool(spec.name)
         if not breaker.allows(now):
             return await self._terminate(

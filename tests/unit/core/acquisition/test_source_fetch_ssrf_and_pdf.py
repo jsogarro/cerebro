@@ -29,6 +29,7 @@ from src.agents.tools.mediation import (
 )
 from src.core.acquisition.fetch_tool import (
     SOURCE_FETCH_TOOL,
+    FetchedSource,
     HardenedHttpFetcher,
     SourceFetchInput,
     SSRFBlockedError,
@@ -60,7 +61,7 @@ from src.core.contracts import (
     WorkerAssignment,
 )
 from src.core.contracts.redaction import redact, snapshot_digest
-from src.core.tools import ToolBoundary, ToolOutcomeStatus
+from src.core.tools import ToolBoundary, ToolCallContext, ToolOutcomeStatus
 from src.core.tools.audit import NullEventPublisher
 from src.core.tools.outbound import OUTBOUND_TOOL_HOSTS, SOURCE_FETCH_OUTBOUND_HOSTS
 from src.core.tools.prompts import (
@@ -1491,3 +1492,68 @@ class TestReviewHardeningRegressions:
         metadata = outcome.extracted_text_artifact.metadata
         assert metadata["extractor_version"] == expected_version
         assert metadata["extractor_id"] == "pypdf"
+
+    @pytest.mark.asyncio
+    async def test_hardened_source_fetch_rejects_noncanonical_external_uri_before_fetcher_runs(
+        self, tmp_path: Path
+    ) -> None:
+        store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+        fetcher_calls: list[str] = []
+
+        async def spy_fetcher(
+            request: SourceFetchInput, _context: ToolCallContext
+        ) -> FetchedSource:
+            fetcher_calls.append(request.source_uri)
+            return FetchedSource(
+                content=b"ok",
+                media_type="text/plain",
+                final_uri=request.source_uri,
+            )
+
+        boundary = build_tool_boundary(audit_store=InMemoryToolAuditStore())
+        boundary.register(
+            hardened_source_fetch_tool(
+                store=store,
+                fetcher=spy_fetcher,
+                timeout_seconds=30.0,
+            )
+        )
+        grant = _grant(allowed_hosts=("arxiv.org", "export.arxiv.org"))
+
+        rejected = await boundary.invoke(
+            tool_name=SOURCE_FETCH_TOOL,
+            run_id="run-1",
+            task_id="task-1",
+            attempt_id="att-1",
+            organization_id="org-1",
+            capability_scope=grant.capability_scope,
+            arguments={
+                "source_uri": "https://arxiv.org/pdf/2401.00001?leak=secret",
+                "source_type": SourceType.ACADEMIC_PAPER.value,
+            },
+            input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+            output_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+            grants=(grant,),
+        )
+
+        assert rejected.status is ToolOutcomeStatus.INVALID_INPUT
+        assert fetcher_calls == []
+
+        canonical = await boundary.invoke(
+            tool_name=SOURCE_FETCH_TOOL,
+            run_id="run-1",
+            task_id="task-1",
+            attempt_id="att-2",
+            organization_id="org-1",
+            capability_scope=grant.capability_scope,
+            arguments={
+                "source_uri": "https://arxiv.org/pdf/2401.00001.pdf",
+                "source_type": SourceType.ACADEMIC_PAPER.value,
+            },
+            input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+            output_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+            grants=(grant,),
+        )
+
+        assert canonical.succeeded, canonical.detail
+        assert fetcher_calls == ["https://arxiv.org/pdf/2401.00001.pdf"]

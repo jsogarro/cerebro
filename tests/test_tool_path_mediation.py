@@ -896,6 +896,59 @@ class TestTheCapabilityCheckIsNotVacuous:
         assert fetch_result["success"] is True
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "noncanonical_uri",
+        [
+            "https://arxiv.org/pdf/2401.00001?exfil=secret",
+            "https://arxiv.org/pdf/2401.00001#section",
+            "https://arxiv.org/search/?query=secret",
+            "https://arxiv.org/arbitrary/path",
+            "https://arxiv.org/pdf/not-an-arxiv-id",
+            "https://arxiv.org/pdf/2401.00001%3Fexfil=1",
+            "https://export.arxiv.org/api/query?search_query=secret",
+            "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?term=secret",
+        ],
+    )
+    async def test_source_fetch_rejects_noncanonical_uri_on_approved_host_for_external_untrusted(
+        self, noncanonical_uri: str, tmp_path: Any
+    ) -> None:
+        """EXTERNAL_UNTRUSTED source.fetch rejects noncanonical URIs before the fetcher runs."""
+        from src.core.acquisition.fetch_tool import FetchedSource, SourceFetchInput
+        from src.core.acquisition.snapshots import FilesystemSnapshotStore
+        from src.core.contracts.trust import TrustClassification
+        from src.core.tools.outcome import ToolOutcomeStatus
+        from src.core.tools.spec import ToolCallContext
+
+        fetcher_calls: list[str] = []
+
+        async def _spy_fetcher(
+            request: SourceFetchInput, _context: ToolCallContext
+        ) -> FetchedSource:
+            fetcher_calls.append(request.source_uri)
+            return FetchedSource(
+                content=b"plain text",
+                media_type="text/plain",
+                final_uri=request.source_uri,
+            )
+
+        integration = MCPIntegration(
+            mcp_client=_healthy_client(),
+            enable_fallback=False,
+            snapshot_store=FilesystemSnapshotStore(root=tmp_path),
+            source_fetcher=_spy_fetcher,
+        )
+
+        result = await integration.fetch_source(
+            noncanonical_uri,
+            identity=_identity(),
+            input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+        )
+
+        assert result["success"] is False
+        assert result["tool_outcome"] == ToolOutcomeStatus.INVALID_INPUT.value
+        assert fetcher_calls == []
+
+    @pytest.mark.asyncio
     async def test_input_at_or_below_the_ceiling_is_allowed(self) -> None:
         """The other half — the ceiling must not refuse everything either."""
 
