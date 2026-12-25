@@ -333,7 +333,12 @@ async def _fetch_live_sources(spec: QuerySpec) -> dict[str, Any]:
         databases=databases,
         max_results=spec.max_sources,
     )
-    sources = list(raw.get("results") or raw.get("sources") or [])
+    raw_results = raw.get("results")
+    sources = (
+        [item for item in raw_results if isinstance(item, dict)]
+        if isinstance(raw_results, list)
+        else []
+    )
     return {
         "success": bool(raw.get("success")) and bool(sources),
         "data_source": "mcp_tools",

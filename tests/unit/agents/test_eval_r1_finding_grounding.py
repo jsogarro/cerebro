@@ -262,3 +262,45 @@ async def test_baseline_arm_redacts_secrets_like_production_worker(
     assert "[REDACTED]" in r1_prompt
     assert "AKIAIOSFODNN7EXAMPLE" not in baseline_prompt
     assert "[REDACTED]" in baseline_prompt
+
+
+@pytest.mark.asyncio
+async def test_empty_multi_database_search_records_no_sources_retrieved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = eval_mod.QuerySpec(
+        query="obscure nonexistent multi db query",
+        domains=("general",),
+        max_sources=5,
+    )
+    monkeypatch.setattr(
+        eval_mod.AcademicSearchTool,
+        "execute",
+        AsyncMock(
+            return_value={
+                "success": True,
+                "results": [],
+                "query": spec.query,
+                "total": 0,
+                "filters_applied": {},
+                "excluded": {"out_of_range": 0, "unknown_year": 0},
+                "sources": ["arxiv", "semantic_scholar"],
+            }
+        ),
+    )
+
+    config = eval_mod.EvalRunConfig(
+        live=True,
+        provider="stub",
+        model="stub-model",
+        ledger=None,
+    )
+
+    comparison = await eval_mod._run_query_pair(spec, 1, config)
+
+    assert comparison.before.status == "failed"
+    assert comparison.before.reason == "no_sources_retrieved"
+    assert comparison.before.sources_shown == 0
+    assert comparison.after.status == "failed"
+    assert comparison.after.reason == "no_sources_retrieved"
+    assert comparison.after.sources_shown == 0
