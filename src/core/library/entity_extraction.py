@@ -95,7 +95,9 @@ DEFAULT_REQUEST_TIMEOUT_SECONDS: Final[int] = 45
 _PROMPT_FRAMING_TOKENS: Final[int] = 16
 
 _BATCH_TOKEN_CEILING: Final[int] = 1_000_000_000
-_SENTENCE_BOUNDARY_RE: Final[re.Pattern[str]] = re.compile(r"(?<=[.!?])\s+|\r?\n")
+_SENTENCE_BOUNDARY_RE: Final[re.Pattern[str]] = re.compile(
+    r'[.!?]["\'\u2019\u201d\u00bb)\]]*\s+|\r?\n'
+)
 _CODE_FENCE_RE: Final[re.Pattern[str]] = re.compile(
     r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE
 )

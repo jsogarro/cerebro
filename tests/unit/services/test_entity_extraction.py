@@ -657,6 +657,45 @@ def test_span_rules_drop_invalid_spans_and_overlapping_duplicates() -> None:
     assert result.rejections.total == 8
 
 
+def test_sentence_boundary_rejects_spans_crossing_closing_quotes_and_parens() -> None:
+    """Finding 8: sentence punctuation followed by closing quotes or brackets still ends a sentence."""
+    samples = [
+        "He said \u201cDone.\u201d Next sentence.",
+        'He said "Done." Next sentence.',
+        "He asked 'Why?' Next sentence.",
+        "He shouted \u2018Stop!\u2019 Next sentence.",
+        "(Done.) Next sentence.",
+    ]
+    for passage in samples:
+        res = verify_mentions(
+            passage,
+            [RawMention(type="task", start=0, end=len(passage), surface=passage)],
+        )
+        assert res.verified == (), f"expected rejection for {passage!r}"
+        assert res.rejections.sentence_boundary == 1
+
+    # Decimal/version periods without trailing sentence break remain valid.
+    valid_passage = "We evaluate GPT-3.5 Turbo on SQuAD 2.0."
+    res_valid = verify_mentions(
+        valid_passage,
+        [
+            RawMention(
+                type="method",
+                start=valid_passage.index("GPT-3.5 Turbo"),
+                end=valid_passage.index("GPT-3.5 Turbo") + len("GPT-3.5 Turbo"),
+                surface="GPT-3.5 Turbo",
+            ),
+            RawMention(
+                type="dataset",
+                start=valid_passage.index("SQuAD 2.0"),
+                end=valid_passage.index("SQuAD 2.0") + len("SQuAD 2.0"),
+                surface="SQuAD 2.0",
+            ),
+        ],
+    )
+    assert [m.surface for m in res_valid.verified] == ["GPT-3.5 Turbo", "SQuAD 2.0"]
+
+
 # --- Test Step 2: Closed types ---
 
 
