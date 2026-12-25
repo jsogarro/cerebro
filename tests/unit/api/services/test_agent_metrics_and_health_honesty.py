@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -47,12 +48,16 @@ class _StubWorker:
         status: str = "success",
         confidence: float = 0.8,
         raise_error: Exception | None = None,
+        delay_seconds: float = 0.0,
     ) -> None:
         self._status = status
         self._confidence = confidence
         self._raise_error = raise_error
+        self._delay_seconds = delay_seconds
 
     async def execute(self, task: AgentTask) -> AgentResult:
+        if self._delay_seconds > 0:
+            await asyncio.sleep(self._delay_seconds)
         if self._raise_error is not None:
             raise self._raise_error
         return AgentResult(
@@ -276,3 +281,77 @@ async def test_agent_comparison_ranks_measured_values_and_skips_null_cost_effici
     )
     assert cost_body["rankings"] == {}
     assert cost_body["best_performing"] is None
+
+
+@pytest.mark.asyncio
+async def test_agent_comparison_excludes_unobserved_agents_and_unused_cannot_win_execution_time(
+    agent_service: AgentExecutionService,
+    client: TestClient,
+) -> None:
+    """Unused agents get value=null and are excluded from rankings; only observed agents rank."""
+    agent_service.agent_factory._workers["literature_review"] = _StubWorker(  # type: ignore[union-attr]
+        status="success", confidence=0.9, delay_seconds=0.005
+    )
+    await agent_service.execute_single_agent(
+        AgentType.LITERATURE_REVIEW,
+        AgentExecutionRequest(query="Measured run", organization_id=AUTH_ORG_ID),
+    )
+
+    time_resp = client.get(
+        "/api/v1/agents/performance/comparison", params={"metric": "execution_time"}
+    )
+    assert time_resp.status_code == 200
+    time_body = time_resp.json()
+    assert time_body["best_performing"] == "literature-review"
+    assert time_body["rankings"] == {"literature-review": 1}
+    assert time_body["comparison_data"]["literature-review"]["value"] > 0.0
+    for agent_name, entry in time_body["comparison_data"].items():
+        if agent_name != "literature-review":
+            assert entry["value"] is None
+            assert agent_name not in time_body["rankings"]
+
+    # A failed-only execution has execution_time and success_rate observations,
+    # but zero successful_executions so quality_score has no observation.
+    await agent_service.execute_single_agent(
+        AgentType.CITATION,
+        AgentExecutionRequest(query="Failed run", organization_id=AUTH_ORG_ID),
+    )
+
+    quality_resp = client.get(
+        "/api/v1/agents/performance/comparison", params={"metric": "quality_score"}
+    )
+    assert quality_resp.status_code == 200
+    quality_body = quality_resp.json()
+    assert quality_body["comparison_data"]["citation"]["value"] is None
+    assert quality_body["rankings"] == {"literature-review": 1}
+    assert quality_body["best_performing"] == "literature-review"
+
+    success_resp = client.get(
+        "/api/v1/agents/performance/comparison", params={"metric": "success_rate"}
+    )
+    assert success_resp.status_code == 200
+    success_body = success_resp.json()
+    assert success_body["rankings"] == {"literature-review": 1, "citation": 2}
+    assert success_body["comparison_data"]["citation"]["value"] == pytest.approx(0.0)
+
+
+def test_agent_comparison_fresh_organization_has_null_values_and_no_winner(
+    client: TestClient,
+) -> None:
+    """Fresh organization with zero executions returns null values, empty rankings, no winner."""
+    for metric in (
+        "execution_time",
+        "success_rate",
+        "quality_score",
+        "cost_efficiency",
+    ):
+        resp = client.get(
+            "/api/v1/agents/performance/comparison", params={"metric": metric}
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["rankings"] == {}, metric
+        assert body["best_performing"] is None, metric
+        assert all(
+            entry["value"] is None for entry in body["comparison_data"].values()
+        ), metric

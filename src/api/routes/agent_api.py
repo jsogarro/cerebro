@@ -963,11 +963,19 @@ async def compare_agent_performance(
 
             value: float | None
             if metric == "quality_score":
-                value = metrics.average_quality_score
+                value = (
+                    metrics.average_quality_score
+                    if metrics.successful_executions > 0
+                    else None
+                )
             elif metric == "execution_time":
-                value = metrics.average_execution_time_ms
+                value = (
+                    metrics.average_execution_time_ms
+                    if metrics.total_executions > 0
+                    else None
+                )
             elif metric == "success_rate":
-                value = metrics.success_rate
+                value = metrics.success_rate if metrics.total_executions > 0 else None
             elif metric == "cost_efficiency":
                 value = metrics.cost_efficiency_score
             else:
