@@ -1654,6 +1654,81 @@ def test_sampler_refuses_in_repo_output_and_samples_deterministically(
     assert len(data1["passages"]) == 10
 
 
+def test_sampler_refuses_output_in_other_checkouts_and_clones_of_same_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 7: _assert_outside_repo rejects main checkout, sibling worktrees, and separate clones of the same repo."""
+    import subprocess
+
+    from scripts import sample_l6_entity_passages as sampler
+
+    git_env = {
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+        "PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin",
+    }
+
+    def _git(cwd: Path, *args: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=git_env,
+        )
+
+    main_repo = tmp_path / "main_repo"
+    main_repo.mkdir()
+    _git(main_repo, "init")
+    _git(main_repo, "commit", "--allow-empty", "-m", "root")
+
+    wt_repo = tmp_path / "wt_repo"
+    _git(main_repo, "worktree", "add", "-b", "wt-branch", str(wt_repo))
+
+    clone_repo = tmp_path / "clone_repo"
+    subprocess.run(
+        ["git", "clone", str(main_repo), str(clone_repo)],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=git_env,
+    )
+
+    other_repo = tmp_path / "other_repo"
+    other_repo.mkdir()
+    _git(other_repo, "init")
+    _git(other_repo, "commit", "--allow-empty", "-m", "unrelated")
+
+    monkeypatch.setattr(sampler, "PROJECT_ROOT", wt_repo)
+
+    # Current worktree refused.
+    with pytest.raises(ValueError, match="inside the repository"):
+        sampler._assert_outside_repo(wt_repo / "sample.json")
+
+    # Main checkout refused (even for non-existent nested path).
+    with pytest.raises(ValueError, match="inside the repository"):
+        sampler._assert_outside_repo(main_repo / "sample.json")
+    with pytest.raises(ValueError, match="inside the repository"):
+        sampler._assert_outside_repo(main_repo / "new_subdir" / "sample.json")
+
+    # Separate clone of the same repository refused.
+    with pytest.raises(ValueError, match="inside the repository"):
+        sampler._assert_outside_repo(clone_repo / "sample.json")
+
+    # Unrelated git repo and plain outside path allowed.
+    assert (
+        sampler._assert_outside_repo(other_repo / "sample.json")
+        == (other_repo / "sample.json").resolve()
+    )
+    assert (
+        sampler._assert_outside_repo(tmp_path / "outside.json")
+        == (tmp_path / "outside.json").resolve()
+    )
+
+
 def test_scorer_wilson_reference_overlap_and_offline_dry_check(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

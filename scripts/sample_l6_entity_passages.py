@@ -22,6 +22,8 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import uuid
@@ -100,16 +102,101 @@ class _SamplerConfig:
     seed: int
 
 
+def _git_output(cwd: Path, *args: str) -> str | None:
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return None
+    try:
+        res = subprocess.run(
+            [git_bin, "-C", str(cwd), *args],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip()
+
+
+def _known_repo_roots(repo_root: Path) -> tuple[set[Path], Path | None, set[str]]:
+    roots: set[Path] = {repo_root}
+    worktrees = _git_output(repo_root, "worktree", "list", "--porcelain")
+    if worktrees:
+        for line in worktrees.splitlines():
+            if line.startswith("worktree "):
+                roots.add(Path(line[len("worktree ") :]).resolve())
+    common_raw = _git_output(
+        repo_root, "rev-parse", "--path-format=absolute", "--git-common-dir"
+    )
+    common_dir = Path(common_raw).resolve() if common_raw else None
+    if common_dir is not None:
+        roots.add(common_dir)
+        if common_dir.name == ".git":
+            roots.add(common_dir.parent.resolve())
+    root_commits_raw = _git_output(repo_root, "rev-list", "--max-parents=0", "HEAD")
+    root_commits = (
+        {line.strip() for line in root_commits_raw.splitlines() if line.strip()}
+        if root_commits_raw
+        else set()
+    )
+    return roots, common_dir, root_commits
+
+
+def _nearest_existing_dir(path: Path) -> Path | None:
+    current = path if path.is_dir() else path.parent
+    while True:
+        if current.exists() and current.is_dir():
+            return current
+        parent = current.parent
+        if parent == current:
+            return None
+        current = parent
+
+
 def _assert_outside_repo(path: Path) -> Path:
     resolved = path.expanduser().resolve()
     repo_root = PROJECT_ROOT.resolve()
-    try:
-        resolved.relative_to(repo_root)
-    except ValueError:
-        return resolved
-    raise ValueError(
-        f"refusing to write labelled/unlabelled gate set inside the repository: {resolved}"
-    )
+    roots, repo_common, repo_root_commits = _known_repo_roots(repo_root)
+    for root in roots:
+        if resolved == root or root in resolved.parents:
+            raise ValueError(
+                f"refusing to write labelled/unlabelled gate set inside the repository: {resolved}"
+            )
+    existing_dir = _nearest_existing_dir(resolved)
+    if existing_dir is not None:
+        target_common_raw = _git_output(
+            existing_dir, "rev-parse", "--path-format=absolute", "--git-common-dir"
+        )
+        target_common = Path(target_common_raw).resolve() if target_common_raw else None
+        if (
+            target_common is not None
+            and repo_common is not None
+            and target_common == repo_common
+        ):
+            raise ValueError(
+                f"refusing to write labelled/unlabelled gate set inside the repository: {resolved}"
+            )
+        if target_common is not None and repo_root_commits:
+            target_commits_raw = _git_output(
+                existing_dir, "rev-list", "--max-parents=0", "HEAD"
+            )
+            target_commits = (
+                {
+                    line.strip()
+                    for line in target_commits_raw.splitlines()
+                    if line.strip()
+                }
+                if target_commits_raw
+                else set()
+            )
+            if repo_root_commits & target_commits:
+                raise ValueError(
+                    f"refusing to write labelled/unlabelled gate set inside the repository: {resolved}"
+                )
+    return resolved
 
 
 def sample_passages_deterministic(
