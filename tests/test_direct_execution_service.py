@@ -126,7 +126,11 @@ class _FakeRoutingDecision:
     )
 
 
-def _authority_binding() -> ExecutionAuthorityBinding:
+def _authority_binding(
+    *,
+    authority_id: str = "test-authority",
+    run_id: str = "test-run",
+) -> ExecutionAuthorityBinding:
     now = datetime(2026, 7, 28, tzinfo=UTC)
     workers = tuple(
         WorkerAssignment(
@@ -140,9 +144,9 @@ def _authority_binding() -> ExecutionAuthorityBinding:
         for worker_type in ("literature", "analysis", "synthesis")
     )
     return ExecutionAuthorityBinding.create_for_test(
-        authority_id="test-authority",
+        authority_id=authority_id,
         authority_version="1",
-        run_id="test-run",
+        run_id=run_id,
         workflow_definition_id="test-workflow",
         routing_policy_id="test-policy",
         strategy="balanced",
@@ -948,23 +952,67 @@ class TestDirectExecutionPerformance:
     async def test_concurrent_execution_performance(
         self, execution_service, sample_project
     ):
-        """Test performance with multiple concurrent executions."""
-
-        # Start multiple executions concurrently
-        tasks = []
-        for _i in range(5):
-            task = asyncio.create_task(
-                execution_service.start_research_execution(sample_project)
+        """Five concurrent starts overlap in flight rather than serializing."""
+        start_count = 5
+        authorities = [
+            ExecutionAuthorityReference(
+                authority_id=f"test-authority-{i}", authority_version="1"
             )
-            tasks.append(task)
-
-        start_time = datetime.now()
-        execution_ids = await asyncio.gather(*tasks)
-        total_time = (datetime.now() - start_time).total_seconds()
-
-        # Should handle concurrent starts efficiently
-        assert len(execution_ids) == 5
-        assert all(
-            ex_id in execution_service.active_executions for ex_id in execution_ids
+            for i in range(start_count)
+        ]
+        execution_service.execution_authority_resolver = (
+            MappingExecutionAuthorityResolver(
+                {
+                    (ref.authority_id, ref.authority_version): _authority_binding(
+                        authority_id=ref.authority_id,
+                        run_id=f"test-run-{i}",
+                    )
+                    for i, ref in enumerate(authorities)
+                }
+            )
         )
-        assert total_time < 1.0  # Under 1 second for 5 concurrent starts
+
+        active_routes = 0
+        peak_concurrent_routes = 0
+        all_entered = asyncio.Event()
+
+        async def gated_route(*_args: Any, **_kwargs: Any) -> _FakeRoutingDecision:
+            nonlocal active_routes, peak_concurrent_routes
+            active_routes += 1
+            peak_concurrent_routes = max(peak_concurrent_routes, active_routes)
+            if active_routes == start_count:
+                all_entered.set()
+            try:
+                # Yield event-loop turns until every sibling reaches routing;
+                # bounded turns avoid a wall-clock timeout if starts serialize.
+                for _ in range(10):
+                    if all_entered.is_set():
+                        break
+                    await asyncio.sleep(0)
+                return _FakeRoutingDecision()
+            finally:
+                active_routes -= 1
+
+        execution_service.masr_router.route.side_effect = gated_route
+
+        try:
+            async with asyncio.TaskGroup() as task_group:
+                tasks = [
+                    task_group.create_task(
+                        execution_service.start_research_execution(
+                            sample_project,
+                            authority_reference=ref,
+                        )
+                    )
+                    for ref in authorities
+                ]
+            execution_ids = [task.result() for task in tasks]
+
+            assert len(execution_ids) == start_count
+            assert len(set(execution_ids)) == start_count
+            assert peak_concurrent_routes == start_count
+            assert all(
+                ex_id in execution_service.active_executions for ex_id in execution_ids
+            )
+        finally:
+            await execution_service.close()
