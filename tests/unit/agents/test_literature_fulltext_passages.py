@@ -783,3 +783,97 @@ async def test_fulltext_passages_in_prompt_never_cross_page_boundaries(
             )
     finally:
         await engine.dispose()  # type: ignore[attr-defined]
+
+
+# Finding 4: diagnostics keep search evidence locator/digest/bytes distinct from full-text passages
+@pytest.mark.asyncio
+async def test_selection_diagnostics_keeps_search_and_fulltext_identities_distinct(
+    tmp_path: Path,
+) -> None:
+    page5_answer = (
+        "Niobium-tantalum resonator achieved 942 microseconds coherence on page 5."
+    )
+    page31_answer = "Sapphire substrate passivation lowered flux-noise drift to 0.19 ppm on page 31."
+    pages = [
+        f"Page {i} covers general facility maintenance logs and routine wiring checks."
+        for i in range(1, 31)
+    ]
+    pages[4] = page5_answer
+    pages.append(page31_answer)
+    assert len(pages) == 31
+
+    source = {
+        "id": "2406.00601",
+        "source": "arxiv",
+        "title": "Distinct Search and Fulltext Evidence Diagnostics",
+        "abstract": (
+            "Background overview of superconducting laboratory equipment, cabling "
+            "layouts, thermal shields, and routine calibration procedures across "
+            "three experimental facilities over two years of operation. " * 2
+        ),
+        "url": "https://arxiv.org/abs/2406.00601",
+        "year": 2024,
+        "authors": ["C. Physicist"],
+    }
+
+    (
+        agent,
+        task,
+        _model,
+        session_factory,
+        store,
+        org_id,
+        engine,
+    ) = await _setup_durable_env(
+        tmp_path,
+        sources=[source],
+        pdf_by_arxiv_id={"2406.00601": _make_pdf(pages)},
+    )
+    try:
+        result = await agent.execute(task)
+        assert result.status == "success"
+        ft = result.output["full_text"][0]
+        assert ft["status"] == "acquired"
+        ft_evidence_id = ft["evidence_id"]
+        search_evidence_id = ft["search_evidence_id"]
+        assert ft_evidence_id != search_evidence_id
+
+        diag_src = result.output["selection_diagnostics"]["sources"][0]
+        assert diag_src["evidence_id"] == search_evidence_id
+        assert diag_src["fulltext_evidence_id"] == ft_evidence_id
+
+        async with session_factory() as session:
+            ev_repo = EvidenceRepository(session)
+            art_repo = ArtifactRepository(session)
+            search_ev = await ev_repo.get_evidence(
+                search_evidence_id, organization_id=org_id
+            )
+            ft_ev = await ev_repo.get_evidence(ft_evidence_id, organization_id=org_id)
+            assert search_ev is not None and ft_ev is not None
+            search_art = await art_repo.get_artifact(
+                search_ev.snapshot_artifact_id, organization_id=org_id
+            )
+            ft_art = await art_repo.get_artifact(
+                ft_ev.snapshot_artifact_id, organization_id=org_id
+            )
+            assert search_art is not None and ft_art is not None
+            search_bytes = store.get(search_art.storage_uri)
+            ft_bytes = store.get(ft_art.storage_uri)
+
+        # Search-evidence sibling fields resolve against the search snapshot.
+        resolved_search = resolve(diag_src["locator"], search_bytes)
+        assert hashlib.sha256(resolved_search).hexdigest() == diag_src["excerpt_sha256"]
+        assert diag_src["excerpt_bytes"] == len(resolved_search)
+
+        # Full-text passages live only in their own records and resolve against ft_bytes.
+        passages = diag_src["passages"]
+        assert len(passages) >= 2
+        total_ft_bytes = 0
+        for p in passages:
+            resolved_ft = resolve(p["locator"], ft_bytes)
+            assert hashlib.sha256(resolved_ft).hexdigest() == p["passage_sha256"]
+            assert p["excerpt_bytes"] == len(resolved_ft)
+            total_ft_bytes += p["excerpt_bytes"]
+        assert diag_src["fulltext_excerpt_bytes"] == total_ft_bytes
+    finally:
+        await engine.dispose()  # type: ignore[attr-defined]

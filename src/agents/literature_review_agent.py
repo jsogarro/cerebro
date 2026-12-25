@@ -1614,10 +1614,6 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
 
         return replace(
             entry,
-            locator=chosen[0].locator,
-            excerpt="\n".join(p.text for p in chosen),
-            excerpt_sha256=chosen[0].passage_sha256,
-            excerpt_bytes=sum(len(p.text.encode("utf-8")) for p in chosen),
             rendered_block=rendered,
             tokens_used=estimate_prompt_tokens(rendered),
             fulltext_evidence_id=fulltext_evidence_id,
@@ -1697,21 +1693,23 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             if rep is None:
                 updated_source_diags.append(dict(diag_entry))
             else:
+                passage_records = [
+                    {
+                        "locator": p.locator,
+                        "passage_sha256": p.passage_sha256,
+                        "excerpt_bytes": len(p.text.encode("utf-8")),
+                        "page": p.page,
+                    }
+                    for p in rep.passages
+                ]
                 updated_source_diags.append(
                     {
                         **diag_entry,
                         "fulltext_evidence_id": rep.fulltext_evidence_id,
-                        "locator": rep.locator,
-                        "excerpt_sha256": rep.excerpt_sha256,
-                        "excerpt_bytes": rep.excerpt_bytes,
-                        "passages": [
-                            {
-                                "locator": p.locator,
-                                "passage_sha256": p.passage_sha256,
-                                "page": p.page,
-                            }
-                            for p in rep.passages
-                        ],
+                        "fulltext_excerpt_bytes": sum(
+                            int(rec["excerpt_bytes"]) for rec in passage_records
+                        ),
+                        "passages": passage_records,
                     }
                 )
 
