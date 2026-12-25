@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import sys
 from collections.abc import Sequence
@@ -53,6 +54,7 @@ from src.core.budget import (  # noqa: E402
 from src.core.config import settings  # noqa: E402
 from src.core.contracts import ExecutionBudget  # noqa: E402
 from src.mcp.tools.academic_search_tool import AcademicSearchTool  # noqa: E402
+from src.services.model_invocation import invoke_model  # noqa: E402
 from src.services.parsers.json_parser import parse_json_response  # noqa: E402
 from src.services.prompts.base_prompts import (  # noqa: E402
     add_output_format,
@@ -62,6 +64,48 @@ from src.services.prompts.base_prompts import (  # noqa: E402
 
 MIN_LIVE_QUERIES = 10
 MIN_GROUNDED_RATE = 0.80
+# Byte-level BPE emits at most one token per UTF-8 byte; add framing headroom
+# for chat/role wrapper tokens so pre-call cost reservations bound actual spend.
+_PROMPT_FRAMING_TOKENS = 64
+
+
+def _conservative_prompt_tokens(prompt: str) -> int:
+    return len(prompt.encode("utf-8")) + _PROMPT_FRAMING_TOKENS
+
+
+class _HardCappedEvalAgent(LiteratureReviewAgent):
+    """Reserve worst-case prompt+output cost so --max-cost-usd is a hard bound."""
+
+    async def _route_call(
+        self,
+        route: Any,
+        request: Any,
+        task: AgentTask | None,
+        routing_decision: dict[str, Any],
+    ) -> Any:
+        ctx = self._invocation_context(task)
+        if ctx is None:
+            return await super()._route_call(route, request, task, routing_decision)
+
+        async def call(remaining: float | None) -> Any:
+            if remaining is not None:
+                bound = max(1, math.ceil(remaining))
+                request.timeout_seconds = min(
+                    getattr(request, "timeout_seconds", bound), bound
+                )
+            return await route.router.route_and_generate(
+                request, routing_decision=routing_decision
+            )
+
+        prompt_tokens = _conservative_prompt_tokens(request.prompt)
+        return await invoke_model(
+            ctx,
+            call,
+            estimated_tokens=prompt_tokens + request.max_tokens,
+            price=self._call_price(
+                route, routing_decision, prompt_tokens, request.max_tokens
+            ),
+        )
 
 _DRY_RUN_QUERIES: tuple[dict[str, Any], ...] = (
     {"query": "graph neural networks inflation forecasting", "domains": ["economics"]},
@@ -394,7 +438,7 @@ async def _run_query_pair(
         return_value={"success": False, "tool_outcome": "skipped_cap"}
     )
 
-    agent = LiteratureReviewAgent(config={"mcp_integration": mcp})
+    agent = _HardCappedEvalAgent(config={"mcp_integration": mcp})
     if not config.live:
         agent._send_with_routing = _make_dry_run_model(query_idx)
 
