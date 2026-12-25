@@ -35,6 +35,7 @@ from src.core.acquisition.passages import (
     DEFAULT_TOP_K_PASSAGES,
     DEFAULT_WINDOW_CHARS,
     SelectedPassage,
+    estimate_dense_tokens,
     select_passages,
 )
 from src.core.acquisition.search_result import (
@@ -91,6 +92,8 @@ _MIN_MULTI_PASSAGE_SLOT_CHARS: Final[int] = 120
 _MIN_SENTENCE_WINDOW_CHARS: Final[int] = 180
 _MIN_SINGLE_PASSAGE_CHARS: Final[int] = 24
 _PER_PASSAGE_LOCATOR_OVERHEAD_CHARS: Final[int] = len("99999-99999, ")
+_FULLTEXT_BODY_TOKEN_SAFETY_FACTOR: Final[float] = 0.85
+_PASSAGE_CHARS_PER_DENSE_TOKEN: Final[float] = 4.0
 _PASSAGE_READ_ERRORS: Final[tuple[type[BaseException], ...]] = (
     LookupError,
     OSError,
@@ -187,6 +190,14 @@ class _FullTextRenderContext:
     query: str
     reader: Any
     call_identity: ToolCallIdentity
+
+
+@dataclass(frozen=True, slots=True)
+class _FullTextEntryBudget:
+    max_block_chars: int
+    max_dense_tokens: int
+    fixed_dense_tokens: int
+    avail_passage_dense: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -1480,7 +1491,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         source: dict[str, Any],
         fulltext_evidence_id: str,
         selected: list[SelectedPassage],
-        max_block_chars: int,
+        budget: _FullTextEntryBudget,
     ) -> tuple[list[SelectedPassage], str]:
         chosen = list(selected)
         rendered = render_fulltext_source_block(
@@ -1491,8 +1502,9 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             passages=chosen,
         )
         while chosen and (
-            len(rendered) > max_block_chars
+            len(rendered) > budget.max_block_chars
             or estimate_prompt_tokens(rendered) > entry.tokens_used
+            or estimate_dense_tokens(rendered) > budget.max_dense_tokens
         ):
             if len(chosen) == 1:
                 return [], rendered
@@ -1509,6 +1521,48 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 passages=chosen,
             )
         return chosen, rendered
+
+    @staticmethod
+    def _compute_tightened_window_chars(
+        *,
+        window_max_chars: int,
+        budget: _FullTextEntryBudget,
+        rendered: str,
+        windows: list[Any],
+    ) -> int | None:
+        candidates: list[int] = []
+        if rendered:
+            if len(rendered) > budget.max_block_chars:
+                candidates.append(
+                    window_max_chars - (len(rendered) - budget.max_block_chars) - 16
+                )
+            rendered_dense = estimate_dense_tokens(rendered)
+            if rendered_dense > budget.max_dense_tokens:
+                rendered_passage_dense = max(
+                    1, rendered_dense - budget.fixed_dense_tokens
+                )
+                candidates.append(
+                    int(
+                        window_max_chars
+                        * (budget.avail_passage_dense / rendered_passage_dense)
+                    )
+                    - 16
+                )
+        elif windows:
+            # Every initial window exceeded avail_passage_dense before rendering.
+            min_window_dense = min(estimate_dense_tokens(win.text) for win in windows)
+            if min_window_dense > budget.avail_passage_dense:
+                candidates.append(
+                    int(
+                        window_max_chars
+                        * (budget.avail_passage_dense / min_window_dense)
+                    )
+                    - 16
+                )
+        if not candidates:
+            return None
+        tight_chars = max(_MIN_SINGLE_PASSAGE_CHARS, min(candidates))
+        return tight_chars if tight_chars < window_max_chars else None
 
     async def _read_windows_safely(
         self,
@@ -1546,13 +1600,30 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         )
         skeleton = "\n".join([*header_lines, "</SOURCE>"])
         max_block_chars = len(entry.rendered_block)
-        body_chars = max_block_chars - len(skeleton)
-        base_overhead = len(
+        ev_prefix = (
             f"\nEvidence: {_escape_single_line(fulltext_evidence_id)} @ bytes:: "
+        )
+
+        base_dense_tokens = estimate_dense_tokens(entry.rendered_block)
+        skeleton_dense_tokens = estimate_dense_tokens(skeleton)
+        base_body_dense = max(0, base_dense_tokens - skeleton_dense_tokens)
+        avail_body_dense = max(
+            1, int(base_body_dense * _FULLTEXT_BODY_TOKEN_SAFETY_FACTOR)
+        )
+        max_dense_tokens = skeleton_dense_tokens + avail_body_dense
+        ev_prefix_dense = estimate_dense_tokens(ev_prefix)
+        avail_passage_dense = avail_body_dense - ev_prefix_dense
+        if avail_passage_dense <= 0:
+            return None
+
+        # Size adaptive windows from the reduced dense-token body budget.
+        body_chars = min(
+            max_block_chars - len(skeleton),
+            len(ev_prefix) + int(avail_passage_dense * _PASSAGE_CHARS_PER_DENSE_TOKEN),
         )
         window_max_chars = self._choose_passage_window_chars(
             body_chars,
-            base_overhead,
+            len(ev_prefix),
             _PER_PASSAGE_LOCATOR_OVERHEAD_CHARS,
             DEFAULT_TOP_K_PASSAGES,
         )
@@ -1564,31 +1635,41 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             max_chars=window_max_chars,
             ctx=ctx,
         )
-        body_token_budget = max(1, body_chars // 3 + 1)
+        if not windows:
+            return None
+
         selected = select_passages(
             ctx.query,
             windows,
             k=DEFAULT_TOP_K_PASSAGES,
-            token_budget=body_token_budget,
+            token_budget=avail_passage_dense,
             per_passage_overhead_tokens=0,
+            token_counter=estimate_dense_tokens,
         )
-        if not selected:
-            return None
-
-        chosen, rendered = self._fit_passages_to_block(
-            entry=entry,
-            source=source,
-            fulltext_evidence_id=fulltext_evidence_id,
-            selected=selected,
+        budget = _FullTextEntryBudget(
             max_block_chars=max_block_chars,
+            max_dense_tokens=max_dense_tokens,
+            fixed_dense_tokens=skeleton_dense_tokens + ev_prefix_dense,
+            avail_passage_dense=avail_passage_dense,
         )
-        if not chosen:
-            # Escaping expanded a single passage past max_block_chars; tighten once.
-            overshoot = len(rendered) - max_block_chars
-            tight_chars = max(
-                _MIN_SINGLE_PASSAGE_CHARS, window_max_chars - overshoot - 16
+        chosen: list[SelectedPassage] = []
+        rendered = ""
+        if selected:
+            chosen, rendered = self._fit_passages_to_block(
+                entry=entry,
+                source=source,
+                fulltext_evidence_id=fulltext_evidence_id,
+                selected=selected,
+                budget=budget,
             )
-            if tight_chars < window_max_chars:
+        if not chosen:
+            tight_chars = self._compute_tightened_window_chars(
+                window_max_chars=window_max_chars,
+                budget=budget,
+                rendered=rendered,
+                windows=windows,
+            )
+            if tight_chars is not None:
                 tight_windows = await self._read_windows_safely(
                     fulltext_evidence_id=fulltext_evidence_id,
                     max_chars=tight_chars,
@@ -1598,8 +1679,9 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                     ctx.query,
                     tight_windows,
                     k=1,
-                    token_budget=body_token_budget,
+                    token_budget=avail_passage_dense,
                     per_passage_overhead_tokens=0,
+                    token_counter=estimate_dense_tokens,
                 )
                 if tight_selected:
                     chosen, rendered = self._fit_passages_to_block(
@@ -1607,7 +1689,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                         source=source,
                         fulltext_evidence_id=fulltext_evidence_id,
                         selected=tight_selected,
-                        max_block_chars=max_block_chars,
+                        budget=budget,
                     )
         if not chosen:
             return None

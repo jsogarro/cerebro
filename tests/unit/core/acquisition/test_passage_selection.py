@@ -12,6 +12,7 @@ import pytest
 from src.core.acquisition.passages import (
     ReadPassage,
     SelectedPassage,
+    estimate_dense_tokens,
     passage_windows,
     select_passages,
 )
@@ -332,3 +333,22 @@ def test_select_passages_handles_empty_query_one_sentence_no_boundary_and_empty_
     # Zero budget or zero k returns empty
     assert select_passages("result", one_win, k=0, token_budget=500) == []
     assert select_passages("result", one_win, k=3, token_budget=0) == []
+
+
+def test_estimate_dense_tokens_prices_dense_notation_higher_than_prose() -> None:
+    assert estimate_dense_tokens("") == 0
+    prose = "The experimental study evaluated retrieval accuracy across twelve scientific domains."
+    dense = "Eq.(7): F1=0.847±0.012, n=1,428, p<1e-4, arXiv:2401.08912v2, MMLU=86.3% [12,17]."
+    assert len(dense) <= len(prose)
+    assert estimate_dense_tokens(dense) > estimate_dense_tokens(prose)
+
+    _raw, _spans, wins = _windows_from_pages([dense, prose], max_chars=200)
+    tight_budget = estimate_dense_tokens(prose)
+    selected = select_passages(
+        "retrieval accuracy F1 MMLU",
+        wins,
+        k=2,
+        token_budget=tight_budget,
+        token_counter=estimate_dense_tokens,
+    )
+    assert [p.text for p in selected] == [prose]

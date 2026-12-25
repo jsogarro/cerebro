@@ -8,7 +8,7 @@ ever crossing a page boundary or splitting a character.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final, final
 
@@ -27,6 +27,42 @@ DEFAULT_TOP_K_PASSAGES: Final[int] = 3
 
 _SENTENCE_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"(?<=[.!?])\s+|\n+")
 _WORD_BOUNDARY_RE: Final[re.Pattern[str]] = re.compile(r"\S+\s*|\s+")
+_HEX_RUN_RE: Final[re.Pattern[str]] = re.compile(r"[0-9a-fA-F]{16,}")
+_DENSE_TOKEN_UNIT_RE: Final[re.Pattern[str]] = re.compile(
+    r"[0-9a-fA-F]{16,}|[A-Za-z]+|[0-9]|[^\sA-Za-z0-9]"
+)
+
+
+def estimate_dense_tokens(text: str) -> int:
+    """Estimate subword tokens with BPE-aware pricing for dense passage text.
+
+    Models single-digit BPE tokenizers (e.g., DeepSeek V3, Llama 3, Qwen) and
+    cl100k/o200k without external files: lowercase/title-case words stay near
+    one token, while digits, hex identifiers, punctuation, acronyms, CamelCase,
+    and non-ASCII symbols count densely.
+    """
+    if not text:
+        return 0
+    total = 0
+    for match in _DENSE_TOKEN_UNIT_RE.finditer(text):
+        tok = match.group(0)
+        if (
+            len(tok) >= 16
+            and _HEX_RUN_RE.fullmatch(tok)
+            and any(ch.isdigit() for ch in tok)
+        ):
+            total += (len(tok) * 3 + 3) // 4
+        elif tok.isascii() and tok.isalpha():
+            n = len(tok)
+            if tok.islower() or (tok[0].isupper() and tok[1:].islower()):
+                total += 1 if n <= 8 else (n + 5) // 6
+            else:
+                total += (n + 1) // 2
+        elif tok.isascii():
+            total += 1
+        else:
+            total += len(tok.encode("utf-8"))
+    return max(1, total)
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +269,7 @@ def select_passages(
     k: int = DEFAULT_TOP_K_PASSAGES,
     token_budget: int,
     per_passage_overhead_tokens: int = 0,
+    token_counter: Callable[[str], int] = estimate_prompt_tokens,
 ) -> list[SelectedPassage]:
     """Select up to ``k`` lexically relevant passages within ``token_budget``.
 
@@ -267,7 +304,7 @@ def select_passages(
     for pos, score, win in scored:
         if len(chosen) >= k:
             break
-        cost = estimate_prompt_tokens(win.text) + per_passage_overhead_tokens
+        cost = token_counter(win.text) + per_passage_overhead_tokens
         if used_tokens + cost > token_budget:
             continue
         chosen.append(
@@ -295,6 +332,7 @@ __all__ = [
     "PassageWindow",
     "ReadPassage",
     "SelectedPassage",
+    "estimate_dense_tokens",
     "passage_windows",
     "select_passages",
 ]
