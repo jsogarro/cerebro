@@ -593,3 +593,29 @@ async def test_live_owner_check_excludes_separate_budget_classes_from_agent_tool
             "agent_tool_invocations": 1,
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_offline_deterministic_route_check_exercises_report_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Breaking the report route's metadata resolution must drop the offline after-check to 0 minted."""
+    from src.api.routes import reports as report_routes
+
+    mod = _load_script_module()
+
+    async def broken_metadata_source(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(
+        report_routes, "_resolve_citation_metadata_source", broken_metadata_source
+    )
+
+    payload = await mod._run_offline_dry_check(max_citations=30)
+
+    assert payload["deterministic_route_check"]["after"]["minted"] == 0
+    assert (
+        payload["deterministic_route_check"]["after"]["metadata_missing"]
+        == payload["deterministic_route_check"]["before"]["metadata_missing"]
+        >= 1
+    )

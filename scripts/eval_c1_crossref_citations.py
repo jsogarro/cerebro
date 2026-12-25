@@ -28,13 +28,16 @@ import os
 import sys
 import tempfile
 from collections import Counter
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import httpx
+from fastapi import BackgroundTasks
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
@@ -69,6 +72,8 @@ from src.agents.integrations.mcp_tool_specs import (  # noqa: E402
     TOOL_RESOLVE_DOI,
     ResearchToolSet,
 )
+from src.api.routes import reports as report_routes  # noqa: E402
+from src.api.routes.reports import CreateReportRequest, ReportResponse  # noqa: E402
 from src.core.acquisition.snapshots import FilesystemSnapshotStore  # noqa: E402
 from src.core.acquisition.sources import SourceType  # noqa: E402
 from src.core.budget import TOOL_BUDGET_CLASSES  # noqa: E402
@@ -94,10 +99,12 @@ from src.core.contracts import (  # noqa: E402
 )
 from src.core.contracts.citation import BindingGapReason, CitationStatus  # noqa: E402
 from src.mcp.tools.citation_tool import CitationTool  # noqa: E402
+from src.middleware.tenant_context import TenantContext  # noqa: E402
 from src.models.db.artifact import AgentArtifact  # noqa: E402
 from src.models.db.base import Base  # noqa: E402
 from src.models.db.claim_support import AgentClaimSupport  # noqa: E402
 from src.models.db.evidence import AgentEvidence  # noqa: E402
+from src.models.db.generated_report import GeneratedReport, ReportFormat  # noqa: E402
 from src.models.db.research_project import (  # noqa: E402
     ProjectStatus,
     ResearchProject,
@@ -111,9 +118,11 @@ from src.repositories.claim_support_repository import (  # noqa: E402
     ClaimSupportRepository,
 )
 from src.repositories.evidence_repository import EvidenceRepository  # noqa: E402
+from src.repositories.report_repository import ReportRepository  # noqa: E402
 from src.repositories.tool_invocation_repository import (  # noqa: E402
     ToolInvocationRepository,
 )
+from src.services.report_config import ReportSettings  # noqa: E402
 
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
 
@@ -128,19 +137,14 @@ class _LiveCheckConfig:
     max_projects: int
 
 
-def _status_counts(bound: Any) -> dict[str, int]:
+def _status_counts_from_response(response: ReportResponse) -> dict[str, int]:
     counts: Counter[str] = Counter()
-    if bound is None:
-        return {
-            "minted": 0,
-            "minted_partial": 0,
-            "incomplete": 0,
-            "metadata_missing": 0,
-        }
-    for rec in bound.result.records:
-        counts[rec.status.value] += 1
-    for gap in bound.result.gaps:
-        if gap.reason is BindingGapReason.METADATA_MISSING:
+    for rec in response.citations:
+        status_val = rec.get("status")
+        if isinstance(status_val, str):
+            counts[status_val] += 1
+    for gap in response.citation_gaps:
+        if gap.get("reason") == BindingGapReason.METADATA_MISSING.value:
             counts["metadata_missing"] += 1
     return {
         "minted": counts[CitationStatus.MINTED.value],
@@ -148,6 +152,98 @@ def _status_counts(bound: Any) -> dict[str, int]:
         "incomplete": counts[CitationStatus.INCOMPLETE.value],
         "metadata_missing": counts["metadata_missing"],
     }
+
+
+def _minted_rows_from_response(
+    run_id: str, response: ReportResponse
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for rec in response.citations:
+        if rec.get("status") != CitationStatus.MINTED.value:
+            continue
+        authors = rec.get("authors") or []
+        first_author = authors[0] if authors else ""
+        year = rec.get("year") or ""
+        doi = rec.get("doi") or ""
+        rows.append(
+            {
+                "run_id": run_id,
+                "citation_id": rec.get("citation_id"),
+                "evidence_id": rec.get("evidence_id"),
+                "doi": doi,
+                "year": year,
+                "first_author": first_author,
+                "publisher_url": f"https://doi.org/{doi}" if doi else "",
+            }
+        )
+    return rows
+
+
+async def _post_offline_run_report(
+    factory: Any,
+    *,
+    run_id: str,
+    org_id: UUID,
+    user_id: UUID,
+    report_dir: Path,
+    snapshot_root: Path,
+    disable_crossref_source: bool = False,
+) -> ReportResponse:
+    report_settings = ReportSettings(
+        report_storage_path=str(report_dir),
+        template_path=str(PROJECT_ROOT / "src" / "templates" / "reports"),
+    )
+
+    async def _no_metadata_source(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch.object(
+                report_routes, "create_report_settings", lambda: report_settings
+            )
+        )
+        stack.enter_context(
+            patch.object(report_routes, "get_session_factory", lambda: factory)
+        )
+        stack.enter_context(
+            patch.object(settings, "SOURCE_SNAPSHOT_DIR", str(snapshot_root))
+        )
+        stack.enter_context(
+            patch.object(settings, "CLAIM_SUPPORT_FIXTURE_MANIFEST", None)
+        )
+        stack.enter_context(
+            patch.object(settings, "CLAIM_SUPPORT_FIXTURE_MANIFEST_SHA256", None)
+        )
+        if disable_crossref_source:
+            stack.enter_context(
+                patch.object(
+                    report_routes,
+                    "_resolve_citation_metadata_source",
+                    _no_metadata_source,
+                )
+            )
+        request = CreateReportRequest(
+            title="Offline Deterministic Route Check",
+            query="surface codes",
+            run_id=run_id,
+            formats=["html", "markdown"],
+        )
+        async with factory() as session:
+            tasks = BackgroundTasks()
+            pending = await report_routes.generate_report(
+                request, tasks, session, TenantContext(str(user_id), str(org_id))
+            )
+            await session.commit()
+        for task in tasks.tasks:
+            await task.func(*task.args, **task.kwargs)
+        async with factory() as session:
+            stored = await ReportRepository(session).get_report_with_formats(
+                pending.id, organization_id=org_id, user_id=user_id
+            )
+        if stored is None:
+            raise RuntimeError("Offline route check failed to store report")
+        return ReportResponse.from_db_report(stored)
 
 
 def _minted_rows_from_bound(run_id: str, bound: Any) -> list[dict[str, Any]]:
@@ -228,10 +324,13 @@ async def _run_offline_dry_check(max_citations: int) -> dict[str, Any]:
                 AgentToolInvocation.__table__,
                 AgentEvidence.__table__,
                 AgentClaimSupport.__table__,
+                GeneratedReport.__table__,
+                ReportFormat.__table__,
             ],
         )
 
     org_id = uuid4()
+    user_id = uuid4()
     run_id = "offline-dry-run-1"
     claim_text = "Surface codes reduce logical error rates exponentially with distance."
 
@@ -419,28 +518,28 @@ async def _run_offline_dry_check(max_citations: int) -> dict[str, Any]:
             )
             await session.commit()
 
-            before_bound = await bind_run_citations(
-                session,
-                run_id=run_id,
-                organization_id=org_id,
-                metadata_source=None,
-            )
-            preloaded = await preload_run_crossref_metadata(
-                session,
-                run_id=run_id,
-                organization_id=org_id,
-                snapshot_root=store.root,
-            )
-            after_bound = await bind_run_citations(
-                session,
-                run_id=run_id,
-                organization_id=org_id,
-                metadata_source=preloaded,
-            )
+        before_response = await _post_offline_run_report(
+            factory,
+            run_id=run_id,
+            org_id=org_id,
+            user_id=user_id,
+            report_dir=Path(tmp) / "reports_before",
+            snapshot_root=store.root,
+            disable_crossref_source=True,
+        )
+        after_response = await _post_offline_run_report(
+            factory,
+            run_id=run_id,
+            org_id=org_id,
+            user_id=user_id,
+            report_dir=Path(tmp) / "reports_after",
+            snapshot_root=store.root,
+            disable_crossref_source=False,
+        )
 
     await engine.dispose()
 
-    all_minted_rows = _minted_rows_from_bound(run_id, after_bound)
+    all_minted_rows = _minted_rows_from_response(run_id, after_response)
     minted_rows = all_minted_rows[:max_citations]
 
     citation_tool = CitationTool()
@@ -482,8 +581,8 @@ async def _run_offline_dry_check(max_citations: int) -> dict[str, Any]:
     return {
         "mode": "offline",
         "deterministic_route_check": {
-            "before": _status_counts(before_bound),
-            "after": _status_counts(after_bound),
+            "before": _status_counts_from_response(before_response),
+            "after": _status_counts_from_response(after_response),
         },
         "minted_citations": minted_rows,
         "coverage": {
