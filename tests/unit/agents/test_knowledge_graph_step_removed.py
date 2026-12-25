@@ -163,7 +163,12 @@ def _literature_reply() -> str:
     return json.dumps(
         {
             "literature_analysis": {
-                "key_findings": ["Scaling laws predict loss across compute budgets."],
+                "key_findings": [
+                    {
+                        "finding": "Scaling laws predict loss across compute budgets.",
+                        "refs": ["doi:10.1234/paper.1"],
+                    }
+                ],
                 "research_gaps": ["Limited evaluation on small domain corpora."],
                 "methodologies_used": ["Empirical scaling sweep"],
                 "quality_assessment": (
@@ -703,6 +708,26 @@ async def test_characterization_only_planned_keys_and_comparative_confidence_cha
     expected_lit = deepcopy(_BEFORE_LITERATURE_OUTPUT)
     del expected_lit["knowledge_graph"]
     del expected_lit["gap_analysis"]["knowledge_graph_insights"]
+    expected_lit["finding_sources"] = [
+        {
+            "evidence_ids": [],
+            "finding": "Scaling laws predict loss across compute budgets.",
+            "refs": ["doi:10.1234/paper.1"],
+        }
+    ]
+    expected_lit["ungrounded_findings"] = []
+    expected_lit["sources_cited"] = deepcopy(expected_lit["sources_found"])
+    expected_lit["selection_diagnostics"].update(
+        {
+            "instruction_tokens": 432,
+            "evidence_budget_tokens": 97568,
+            "prompt_tokens_estimated": 535,
+            "findings_total": 1,
+            "findings_grounded": 1,
+            "refs_not_shown": 0,
+            "refs_unknown": 0,
+        }
+    )
 
     assert lit_result.status == "success"
     assert lit_result.confidence == pytest.approx(_BEFORE_LITERATURE_CONFIDENCE)

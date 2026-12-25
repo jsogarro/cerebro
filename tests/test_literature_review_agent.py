@@ -13,6 +13,7 @@ from src.agents.models import AgentResult, AgentTask
 from src.agents.schemas.literature_review import (
     AcademicSource,
 )
+from src.core.acquisition.search_result import source_ref
 from src.core.config import settings
 
 
@@ -25,7 +26,7 @@ def _mock_gemini_two_call(
 ):
     """Stub a search that retrieved ``sources`` and a model reply analysing them.
 
-    Returns ``(mcp_integration, model_reply)`` for ``_agent``.
+    Returns ``(mcp_integration, reply_builder)`` for ``_agent``.
     """
     mcp = MagicMock(enable_fallback=False)
     mcp.search_academic_sources = AsyncMock(
@@ -40,25 +41,40 @@ def _mock_gemini_two_call(
         }
     )
     mcp.format_citations = AsyncMock(return_value={"citations": []})
-    reply = json.dumps(
-        {
-            "literature_analysis": {
-                "key_findings": key_findings or [],
-                "research_gaps": research_gaps or [],
-                "methodologies_used": methodologies_used or [],
-                "quality_assessment": quality_assessment,
+
+    def _build_reply(prompt: str = "") -> str:
+        shown_refs = [
+            line.split("Ref:", 1)[1].strip()
+            for line in prompt.splitlines()
+            if line.startswith("Ref:")
+        ]
+        bound_findings = [
+            {"finding": f, "refs": shown_refs[:1]} for f in (key_findings or [])
+        ]
+        return json.dumps(
+            {
+                "literature_analysis": {
+                    "key_findings": bound_findings,
+                    "research_gaps": research_gaps or [],
+                    "methodologies_used": methodologies_used or [],
+                    "quality_assessment": quality_assessment,
+                }
             }
-        }
-    )
-    return mcp, reply
+        )
+
+    return mcp, _build_reply
 
 
 def _agent(grounded, **kwargs):
     from src.agents.literature_review_agent import LiteratureReviewAgent
 
-    mcp, reply = grounded
+    mcp, reply_builder = grounded
     agent = LiteratureReviewAgent(config={"mcp_integration": mcp}, **kwargs)
-    agent._send_with_routing = AsyncMock(return_value=(reply, 0.9))
+
+    async def _send(prompt: str, *_args, **_kwargs):
+        return reply_builder(prompt), 0.9
+
+    agent._send_with_routing = AsyncMock(side_effect=_send)
     return agent
 
 
@@ -443,10 +459,20 @@ class TestToolPathSearchesForReal:
         "abstract": "We show that graph neural networks forecast inflation.",
         "url": "https://arxiv.org/abs/2401.00001",
     }
-    ANALYSIS = (
-        '{"literature_analysis": {"key_findings": ["GNNs forecast inflation"], '
-        '"research_gaps": ["No out-of-sample test"], "methodologies_used": [], '
-        '"quality_assessment": "One retrieved source"}}'
+    ANALYSIS = json.dumps(
+        {
+            "literature_analysis": {
+                "key_findings": [
+                    {
+                        "finding": "GNNs forecast inflation",
+                        "refs": [source_ref(SOURCE)],
+                    }
+                ],
+                "research_gaps": ["No out-of-sample test"],
+                "methodologies_used": [],
+                "quality_assessment": "One retrieved source",
+            }
+        }
     )
 
     @staticmethod

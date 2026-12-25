@@ -9,6 +9,7 @@ result is read back by SQL, because what the database holds is the subject.
 
 import asyncio
 import dataclasses
+import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -66,12 +67,29 @@ SOURCE = {
     "url": ARXIV_URL,
     "source": "arxiv",
 }
-ANALYSIS_JSON = (
-    '{"literature_analysis": {"key_findings": ["GNNs forecast inflation"], '
-    '"research_gaps": ["No out-of-sample test"], '
-    '"methodologies_used": ["Graph neural networks"], '
-    '"quality_assessment": "One retrieved source"}}'
-)
+
+
+def _analysis_for_prompt(prompt: str, *_args: Any, **_kwargs: Any) -> tuple[str, float]:
+    refs = [
+        line.split("Ref:", 1)[1].strip()
+        for line in prompt.splitlines()
+        if line.startswith("Ref:")
+    ]
+    return (
+        json.dumps(
+            {
+                "literature_analysis": {
+                    "key_findings": [
+                        {"finding": "GNNs forecast inflation", "refs": refs[:1]}
+                    ],
+                    "research_gaps": ["No out-of-sample test"],
+                    "methodologies_used": ["Graph neural networks"],
+                    "quality_assessment": "One retrieved source",
+                }
+            }
+        ),
+        0.9,
+    )
 
 
 @dataclass
@@ -207,7 +225,7 @@ async def _run_to_completion(
     monkeypatch.setattr(bridge_module.settings, "MULTI_PROVIDER_ROUTING_ENABLED", False)
     # Network edges: no test may reach a real model provider.
     monkeypatch.setattr(ModelRouter, "route_and_generate", _forbidden_provider_call)
-    model_call = AsyncMock(return_value=(ANALYSIS_JSON, 0.9))
+    model_call = AsyncMock(side_effect=_analysis_for_prompt)
     monkeypatch.setattr(LiteratureReviewAgent, "_send_with_routing", model_call)
     # Non-None, so the run takes the production branch an LLM deployment takes.
     gemini = AsyncMock()

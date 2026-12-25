@@ -119,7 +119,12 @@ from src.services.prompts import agent_prompts
 LITERATURE_ANALYSIS_JSON = json.dumps(
     {
         "literature_analysis": {
-            "key_findings": ["Graph models improve forecasting accuracy."],
+            "key_findings": [
+                {
+                    "finding": "Graph models improve forecasting accuracy.",
+                    "refs": ["doi:10.1000/test-comp"],
+                }
+            ],
             "research_gaps": ["Limited cross-market evaluation."],
             "methodologies_used": ["Time-series cross-validation"],
             "quality_assessment": "Strong empirical grounding.",
@@ -1386,9 +1391,29 @@ class TestPlanPathCompletesWithAdmittedPins:
                 self, request: Any, *, routing_decision: dict[str, Any]
             ) -> ModelResponse:
                 sent.append(request.prompt)
+                shown_refs = [
+                    line.split("Ref:", 1)[1].strip()
+                    for line in (request.prompt or "").splitlines()
+                    if line.startswith("Ref:")
+                ]
+                reply = json.dumps(
+                    {
+                        "literature_analysis": {
+                            "key_findings": [
+                                {
+                                    "finding": "Graph models improve forecasting accuracy.",
+                                    "refs": shown_refs[:1],
+                                }
+                            ],
+                            "research_gaps": ["Limited cross-market evaluation."],
+                            "methodologies_used": ["Time-series cross-validation"],
+                            "quality_assessment": "Strong empirical grounding.",
+                        }
+                    }
+                )
                 return ModelResponse(
                     request_id=request.request_id,
-                    content=LITERATURE_ANALYSIS_JSON,
+                    content=reply,
                     model_name="gemini-2.5-pro",
                     provider="gemini",
                     prompt_tokens=100,

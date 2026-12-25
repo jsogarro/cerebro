@@ -262,7 +262,7 @@ async def test_clean_launch_commits_snapshot_with_g26_prompt_pins_and_dispatches
 
         expected_pin = get_agent_prompt_pin("literature_review")
         assert expected_pin is not None
-        assert expected_pin.version == "1.1.0"
+        assert expected_pin.version == "1.2.0"
         assert expected_pin.content_sha256 is not None
 
         async with sqlite_factory() as session:
@@ -275,7 +275,7 @@ async def test_clean_launch_commits_snapshot_with_g26_prompt_pins_and_dispatches
             pinned = PinnedVersions.model_validate(snapshot.pinned_versions)
             assert (
                 pinned.version_of(PinnedComponentKind.PROMPT, expected_pin.component_id)
-                == "1.1.0"
+                == "1.2.0"
             )
             assert (
                 pinned.content_hash_of(
