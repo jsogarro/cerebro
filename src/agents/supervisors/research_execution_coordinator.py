@@ -56,6 +56,7 @@ class ResearchExecutionCoordinator:
 
             if response:
                 state.worker_results["literature_review"] = response.talkhier_content
+                state.current_pass_worker_completions += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state
@@ -91,6 +92,7 @@ class ResearchExecutionCoordinator:
 
             if response:
                 state.worker_results["methodology"] = response.talkhier_content
+                state.current_pass_worker_completions += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state
@@ -128,6 +130,7 @@ class ResearchExecutionCoordinator:
 
             if response:
                 state.worker_results["comparative_analysis"] = response.talkhier_content
+                state.current_pass_worker_completions += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state
@@ -167,6 +170,7 @@ class ResearchExecutionCoordinator:
 
             if response:
                 state.worker_results["synthesis"] = response.talkhier_content
+                state.current_pass_worker_completions += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state
@@ -200,6 +204,7 @@ class ResearchExecutionCoordinator:
 
             if response:
                 state.worker_results["citation"] = response.talkhier_content
+                state.current_pass_worker_completions += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state

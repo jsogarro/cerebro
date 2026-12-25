@@ -14,6 +14,12 @@ from src.cli.client import APIError, ResearchAPIClient
 from src.cli.formatters import print_error, print_success
 
 
+def _format_cost(value: Any) -> str:
+    if value is None or isinstance(value, bool):
+        return "n/a"
+    return f"${value:.4f}"
+
+
 @click.group(name="agents")
 def agents_group() -> None:
     """Agent Framework API commands."""
@@ -112,12 +118,12 @@ def route_command(ctx: Context, query_text: str, strategy: str) -> None:
                 )
                 table.add_row("Selected Models", models or "N/A")
                 table.add_row(
-                    "Estimated Cost", f"${result.get('estimated_cost', 0):.4f}"
+                    "Estimated Cost", _format_cost(result.get("estimated_cost"))
                 )
                 table.add_row("Strategy", result.get("strategy", "N/A"))
                 supervisors = ", ".join(
                     a["supervisor_type"]
-                    for a in result.get("supervisor_allocations", [])
+                    for a in (result.get("supervisor_allocations") or [])
                 )
                 table.add_row("Supervisors", supervisors)
 
@@ -157,15 +163,15 @@ def estimate_command(ctx: Context, query_text: str, domains: tuple[str, ...]) ->
 
                 breakdown = result.get("breakdown") or {}
                 table.add_row(
-                    "Model Inference", f"${breakdown.get('model_costs', 0):.4f}"
+                    "Model Inference", _format_cost(breakdown.get("model_costs"))
                 )
                 table.add_row(
                     "Agent Coordination",
-                    f"${breakdown.get('coordination_overhead', 0):.4f}",
+                    _format_cost(breakdown.get("coordination_overhead")),
                 )
                 table.add_row(
                     "[bold]Total Estimate[/bold]",
-                    f"[bold]${result.get('estimated_cost', 0):.4f}[/bold]",
+                    f"[bold]{_format_cost(result.get('estimated_cost'))}[/bold]",
                 )
 
                 console.print(table)
