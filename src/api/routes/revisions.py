@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.agents.critique.model import ReviewModel
+from src.agents.critique.model import GeminiReviewModel, ReviewModel
 from src.api.routes.critiques import (
     NO_STORE,
     _cipher,
@@ -33,9 +33,13 @@ from src.middleware.tenant_context import (
     get_tenant_context,
     owner_ids,
 )
+from src.models.db.document_revision import DOCUMENT_REVISIONS
 from src.models.db.job_constants import ACTIVE_STATUSES
 from src.models.db.session import SessionDep
 from src.repositories.critique_repository import CritiqueRepository, active_model_jobs
+from src.repositories.model_call_reservation_repository import (
+    ModelCallReservationRepository,
+)
 from src.repositories.revision_repository import (
     ItemView,
     RevisionRepository,
@@ -44,6 +48,7 @@ from src.repositories.revision_repository import (
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 from src.services import critique_service
 from src.services import revision_service as service
+from src.services.document_fence import is_fence_intact
 from src.services.document_jobs import (
     MODEL_ADMIT_LOCK,
     MODEL_JOB_KINDS,
@@ -258,6 +263,14 @@ async def start_revision(
     with _queue_slot(state):
         # Built before anything is reserved, so a setup failure leaves no row and no spent quota.
         model, verifier = models_factory()
+        for candidate in (model, verifier):
+            if (
+                isinstance(candidate, GeminiReviewModel)
+                and candidate.model_id != body.consent.model_id
+            ):
+                raise _error(
+                    status.HTTP_503_SERVICE_UNAVAILABLE, "provider_model_mismatch"
+                )
         units = service.reserved_units(n_findings)
         try:
             ledger_id = await admit(
@@ -293,6 +306,35 @@ async def start_revision(
             # rolls back with this request, so nothing is reserved.
             raise _missing() from None
         revision_id, created_at = row.id, row.created_at
+        journal = ModelCallReservationRepository(
+            session_factory,
+            organization_id=ids.organization_id,
+            owner=critique_service.make_document_job_owner(
+                "revision",
+                revision_id,
+                reserved_units=row.reserved_units,
+                model_id=row.model_id,
+            ),
+        )
+        if isinstance(model, GeminiReviewModel) or isinstance(
+            verifier, GeminiReviewModel
+        ):
+            govern = critique_service.make_document_job_governor(
+                journal=journal,
+                model_id=row.model_id,
+                fence_check=lambda: is_fence_intact(
+                    session_factory,
+                    document_id=critique.document_id,
+                    organization_id=ids.organization_id,
+                    user_id=ids.user_id,
+                    table=DOCUMENT_REVISIONS,
+                    job_id=revision_id,
+                ),
+            )
+            if isinstance(model, GeminiReviewModel):
+                model = model.governed(govern)
+            if isinstance(verifier, GeminiReviewModel):
+                verifier = verifier.governed(govern)
 
         def schedule() -> None:
             task = asyncio.create_task(
@@ -308,6 +350,7 @@ async def start_revision(
                     model=model,
                     verifier=verifier,
                     similarity_check_id=check_id,
+                    journal=journal,
                 ),
                 name=f"revision:{critique_id}:{revision_id}",
             )

@@ -38,6 +38,7 @@ from src.models.db.similarity_check import SimilarityCheck, SimilarityMatch
 from src.models.db.uploaded_document import UploadedDocument
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.evidence_repository import EvidenceRepository
+from src.repositories.model_call_reservation_repository import reconcile_locked_owners
 
 AsyncHook = Callable[[], Awaitable[None]]
 SessionFactory = Callable[[], Any]
@@ -216,16 +217,18 @@ async def _delete_derived_records(
     session: AsyncSession, document_ids: Sequence[uuid.UUID]
 ) -> tuple[str, ...]:
     """Explicitly lock and remove all owned derived records in deterministic job-ID order."""
-    critique_ids = list(
-        (
-            await session.scalars(
-                select(DocumentCritique.id)
+    critique_rows = [
+        (row[0], row[1])
+        for row in (
+            await session.execute(
+                select(DocumentCritique.id, DocumentCritique.organization_id)
                 .where(DocumentCritique.document_id.in_(document_ids))
                 .order_by(DocumentCritique.id)
                 .with_for_update()
             )
         ).all()
-    )
+    ]
+    critique_ids = [row[0] for row in critique_rows]
     check_ids = list(
         (
             await session.scalars(
@@ -236,20 +239,35 @@ async def _delete_derived_records(
             )
         ).all()
     )
-    revision_ids = (
-        list(
-            (
-                await session.scalars(
-                    select(DocumentRevision.id)
+    revision_rows = (
+        [
+            (row[0], row[1])
+            for row in (
+                await session.execute(
+                    select(DocumentRevision.id, DocumentRevision.organization_id)
                     .where(DocumentRevision.critique_id.in_(critique_ids))
                     .order_by(DocumentRevision.id)
                     .with_for_update()
                 )
             ).all()
-        )
+        ]
         if critique_ids
         else []
     )
+    revision_ids = [row[0] for row in revision_rows]
+
+    owners_by_org: dict[uuid.UUID, list[str]] = {}
+    for cid, org_id in critique_rows:
+        owners_by_org.setdefault(org_id, []).append(f"critique:{cid}")
+    for rid, org_id in revision_rows:
+        owners_by_org.setdefault(org_id, []).append(f"revision:{rid}")
+    for org_id, owner_ids in owners_by_org.items():
+        await reconcile_locked_owners(
+            session,
+            organization_id=org_id,
+            owner_kind="document_job",
+            owner_ids=owner_ids,
+        )
 
     match_conditions = [SimilarityMatch.source_document_id.in_(document_ids)]
     if check_ids:

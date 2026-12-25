@@ -29,6 +29,7 @@ from src.models.db.job_constants import (
 )
 from src.models.db.session import tenant_session
 from src.models.db.uploaded_document import UsageLedger
+from src.repositories.model_call_reservation_repository import OwnerLostError
 from src.services.document_fence import AsyncHook, lock_and_verify_for_commit
 
 __all__ = [
@@ -41,6 +42,7 @@ __all__ = [
     "JobLimits",
     "Outcome",
     "QuotaExceeded",
+    "ReconcilableJournal",
     "SessionFactory",
     "admit",
     "cancel_all",
@@ -72,6 +74,10 @@ class DependentPersist(Protocol[_T_contra]):
         *,
         live_dependents: set[uuid.UUID] | None = None,
     ) -> Awaitable[Outcome]: ...
+
+
+class ReconcilableJournal(Protocol):
+    async def reconcile_owner(self) -> Any: ...
 
 
 @dataclass(frozen=True)
@@ -423,6 +429,24 @@ async def _finish(
             await _fail(job, expected="running", reason="internal_error")
 
 
+async def _reconcile_journal(
+    journal: ReconcilableJournal | None, job_id: uuid.UUID
+) -> None:
+    """Close any open model-call rows left by a failed settle; ignore a deleted job."""
+    if journal is None:
+        return
+    try:
+        await asyncio.shield(journal.reconcile_owner())
+    except OwnerLostError:
+        logger.info("document_job_reconcile_owner_lost", job_id=str(job_id))
+    except (SQLAlchemyError, OSError) as exc:
+        logger.warning(
+            "document_job_reconcile_failed",
+            job_id=str(job_id),
+            error_type=type(exc).__name__,
+        )
+
+
 @overload
 async def run_job(
     *,
@@ -440,6 +464,7 @@ async def run_job(
     dependent_document_ids: None = None,
     on_parent_locked: AsyncHook | None = None,
     missing_parent_reason: str = "interrupted",
+    journal: ReconcilableJournal | None = None,
 ) -> None: ...
 
 
@@ -460,6 +485,7 @@ async def run_job(
     dependent_document_ids: Callable[[_T], Sequence[uuid.UUID]],
     on_parent_locked: AsyncHook | None = None,
     missing_parent_reason: str = "interrupted",
+    journal: ReconcilableJournal | None = None,
 ) -> None: ...
 
 
@@ -479,6 +505,7 @@ async def run_job(
     dependent_document_ids: Callable[[_T], Sequence[uuid.UUID]] | None = None,
     on_parent_locked: AsyncHook | None = None,
     missing_parent_reason: str = "interrupted",
+    journal: ReconcilableJournal | None = None,
 ) -> None:
     """Run ``work`` under the deadline and persist its result, moving status by CAS.
 
@@ -497,6 +524,7 @@ async def run_job(
         missing_parent_reason,
     )
     fail = functools.partial(_fail, job)
+    started = False
     try:
         async with semaphore:
             elapsed = (datetime.now(UTC) - _aware(created_at)).total_seconds()
@@ -505,23 +533,46 @@ async def run_job(
                 return
             if not await _start(job):
                 return
+            started = True
             try:
-                async with asyncio.timeout(remaining) as deadline:
-                    result = await work()
-            except TimeoutError:
-                # A TimeoutError that work raised itself is not the deadline.
-                reason = "deadline_exceeded" if deadline.expired() else "internal_error"
-                logger.warning("document_job_failed", job_id=str(job_id), reason=reason)
-                await fail(expected="running", reason=reason)
-                return
-            await _finish(
-                job,
-                result,
-                persist,
-                dependent_document_ids=dependent_document_ids,
-                on_parent_locked=on_parent_locked,
-            )
+                try:
+                    async with asyncio.timeout(remaining) as deadline:
+                        result = await work()
+                except TimeoutError:
+                    # A TimeoutError that work raised itself is not the deadline.
+                    reason = (
+                        "deadline_exceeded" if deadline.expired() else "internal_error"
+                    )
+                    logger.warning(
+                        "document_job_failed", job_id=str(job_id), reason=reason
+                    )
+                    await fail(expected="running", reason=reason)
+                    return
+                await _finish(
+                    job,
+                    result,
+                    persist,
+                    dependent_document_ids=dependent_document_ids,
+                    on_parent_locked=on_parent_locked,
+                )
+            except (asyncio.CancelledError, Exception) as exc:
+                cancelled = isinstance(exc, asyncio.CancelledError)
+                reason = "interrupted" if cancelled else "internal_error"
+                logger.warning(
+                    "document_job_failed",
+                    job_id=str(job_id),
+                    reason=reason,
+                    error_type=type(exc).__name__,
+                )
+                with contextlib.suppress(Exception):
+                    await fail(expected="running", reason=reason)
+                if cancelled:
+                    raise
+            finally:
+                await _reconcile_journal(journal, job_id)
     except (asyncio.CancelledError, Exception) as exc:
+        if started:
+            raise
         cancelled = isinstance(exc, asyncio.CancelledError)
         reason = "interrupted" if cancelled else "internal_error"
         logger.warning(

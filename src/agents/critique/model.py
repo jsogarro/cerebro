@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -28,12 +28,24 @@ class ProviderCallError(RuntimeError):
     """A provider call failed; the message is only the exception type name."""
 
 
+class UngovernedModelCallError(RuntimeError):
+    """A provider send was attempted without a bound model-call governor."""
+
+
+UngovernedModelCall = UngovernedModelCallError
+
+
 @dataclass(frozen=True)
 class ModelReply:
     text: str
     finish_reason: str
     input_tokens: int | None
     output_tokens: int | None
+    total_tokens: int | None = None
+
+
+ModelSend = Callable[[str], Awaitable[ModelReply]]
+ModelGovernor = Callable[[str, ModelSend], Awaitable[ModelReply]]
 
 
 class ReviewModel(Protocol):
@@ -52,7 +64,13 @@ def refuse_if_tracing() -> None:
 class GeminiReviewModel:
     """One provider request per ``complete``: the chat model must not retry."""
 
-    def __init__(self, chat: ChatGoogleGenerativeAI, rate_limiter: Any) -> None:
+    def __init__(
+        self,
+        chat: ChatGoogleGenerativeAI,
+        rate_limiter: Any,
+        *,
+        govern: ModelGovernor | None = None,
+    ) -> None:
         # max_retries=0 means "SDK default" and 6 means six resends of the whole manuscript.
         if chat.max_retries != 1:
             raise ValueError(
@@ -62,20 +80,31 @@ class GeminiReviewModel:
             raise ValueError("chat.temperature must be set")
         self._chat = chat
         self._limiter = rate_limiter
+        self._govern = govern
         self.model_id = chat.model
         self.temperature = chat.temperature
 
+    def governed(self, govern: ModelGovernor) -> GeminiReviewModel:
+        """Return a copy bound to ``govern``."""
+        return GeminiReviewModel(self._chat, self._limiter, govern=govern)
+
+    async def _send(self, prompt: str) -> ModelReply:
+        message = await self._chat.ainvoke(prompt)
+        usage: Mapping[str, Any] = message.usage_metadata or {}
+        return ModelReply(
+            message.text,
+            str((message.response_metadata or {}).get("finish_reason", "")),
+            usage.get("input_tokens"),
+            usage.get("output_tokens"),
+            usage.get("total_tokens"),
+        )
+
     async def complete(self, prompt: str) -> ModelReply:
         refuse_if_tracing()
+        if self._govern is None:
+            raise UngovernedModelCall("GeminiReviewModel requires a bound governor")
         try:
             async with self._limiter.acquire():
-                message = await self._chat.ainvoke(prompt)
-            usage: Mapping[str, Any] = message.usage_metadata or {}
-            return ModelReply(
-                message.text,
-                str((message.response_metadata or {}).get("finish_reason", "")),
-                usage.get("input_tokens"),
-                usage.get("output_tokens"),
-            )
+                return await self._govern(prompt, self._send)
         except Exception as exc:
             raise ProviderCallError(type(exc).__name__) from None
