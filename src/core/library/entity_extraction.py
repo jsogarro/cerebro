@@ -92,6 +92,7 @@ SessionFactory = Callable[[], Any]
 DEFAULT_EXTRACTOR_VERSION: Final[str] = "l6-v1"
 DEFAULT_MAX_OUTPUT_TOKENS: Final[int] = 800
 DEFAULT_REQUEST_TIMEOUT_SECONDS: Final[int] = 45
+_PROMPT_FRAMING_TOKENS: Final[int] = 16
 
 _BATCH_TOKEN_CEILING: Final[int] = 1_000_000_000
 _SENTENCE_BOUNDARY_RE: Final[re.Pattern[str]] = re.compile(r"(?<=[.!?])\s+|\r?\n")
@@ -361,6 +362,14 @@ def verify_mentions(
     return VerificationResult(verified=tuple(verified), rejections=rejections)
 
 
+def _max_prompt_tokens(prompt: str) -> int:
+    """Upper bound on input tokens; byte-level BPE emits at most one token per UTF-8 byte."""
+    return (
+        max(estimate_prompt_tokens(prompt), len(prompt.encode("utf-8")))
+        + _PROMPT_FRAMING_TOKENS
+    )
+
+
 def render_entity_extraction_prompt(passage: str) -> str:
     """Render an escaped, delimited extraction prompt with the data rule before and after."""
     escaped = escape_for_delimited_prompt(passage)
@@ -497,7 +506,7 @@ class ModelEntityExtractor:
     ) -> ExtractionCallResult:
         """Reserve max cost on ``ledger``, invoke the named provider with no tools, and verify spans."""
         prompt = render_entity_extraction_prompt(passage)
-        prompt_tokens = estimate_prompt_tokens(prompt)
+        prompt_tokens = _max_prompt_tokens(prompt)
         estimated_tokens = prompt_tokens + self.max_output_tokens
         price = self._reserve_price(prompt_tokens)
         request = ModelRequest(

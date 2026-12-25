@@ -1276,6 +1276,76 @@ async def test_budget_reservation_stops_before_exceeding_cap_and_no_fallback(
     assert run_ledger.cost_used == Decimal("0")
 
 
+@pytest.mark.asyncio
+async def test_token_dense_emoji_passage_cannot_overrun_budget_on_first_call(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """Finding 1: reservation bounds UTF-8 byte-dense passages so the first call cannot exceed --max-cost-usd."""
+    from src.core.budget import estimate_prompt_tokens
+
+    org_id = uuid.uuid4()
+    store = FilesystemSnapshotStore(root=tmp_path / "snapshots")
+    emoji_passage = "😀" * 900
+
+    async with db_session_factory() as session:
+        await _seed_public_search_passage(
+            session,
+            store=store,
+            org_id=org_id,
+            run_id="run-emoji-cap",
+            text_body=emoji_passage,
+        )
+        await session.commit()
+
+    class _ByteMeteredProvider(_StubProvider):
+        async def generate(
+            self, request: ModelRequest, model_name: str | None = None
+        ) -> ModelResponse:
+            self.calls.append((request, model_name))
+            # Realistic byte-BPE tokenization for emojis (~3 tokens per 4-byte emoji)
+            # plus full output allowance.
+            prompt_tokens = len(request.prompt.encode("utf-8"))
+            completion_tokens = request.max_tokens
+            total_tokens = prompt_tokens + completion_tokens
+            return ModelResponse(
+                request_id=request.request_id,
+                content=json.dumps({"mentions": []}),
+                model_name=model_name or "stub-model",
+                provider=self._name,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                cost_estimate=(total_tokens / 1000.0) * self._cost_per_1k,
+                success=True,
+                finish_reason="stop",
+            )
+
+    provider = _ByteMeteredProvider([], cost_per_1k_tokens=0.01)
+    rendered_prompt = render_entity_extraction_prompt(emoji_passage)
+    naive_tokens = estimate_prompt_tokens(rendered_prompt) + 800
+    naive_cap = Decimal(str(provider.estimate_cost(naive_tokens, 0, "stub-model")))
+
+    summary = await extract_entities_batch(
+        organization_id=org_id,
+        session_factory=db_session_factory,
+        config=EntityExtractionConfig(
+            provider_name="stub_provider",
+            model_name="stub-model",
+            max_cost_usd=naive_cap,
+            provider=provider,
+            snapshot_store=store,
+            secret_provider=MappingSecretProvider({}),
+            extractor_version="v-emoji-cap",
+            max_output_tokens=800,
+        ),
+    )
+
+    assert len(provider.calls) == 0
+    assert summary.stopped_reason == "budget_exceeded"
+    assert summary.total_cost_usd <= naive_cap
+
+
 def test_unknown_provider_fails_closed_without_fallback() -> None:
     """An unknown provider name raises ValueError instead of falling back to Gemini."""
     from src.core.library.entity_extraction import build_single_provider
