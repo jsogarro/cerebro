@@ -6,7 +6,7 @@ Mirrors ``src.core.contracts.provenance.ToolInvocation``. Rows are mutable
 ``agent_task_attempts``.
 
 ``capability_decision_effect``, ``request_fingerprint``, and the nullable
-``capability_grant_id`` / ``capability_approval_id`` / ``capability_denial_reason``
+``capability_grant_id`` / ``capability_denial_reason``
 columns record the outcome of the capability check that governed this
 invocation (``src.core.contracts.capabilities.CapabilityDecision``). The
 CHECKs below are read directly off
@@ -17,10 +17,7 @@ reports the grant that got furthest through its checks even when it denies,
 because "your approval expired" is more actionable than "no matching grant".
 A CHECK requiring ``capability_grant_id IS NULL`` on every denial would
 therefore reject a real, correctly-formed denial. ``capability_denial_reason``
-is the one field that *is* a true biconditional on effect, and
-``capability_approval_id`` is one-directional (a denial never cites an
-approval; an allow may or may not, since approval is only required for
-sensitive sinks).
+is the one field that *is* a true biconditional on effect.
 
 ``capability_decision_effect`` and ``request_fingerprint`` are **nullable
 together**, for exactly one status: input validation runs before
@@ -123,11 +120,6 @@ class AgentToolInvocation(BaseModel, OptionalPromptBindingMixin):
     capability_grant_id: Mapped[str | None] = mapped_column(
         String(255),
         ForeignKey("agent_capability_grants.grant_id"),
-        nullable=True,
-    )
-    capability_approval_id: Mapped[str | None] = mapped_column(
-        String(255),
-        ForeignKey("agent_capability_approvals.approval_id"),
         nullable=True,
     )
     capability_denial_reason: Mapped[str | None] = mapped_column(
@@ -276,13 +268,6 @@ class AgentToolInvocation(BaseModel, OptionalPromptBindingMixin):
         CheckConstraint(
             "capability_decision_effect = 'deny' OR capability_denial_reason IS NULL",
             name="ck_agent_tool_invocation_allow_forbids_reason",
-        ),
-        # A DENY decision never cites an approval (the contract forbids it);
-        # an ALLOW decision may or may not, since approval is only required
-        # for sensitive sinks.
-        CheckConstraint(
-            "capability_decision_effect = 'allow' OR capability_approval_id IS NULL",
-            name="ck_agent_tool_invocation_deny_forbids_approval",
         ),
         CheckConstraint(
             "completed_at IS NULL OR completed_at >= requested_at",

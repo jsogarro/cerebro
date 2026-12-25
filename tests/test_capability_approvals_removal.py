@@ -1,0 +1,147 @@
+"""Capability approval persistence is removed while fail-closed contracts remain.
+
+No production path ever wrote ``agent_capability_approvals``. The ORM model,
+repository methods, ``agent_tool_invocations.capability_approval_id`` column
+and its constraints are deleted, and the migration that drops them is
+reversible. Contract-level approval enforcement (``CapabilityGrant`` validation
+and ``decide_without_approver``) remains intact.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+
+import src.models.db as db_models
+import src.models.db.capability as capability_model_module
+from src.models.db import AgentToolInvocation, Base
+from src.repositories.capability_repository import CapabilityRepository
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+MIGRATIONS_DIR = REPO_ROOT / "alembic" / "versions"
+DROP_REVISION = "f4c8a2e6b9d1"
+PARENT_REVISION = "e2b4d6f8a1c3"
+
+
+def _drop_migration() -> Path:
+    matches = list(MIGRATIONS_DIR.glob(f"{DROP_REVISION}_*.py"))
+    assert len(matches) == 1, matches
+    return matches[0]
+
+
+def _alembic_sql(*arguments: str) -> str:
+    environment = os.environ.copy()
+    environment.pop("ALEMBIC_CONFIG", None)
+    offline_url = "postgresql://user:pass@localhost/db"
+    environment["DATABASE_URL"] = offline_url
+    environment["MIGRATION_DATABASE_URL"] = offline_url
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "alembic",
+            "-c",
+            str(REPO_ROOT / "alembic.ini"),
+            *arguments,
+            "--sql",
+        ],
+        cwd=REPO_ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    return result.stdout
+
+
+def test_capability_approvals_table_and_model_exports_are_removed() -> None:
+    assert "agent_capability_approvals" not in Base.metadata.tables
+    assert not hasattr(capability_model_module, "AgentCapabilityApproval")
+    assert "AgentCapabilityApproval" not in capability_model_module.__all__
+    assert not hasattr(db_models, "AgentCapabilityApproval")
+    assert "AgentCapabilityApproval" not in db_models.__all__
+
+
+def test_tool_invocation_drops_capability_approval_column_and_constraint() -> None:
+    assert "capability_approval_id" not in AgentToolInvocation.__table__.columns
+    constraint_names = {c.name for c in AgentToolInvocation.__table__.constraints}
+    assert "ck_agent_tool_invocation_deny_forbids_approval" not in constraint_names
+    fk_targets = {
+        f"{fk.column.table.name}.{fk.column.name}"
+        for fk in AgentToolInvocation.__table__.foreign_keys
+    }
+    assert "agent_capability_approvals.approval_id" not in fk_targets
+
+
+def test_capability_repository_has_no_approval_methods() -> None:
+    assert not hasattr(CapabilityRepository, "create_approval")
+    assert not hasattr(CapabilityRepository, "list_approvals_for_grant")
+    assert hasattr(CapabilityRepository, "create_grant")
+    assert hasattr(CapabilityRepository, "get_grant")
+    assert hasattr(CapabilityRepository, "list_grants_for_task")
+
+
+def test_removed_approval_model_has_no_importers_in_src_or_tests() -> None:
+    for root in (REPO_ROOT / "src", REPO_ROOT / "tests"):
+        for path in root.rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module in {
+                    "src.models.db",
+                    "src.models.db.capability",
+                }:
+                    imported = {alias.name for alias in node.names}
+                    assert "AgentCapabilityApproval" not in imported, path
+
+
+def test_drop_migration_chains_after_parent_with_single_head() -> None:
+    source = _drop_migration().read_text(encoding="utf-8")
+    assert f'revision: str = "{DROP_REVISION}"' in source
+    assert f'down_revision: str | Sequence[str] | None = "{PARENT_REVISION}"' in source
+    script = ScriptDirectory.from_config(Config(str(REPO_ROOT / "alembic.ini")))
+    heads = script.get_heads()
+    assert heads == [DROP_REVISION]
+
+
+def test_offline_upgrade_drops_approval_column_constraints_policy_and_table() -> None:
+    sql = _alembic_sql("upgrade", f"{PARENT_REVISION}:{DROP_REVISION}")
+
+    assert "DROP CONSTRAINT ck_agent_tool_invocation_deny_forbids_approval" in sql
+    assert "DROP CONSTRAINT agent_tool_invocations_capability_approval_id_fkey" in sql
+    assert "DROP COLUMN capability_approval_id" in sql
+    assert (
+        "DROP POLICY IF EXISTS tenant_isolation_agent_capability_approvals "
+        "ON agent_capability_approvals" in sql
+    )
+    assert "DROP INDEX ix_agent_capability_approvals_deleted_at" in sql
+    assert "DROP INDEX idx_agent_capability_approval_org" in sql
+    assert "DROP TABLE agent_capability_approvals" in sql
+    assert "DROP TABLE agent_capability_grants" not in sql
+    assert "DROP TABLE agent_tool_invocations" not in sql
+
+
+def test_offline_downgrade_restores_approval_table_rls_and_invocation_column() -> None:
+    sql = _alembic_sql("downgrade", f"{DROP_REVISION}:{PARENT_REVISION}")
+
+    assert "CREATE TABLE agent_capability_approvals" in sql
+    assert "uq_agent_capability_approval_grant_fingerprint" in sql
+    assert "ck_agent_capability_approval_fingerprint_digest" in sql
+    assert "ck_agent_capability_approval_window" in sql
+    assert "CREATE INDEX idx_agent_capability_approval_org" in sql
+    assert "CREATE INDEX ix_agent_capability_approvals_deleted_at" in sql
+    assert "ALTER TABLE agent_capability_approvals ENABLE ROW LEVEL SECURITY" in sql
+    assert "CREATE POLICY tenant_isolation_agent_capability_approvals" in sql
+    assert "NULLIF(current_setting('app.current_org_id', true), '')::uuid" in sql
+    assert "ALTER TABLE agent_capability_approvals FORCE ROW LEVEL SECURITY" in sql
+    assert "ADD COLUMN capability_approval_id VARCHAR(255)" in sql
+    assert "agent_tool_invocations_capability_approval_id_fkey" in sql
+    assert "ck_agent_tool_invocation_deny_forbids_approval" in sql

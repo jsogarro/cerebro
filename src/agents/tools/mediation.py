@@ -563,10 +563,10 @@ class InMemoryToolAuditStore:
 def decide_without_approver(**kwargs: Any) -> CapabilityDecision:
     """Decide as :func:`decide_capability` does, with no approver in existence.
 
-    ``agent_capability_approvals`` has no production writer, so an approval a
-    caller hands in was not issued by anyone. It is dropped, and a grant that
-    needs one is denied as ``approval_unavailable`` rather than ``missing``:
-    the latter reads as "ask someone", which nobody can answer.
+    No approval store or approver exists, so an approval a caller hands in was
+    not issued by anyone. It is dropped, and a grant that needs one is denied
+    as ``approval_unavailable`` rather than ``missing``: the latter reads as
+    "ask someone", which nobody can answer.
     """
 
     kwargs.pop("approvals", None)

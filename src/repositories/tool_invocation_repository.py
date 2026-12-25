@@ -137,11 +137,6 @@ class ToolInvocationRepository:
                 if capability_decision is not None
                 else None
             ),
-            capability_approval_id=(
-                capability_decision.approval_id
-                if capability_decision is not None
-                else None
-            ),
             capability_denial_reason=(
                 capability_decision.denial_reason.value
                 if capability_decision is not None

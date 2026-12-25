@@ -917,10 +917,9 @@ class TestThePersistedRecordCarriesItsCapabilityDecision:
     """Without this, the durable half of the boundary cannot be written.
 
     4B's `ToolInvocationRepository.create_tool_invocation` requires a
-    `CapabilityDecision` — it sources five columns from it
+    `CapabilityDecision` — it sources four columns from it
     (`capability_decision_effect`, `capability_grant_id`,
-    `capability_approval_id`, `capability_denial_reason`,
-    `request_fingerprint`), none of which is derivable from the
+    `capability_denial_reason`, `request_fingerprint`), none of which is derivable from the
     `ToolInvocation`, by design. 4C's `ToolAuditStore.persist` did not carry
     one, so an adapter between them was unwritable — not for want of a database
     session, but for want of a parameter.

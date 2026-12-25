@@ -70,13 +70,13 @@ Nineteen tables extend `Base` directly and carry their own columns:
 | `work_snapshot_unlinks` | `id`, `PortableUUID` | no |
 | `library_passages` | `id`, `PortableUUID` | no |
 
-The other 20 tables extend `BaseModel`, so they have soft deletion. `generated_reports` and `report_formats` redeclare `id` as `postgresql.UUID(as_uuid=True)` with `uuid4` as the default instead of `PortableUUID`.
+The other 19 tables extend `BaseModel`, so they have soft deletion. `generated_reports` and `report_formats` redeclare `id` as `postgresql.UUID(as_uuid=True)` with `uuid4` as the default instead of `PortableUUID`.
 
 `register_append_only` (`src/models/db/append_only.py`) is a class decorator that registers `before_update` and `before_delete` listeners raising `AppendOnlyViolationError`. It covers ORM unit-of-work writes only. Migration `c3f5a1d7b209` installs the function `reject_append_only_mutation()` and `BEFORE UPDATE OR DELETE` triggers on `agent_run_events` and `agent_run_config_snapshots`; migration `5d04cec6c232` installs the same trigger on `agent_evidence` and `agent_claim_supports`; migration `c5a9e2f7d1b4` installs it on `agent_evaluation_results`; migration `c7e4f1a2b9d0` replaces the `agent_evidence` trigger function with `reject_agent_evidence_mutation()`, which admits one `UPDATE` shape (reducing an `uploaded_document` row's `locator` to its stored span with no other column changed) and rejects every other update and every delete with the same error. The triggers are created on PostgreSQL only. `agent_execution_authorities` is decorated too but has no trigger.
 
 ## Tables
 
-The models declare 44 tables.
+The models declare 43 tables.
 
 | Table | Model class | Module | Tenant column | RLS policy | Append-only | Owner subsystem |
 |---|---|---|---|---|---|---|
@@ -97,7 +97,6 @@ The models declare 44 tables.
 | `agent_run_events` | `AgentRunEvent` | `run_event.py` | `organization_id`, nullable | `tenant_isolation_agent_run_events` | yes | durable runs |
 | `agent_run_event_outbox` | `AgentRunEventOutbox` | `run_event.py` | `organization_id`, nullable | `tenant_isolation_agent_run_event_outbox` | no | durable runs |
 | `agent_capability_grants` | `AgentCapabilityGrant` | `capability.py` | `organization_id`, nullable | `tenant_isolation_agent_capability_grants` | no | tool boundary |
-| `agent_capability_approvals` | `AgentCapabilityApproval` | `capability.py` | `organization_id`, nullable | `tenant_isolation_agent_capability_approvals` | no | tool boundary |
 | `agent_tool_invocations` | `AgentToolInvocation` | `tool_invocation.py` | `organization_id`, nullable | `tenant_isolation_agent_tool_invocations` | no | tool boundary |
 | `model_call_reservations` | `ModelCallReservation` | `model_call_reservation.py` | `organization_id`, not null | `tenant_isolation_model_call_reservations` | no | model-call journal |
 | `agent_artifacts` | `AgentArtifact` | `artifact.py` | `organization_id`, nullable | `tenant_isolation_agent_artifacts` | no | tool boundary and evidence |
@@ -127,7 +126,7 @@ The models declare 44 tables.
 
 Authentication tables are described in [authentication and tenancy](04-authentication-and-tenancy.md), audit and alert tables in [security, audit and observability](12-security-audit-observability.md), research and checkpoint tables in [research execution](05-research-execution.md), report tables in [reports](11-reports.md), run and event tables in [durable runs and events](08-durable-runs-and-events.md) and capability, invocation, artifact, evidence and claim tables in [tool boundary and evidence](09-tool-boundary-and-evidence.md).
 
-Tables dropped by migrations and absent from the models: `api_keys`, `password_history`, `user_sessions` and `mfa_settings` (migration `f8c9d0e1a2b3`), `agent_tasks` (migration `d2e6f0a4b8c1`), and `oauth_accounts` (migration `e2b4d6f8a1c3`).
+Tables dropped by migrations and absent from the models: `api_keys`, `password_history`, `user_sessions` and `mfa_settings` (migration `f8c9d0e1a2b3`), `agent_tasks` (migration `d2e6f0a4b8c1`), `oauth_accounts` (migration `e2b4d6f8a1c3`), and `agent_capability_approvals` (migration `f4c8a2e6b9d1`).
 
 ### `users`
 
@@ -154,7 +153,7 @@ Columns: `workflow_id`, `project_id` (foreign key to `research_projects.id`), `r
 - `agent_runs`, `agent_run_tasks`, `agent_task_attempts`: the run, task and attempt lifecycle; see [durable runs and events](08-durable-runs-and-events.md).
 - `agent_run_config_snapshots`: the frozen configuration a run was admitted with, one row per run.
 - `agent_run_events`, `agent_run_event_outbox`: the ordered event log and its delivery outbox.
-- `agent_capability_grants`, `agent_capability_approvals`: capability grants issued at admission and approvals bound to a request fingerprint; see [tool boundary and evidence](09-tool-boundary-and-evidence.md).
+- `agent_capability_grants`: capability grants issued at admission; see [tool boundary and evidence](09-tool-boundary-and-evidence.md).
 - `agent_tool_invocations`: one row per mediated tool call, with idempotency key, trust labels, capability decision fields and lease columns.
 - `model_call_reservations`: one row per reserved model call attempt a governed owner makes. `reserve()` enforces per-owner token/cost and daily spend checks before inserting, so a budget rejection leaves no row. A failed pre-dispatch check attempts to release the reservation as `released_unsent`; if that write fails, the row can remain open until reconciliation (`model_invocation.py:308,423`; `model_call_reservation_repository.py:647,663`). It holds ids, counts and a price digest, never prompts or responses. A call settles once out of `open` as `settled_known` (reported usage), `settled_unknown` (reserved amounts kept as an uncertain bound) or `released_unsent` (provably never sent). `ModelCallReservationRepository` filters every read and write by organization, locks the owner row to serialize concurrent reservations, and fences settlement; `DirectExecutionService._model_call_journal` constructs it with `ResearchRunJournalOwner` for durable research runs, and the critique and revision routes construct it with `DocumentJobJournalOwner` (`src/repositories/document_job_journal.py`), writing `document_job` rows under `critique:<id>` and `revision:<id>`.
 - `agent_artifacts`: content-addressed outputs, including the final report of a run and source snapshots. Live `file://` snapshot artifacts point into `SOURCE_SNAPSHOT_DIR` (`src/core/acquisition/snapshots.py`); startup and `/ready` verify the store is readable, writable, and non-ephemeral in production. `scripts/backup_restore.py` captures a backup manifest under a PostgreSQL quiescence barrier (`pg_advisory_lock` + `REPEATABLE READ` + `SHARE` table locks on `agent_artifacts`, `agent_evidence`, `uploaded_documents`, `generated_reports`, `report_formats`), recording the Alembic revision, every live `file://` snapshot digest (skipping `invalidated` upload references), filesystem-backed `report_formats` exports, and non-secret key-version identifiers. `scripts/verify_restore.sh` restores into a disposable PostgreSQL container and snapshot directory, verifies every database-referenced digest byte-for-byte, and runs an authenticated run-evidence read.
@@ -166,7 +165,7 @@ Columns: `workflow_id`, `project_id` (foreign key to `research_projects.id`), `r
 
 ## Tenancy in the data layer
 
-Thirty-eight tables carry an `organization_id` column: `users`, `personal_access_tokens`, `research_projects`, `generated_reports`, `model_call_reservations`, the fourteen `agent_*` run, capability, invocation, artifact, evidence, claim, execution-authority and evaluation tables, the four work tables (`works`, `work_identifiers`, `work_snapshots`, `work_snapshot_unlinks`), `library_passages`, the nine document tables (`uploaded_documents`, `usage_ledger`, `document_critiques`, `critique_findings`, `similarity_checks`, `similarity_matches`, `egress_events`, `document_revisions`, `revision_items`), and the five experiment tables (`experiments`, `experiment_variants`, `experiment_assignments`, `experiment_results`, `experiment_analyses`). The `organization_id` column of `personal_access_tokens`, `generated_reports`, `model_call_reservations`, `agent_execution_authorities`, the four work tables, `library_passages` and the nine document tables is not null; every other tenant column is nullable.
+Thirty-seven tables carry an `organization_id` column: `users`, `personal_access_tokens`, `research_projects`, `generated_reports`, `model_call_reservations`, the thirteen `agent_*` run, capability, invocation, artifact, evidence, claim, execution-authority and evaluation tables, the four work tables (`works`, `work_identifiers`, `work_snapshots`, `work_snapshot_unlinks`), `library_passages`, the nine document tables (`uploaded_documents`, `usage_ledger`, `document_critiques`, `critique_findings`, `similarity_checks`, `similarity_matches`, `egress_events`, `document_revisions`, `revision_items`), and the five experiment tables (`experiments`, `experiment_variants`, `experiment_assignments`, `experiment_results`, `experiment_analyses`). The `organization_id` column of `personal_access_tokens`, `generated_reports`, `model_call_reservations`, `agent_execution_authorities`, the four work tables, `library_passages` and the nine document tables is not null; every other tenant column is nullable.
 
 **Row-level security.** Migrations `b7a9c2d4e8f1`, `c3f5a1d7b209`, `5d04cec6c232`, `e4b7c1a9d6f2`, `a7d2e9c4b1f8`, `b5e1c8d3a9f7`, `b8e3f1a5c7d9`, `c4d7a2e9f1b6`, `e7b2d4f9a1c3`, `d3a9c5b7e1f2`, `d8f2a9c4b6e1` and `c3d4e5f6a7b8` enable row-level security and create a policy `tenant_isolation_<table>` on tenant tables. `f1c8a4d7e2b6` adds the same policy to `generated_reports`, drops the `purge_expired_*` policies, rewrites each predicate to `organization_id = NULLIF(current_setting('app.current_org_id', true), '')::uuid`, runs `FORCE ROW LEVEL SECURITY` on all existing tenant tables, and adds `maintenance_<command>_<table>` policies `TO cerebro_maint` on `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_run_config_snapshots`, `agent_execution_authorities` (select), `agent_run_event_outbox` (select, update), `uploaded_documents` (select, delete where expired) and `egress_events` (select, delete where older than a day); `e7b2d4f9a1c3` creates `personal_access_tokens` with a `NULLIF` policy, `FORCE ROW LEVEL SECURITY`, and `cerebro_maint` select/update policies; `b2d6f9a1c4e8` drops the `cerebro_maint` policies and grants on `agent_run_tasks` and `agent_task_attempts`; `d3a9c5b7e1f2` creates `document_revisions` and `revision_items` with `NULLIF` policies and `FORCE ROW LEVEL SECURITY`; `e8f2a4c6d9b1` adds `maintenance_update_uploaded_documents` and `UPDATE (deletion_generation)` on `uploaded_documents` to `cerebro_maint`; `d8f2a9c4b6e1` adds `organization_id` and `FORCE ROW LEVEL SECURITY` on the five experiment tables; `c3d4e5f6a7b8` creates `library_passages` with a `NULLIF` tenant policy, `FORCE ROW LEVEL SECURITY`, and no privileges for `cerebro_maint` (retention purge reaches upload passage rows solely through `ON DELETE CASCADE`). Policies exist on PostgreSQL only. The setting is written by `set_postgres_tenant_context` and by `tenant_session` (`src/models/db/session.py`); execution-service and document-job sessions use `tenant_session`.
 
@@ -213,7 +212,7 @@ Repository modules:
 | `RunLifecycleRepository` | `AgentRun`, `AgentRunTask`, `AgentTaskAttempt` | session only | `create_run`, `record_run_transition`, `get_run`, `list_non_terminal_runs`, `create_task`, `record_task_transition`, `get_tasks_for_run`, `create_attempt`, `record_attempt_transition`, `write_journaled_result`, `get_attempts_for_task` |
 | `RunConfigSnapshotRepository` | `AgentRunConfigSnapshot` | session only | `create_snapshot`, `get_by_run`, `find_by_authority`; module function `hash_configuration` |
 | `RunEventRepository` | `AgentRunEvent`, `AgentRunEventOutbox` | session only | `append_event`, `read_events_after`, `read_from_cursor` |
-| `CapabilityRepository` | `AgentCapabilityGrant`, `AgentCapabilityApproval` | session only | `create_grant`, `get_grant`, `list_grants_for_task`, `create_approval`, `list_approvals_for_grant` |
+| `CapabilityRepository` | `AgentCapabilityGrant` | session only | `create_grant`, `get_grant`, `list_grants_for_task` |
 | `ToolInvocationRepository` | `AgentToolInvocation` | session only | `create_tool_invocation`, `record_transition`, `get_tool_invocation`, `list_tool_invocations_for_attempt` |
 | `ArtifactRepository` | `AgentArtifact` | session only | `create_artifact`, `get_artifact`, `list_artifacts_for_run`, `record_status_transition` |
 | `EvidenceRepository` | `AgentEvidence` | session only | `record_evidence`, `get_evidence`, `list_evidence_for_run`; raises `EvidenceDigestMismatchError` |
@@ -226,7 +225,7 @@ The "session only" repositories take an `AsyncSession` in the constructor and `o
 
 ## Migrations
 
-Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `e2b4d6f8a1c3`:
+Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `f4c8a2e6b9d1`:
 
 | Revision | Purpose |
 |---|---|
@@ -270,6 +269,7 @@ Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DA
 | `c7e1a3b9d4f2` | `works`, `work_identifiers`, `work_snapshots`, `work_snapshot_unlinks` with composite tenant FKs, uniqueness and CHECK constraints, and forced `NULLIF` tenant row-level security policies |
 | `c3d4e5f6a7b8` | `vector` extension and `library_passages` (`vector(384)`, `ON DELETE CASCADE` from `uploaded_documents`, canonical-locator and source-type CHECKs, dialect-portable partial unique indexes, `NULLIF` tenant policy with `FORCE ROW LEVEL SECURITY`, no `cerebro_maint` grants) |
 | `e2b4d6f8a1c3` | drops `oauth_accounts`, its seven indexes and the `oauth_provider` enum; on PostgreSQL `upgrade()` locks `oauth_accounts` in `ACCESS EXCLUSIVE` mode before counting rows, refusing with `RuntimeError` online (or `RAISE EXCEPTION` in offline `--sql` mode) naming `oauth_accounts` and the row count if any rows exist |
+| `f4c8a2e6b9d1` | drops `agent_tool_invocations.capability_approval_id` (with its foreign key and check constraint) and drops `agent_capability_approvals` (with its RLS policy and indexes) |
 
 Migrations that create row-level security or triggers do so inside an `_is_postgresql()` guard; on another dialect they create tables and indexes only.
 

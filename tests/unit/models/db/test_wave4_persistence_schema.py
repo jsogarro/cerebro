@@ -28,7 +28,7 @@ from src.core.contracts import (
 from src.models.db.append_only import AppendOnlyViolationError
 from src.models.db.artifact import AgentArtifact
 from src.models.db.base import Base
-from src.models.db.capability import AgentCapabilityApproval, AgentCapabilityGrant
+from src.models.db.capability import AgentCapabilityGrant
 from src.models.db.claim_support import AgentClaimSupport
 from src.models.db.evidence import AgentEvidence
 from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
@@ -39,7 +39,6 @@ LATER = NOW + timedelta(seconds=30)
 
 WAVE4_TABLES = (
     AgentCapabilityGrant,
-    AgentCapabilityApproval,
     AgentArtifact,
     AgentToolInvocation,
     AgentEvidence,
@@ -172,19 +171,6 @@ def _make_grant(**overrides: object) -> AgentCapabilityGrant:
     return AgentCapabilityGrant(**values)
 
 
-def _make_approval(**overrides: object) -> AgentCapabilityApproval:
-    values: dict[str, object] = {
-        "approval_id": "approval-1",
-        "grant_id": "grant-1",
-        "request_fingerprint": "a" * 64,
-        "approved_by": "user-1",
-        "approved_at": NOW,
-        "expires_at": LATER,
-    }
-    values.update(overrides)
-    return AgentCapabilityApproval(**values)
-
-
 def _make_artifact(**overrides: object) -> AgentArtifact:
     values: dict[str, object] = {
         "artifact_id": "artifact-1",
@@ -292,7 +278,6 @@ def _make_claim_support(**overrides: object) -> AgentClaimSupport:
 def test_wave4_table_names_are_frozen() -> None:
     assert [model.__tablename__ for model in WAVE4_TABLES] == [
         "agent_capability_grants",
-        "agent_capability_approvals",
         "agent_artifacts",
         "agent_tool_invocations",
         "agent_evidence",
@@ -366,50 +351,6 @@ def test_grant_expiry_must_be_after_issuance(session: Session) -> None:
     session.add(_make_grant(issued_at=LATER, expires_at=NOW))
     with pytest.raises(IntegrityError):
         session.flush()
-
-
-# --- capability approvals -------------------------------------------------------
-
-
-def test_an_approval_persists(session: Session) -> None:
-    session.add(_make_run())
-    session.add(_make_task())
-    session.flush()
-    session.add(_make_grant())
-    session.flush()
-    session.add(_make_approval())
-    session.flush()
-
-
-def test_approval_uniqueness_scope_is_grant_and_fingerprint() -> None:
-    assert frozenset({"grant_id", "request_fingerprint"}) in _unique_scopes(
-        AgentCapabilityApproval.__table__
-    )
-
-
-def test_the_same_grant_cannot_reuse_a_request_fingerprint(session: Session) -> None:
-    session.add(_make_run())
-    session.add(_make_task())
-    session.flush()
-    session.add(_make_grant())
-    session.flush()
-    session.add(_make_approval())
-    session.flush()
-    session.add(_make_approval(approval_id="approval-2"))
-    with pytest.raises(IntegrityError):
-        session.flush()
-
-
-def test_a_different_grant_may_reuse_a_request_fingerprint(session: Session) -> None:
-    session.add(_make_run())
-    session.add(_make_task())
-    session.flush()
-    session.add(_make_grant())
-    session.add(_make_grant(grant_id="grant-2"))
-    session.flush()
-    session.add(_make_approval())
-    session.add(_make_approval(approval_id="approval-2", grant_id="grant-2"))
-    session.flush()
 
 
 # --- artifacts -------------------------------------------------------------------
@@ -915,23 +856,6 @@ def test_an_allow_decision_cannot_carry_a_denial_reason(session: Session) -> Non
         session.flush()
 
 
-def test_a_deny_decision_cannot_cite_an_approval(session: Session) -> None:
-    _seed_run_task_attempt(session)
-    session.add(
-        _make_invocation(
-            capability_decision_effect="deny",
-            capability_denial_reason="no_matching_grant",
-            capability_approval_id="approval-1",
-            status=ToolInvocationStatus.DENIED.value,
-            output=None,
-            output_trust=None,
-            output_sha256=None,
-        )
-    )
-    with pytest.raises(IntegrityError):
-        session.flush()
-
-
 def test_completed_at_cannot_precede_requested_at(session: Session) -> None:
     _seed_run_task_attempt(session)
     session.add(_make_invocation(completed_at=NOW - timedelta(seconds=1)))
@@ -975,7 +899,6 @@ def _make_invalid_input_invocation(**overrides: object) -> AgentToolInvocation:
         "output_sha256": None,
         "capability_decision_effect": None,
         "capability_grant_id": None,
-        "capability_approval_id": None,
         "capability_denial_reason": None,
         "request_fingerprint": None,
     }
