@@ -113,6 +113,8 @@ The middleware also deletes `Server`, `X-Powered-By`, `X-AspNet-Version` and `X-
 
 `WorkingMemoryManager` and `EpisodicMemoryManager` use `MemoryEncryption`, configured during API lifespan startup via `create_memory_system()` (`src/ai_brain/memory/factory.py`), which calls `require_memory_key()` and `resolve_memory_encryption_key()`. Key resolution checks `Settings.MEMORY_ENCRYPTION_KEY`, then the `MEMORY_ENCRYPTION_KEY` environment variable, and falls back to `Settings.DOCUMENT_ENCRYPTION_KEY` when `MEMORY_ENCRYPTION_KEY` is empty, so a configured `DOCUMENT_ENCRYPTION_KEY` supplies the cipher when `MEMORY_ENCRYPTION_KEY` is unset. In default `development` (and `test`) environments, both keys default to empty and startup logs a warning while permitting unencrypted memory. When any memory tier is enabled outside `development`/`test`, a missing key raises `MemoryEncryptionUnavailable` and stops startup; an invalid Fernet key fails closed via `memory_cipher()` in every environment.
 
+Semantic memory does not use `MemoryEncryption`: `SemanticMemoryManager` stores each item's `content` and `metadata` in plaintext Qdrant point payloads (`_item_payload` in `src/ai_brain/memory/semantic_memory.py`), and the Compose stack binds Qdrant to `127.0.0.1`. `MEMORY_ENCRYPTION_KEY` has no effect on this tier.
+
 ## Request limits and client address
 
 Rate-limit behaviour and its response headers are documented in the [HTTP API](03-http-api.md), and failed-login lockout (`LOGIN_MAX_FAILED_ATTEMPTS` 5, `LOGIN_LOCKOUT_SECONDS` 900) in [authentication and tenancy](04-authentication-and-tenancy.md).

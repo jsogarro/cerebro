@@ -234,7 +234,12 @@ async def tenant_session(
     async with factory() as session:
         if organization_id is not None:
             scope_to_organization(session, organization_id)
-        yield session
+        try:
+            yield session
+        except BaseException:
+            if isinstance(session, AsyncSession) and session.in_transaction():
+                await await_uninterruptible(session.rollback())
+            raise
 
 
 def scope_to_organization(

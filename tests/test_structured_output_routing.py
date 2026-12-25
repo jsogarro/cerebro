@@ -85,7 +85,7 @@ class TestStructuredRoutingFlagOff:
         # Verify
         assert result == expected_result
         mock_gemini.generate_structured_content.assert_called_once_with(
-            "test prompt", SimpleSchema
+            "test prompt", SimpleSchema, max_output_tokens=4000
         )
 
     @patch("src.core.config.settings")
@@ -476,3 +476,88 @@ class TestStaleGuardsRemoved:
                 [{"title": "T", "authors": ["A"], "year": 2020}], "APA"
             )
         routed.assert_awaited_once()
+
+
+class TestStructuredGeminiMaxTokensForwarding:
+    """Both direct and fallback Gemini structured paths forward max_tokens."""
+
+    @patch("src.core.config.settings")
+    async def test_direct_gemini_structured_forwards_max_tokens_to_sdk(
+        self, mock_settings, test_agent, test_task, monkeypatch
+    ):
+        from src.services import gemini_service as service_module
+
+        mock_settings.MULTI_PROVIDER_ROUTING_ENABLED = False
+        mock_settings.OPENROUTER_API_KEY = None
+
+        invocations: list[dict] = []
+
+        def fake_chat(**_kwargs):
+            stub = MagicMock()
+
+            async def fake_ainvoke(_prompt, **call_kwargs):
+                invocations.append(call_kwargs)
+                msg = MagicMock()
+                msg.content = '{"message": "ok", "count": 1}'
+                msg.response_metadata = {}
+                msg.usage_metadata = None
+                return msg
+
+            stub.ainvoke = AsyncMock(side_effect=fake_ainvoke)
+            return stub
+
+        monkeypatch.setattr(service_module, "ChatGoogleGenerativeAI", fake_chat)
+        test_agent.gemini_service = service_module.GeminiService(api_key="test-key")
+
+        result = await test_agent._generate_structured_with_routing(
+            "test prompt", SimpleSchema, test_task, max_tokens=64
+        )
+
+        assert result == SimpleSchema(message="ok", count=1)
+        assert invocations == [{"max_output_tokens": 64}]
+
+    @patch("src.core.config.settings")
+    @patch("src.ai_brain.providers.ModelRouter")
+    async def test_fallback_gemini_structured_forwards_max_tokens_to_sdk(
+        self, mock_router_class, mock_settings, test_agent, test_task, monkeypatch
+    ):
+        from src.services import gemini_service as service_module
+
+        mock_settings.MULTI_PROVIDER_ROUTING_ENABLED = True
+        mock_settings.OPENROUTER_API_KEY = "test-key"
+        mock_settings.OPENROUTER_ENDPOINT = "https://test.endpoint"
+        mock_settings.OPENROUTER_TIER_MAPPING = {
+            "balanced": "anthropic/claude-sonnet-4.6"
+        }
+
+        mock_router = AsyncMock()
+        mock_router.route_and_generate.return_value = MagicMock(
+            success=False, error_message="openrouter unavailable"
+        )
+        mock_router_class.return_value = mock_router
+
+        invocations: list[dict] = []
+
+        def fake_chat(**_kwargs):
+            stub = MagicMock()
+
+            async def fake_ainvoke(_prompt, **call_kwargs):
+                invocations.append(call_kwargs)
+                msg = MagicMock()
+                msg.content = '{"message": "fb", "count": 2}'
+                msg.response_metadata = {}
+                msg.usage_metadata = None
+                return msg
+
+            stub.ainvoke = AsyncMock(side_effect=fake_ainvoke)
+            return stub
+
+        monkeypatch.setattr(service_module, "ChatGoogleGenerativeAI", fake_chat)
+        test_agent.gemini_service = service_module.GeminiService(api_key="test-key")
+
+        result = await test_agent._generate_structured_with_routing(
+            "test prompt", SimpleSchema, test_task, max_tokens=64
+        )
+
+        assert result == SimpleSchema(message="fb", count=2)
+        assert invocations == [{"max_output_tokens": 64}]

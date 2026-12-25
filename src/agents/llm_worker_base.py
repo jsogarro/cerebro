@@ -921,7 +921,9 @@ class LLMWorkerAgentBase(BaseAgent):
             gemini = self._ensure_gemini_service()
             if gemini is None:
                 raise ValueError("No language model configured")
-            return await gemini.generate_structured_content(prompt, schema)
+            return await gemini.generate_structured_content(
+                prompt, schema, max_output_tokens=max_tokens
+            )
 
         # A governed call is one provider request: a parse failure or a
         # truncation fails typed instead of buying a second generation.
@@ -1125,7 +1127,9 @@ class LLMWorkerAgentBase(BaseAgent):
         gemini = self._ensure_gemini_service()
         if gemini is None:
             raise ValueError("No language model configured and OpenRouter failed")
-        return await gemini.generate_structured_content(prompt, schema)
+        return await gemini.generate_structured_content(
+            prompt, schema, max_output_tokens=max_tokens
+        )
 
     def _build_json_schema_instructions(self, schema: type[Any]) -> str:
         """Build JSON schema instructions for the prompt.

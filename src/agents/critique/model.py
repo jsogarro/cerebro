@@ -78,11 +78,14 @@ class GeminiReviewModel:
             )
         if chat.temperature is None:
             raise ValueError("chat.temperature must be set")
+        if chat.max_output_tokens is None or chat.max_output_tokens <= 0:
+            raise ValueError("chat.max_output_tokens must be a positive integer")
         self._chat = chat
         self._limiter = rate_limiter
         self._govern = govern
         self.model_id = chat.model
         self.temperature = chat.temperature
+        self.max_output_tokens = chat.max_output_tokens
 
     def governed(self, govern: ModelGovernor) -> GeminiReviewModel:
         """Return a copy bound to ``govern``."""

@@ -24,7 +24,11 @@ def gemini_provider(monkeypatch: pytest.MonkeyPatch) -> Any:
     SENT_PROMPTS.clear()
 
     async def fake_generate(
-        _self: Any, prompt: str, *, record_metrics: bool = True
+        _self: Any,
+        prompt: str,
+        *,
+        record_metrics: bool = True,
+        options: Any = None,
     ) -> GeminiResult:
         SENT_PROMPTS.append(prompt)
         return GeminiResult("stub answer", None, None, None, None)
@@ -45,8 +49,7 @@ async def test_valid_gemini_request_reaches_the_service(gemini_provider: Any) ->
     assert response.success, response.error_message
     assert response.content == "stub answer"
     assert SENT_PROMPTS == ["hello"]
-    # The service runs GEMINI_MODEL, so that is what is reported, not "gemini-pro".
-    assert response.model_name == "gemini-env-model"
+    assert response.model_name == "gemini-pro"
 
 
 async def test_provider_reports_service_usage_and_finish_reason(
@@ -54,8 +57,15 @@ async def test_provider_reports_service_usage_and_finish_reason(
 ) -> None:
     from src.services import gemini_service as service_module
 
-    async def reported(_self: Any, prompt: str, *, record_metrics: bool = True) -> Any:
+    async def reported(
+        _self: Any,
+        prompt: str,
+        *,
+        record_metrics: bool = True,
+        options: Any = None,
+    ) -> Any:
         assert record_metrics is False  # the provider records the call itself
+        assert options is not None and options.model_name == "gemini-pro"
         return service_module.GeminiResult("text", "MAX_TOKENS", 7, 3, 10)
 
     monkeypatch.setattr(
@@ -105,6 +115,228 @@ async def test_unknown_gemini_model_fails_before_dispatch(gemini_provider: Any) 
 
     assert not response.success
     assert SENT_PROMPTS == []
+
+
+async def test_gemini_provider_forwards_request_bounds_and_honors_requested_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src.ai_brain.providers.gemini_provider import GeminiProvider
+    from src.services import gemini_service as service_module
+
+    created: dict[str, dict[str, Any]] = {}
+    invocations: list[tuple[str, str, dict[str, Any]]] = []
+
+    def fake_chat_model(**kwargs: Any) -> Any:
+        model_id = kwargs["model"]
+        created[model_id] = kwargs
+        stub = MagicMock()
+
+        async def fake_ainvoke(prompt: str, **call_kwargs: Any) -> Any:
+            invocations.append((model_id, prompt, call_kwargs))
+            msg = MagicMock()
+            msg.content = "ultra answer"
+            msg.response_metadata = {"finish_reason": "STOP"}
+            msg.usage_metadata = {
+                "input_tokens": 600,
+                "output_tokens": 400,
+                "total_tokens": 1000,
+            }
+            return msg
+
+        stub.ainvoke = AsyncMock(side_effect=fake_ainvoke)
+        return stub
+
+    monkeypatch.setattr(service_module, "ChatGoogleGenerativeAI", fake_chat_model)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-env-model")
+    provider = GeminiProvider({"api_key": "k"})
+
+    response = await provider.generate(
+        ModelRequest(
+            prompt="hello",
+            max_tokens=256,
+            temperature=0.2,
+            top_p=0.5,
+            top_k=12,
+        ),
+        "gemini-ultra",
+    )
+
+    assert response.success, response.error_message
+    assert response.model_name == "gemini-ultra"
+    assert response.cost_estimate == pytest.approx(0.003)
+    assert invocations == [
+        (
+            "gemini-ultra",
+            "hello",
+            {
+                "max_output_tokens": 256,
+                "temperature": 0.2,
+                "top_p": 0.5,
+                "top_k": 12,
+            },
+        )
+    ]
+    assert created["gemini-ultra"]["max_retries"] == 1
+
+
+async def test_gemini_provider_uses_default_model_and_omits_unset_top_k(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src.ai_brain.providers.gemini_provider import GeminiProvider
+    from src.services import gemini_service as service_module
+
+    invocations: list[tuple[str, str, dict[str, Any]]] = []
+
+    def fake_chat_model(**kwargs: Any) -> Any:
+        model_id = kwargs["model"]
+        stub = MagicMock()
+
+        async def fake_ainvoke(prompt: str, **call_kwargs: Any) -> Any:
+            invocations.append((model_id, prompt, call_kwargs))
+            msg = MagicMock()
+            msg.content = "pro answer"
+            msg.response_metadata = {}
+            msg.usage_metadata = None
+            return msg
+
+        stub.ainvoke = AsyncMock(side_effect=fake_ainvoke)
+        return stub
+
+    monkeypatch.setattr(service_module, "ChatGoogleGenerativeAI", fake_chat_model)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-env-model")
+    provider = GeminiProvider({"api_key": "k", "default_model": "gemini-pro"})
+
+    response = await provider.generate(
+        ModelRequest(prompt="hi", max_tokens=64, temperature=0.0, top_p=0.8)
+    )
+
+    assert response.success, response.error_message
+    assert response.model_name == "gemini-pro"
+    assert invocations == [
+        (
+            "gemini-pro",
+            "hi",
+            {
+                "max_output_tokens": 64,
+                "temperature": 0.0,
+                "top_p": 0.8,
+            },
+        )
+    ]
+
+
+async def test_gemini_provider_caps_max_tokens_to_configured_model_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src.ai_brain.providers.gemini_provider import GeminiProvider
+    from src.services import gemini_service as service_module
+
+    invocations: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_chat_model(**kwargs: Any) -> Any:
+        model_id = kwargs["model"]
+        stub = MagicMock()
+
+        async def fake_ainvoke(_prompt: str, **call_kwargs: Any) -> Any:
+            invocations.append((model_id, call_kwargs))
+            msg = MagicMock()
+            msg.content = "capped"
+            msg.response_metadata = {}
+            msg.usage_metadata = None
+            return msg
+
+        stub.ainvoke = AsyncMock(side_effect=fake_ainvoke)
+        return stub
+
+    class _Manager:
+        async def get_provider_configuration(self, _name: str) -> Any:
+            return SimpleNamespace(enabled=True)
+
+        async def get_models_for_provider(self, _name: str) -> dict[str, Any]:
+            return {
+                "gemini-2.5-pro": SimpleNamespace(
+                    capabilities=[],
+                    context_window=100000,
+                    cost_per_1k_tokens=0.002,
+                    max_output_tokens=512,
+                )
+            }
+
+    monkeypatch.setattr(service_module, "ChatGoogleGenerativeAI", fake_chat_model)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-env-model")
+    provider = GeminiProvider({"api_key": "k"})
+    provider.model_config_manager = _Manager()
+
+    response = await provider.generate(
+        ModelRequest(prompt="hi", max_tokens=1000), "gemini-2.5-pro"
+    )
+
+    assert response.success, response.error_message
+    assert response.model_name == "gemini-2.5-pro"
+    assert len(invocations) == 1
+    assert invocations[0][0] == "gemini-2.5-pro"
+    assert invocations[0][1]["max_output_tokens"] == 512
+
+
+async def test_gemini_provider_prices_catalog_model_from_configured_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src.ai_brain.providers.gemini_provider import GeminiProvider
+    from src.services import gemini_service as service_module
+
+    def fake_chat_model(**_kwargs: Any) -> Any:
+        stub = MagicMock()
+
+        async def fake_ainvoke(_prompt: str, **_call_kwargs: Any) -> Any:
+            msg = MagicMock()
+            msg.content = "catalog answer"
+            msg.response_metadata = {"finish_reason": "STOP"}
+            msg.usage_metadata = {
+                "input_tokens": 600,
+                "output_tokens": 400,
+                "total_tokens": 1000,
+            }
+            return msg
+
+        stub.ainvoke = AsyncMock(side_effect=fake_ainvoke)
+        return stub
+
+    class _Manager:
+        async def get_provider_configuration(self, _name: str) -> Any:
+            return SimpleNamespace(enabled=True)
+
+        async def get_models_for_provider(self, _name: str) -> dict[str, Any]:
+            return {
+                "gemini-2.5-pro": SimpleNamespace(
+                    capabilities=[],
+                    context_window=100000,
+                    cost_per_1k_tokens=0.002,
+                    max_output_tokens=512,
+                )
+            }
+
+    monkeypatch.setattr(service_module, "ChatGoogleGenerativeAI", fake_chat_model)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-env-model")
+    provider = GeminiProvider({"api_key": "k"})
+    provider.model_config_manager = _Manager()
+
+    response = await provider.generate(
+        ModelRequest(prompt="hi", max_tokens=256), "gemini-2.5-pro"
+    )
+
+    assert response.success, response.error_message
+    assert response.total_tokens == 1000
+    assert response.cost_estimate == pytest.approx(0.002)
 
 
 def test_optimizer_models_use_dispatchable_provider_names() -> None:
