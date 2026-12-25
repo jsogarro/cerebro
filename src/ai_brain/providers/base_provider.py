@@ -62,16 +62,15 @@ class ProviderHttpError(RuntimeError):
         self.provider_error_code = provider_error_code
 
     @classmethod
-    def from_response(
-        cls, provider: str, response: httpx.Response
+    def from_payload(
+        cls,
+        provider: str,
+        status_code: int,
+        payload: object,
     ) -> "ProviderHttpError":
-        status = int(response.status_code)
+        status = int(status_code)
         err_type: str | None = None
         err_code: str | None = None
-        try:
-            payload = json.loads(response.content.decode("utf-8", errors="replace"))
-        except (ValueError, TypeError):
-            payload = None
         if isinstance(payload, dict):
             err_obj = payload.get("error")
             if isinstance(err_obj, dict):
@@ -93,6 +92,16 @@ class ProviderHttpError(RuntimeError):
             provider_error_type=err_type,
             provider_error_code=err_code,
         )
+
+    @classmethod
+    def from_response(
+        cls, provider: str, response: httpx.Response
+    ) -> "ProviderHttpError":
+        try:
+            payload = json.loads(response.content.decode("utf-8", errors="replace"))
+        except (ValueError, TypeError):
+            payload = None
+        return cls.from_payload(provider, response.status_code, payload)
 
 
 def sanitize_provider_error(provider: str, error: BaseException) -> str:

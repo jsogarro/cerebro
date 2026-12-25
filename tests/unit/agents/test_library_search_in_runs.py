@@ -916,6 +916,88 @@ class TestTracingAndProviderErrorSanitization:
             await ds.client.aclose()
             await or_prov.client.aclose()
 
+    @pytest.mark.asyncio
+    async def test_llama_pull_error_logs_only_status_type_and_code_tokens(
+        self,
+    ) -> None:
+        """Ollama model-pull errors log only status/type/code tokens, never provider bodies."""
+        from src.ai_brain.providers.llama_provider import LlamaProvider
+
+        secret_detail = "fixture provider detail"
+        cases = [
+            (
+                200,
+                json.dumps({"error": secret_detail}).encode("utf-8") + b"\n",
+                ("status=200",),
+            ),
+            (
+                200,
+                json.dumps(
+                    {
+                        "error": {
+                            "type": "pull_error",
+                            "code": "manifest_missing",
+                            "message": secret_detail,
+                        }
+                    }
+                ).encode("utf-8")
+                + b"\n",
+                ("status=200", "type=pull_error", "code=manifest_missing"),
+            ),
+            (
+                500,
+                json.dumps(
+                    {
+                        "error": {
+                            "type": "server_error",
+                            "code": "registry_down",
+                            "message": secret_detail,
+                        }
+                    }
+                ).encode("utf-8"),
+                ("status=500", "type=server_error", "code=registry_down"),
+            ),
+        ]
+
+        for pull_status, pull_body, expected_tokens in cases:
+
+            def _handler(
+                request: httpx.Request,
+                _pull_status: int = pull_status,
+                _pull_body: bytes = pull_body,
+            ) -> httpx.Response:
+                if request.url.path.endswith("/api/tags"):
+                    return httpx.Response(200, json={"models": []})
+                if request.url.path.endswith("/api/pull"):
+                    return httpx.Response(_pull_status, content=_pull_body)
+                return httpx.Response(
+                    200,
+                    json={"response": "ok response text", "done": True},
+                )
+
+            provider = LlamaProvider({"endpoint": "http://ollama.local:11434"})
+            provider.client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+            provider._config_loaded = True
+            provider.supported_models = ["llama3.3:70b"]
+
+            with structlog.testing.capture_logs() as logs:
+                resp = await provider.generate(
+                    ModelRequest(prompt="test prompt"), "llama3.3:70b"
+                )
+            await provider.client.aclose()
+
+            assert resp.success is True
+            serialized_logs = json.dumps(logs, default=str)
+            assert secret_detail not in serialized_logs
+            warning_events = [
+                entry
+                for entry in logs
+                if entry.get("event") == "Failed to check model availability"
+            ]
+            assert len(warning_events) == 1
+            for token in expected_tokens:
+                assert token in str(warning_events[0].get("error") or "")
+
 
 class TestLiteratureReviewLibraryAndUploadIntegration:
     @staticmethod

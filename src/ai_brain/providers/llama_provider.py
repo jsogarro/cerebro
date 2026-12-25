@@ -22,6 +22,7 @@ from .base_provider import (
     ProviderHealthStatus,
     ProviderHttpError,
     log_sanitized_provider_error,
+    sanitize_provider_error,
 )
 
 if TYPE_CHECKING:
@@ -314,7 +315,7 @@ class LlamaProvider(BaseProvider):
             logger.warning(
                 "Failed to check model availability",
                 model_name=model_name,
-                error=str(e),
+                error=sanitize_provider_error("Llama", e),
             )
             # Continue anyway, let the generation request handle the error
 
@@ -330,21 +331,22 @@ class LlamaProvider(BaseProvider):
             "POST", f"{self.ollama_endpoint}/api/pull", json=pull_payload
         ) as response:
             if response.status_code != 200:
-                raise RuntimeError(f"Failed to pull model {model_name}")
+                await response.aread()
+                raise ProviderHttpError.from_response("Llama", response)
 
             # Stream the pull progress
             async for line in response.aiter_lines():
                 if line.strip():
                     try:
                         progress = json.loads(line)
-                        status = progress.get("status", "")
-                        if "error" in progress:
-                            raise RuntimeError(f"Model pull error: {progress['error']}")
+                        if isinstance(progress, dict) and "error" in progress:
+                            raise ProviderHttpError.from_payload(
+                                "Llama", response.status_code, progress
+                            )
 
                         logger.debug(
                             "Model pull progress",
                             model_name=model_name,
-                            status=status,
                         )
 
                     except json.JSONDecodeError:
