@@ -364,6 +364,18 @@ class PromptIdentityVerifier:
         rendered = require_rendered_prompt(prompt)
         binding = rendered.binding
 
+        pinned_version = (
+            None
+            if pinned is None
+            else pinned.version_of(PinnedComponentKind.PROMPT, binding.prompt_id)
+        )
+        if pinned_version is not None and binding.prompt_version != pinned_version:
+            raise PromptBindingRefusedError(
+                f"prompt {binding.prompt_id!r} version {binding.prompt_version!r} "
+                f"does not match the version {pinned_version!r} this run was "
+                "admitted with"
+            )
+
         pinned_digest = (
             None
             if pinned is None

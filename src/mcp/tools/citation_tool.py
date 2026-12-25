@@ -14,7 +14,6 @@ from src.core.acquisition.doi import encode_doi_path, is_valid_doi
 from src.core.tools.outbound import (
     CITATION_OUTBOUND_HOSTS,
     CROSSREF_HOST,
-    checked_get,
     checked_stream_get,
 )
 
@@ -348,32 +347,48 @@ class CitationTool:
         """
         url = f"{self.crossref_base}/{encode_doi_path(doi)}"
         try:
-            response = await checked_get(
+            async with checked_stream_get(
                 self.client,
                 url,
                 declared_hosts=(CROSSREF_HOST,),
                 allowed_hosts=allowed_hosts,
-            )
+                headers={"Accept-Encoding": "identity"},
+            ) as response:
+                if response.status_code != 200:
+                    return {"success": False, "error": f"DOI not found: {doi}"}
+                raw_body = await _read_bounded_crossref_body(
+                    response,
+                    max_bytes=MAX_CROSSREF_RESPONSE_BYTES,
+                    collect=True,
+                )
+                if raw_body is not None and not hasattr(response, "_content"):
+                    response._content = raw_body
+                data = response.json()
 
-            if response.status_code != 200:
-                return {"success": False, "error": f"DOI not found: {doi}"}
+            if not isinstance(data, dict):
+                return {
+                    "success": False,
+                    "error": "Crossref response is not a JSON object",
+                }
+            raw_message = data.get("message")
+            if not isinstance(raw_message, dict):
+                return {
+                    "success": False,
+                    "error": "Crossref response missing message object",
+                }
+            message: dict[str, Any] = raw_message
 
-            data = response.json()
-            message = data.get("message", {})
-
-            # Extract metadata
+            _, authors = _extract_authors(message)
+            raw_volume = message.get("volume")
+            raw_pages = message.get("page")
             source = {
-                "title": message.get("title", [""])[0],
-                "authors": [
-                    f"{a.get('family', '')}, {a.get('given', '')}"
-                    for a in message.get("author", [])
-                ],
-                "year": message.get("published-print", {}).get("date-parts", [[None]])[
-                    0
-                ][0],
-                "journal": message.get("container-title", [""])[0],
-                "volume": message.get("volume", ""),
-                "pages": message.get("page", ""),
+                "title": _first_string(message.get("title"), default="") or "",
+                "authors": authors,
+                "year": _extract_year(message),
+                "journal": _first_string(message.get("container-title"), default="")
+                or "",
+                "volume": raw_volume if isinstance(raw_volume, str) else "",
+                "pages": raw_pages if isinstance(raw_pages, str) else "",
                 "doi": doi,
             }
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import socket
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -859,8 +860,17 @@ class TestReviewHardeningRegressions:
         assert b"host: arxiv.org\r\n" in sent_wire
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "content_length_headers",
+        [
+            [("content-length", "400")],
+            [("content-length", "10"), ("content-length", "400")],
+            [("content-length", "10, 400")],
+        ],
+        ids=["single", "repeated-headers", "comma-separated"],
+    )
     async def test_streaming_rejects_oversized_content_length_without_reading_body(
-        self,
+        self, content_length_headers: list[tuple[str, str]]
     ) -> None:
         from src.core.tools.spec import ToolCallContext
 
@@ -869,7 +879,10 @@ class TestReviewHardeningRegressions:
             transport=httpx.MockTransport(
                 lambda _req: httpx.Response(
                     200,
-                    headers={"content-length": "400", "content-type": "text/plain"},
+                    headers=[
+                        *content_length_headers,
+                        ("content-type", "text/plain"),
+                    ],
                     stream=stream,
                 )
             )
@@ -939,6 +952,109 @@ class TestReviewHardeningRegressions:
                 ctx,
             )
         assert stream.chunks_yielded == 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "content_encoding_headers",
+        [
+            [("content-encoding", "gzip")],
+            [("content-encoding", "identity, gzip")],
+            [("content-encoding", "identity"), ("content-encoding", "br")],
+        ],
+    )
+    async def test_streaming_requests_identity_and_rejects_compressed_response_before_reading(
+        self, content_encoding_headers: list[tuple[str, str]]
+    ) -> None:
+        from src.core.tools.spec import ToolCallContext
+
+        gzip_body = gzip.compress(b"\0" * (4 * 1024 * 1024))
+        max_bytes = 64 * 1024
+        assert len(gzip_body) < max_bytes
+
+        seen_accept_encodings: list[list[str]] = []
+        stream = _CountingAsyncStream([gzip_body])
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            seen_accept_encodings.append(req.headers.get_list("accept-encoding"))
+            return httpx.Response(
+                200,
+                headers=[
+                    *content_encoding_headers,
+                    ("content-type", "application/pdf"),
+                    ("content-length", str(len(gzip_body))),
+                ],
+                stream=stream,
+            )
+
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            headers={"Accept-Encoding": "gzip, deflate"},
+        )
+        fetcher = HardenedHttpFetcher(
+            declared_hosts=SOURCE_FETCH_OUTBOUND_HOSTS,
+            max_bytes=max_bytes,
+            client=client,
+            dns_resolver=_static_dns({"arxiv.org": [PUBLIC_IP]}),
+        )
+        ctx = ToolCallContext(
+            run_id="run-1",
+            task_id="task-1",
+            attempt_id="att-1",
+            tool_invocation_id="inv-1",
+            resolve_secret=lambda _ref: "",
+            allowed_hosts=("arxiv.org",),
+        )
+
+        with pytest.raises(ValueError, match="Content-Encoding"):
+            await fetcher(
+                SourceFetchInput(
+                    source_uri="https://arxiv.org/pdf/2401.00001.pdf",
+                    source_type=SourceType.ACADEMIC_PAPER,
+                ),
+                ctx,
+            )
+        assert seen_accept_encodings == [["identity"]]
+        assert stream.chunks_yielded == 0
+
+    @pytest.mark.asyncio
+    async def test_streaming_allows_explicit_identity_content_encoding(self) -> None:
+        from src.core.tools.spec import ToolCallContext
+
+        client = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200,
+                    headers={
+                        "content-encoding": "identity",
+                        "content-type": "text/plain",
+                    },
+                    content=b"plain identity body",
+                )
+            )
+        )
+        fetcher = HardenedHttpFetcher(
+            declared_hosts=SOURCE_FETCH_OUTBOUND_HOSTS,
+            max_bytes=1024,
+            client=client,
+            dns_resolver=_static_dns({"arxiv.org": [PUBLIC_IP]}),
+        )
+        ctx = ToolCallContext(
+            run_id="run-1",
+            task_id="task-1",
+            attempt_id="att-1",
+            tool_invocation_id="inv-1",
+            resolve_secret=lambda _ref: "",
+            allowed_hosts=("arxiv.org",),
+        )
+
+        fetched = await fetcher(
+            SourceFetchInput(
+                source_uri="https://arxiv.org/abs/2401.00001",
+                source_type=SourceType.ACADEMIC_PAPER,
+            ),
+            ctx,
+        )
+        assert fetched.content == b"plain identity body"
 
     @pytest.mark.asyncio
     async def test_boundary_allows_cross_host_redirect_within_grant_and_blocks_disallowed_hop(

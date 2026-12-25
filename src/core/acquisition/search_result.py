@@ -20,6 +20,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 
+from src.core.acquisition.doi import DOI_URI_PREFIX, normalize_doi
 from src.core.acquisition.resolution import locate
 from src.core.budget import estimate_prompt_tokens
 from src.security.content_sanitizer import escape_for_delimited_prompt
@@ -49,8 +50,6 @@ DEFAULT_MAX_PROMPT_SOURCES: Final[int] = 10
 MIN_SOURCE_SHARE_TOKENS: Final[int] = 80
 _CHARS_PER_TOKEN: Final[int] = 3
 _DOI = re.compile(r"^10\.\d{4,9}/\S+$")
-_CANONICAL_DOI = re.compile(r"^10\.\d+/\S+$")
-_DOI_PREFIX = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:)\s*", re.IGNORECASE)
 _ARXIV_VERSION = re.compile(r"v\d+$", re.IGNORECASE)
 _ARXIV_ID_RE = re.compile(
     r"^(?:arxiv:)?(\d{4}\.\d{4,5}(?:v\d+)?|[a-z-]+(?:\.[a-z-]+)?/\d{7}(?:v\d+)?)$",
@@ -261,17 +260,10 @@ class SelectionReason(StrEnum):
 
 
 def canonical_doi(value: str | None) -> str | None:
-    """Normalize a DOI string or doi.org URL to lowercase ``10.x/...`` form."""
+    """Normalize a DOI string or doi.org URL using ASCII-only case folding."""
     if not value:
         return None
-    cleaned = _DOI_PREFIX.sub("", str(value).strip()).strip().rstrip("/").lower()
-    if (
-        not cleaned
-        or len(cleaned) > MAX_SOURCE_URI_LENGTH - 16
-        or not _CANONICAL_DOI.match(cleaned)
-    ):
-        return None
-    return cleaned
+    return normalize_doi(str(value), max_length=MAX_SOURCE_URI_LENGTH - 16)
 
 
 def canonical_url(value: str | None) -> str | None:
@@ -303,6 +295,8 @@ def canonical_provider_id(source: Mapping[str, Any]) -> tuple[str, str] | None:
     if not provider or not provider_id:
         return None
     norm_provider = provider.lower()
+    if (pid_doi := canonical_doi(provider_id)) is not None:
+        return (norm_provider, pid_doi)
     norm_id = (
         _ARXIV_VERSION.sub("", provider_id) if norm_provider == "arxiv" else provider_id
     )
@@ -314,7 +308,7 @@ def _source_doi(source: Mapping[str, Any]) -> str | None:
     if doi:
         return doi
     url = _text(source.get("url"))
-    if url and _DOI_PREFIX.match(url):
+    if url and DOI_URI_PREFIX.match(url):
         return canonical_doi(url)
     return None
 
@@ -473,9 +467,14 @@ def _source_matches_query_id(source: Mapping[str, Any], query_ids: set[str]) -> 
             return True
         pid = _text(rec.get("id") or rec.get("provider_id"))
         if pid:
-            norm = pid.lower()
-            if norm in query_ids or _ARXIV_VERSION.sub("", norm) in query_ids:
-                return True
+            pid_doi = canonical_doi(pid)
+            if pid_doi is not None:
+                if pid_doi in query_ids:
+                    return True
+            else:
+                norm = pid.lower()
+                if norm in query_ids or _ARXIV_VERSION.sub("", norm) in query_ids:
+                    return True
     return False
 
 

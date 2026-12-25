@@ -952,6 +952,10 @@ class SourceAcquisitionService:
             source_uri=handle.final_uri,
             locator=extracted_locator,
             extra_metadata=redacted_extra,
+            # A replayed result was extracted when it was recorded, not now;
+            # results recorded before the identity was stored cannot claim one.
+            extractor_id=handle.extracted_text_extractor_id or EXTRACTOR_ID,
+            extractor_version=(handle.extracted_text_extractor_version or "unrecorded"),
         )
 
         await self._artifacts.create_artifact(

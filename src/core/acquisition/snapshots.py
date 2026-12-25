@@ -301,4 +301,4 @@ class FilesystemSnapshotStore:
 
 
 def _to_uri(path: Path) -> str:
-    return f"file://{path}"
+    return path.as_uri()

@@ -24,7 +24,7 @@ by making a live call.
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -60,8 +60,11 @@ class TestFailureShapesNeverRaise:
     ) -> None:
         tool = CitationTool()
 
-        with patch("httpx.AsyncClient.get", side_effect=httpx.ConnectError("refused")):
-            result = await tool.execute(doi="10.1234/whatever")
+        def _refuse(_req: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("refused")
+
+        tool.client = httpx.AsyncClient(transport=httpx.MockTransport(_refuse))
+        result = await tool.execute(doi="10.1234/whatever")
 
         assert result["success"] is False
         assert "refused" in result["error"]
@@ -71,11 +74,10 @@ class TestFailureShapesNeverRaise:
         self,
     ) -> None:
         tool = CitationTool()
-        not_found = MagicMock()
-        not_found.status_code = 404
-
-        with patch("httpx.AsyncClient.get", AsyncMock(return_value=not_found)):
-            result = await tool.execute(doi="10.9999/missing")
+        tool.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda req: httpx.Response(404, request=req))
+        )
+        result = await tool.execute(doi="10.9999/missing")
 
         assert result == {"success": False, "error": "DOI not found: 10.9999/missing"}
 
