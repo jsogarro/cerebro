@@ -59,6 +59,7 @@ from pydantic.fields import FieldInfo
 
 from src.core.contracts.capabilities import SensitivityClass, normalize_outbound_hosts
 from src.core.contracts.redaction import SecretRef, is_credential_key
+from src.core.contracts.trust import TrustClassification
 
 from .errors import ToolSpecError
 from .outcome import RetryDisposition
@@ -269,6 +270,8 @@ class ToolSpec:
     """
     resolve_target_hosts: Callable[[BaseModel], tuple[str, ...]] | None = None
     """Optional per-call target host resolver over the validated input model."""
+    validate_input: Callable[[BaseModel, TrustClassification], None] | None = None
+    """Optional trust-aware input validator run after authorization and before execution."""
 
     def __post_init__(self) -> None:
         if not self.name:

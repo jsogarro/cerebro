@@ -14,6 +14,8 @@ from typing import Any, Final
 
 import httpx
 
+from src.core.contracts.trust import TrustClassification
+
 PUBMED_HOST: Final[str] = "eutils.ncbi.nlm.nih.gov"
 ARXIV_HOST: Final[str] = "export.arxiv.org"
 ARXIV_PDF_HOST: Final[str] = "arxiv.org"
@@ -58,6 +60,15 @@ OUTBOUND_TOOL_HOSTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
     }
 )
 """Pinned outbound host sets for tools classified as ``EXTERNAL_READ``."""
+
+OUTBOUND_TOOL_MAX_INPUT_TRUST: Final[Mapping[str, TrustClassification]] = (
+    MappingProxyType(
+        {
+            "mcp.academic_search": TrustClassification.USER_SUPPLIED,
+        }
+    )
+)
+"""Per-tool input-trust ceilings for outbound tools with free-text arguments."""
 
 
 class OutboundHostNotAllowedError(PermissionError):
@@ -175,6 +186,7 @@ __all__ = [
     "DOI_HOST",
     "OPENALEX_HOST",
     "OUTBOUND_TOOL_HOSTS",
+    "OUTBOUND_TOOL_MAX_INPUT_TRUST",
     "PMC_HOST",
     "PUBMED_HOST",
     "SEMANTIC_SCHOLAR_HOST",

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import re
 import socket
 from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -49,6 +50,7 @@ from src.core.acquisition.pdf_text import (
 from src.core.acquisition.resolution import locate
 from src.core.contracts.capabilities import SensitivityClass
 from src.core.contracts.redaction import SecretRef, snapshot_digest
+from src.core.contracts.trust import TrustClassification, trust_rank
 from src.core.tools.outbound import (
     SOURCE_FETCH_OUTBOUND_HOSTS,
     OutboundHostNotAllowedError,
@@ -73,6 +75,8 @@ __all__ = [
     "SourceFetcher",
     "hardened_source_fetch_tool",
     "is_disallowed_ip",
+    "is_valid_arxiv_id",
+    "require_canonical_external_fetch_uri",
     "snapshot_fetch_tool",
     "validate_fetch_target",
 ]
@@ -505,6 +509,63 @@ class HardenedHttpFetcher:
                 )
 
 
+_ARXIV_NEW_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"(?P<year>\d{2})(?P<month>\d{2})\.(?P<seq>\d{4,5})(?:v(?P<version>\d+))?",
+    re.IGNORECASE | re.ASCII,
+)
+_ARXIV_OLD_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"[a-z]+(?:-[a-z]+)*(?:\.[a-z]+(?:-[a-z]+)*)?/"
+    r"(?P<year>\d{2})(?P<month>\d{2})(?P<seq>\d{3})(?:v(?P<version>\d+))?",
+    re.IGNORECASE | re.ASCII,
+)
+_CANONICAL_ARXIV_PDF_PREFIX: Final[str] = "https://arxiv.org/pdf/"
+
+
+def is_valid_arxiv_id(candidate: str) -> bool:
+    """Validate arXiv identifier syntax and calendar, format-era, sequence, and version components."""
+    new_match = _ARXIV_NEW_ID_PATTERN.fullmatch(candidate)
+    match = new_match or _ARXIV_OLD_ID_PATTERN.fullmatch(candidate)
+    if match is None:
+        return False
+    year = int(match.group("year"))
+    month = int(match.group("month"))
+    seq = match.group("seq")
+    if not 1 <= month <= 12 or int(seq) < 1:
+        return False
+    if new_match is not None:
+        era_valid = (year, month) >= (7, 4) and len(seq) == (5 if year >= 15 else 4)
+    else:
+        full_year = 1900 + year if year >= 91 else 2000 + year
+        era_valid = (1991, 8) <= (full_year, month) <= (2007, 3)
+    version = match.group("version")
+    return era_valid and (version is None or not version.startswith("0"))
+
+
+def require_canonical_external_fetch_uri(source_uri: str) -> None:
+    """Require a canonical arXiv PDF URI for untrusted ``source.fetch`` calls."""
+    if not source_uri.startswith(_CANONICAL_ARXIV_PDF_PREFIX):
+        raise ValueError(
+            "untrusted source.fetch requires a canonical "
+            "https://arxiv.org/pdf/<arxiv_id> URI"
+        )
+    candidate = source_uri[len(_CANONICAL_ARXIV_PDF_PREFIX) :]
+    if candidate.lower().endswith(".pdf"):
+        candidate = candidate[:-4]
+    if not is_valid_arxiv_id(candidate):
+        raise ValueError(
+            "untrusted source.fetch requires a canonical "
+            "https://arxiv.org/pdf/<arxiv_id> URI"
+        )
+
+
+def _validate_source_fetch_input(
+    payload: BaseModel, input_trust: TrustClassification
+) -> None:
+    if trust_rank(input_trust) > trust_rank(TrustClassification.USER_SUPPLIED):
+        request = cast(SourceFetchInput, payload)
+        require_canonical_external_fetch_uri(request.source_uri)
+
+
 def _target_hosts_resolver(
     declared_hosts: tuple[str, ...],
 ) -> Callable[[BaseModel], tuple[str, ...]]:
@@ -541,6 +602,7 @@ def snapshot_fetch_tool(
     classify_error: Callable[[BaseException], Any] | None = None,
     outbound_hosts: tuple[str, ...] = (),
     resolve_target_hosts: Callable[[BaseModel], tuple[str, ...]] | None = None,
+    validate_input: Callable[[BaseModel, TrustClassification], None] | None = None,
     pdf_extractor: PdfExtractor | None = None,
     clock: Callable[[], datetime] | None = None,
 ) -> ToolSpec:
@@ -613,6 +675,7 @@ def snapshot_fetch_tool(
         classify_error=classify_error,
         outbound_hosts=outbound_hosts,
         resolve_target_hosts=resolve_target_hosts,
+        validate_input=validate_input,
     )
 
 
@@ -641,6 +704,7 @@ def hardened_source_fetch_tool(
         sensitivity=SensitivityClass.EXTERNAL_READ,
         outbound_hosts=declared_hosts,
         resolve_target_hosts=_target_hosts_resolver(declared_hosts),
+        validate_input=_validate_source_fetch_input,
         pdf_extractor=pdf_extractor,
         clock=clock,
     )

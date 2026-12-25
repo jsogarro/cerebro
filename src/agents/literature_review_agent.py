@@ -8,7 +8,6 @@ searching academic sources, and identifying research gaps.
 import asyncio
 import contextvars
 import hashlib
-import re
 from collections import defaultdict
 from contextlib import suppress
 from typing import Any, Final
@@ -28,6 +27,7 @@ from src.agents.llm_worker_base import (
 )
 from src.agents.models import AgentResult, AgentTask
 from src.agents.tools.mediation import ToolCallIdentity
+from src.core.acquisition.fetch_tool import is_valid_arxiv_id
 from src.core.acquisition.search_result import (
     DEFAULT_MAX_PROMPT_SOURCES,
     BoundedSelectionResult,
@@ -80,35 +80,6 @@ def _release_background_fetch_task(task: asyncio.Task[Any]) -> None:
 _ARXIV_ELIGIBLE_HOSTS: Final[frozenset[str]] = frozenset(
     {"arxiv.org", "export.arxiv.org"}
 )
-_ARXIV_NEW_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"(?P<year>\d{2})(?P<month>\d{2})\.(?P<seq>\d{4,5})(?:v(?P<version>\d+))?",
-    re.IGNORECASE | re.ASCII,
-)
-_ARXIV_OLD_ID_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"[a-z]+(?:-[a-z]+)*(?:\.[a-z]+(?:-[a-z]+)*)?/"
-    r"(?P<year>\d{2})(?P<month>\d{2})(?P<seq>\d{3})(?:v(?P<version>\d+))?",
-    re.IGNORECASE | re.ASCII,
-)
-
-
-def _is_valid_arxiv_id(candidate: str) -> bool:
-    """Validate arXiv identifier syntax and calendar, format-era, sequence, and version components."""
-    new_match = _ARXIV_NEW_ID_PATTERN.fullmatch(candidate)
-    match = new_match or _ARXIV_OLD_ID_PATTERN.fullmatch(candidate)
-    if match is None:
-        return False
-    year = int(match.group("year"))
-    month = int(match.group("month"))
-    seq = match.group("seq")
-    if not 1 <= month <= 12 or int(seq) < 1:
-        return False
-    if new_match is not None:
-        era_valid = (year, month) >= (7, 4) and len(seq) == (5 if year >= 15 else 4)
-    else:
-        full_year = 1900 + year if year >= 91 else 2000 + year
-        era_valid = (1991, 8) <= (full_year, month) <= (2007, 3)
-    version = match.group("version")
-    return era_valid and (version is None or not version.startswith("0"))
 
 
 def _extract_arxiv_path_id(path: str) -> str | None:
@@ -120,7 +91,7 @@ def _extract_arxiv_path_id(path: str) -> str | None:
             candidate = candidate[:-4]
     else:
         return None
-    if ".." in candidate.split("/") or not _is_valid_arxiv_id(candidate):
+    if ".." in candidate.split("/") or not is_valid_arxiv_id(candidate):
         return None
     return candidate
 
