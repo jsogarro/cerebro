@@ -15,6 +15,7 @@ from src.agents.supervisors.base_supervisor import BaseSupervisor
 from src.ai_brain.integration.masr_supervisor_bridge import (
     MASRSupervisorBridge,
     SupervisorConfiguration,
+    SupervisorExecutionStatus,
 )
 from src.models.supervisor_api_models import (
     CoordinationMode,
@@ -97,22 +98,37 @@ class RealSupervisorExecutor:
                 worker.current_task = None
 
             if execution_result.agent_result:
-                result = execution_result.agent_result.output
-                if isinstance(result, dict):
-                    agent_metadata = execution_result.agent_result.metadata
-                    grammar_meta = (
-                        agent_metadata.get("grammar", {"status": "not_run"})
-                        if isinstance(agent_metadata, dict)
-                        else {"status": "not_run"}
+                agent_result = execution_result.agent_result
+                if (
+                    execution_result.status == SupervisorExecutionStatus.FAILED
+                    or agent_result.status in ("failed", "timeout")
+                ):
+                    error_output = (
+                        dict(agent_result.output)
+                        if isinstance(agent_result.output, dict)
+                        else {}
                     )
-                    result["_execution_metadata"] = {
-                        "quality_score": execution_result.quality_score,
-                        "execution_time_seconds": execution_result.execution_time_seconds,
-                        "workers_used": execution_result.workers_used,
-                        "completed_passes": execution_result.completed_passes,
-                        "refinement_rounds": execution_result.refinement_rounds,
-                        "grammar": grammar_meta,
-                    }
+                    error_output["status"] = "failed"
+                    if not error_output.get("error") and execution_result.errors:
+                        error_output["error"] = execution_result.errors[0]
+                    result = error_output
+                else:
+                    result = agent_result.output
+                    if isinstance(result, dict):
+                        agent_metadata = agent_result.metadata
+                        grammar_meta = (
+                            agent_metadata.get("grammar", {"status": "not_run"})
+                            if isinstance(agent_metadata, dict)
+                            else {"status": "not_run"}
+                        )
+                        result["_execution_metadata"] = {
+                            "quality_score": execution_result.quality_score,
+                            "execution_time_seconds": execution_result.execution_time_seconds,
+                            "workers_used": execution_result.workers_used,
+                            "completed_passes": execution_result.completed_passes,
+                            "refinement_rounds": execution_result.refinement_rounds,
+                            "grammar": grammar_meta,
+                        }
             else:
                 result = {
                     "status": "failed",

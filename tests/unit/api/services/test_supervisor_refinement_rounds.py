@@ -303,6 +303,40 @@ def test_failed_execution_reports_refinement_rounds_null() -> None:
     assert body["refinement_rounds"] is None
 
 
+def test_supervisor_exception_through_real_executor_returns_failed_and_null_rounds() -> (
+    None
+):
+    """Supervisor exception caught by handle_error propagates as status=failed, refinement_rounds=null."""
+    bridge = MASRSupervisorBridge(config={})
+
+    class _ExplodingResearchSupervisor(ResearchSupervisor):
+        async def _execute_supervision_workflow(
+            self, state: Any, task: AgentTask
+        ) -> Any:
+            raise RuntimeError("workflow exploded")
+
+    executor = RealSupervisorExecutor(
+        supervisor_registry={"research": _ExplodingResearchSupervisor},
+        masr_bridge=bridge,
+    )
+
+    with _http_client_with_executor(executor) as client:
+        response = client.post(
+            "/api/v1/supervisors/research/execute",
+            json={
+                "query": "Trigger supervisor exception",
+                "supervision_strategy": "iterative",
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "failed"
+    assert body["refinement_rounds"] is None
+    assert body["result"] is None
+    assert "workflow exploded" in body["metadata"].get("error", "")
+
+
 @pytest.mark.asyncio
 async def test_bridge_defaults_missing_completed_passes_to_none_not_zero() -> None:
     """Step 9 (bridge): missing completed_passes yields None, never 0."""

@@ -509,38 +509,56 @@ class SupervisorExecutor:
 
             # Process result
             result.agent_result = agent_result
-            result.status = SupervisorExecutionStatus.COMPLETED
-            result.quality_score = agent_result.confidence
-
-            # Extract supervision quality metrics
-            if hasattr(agent_result, "output") and isinstance(
-                agent_result.output, dict
-            ):
-                supervision_quality = agent_result.output.get("supervision_quality", {})
-                result.supervision_quality = supervision_quality
-                result.consensus_score = supervision_quality.get(
-                    "final_consensus_score", 0.0
+            if agent_result.status in ("failed", "timeout"):
+                result.status = SupervisorExecutionStatus.FAILED
+                if isinstance(agent_result.output, dict) and agent_result.output.get(
+                    "error"
+                ):
+                    result.errors.append(str(agent_result.output["error"]))
+                await self.resource_pool.return_supervisor(supervisor)
+                supervisor = None
+                self.execution_stats["failed_executions"] += 1
+                logger.error(
+                    f"Execution {execution_id} returned status={agent_result.status}"
                 )
-                raw_passes = supervision_quality.get("completed_passes")
-                completed_passes = (
-                    raw_passes
-                    if isinstance(raw_passes, int) and not isinstance(raw_passes, bool)
-                    else None
-                )
-                result.completed_passes = completed_passes
-                result.refinement_rounds = completed_passes
+            else:
+                result.status = SupervisorExecutionStatus.COMPLETED
+                result.quality_score = agent_result.confidence
 
-                coordination_metadata = agent_result.output.get(
-                    "coordination_metadata", {}
-                )
-                result.workers_used = len(coordination_metadata.get("workers_used", []))
+                # Extract supervision quality metrics
+                if hasattr(agent_result, "output") and isinstance(
+                    agent_result.output, dict
+                ):
+                    supervision_quality = agent_result.output.get(
+                        "supervision_quality", {}
+                    )
+                    result.supervision_quality = supervision_quality
+                    result.consensus_score = supervision_quality.get(
+                        "final_consensus_score", 0.0
+                    )
+                    raw_passes = supervision_quality.get("completed_passes")
+                    completed_passes = (
+                        raw_passes
+                        if isinstance(raw_passes, int)
+                        and not isinstance(raw_passes, bool)
+                        else None
+                    )
+                    result.completed_passes = completed_passes
+                    result.refinement_rounds = completed_passes
 
-            await self.resource_pool.return_supervisor(supervisor)
-            supervisor = None
+                    coordination_metadata = agent_result.output.get(
+                        "coordination_metadata", {}
+                    )
+                    result.workers_used = len(
+                        coordination_metadata.get("workers_used", [])
+                    )
 
-            self.execution_stats["successful_executions"] += 1
+                await self.resource_pool.return_supervisor(supervisor)
+                supervisor = None
 
-            logger.info(f"Completed execution {execution_id} successfully")
+                self.execution_stats["successful_executions"] += 1
+
+                logger.info(f"Completed execution {execution_id} successfully")
 
         except TimeoutError:
             error_message = (
