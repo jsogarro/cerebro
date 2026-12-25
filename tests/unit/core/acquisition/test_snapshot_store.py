@@ -73,6 +73,19 @@ class TestRoundTrip:
 
         assert FilesystemSnapshotStore(root=tmp_path / "s").get(uri) == CONTENT
 
+    @pytest.mark.parametrize(
+        "dirname",
+        ["research#1", "research?query=1", "a%20b", "dir with spaces"],
+    )
+    def test_round_trip_under_root_with_uri_reserved_characters(
+        self, tmp_path: Path, dirname: str
+    ) -> None:
+        store = FilesystemSnapshotStore(root=tmp_path / dirname)
+
+        uri = store.put(CONTENT)
+
+        assert store.get(uri) == CONTENT
+
 
 class TestImmutability:
     def test_a_stored_snapshot_is_not_writable(

@@ -6,8 +6,10 @@ This agent specializes in formatting citations and verifying sources.
 
 import asyncio
 import contextvars
+import csv
 import dataclasses
 import hashlib
+import io
 from datetime import UTC, datetime
 from typing import Any, Final
 
@@ -869,7 +871,7 @@ Return formatted citations as structured JSON."""
                 citation_text = str(citation)
             text_lines.append(f"{i}. {citation_text}")
 
-        return "\\n".join(text_lines)
+        return "\n".join(text_lines)
 
     def _export_to_json(self, citations: list[Any]) -> str:
         """Export citations to JSON format."""
@@ -877,19 +879,18 @@ Return formatted citations as structured JSON."""
 
     def _export_to_csv(self, citations: list[Any]) -> str:
         """Export citations to CSV format."""
-        csv_lines = ["Citation"]
+        buffer = io.StringIO()
+        writer = csv.writer(buffer, lineterminator="\n")
+        writer.writerow(["Citation"])
 
         for citation in citations:
             if isinstance(citation, dict):
                 citation_text = citation.get("citation", str(citation))
             else:
                 citation_text = str(citation)
+            writer.writerow([citation_text])
 
-            # Escape quotes in CSV
-            citation_text = citation_text.replace('"', '""')
-            csv_lines.append(f'"{citation_text}"')
-
-        return "\\n".join(csv_lines)
+        return buffer.getvalue()
 
     def _format_single_citation(self, source: dict[str, Any], style: str) -> str:
         """

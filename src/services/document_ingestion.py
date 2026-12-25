@@ -22,6 +22,7 @@ from structlog import get_logger
 
 from src.core.acquisition import extract_child as _child
 from src.core.acquisition.pdf_text import (
+    _PAGE_SEPARATOR,
     NORMALIZER_VERSION,
     ExtractedText,
     PageSpan,
@@ -225,19 +226,25 @@ def _verify_reply(reply: Any) -> tuple[ExtractedText, int]:
     ):
         raise ValueError("child reply broke the extraction limits")
     spans: list[PageSpan] = []
-    previous_end = 0
+    expected_start = 0
     for number, span in enumerate(reply["pages"], start=1):
         page, start, end = span
         if (
             any(type(value) is not int for value in span)
             or page != number
-            or not previous_end <= start <= end <= len(text)
+            or start != expected_start
+            or not start <= end <= len(text)
+            or (
+                number > 1
+                and text[expected_start - len(_PAGE_SEPARATOR) : expected_start]
+                != _PAGE_SEPARATOR
+            )
         ):
             raise ValueError("page span outside the text")
         spans.append(PageSpan(page, start, end))
-        previous_end = end
-    if not spans:
-        raise ValueError("no pages")
+        expected_start = end + len(_PAGE_SEPARATOR)
+    if not spans or spans[-1].end != len(text):
+        raise ValueError("page spans do not cover the text")
     return (
         ExtractedText(
             text=text,

@@ -424,6 +424,7 @@ class HardenedHttpFetcher:
             async with client.stream(
                 "GET",
                 str(parsed),
+                headers={"Accept-Encoding": "identity"},
                 follow_redirects=False,
                 extensions={"sni_hostname": parsed.host},
             ) as response:
@@ -447,28 +448,46 @@ class HardenedHttpFetcher:
                     continue
 
                 response.raise_for_status()
-                content_length = response.headers.get("content-length")
-                if content_length is not None:
+                encodings = [
+                    value.strip().lower()
+                    for value in response.headers.get_list(
+                        "content-encoding", split_commas=True
+                    )
+                    if value.strip()
+                ]
+                if any(encoding != "identity" for encoding in encodings):
+                    raise ValueError(
+                        "fetched source used unsupported Content-Encoding: "
+                        f"{', '.join(encodings)}"
+                    )
+                for raw_length in response.headers.get_list(
+                    "content-length", split_commas=True
+                ):
                     try:
-                        declared_length = int(content_length.strip())
+                        declared_length = int(raw_length.strip())
                     except ValueError:
-                        declared_length = None
-                    if (
-                        declared_length is not None
-                        and declared_length > self._max_bytes
-                    ):
+                        continue
+                    if declared_length > self._max_bytes:
                         raise ValueError(
                             f"fetched source exceeded {self._max_bytes} byte limit"
                         )
 
-                buf = bytearray()
-                async for chunk in response.aiter_bytes():
-                    buf.extend(chunk)
-                    if len(buf) > self._max_bytes:
+                if hasattr(response, "_content"):
+                    raw_content = response._content
+                    if len(raw_content) > self._max_bytes:
                         raise ValueError(
                             f"fetched source exceeded {self._max_bytes} byte limit"
                         )
-                body = bytes(buf)
+                    body = bytes(raw_content)
+                else:
+                    buf = bytearray()
+                    async for chunk in response.aiter_raw():
+                        if len(buf) + len(chunk) > self._max_bytes:
+                            raise ValueError(
+                                f"fetched source exceeded {self._max_bytes} byte limit"
+                            )
+                        buf.extend(chunk)
+                    body = bytes(buf)
                 if not body:
                     raise ValueError("fetched source returned an empty body")
                 raw_content_type = response.headers.get("content-type")

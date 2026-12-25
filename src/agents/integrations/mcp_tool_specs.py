@@ -65,7 +65,9 @@ from pydantic import (
 from src.core.acquisition.doi import (
     TITLE_MATCH_THRESHOLD,
     _title_tokens,
+    ascii_lower_doi,
     is_valid_doi,
+    normalize_doi,
 )
 from src.core.acquisition.fetch_tool import (
     SOURCE_FETCH_TOOL,
@@ -347,28 +349,9 @@ class MCPToolError(RuntimeError):
     """
 
 
-_DOI_URI_PREFIX: Final[re.Pattern[str]] = re.compile(
-    r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE | re.ASCII
-)
-_ASCII_UPPER_TO_LOWER: Final[dict[int, int]] = str.maketrans(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
-    "abcdefghijklmnopqrstuvwxyz",
-)
-
-
-def ascii_lower_doi(value: str) -> str:
-    """Fold ASCII letters only (DOI case-insensitivity is ASCII-only per ISO 26324)."""
-    return value.translate(_ASCII_UPPER_TO_LOWER)
-
-
 def doi_lookup_key(value: object) -> str | None:
     """Normalize a validated DOI for comparison without stripping trailing slashes."""
-    if not isinstance(value, str):
-        return None
-    cleaned = _DOI_URI_PREFIX.sub("", value.strip()).strip()
-    if not is_valid_doi(cleaned):
-        return None
-    return ascii_lower_doi(cleaned)
+    return normalize_doi(value)
 
 
 _HEX_SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")

@@ -164,6 +164,34 @@ class TestThePinOutranksTheRegistry:
 
         assert verifier.verify(rendered, pinned=pins(digest=digest)) is rendered
 
+    def test_a_pinned_prompt_with_wrong_version_is_refused_even_when_digest_matches(
+        self, verifier: PromptIdentityVerifier, renderer: PromptRenderer
+    ) -> None:
+        rendered = renderer.render(prompt_id=PROMPT_ID, variables={"topic": "a"})
+        drifted = RenderedPrompt(
+            template_source=rendered.template_source,
+            text=rendered.text,
+            binding=rendered.binding.model_copy(update={"prompt_version": "9.9.9"}),
+        )
+        matching_pin = pins(digest=rendered.binding.template_sha256)
+
+        with pytest.raises(PromptBindingRefusedError, match="admitted with"):
+            verifier.verify(drifted, pinned=matching_pin)
+
+    def test_a_version_only_pin_refuses_a_different_registered_version(
+        self, prompt_registry: PromptRegistry, renderer: PromptRenderer
+    ) -> None:
+        prompt_registry.register(
+            PromptTemplate(prompt_id=PROMPT_ID, version="2.0.0", source=PROMPT_TEMPLATE)
+        )
+        rendered_v2 = renderer.render(
+            prompt_id=PROMPT_ID, version="2.0.0", variables={"topic": "a"}
+        )
+        verifier = PromptIdentityVerifier(registry=prompt_registry)
+
+        with pytest.raises(PromptBindingRefusedError, match="admitted with"):
+            verifier.verify(rendered_v2, pinned=pins(digest=None))
+
     def test_a_pin_without_a_digest_falls_through_to_the_registry(
         self, verifier: PromptIdentityVerifier, renderer: PromptRenderer
     ) -> None:
