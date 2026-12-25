@@ -2,7 +2,20 @@
 
 from __future__ import annotations
 
+import json
+import uuid
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+
 from scripts import eval_r4_passage_selection as eval_mod
+from src.agents.llm_worker_base import _GenerationRoute
+from src.agents.models import AgentTask
+from src.ai_brain.providers.base_provider import ModelResponse
+from src.core.budget import estimate_prompt_tokens
+from src.core.capabilities import PINNED_VERSIONS_CONTEXT_KEY
 
 
 def _ft_pair(
@@ -97,3 +110,168 @@ def test_live_gate_requires_ten_fulltext_shown_pairs_and_counts_no_sources_separ
     )
     assert "fulltext_pairs_shown=10" in table
     assert "no_sources_pairs=2" in table
+
+
+class _UsageStubProvider:
+    def estimate_cost(
+        self, prompt_tokens: int, completion_tokens: int, model_name: str
+    ) -> float:
+        del model_name
+        return ((prompt_tokens + completion_tokens) / 1000.0) * 0.01
+
+
+class _UsageStubRouter:
+    def __init__(self, responses: list[tuple[int | None, int | None, bool]]) -> None:
+        self._responses = list(responses)
+        self.prompts: list[str] = []
+        self.registry = type(
+            "_Reg", (), {"providers": {"stub": _UsageStubProvider()}}
+        )()
+
+    async def route_and_generate(
+        self, request: Any, routing_decision: dict[str, Any] | None = None
+    ) -> ModelResponse:
+        del routing_decision
+        self.prompts.append(request.prompt)
+        prompt_tokens, total_tokens, usage_estimated = self._responses.pop(0)
+        refs = eval_mod._extract_shown_refs(request.prompt)
+        content = json.dumps(
+            {
+                "literature_analysis": {
+                    "key_findings": [
+                        {"finding": "Reported usage test finding.", "refs": refs[:1]}
+                    ],
+                    "research_gaps": ["Gap"],
+                    "methodologies_used": ["Method"],
+                    "quality_assessment": "Stub",
+                }
+            }
+        )
+        return ModelResponse(
+            request_id="req-usage",
+            model_name="stub-model",
+            provider="stub",
+            success=True,
+            content=content,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=100 if total_tokens else None,
+            total_tokens=total_tokens,
+            usage_estimated=usage_estimated,
+            cost_estimate=0.01 if total_tokens else None,
+            confidence_score=0.9,
+        )
+
+
+@pytest.mark.asyncio
+async def test_run_arm_uses_provider_reported_prompt_tokens_and_marks_fallback_estimate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    router = _UsageStubRouter(
+        [
+            (1142, 1242, False),  # provider-reported usage (differs from len//3+1)
+            (None, 0, True),  # missing usage -> fallback to estimate
+        ]
+    )
+    route = _GenerationRoute(
+        router=router,
+        routing_decision={
+            "primary_model": {"provider": "stub", "name": "stub-model"},
+            "fallback_models": [],
+        },
+        fail_closed=True,
+    )
+    monkeypatch.setattr(
+        eval_mod.LiteratureReviewAgent,
+        "_build_plan_route",
+        lambda self, policy: route,
+    )
+
+    spec = eval_mod.QuerySpec(
+        query="cryogenic qubit coherence",
+        domains=("physics",),
+        max_sources=3,
+    )
+    sources = eval_mod._stub_arxiv_sources(spec, 1)
+    monkeypatch.setattr(
+        eval_mod,
+        "_fetch_live_sources",
+        AsyncMock(return_value={"sources": sources}),
+    )
+    ids = eval_mod._EvalRunIds(
+        org_id=uuid.uuid4(),
+        run_id="run-usage",
+        task_id="task-usage",
+        attempt_id="att-usage",
+    )
+    pins = eval_mod._pinned_versions()
+    env = eval_mod._EvalEnv(
+        ids=ids,
+        session_factory=AsyncMock(),
+        grants=eval_mod._eval_grants(ids.run_id, ids.task_id),
+        pins=pins,
+        tmp_dir=tmp_path,
+    )
+    agent = await eval_mod._build_eval_agent(
+        spec,
+        1,
+        eval_mod.EvalConfig(
+            live=True, provider="stub", model="stub-model", ledger=None
+        ),
+        env,
+    )
+    academic_sources = {"sources": sources, "source_evidence": {"enabled": False}}
+    input_data: dict[str, Any] = {
+        "query": spec.query,
+        "domains": list(spec.domains),
+        "max_sources": spec.max_sources,
+        "provider_model_policy": {
+            "primary": {"provider": "stub", "model": "stub-model"},
+            "fallback_mode": "fail_closed",
+            "fallbacks": [],
+            "provider_allowlist": ["stub"],
+            "model_allowlist": ["stub-model"],
+        },
+    }
+    task = AgentTask(
+        id="task-usage",
+        agent_type="literature_review",
+        input_data=input_data,
+        context={PINNED_VERSIONS_CONTEXT_KEY: pins},
+    )
+    selection = agent._select_bounded_sources(input_data, academic_sources, task)
+
+    reported_metrics = await eval_mod._run_arm(
+        agent,
+        task=task,
+        academic_sources=academic_sources,
+        selection=selection,
+    )
+    assert reported_metrics.status == "success"
+    assert reported_metrics.input_tokens == 1142
+    assert reported_metrics.input_tokens_estimated is False
+
+    fallback_metrics = await eval_mod._run_arm(
+        agent,
+        task=task,
+        academic_sources=academic_sources,
+        selection=selection,
+    )
+    assert fallback_metrics.status == "success"
+    assert fallback_metrics.input_tokens_estimated is True
+    assert fallback_metrics.input_tokens == estimate_prompt_tokens(router.prompts[1])
+    assert fallback_metrics.input_tokens != 1142
+
+    pair = eval_mod.PairedQueryResult(
+        query=spec.query,
+        fulltext_acquired=1,
+        before=reported_metrics,
+        after=fallback_metrics,
+    )
+    _passed, summary = eval_mod._evaluate_gate([pair], live=False)
+    assert summary["estimated_input_token_arms"] == 1
+    table = eval_mod._format_table(
+        [pair], summary, provider="stub", model="stub-model", cost_usd=None
+    )
+    assert f"1142 / {fallback_metrics.input_tokens} (est.)" in table
+    assert "1142 (est.)" not in table

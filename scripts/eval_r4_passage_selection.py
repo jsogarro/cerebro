@@ -54,6 +54,7 @@ from scripts.eval_r1_finding_grounding import (  # noqa: E402
     _catalog_default_provider_and_model,
     _extract_shown_refs,
     _fetch_live_sources,
+    _HardCappedEvalAgent,
     _load_queries,
     _write_output_safely,
 )
@@ -113,9 +114,38 @@ from src.repositories.capability_repository import CapabilityRepository  # noqa:
 from src.repositories.run_lifecycle_repository import (  # noqa: E402
     RunLifecycleRepository,
 )
+from src.services.model_invocation import UsageCertainty  # noqa: E402
 from src.services.prompts.agent_prompts import get_agent_prompt_pin  # noqa: E402
 
 MAX_GROUNDED_RATE_DROP = 0.05
+
+
+class _EvalLiteratureAgent(_HardCappedEvalAgent):
+    """Capture provider-reported ``prompt_tokens`` from each model call."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.last_prompt_tokens: int | None = None
+
+    async def _route_call(
+        self,
+        route: Any,
+        request: Any,
+        task: AgentTask | None,
+        routing_decision: dict[str, Any],
+    ) -> Any:
+        result = await super()._route_call(route, request, task, routing_decision)
+        prompt_tokens = getattr(result, "prompt_tokens", None)
+        if (
+            getattr(result, "usage_certainty", None) is UsageCertainty.REPORTED
+            and isinstance(prompt_tokens, int)
+            and not isinstance(prompt_tokens, bool)
+            and prompt_tokens > 0
+        ):
+            self.last_prompt_tokens = prompt_tokens
+        else:
+            self.last_prompt_tokens = None
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +158,7 @@ class ArmMetrics:
     input_tokens: int
     status: str
     reason: str | None
+    input_tokens_estimated: bool = False
 
     @property
     def grounded_rate(self) -> float:
@@ -362,6 +393,15 @@ async def _seed_eval_run(
     await session.commit()
 
 
+def _resolve_arm_input_tokens(
+    agent: LiteratureReviewAgent, fallback_tokens: int
+) -> tuple[int, bool]:
+    reported = getattr(agent, "last_prompt_tokens", None)
+    if isinstance(reported, int) and not isinstance(reported, bool) and reported > 0:
+        return reported, False
+    return fallback_tokens, True
+
+
 async def _run_arm(
     agent: LiteratureReviewAgent,
     *,
@@ -370,6 +410,8 @@ async def _run_arm(
     selection: Any,
 ) -> ArmMetrics:
     diag = selection.diagnostics
+    if hasattr(agent, "last_prompt_tokens"):
+        agent.last_prompt_tokens = None
     try:
         analysis_dict, rendered_prompt = await agent._analyze_literature_with_prompt(
             task.input_data,
@@ -378,20 +420,26 @@ async def _run_arm(
             selection=selection,
         )
     except LiteratureAnalysisError as exc:
+        input_tokens, tokens_estimated = _resolve_arm_input_tokens(
+            agent, diag.prompt_tokens_estimated
+        )
         return ArmMetrics(
             sources_shown=diag.selected_count,
             fulltext_sources=diag.fulltext_sources,
             passages_shown=diag.passages_shown,
             findings_returned=0,
             findings_grounded=0,
-            input_tokens=diag.prompt_tokens_estimated,
+            input_tokens=input_tokens,
             status="failed",
             reason=str(exc),
+            input_tokens_estimated=tokens_estimated,
         )
     validated = validate_literature_findings(
         analysis_dict.get("key_findings"), selection
     )
-    input_tokens = estimate_prompt_tokens(rendered_prompt.text)
+    input_tokens, tokens_estimated = _resolve_arm_input_tokens(
+        agent, estimate_prompt_tokens(rendered_prompt.text)
+    )
     if not validated.key_findings:
         return ArmMetrics(
             sources_shown=diag.selected_count,
@@ -402,6 +450,7 @@ async def _run_arm(
             input_tokens=input_tokens,
             status="failed",
             reason="no_grounded_finding",
+            input_tokens_estimated=tokens_estimated,
         )
     return ArmMetrics(
         sources_shown=diag.selected_count,
@@ -412,6 +461,7 @@ async def _run_arm(
         input_tokens=input_tokens,
         status="success",
         reason=None,
+        input_tokens_estimated=tokens_estimated,
     )
 
 
@@ -470,7 +520,7 @@ async def _build_eval_agent(
         source_fetcher=fetcher,
         pinned_versions=env.pins,
     )
-    agent = LiteratureReviewAgent(config={"mcp_integration": integration})
+    agent = _EvalLiteratureAgent(config={"mcp_integration": integration})
     if not config.live:
         agent._send_with_routing = _make_dry_run_model(query_idx)
     return agent
@@ -613,6 +663,10 @@ def _evaluate_gate(
     total_ft_shown = sum(r.after.fulltext_sources for r in evaluated)
     total_passages_shown = sum(r.after.passages_shown for r in evaluated)
     fulltext_pairs_shown = sum(1 for r in evaluated if r.after.fulltext_sources > 0)
+    estimated_input_token_arms = sum(
+        int(r.before.input_tokens_estimated) + int(r.after.input_tokens_estimated)
+        for r in evaluated
+    )
 
     enough_fulltext_pairs = (
         fulltext_pairs_shown >= MIN_LIVE_QUERIES if live else fulltext_pairs_shown > 0
@@ -640,9 +694,18 @@ def _evaluate_gate(
         "pooled_grounded_rate_after": pooled_after,
         "mean_input_tokens_before": mean_tokens_before,
         "mean_input_tokens_after": mean_tokens_after,
+        "estimated_input_token_arms": estimated_input_token_arms,
         "gate_passed": passed,
     }
     return passed, summary
+
+
+def _fmt_arm_tokens(metrics: ArmMetrics) -> str:
+    return (
+        f"{metrics.input_tokens} (est.)"
+        if metrics.input_tokens_estimated
+        else str(metrics.input_tokens)
+    )
 
 
 def _format_table(
@@ -674,22 +737,25 @@ def _format_table(
             f"| {idx} | {res.query} "
             f"| {res.after.fulltext_sources} ({res.after.passages_shown}) "
             f"| {res.before.grounded_rate:.2f} / {res.after.grounded_rate:.2f} "
-            f"| {res.before.input_tokens} / {res.after.input_tokens} "
+            f"| {_fmt_arm_tokens(res.before)} / {_fmt_arm_tokens(res.after)} "
             f"| {status_cell} |"
         )
     min_pairs_label = f">= {MIN_LIVE_QUERIES}" if summary["mode"] == "live" else "> 0"
+    est_arms = int(summary.get("estimated_input_token_arms", 0))
+    est_suffix = f", estimated_token_arms={est_arms}" if est_arms else ""
+    mean_tok_suffix = " mean (est.)" if est_arms else " mean"
     lines.extend(
         [
             f"| **Pooled** | **{summary['queries']} queries** "
             f"| **{summary['fulltext_sources_shown']} ({summary['passages_shown']})** "
             f"| **{summary['pooled_grounded_rate_before']:.3f} / {summary['pooled_grounded_rate_after']:.3f}** "
-            f"| **{summary['mean_input_tokens_before']:.1f} / {summary['mean_input_tokens_after']:.1f} mean** "
+            f"| **{summary['mean_input_tokens_before']:.1f} / {summary['mean_input_tokens_after']:.1f}{mean_tok_suffix}** "
             f"| **{'PASS' if summary['gate_passed'] else 'FAIL'}** |",
             "",
             (
                 f"Gate verdict: **{'PASS' if summary['gate_passed'] else 'FAIL'}** "
                 f"(fulltext_pairs_shown={summary['fulltext_pairs_shown']} ({min_pairs_label}), "
-                f"no_sources_pairs={summary['no_sources_pairs']}, "
+                f"no_sources_pairs={summary['no_sources_pairs']}{est_suffix}, "
                 f"grounded_rate_after >= grounded_rate_before - {MAX_GROUNDED_RATE_DROP:.2f}, "
                 "mean_input_tokens_after <= mean_input_tokens_before"
                 + (f", spent=${cost_usd:.4f}" if cost_usd is not None else "")
