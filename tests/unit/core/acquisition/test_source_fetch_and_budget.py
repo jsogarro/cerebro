@@ -177,9 +177,14 @@ def _make_lit_agent(
             await asyncio.sleep(analysis_delay)
         if fail_analysis:
             raise LiteratureAnalysisError("model_unavailable")
+        refs = (
+            [selection.prompt_entries[0].ref]
+            if selection is not None and selection.prompt_entries
+            else []
+        )
         return (
             {
-                "key_findings": ["Finding 1"],
+                "key_findings": [{"finding": "Finding 1", "refs": refs}],
                 "research_gaps": ["Gap 1"],
                 "methodologies_used": ["Method 1"],
                 "quality_assessment": "Solid",
@@ -1398,11 +1403,18 @@ class TestLiteratureWorkerFullTextFetch:
 
         async def _fake_send(prompt: str, task: AgentTask) -> tuple[str | None, float]:
             captured_prompts.append(prompt)
+            refs = [
+                line.split("Ref:", 1)[1].strip()
+                for line in prompt.splitlines()
+                if line.startswith("Ref:")
+            ]
             return (
                 json.dumps(
                     {
                         "literature_analysis": {
-                            "key_findings": ["Finding 1"],
+                            "key_findings": [
+                                {"finding": "Finding 1", "refs": refs[:1]}
+                            ],
                             "research_gaps": ["Gap 1"],
                             "methodologies_used": ["Method 1"],
                             "quality_assessment": "Solid",
@@ -1498,13 +1510,15 @@ class TestLiteratureWorkerFullTextFetch:
         analysis_called = False
 
         async def _track_analysis(
-            *_args: Any, **_kwargs: Any
+            *_args: Any, **kwargs: Any
         ) -> tuple[dict[str, Any], Any]:
             nonlocal analysis_called
             analysis_called = True
+            sel = kwargs.get("selection")
+            refs = [sel.prompt_entries[0].ref] if sel and sel.prompt_entries else []
             return (
                 {
-                    "key_findings": ["F"],
+                    "key_findings": [{"finding": "F", "refs": refs}],
                     "research_gaps": ["G"],
                     "methodologies_used": ["M"],
                     "quality_assessment": "Q",
@@ -1813,11 +1827,13 @@ class TestLiteratureWorkerFullTextFetch:
             )
 
         async def _stub_analysis(
-            *_args: Any, **_kwargs: Any
+            *_args: Any, **kwargs: Any
         ) -> tuple[dict[str, Any], Any]:
+            sel = kwargs.get("selection")
+            refs = [sel.prompt_entries[0].ref] if sel and sel.prompt_entries else []
             return (
                 {
-                    "key_findings": ["Finding"],
+                    "key_findings": [{"finding": "Finding", "refs": refs}],
                     "research_gaps": ["Gap"],
                     "methodologies_used": ["Method"],
                     "quality_assessment": "Solid",
@@ -2101,11 +2117,13 @@ class TestLiteratureWorkerFullTextFetch:
             }
 
         async def _stub_analysis(
-            *_args: Any, **_kwargs: Any
+            *_args: Any, **kwargs: Any
         ) -> tuple[dict[str, Any], Any]:
+            sel = kwargs.get("selection")
+            refs = [sel.prompt_entries[0].ref] if sel and sel.prompt_entries else []
             return (
                 {
-                    "key_findings": ["Finding"],
+                    "key_findings": [{"finding": "Finding", "refs": refs}],
                     "research_gaps": ["Gap"],
                     "methodologies_used": ["Method"],
                     "quality_assessment": "Solid",
@@ -2216,13 +2234,17 @@ class TestLiteratureWorkerFullTextFetch:
             _input_data: dict[str, Any],
             _sources: dict[str, Any],
             task: AgentTask,
-            **_kwargs: Any,
+            **kwargs: Any,
         ) -> tuple[dict[str, Any], Any]:
             fb = task.context.get(REVISION_FEEDBACK_CONTEXT_KEY)
             analysis_calls.append(fb if isinstance(fb, str) else None)
+            sel = kwargs.get("selection")
+            refs = [sel.prompt_entries[0].ref] if sel and sel.prompt_entries else []
             return (
                 {
-                    "key_findings": [f"Finding for {fb or 'round1'}"],
+                    "key_findings": [
+                        {"finding": f"Finding for {fb or 'round1'}", "refs": refs}
+                    ],
                     "research_gaps": ["Gap"],
                     "methodologies_used": ["Method"],
                     "quality_assessment": "Solid",
@@ -2374,12 +2396,17 @@ class TestLiteratureWorkerFullTextFetch:
             }
 
         async def _stub_analysis(
-            input_data: dict[str, Any], *_args: Any, **_kwargs: Any
+            input_data: dict[str, Any], *_args: Any, **kwargs: Any
         ) -> tuple[dict[str, Any], Any]:
+            sel = kwargs.get("selection")
+            refs = [sel.prompt_entries[0].ref] if sel and sel.prompt_entries else []
             return (
                 {
                     "key_findings": [
-                        f"max={input_data.get('max_sources', 20)};domains={','.join(input_data.get('domains', []))}"
+                        {
+                            "finding": f"max={input_data.get('max_sources', 20)};domains={','.join(input_data.get('domains', []))}",
+                            "refs": refs,
+                        }
                     ],
                     "research_gaps": ["Gap"],
                     "methodologies_used": ["Method"],

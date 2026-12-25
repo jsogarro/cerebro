@@ -10,6 +10,7 @@ import contextvars
 import hashlib
 from collections import defaultdict
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -26,13 +27,15 @@ from src.agents.llm_worker_base import (
     LLMWorkerAgentBase,
 )
 from src.agents.models import AgentResult, AgentTask
-from src.agents.tools.mediation import ToolCallIdentity
+from src.agents.tools.mediation import RUN_ID_CONTEXT_KEY, ToolCallIdentity
 from src.core.acquisition.fetch_tool import is_valid_arxiv_id
 from src.core.acquisition.search_result import (
     DEFAULT_MAX_PROMPT_SOURCES,
     BoundedSelectionResult,
+    PromptSourceEntry,
     RetrievedSource,
     SelectionReason,
+    render_prompt_ref,
     select_bounded_sources,
     source_ref,
 )
@@ -43,14 +46,20 @@ from src.core.budget import (
     BudgetExceededError,
     estimate_prompt_tokens,
 )
+from src.core.capabilities import PINNED_VERSIONS_CONTEXT_KEY
 from src.core.config import settings
 from src.core.constants import LONG_TERM_CACHE_TTL
+from src.core.contracts.pinning import PinnedComponentKind, PinnedVersions
 from src.core.contracts.trust import TrustClassification
 from src.core.observability import record_literature_selection
 from src.core.tools import RenderedPrompt, ToolOutcomeStatus
 from src.models.research_project import ResearchDepth
 from src.services.parsers.json_parser import parse_json_response
-from src.services.prompts.agent_prompts import render_agent_prompt
+from src.services.prompts.agent_prompts import (
+    get_agent_prompt_pin,
+    get_agent_prompt_version,
+    render_agent_prompt,
+)
 
 logger = get_logger()
 
@@ -141,6 +150,163 @@ def _classify_fetch_result(result: dict[str, Any]) -> tuple[str, str | None]:
 def _source_ref(source: dict[str, Any]) -> str | None:
     """A stable identity for a source with no recorded evidence."""
     return source_ref(source)
+
+
+@dataclass(frozen=True, slots=True)
+class ValidatedFindings:
+    """Grounded and ungrounded findings validated against shown prompt entries."""
+
+    key_findings: list[str]
+    finding_sources: list[dict[str, Any]]
+    ungrounded_findings: list[dict[str, str]]
+    sources_cited: list[dict[str, Any]]
+    findings_total: int
+    findings_grounded: int
+    refs_not_shown: int
+    refs_unknown: int
+
+
+def _normalize_ref(value: str) -> str:
+    """Apply the same whitespace collapse used by the prompt renderer."""
+    return " ".join(value.split())
+
+
+def _parse_raw_finding(item: Any) -> tuple[str, list[Any]] | None:
+    if isinstance(item, str):
+        text = item.strip()
+        return (text, []) if text else None
+    if isinstance(item, dict):
+        raw_text = item.get("finding")
+        if not isinstance(raw_text, str):
+            return None
+        text = raw_text.strip()
+        if not text:
+            return None
+        candidate_refs = item.get("refs")
+        return text, candidate_refs if isinstance(candidate_refs, list) else []
+    return None
+
+
+def _evaluate_finding_refs(
+    raw_refs: list[Any],
+    shown_by_ref: dict[str, list[PromptSourceEntry]],
+    eligible_by_ref: dict[str, dict[str, Any]],
+) -> tuple[list[str], list[str], set[str], int, int]:
+    accepted_refs: list[str] = []
+    accepted_evidence_ids: list[str] = []
+    seen_refs: set[str] = set()
+    seen_evidence_ids: set[str] = set()
+    cited_norm: set[str] = set()
+    not_shown = 0
+    unknown = 0
+
+    for raw_ref in raw_refs:
+        norm = _normalize_ref(raw_ref) if isinstance(raw_ref, str) else ""
+        if norm and norm in shown_by_ref:
+            entries = shown_by_ref[norm]
+            canonical_ref = entries[0].ref
+            if canonical_ref not in seen_refs:
+                seen_refs.add(canonical_ref)
+                accepted_refs.append(canonical_ref)
+            cited_norm.add(norm)
+            for entry in entries:
+                if entry.evidence_id and entry.evidence_id not in seen_evidence_ids:
+                    seen_evidence_ids.add(entry.evidence_id)
+                    accepted_evidence_ids.append(entry.evidence_id)
+        elif norm and norm in eligible_by_ref:
+            not_shown += 1
+        else:
+            unknown += 1
+
+    return accepted_refs, accepted_evidence_ids, cited_norm, not_shown, unknown
+
+
+def _collect_cited_sources(
+    selection: BoundedSelectionResult,
+    eligible_by_ref: dict[str, dict[str, Any]],
+    cited_norm_refs: set[str],
+) -> list[dict[str, Any]]:
+    sources_cited: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in selection.prompt_entries:
+        norm = render_prompt_ref(entry.ref)
+        if norm in cited_norm_refs and norm not in seen:
+            seen.add(norm)
+            source = eligible_by_ref.get(norm)
+            if source is not None:
+                sources_cited.append(source)
+    return sources_cited
+
+
+def validate_literature_findings(
+    raw_findings: Any,
+    selection: BoundedSelectionResult,
+) -> ValidatedFindings:
+    """Accept only findings citing at least one ref shown in ``selection.prompt_entries``."""
+    shown_by_ref: dict[str, list[PromptSourceEntry]] = defaultdict(list)
+    for entry in selection.prompt_entries:
+        norm = render_prompt_ref(entry.ref)
+        if norm:
+            shown_by_ref[norm].append(entry)
+
+    eligible_by_ref: dict[str, dict[str, Any]] = {}
+    for source in selection.eligible_sources:
+        raw_ref = source.get("ref")
+        if isinstance(raw_ref, str) and (norm := render_prompt_ref(raw_ref)):
+            eligible_by_ref.setdefault(norm, source)
+
+    items = raw_findings if isinstance(raw_findings, list) else []
+    key_findings: list[str] = []
+    finding_sources: list[dict[str, Any]] = []
+    ungrounded_findings: list[dict[str, str]] = []
+    cited_norm_refs: set[str] = set()
+    findings_total = 0
+    refs_not_shown = 0
+    refs_unknown = 0
+
+    for item in items:
+        findings_total += 1
+        parsed = _parse_raw_finding(item)
+        if parsed is None:
+            ungrounded_findings.append({"finding": "", "reason": "malformed_finding"})
+            continue
+        text, raw_refs = parsed
+        accepted_refs, evidence_ids, cited_norm, not_shown, unknown = (
+            _evaluate_finding_refs(raw_refs, shown_by_ref, eligible_by_ref)
+        )
+        refs_not_shown += not_shown
+        refs_unknown += unknown
+        cited_norm_refs.update(cited_norm)
+
+        if accepted_refs:
+            key_findings.append(text)
+            finding_sources.append(
+                {
+                    "finding": text,
+                    "refs": accepted_refs,
+                    "evidence_ids": evidence_ids,
+                }
+            )
+        else:
+            reason = (
+                "ref_not_shown"
+                if not_shown
+                else ("ref_unknown" if unknown else "missing_ref")
+            )
+            ungrounded_findings.append({"finding": text, "reason": reason})
+
+    return ValidatedFindings(
+        key_findings=key_findings,
+        finding_sources=finding_sources,
+        ungrounded_findings=ungrounded_findings,
+        sources_cited=_collect_cited_sources(
+            selection, eligible_by_ref, cited_norm_refs
+        ),
+        findings_total=findings_total,
+        findings_grounded=len(key_findings),
+        refs_not_shown=refs_not_shown,
+        refs_unknown=refs_unknown,
+    )
 
 
 class LiteratureAnalysisError(Exception):
@@ -265,11 +431,34 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                         selection_diagnostics=diagnostics,
                         full_text=full_text,
                     )
+                validated = validate_literature_findings(
+                    literature_analysis_dict.get("key_findings"),
+                    selection,
+                )
+                diagnostics = {
+                    **diagnostics,
+                    "findings_total": validated.findings_total,
+                    "findings_grounded": validated.findings_grounded,
+                    "refs_not_shown": validated.refs_not_shown,
+                    "refs_unknown": validated.refs_unknown,
+                }
+                if not validated.key_findings:
+                    return self._failed_result(
+                        task,
+                        grounded,
+                        "ANALYSIS_FAILED",
+                        "no_grounded_finding",
+                        selection_diagnostics=diagnostics,
+                        full_text=full_text,
+                        ungrounded_findings=validated.ungrounded_findings,
+                        finding_sources=[],
+                        sources_cited=[],
+                    )
                 from src.agents.schemas import LiteratureAnalysisSchema
 
                 literature_analysis = LiteratureAnalysisSchema(
                     sources=[],
-                    key_findings=literature_analysis_dict.get("key_findings", []),
+                    key_findings=validated.key_findings,
                     research_gaps=literature_analysis_dict.get("research_gaps", []),
                     methodologies_used=literature_analysis_dict.get(
                         "methodologies_used", []
@@ -303,7 +492,10 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
 
             output = {
                 "sources_found": ranked_sources,
+                "sources_cited": validated.sources_cited,
                 "key_findings": literature_analysis.key_findings,
+                "finding_sources": validated.finding_sources,
+                "ungrounded_findings": validated.ungrounded_findings,
                 "research_gaps": gaps,
                 "gap_analysis": gap_analysis,
                 "methodologies_used": literature_analysis.methodologies_used,
@@ -602,6 +794,31 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         )
         return not resolved.durable
 
+    def _admitted_prompt_pin_key(self, task: AgentTask) -> dict[str, str | None] | None:
+        context = task.context or {}
+        run_id = context.get(RUN_ID_CONTEXT_KEY)
+        has_run_id = isinstance(run_id, str) and bool(run_id.strip())
+        pinned = context.get(PINNED_VERSIONS_CONTEXT_KEY)
+        if PINNED_VERSIONS_CONTEXT_KEY not in context and not has_run_id:
+            resolved_identity = self._resolved_integration_identity(task)
+            if resolved_identity is not None and resolved_identity.durable:
+                mcp_pins = getattr(
+                    getattr(self, "mcp_integration", None), "pinned_versions", None
+                )
+                if isinstance(mcp_pins, PinnedVersions):
+                    pinned = mcp_pins
+        installed_pin = get_agent_prompt_pin(self.get_agent_type())
+        if not isinstance(pinned, PinnedVersions) or installed_pin is None:
+            return None
+        prompt_id = installed_pin.component_id
+        return {
+            "prompt_id": prompt_id,
+            "version": pinned.version_of(PinnedComponentKind.PROMPT, prompt_id),
+            "content_sha256": pinned.content_hash_of(
+                PinnedComponentKind.PROMPT, prompt_id
+            ),
+        }
+
     def _generate_cache_key(
         self, task: AgentTask, *, identity: ToolCallIdentity | None = None
     ) -> str:
@@ -629,6 +846,8 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         payload = {
             "v": 5,
             "agent_type": self.get_agent_type(),
+            "prompt_version": get_agent_prompt_version(self.get_agent_type()),
+            "admitted_prompt_pin": self._admitted_prompt_pin_key(task),
             "agent_task_id": task.id,
             "query": task.input_data.get("query", ""),
             "domains": domains,
@@ -904,6 +1123,9 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         *,
         selection_diagnostics: dict[str, Any] | None = None,
         full_text: list[dict[str, Any]] | None = None,
+        ungrounded_findings: list[dict[str, str]] | None = None,
+        finding_sources: list[dict[str, Any]] | None = None,
+        sources_cited: list[dict[str, Any]] | None = None,
     ) -> AgentResult:
         """A failed result that carries what was retrieved and why it stopped."""
         self.log_warning(
@@ -935,6 +1157,12 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             output["selection_diagnostics"] = selection_diagnostics
         if full_text is not None:
             output["full_text"] = full_text
+        if ungrounded_findings is not None:
+            output["ungrounded_findings"] = ungrounded_findings
+        if finding_sources is not None:
+            output["finding_sources"] = finding_sources
+        if sources_cited is not None:
+            output["sources_cited"] = sources_cited
         return AgentResult(
             task_id=task.id,
             status="failed",

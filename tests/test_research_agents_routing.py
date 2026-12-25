@@ -76,7 +76,8 @@ class TestResearchAgentsMigration:
             format_citations=AsyncMock(return_value={}),
         )
         analysis = (
-            '{"literature_analysis": {"key_findings": ["f"], "research_gaps": ["g"]}}'
+            '{"literature_analysis": {"key_findings": '
+            '[{"finding": "f", "refs": ["doi:10.1000/t"]}], "research_gaps": ["g"]}}'
         )
 
         with patch.object(

@@ -78,16 +78,30 @@ _AUTHORITY_REF = ExecutionAuthorityReference(
 )
 _AUTHORITY_JSON = {"authority_id": "auth-n12", "authority_version": "1"}
 
-_LIT_ANALYSIS_JSON = json.dumps(
-    {
-        "literature_analysis": {
-            "key_findings": ["Finding one"],
-            "research_gaps": ["Gap one"],
-            "methodologies_used": ["Meta-analysis"],
-            "quality_assessment": "Two retrieved papers",
+
+def _lit_analysis_for_prompt(prompt: str) -> str:
+    refs = [
+        line.split("Ref:", 1)[1].strip()
+        for line in prompt.splitlines()
+        if line.startswith("Ref:")
+    ]
+    return json.dumps(
+        {
+            "literature_analysis": {
+                "key_findings": [{"finding": "Finding one", "refs": refs[:1]}],
+                "research_gaps": ["Gap one"],
+                "methodologies_used": ["Meta-analysis"],
+                "quality_assessment": "Two retrieved papers",
+            }
         }
-    }
-)
+    )
+
+
+def _lit_send_mock() -> AsyncMock:
+    async def _send(prompt: str, *_args: Any, **_kwargs: Any) -> tuple[str, float]:
+        return _lit_analysis_for_prompt(prompt), 0.9
+
+    return AsyncMock(side_effect=_send)
 
 
 def _binding(
@@ -315,7 +329,7 @@ async def test_1_direct_literature_search_runs_inside_authority(
     monkeypatch.setattr(
         LiteratureReviewAgent,
         "_send_with_routing",
-        AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
+        _lit_send_mock(),
     )
 
     authority = _binding(
@@ -360,7 +374,7 @@ async def test_1_1_direct_search_excludes_source_fetch_when_evidence_disabled(
     monkeypatch.setattr(
         LiteratureReviewAgent,
         "_send_with_routing",
-        AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
+        _lit_send_mock(),
     )
 
     fetch_calls: list[str] = []
@@ -644,7 +658,7 @@ async def test_3_authority_limits_hosts_to_intersection(
     monkeypatch.setattr(
         LiteratureReviewAgent,
         "_send_with_routing",
-        AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
+        _lit_send_mock(),
     )
     captured_grants: list[tuple[str, ...]] = []
     orig_get = AgentExecutionService._get_agent_instance
@@ -704,7 +718,7 @@ async def test_3a_grant_does_not_outlive_authority_deadline(
     monkeypatch.setattr(
         LiteratureReviewAgent,
         "_send_with_routing",
-        AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
+        _lit_send_mock(),
     )
     captured_expiry: list[datetime] = []
     orig_get = AgentExecutionService._get_agent_instance
@@ -859,7 +873,7 @@ async def test_3b_assignment_selection_fails_closed(
     monkeypatch.setattr(
         LiteratureReviewAgent,
         "_send_with_routing",
-        AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
+        _lit_send_mock(),
     )
     service = AgentExecutionService()
 
@@ -1672,7 +1686,7 @@ def test_10_convenience_literature_analysis_workflow_maps_sources_and_synthesize
     monkeypatch.setattr(
         LiteratureReviewAgent,
         "_send_with_routing",
-        AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
+        _lit_send_mock(),
     )
     monkeypatch.setattr(
         SynthesisAgent,
@@ -1814,7 +1828,7 @@ async def test_10b_no_model_in_mapped_citation_step(
     monkeypatch.setattr(
         LiteratureReviewAgent,
         "_send_with_routing",
-        AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
+        _lit_send_mock(),
     )
     cite_model_stub = AsyncMock(
         side_effect=AssertionError("citation model must not be called")
@@ -1925,7 +1939,7 @@ async def test_10e_caller_sources_merged_first_and_unchanged(
     monkeypatch.setattr(
         LiteratureReviewAgent,
         "_send_with_routing",
-        AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
+        _lit_send_mock(),
     )
 
     caller_sources = [
@@ -2113,7 +2127,7 @@ async def test_10e_2_caller_sources_never_reach_model_in_lit_citation_chain(
     def _response_text_for(prompt: str) -> str:
         if "Format the following academic sources" in prompt:
             return citation_json
-        return _LIT_ANALYSIS_JSON
+        return _lit_analysis_for_prompt(prompt)
 
     async def spy_gemini_ainvoke(
         self: ChatGoogleGenerativeAI, prompt: Any, *args: Any, **kwargs: Any
@@ -2453,7 +2467,7 @@ async def test_10h_mapped_citation_step_makes_one_formatter_call(
     monkeypatch.setattr(
         LiteratureReviewAgent,
         "_send_with_routing",
-        AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
+        _lit_send_mock(),
     )
     authority = _binding(
         workers=(
@@ -2511,7 +2525,7 @@ async def test_10i_oversized_mapped_citation_handoff_is_refused(
     monkeypatch.setattr(
         LiteratureReviewAgent,
         "_send_with_routing",
-        AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
+        _lit_send_mock(),
     )
     authority = _binding(
         workers=(
@@ -2570,7 +2584,7 @@ async def test_10i_1_mapped_citation_size_measures_projected_handoff_only(
     monkeypatch.setattr(
         LiteratureReviewAgent,
         "_send_with_routing",
-        AsyncMock(return_value=(_LIT_ANALYSIS_JSON, 0.9)),
+        _lit_send_mock(),
     )
     authority = _binding(
         workers=(

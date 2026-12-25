@@ -125,11 +125,21 @@ class FixtureDeepSeekProvider(BaseProvider):
         if FIXTURE_HOLD_SENTINEL in (request.prompt or ""):
             await asyncio.sleep(30)
 
+        shown_refs = [
+            line.split("Ref:", 1)[1].strip()
+            for line in (request.prompt or "").splitlines()
+            if line.startswith("Ref:")
+        ]
         payload = {
             "literature_analysis": {
                 "key_findings": [
-                    f"Fixture synthesis begins. {FIXTURE_SUPPORTED_CLAIM} "
-                    "Further external validation remains outside this controlled fixture."
+                    {
+                        "finding": (
+                            f"Fixture synthesis begins. {FIXTURE_SUPPORTED_CLAIM} "
+                            "Further external validation remains outside this controlled fixture."
+                        ),
+                        "refs": shown_refs[:1],
+                    }
                 ],
                 "research_gaps": [
                     "Live macroeconomic regime shifts are excluded from the controlled fixture corpus."

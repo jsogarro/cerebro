@@ -310,13 +310,17 @@ async def test_fixture_workbench_full_pipeline_containment_restart_and_cancel(
     supported_claims = [
         c for c in evals["claim_supports"] if c["claim_text"] == FIXTURE_SUPPORTED_CLAIM
     ]
-    assert len(supported_claims) == 1
-    verdict = supported_claims[0]
-    assert verdict["status"] == "supported"
-    assert verdict["producer_kind"] == "system"
-    assert "method=containment" in verdict["explanation"]
-    assert len(verdict["evidence_ids"]) == 1
-    evidence_id = verdict["evidence_ids"][0]
+    # Appears in both finding_sources and key_findings in the canonical JSON report.
+    assert len(supported_claims) == 2
+    for verdict in supported_claims:
+        assert verdict["status"] == "supported"
+        assert verdict["producer_kind"] == "system"
+        assert "method=containment" in verdict["explanation"]
+        assert len(verdict["evidence_ids"]) == 1
+    assert {v["evidence_ids"][0] for v in supported_claims} == {
+        supported_claims[0]["evidence_ids"][0]
+    }
+    evidence_id = supported_claims[0]["evidence_ids"][0]
 
     artifacts = (
         await client.get(

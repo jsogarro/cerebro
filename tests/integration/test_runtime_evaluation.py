@@ -181,18 +181,39 @@ GROUNDED_SOURCE = {
     "url": ARXIV_URL,
     "source": "arxiv",
 }
-GROUNDED_ANALYSIS_JSON = json.dumps(
-    {
-        "literature_analysis": {
-            "key_findings": [
-                "Graph neural networks forecast inflation in out-of-sample tests."
-            ],
-            "research_gaps": ["Cross-country validation remains sparse."],
-            "methodologies_used": ["Graph neural networks"],
-            "quality_assessment": "Grounded in one retrieved empirical source.",
+
+
+def _shown_refs(prompt: str) -> list[str]:
+    return [
+        line.split("Ref:", 1)[1].strip()
+        for line in prompt.splitlines()
+        if line.startswith("Ref:")
+    ]
+
+
+def _analysis_json(
+    prompt: str,
+    *,
+    findings: list[str] | None = None,
+    research_gaps: list[str] | None = None,
+    methodologies_used: list[str] | None = None,
+    quality_assessment: str = "Grounded in one retrieved empirical source.",
+) -> str:
+    refs = _shown_refs(prompt)[:1]
+    texts = findings or [
+        "Graph neural networks forecast inflation in out-of-sample tests."
+    ]
+    return json.dumps(
+        {
+            "literature_analysis": {
+                "key_findings": [{"finding": text, "refs": refs} for text in texts],
+                "research_gaps": research_gaps
+                or ["Cross-country validation remains sparse."],
+                "methodologies_used": methodologies_used or ["Graph neural networks"],
+                "quality_assessment": quality_assessment,
+            }
         }
-    }
-)
+    )
 
 
 @pytest_asyncio.fixture(autouse=True, loop_scope="module")
@@ -716,7 +737,7 @@ async def test_grounded_single_worker_run_persists_evidence_evaluates_and_reprod
         self: Any, prompt: str, task: Any
     ) -> tuple[str, float]:
         assert GROUNDED_QUOTE in prompt
-        return GROUNDED_ANALYSIS_JSON, 0.9
+        return _analysis_json(prompt), 0.9
 
     store = FilesystemSnapshotStore(root=tmp_path)
     summaries: list[dict[str, Any]] = []
@@ -787,25 +808,23 @@ async def test_changed_prompt_source_and_evaluator_invalidate_pinned_results(
     tmp_path: Path,
 ) -> None:
     prompt_marker = "[PROMPT_REVISION: v2]"
-    revised_analysis_json = json.dumps(
-        {
-            "literature_analysis": {
-                "key_findings": [
-                    "Graph neural networks forecast inflation in out-of-sample tests under v2 prompt."
-                ],
-                "research_gaps": ["Long-horizon regime shifts remain untested."],
-                "methodologies_used": ["Graph neural networks"],
-                "quality_assessment": "Updated under prompt revision v2.",
-            }
-        }
-    )
 
     async def prompt_aware_model(
         self: Any, prompt: str, task: Any
     ) -> tuple[str, float]:
         if prompt_marker in prompt:
-            return revised_analysis_json, 0.9
-        return GROUNDED_ANALYSIS_JSON, 0.9
+            return (
+                _analysis_json(
+                    prompt,
+                    findings=[
+                        "Graph neural networks forecast inflation in out-of-sample tests under v2 prompt."
+                    ],
+                    research_gaps=["Long-horizon regime shifts remain untested."],
+                    quality_assessment="Updated under prompt revision v2.",
+                ),
+                0.9,
+            )
+        return _analysis_json(prompt), 0.9
 
     store = FilesystemSnapshotStore(root=tmp_path)
     expected_pin = get_agent_prompt_pin("literature_review")
@@ -1083,7 +1102,7 @@ async def test_expired_deadline_records_timeout_outcome_with_provenance(
 ) -> None:
     async def slow_model(self: Any, prompt: str, task: Any) -> tuple[str, float]:
         await asyncio.sleep(10.0)
-        return GROUNDED_ANALYSIS_JSON, 0.9
+        return _analysis_json(prompt), 0.9
 
     service, execution_id, resolved_run_id, _ = await _run_literature_worker(
         monkeypatch,
@@ -1252,7 +1271,7 @@ async def test_wrong_tenant_reads_evaluation_and_restart_are_denied(
     tmp_path: Path,
 ) -> None:
     async def ok_model(self: Any, prompt: str, task: Any) -> tuple[str, float]:
-        return GROUNDED_ANALYSIS_JSON, 0.9
+        return _analysis_json(prompt), 0.9
 
     service, _, run_id, _ = await _run_literature_worker(
         monkeypatch,
@@ -1342,7 +1361,7 @@ async def test_absent_and_corrupt_source_fail_closed(
     async def should_not_run(self: Any, prompt: str, task: Any) -> tuple[str, float]:
         nonlocal model_called
         model_called = True
-        return GROUNDED_ANALYSIS_JSON, 0.9
+        return _analysis_json(prompt), 0.9
 
     service_absent, _, run_absent, _ = await _run_literature_worker(
         monkeypatch,
@@ -1531,22 +1550,19 @@ async def test_negated_and_unsupported_claims_never_pass_claim_support(
     session_factory: async_sessionmaker[AsyncSession],
     tmp_path: Path,
 ) -> None:
-    negated_payload = json.dumps(
-        {
-            "literature_analysis": {
-                "key_findings": [
+    async def negated_model(self: Any, prompt: str, task: Any) -> tuple[str, float]:
+        return (
+            _analysis_json(
+                prompt,
+                findings=[
                     "Graph neural networks do not forecast inflation in out-of-sample tests.",
                     "Zinc supplements cure every viral infection in clinical trials.",
                 ],
-                "research_gaps": ["Further randomized studies are needed."],
-                "methodologies_used": ["Graph neural networks"],
-                "quality_assessment": "Contains negated and unsupported statements.",
-            }
-        }
-    )
-
-    async def negated_model(self: Any, prompt: str, task: Any) -> tuple[str, float]:
-        return negated_payload, 0.9
+                research_gaps=["Further randomized studies are needed."],
+                quality_assessment="Contains negated and unsupported statements.",
+            ),
+            0.9,
+        )
 
     service, _, run_id, _ = await _run_literature_worker(
         monkeypatch,
@@ -1785,7 +1801,7 @@ async def test_evaluator_exception_records_error_without_mutating_terminal_run(
     tmp_path: Path,
 ) -> None:
     async def ok_model(self: Any, prompt: str, task: Any) -> tuple[str, float]:
-        return GROUNDED_ANALYSIS_JSON, 0.9
+        return _analysis_json(prompt), 0.9
 
     service, _, run_id, _ = await _run_literature_worker(
         monkeypatch,
@@ -1916,7 +1932,7 @@ async def test_disconnected_or_raising_telemetry_changes_zero_workload_outcomes(
         async def fake_provider(_remaining: float | None) -> Any:
             return SimpleNamespace(
                 success=True,
-                content=GROUNDED_ANALYSIS_JSON,
+                content=_analysis_json(prompt),
                 finish_reason="completed",
                 prompt_tokens=50,
                 completion_tokens=20,
@@ -2065,7 +2081,7 @@ async def test_mutation_inverting_worker_success_turns_grounded_assertion_red(
         )
 
     async def ok_model(self: Any, prompt: str, task: Any) -> tuple[str, float]:
-        return GROUNDED_ANALYSIS_JSON, 0.9
+        return _analysis_json(prompt), 0.9
 
     monkeypatch.setattr(LiteratureReviewAgent, "execute", mutated_execute)
     service, _, run_id, _ = await _run_literature_worker(
@@ -2090,7 +2106,7 @@ async def test_mutation_dropping_evidence_persistence_turns_grounded_assertion_r
     tmp_path: Path,
 ) -> None:
     async def ok_model(self: Any, prompt: str, task: Any) -> tuple[str, float]:
-        return GROUNDED_ANALYSIS_JSON, 0.9
+        return _analysis_json(prompt), 0.9
 
     service, _, run_id, _ = await _run_literature_worker(
         monkeypatch,
@@ -2153,7 +2169,7 @@ async def test_mutation_bypassing_deadline_enforcement_turns_deadline_assertion_
 
     async def overrunning_model(self: Any, prompt: str, task: Any) -> tuple[str, float]:
         await asyncio.sleep(1.2)
-        return GROUNDED_ANALYSIS_JSON, 0.9
+        return _analysis_json(prompt), 0.9
 
     # Mutate: disable production timeout enforcement while the worker exceeds
     # its 1-second task timeout budget.
