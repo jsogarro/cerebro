@@ -642,3 +642,89 @@ async def test_escaped_prompt_ref_grounds_finding_and_raw_unshown_form_does_not(
             "reason": "ref_unknown",
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_cache_key_includes_admitted_prompt_pin_so_mismatched_pin_cannot_hit() -> (
+    None
+):
+    cache_store: dict[str, str] = {}
+
+    class _InMemoryCache:
+        async def get(self, key: str) -> str | None:
+            return cache_store.get(key)
+
+        async def setex(self, key: str, _ttl: int, value: str) -> None:
+            cache_store[key] = value
+
+    prompt_pin_v120 = get_agent_prompt_pin("literature_review")
+    assert prompt_pin_v120 is not None
+    pinned_v120 = PinnedVersions(
+        workflow_definition_id="wf-r1",
+        workflow_definition_version="1",
+        routing_policy_id="rp-r1",
+        routing_policy_version="1",
+        event_envelope_version="1",
+        components=(prompt_pin_v120,),
+    )
+    prompt_pin_v110 = prompt_pin_v120.model_copy(update={"version": "1.1.0"})
+    pinned_v110 = PinnedVersions(
+        workflow_definition_id="wf-r1",
+        workflow_definition_version="1",
+        routing_policy_id="rp-r1",
+        routing_policy_version="1",
+        event_envelope_version="1",
+        components=(prompt_pin_v110,),
+    )
+
+    task_v120 = _task(
+        task_id="shared-task",
+        context={"run_id": "run-1", PINNED_VERSIONS_CONTEXT_KEY: pinned_v120},
+    )
+    task_v110 = _task(
+        task_id="shared-task",
+        context={"run_id": "run-1", PINNED_VERSIONS_CONTEXT_KEY: pinned_v110},
+    )
+
+    agent = LiteratureReviewAgent(
+        gemini_service=AsyncMock(),
+        cache_client=_InMemoryCache(),
+    )
+    agent._search_academic_sources = AsyncMock(  # type: ignore[method-assign]
+        return_value=_recorded_search([_source(1)], evidence_ids=["ev-1"])
+    )
+    agent._send_with_routing = AsyncMock(  # type: ignore[method-assign]
+        return_value=(_reply([{"finding": "Grounded.", "refs": ["ev-1"]}]), 0.9)
+    )
+
+    warmed = await agent.execute(task_v120)
+    assert warmed.status == "success"
+    assert len(cache_store) == 1
+
+    # Same run, task, and input under an admitted 1.1.0 pin must NOT hit the 1.2.0
+    # cache entry; it must reach prompt verification and be refused.
+    assert agent._generate_cache_key(task_v110) != agent._generate_cache_key(task_v120)
+    replayed = await agent.execute(task_v110)
+    assert replayed.status == "failed"
+    assert replayed.output.get("error_type") == "PromptBindingRefusedError"
+
+    # A different admitted digest or absent pin must also miss the 1.2.0 cache.
+    bad_digest_pin = prompt_pin_v120.model_copy(update={"content_sha256": "0" * 64})
+    pinned_bad_digest = pinned_v120.model_copy(update={"components": (bad_digest_pin,)})
+    task_bad_digest = _task(
+        task_id="shared-task",
+        context={"run_id": "run-1", PINNED_VERSIONS_CONTEXT_KEY: pinned_bad_digest},
+    )
+    task_unpinned = _task(task_id="shared-task", context={"run_id": "run-1"})
+    assert agent._generate_cache_key(task_bad_digest) != agent._generate_cache_key(
+        task_v120
+    )
+    assert agent._generate_cache_key(task_unpinned) != agent._generate_cache_key(
+        task_v120
+    )
+    replayed_bad_digest = await agent.execute(task_bad_digest)
+    assert replayed_bad_digest.status == "failed"
+    assert replayed_bad_digest.output.get("error_type") == "PromptBindingRefusedError"
+    replayed_unpinned = await agent.execute(task_unpinned)
+    assert replayed_unpinned.status == "failed"
+    assert replayed_unpinned.output.get("error_type") == "PromptBindingRefusedError"
