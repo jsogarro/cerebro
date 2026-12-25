@@ -38,6 +38,7 @@ class WorkflowShape:
     worker_types: tuple[str, ...]
     provider_allowlist: tuple[str, ...]
     supervisor_type: str | None = None
+    admits_financial_stock: bool = False
 
 
 class AdaptiveRoutingStatus(StrEnum):

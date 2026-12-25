@@ -1,6 +1,7 @@
 """A query routed under the catalogue's workflow either admits or is rejected
 before any worker runs, using the real router, compiler and topology."""
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -11,6 +12,7 @@ from src.ai_brain.integration.execution_plan_topology import (
 from src.ai_brain.router.execution_plan_compiler import ExecutionPlanCompiler
 from src.ai_brain.router.factory import settings_to_router_config
 from src.ai_brain.router.masr import MASRouter
+from src.ai_brain.router.query_analyzer import QueryDomain
 from src.ai_brain.router.routing_types import WorkflowShapeUnsupportedError
 from src.api.services.workflow_catalog import default_workflow_entries
 from src.core.config import get_settings
@@ -162,7 +164,6 @@ async def test_out_of_domain_queries_do_not_trip_the_routing_breaker():
 
 @pytest.mark.asyncio
 async def test_routing_picks_only_from_the_shapes_provider_allowlist():
-    from dataclasses import replace
 
     router = MASRouter(
         config=settings_to_router_config(get_settings(), fixture_mode=True)
@@ -176,7 +177,6 @@ async def test_routing_picks_only_from_the_shapes_provider_allowlist():
 
 @pytest.mark.asyncio
 async def test_an_allowlist_no_model_satisfies_is_refused_not_rerouted():
-    from dataclasses import replace
 
     router = MASRouter(
         config=settings_to_router_config(get_settings(), fixture_mode=True)
@@ -188,8 +188,6 @@ async def test_an_allowlist_no_model_satisfies_is_refused_not_rerouted():
 
 @pytest.mark.asyncio
 async def test_the_shapes_workers_replace_the_routers_choice():
-    from dataclasses import replace
-
     router = MASRouter(
         config=settings_to_router_config(get_settings(), fixture_mode=True)
     )
@@ -197,3 +195,60 @@ async def test_the_shapes_workers_replace_the_routers_choice():
     decision = await router.route("What is photosynthesis?", {}, shape=shape)
     assert decision.agent_allocation.worker_types == ["synthesis"]
     assert decision.agent_allocation.worker_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Compare stock prices of Apple and Microsoft",
+        "What drives stock prices?",
+        "Research the stock market crash of 1929",
+        "Compare preferred stock and common stock",
+    ],
+)
+async def test_financial_stock_queries_admit_when_shape_flag_is_enabled(query: str):
+    router = MASRouter(
+        config=settings_to_router_config(get_settings(), fixture_mode=True)
+    )
+    shape = replace(ENTRY.shape(), admits_financial_stock=True)
+
+    proposal = await router.route(query, {}, shape=shape)
+    assert proposal.complexity_analysis.domains == [QueryDomain.RESEARCH]
+    plan = ExecutionPlanCompiler().compile(proposal, _binding(proposal))
+    _topology().admit(plan)
+    assert [w.worker_type for w in plan.routing_decision.workers] == [
+        "literature_review"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Compare stock photos",
+        "Find stock photos of offices",
+        "Compare stocks and bond yields",
+        "Compare stock dividends",
+        "Compare stock prices and bond yields",
+        "Compare stock photos and stock prices",
+        "Write a blog about stock prices",
+        "Compare stock market performance",
+    ],
+)
+async def test_non_qualifying_stock_queries_still_rejected_when_shape_flag_is_enabled(
+    query: str,
+):
+    router = MASRouter(
+        config=settings_to_router_config(get_settings(), fixture_mode=True)
+    )
+    shape = replace(ENTRY.shape(), admits_financial_stock=True)
+
+    with pytest.raises(WorkflowShapeUnsupportedError, match="domain"):
+        await router.route(query, {}, shape=shape)
+
+
+@pytest.mark.asyncio
+async def test_financial_stock_query_remains_rejected_when_shape_flag_is_off():
+    with pytest.raises(WorkflowShapeUnsupportedError, match="domain"):
+        await _route("Compare stock prices of Apple and Microsoft")
