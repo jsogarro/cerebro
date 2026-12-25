@@ -434,7 +434,9 @@ class TalkHierSessionManager:
             "protocol_usage": {},
             "strategy_performance": {},
             "quality_trends": [],
-            "consensus_patterns": {},
+            "consensus_patterns": {
+                "average_rounds_to_consensus": None,
+            },
         }
 
     def _generate_coordination_insights(

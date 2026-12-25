@@ -23,9 +23,8 @@ async def test_talkhier_analytics_empty_and_populated_return_honest_values() -> 
     empty_payload = json.loads(AnalyticsResponse(**empty_raw).model_dump_json())
     assert empty_payload["timeout_rate"] is None
     assert empty_payload["strategy_performance"] == {}
-    assert (
-        empty_payload["consensus_patterns"].get("average_rounds_to_consensus") is None
-    )
+    assert "average_rounds_to_consensus" in empty_payload["consensus_patterns"]
+    assert empty_payload["consensus_patterns"]["average_rounds_to_consensus"] is None
 
     # Populated branch (two sessions)
     for idx in range(2):
