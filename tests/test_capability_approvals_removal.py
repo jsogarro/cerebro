@@ -178,40 +178,52 @@ class _FakeResult:
 
 
 class _FakePolicySnapshotConn:
+    _STATIC_RESPONSES: tuple[tuple[tuple[str, ...], list[tuple[Any, ...]]], ...] = (
+        (
+            ("FROM information_schema.columns c",),
+            [("id", "uuid", None, "NO", None, None)],
+        ),
+        (
+            ("FROM pg_constraint", "agent_capability_approvals"),
+            [("agent_capability_approvals_pkey", "p", "PRIMARY KEY (id)")],
+        ),
+        (
+            ("FROM pg_indexes",),
+            [("agent_capability_approvals_pkey", "CREATE UNIQUE INDEX ...")],
+        ),
+        (
+            ("SELECT relrowsecurity, relforcerowsecurity FROM pg_class",),
+            [(True, True)],
+        ),
+        (
+            ("FROM information_schema.columns", "agent_tool_invocations"),
+            [("capability_approval_id", "varchar", 255, "YES")],
+        ),
+        (
+            ("FROM pg_constraint", "agent_tool_invocations"),
+            [
+                (
+                    "ck_agent_tool_invocation_deny_forbids_approval",
+                    "c",
+                    "CHECK (capability_decision_effect = 'allow' OR capability_approval_id IS NULL)",
+                )
+            ],
+        ),
+    )
+
     def __init__(self, policy: dict[str, Any]) -> None:
         self._policy = policy
 
     async def execute(self, statement: Any) -> _FakeResult:
         sql = " ".join(str(statement).split())
-        if "FROM information_schema.columns c" in sql:
-            return _FakeResult([("id", "uuid", None, "NO", None, None)])
-        if "FROM pg_constraint" in sql and "agent_capability_approvals" in sql:
-            return _FakeResult(
-                [("agent_capability_approvals_pkey", "p", "PRIMARY KEY (id)")]
-            )
-        if "FROM pg_indexes" in sql:
-            return _FakeResult(
-                [("agent_capability_approvals_pkey", "CREATE UNIQUE INDEX ...")]
-            )
-        if "SELECT relrowsecurity, relforcerowsecurity FROM pg_class" in sql:
-            return _FakeResult([(True, True)])
         if "FROM pg_policies" in sql:
             match = re.match(r"SELECT (.+?) FROM pg_policies\b", sql)
             assert match is not None, sql
             columns = [col.strip().split()[-1] for col in match.group(1).split(",")]
             return _FakeResult([tuple(self._policy[col] for col in columns)])
-        if "FROM information_schema.columns" in sql and "agent_tool_invocations" in sql:
-            return _FakeResult([("capability_approval_id", "varchar", 255, "YES")])
-        if "FROM pg_constraint" in sql and "agent_tool_invocations" in sql:
-            return _FakeResult(
-                [
-                    (
-                        "ck_agent_tool_invocation_deny_forbids_approval",
-                        "c",
-                        "CHECK (capability_decision_effect = 'allow' OR capability_approval_id IS NULL)",
-                    )
-                ]
-            )
+        for markers, rows in self._STATIC_RESPONSES:
+            if all(marker in sql for marker in markers):
+                return _FakeResult(rows)
         raise AssertionError(f"Unexpected SQL: {sql}")
 
 
