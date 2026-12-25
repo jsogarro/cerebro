@@ -86,6 +86,7 @@ from src.core.contracts.trust import TrustClassification
 from src.core.library.search import (
     DEFAULT_LIBRARY_SEARCH_K,
     LibrarySearchBackend,
+    LibrarySearchInput,
 )
 from src.core.tools import (
     RenderedPrompt,
@@ -422,14 +423,11 @@ class MCPIntegration:
 
     async def search_library(
         self,
-        query: str,
+        query: str | LibrarySearchInput,
         k: int = DEFAULT_LIBRARY_SEARCH_K,
         *,
-        year_start: int | None = None,
-        year_end: int | None = None,
         include_uploads: bool = True,
         identity: ToolCallIdentity | None = None,
-        input_trust: TrustClassification = DEFAULT_MCP_INPUT_TRUST,
     ) -> dict[str, Any]:
         """Search the persistent library through the tool boundary and register hits as run evidence."""
         empty_summary = {
@@ -452,17 +450,22 @@ class MCPIntegration:
                 "tool_invocation_id": None,
             }
 
-        outcome, call_identity = await self._invoke(
-            TOOL_LIBRARY_SEARCH,
-            {
+        payload = (
+            query.model_dump()
+            if isinstance(query, LibrarySearchInput)
+            else {
                 "query": query,
                 "k": k,
-                "year_start": year_start,
-                "year_end": year_end,
+                "year_start": None,
+                "year_end": None,
                 "include_uploads": include_uploads,
-            },
+            }
+        )
+        outcome, call_identity = await self._invoke(
+            TOOL_LIBRARY_SEARCH,
+            payload,
             identity=identity,
-            input_trust=input_trust,
+            input_trust=DEFAULT_MCP_INPUT_TRUST,
         )
         if outcome is None:
             return {
@@ -517,7 +520,14 @@ class MCPIntegration:
             )
         except BudgetExceededError:
             raise
-        except Exception as error:
+        except (
+            RuntimeError,
+            ValueError,
+            TypeError,
+            LookupError,
+            OSError,
+            SQLAlchemyError,
+        ) as error:
             logger.warning(
                 "library_evidence_recorder_failed",
                 error_type=type(error).__name__,

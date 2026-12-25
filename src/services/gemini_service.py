@@ -206,11 +206,15 @@ class GeminiService:
             target_model = self._model_for(requested_model)
             invoke_kwargs = _invoke_kwargs(options)
         except BaseException as exc:
+            from src.ai_brain.providers.base_provider import (
+                log_sanitized_provider_error,
+            )
+
             if isinstance(exc, Exception) and _is_provider_side(exc):
                 self.circuit.record_failure(datetime.now(UTC), epoch=epoch)
             else:
                 self.circuit.record_abandoned()
-            logger.error("gemini_api_error", error=type(exc).__name__)
+            log_sanitized_provider_error(logger, "gemini_api_error", "Gemini", exc)
             if record_metrics and isinstance(exc, Exception):
                 self._record_call(
                     None, started, success=False, model_name=effective_model
@@ -223,7 +227,7 @@ class GeminiService:
         except BaseException as exc:
             from src.ai_brain.providers.base_provider import (
                 ProviderHttpError,
-                sanitize_provider_error,
+                log_sanitized_provider_error,
             )
 
             if isinstance(exc, Exception) and _is_provider_side(exc):
@@ -232,8 +236,9 @@ class GeminiService:
                 # Cancelled or caller-caused: no evidence about the provider,
                 # but a half-open trial slot must still go back.
                 self.circuit.record_abandoned()
-            safe_error = sanitize_provider_error("Gemini", exc)
-            logger.error("gemini_api_error", error=safe_error)
+            safe_error = log_sanitized_provider_error(
+                logger, "gemini_api_error", "Gemini", exc
+            )
             if record_metrics and isinstance(exc, Exception):
                 self._record_call(
                     None, started, success=False, model_name=effective_model

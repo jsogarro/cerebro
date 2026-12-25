@@ -128,7 +128,9 @@ async def _seed_run(
         issued_at=NOW - timedelta(minutes=1),
         expires_at=NOW + timedelta(hours=1),
     )
-    completed = created_at if status in {RunStatus.SUCCEEDED, RunStatus.FAILED} else None
+    completed = (
+        created_at if status in {RunStatus.SUCCEEDED, RunStatus.FAILED} else None
+    )
     async with session_factory() as session:
         repo = RunLifecycleRepository(session)
         await repo.create_run(
@@ -228,7 +230,9 @@ async def _seed_prior_public_source(
                     "bibliography": {
                         "provider": "arxiv",
                         "provider_id": "2405.00123",
-                        "title": bib_title_override if bib_title_override is not None else title,
+                        "title": bib_title_override
+                        if bib_title_override is not None
+                        else title,
                         "authors": ["Ada Lovelace"],
                         "year": 2024,
                         "venue": "Journal of Tests",
@@ -376,10 +380,14 @@ class TestLibraryEvidenceReRegistration:
             # Test 4 second hop: delete Run A's artifact so Run C reads Run B's artifact
             async with session_factory() as session:
                 rows_a = (
-                    await session.execute(
-                        select(AgentArtifact).where(AgentArtifact.run_id == "run-A")
+                    (
+                        await session.execute(
+                            select(AgentArtifact).where(AgentArtifact.run_id == "run-A")
+                        )
                     )
-                ).scalars().all()
+                    .scalars()
+                    .all()
+                )
                 for row in rows_a:
                     row.status = ArtifactStatus.INVALIDATED.value
                 await session.commit()
@@ -408,7 +416,10 @@ class TestLibraryEvidenceReRegistration:
             )
             res_c = await integ_c.search_library("sentinel query", k=5)
             assert len(res_c["sources"]) == 1
-            assert res_c["sources"][0]["first_acquired_at"] == t_run_a.astimezone(UTC).isoformat()
+            assert (
+                res_c["sources"][0]["first_acquired_at"]
+                == t_run_a.astimezone(UTC).isoformat()
+            )
         finally:
             await engine.dispose()
 
@@ -562,7 +573,9 @@ class TestLibraryEvidenceReRegistration:
             assert res_none["sources"] == []
 
             # Recorder raises -> zero hits returned
-            async def _exploding_recorder(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            async def _exploding_recorder(
+                *_args: Any, **_kwargs: Any
+            ) -> dict[str, Any]:
                 raise RuntimeError("db unavailable")
 
             integ_fail = MCPIntegration(
@@ -670,10 +683,14 @@ class TestLibraryEvidenceReRegistration:
 
             async with session_factory() as session:
                 tasks = (
-                    await session.execute(
-                        select(AgentRunTask).where(AgentRunTask.run_id == "run-up")
+                    (
+                        await session.execute(
+                            select(AgentRunTask).where(AgentRunTask.run_id == "run-up")
+                        )
                     )
-                ).scalars().all()
+                    .scalars()
+                    .all()
+                )
                 assert [t.task_id for t in tasks] == ["task-up"]
                 ev_row = await EvidenceRepository(session).get_evidence(
                     ev_id, organization_id=org_id
@@ -823,7 +840,9 @@ class TestTracingAndProviderErrorSanitization:
 
         with structlog.testing.capture_logs() as logs:
             # DeepSeek
-            ds = DeepSeekProvider({"api_key": "test-key", "endpoint": "https://api.deepseek.com/v1"})
+            ds = DeepSeekProvider(
+                {"api_key": "test-key", "endpoint": "https://api.deepseek.com/v1"}
+            )
             ds.client = httpx.AsyncClient(transport=transport)
             ds._config_loaded = True
             ds.supported_models = ["deepseek-v3"]
@@ -851,7 +870,7 @@ class TestTracingAndProviderErrorSanitization:
             assert SENTINEL not in (or_resp.error_message or "")
             assert "400" in (or_resp.error_message or "")
 
-            # Gemini (service + provider)
+            # Gemini service and provider
             gem_svc = GeminiService(api_key="test-key", model_name="gemini-pro")
             gem_svc.model = MagicMock()
             gem_svc.model.ainvoke = AsyncMock(
@@ -861,7 +880,9 @@ class TestTracingAndProviderErrorSanitization:
             gem_prov.gemini_service = gem_svc
             gem_prov._config_loaded = True
             gem_prov.supported_models = ["gemini-pro"]
-            gem_resp = await gem_prov.generate(ModelRequest(prompt="test"), "gemini-pro")
+            gem_resp = await gem_prov.generate(
+                ModelRequest(prompt="test"), "gemini-pro"
+            )
             assert gem_resp.success is False
             assert SENTINEL not in (gem_resp.error_message or "")
 
@@ -898,7 +919,9 @@ class TestTracingAndProviderErrorSanitization:
 
 class TestLiteratureReviewLibraryAndUploadIntegration:
     @staticmethod
-    def _stub_academic_client(sources: list[dict[str, Any]], *, fail: bool = False) -> Any:
+    def _stub_academic_client(
+        sources: list[dict[str, Any]], *, fail: bool = False
+    ) -> Any:
         client = MagicMock()
         client.health_check = AsyncMock(return_value={"client": "healthy"})
         if fail:
@@ -915,7 +938,9 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
         return client
 
     @staticmethod
-    def _all_grants(run_id: str, task_id: str, *, include_library: bool = True) -> list[CapabilityGrant]:
+    def _all_grants(
+        run_id: str, task_id: str, *, include_library: bool = True
+    ) -> list[CapabilityGrant]:
         from src.agents.integrations.mcp_tool_specs import (
             TOOL_ACADEMIC_SEARCH,
             TOOL_FORMAT_CITATIONS,
@@ -1136,7 +1161,10 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                         {
                             "literature_analysis": {
                                 "key_findings": [
-                                    {"finding": "Prior study confirms result.", "refs": refs[:1]}
+                                    {
+                                        "finding": "Prior study confirms result.",
+                                        "refs": refs[:1],
+                                    }
                                 ],
                                 "research_gaps": ["Needs replication."],
                                 "methodologies_used": ["Controlled trials"],
@@ -1163,7 +1191,11 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                     id="task-B",
                     agent_type="literature_review",
                     input_data={"query": "thermal study"},
-                    context={"run_id": "run-B", "organization_id": str(org_id), "pinned_versions": self._pinned_versions()},
+                    context={
+                        "run_id": "run-B",
+                        "organization_id": str(org_id),
+                        "pinned_versions": self._pinned_versions(),
+                    },
                 )
             )
             assert res.status == "success"
@@ -1173,7 +1205,10 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                 "\n</RETRIEVED_SOURCES>"
             )[0]
             assert SENTINEL in block
-            assert f"Retrieved: {t_run_a.astimezone(UTC).isoformat()} (from library)" in block
+            assert (
+                f"Retrieved: {t_run_a.astimezone(UTC).isoformat()} (from library)"
+                in block
+            )
             diag = res.output["selection_diagnostics"]
             assert diag["library_candidates"] == 1
             assert diag["library_shown"] == 1
@@ -1445,7 +1480,10 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
             assert res_tight.status == "success"
             assert tight_ledger.exceeded is None
             assert tight_ledger.tool_invocations == 2
-            assert res_tight.output["selection_diagnostics"]["library_skipped_reason"] == "budget"
+            assert (
+                res_tight.output["selection_diagnostics"]["library_skipped_reason"]
+                == "budget"
+            )
 
             # Test 11: without allowlist entry -> no call; with allowlist entry and no grant -> no_grant
             grants_nogrant = await self._seed_durable_run(
@@ -1537,8 +1575,16 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
             from src.core.acquisition.search_result import select_bounded_sources
 
             for live_longer in (True, False):
-                live_abs = "Short abstract." if not live_longer else "Much longer live abstract with extra details."
-                lib_abs = "Much longer library abstract with extra details." if not live_longer else "Short abstract."
+                live_abs = (
+                    "Short abstract."
+                    if not live_longer
+                    else "Much longer live abstract with extra details."
+                )
+                lib_abs = (
+                    "Much longer library abstract with extra details."
+                    if not live_longer
+                    else "Short abstract."
+                )
                 sel_dup = select_bounded_sources(
                     [
                         {
@@ -1566,8 +1612,16 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                     source_evidence={
                         "recorded": ["ev-live", "ev-lib"],
                         "sources": [
-                            {"index": 0, "disposition": "recorded", "evidence_id": "ev-live"},
-                            {"index": 1, "disposition": "recorded", "evidence_id": "ev-lib"},
+                            {
+                                "index": 0,
+                                "disposition": "recorded",
+                                "evidence_id": "ev-live",
+                            },
+                            {
+                                "index": 1,
+                                "disposition": "recorded",
+                                "evidence_id": "ev-lib",
+                            },
                         ],
                     },
                 )
@@ -1607,6 +1661,251 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
         finally:
             await engine.dispose()
 
+    async def _sweep_tables_for_upload_leaks(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        sentinels: Sequence[str],
+    ) -> None:
+        from src.models.db.artifact import AgentArtifact
+        from src.models.db.claim_support import AgentClaimSupport
+        from src.models.db.evidence import AgentEvidence
+        from src.models.db.library_passage import LibraryPassage
+        from src.models.db.research_result import ResearchResult
+        from src.models.db.run_event import AgentRunEvent, AgentRunEventOutbox
+        from src.models.db.run_lifecycle import AgentTaskAttempt
+        from src.models.db.tool_invocation import AgentToolInvocation
+        from src.models.db.workflow_checkpoint import WorkflowCheckpoint
+
+        async with session_factory() as session:
+            for model_cls in (
+                AgentToolInvocation,
+                AgentTaskAttempt,
+                AgentRunEvent,
+                AgentRunEventOutbox,
+                AgentEvidence,
+                AgentArtifact,
+                AgentClaimSupport,
+                WorkflowCheckpoint,
+                ResearchResult,
+                LibraryPassage,
+            ):
+                rows = (await session.execute(select(model_cls))).scalars().all()
+                for row in rows:
+                    dump = json.dumps(
+                        {
+                            k: v
+                            for k, v in row.__dict__.items()
+                            if not k.startswith("_")
+                        },
+                        default=str,
+                    )
+                    for sentinel in sentinels:
+                        assert sentinel not in dump, (
+                            f"leaked in {model_cls.__tablename__}"
+                        )
+
+    async def _assert_upload_failure_paths(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        *,
+        org_id: uuid.UUID,
+        user_id: uuid.UUID,
+        store: FilesystemSnapshotStore,
+        backend: SessionLibrarySearchBackend,
+        recorder: LibraryEvidenceRecorder,
+        upload_sentence: str,
+    ) -> None:
+        import re
+
+        from src.agents.literature_review_agent import LiteratureReviewAgent
+        from src.agents.models import AgentTask
+        from src.core.acquisition.search_evidence import SearchEvidenceRecorder
+
+        audit_store = SessionToolAuditStore(session_factory)
+        for fail_mode in ("bad_json", "no_grounded", "schema_invalid"):
+            grants_f = await self._seed_durable_run(
+                session_factory,
+                org_id=org_id,
+                run_id=f"run-{fail_mode}",
+                task_id=f"task-{fail_mode}",
+                attempt_id=f"att-{fail_mode}",
+                requested_by=str(user_id),
+            )
+            integ_f = MCPIntegration(
+                mcp_client=self._stub_academic_client([]),
+                enable_fallback=False,
+                audit_store=audit_store,
+                evidence_recorder=SearchEvidenceRecorder(
+                    session_factory=session_factory, store=store
+                ),
+                library_backend=backend,
+                library_recorder=recorder,
+                identity=ToolCallIdentity(
+                    f"run-{fail_mode}",
+                    f"task-{fail_mode}",
+                    f"att-{fail_mode}",
+                    str(org_id),
+                ),
+                grants=grants_f,
+                pinned_versions=self._pinned_versions(),
+            )
+
+            async def _bad_model(
+                prompt: str, _task: Any, mode: str = fail_mode
+            ) -> tuple[str, float]:
+                refs = re.findall(r"^Ref:\s*(\S+)", prompt, flags=re.MULTILINE)
+                if mode == "bad_json":
+                    return f"not valid json {upload_sentence}", 0.5
+                if mode == "no_grounded":
+                    return (
+                        json.dumps(
+                            {
+                                "literature_analysis": {
+                                    "key_findings": [
+                                        {
+                                            "finding": f"Ungrounded {upload_sentence}",
+                                            "refs": ["bad-ref"],
+                                        }
+                                    ],
+                                    "research_gaps": [],
+                                    "methodologies_used": [],
+                                    "quality_assessment": "",
+                                }
+                            }
+                        ),
+                        0.5,
+                    )
+                return (
+                    json.dumps(
+                        {
+                            "literature_analysis": {
+                                "key_findings": [
+                                    {"finding": "Valid finding.", "refs": refs[:1]}
+                                ],
+                                "research_gaps": f"not-a-list {upload_sentence}",
+                                "methodologies_used": [],
+                                "quality_assessment": "ok",
+                            }
+                        }
+                    ),
+                    0.5,
+                )
+
+            with structlog.testing.capture_logs() as fail_logs:
+                agent_f = LiteratureReviewAgent(
+                    config={
+                        "mcp_integration": integ_f,
+                        "tool_allowlist": [
+                            "mcp.academic_search",
+                            "library.search",
+                            "mcp.format_citations",
+                        ],
+                    }
+                )
+                agent_f._send_with_routing = AsyncMock(side_effect=_bad_model)  # type: ignore[method-assign]
+                res_f = await agent_f.execute(
+                    AgentTask(
+                        id=f"task-{fail_mode}",
+                        agent_type="literature_review",
+                        input_data={"query": "cryogenic catalyst"},
+                        context={
+                            "run_id": f"run-{fail_mode}",
+                            "organization_id": str(org_id),
+                            "pinned_versions": self._pinned_versions(),
+                        },
+                    )
+                )
+            assert res_f.status == "failed"
+            assert upload_sentence not in json.dumps(res_f.output, default=str)
+            assert upload_sentence not in json.dumps(fail_logs, default=str)
+
+    async def _assert_non_durable_cache_withholding(
+        self,
+        *,
+        upload_src: dict[str, Any],
+        passage_text: str,
+        upload_sentence: str,
+        model_fn: Any,
+    ) -> None:
+        from src.agents.literature_review_agent import LiteratureReviewAgent
+        from src.agents.models import AgentTask
+
+        cached_payloads: list[str] = []
+
+        class _SerialisingCache:
+            async def get(self, _key: str) -> Any:
+                return None
+
+            async def setex(self, _key: str, _ttl: int, value: str) -> None:
+                cached_payloads.append(value)
+
+        class _NonDurableStubIntegration:
+            has_library_support = True
+
+            def has_grant(self, _tool: str, **_kw: Any) -> bool:
+                return True
+
+            def has_upload_cipher(self) -> bool:
+                return True
+
+            async def search_academic_sources(self, **_kw: Any) -> dict[str, Any]:
+                return {
+                    "success": True,
+                    "data_source": "mcp_tools",
+                    "sources": [],
+                    "source_evidence": {"enabled": False},
+                }
+
+            async def search_library(self, *_args: Any, **_kw: Any) -> dict[str, Any]:
+                return {
+                    "success": True,
+                    "sources": [upload_src],
+                    "source_evidence": {
+                        "recorded": ["ev-up-budget"],
+                        "sources": [
+                            {
+                                "index": 0,
+                                "disposition": "recorded",
+                                "evidence_id": "ev-up-budget",
+                            }
+                        ],
+                    },
+                    "upload_texts": {"ev-up-budget": passage_text},
+                    "library_candidates": 1,
+                    "dropped_unverifiable": 0,
+                    "skipped_reason": None,
+                    "uploads_skipped_reason": None,
+                    "tool_invocation_id": "inv-stub",
+                }
+
+            async def live_document_ids(
+                self, doc_ids: Sequence[uuid.UUID], **_kw: Any
+            ) -> set[uuid.UUID]:
+                return set(doc_ids)
+
+        agent_cache = LiteratureReviewAgent(
+            cache_client=_SerialisingCache(),
+            config={
+                "mcp_integration": _NonDurableStubIntegration(),
+                "tool_allowlist": ["mcp.academic_search", "library.search"],
+            },
+        )
+        agent_cache._send_with_routing = AsyncMock(side_effect=model_fn)  # type: ignore[method-assign]
+        res_cache = await agent_cache.execute(
+            AgentTask(
+                id="task-cache",
+                agent_type="literature_review",
+                input_data={"query": "cryogenic catalyst"},
+            )
+        )
+        assert res_cache.status == "success"
+        assert len(cached_payloads) == 1
+        assert upload_sentence not in cached_payloads[0]
+        assert (
+            "[withheld: uploaded document, evidence ev-up-budget]" in cached_payloads[0]
+        )
+
     @pytest.mark.asyncio
     async def test_upload_end_to_end_controls_13_15_16_19_20_22_23_24_25_26_28_29(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1626,24 +1925,15 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
         from src.core.acquisition.snapshots import SourcePurgedError
         from src.core.claims.run_citations import evidence_from_row
         from src.core.config import settings
+        from src.core.library.search import LibrarySearchInput
         from src.core.tools.secrets import NullSecretProvider
-        from src.models.db.artifact import AgentArtifact
-        from src.models.db.claim_support import AgentClaimSupport
-        from src.models.db.evidence import AgentEvidence
-        from src.models.db.library_passage import LibraryPassage
-        from src.models.db.research_result import ResearchResult
-        from src.models.db.run_event import AgentRunEvent, AgentRunEventOutbox
-        from src.models.db.run_lifecycle import AgentTaskAttempt
         from src.models.db.tool_invocation import AgentToolInvocation
-        from src.models.db.workflow_checkpoint import WorkflowCheckpoint
         from src.services.prompts.agent_prompts import generate_literature_agent_prompt
 
         session_factory, engine = await _make_db(tmp_path)
         store = FilesystemSnapshotStore(root=tmp_path / "snaps")
         cipher = MemoryEncryption(key=Fernet.generate_key().decode())
-        upload_sentence = (
-            "zirconium cobalt catalyst achieved ninety seven percent yield under cryogenic"
-        )
+        upload_sentence = "zirconium cobalt catalyst achieved ninety seven percent yield under cryogenic"
         seven_word_quote = "zirconium cobalt catalyst achieved ninety seven percent"
         upload_filename = "confidential-cryo-catalyst-991.txt"
         markup_payload = (
@@ -1810,7 +2100,10 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
             assert len(seen_prompts) == 1
             prompt_u = seen_prompts[0]
             # Test 29: no-quote rule line present when upload shown
-            assert "Describe uploaded documents in your own words; do not quote them." in prompt_u
+            assert (
+                "Describe uploaded documents in your own words; do not quote them."
+                in prompt_u
+            )
             # Test 15 & 13: inside <RETRIEVED_SOURCES>, escaped markup, Source: your uploaded document, exact digest
             inner = prompt_u.split("\n<RETRIEVED_SOURCES>\n")[1].split(
                 "\n</RETRIEVED_SOURCES>"
@@ -1840,7 +2133,9 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                 for g in items
             )
             assert res_u.output["selection_diagnostics"]["upload_passages_shown"] == 1
-            assert res_u.output["selection_diagnostics"]["upload_verbatim_withheld"] == 2
+            assert (
+                res_u.output["selection_diagnostics"]["upload_verbatim_withheld"] == 2
+            )
             assert upload_sentence not in json.dumps(res_u.output, default=str)
             assert upload_filename not in json.dumps(res_u.output, default=str)
             assert upload_sentence not in json.dumps(run_logs, default=str)
@@ -1849,50 +2144,37 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
             # Test 23: citation formatting never received upload entry (no format_citations invocation needed when only upload)
             async with session_factory() as session:
                 invs = (
-                    await session.execute(
-                        select(AgentToolInvocation).where(
-                            AgentToolInvocation.run_id == "run-u1"
+                    (
+                        await session.execute(
+                            select(AgentToolInvocation).where(
+                                AgentToolInvocation.run_id == "run-u1"
+                            )
                         )
                     )
-                ).scalars().all()
+                    .scalars()
+                    .all()
+                )
                 cite_invs = [i for i in invs if i.tool_name == "mcp.format_citations"]
                 assert cite_invs == []
 
-                # Test 24: full DB table sweep — neither upload_sentence nor upload_filename anywhere!
-                for model_cls in (
-                    AgentToolInvocation,
-                    AgentTaskAttempt,
-                    AgentRunEvent,
-                    AgentRunEventOutbox,
-                    AgentEvidence,
-                    AgentArtifact,
-                    AgentClaimSupport,
-                    WorkflowCheckpoint,
-                    ResearchResult,
-                    LibraryPassage,
-                ):
-                    rows = (await session.execute(select(model_cls))).scalars().all()
-                    for row in rows:
-                        dump = json.dumps(
-                            {
-                                k: v
-                                for k, v in row.__dict__.items()
-                                if not k.startswith("_")
-                            },
-                            default=str,
-                        )
-                        assert upload_sentence not in dump, f"leaked in {model_cls.__tablename__}"
-                        assert upload_filename not in dump, f"filename leaked in {model_cls.__tablename__}"
+            # Test 24: full DB table sweep — neither upload_sentence nor upload_filename anywhere!
+            await self._sweep_tables_for_upload_leaks(
+                session_factory, sentinels=(upload_sentence, upload_filename)
+            )
 
             # Test 29: prompt without uploads is byte-identical to non-upload prompt
             non_upload_a = generate_literature_agent_prompt(
-                {"query": "q", "domains": ["ai"], "found_sources": "<SOURCE index=\"1\"></SOURCE>"}
+                {
+                    "query": "q",
+                    "domains": ["ai"],
+                    "found_sources": '<SOURCE index="1"></SOURCE>',
+                }
             )
             non_upload_b = generate_literature_agent_prompt(
                 {
                     "query": "q",
                     "domains": ["ai"],
-                    "found_sources": "<SOURCE index=\"1\"></SOURCE>",
+                    "found_sources": '<SOURCE index="1"></SOURCE>',
                     "has_upload_passages": False,
                 }
             )
@@ -1935,7 +2217,8 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                 default=str,
             )
             assert upload_sentence in render_selection_sources(
-                full_sel, upload_texts={"ev-up-budget": full_upload_text[start_char:end_char]}
+                full_sel,
+                upload_texts={"ev-up-budget": full_upload_text[start_char:end_char]},
             )
             # 1 token too small -> omitted_budget, never truncated
             tight_sel = select_bounded_sources(
@@ -1953,169 +2236,23 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
             )
 
             # Test 19 failure paths: malformed JSON, no grounded finding, schema-invalid field with sentinel
-            for fail_mode in ("bad_json", "no_grounded", "schema_invalid"):
-                grants_f = await self._seed_durable_run(
-                    session_factory,
-                    org_id=org_id,
-                    run_id=f"run-{fail_mode}",
-                    task_id=f"task-{fail_mode}",
-                    attempt_id=f"att-{fail_mode}",
-                    requested_by=str(user_id),
-                )
-                integ_f = MCPIntegration(
-                    mcp_client=self._stub_academic_client([]),
-                    enable_fallback=False,
-                    audit_store=audit_store,
-                    evidence_recorder=SearchEvidenceRecorder(
-                        session_factory=session_factory, store=store
-                    ),
-                    library_backend=backend,
-                    library_recorder=recorder,
-                    identity=ToolCallIdentity(
-                        f"run-{fail_mode}",
-                        f"task-{fail_mode}",
-                        f"att-{fail_mode}",
-                        str(org_id),
-                    ),
-                    grants=grants_f,
-                    pinned_versions=self._pinned_versions(),
-                )
-
-                async def _bad_model(
-                    prompt: str, _task: Any, mode: str = fail_mode
-                ) -> tuple[str, float]:
-                    refs = re.findall(r"^Ref:\s*(\S+)", prompt, flags=re.MULTILINE)
-                    if mode == "bad_json":
-                        return f"not valid json {upload_sentence}", 0.5
-                    if mode == "no_grounded":
-                        return (
-                            json.dumps(
-                                {
-                                    "literature_analysis": {
-                                        "key_findings": [
-                                            {"finding": f"Ungrounded {upload_sentence}", "refs": ["bad-ref"]}
-                                        ],
-                                        "research_gaps": [],
-                                        "methodologies_used": [],
-                                        "quality_assessment": "",
-                                    }
-                                }
-                            ),
-                            0.5,
-                        )
-                    # schema_invalid: research_gaps is wrong type containing sentinel
-                    return (
-                        json.dumps(
-                            {
-                                "literature_analysis": {
-                                    "key_findings": [
-                                        {"finding": "Valid finding.", "refs": refs[:1]}
-                                    ],
-                                    "research_gaps": f"not-a-list {upload_sentence}",
-                                    "methodologies_used": [],
-                                    "quality_assessment": "ok",
-                                }
-                            }
-                        ),
-                        0.5,
-                    )
-
-                with structlog.testing.capture_logs() as fail_logs:
-                    agent_f = LiteratureReviewAgent(
-                        config={
-                            "mcp_integration": integ_f,
-                            "tool_allowlist": [
-                                "mcp.academic_search",
-                                "library.search",
-                                "mcp.format_citations",
-                            ],
-                        }
-                    )
-                    agent_f._send_with_routing = AsyncMock(side_effect=_bad_model)  # type: ignore[method-assign]
-                    res_f = await agent_f.execute(
-                        AgentTask(
-                            id=f"task-{fail_mode}",
-                            agent_type="literature_review",
-                            input_data={"query": "cryogenic catalyst"},
-                            context={
-                                "run_id": f"run-{fail_mode}",
-                                "organization_id": str(org_id),
-                                "pinned_versions": self._pinned_versions(),
-                            },
-                        )
-                    )
-                assert res_f.status == "failed"
-                assert upload_sentence not in json.dumps(res_f.output, default=str)
-                assert upload_sentence not in json.dumps(fail_logs, default=str)
+            await self._assert_upload_failure_paths(
+                session_factory,
+                org_id=org_id,
+                user_id=user_id,
+                store=store,
+                backend=backend,
+                recorder=recorder,
+                upload_sentence=upload_sentence,
+            )
 
             # Test 20 cache test: non-durable worker with serialising cache client receives withheld result
-            cached_payloads: list[str] = []
-
-            class _SerialisingCache:
-                async def get(self, _key: str) -> Any:
-                    return None
-
-                async def setex(self, _key: str, _ttl: int, value: str) -> None:
-                    cached_payloads.append(value)
-
-            class _NonDurableStubIntegration:
-                has_library_support = True
-
-                def has_grant(self, _tool: str, **_kw: Any) -> bool:
-                    return True
-
-                def has_upload_cipher(self) -> bool:
-                    return True
-
-                async def search_academic_sources(self, **_kw: Any) -> dict[str, Any]:
-                    return {"success": True, "data_source": "mcp_tools", "sources": [], "source_evidence": {"enabled": False}}
-
-                async def search_library(self, **_kw: Any) -> dict[str, Any]:
-                    return {
-                        "success": True,
-                        "sources": [upload_src],
-                        "source_evidence": {
-                            "recorded": ["ev-up-budget"],
-                            "sources": [
-                                {
-                                    "index": 0,
-                                    "disposition": "recorded",
-                                    "evidence_id": "ev-up-budget",
-                                }
-                            ],
-                        },
-                        "upload_texts": {
-                            "ev-up-budget": full_upload_text[start_char:end_char]
-                        },
-                        "library_candidates": 1,
-                        "dropped_unverifiable": 0,
-                        "skipped_reason": None,
-                        "uploads_skipped_reason": None,
-                        "tool_invocation_id": "inv-stub",
-                    }
-
-                async def live_document_ids(self, doc_ids: Sequence[uuid.UUID], **_kw: Any) -> set[uuid.UUID]:
-                    return set(doc_ids)
-
-            agent_cache = LiteratureReviewAgent(
-                cache_client=_SerialisingCache(),
-                config={
-                    "mcp_integration": _NonDurableStubIntegration(),
-                    "tool_allowlist": ["mcp.academic_search", "library.search"],
-                },
+            await self._assert_non_durable_cache_withholding(
+                upload_src=upload_src,
+                passage_text=full_upload_text[start_char:end_char],
+                upload_sentence=upload_sentence,
+                model_fn=_echoing_model,
             )
-            agent_cache._send_with_routing = AsyncMock(side_effect=_echoing_model)  # type: ignore[method-assign]
-            res_cache = await agent_cache.execute(
-                AgentTask(
-                    id="task-cache",
-                    agent_type="literature_review",
-                    input_data={"query": "cryogenic catalyst"},
-                )
-            )
-            assert res_cache.status == "success"
-            assert len(cached_payloads) == 1
-            assert upload_sentence not in cached_payloads[0]
-            assert "[withheld: uploaded document, evidence ev-up-budget]" in cached_payloads[0]
 
             # Test 22: tracing enabled -> no upload passage requested, reason tracing_enabled;
             # recording callback and span exporter receive no sentinel.
@@ -2172,7 +2309,9 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                     json.dumps(
                         {
                             "literature_analysis": {
-                                "key_findings": [{"finding": "Public finding.", "refs": refs[:1]}],
+                                "key_findings": [
+                                    {"finding": "Public finding.", "refs": refs[:1]}
+                                ],
                                 "research_gaps": ["Gap."],
                                 "methodologies_used": ["Review"],
                                 "quality_assessment": "Good.",
@@ -2206,9 +2345,14 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                 )
             )
             assert res_tr.status == "success"
-            assert res_tr.output["selection_diagnostics"]["uploads_skipped_reason"] == "tracing_enabled"
+            assert (
+                res_tr.output["selection_diagnostics"]["uploads_skipped_reason"]
+                == "tracing_enabled"
+            )
             assert upload_sentence not in tr_prompts[0]
-            assert callback_events and upload_sentence not in json.dumps(callback_events)
+            assert callback_events and upload_sentence not in json.dumps(
+                callback_events
+            )
             assert exported_spans and upload_sentence not in json.dumps(exported_spans)
             monkeypatch.delenv("LANGCHAIN_TRACING_V2", raising=False)
 
@@ -2230,13 +2374,17 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                 ),
                 library_backend=backend,
                 library_recorder=recorder,
-                identity=ToolCallIdentity("run-del", "task-del", "att-del", str(org_id)),
+                identity=ToolCallIdentity(
+                    "run-del", "task-del", "att-del", str(org_id)
+                ),
                 grants=grants_del,
                 pinned_versions=self._pinned_versions(),
             )
             original_live_check = integ_del.live_document_ids
 
-            async def _delete_at_barrier(doc_ids: Sequence[uuid.UUID], **kw: Any) -> set[uuid.UUID]:
+            async def _delete_at_barrier(
+                doc_ids: Sequence[uuid.UUID], **kw: Any
+            ) -> set[uuid.UUID]:
                 async with session_factory() as s:
                     await UploadedDocumentRepository(s, cipher).delete(
                         doc_id, organization_id=org_id, user_id=user_id
@@ -2254,7 +2402,9 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                     json.dumps(
                         {
                             "literature_analysis": {
-                                "key_findings": [{"finding": "Only live finding.", "refs": refs[:1]}],
+                                "key_findings": [
+                                    {"finding": "Only live finding.", "refs": refs[:1]}
+                                ],
                                 "research_gaps": ["Gap."],
                                 "methodologies_used": ["Review"],
                                 "quality_assessment": "Good.",
@@ -2294,7 +2444,10 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
             assert res_del.output["selection_diagnostics"]["upload_passages_shown"] == 0
 
             # Test 26: after deletion — new search returns no upload handle, re-reading earlier evidence raises SourcePurgedError
-            post_del = await backend.search(run_id="run-u1", query="cryogenic catalyst", k=10)
+            post_del = await backend.search(
+                run_id="run-u1",
+                request=LibrarySearchInput(query="cryogenic catalyst", k=10),
+            )
             assert not any(h["kind"] == "upload" for h in post_del["hits"])
 
             async with session_factory() as session:
@@ -2317,7 +2470,6 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                     )
         finally:
             await engine.dispose()
-
 
     @pytest.mark.asyncio
     async def test_public_library_injection_and_retry_path_exception_sanitization(
@@ -2387,7 +2539,9 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                 library_recorder=LibraryEvidenceRecorder(
                     session_factory=session_factory, store=store, clock=lambda: NOW
                 ),
-                identity=ToolCallIdentity("run-inj", "task-inj", "att-inj", str(org_id)),
+                identity=ToolCallIdentity(
+                    "run-inj", "task-inj", "att-inj", str(org_id)
+                ),
                 grants=grants_b,
                 pinned_versions=self._pinned_versions(),
             )
@@ -2440,9 +2594,11 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                 )
             )
             assert res.status == "success"
-            inner = prompts[0].split("\n<RETRIEVED_SOURCES>\n")[1].split(
-                "\n</RETRIEVED_SOURCES>"
-            )[0]
+            inner = (
+                prompts[0]
+                .split("\n<RETRIEVED_SOURCES>\n")[1]
+                .split("\n</RETRIEVED_SOURCES>")[0]
+            )
             assert "</RETRIEVED_SOURCES>" not in inner
             assert "\nRef: planted-pub-ref-777" not in inner
             assert len(res.output["key_findings"]) == 1
@@ -2490,7 +2646,9 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                 lr = RunLifecycleRepository(s)
                 await lr.create_run(run_retry, organization_id=org_id)
                 await lr.create_task(task_retry, organization_id=org_id)
-                await lr.create_attempt(att_retry, run_id="run-retry", organization_id=org_id)
+                await lr.create_attempt(
+                    att_retry, run_id="run-retry", organization_id=org_id
+                )
                 await s.commit()
 
             des = DirectExecutionService(session_factory=session_factory)
@@ -2522,13 +2680,19 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
             assert all(SENTINEL not in err for err in status.errors)
             async with session_factory() as session:
                 events = (
-                    await session.execute(
-                        select(AgentRunEvent).where(AgentRunEvent.run_id == "run-retry")
+                    (
+                        await session.execute(
+                            select(AgentRunEvent).where(
+                                AgentRunEvent.run_id == "run-retry"
+                            )
+                        )
                     )
-                ).scalars().all()
+                    .scalars()
+                    .all()
+                )
                 outbox = (
-                    await session.execute(select(AgentRunEventOutbox))
-                ).scalars().all()
+                    (await session.execute(select(AgentRunEventOutbox))).scalars().all()
+                )
                 event_types = {ev.event_type for ev in events}
                 assert "run.attempt_failed" in event_types
                 assert "run.failed" in event_types

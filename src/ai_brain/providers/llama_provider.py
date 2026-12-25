@@ -21,7 +21,7 @@ from .base_provider import (
     ModelResponse,
     ProviderHealthStatus,
     ProviderHttpError,
-    sanitize_provider_error,
+    log_sanitized_provider_error,
 )
 
 if TYPE_CHECKING:
@@ -187,8 +187,9 @@ class LlamaProvider(BaseProvider):
             IndexError,
             TypeError,
         ) as e:
-            safe_error = sanitize_provider_error("Llama", e)
-            logger.error("Llama generation failed", error=safe_error)
+            safe_error = log_sanitized_provider_error(
+                logger, "Llama generation failed", "Llama", e
+            )
             return self._create_error_response(
                 request, ProviderHttpError(safe_error), "generation_error"
             )

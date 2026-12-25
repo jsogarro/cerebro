@@ -28,7 +28,8 @@ def test_offline_dry_run_passes_and_prints_paired_table(
     assert payload["summary"]["gate_passed"] is True
     assert payload["summary"]["library_sources_shown"] > 0
     assert payload["summary"]["pooled_grounded_rate_after"] >= (
-        payload["summary"]["pooled_grounded_rate_before"] - eval_mod.MAX_GROUNDED_RATE_DROP
+        payload["summary"]["pooled_grounded_rate_before"]
+        - eval_mod.MAX_GROUNDED_RATE_DROP
     )
     assert "upload_verbatim_withheld" in payload["summary"]
     assert "mean_latency_delta_s" in payload["summary"]

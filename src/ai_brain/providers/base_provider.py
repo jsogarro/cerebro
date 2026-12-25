@@ -120,6 +120,15 @@ def sanitize_provider_error(provider: str, error: BaseException) -> str:
     return " ".join(parts)
 
 
+def log_sanitized_provider_error(
+    log: Any, event: str, provider: str, error: BaseException
+) -> str:
+    """Log only the sanitized provider error without raw bodies or tracebacks."""
+    safe_error = sanitize_provider_error(provider, error)
+    log.error(event, error=safe_error)
+    return safe_error
+
+
 class ModelCapability(Enum):
     """Supported model capabilities."""
 

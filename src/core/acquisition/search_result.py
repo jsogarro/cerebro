@@ -762,68 +762,6 @@ def _render_source_block(
     return "\n".join(lines)
 
 
-def _render_upload_source_block(
-    *,
-    index: int,
-    ref: str,
-    evidence_id: str | None,
-    locator: str | None,
-    digest: str | None,
-    passage_text: str,
-) -> str:
-    lines = [
-        f'<SOURCE index="{index}">',
-        "Title: Uploaded document",
-        "Source: your uploaded document",
-        f"Ref: {render_prompt_ref(ref)}",
-    ]
-    if evidence_id and locator:
-        lines.append(
-            f"Evidence: {_escape_single_line(evidence_id)} @ {_escape_single_line(locator)}"
-        )
-    elif locator:
-        lines.append(f"Locator: {_escape_single_line(locator)}")
-    if digest:
-        lines.append(f"Digest: sha256:{digest}")
-    if passage_text:
-        lines.append(f"Passage: {_escape_single_line(passage_text)}")
-    lines.append("</SOURCE>")
-    return "\n".join(lines)
-
-
-def render_selection_sources(
-    selection: BoundedSelectionResult,
-    *,
-    upload_texts: Mapping[str, str] | None = None,
-) -> str:
-    """Render all selected prompt entries, reading upload passage text only from ``upload_texts``."""
-    if not selection.prompt_entries:
-        return "No sources found."
-    if not any(entry.is_upload for entry in selection.prompt_entries):
-        return selection.rendered_sources
-    blocks: list[str] = []
-    for entry in selection.prompt_entries:
-        if entry.is_upload:
-            passage_text = (
-                upload_texts.get(entry.evidence_id, "")
-                if upload_texts and entry.evidence_id
-                else ""
-            )
-            blocks.append(
-                _render_upload_source_block(
-                    index=entry.index,
-                    ref=entry.ref,
-                    evidence_id=entry.evidence_id,
-                    locator=entry.locator,
-                    digest=entry.excerpt_sha256,
-                    passage_text=passage_text,
-                )
-            )
-        else:
-            blocks.append(entry.rendered_block)
-    return "\n\n".join(blocks)
-
-
 def _source_block_header_lines(
     *,
     index: int,
@@ -867,28 +805,23 @@ def render_fulltext_source_block(
 
 
 def _render_upload_source_block(
-    *,
-    index: int,
-    ref: str,
-    evidence_id: str | None,
-    locator: str | None,
-    digest: str | None,
+    entry: PromptSourceEntry,
     passage_text: str,
 ) -> str:
     lines = [
-        f'<SOURCE index="{index}">',
+        f'<SOURCE index="{entry.index}">',
         "Title: Uploaded document",
         "Source: your uploaded document",
-        f"Ref: {render_prompt_ref(ref)}",
+        f"Ref: {render_prompt_ref(entry.ref)}",
     ]
-    if evidence_id and locator:
+    if entry.evidence_id and entry.locator:
         lines.append(
-            f"Evidence: {_escape_single_line(evidence_id)} @ {_escape_single_line(locator)}"
+            f"Evidence: {_escape_single_line(entry.evidence_id)} @ {_escape_single_line(entry.locator)}"
         )
-    elif locator:
-        lines.append(f"Locator: {_escape_single_line(locator)}")
-    if digest:
-        lines.append(f"Digest: sha256:{digest}")
+    elif entry.locator:
+        lines.append(f"Locator: {_escape_single_line(entry.locator)}")
+    if entry.excerpt_sha256:
+        lines.append(f"Digest: sha256:{entry.excerpt_sha256}")
     if passage_text:
         lines.append(f"Passage: {_escape_single_line(passage_text)}")
     lines.append("</SOURCE>")
@@ -913,16 +846,7 @@ def render_selection_sources(
                 if upload_texts and entry.evidence_id
                 else ""
             )
-            blocks.append(
-                _render_upload_source_block(
-                    index=entry.index,
-                    ref=entry.ref,
-                    evidence_id=entry.evidence_id,
-                    locator=entry.locator,
-                    digest=entry.excerpt_sha256,
-                    passage_text=passage_text,
-                )
-            )
+            blocks.append(_render_upload_source_block(entry, passage_text))
         else:
             blocks.append(entry.rendered_block)
     return "\n\n".join(blocks)
@@ -1054,7 +978,9 @@ def _deduplicate_candidates(
         lib_scores = [
             float(s)
             for s in (existing.get("library_score"), candidate.get("library_score"))
-            if isinstance(s, (int, float)) and not isinstance(s, bool) and math.isfinite(float(s))
+            if isinstance(s, (int, float))
+            and not isinstance(s, bool)
+            and math.isfinite(float(s))
         ]
         if lib_scores:
             merged["library_score"] = max(lib_scores)
@@ -1203,20 +1129,9 @@ def _build_upload_prompt_entry(
     passage_text = _upload_passage_text(source, upload_texts)
     if not passage_text or not isinstance(locator, str) or not locator:
         return None
-    block = _render_upload_source_block(
-        index=index,
-        ref=ref,
-        evidence_id=str(evidence_id) if evidence_id else None,
-        locator=locator,
-        digest=str(digest) if digest else None,
-        passage_text=passage_text,
-    )
-    full_tokens = estimate_prompt_tokens(block)
-    if full_tokens > max_tokens:
-        return None
     passage_len = len(passage_text.encode("utf-8"))
     raw_doc_id = source.get("document_id")
-    return PromptSourceEntry(
+    probe = PromptSourceEntry(
         index=index,
         ref=ref,
         evidence_id=str(evidence_id) if evidence_id else None,
@@ -1231,9 +1146,31 @@ def _build_upload_prompt_entry(
         relevance_rank=int(source.get("selection_rank", index)),
         duplicate_count=int(source.get("_duplicate_count", 0)),
         rendered_block="",
-        tokens_used=full_tokens,
+        tokens_used=0,
         is_upload=True,
         document_id=str(raw_doc_id) if raw_doc_id is not None else None,
+    )
+    block = _render_upload_source_block(probe, passage_text)
+    full_tokens = estimate_prompt_tokens(block)
+    if full_tokens > max_tokens:
+        return None
+    return PromptSourceEntry(
+        index=probe.index,
+        ref=probe.ref,
+        evidence_id=probe.evidence_id,
+        locator=probe.locator,
+        excerpt="",
+        excerpt_sha256=probe.excerpt_sha256,
+        original_bytes=probe.original_bytes,
+        excerpt_bytes=probe.excerpt_bytes,
+        truncated=False,
+        query_score=probe.query_score,
+        relevance_rank=probe.relevance_rank,
+        duplicate_count=probe.duplicate_count,
+        rendered_block="",
+        tokens_used=full_tokens,
+        is_upload=True,
+        document_id=probe.document_id,
     )
 
 
@@ -1457,14 +1394,7 @@ def select_bounded_sources(
                 if upload_texts and entry.evidence_id
                 else ""
             )
-            return _render_upload_source_block(
-                index=entry.index,
-                ref=entry.ref,
-                evidence_id=entry.evidence_id,
-                locator=entry.locator,
-                digest=entry.excerpt_sha256,
-                passage_text=passage_text,
-            )
+            return _render_upload_source_block(entry, passage_text)
         return entry.rendered_block
 
     if prompt_candidates and evidence_budget_tokens > 0:

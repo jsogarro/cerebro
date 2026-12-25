@@ -61,6 +61,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.core.acquisition.doi import (
     TITLE_MATCH_THRESHOLD,
@@ -718,21 +719,25 @@ def build_specs(
     async def library_search(
         params: BaseModel, context: ToolCallContext
     ) -> dict[str, Any]:
-        assert isinstance(params, LibrarySearchInput)
+        if not isinstance(params, LibrarySearchInput):
+            raise LibrarySearchError("invalid_input")
         if library_backend is None:
             return {"hits": [], "status": "no_backend"}
         try:
             raw = await library_backend.search(
                 run_id=context.run_id,
-                query=params.query,
-                k=params.k,
-                year_start=params.year_start,
-                year_end=params.year_end,
-                include_uploads=params.include_uploads,
+                request=params,
             )
         except LibrarySearchError:
             raise
-        except Exception:
+        except (
+            RuntimeError,
+            ValueError,
+            TypeError,
+            LookupError,
+            OSError,
+            SQLAlchemyError,
+        ):
             raise LibrarySearchError("backend_error") from None
         if not isinstance(raw, Mapping):
             raise LibrarySearchError("invalid_backend_output")

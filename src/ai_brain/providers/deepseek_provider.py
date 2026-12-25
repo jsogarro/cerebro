@@ -25,7 +25,7 @@ from .base_provider import (
     ProviderHealthStatus,
     ProviderHttpError,
     ResponseFormat,
-    sanitize_provider_error,
+    log_sanitized_provider_error,
 )
 
 logger = get_logger(__name__)
@@ -191,8 +191,9 @@ class DeepSeekProvider(BaseProvider):
             IndexError,
             TypeError,
         ) as e:
-            safe_error = sanitize_provider_error("DeepSeek", e)
-            logger.error("DeepSeek generation failed", error=safe_error)
+            safe_error = log_sanitized_provider_error(
+                logger, "DeepSeek generation failed", "DeepSeek", e
+            )
             return self._create_error_response(
                 request, ProviderHttpError(safe_error), "generation_error"
             )

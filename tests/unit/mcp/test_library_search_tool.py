@@ -251,7 +251,9 @@ class TestLibrarySearchToolSpec:
         assert LibrarySearchOutput.model_config.get("extra") == "forbid"
         assert LibrarySearchHit.model_config.get("extra") == "forbid"
         assert set(LibrarySearchOutput.model_fields) == {"hits", "status"}
-        assert get_origin(LibrarySearchOutput.model_fields["status"].annotation) is Literal
+        assert (
+            get_origin(LibrarySearchOutput.model_fields["status"].annotation) is Literal
+        )
         assert set(LibrarySearchHit.model_fields) == {
             "kind",
             "content_sha256",
@@ -449,7 +451,9 @@ class TestLibrarySearchBackendAndMediation:
                             locator="bytes:0-20",
                             passage_sha256="c" * 64,
                             source_type=SourceType.SEARCH_RESULT.value,
-                            embedding=_unit_vec(0, max(0.0, LIBRARY_SIMILARITY_CUTOFF - 0.05)),
+                            embedding=_unit_vec(
+                                0, max(0.0, LIBRARY_SIMILARITY_CUTOFF - 0.05)
+                            ),
                             embedding_space=DEFAULT_EMBEDDING_SPACE,
                         ),
                         # Non-search_result source type -> filtered out
@@ -496,7 +500,9 @@ class TestLibrarySearchBackendAndMediation:
                 embedder=_FixedEmbedder(_unit_vec(0)),
                 clock=lambda: NOW,
             )
-            result = await backend.search(run_id="run-filter", query="q", k=10)
+            result = await backend.search(
+                run_id="run-filter", request=LibrarySearchInput(query="q", k=10)
+            )
             hits = result["hits"]
             pub_hits = [h for h in hits if h["kind"] == "public"]
             upload_hits = [h for h in hits if h["kind"] == "upload"]
@@ -589,7 +595,9 @@ class TestLibrarySearchBackendAndMediation:
             integ_owner = MCPIntegration(
                 enable_fallback=False,
                 audit_store=SessionToolAuditStore(session_factory),
-                identity=ToolCallIdentity("run-owner", "task-owner", "att-owner", str(org_id)),
+                identity=ToolCallIdentity(
+                    "run-owner", "task-owner", "att-owner", str(org_id)
+                ),
                 grants=grants_owner,
                 library_backend=backend,
             )
@@ -642,9 +650,7 @@ class TestLibrarySearchBackendAndMediation:
                 grants=grants_non_uuid,
             )
             assert out_non_uuid.succeeded
-            assert not any(
-                h["kind"] == "upload" for h in out_non_uuid.unwrap()["hits"]
-            )
+            assert not any(h["kind"] == "upload" for h in out_non_uuid.unwrap()["hits"])
         finally:
             await engine.dispose()
 

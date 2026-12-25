@@ -137,9 +137,7 @@ def _rebuild_public_record(
         ("arxiv_id", bibliography.get("arxiv_id")),
         ("pmid", bibliography.get("pmid")),
     )
-    for key, val in optional_map:
-        if val is not None:
-            record[key] = val
+    record.update({key: val for key, val in optional_map if val is not None})
     if source_text(record).encode("utf-8") != data:
         return None
     return record
@@ -311,6 +309,47 @@ class LibraryEvidenceRecorder:
             "uploads_skipped_reason": uploads_skipped_reason,
         }
 
+    async def _prepare_public_hit(
+        self,
+        session: AsyncSession,
+        hit: LibrarySearchHit,
+        *,
+        organization_id: str | None,
+    ) -> tuple[str, bytes, dict[str, Any], dict[str, Any]] | None:
+        artifact = await ArtifactRepository(session).find_public_snapshot_by_digest(
+            hit.content_sha256, organization_id=organization_id
+        )
+        if artifact is None:
+            return None
+        meta = artifact.metadata_ or {}
+        source_uri = meta.get("source_uri")
+        if not isinstance(source_uri, str) or not source_uri.strip():
+            return None
+        raw_bib = meta.get("bibliography")
+        bib: dict[str, Any] = dict(raw_bib) if isinstance(raw_bib, Mapping) else {}
+        existing_first = bib.get("first_acquired_at")
+        first_acquired_at = (
+            existing_first.strip()
+            if isinstance(existing_first, str) and existing_first.strip()
+            else _utc_iso(artifact.created_at)
+        )
+        bib["first_acquired_at"] = first_acquired_at
+
+        data = await asyncio.to_thread(self._store.get, artifact.storage_uri)
+        if snapshot_digest(data) != hit.content_sha256:
+            return None
+        resolve(hit.passage_locator, data)
+        record = _rebuild_public_record(
+            data=data,
+            bibliography=bib,
+            first_acquired_at=first_acquired_at,
+            score=hit.score,
+            passage_locator=hit.passage_locator,
+        )
+        if record is None:
+            return None
+        return source_uri, data, bib, record
+
     async def _register_public_hit(
         self,
         hit: LibrarySearchHit,
@@ -322,42 +361,12 @@ class LibraryEvidenceRecorder:
             async with tenant_session(
                 self._session_factory, organization_id
             ) as session:
-                artifact = await ArtifactRepository(
-                    session
-                ).find_public_snapshot_by_digest(
-                    hit.content_sha256, organization_id=organization_id
+                prepared = await self._prepare_public_hit(
+                    session, hit, organization_id=organization_id
                 )
-                if artifact is None:
+                if prepared is None:
                     return None
-                meta = artifact.metadata_ or {}
-                source_uri = meta.get("source_uri")
-                if not isinstance(source_uri, str) or not source_uri.strip():
-                    return None
-                raw_bib = meta.get("bibliography")
-                bib: dict[str, Any] = (
-                    dict(raw_bib) if isinstance(raw_bib, Mapping) else {}
-                )
-                existing_first = bib.get("first_acquired_at")
-                first_acquired_at = (
-                    existing_first.strip()
-                    if isinstance(existing_first, str) and existing_first.strip()
-                    else _utc_iso(artifact.created_at)
-                )
-                bib["first_acquired_at"] = first_acquired_at
-
-                data = await asyncio.to_thread(self._store.get, artifact.storage_uri)
-                if snapshot_digest(data) != hit.content_sha256:
-                    return None
-                resolve(hit.passage_locator, data)
-                record = _rebuild_public_record(
-                    data=data,
-                    bibliography=bib,
-                    first_acquired_at=first_acquired_at,
-                    score=hit.score,
-                    passage_locator=hit.passage_locator,
-                )
-                if record is None:
-                    return None
+                source_uri, data, bib, record = prepared
 
                 known_secrets = self._secret_provider.secret_values()
                 redacted_raw = redact(bib, known_secret_values=known_secrets)
@@ -397,6 +406,52 @@ class LibraryEvidenceRecorder:
             )
             return None
 
+    async def _attach_and_read_upload(
+        self,
+        hit: LibrarySearchHit,
+        *,
+        invocation: ToolInvocation,
+        org_id: uuid.UUID,
+        cipher: MemoryEncryption,
+    ) -> tuple[Any, str, str] | None:
+        if hit.document_id is None:
+            return None
+        async with tenant_session(self._session_factory, org_id) as session:
+            run = await RunLifecycleRepository(session).get_run(
+                invocation.run_id, organization_id=org_id
+            )
+            requester_uuid = (
+                _parse_requester_uuid(run.requested_by) if run is not None else None
+            )
+            if requester_uuid is None:
+                return None
+            attached = await attach_document_as_evidence(
+                session,
+                cipher=cipher,
+                organization_id=org_id,
+                user_id=requester_uuid,
+                document_id=hit.document_id,
+                run_id=invocation.run_id,
+                task_id=invocation.task_id,
+                locator=hit.passage_locator,
+            )
+            await session.commit()
+
+            row = await EvidenceRepository(session).get_evidence(
+                attached.evidence_id, organization_id=org_id
+            )
+            if row is None:
+                return None
+            service = self._service(
+                session,
+                secret_provider=self._reading_secret_provider(),
+                uploaded_documents=UploadedDocumentRepository(session, cipher),
+            )
+            excerpt, passage_sha256 = await service.read_excerpt_with_digest(
+                evidence_from_row(row), organization_id=str(org_id)
+            )
+            return attached, excerpt, passage_sha256
+
     async def _register_upload_hit(
         self,
         hit: LibrarySearchHit,
@@ -405,64 +460,31 @@ class LibraryEvidenceRecorder:
         organization_id: str | None,
         cipher: MemoryEncryption,
     ) -> tuple[dict[str, Any], str, str, bool] | None:
-        if hit.document_id is None:
-            return None
         org_id = normalize_organization_id(organization_id)
         try:
-            async with tenant_session(self._session_factory, org_id) as session:
-                run = await RunLifecycleRepository(session).get_run(
-                    invocation.run_id, organization_id=org_id
-                )
-                if run is None:
-                    return None
-                requester_uuid = _parse_requester_uuid(run.requested_by)
-                if requester_uuid is None:
-                    return None
-                attached = await attach_document_as_evidence(
-                    session,
-                    cipher=cipher,
-                    organization_id=org_id,
-                    user_id=requester_uuid,
-                    document_id=hit.document_id,
-                    run_id=invocation.run_id,
-                    task_id=invocation.task_id,
-                    locator=hit.passage_locator,
-                )
-                await session.commit()
-
-                row = await EvidenceRepository(session).get_evidence(
-                    attached.evidence_id, organization_id=org_id
-                )
-                if row is None:
-                    return None
-                service = self._service(
-                    session,
-                    secret_provider=self._reading_secret_provider(),
-                    uploaded_documents=UploadedDocumentRepository(session, cipher),
-                )
-                excerpt, passage_sha256 = await service.read_excerpt_with_digest(
-                    evidence_from_row(row), organization_id=str(org_id)
-                )
-
-            if not excerpt:
-                return None
-            record: dict[str, Any] = {
-                "title": "Uploaded document",
-                "retrieved_from": "library_upload",
-                "evidence_id": attached.evidence_id,
-                "document_id": str(hit.document_id),
-                "locator": attached.locator,
-                "passage_sha256": passage_sha256,
-                "library_score": hit.score,
-                "library_invocation_id": invocation.tool_invocation_id,
-            }
-            return record, attached.evidence_id, excerpt, attached.created
+            loaded = await self._attach_and_read_upload(
+                hit, invocation=invocation, org_id=org_id, cipher=cipher
+            )
         except _RECORD_ERRORS as exc:
             logger.warning(
                 "library_upload_hit_dropped",
                 error_type=type(exc).__name__,
             )
             return None
+        if loaded is None or not loaded[1]:
+            return None
+        attached, excerpt, passage_sha256 = loaded
+        record: dict[str, Any] = {
+            "title": "Uploaded document",
+            "retrieved_from": "library_upload",
+            "evidence_id": attached.evidence_id,
+            "document_id": str(hit.document_id),
+            "locator": attached.locator,
+            "passage_sha256": passage_sha256,
+            "library_score": hit.score,
+            "library_invocation_id": invocation.tool_invocation_id,
+        }
+        return record, attached.evidence_id, excerpt, attached.created
 
 
 __all__ = ["LibraryEvidenceRecorder"]

@@ -24,6 +24,7 @@ from .base_provider import (
     ModelRequest,
     ModelResponse,
     ProviderHealthStatus,
+    log_sanitized_provider_error,
     sanitize_provider_error,
 )
 
@@ -196,8 +197,9 @@ class ModelRouter:
             return self._create_failure_response(request, "All providers failed")
 
         except (ValueError, RuntimeError) as e:
-            safe_error = sanitize_provider_error("router", e)
-            logger.error("Routing failed", error=safe_error)
+            safe_error = log_sanitized_provider_error(
+                logger, "Routing failed", "router", e
+            )
             return self._create_failure_response(request, safe_error)
 
     async def _try_provider(

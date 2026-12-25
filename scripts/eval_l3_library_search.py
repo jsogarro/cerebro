@@ -311,13 +311,26 @@ def _make_dry_run_model(query_idx: int) -> AsyncMock:
     return AsyncMock(side_effect=_send)
 
 
+@dataclass(frozen=True, slots=True)
+class _EvalRunIds:
+    org_id: uuid.UUID
+    run_id: str
+    task_id: str
+    attempt_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class _EvalSessionEnv:
+    session_factory: async_sessionmaker[AsyncSession]
+    store: FilesystemSnapshotStore
+    org_id: uuid.UUID
+    embedder: Any
+    config: EvalConfig
+
+
 async def _seed_run_rows(
     session_factory: async_sessionmaker[AsyncSession],
-    *,
-    org_id: uuid.UUID,
-    run_id: str,
-    task_id: str,
-    attempt_id: str,
+    ids: _EvalRunIds,
     grants: Sequence[CapabilityGrant],
 ) -> None:
     now = datetime.now(UTC)
@@ -325,82 +338,74 @@ async def _seed_run_rows(
         run_repo = RunLifecycleRepository(session)
         await run_repo.create_run(
             Run(
-                run_id=run_id,
-                tenant_id=str(org_id),
+                run_id=ids.run_id,
+                tenant_id=str(ids.org_id),
                 workflow_definition_id="wf-l3-eval",
                 workflow_definition_version="1",
                 routing_policy_id="rp-l3-eval",
                 routing_policy_version="1",
-                idempotency_key=f"idem-{run_id}",
+                idempotency_key=f"idem-{ids.run_id}",
                 requested_by="eval-l3",
                 status=RunStatus.RUNNING,
                 created_at=now,
                 started_at=now,
                 updated_at=now,
             ),
-            organization_id=org_id,
+            organization_id=ids.org_id,
         )
         await run_repo.create_task(
             Task(
-                task_id=task_id,
-                run_id=run_id,
+                task_id=ids.task_id,
+                run_id=ids.run_id,
                 task_key="literature_review",
                 task_type="research",
                 objective="L3 library search evaluation",
-                idempotency_key=f"idem-{task_id}",
+                idempotency_key=f"idem-{ids.task_id}",
                 status=TaskStatus.READY,
                 created_at=now,
                 updated_at=now,
             ),
-            organization_id=org_id,
+            organization_id=ids.org_id,
         )
         await run_repo.create_attempt(
             Attempt(
-                attempt_id=attempt_id,
-                task_id=task_id,
+                attempt_id=ids.attempt_id,
+                task_id=ids.task_id,
                 ordinal=1,
-                idempotency_key=f"idem-{attempt_id}",
+                idempotency_key=f"idem-{ids.attempt_id}",
                 status=AttemptStatus.CREATED,
                 created_at=now,
                 updated_at=now,
             ),
-            run_id=run_id,
-            organization_id=org_id,
+            run_id=ids.run_id,
+            organization_id=ids.org_id,
         )
         cap_repo = CapabilityRepository(session)
         for grant in grants:
-            await cap_repo.create_grant(grant, organization_id=org_id)
+            await cap_repo.create_grant(grant, organization_id=ids.org_id)
         await session.commit()
 
 
 async def _seed_library_from_source(
-    session_factory: async_sessionmaker[AsyncSession],
-    store: FilesystemSnapshotStore,
-    *,
-    org_id: uuid.UUID,
+    env: _EvalSessionEnv,
     seed_source: dict[str, Any],
-    embedder: Any,
     seed_suffix: str,
 ) -> None:
     now = datetime.now(UTC)
-    run_id = f"run-seed-{seed_suffix}"
-    task_id = f"task-seed-{seed_suffix}"
-    att_id = f"att-seed-{seed_suffix}"
-    grants = _eval_grants(run_id, task_id, include_library=False)
-    await _seed_run_rows(
-        session_factory,
-        org_id=org_id,
-        run_id=run_id,
-        task_id=task_id,
-        attempt_id=att_id,
-        grants=grants,
+    ids = _EvalRunIds(
+        org_id=env.org_id,
+        run_id=f"run-seed-{seed_suffix}",
+        task_id=f"task-seed-{seed_suffix}",
+        attempt_id=f"att-seed-{seed_suffix}",
     )
-    audit_store = SessionToolAuditStore(session_factory)
+    grants = _eval_grants(ids.run_id, ids.task_id, include_library=False)
+    await _seed_run_rows(env.session_factory, ids, grants)
+    audit_store = SessionToolAuditStore(env.session_factory)
     inv = ToolInvocation(
         tool_invocation_id=f"inv-seed-{seed_suffix}",
-        run_id=run_id,
-        task_id=task_id,
-        attempt_id=att_id,
+        run_id=ids.run_id,
+        task_id=ids.task_id,
+        attempt_id=ids.attempt_id,
         tool_name=TOOL_ACADEMIC_SEARCH,
         tool_version="1.0.0",
         status=ToolInvocationStatus.SUCCEEDED,
@@ -416,7 +421,7 @@ async def _seed_library_from_source(
     await audit_store.persist(
         invocation=inv,
         events=(),
-        organization_id=str(org_id),
+        organization_id=str(env.org_id),
         capability_decision=CapabilityDecision(
             effect=CapabilityDecisionEffect.ALLOW,
             request_fingerprint=snapshot_digest(f"seed:{seed_suffix}".encode()),
@@ -428,7 +433,7 @@ async def _seed_library_from_source(
     content_text = source_text(seed_source)
     content_bytes = content_text.encode("utf-8")
     digest = snapshot_digest(content_bytes)
-    vec = embedder.embed([content_text])[0]
+    vec = env.embedder.embed([content_text])[0]
     bibliography = {
         "title": seed_source.get("title"),
         "authors": list(seed_source.get("authors") or ()),
@@ -439,10 +444,10 @@ async def _seed_library_from_source(
         "url": seed_source.get("url"),
     }
 
-    async with session_factory() as session:
+    async with env.session_factory() as session:
         svc = SourceAcquisitionService(
             boundary=None,
-            store=store,
+            store=env.store,
             artifacts=ArtifactRepository(session),
             evidence=EvidenceRepository(session),
             secret_provider=NullSecretProvider(),
@@ -450,7 +455,7 @@ async def _seed_library_from_source(
         )
         await svc.record_retrieved_source(
             invocation=inv,
-            organization_id=str(org_id),
+            organization_id=str(env.org_id),
             source_uri=str(seed_source["url"]),
             source_type=SourceType.SEARCH_RESULT,
             content=content_bytes,
@@ -466,40 +471,33 @@ async def _seed_library_from_source(
                     passage_sha256=digest,
                     source_type="search_result",
                     embedding=vec,
-                    embedding_space=embedder.embedding_space,
-                    first_seen_run_id=run_id,
+                    embedding_space=env.embedder.embedding_space,
+                    first_seen_run_id=ids.run_id,
                 )
             ],
-            organization_id=org_id,
+            organization_id=env.org_id,
         )
         await session.commit()
 
 
 async def _run_single_arm(
-    *,
+    env: _EvalSessionEnv,
     spec: QuerySpec,
     query_idx: int,
+    *,
     include_library: bool,
     live_sources: list[dict[str, Any]],
-    session_factory: async_sessionmaker[AsyncSession],
-    store: FilesystemSnapshotStore,
-    org_id: uuid.UUID,
-    embedder: Any,
-    config: EvalConfig,
 ) -> ArmMetrics:
     arm_tag = "lib" if include_library else "live"
     run_id = f"l3-{arm_tag}-{query_idx}-{uuid.uuid4().hex[:8]}"
-    task_id = f"task-{run_id}"
-    att_id = f"att-{run_id}"
-    grants = _eval_grants(run_id, task_id, include_library=include_library)
-    await _seed_run_rows(
-        session_factory,
-        org_id=org_id,
+    ids = _EvalRunIds(
+        org_id=env.org_id,
         run_id=run_id,
-        task_id=task_id,
-        attempt_id=att_id,
-        grants=grants,
+        task_id=f"task-{run_id}",
+        attempt_id=f"att-{run_id}",
     )
+    grants = _eval_grants(ids.run_id, ids.task_id, include_library=include_library)
+    await _seed_run_rows(env.session_factory, ids, grants)
 
     search_client = AsyncMock()
     search_client.health_check.return_value = {"client": "healthy"}
@@ -509,21 +507,21 @@ async def _run_single_arm(
     }
     search_client.format_citations.return_value = {"success": True, "citations": []}
 
-    audit_store = SessionToolAuditStore(session_factory)
+    audit_store = SessionToolAuditStore(env.session_factory)
     search_recorder = SearchEvidenceRecorder(
-        session_factory=session_factory, store=store
+        session_factory=env.session_factory, store=env.store
     )
     library_backend = (
         SessionLibrarySearchBackend(
-            session_factory=session_factory,
-            organization_id=org_id,
-            embedder=embedder,
+            session_factory=env.session_factory,
+            organization_id=env.org_id,
+            embedder=env.embedder,
         )
         if include_library
         else None
     )
     library_recorder = (
-        LibraryEvidenceRecorder(session_factory=session_factory, store=store)
+        LibraryEvidenceRecorder(session_factory=env.session_factory, store=env.store)
         if include_library
         else None
     )
@@ -531,8 +529,8 @@ async def _run_single_arm(
     arm_ledger = BudgetLedger(
         ExecutionBudget(
             max_cost_usd=(
-                config.ledger.budget.max_cost_usd
-                if config.ledger is not None
+                env.config.ledger.budget.max_cost_usd
+                if env.config.ledger is not None
                 else Decimal("1.00")
             ),
             max_total_tokens=200_000,
@@ -547,10 +545,10 @@ async def _run_single_arm(
         mcp_client=search_client,
         enable_fallback=False,
         identity=ToolCallIdentity(
-            run_id=run_id,
-            task_id=task_id,
-            attempt_id=att_id,
-            organization_id=str(org_id),
+            run_id=ids.run_id,
+            task_id=ids.task_id,
+            attempt_id=ids.attempt_id,
+            organization_id=str(env.org_id),
         ),
         boundary=build_tool_boundary(audit_store=audit_store),
         grants=grants,
@@ -568,7 +566,7 @@ async def _run_single_arm(
     agent = LiteratureReviewAgent(
         config={"mcp_integration": integration, "tool_allowlist": allowlist}
     )
-    if not config.live:
+    if not env.config.live:
         agent._send_with_routing = _make_dry_run_model(query_idx)
 
     input_data: dict[str, Any] = {
@@ -576,27 +574,27 @@ async def _run_single_arm(
         "domains": list(spec.domains),
         "max_sources": spec.max_sources,
     }
-    if config.live:
+    if env.config.live:
         input_data["provider_model_policy"] = {
-            "primary": {"provider": config.provider, "model": config.model},
+            "primary": {"provider": env.config.provider, "model": env.config.model},
             "fallback_mode": "fail_closed",
             "fallbacks": [],
-            "provider_allowlist": [config.provider],
-            "model_allowlist": [config.model],
+            "provider_allowlist": [env.config.provider],
+            "model_allowlist": [env.config.model],
         }
 
     context: dict[str, Any] = {
-        "run_id": run_id,
-        "task_id": task_id,
-        "attempt_id": att_id,
-        "organization_id": str(org_id),
+        "run_id": ids.run_id,
+        "task_id": ids.task_id,
+        "attempt_id": ids.attempt_id,
+        "organization_id": str(env.org_id),
         PINNED_VERSIONS_CONTEXT_KEY: pins,
         BUDGET_LEDGER_CONTEXT_KEY: (
-            config.ledger if config.ledger is not None else arm_ledger
+            env.config.ledger if env.config.ledger is not None else arm_ledger
         ),
     }
     task = AgentTask(
-        id=task_id,
+        id=ids.task_id,
         agent_type="literature_review",
         input_data=input_data,
         context=context,
@@ -649,38 +647,32 @@ async def _run_paired_query(
             live_sources = _stub_live_sources(spec, query_idx)
             seed_sources = [_stub_library_seed_source(spec, query_idx)]
 
-        for s_idx, seed_src in enumerate(seed_sources):
-            if seed_src.get("abstract") and (seed_src.get("url") or seed_src.get("doi")):
-                await _seed_library_from_source(
-                    session_factory,
-                    store,
-                    org_id=org_id,
-                    seed_source=seed_src,
-                    embedder=embedder,
-                    seed_suffix=f"{query_idx}-{s_idx}",
-                )
-
-        before = await _run_single_arm(
-            spec=spec,
-            query_idx=query_idx,
-            include_library=False,
-            live_sources=live_sources,
+        env = _EvalSessionEnv(
             session_factory=session_factory,
             store=store,
             org_id=org_id,
             embedder=embedder,
             config=config,
         )
+        for s_idx, seed_src in enumerate(seed_sources):
+            if seed_src.get("abstract") and (
+                seed_src.get("url") or seed_src.get("doi")
+            ):
+                await _seed_library_from_source(env, seed_src, f"{query_idx}-{s_idx}")
+
+        before = await _run_single_arm(
+            env,
+            spec,
+            query_idx,
+            include_library=False,
+            live_sources=live_sources,
+        )
         after = await _run_single_arm(
-            spec=spec,
-            query_idx=query_idx,
+            env,
+            spec,
+            query_idx,
             include_library=True,
             live_sources=live_sources,
-            session_factory=session_factory,
-            store=store,
-            org_id=org_id,
-            embedder=embedder,
-            config=config,
         )
         return PairedQueryResult(
             query=spec.query,

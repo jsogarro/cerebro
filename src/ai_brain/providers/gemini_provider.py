@@ -20,7 +20,7 @@ from .base_provider import (
     ModelResponse,
     ProviderHealthStatus,
     ProviderHttpError,
-    sanitize_provider_error,
+    log_sanitized_provider_error,
 )
 
 if TYPE_CHECKING:
@@ -157,8 +157,9 @@ class GeminiProvider(BaseProvider):
             return await self._postprocess_response(response, request)
 
         except Exception as e:
-            safe_error = sanitize_provider_error("Gemini", e)
-            logger.error("Gemini generation failed", error=safe_error)
+            safe_error = log_sanitized_provider_error(
+                logger, "Gemini generation failed", "Gemini", e
+            )
             return self._create_error_response(
                 request, ProviderHttpError(safe_error), "generation_error"
             )
@@ -244,8 +245,9 @@ class GeminiProvider(BaseProvider):
             )
 
         except Exception as e:
-            safe_error = sanitize_provider_error("Gemini", e)
-            logger.error("Gemini service call failed", error=safe_error)
+            safe_error = log_sanitized_provider_error(
+                logger, "Gemini service call failed", "Gemini", e
+            )
             raise ProviderHttpError(safe_error) from None
 
     async def _generate_via_direct_api(

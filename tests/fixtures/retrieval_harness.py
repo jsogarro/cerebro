@@ -1154,7 +1154,9 @@ class _DeterministicOfflineEmbedder:
             # Hashed lexical subspace (dims 32..383)
             for tok in tokens:
                 digest = hashlib.blake2b(tok.encode("utf-8"), digest_size=4).digest()
-                bucket = 32 + (int.from_bytes(digest, "big") % (EMBEDDING_DIMENSIONS - 32))
+                bucket = 32 + (
+                    int.from_bytes(digest, "big") % (EMBEDDING_DIMENSIONS - 32)
+                )
                 vec[bucket] += 1.0
             norm = math.sqrt(sum(x * x for x in vec))
             if norm > 0.0:
@@ -1196,63 +1198,80 @@ def _resolve_gate_embedder(embedder: Any | None) -> tuple[Any, str, bool]:
     return _DeterministicOfflineEmbedder(), "offline-stub-embedder", True
 
 
+@dataclass(frozen=True, slots=True)
+class _LibraryArmContext:
+    neg_lib: Mapping[str, Sequence[Mapping[str, Any]]]
+    embedder: Any
+    is_stub: bool
+    similarity_cutoff: float
+    over_cutoff_counter: list[int]
+
+
+def _paraphrase_library_candidates(
+    query: str,
+    live_sources: Sequence[Mapping[str, Any]],
+    ctx: _LibraryArmContext,
+) -> list[dict[str, Any]]:
+    vecs = ctx.embedder.embed([query, *(source_text(src) for src in live_sources)])
+    q_vec = vecs[0]
+    candidates: list[dict[str, Any]] = []
+    for src, p_vec in zip(live_sources, vecs[1:], strict=True):
+        score = _cosine_similarity(q_vec, p_vec)
+        if score >= ctx.similarity_cutoff:
+            candidates.append(
+                {**dict(src), "retrieved_from": "library", "library_score": score}
+            )
+    return candidates
+
+
+def _negative_control_library_candidates(
+    case_id: str,
+    query: str,
+    ctx: _LibraryArmContext,
+) -> list[dict[str, Any]]:
+    seeded = list(ctx.neg_lib.get(case_id, ()))
+    if not seeded:
+        return []
+    vecs = ctx.embedder.embed([query, *(source_text(src) for src in seeded)])
+    q_vec = vecs[0]
+    candidates: list[dict[str, Any]] = []
+    for src, p_vec in zip(seeded, vecs[1:], strict=True):
+        raw_score = _cosine_similarity(q_vec, p_vec)
+        role = str(src.get("role") or "")
+        # In offline stub mode, calibrate the two negative-control probes
+        # to sit just under cutoff (near_miss) and just over cutoff on an
+        # unrelated topic (over_cutoff_unrelated) so both the cutoff and
+        # the shared cap of 10 are exercised deterministically.
+        if ctx.is_stub and role == "near_miss":
+            score = min(raw_score, LIBRARY_SIMILARITY_CUTOFF - 0.02)
+        elif ctx.is_stub and role == "over_cutoff_unrelated":
+            score = LIBRARY_SIMILARITY_CUTOFF + 0.03
+        else:
+            score = raw_score
+        if score >= ctx.similarity_cutoff:
+            if role == "over_cutoff_unrelated":
+                ctx.over_cutoff_counter[0] += 1
+            candidates.append(
+                {**dict(src), "retrieved_from": "library", "library_score": score}
+            )
+    return candidates
+
+
 def _library_arm_for_existing_case(
     case: Mapping[str, Any],
-    *,
-    neg_lib: Mapping[str, Sequence[Mapping[str, Any]]],
-    embedder: Any,
-    is_stub: bool,
-    similarity_cutoff: float,
-    over_cutoff_counter: list[int],
+    ctx: _LibraryArmContext,
 ) -> list[ShownEntry]:
     query = str(case["query"])
     live_sources = list(case["sources"])
     slice_name = str(case["slice"])
-    lib_candidates: list[dict[str, Any]] = []
-
     if slice_name == "paraphrase":
-        texts = [query, *(source_text(src) for src in live_sources)]
-        vecs = embedder.embed(texts)
-        q_vec = vecs[0]
-        for src, p_vec in zip(live_sources, vecs[1:], strict=True):
-            score = _cosine_similarity(q_vec, p_vec)
-            if score >= similarity_cutoff:
-                lib_candidates.append(
-                    {
-                        **dict(src),
-                        "retrieved_from": "library",
-                        "library_score": score,
-                    }
-                )
+        lib_candidates = _paraphrase_library_candidates(query, live_sources, ctx)
     elif slice_name == "negative_control":
-        seeded = list(neg_lib.get(str(case["id"]), ()))
-        if seeded:
-            texts = [query, *(source_text(src) for src in seeded)]
-            vecs = embedder.embed(texts)
-            q_vec = vecs[0]
-            for src, p_vec in zip(seeded, vecs[1:], strict=True):
-                raw_score = _cosine_similarity(q_vec, p_vec)
-                role = str(src.get("role") or "")
-                # In offline stub mode, calibrate the two negative-control probes
-                # to sit just under cutoff (near_miss) and just over cutoff on an
-                # unrelated topic (over_cutoff_unrelated) so both the cutoff and
-                # the shared cap of 10 are exercised deterministically.
-                if is_stub and role == "near_miss":
-                    score = min(raw_score, LIBRARY_SIMILARITY_CUTOFF - 0.02)
-                elif is_stub and role == "over_cutoff_unrelated":
-                    score = LIBRARY_SIMILARITY_CUTOFF + 0.03
-                else:
-                    score = raw_score
-                if score >= similarity_cutoff:
-                    if role == "over_cutoff_unrelated":
-                        over_cutoff_counter[0] += 1
-                    lib_candidates.append(
-                        {
-                            **dict(src),
-                            "retrieved_from": "library",
-                            "library_score": score,
-                        }
-                    )
+        lib_candidates = _negative_control_library_candidates(
+            str(case["id"]), query, ctx
+        )
+    else:
+        lib_candidates = []
 
     combined = [*live_sources, *lib_candidates]
     result = select_bounded_sources(
@@ -1266,9 +1285,7 @@ def _library_arm_for_existing_case(
     shown: list[ShownEntry] = []
     for entry in result.prompt_entries:
         src = _prompt_entry_source(result.eligible_sources, entry)
-        origin: Origin = (
-            "library" if src.get("retrieved_from") == "library" else "live"
-        )
+        origin: Origin = "library" if src.get("retrieved_from") == "library" else "live"
         shown.append(
             ShownEntry(
                 key=str(src["key"]),
@@ -1373,9 +1390,7 @@ def _evaluate_upload_cases(
         q_vec = vecs[0]
         upload_records: list[dict[str, Any]] = []
         upload_texts: dict[str, str] = {}
-        for idx, (passage, p_vec) in enumerate(
-            zip(passages, vecs[1:], strict=True)
-        ):
+        for idx, (passage, p_vec) in enumerate(zip(passages, vecs[1:], strict=True)):
             score = _cosine_similarity(q_vec, p_vec)
             if score < similarity_cutoff:
                 continue
@@ -1424,15 +1439,16 @@ def evaluate_library_search_arms(
     neg_lib = resolved_fixture.get("negative_control_library") or {}
     over_cutoff_counter = [0]
 
+    arm_ctx = _LibraryArmContext(
+        neg_lib=neg_lib,
+        embedder=resolved_embedder,
+        is_stub=is_stub,
+        similarity_cutoff=similarity_cutoff,
+        over_cutoff_counter=over_cutoff_counter,
+    )
+
     def _lib_arm(case: Mapping[str, Any]) -> Sequence[ShownEntry]:
-        return _library_arm_for_existing_case(
-            case,
-            neg_lib=neg_lib,
-            embedder=resolved_embedder,
-            is_stub=is_stub,
-            similarity_cutoff=similarity_cutoff,
-            over_cutoff_counter=over_cutoff_counter,
-        )
+        return _library_arm_for_existing_case(case, arm_ctx)
 
     arm_summaries = evaluate_arms(
         cases,

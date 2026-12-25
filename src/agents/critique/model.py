@@ -74,15 +74,15 @@ def refuse_if_tracing() -> None:
     for var in (*_TRACING_VARS, "LANGFUSE_ENABLED"):
         if os.environ.get(var, "").strip().lower() in {"true", "1"}:
             raise TracingEnabledRefusal(var)
+    langfuse_enabled = False
     try:
         from src.core.config import settings
 
-        if bool(settings.LANGFUSE_ENABLED):
-            raise TracingEnabledRefusal("LANGFUSE_ENABLED")
-    except TracingEnabledRefusal:
-        raise
+        langfuse_enabled = bool(settings.LANGFUSE_ENABLED)
     except (ImportError, ValueError, AttributeError):
         pass
+    if langfuse_enabled:
+        raise TracingEnabledRefusal("LANGFUSE_ENABLED")
 
 
 class GeminiReviewModel:

@@ -20,7 +20,10 @@ from src.core.library.embedder import (
     default_embedder,
 )
 from src.models.db.session import tenant_session
-from src.repositories.library_passage_repository import LibraryPassageRepository
+from src.repositories.library_passage_repository import (
+    LibraryPassageRepository,
+    NearestSearchOptions,
+)
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 from src.repositories.tenant_scope import normalize_organization_id
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
@@ -139,11 +142,7 @@ class LibrarySearchBackend(Protocol):
         self,
         *,
         run_id: str,
-        query: str,
-        k: int = DEFAULT_LIBRARY_SEARCH_K,
-        year_start: int | None = None,
-        year_end: int | None = None,
-        include_uploads: bool = True,
+        request: LibrarySearchInput,
     ) -> Mapping[str, Any]: ...
 
 
@@ -188,16 +187,11 @@ class SessionLibrarySearchBackend:
         self,
         *,
         run_id: str,
-        query: str,
-        k: int = DEFAULT_LIBRARY_SEARCH_K,
-        year_start: int | None = None,
-        year_end: int | None = None,
-        include_uploads: bool = True,
+        request: LibrarySearchInput,
     ) -> dict[str, Any]:
-        del year_start, year_end  # Year filtering runs in select_bounded_sources.
         embedder = self._active_embedder()
         try:
-            vectors = await asyncio.to_thread(embedder.embed, [query])
+            vectors = await asyncio.to_thread(embedder.embed, [request.query])
         except EmbedderUnavailableError:
             return {"hits": [], "status": "embedder_unavailable"}
         if not vectors:
@@ -213,18 +207,23 @@ class SessionLibrarySearchBackend:
             if run is None:
                 return {"hits": [], "status": "ok"}
             requester_uuid = (
-                _parse_requester_uuid(run.requested_by) if include_uploads else None
+                _parse_requester_uuid(run.requested_by)
+                if request.include_uploads
+                else None
             )
             hits = await LibraryPassageRepository(session).search_nearest(
                 query_embedding=query_vector,
                 organization_id=self._organization_id,
                 embedding_space=embedder.embedding_space,
-                k=k,
-                similarity_cutoff=self._similarity_cutoff,
-                requester_user_id=requester_uuid,
-                include_uploads=include_uploads and requester_uuid is not None,
-                max_upload_per_document=MAX_UPLOAD_PASSAGES_PER_DOCUMENT,
-                now=self._clock(),
+                options=NearestSearchOptions(
+                    k=request.k,
+                    similarity_cutoff=self._similarity_cutoff,
+                    requester_user_id=requester_uuid,
+                    include_uploads=request.include_uploads
+                    and requester_uuid is not None,
+                    max_upload_per_document=MAX_UPLOAD_PASSAGES_PER_DOCUMENT,
+                    now=self._clock(),
+                ),
             )
 
         return {

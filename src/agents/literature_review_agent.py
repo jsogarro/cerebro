@@ -77,6 +77,7 @@ from src.core.contracts.trust import TrustClassification
 from src.core.library.search import (
     DEFAULT_LIBRARY_SEARCH_K,
     LIBRARY_MIN_SPARE_INVOCATIONS,
+    LibrarySearchInput,
 )
 from src.core.library.withhold import (
     scrub_structure_verbatim,
@@ -373,9 +374,7 @@ def _apply_verbatim_withholding_to_analysis(
 
     new_findings: list[str] = []
     new_finding_sources: list[dict[str, Any]] = []
-    for text, fs in zip(
-        validated.key_findings, validated.finding_sources, strict=True
-    ):
+    for text, fs in zip(validated.key_findings, validated.finding_sources, strict=True):
         cleaned = _scan_one(text)
         new_findings.append(cleaned)
         new_finding_sources.append({**fs, "finding": cleaned})
@@ -616,9 +615,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 )
                 upload_texts = dict(library_turn.upload_texts)
                 upload_bearing_turn = bool(upload_texts)
-                merged_sources = _merge_live_and_library(
-                    academic_sources, library_turn
-                )
+                merged_sources = _merge_live_and_library(academic_sources, library_turn)
                 # Only sources the tool boundary retrieved count, and when
                 # evidence is recorded only those that became evidence. Anything
                 # less is a failed run, never model-named or canned findings.
@@ -1359,12 +1356,9 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             ledger = getattr(mcp, "budget", None)
         if ledger is not None:
             remaining_tools = getattr(ledger, "remaining_tool_invocations", None)
-            if (
-                getattr(ledger, "exceeded", None) is not None
-                or (
-                    isinstance(remaining_tools, int)
-                    and (remaining_tools - 1) < LIBRARY_MIN_SPARE_INVOCATIONS
-                )
+            if getattr(ledger, "exceeded", None) is not None or (
+                isinstance(remaining_tools, int)
+                and (remaining_tools - 1) < LIBRARY_MIN_SPARE_INVOCATIONS
             ):
                 return _empty_library_turn(skipped_reason="budget")
 
@@ -1380,11 +1374,13 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 uploads_skipped_reason = "no_cipher"
 
         raw = await mcp.search_library(
-            query=str(input_data.get("query") or ""),
-            k=DEFAULT_LIBRARY_SEARCH_K,
-            year_start=input_data.get("year_start"),
-            year_end=input_data.get("year_end"),
-            include_uploads=include_uploads,
+            LibrarySearchInput(
+                query=str(input_data.get("query") or ""),
+                k=DEFAULT_LIBRARY_SEARCH_K,
+                year_start=input_data.get("year_start"),
+                year_end=input_data.get("year_end"),
+                include_uploads=include_uploads,
+            ),
             identity=call_identity,
         )
         return _LibrarySearchTurn(
@@ -1400,6 +1396,23 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             tool_invocation_id=raw.get("tool_invocation_id"),
         )
 
+    @staticmethod
+    def _filter_live_upload_entries(
+        entries: Sequence[PromptSourceEntry],
+        live_ids: set[str],
+        upload_texts: dict[str, str],
+    ) -> tuple[list[PromptSourceEntry], set[str]]:
+        kept_entries: list[PromptSourceEntry] = []
+        dropped_refs: set[str] = set()
+        for entry in entries:
+            if entry.is_upload and entry.document_id not in live_ids:
+                dropped_refs.add(entry.ref)
+                if entry.evidence_id:
+                    upload_texts.pop(entry.evidence_id, None)
+                continue
+            kept_entries.append(replace(entry, index=len(kept_entries) + 1))
+        return kept_entries, dropped_refs
+
     async def _recheck_live_uploads(
         self,
         selection: BoundedSelectionResult,
@@ -1411,35 +1424,26 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         shown_doc_ids: list[uuid.UUID] = []
         for entry in selection.prompt_entries:
             if entry.is_upload and entry.document_id:
-                try:
+                with suppress(ValueError):
                     shown_doc_ids.append(uuid.UUID(entry.document_id))
-                except ValueError:
-                    pass
-        if not shown_doc_ids:
+        checker = getattr(self.mcp_integration, "live_document_ids", None)
+        if not shown_doc_ids or not callable(checker):
             return selection
 
-        checker = getattr(self.mcp_integration, "live_document_ids", None)
-        if not callable(checker):
-            return selection
         live_ids = {
             str(doc_id)
             for doc_id in await checker(shown_doc_ids, identity=call_identity)
         }
-        kept_entries: list[PromptSourceEntry] = []
-        dropped_refs: set[str] = set()
-        for entry in selection.prompt_entries:
-            if entry.is_upload and entry.document_id not in live_ids:
-                dropped_refs.add(entry.ref)
-                if entry.evidence_id:
-                    upload_texts.pop(entry.evidence_id, None)
-                continue
-            kept_entries.append(replace(entry, index=len(kept_entries) + 1))
-
+        kept_entries, dropped_refs = self._filter_live_upload_entries(
+            selection.prompt_entries, live_ids, upload_texts
+        )
         if not dropped_refs:
             return selection
 
         kept_eligible = [
-            src for src in selection.eligible_sources if src.get("ref") not in dropped_refs
+            src
+            for src in selection.eligible_sources
+            if src.get("ref") not in dropped_refs
         ]
         has_upload = any(entry.is_upload for entry in kept_entries)
         if not kept_entries:
@@ -1488,9 +1492,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         del is_upload_bearing
         if not shown_upload_passages:
             return result
-        scrubbed_output = scrub_structure_verbatim(
-            result.output, shown_upload_passages
-        )
+        scrubbed_output = scrub_structure_verbatim(result.output, shown_upload_passages)
         return AgentResult(
             task_id=result.task_id,
             status=result.status,
@@ -1722,7 +1724,9 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         """A failed result that carries what was retrieved and why it stopped."""
         if is_upload_bearing:
             self.log_warning(
-                "literature_review_failed", error_code=error_code, error_type="AgentFailure"
+                "literature_review_failed",
+                error_code=error_code,
+                error_type="AgentFailure",
             )
         else:
             self.log_warning(
