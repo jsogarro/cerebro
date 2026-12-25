@@ -50,6 +50,7 @@ from src.api.routes import (
     documents,
     grammar,
     health,
+    library,
     masr_api,
     memory,
     query_api,
@@ -865,6 +866,7 @@ app.include_router(run_evidence.router, prefix="/api/v1", tags=["run-evidence"])
 app.include_router(run_stream.router, prefix="/api/v1", tags=["run-stream"])
 app.include_router(runs.router, prefix="/api/v1", tags=["runs"])
 app.include_router(costs.router, prefix="/api/v1", tags=["costs"])
+app.include_router(library.router, prefix="/api/v1", tags=["library"])
 
 
 async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
