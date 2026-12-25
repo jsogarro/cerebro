@@ -3352,3 +3352,124 @@ class TestPromptHasUploadPassagesIsolation:
         )
 
 
+class TestUploadInstructionTokenBudget:
+    """Selection counts the no-quote instruction line whenever an upload candidate exists."""
+
+    def test_upload_candidate_counts_no_quote_instruction_in_selection_budget(
+        self,
+    ) -> None:
+        import hashlib
+
+        from src.agents.literature_review_agent import LiteratureReviewAgent
+        from src.core.acquisition.search_result import (
+            SelectionReason,
+            render_selection_sources,
+            select_bounded_sources,
+        )
+        from src.core.budget import estimate_prompt_tokens
+        from src.services.prompts.agent_prompts import render_agent_prompt
+
+        input_data: dict[str, Any] = {"query": "cryogenic catalyst", "domains": ["ai"]}
+        passage_text = (
+            "Cryogenic catalyst performance improves substantially across repeated "
+            "thermal cycles in controlled bench evaluations."
+        )
+        upload_src = {
+            "title": "Uploaded document",
+            "retrieved_from": "library_upload",
+            "evidence_id": "ev-up-instr-1",
+            "document_id": str(uuid.uuid4()),
+            "locator": "char:0-120",
+            "passage_sha256": hashlib.sha256(passage_text.encode("utf-8")).hexdigest(),
+            "library_score": 0.9,
+        }
+        upload_texts = {"ev-up-instr-1": passage_text}
+        academic_sources = {
+            "sources": [upload_src],
+            "source_evidence": {
+                "recorded": ["ev-up-instr-1"],
+                "already_recorded": 0,
+                "skipped": 0,
+                "failed": [],
+                "sources": [
+                    {
+                        "index": 0,
+                        "status": "recorded",
+                        "evidence_id": "ev-up-instr-1",
+                    }
+                ],
+            },
+        }
+
+        base_instruction = estimate_prompt_tokens(
+            render_agent_prompt(
+                "literature_review",
+                {**input_data, "found_sources": " ", "has_upload_passages": False},
+            )
+        )
+        upload_instruction = estimate_prompt_tokens(
+            render_agent_prompt(
+                "literature_review",
+                {**input_data, "found_sources": " ", "has_upload_passages": True},
+            )
+        )
+        assert upload_instruction > base_instruction
+
+        unbounded = select_bounded_sources(
+            [upload_src],
+            query=input_data["query"],
+            evidence_budget_tokens=10_000,
+            source_evidence=academic_sources["source_evidence"],
+            upload_texts=upload_texts,
+        )
+        assert len(unbounded.prompt_entries) == 1
+        upload_block_tokens = unbounded.prompt_entries[0].tokens_used
+
+        output_reserve = 200
+        # Tight window: fits without the no-quote line, overflows with it.
+        tight_window = output_reserve + base_instruction + upload_block_tokens
+        tight_agent = LiteratureReviewAgent(
+            config={
+                "context_window": tight_window,
+                "output_token_reserve": output_reserve,
+            }
+        )
+        tight_sel = tight_agent._select_bounded_sources(
+            input_data, academic_sources, None, upload_texts=upload_texts
+        )
+        assert tight_sel.diagnostics.instruction_tokens == upload_instruction
+        assert tight_sel.prompt_entries == []
+        assert (
+            tight_sel.diagnostics.reason_counts.get(
+                SelectionReason.OMITTED_BUDGET.value, 0
+            )
+            == 1
+        )
+
+        # Exact window with the no-quote line counted: admits the upload and final prompt fits.
+        fit_window = output_reserve + upload_instruction + upload_block_tokens
+        fit_agent = LiteratureReviewAgent(
+            config={
+                "context_window": fit_window,
+                "output_token_reserve": output_reserve,
+            }
+        )
+        fit_sel = fit_agent._select_bounded_sources(
+            input_data, academic_sources, None, upload_texts=upload_texts
+        )
+        assert fit_sel.diagnostics.instruction_tokens == upload_instruction
+        assert len(fit_sel.prompt_entries) == 1
+        final_prompt = render_agent_prompt(
+            "literature_review",
+            {
+                **input_data,
+                "found_sources": render_selection_sources(
+                    fit_sel, upload_texts=upload_texts
+                ),
+                "has_upload_passages": True,
+            },
+        )
+        assert estimate_prompt_tokens(final_prompt) <= fit_window - output_reserve
+
+
+

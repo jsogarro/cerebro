@@ -1560,7 +1560,11 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         return DEFAULT_OUTPUT_TOKEN_RESERVE
 
     def _resolve_evidence_budget(
-        self, input_data: dict[str, Any], task: AgentTask | None
+        self,
+        input_data: dict[str, Any],
+        task: AgentTask | None,
+        *,
+        has_upload_candidates: bool = False,
     ) -> tuple[int, int, int, int, int | None]:
         """Compute ``(context_window, output_reserve, instruction_tokens, evidence_budget, budget_cap)``."""
         context_window = self._resolve_context_window(task)
@@ -1569,7 +1573,11 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         wrapper_prompt = self._with_brief(
             render_agent_prompt(
                 self.get_agent_type(),
-                {**input_data, "found_sources": " ", "has_upload_passages": False},
+                {
+                    **input_data,
+                    "found_sources": " ",
+                    "has_upload_passages": has_upload_candidates,
+                },
             ),
             task,
         )
@@ -1613,18 +1621,26 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         *,
         upload_texts: Mapping[str, str] | None = None,
     ) -> BoundedSelectionResult:
+        sources = academic_sources.get("sources") or []
+        has_upload_candidates = any(
+            isinstance(src, Mapping)
+            and src.get("retrieved_from") == "library_upload"
+            for src in sources
+        )
         (
             context_window,
             output_reserve,
             instruction_tokens,
             evidence_budget,
             budget_cap,
-        ) = self._resolve_evidence_budget(input_data, task)
+        ) = self._resolve_evidence_budget(
+            input_data, task, has_upload_candidates=has_upload_candidates
+        )
         max_prompt_sources = int(
             self.config.get("max_prompt_sources", DEFAULT_MAX_PROMPT_SOURCES)
         )
         result = select_bounded_sources(
-            academic_sources.get("sources") or [],
+            sources,
             query=str(input_data.get("query") or ""),
             evidence_budget_tokens=evidence_budget,
             source_evidence=academic_sources.get("source_evidence"),
