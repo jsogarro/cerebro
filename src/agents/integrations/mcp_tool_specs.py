@@ -68,6 +68,7 @@ from src.core.acquisition.doi import (
     ascii_lower_doi,
     is_valid_doi,
     normalize_doi,
+    titles_match,
 )
 from src.core.acquisition.fetch_tool import (
     SOURCE_FETCH_TOOL,
@@ -466,6 +467,41 @@ def title_fingerprints_match(
         if len(source_fps & target) / len(source_fps | target) >= TITLE_MATCH_THRESHOLD:
             return True
     return False
+
+
+def crossref_record_matches_doi(
+    record: Mapping[str, Any], expected_canon_doi: str
+) -> tuple[bool, bytes | None]:
+    """Confirm ``record``'s own Crossref DOI equals ``expected_canon_doi``."""
+    if "crossref_doi_digest" in record:
+        matched_key = match_doi_verification_digest(
+            record.get("crossref_doi_digest"), expected_canon_doi
+        )
+        if matched_key is None or record.get("doi_matched") is False:
+            return False, None
+        return True, matched_key
+    crossref_canon = doi_lookup_key(record.get("crossref_doi"))
+    return (
+        crossref_canon is not None and crossref_canon == expected_canon_doi
+    ), None
+
+
+def crossref_record_matches_title(
+    record: Mapping[str, Any],
+    source_title: str | None,
+    *,
+    matched_key: bytes | None = None,
+) -> bool:
+    """Confirm ``record``'s title matches ``source_title`` under N13's rule."""
+    title_str = source_title if isinstance(source_title, str) else ""
+    if "title_fingerprints" in record:
+        return title_fingerprints_match(
+            title_str,
+            record.get("title_fingerprints"),
+            hmac_key=matched_key,
+        )
+    crossref_title = record.get("title") if isinstance(record.get("title"), str) else ""
+    return titles_match(title_str, crossref_title)
 
 
 def sanitize(sanitizer: ContentSanitizer, value: Any) -> Any:

@@ -1167,7 +1167,10 @@ async def test_succeeded_run_event_carries_budget_usage(
     assert event.event_type == "run.succeeded"
     assert event.payload["workers_used"] == 1
     assert set(event.payload["usage"]) == _USAGE_KEYS
-    assert event.payload["usage"]["tool_classes"] == {"source_fetch": 0}
+    assert event.payload["usage"]["tool_classes"] == {
+        "source_fetch": 0,
+        "doi_lookup": 0,
+    }
     assert event.payload["usage"]["unknown_usage_calls"] == 1
     await service.close()
 
@@ -1211,7 +1214,10 @@ async def test_failed_run_event_carries_usage_when_a_ledger_exists(
     assert event.event_type == "run.failed"
     assert "supervisor exploded" in event.payload["error"]
     assert set(event.payload["usage"]) == _USAGE_KEYS
-    assert event.payload["usage"]["tool_classes"] == {"source_fetch": 0}
+    assert event.payload["usage"]["tool_classes"] == {
+        "source_fetch": 0,
+        "doi_lookup": 0,
+    }
     assert event.payload["usage"]["unknown_usage_calls"] == 1
     await service.close()
 
