@@ -948,3 +948,107 @@ class TestArtifactLookupAndBudgetAccessors:
         assert ledger.remaining_tool_invocations == 5
         ledger.charge_tool_invocation()
         assert ledger.remaining_tool_invocations == 4
+
+    @pytest.mark.asyncio
+    async def test_direct_search_library_skips_with_budget_instead_of_breaching(
+        self,
+    ) -> None:
+        """Calling MCPIntegration.search_library directly respects spare invocations."""
+        from unittest.mock import AsyncMock
+
+        backend = AsyncMock()
+        backend.search = AsyncMock(return_value={"hits": [], "status": "ok"})
+        recorder = AsyncMock(
+            return_value={
+                "sources": [],
+                "source_evidence": {
+                    "recorded": [],
+                    "already_recorded": 0,
+                    "skipped": 0,
+                    "failed": [],
+                    "sources": [],
+                },
+                "upload_texts": {},
+                "dropped_unverifiable": 0,
+            }
+        )
+
+        # Case 1: ledger exactly at its tool limit (0 remaining)
+        at_limit_ledger = BudgetLedger(
+            ExecutionBudget(
+                max_cost_usd=Decimal("1.00"),
+                max_total_tokens=10_000,
+                max_tool_invocations=2,
+                max_parallel_tasks=1,
+                max_attempts_per_task=1,
+                task_timeout_seconds=60,
+            )
+        )
+        at_limit_ledger.charge_tool_invocation()
+        at_limit_ledger.charge_tool_invocation()
+        assert at_limit_ledger.remaining_tool_invocations == 0
+
+        integ_at_limit = MCPIntegration(
+            enable_fallback=False,
+            library_backend=backend,
+            library_recorder=recorder,
+            budget=at_limit_ledger,
+            identity=ToolCallIdentity.unbound(label="direct-budget-limit"),
+        )
+        res_limit = await integ_at_limit.search_library("query at limit")
+        assert res_limit["success"] is False
+        assert res_limit["skipped_reason"] == "budget"
+        assert res_limit["tool_invocation_id"] is None
+        assert at_limit_ledger.exceeded is None
+        assert at_limit_ledger.tool_invocations == 2
+        backend.search.assert_not_awaited()
+
+        # Case 2: 2 remaining (leaving 1 < LIBRARY_MIN_SPARE_INVOCATIONS = 2) -> skip
+        low_spare_ledger = BudgetLedger(
+            ExecutionBudget(
+                max_cost_usd=Decimal("1.00"),
+                max_total_tokens=10_000,
+                max_tool_invocations=2,
+                max_parallel_tasks=1,
+                max_attempts_per_task=1,
+                task_timeout_seconds=60,
+            )
+        )
+        integ_low = MCPIntegration(
+            enable_fallback=False,
+            library_backend=backend,
+            library_recorder=recorder,
+            budget=low_spare_ledger,
+            identity=ToolCallIdentity.unbound(label="direct-budget-low"),
+        )
+        res_low = await integ_low.search_library("query low spare")
+        assert res_low["success"] is False
+        assert res_low["skipped_reason"] == "budget"
+        assert low_spare_ledger.exceeded is None
+        assert low_spare_ledger.tool_invocations == 0
+        backend.search.assert_not_awaited()
+
+        # Case 3: 3 remaining (leaving 2 == LIBRARY_MIN_SPARE_INVOCATIONS) -> runs and charges 1
+        ok_ledger = BudgetLedger(
+            ExecutionBudget(
+                max_cost_usd=Decimal("1.00"),
+                max_total_tokens=10_000,
+                max_tool_invocations=3,
+                max_parallel_tasks=1,
+                max_attempts_per_task=1,
+                task_timeout_seconds=60,
+            )
+        )
+        integ_ok = MCPIntegration(
+            enable_fallback=False,
+            library_backend=backend,
+            library_recorder=recorder,
+            budget=ok_ledger,
+            identity=ToolCallIdentity.unbound(label="direct-budget-ok"),
+        )
+        res_ok = await integ_ok.search_library("query with room")
+        assert res_ok["success"] is True
+        assert res_ok["skipped_reason"] is None
+        assert ok_ledger.exceeded is None
+        assert ok_ledger.tool_invocations == 1
+        backend.search.assert_awaited_once()

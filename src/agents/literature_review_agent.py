@@ -77,7 +77,6 @@ from src.core.contracts.pinning import PinnedComponentKind, PinnedVersions
 from src.core.contracts.trust import TrustClassification
 from src.core.library.search import (
     DEFAULT_LIBRARY_SEARCH_K,
-    LIBRARY_MIN_SPARE_INVOCATIONS,
     LibrarySearchInput,
 )
 from src.core.library.withhold import (
@@ -1356,24 +1355,6 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             TOOL_LIBRARY_SEARCH, identity=call_identity
         ):
             return _empty_library_turn(skipped_reason="no_grant")
-
-        ledger = None
-        if task is not None:
-            ctx = self._invocation_context(task)
-            ledger = (
-                ctx.ledger
-                if ctx is not None
-                else task.context.get(BUDGET_LEDGER_CONTEXT_KEY)
-            )
-        if ledger is None:
-            ledger = getattr(mcp, "budget", None)
-        if ledger is not None:
-            remaining_tools = getattr(ledger, "remaining_tool_invocations", None)
-            if getattr(ledger, "exceeded", None) is not None or (
-                isinstance(remaining_tools, int)
-                and (remaining_tools - 1) < LIBRARY_MIN_SPARE_INVOCATIONS
-            ):
-                return _empty_library_turn(skipped_reason="budget")
 
         include_uploads = True
         uploads_skipped_reason: str | None = None

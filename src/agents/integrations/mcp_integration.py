@@ -85,6 +85,7 @@ from src.core.contracts.provenance import ToolInvocation
 from src.core.contracts.trust import TrustClassification
 from src.core.library.search import (
     DEFAULT_LIBRARY_SEARCH_K,
+    LIBRARY_MIN_SPARE_INVOCATIONS,
     LibrarySearchBackend,
     LibrarySearchInput,
 )
@@ -449,6 +450,24 @@ class MCPIntegration:
                 "uploads_skipped_reason": None,
                 "tool_invocation_id": None,
             }
+
+        if self._budget is not None:
+            remaining_tools = getattr(self._budget, "remaining_tool_invocations", None)
+            if getattr(self._budget, "exceeded", None) is not None or (
+                isinstance(remaining_tools, int)
+                and (remaining_tools - 1) < LIBRARY_MIN_SPARE_INVOCATIONS
+            ):
+                return {
+                    "success": False,
+                    "sources": [],
+                    "source_evidence": empty_summary,
+                    "upload_texts": {},
+                    "library_candidates": 0,
+                    "dropped_unverifiable": 0,
+                    "skipped_reason": "budget",
+                    "uploads_skipped_reason": None,
+                    "tool_invocation_id": None,
+                }
 
         payload = (
             query.model_dump()
