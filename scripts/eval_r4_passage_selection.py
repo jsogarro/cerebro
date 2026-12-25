@@ -586,26 +586,39 @@ def _evaluate_gate(
     *,
     live: bool,
 ) -> tuple[bool, dict[str, Any]]:
-    before_returned = sum(r.before.findings_returned for r in results)
-    before_grounded = sum(r.before.findings_grounded for r in results)
-    after_returned = sum(r.after.findings_returned for r in results)
-    after_grounded = sum(r.after.findings_grounded for r in results)
+    no_sources_pairs = sum(
+        1
+        for r in results
+        if r.before.reason == "no_sources_retrieved"
+        or r.after.reason == "no_sources_retrieved"
+    )
+    evaluated = [
+        r
+        for r in results
+        if r.before.reason != "no_sources_retrieved"
+        and r.after.reason != "no_sources_retrieved"
+    ]
+    before_returned = sum(r.before.findings_returned for r in evaluated)
+    before_grounded = sum(r.before.findings_grounded for r in evaluated)
+    after_returned = sum(r.after.findings_returned for r in evaluated)
+    after_grounded = sum(r.after.findings_grounded for r in evaluated)
 
     pooled_before = before_grounded / before_returned if before_returned else 0.0
     pooled_after = after_grounded / after_returned if after_returned else 0.0
 
-    n = len(results) or 1
-    mean_tokens_before = sum(r.before.input_tokens for r in results) / n
-    mean_tokens_after = sum(r.after.input_tokens for r in results) / n
-    total_ft_acquired = sum(r.fulltext_acquired for r in results)
-    total_ft_shown = sum(r.after.fulltext_sources for r in results)
-    total_passages_shown = sum(r.after.passages_shown for r in results)
+    n = len(evaluated) or 1
+    mean_tokens_before = sum(r.before.input_tokens for r in evaluated) / n
+    mean_tokens_after = sum(r.after.input_tokens for r in evaluated) / n
+    total_ft_acquired = sum(r.fulltext_acquired for r in evaluated)
+    total_ft_shown = sum(r.after.fulltext_sources for r in evaluated)
+    total_passages_shown = sum(r.after.passages_shown for r in evaluated)
+    fulltext_pairs_shown = sum(1 for r in evaluated if r.after.fulltext_sources > 0)
 
-    enough_queries = (len(results) >= MIN_LIVE_QUERIES) if live else True
-    has_fulltext = total_ft_shown > 0
+    enough_fulltext_pairs = (
+        fulltext_pairs_shown >= MIN_LIVE_QUERIES if live else fulltext_pairs_shown > 0
+    )
     passed = (
-        enough_queries
-        and has_fulltext
+        enough_fulltext_pairs
         and after_returned > 0
         and pooled_after >= pooled_before - MAX_GROUNDED_RATE_DROP
         and mean_tokens_after <= mean_tokens_before
@@ -613,6 +626,9 @@ def _evaluate_gate(
     summary = {
         "mode": "live" if live else "offline_dry_run",
         "queries": len(results),
+        "evaluated_pairs": len(evaluated),
+        "no_sources_pairs": no_sources_pairs,
+        "fulltext_pairs_shown": fulltext_pairs_shown,
         "fulltext_acquired": total_ft_acquired,
         "fulltext_sources_shown": total_ft_shown,
         "passages_shown": total_passages_shown,
@@ -661,6 +677,7 @@ def _format_table(
             f"| {res.before.input_tokens} / {res.after.input_tokens} "
             f"| {status_cell} |"
         )
+    min_pairs_label = f">= {MIN_LIVE_QUERIES}" if summary["mode"] == "live" else "> 0"
     lines.extend(
         [
             f"| **Pooled** | **{summary['queries']} queries** "
@@ -671,8 +688,10 @@ def _format_table(
             "",
             (
                 f"Gate verdict: **{'PASS' if summary['gate_passed'] else 'FAIL'}** "
-                f"(thresholds: grounded_rate_after >= grounded_rate_before - {MAX_GROUNDED_RATE_DROP:.2f}, "
-                "mean_input_tokens_after <= mean_input_tokens_before, fulltext_sources_shown > 0"
+                f"(fulltext_pairs_shown={summary['fulltext_pairs_shown']} ({min_pairs_label}), "
+                f"no_sources_pairs={summary['no_sources_pairs']}, "
+                f"grounded_rate_after >= grounded_rate_before - {MAX_GROUNDED_RATE_DROP:.2f}, "
+                "mean_input_tokens_after <= mean_input_tokens_before"
                 + (f", spent=${cost_usd:.4f}" if cost_usd is not None else "")
                 + ")"
             ),
