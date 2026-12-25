@@ -55,10 +55,34 @@ class ReviewModel(Protocol):
     async def complete(self, prompt: str) -> ModelReply: ...
 
 
+def content_tracing_enabled() -> bool:
+    """Return True when LangChain/LangSmith or Langfuse tracing is enabled."""
+    for var in (*_TRACING_VARS, "LANGFUSE_ENABLED"):
+        if os.environ.get(var, "").strip().lower() in {"true", "1"}:
+            return True
+    try:
+        from src.core.config import settings
+
+        if bool(settings.LANGFUSE_ENABLED):
+            return True
+    except (ImportError, ValueError, AttributeError):
+        pass
+    return False
+
+
 def refuse_if_tracing() -> None:
-    for var in _TRACING_VARS:
+    for var in (*_TRACING_VARS, "LANGFUSE_ENABLED"):
         if os.environ.get(var, "").strip().lower() in {"true", "1"}:
             raise TracingEnabledRefusal(var)
+    try:
+        from src.core.config import settings
+
+        if bool(settings.LANGFUSE_ENABLED):
+            raise TracingEnabledRefusal("LANGFUSE_ENABLED")
+    except TracingEnabledRefusal:
+        raise
+    except (ImportError, ValueError, AttributeError):
+        pass
 
 
 class GeminiReviewModel:

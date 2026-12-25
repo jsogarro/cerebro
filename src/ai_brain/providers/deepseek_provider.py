@@ -23,7 +23,9 @@ from .base_provider import (
     ModelRequest,
     ModelResponse,
     ProviderHealthStatus,
+    ProviderHttpError,
     ResponseFormat,
+    sanitize_provider_error,
 )
 
 logger = get_logger(__name__)
@@ -189,8 +191,11 @@ class DeepSeekProvider(BaseProvider):
             IndexError,
             TypeError,
         ) as e:
-            logger.error("DeepSeek generation failed", error=str(e), exc_info=True)
-            return self._create_error_response(request, e, "generation_error")
+            safe_error = sanitize_provider_error("DeepSeek", e)
+            logger.error("DeepSeek generation failed", error=safe_error)
+            return self._create_error_response(
+                request, ProviderHttpError(safe_error), "generation_error"
+            )
 
     async def stream(
         self, request: ModelRequest, model_name: str | None = None
@@ -216,9 +221,8 @@ class DeepSeekProvider(BaseProvider):
             json=payload,
         ) as response:
             if response.status_code != 200:
-                error_bytes = await response.aread()
-                error_text = error_bytes.decode("utf-8")
-                raise Exception(f"API error: {response.status_code} - {error_text}")
+                await response.aread()
+                raise ProviderHttpError.from_response("DeepSeek", response)
 
             async for line in response.aiter_lines():
                 if line.startswith("data: "):
@@ -298,11 +302,8 @@ class DeepSeekProvider(BaseProvider):
         )
 
         if response.status_code != 200:
-            error_bytes = await response.aread()
-            error_detail = error_bytes.decode("utf-8")
-            raise RuntimeError(
-                f"DeepSeek API error: {response.status_code} - {error_detail}"
-            )
+            await response.aread()
+            raise ProviderHttpError.from_response("DeepSeek", response)
 
         return response
 

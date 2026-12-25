@@ -3842,11 +3842,29 @@ class DirectExecutionService:
             await self._record_requested_cancellation(execution_status)
             raise
         except Exception as e:
+            from src.ai_brain.providers.base_provider import (
+                ProviderHttpError,
+                sanitize_provider_error,
+            )
+            from src.services.model_invocation import UnbilledTransportError
+
+            error_text = (
+                sanitize_provider_error("provider", e)
+                if isinstance(
+                    e,
+                    (
+                        ProviderHttpError,
+                        PlanProviderUnavailableError,
+                        UnbilledTransportError,
+                    ),
+                )
+                else str(e)
+            )
             logger.error(
-                f"Direct execution {execution_status.execution_id} failed with exception: {e}"
+                f"Direct execution {execution_status.execution_id} failed with exception: {error_text}"
             )
 
-            execution_status.errors.append(str(e))
+            execution_status.errors.append(error_text)
             execution_status.retry_count += 1
 
             self.execution_stats["failed_executions"] += 1
@@ -3865,11 +3883,11 @@ class DirectExecutionService:
                 # "completed" against a durable record that says "failed".
                 # The attempt failure is recorded as an event; the run stays
                 # RUNNING, which is what it is.
-                await self._record_attempt_failure(execution_status, error=str(e))
+                await self._record_attempt_failure(execution_status, error=error_text)
                 raise
 
             event_type = "run.failed"
-            payload = self._terminal_payload(execution_status, error=str(e))
+            payload = self._terminal_payload(execution_status, error=error_text)
             if budget_error:
                 # A budget error can only come from a run that has a ledger.
                 assert execution_status._budget_ledger is not None
@@ -3888,7 +3906,7 @@ class DirectExecutionService:
                 attempt_target=AttemptStatus.FAILED,
                 event_type=event_type,
                 payload=payload,
-                reason=(str(e).strip() or "execution failed")[:500],
+                reason=(error_text.strip() or "execution failed")[:500],
             )
             self._settle_terminal_state(
                 execution_status,

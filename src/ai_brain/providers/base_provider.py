@@ -10,6 +10,8 @@ hard-coded specifications.
 """
 
 import asyncio
+import json
+import re
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
@@ -18,6 +20,7 @@ from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Optional
 
+import httpx
 import yaml  # type: ignore[import-untyped]
 from structlog import get_logger
 
@@ -28,6 +31,93 @@ if TYPE_CHECKING:
     from ..config.model_schemas import ModelSpecification, ProviderConfiguration
 
 logger = get_logger(__name__)
+
+_SAFE_ERROR_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def _safe_error_token(value: object) -> str | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped and _SAFE_ERROR_TOKEN_RE.match(stripped):
+            return stripped
+    return None
+
+
+class ProviderHttpError(RuntimeError):
+    """Content-free provider error carrying only HTTP status and safe error type/code tokens."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        provider_error_type: str | None = None,
+        provider_error_code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.provider_error_type = provider_error_type
+        self.provider_error_code = provider_error_code
+
+    @classmethod
+    def from_response(
+        cls, provider: str, response: httpx.Response
+    ) -> "ProviderHttpError":
+        status = int(response.status_code)
+        err_type: str | None = None
+        err_code: str | None = None
+        try:
+            payload = json.loads(response.content.decode("utf-8", errors="replace"))
+        except (ValueError, TypeError):
+            payload = None
+        if isinstance(payload, dict):
+            err_obj = payload.get("error")
+            if isinstance(err_obj, dict):
+                err_type = _safe_error_token(
+                    err_obj.get("type") or err_obj.get("status")
+                )
+                err_code = _safe_error_token(err_obj.get("code"))
+            else:
+                err_type = _safe_error_token(payload.get("type"))
+                err_code = _safe_error_token(payload.get("code"))
+        parts = [f"{provider} API error: status={status}"]
+        if err_type is not None:
+            parts.append(f"type={err_type}")
+        if err_code is not None:
+            parts.append(f"code={err_code}")
+        return cls(
+            " ".join(parts),
+            status_code=status,
+            provider_error_type=err_type,
+            provider_error_code=err_code,
+        )
+
+
+def sanitize_provider_error(provider: str, error: BaseException) -> str:
+    """Return a content-free error description with only status, type, and code tokens."""
+    if isinstance(error, ProviderHttpError):
+        return str(error)
+    if isinstance(error, httpx.HTTPStatusError) and error.response is not None:
+        return str(ProviderHttpError.from_response(provider, error.response))
+    status_val = getattr(error, "status_code", None)
+    if not isinstance(status_val, int):
+        code_attr = getattr(error, "code", None)
+        if isinstance(code_attr, int) and not isinstance(code_attr, bool):
+            status_val = code_attr
+    err_type = _safe_error_token(
+        getattr(error, "provider_error_type", None) or getattr(error, "status", None)
+    )
+    err_code = _safe_error_token(getattr(error, "provider_error_code", None))
+    parts = [f"{provider} error: {type(error).__name__}"]
+    if isinstance(status_val, int) and not isinstance(status_val, bool):
+        parts.append(f"status={status_val}")
+    if err_type is not None:
+        parts.append(f"type={err_type}")
+    if err_code is not None:
+        parts.append(f"code={err_code}")
+    return " ".join(parts)
 
 
 class ModelCapability(Enum):

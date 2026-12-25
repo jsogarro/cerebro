@@ -43,6 +43,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol
+from uuid import UUID
 
 from pydantic import JsonValue
 from sqlalchemy.exc import SQLAlchemyError
@@ -82,7 +83,10 @@ from src.core.contracts.capabilities import CapabilityGrant
 from src.core.contracts.pinning import PinnedVersions
 from src.core.contracts.provenance import ToolInvocation
 from src.core.contracts.trust import TrustClassification
-from src.core.library.search import LibrarySearchBackend
+from src.core.library.search import (
+    DEFAULT_LIBRARY_SEARCH_K,
+    LibrarySearchBackend,
+)
 from src.core.tools import (
     RenderedPrompt,
     ToolAuditStore,
@@ -181,6 +185,7 @@ class MCPIntegration:
         snapshot_store: SnapshotStore | None = None,
         source_fetcher: SourceFetcher | None = None,
         library_backend: LibrarySearchBackend | None = None,
+        library_recorder: Any | None = None,
         pinned_versions: PinnedVersions | None = None,
     ):
         """Initialize MCP integration.
@@ -209,6 +214,7 @@ class MCPIntegration:
         self._evidence_recorder = evidence_recorder
         self._source_recorder = source_recorder
         self._library_backend = library_backend
+        self._library_recorder = library_recorder
         self.config = config or {}
         self.enable_fallback = enable_fallback
         self._client = mcp_client
@@ -255,6 +261,57 @@ class MCPIntegration:
         """Admitted component pins configured on this integration, if any."""
 
         return self._pinned_versions
+
+    @property
+    def budget(self) -> BudgetLedger | None:
+        """Budget ledger bound to this integration, if any."""
+
+        return self._budget
+
+    @property
+    def has_library_support(self) -> bool:
+        """Return True when both a library backend and a durable library recorder are configured."""
+
+        return self._library_backend is not None and self._library_recorder is not None
+
+    def has_upload_cipher(self) -> bool:
+        """Return True when the configured library recorder has a document cipher."""
+        checker = getattr(self._library_recorder, "has_cipher", None)
+        return bool(checker()) if callable(checker) else False
+
+    def has_grant(
+        self, tool_name: str, *, identity: ToolCallIdentity | None = None
+    ) -> bool:
+        """Return True when this integration holds an active grant for ``tool_name``."""
+        now = datetime.now(UTC)
+        call_identity = self._resolve_identity(identity, tool_name=tool_name)
+        if self._grants is not None:
+            return any(
+                grant.tool_name == tool_name and grant.expires_at > now
+                for grant in self._grants
+            )
+        if call_identity.durable:
+            return False
+        if self._self_issue_limits is not None:
+            return (
+                tool_name in self._self_issue_limits.tools
+                and self._self_issue_limits.not_after > now
+            )
+        return True
+
+    async def live_document_ids(
+        self,
+        document_ids: Sequence[UUID],
+        *,
+        identity: ToolCallIdentity | None = None,
+    ) -> set[UUID]:
+        """Return the subset of ``document_ids`` still live and unexpired."""
+        del identity
+        checker = getattr(self._library_backend, "live_document_ids", None)
+        if not callable(checker) or not document_ids:
+            return set()
+        result: set[UUID] = await checker(document_ids)
+        return result
 
     async def initialize(self) -> None:
         """Construct and health-check the client, if that has not happened.
@@ -362,6 +419,132 @@ class MCPIntegration:
                 "search_strategy": "Unavailable",
             },
         )
+
+    async def search_library(
+        self,
+        query: str,
+        k: int = DEFAULT_LIBRARY_SEARCH_K,
+        *,
+        year_start: int | None = None,
+        year_end: int | None = None,
+        include_uploads: bool = True,
+        identity: ToolCallIdentity | None = None,
+        input_trust: TrustClassification = DEFAULT_MCP_INPUT_TRUST,
+    ) -> dict[str, Any]:
+        """Search the persistent library through the tool boundary and register hits as run evidence."""
+        empty_summary = {
+            "recorded": [],
+            "already_recorded": 0,
+            "skipped": 0,
+            "failed": [],
+            "sources": [],
+        }
+        if self._library_recorder is None:
+            return {
+                "success": False,
+                "sources": [],
+                "source_evidence": empty_summary,
+                "upload_texts": {},
+                "library_candidates": 0,
+                "dropped_unverifiable": 0,
+                "skipped_reason": "no_recorder",
+                "uploads_skipped_reason": None,
+                "tool_invocation_id": None,
+            }
+
+        outcome, call_identity = await self._invoke(
+            TOOL_LIBRARY_SEARCH,
+            {
+                "query": query,
+                "k": k,
+                "year_start": year_start,
+                "year_end": year_end,
+                "include_uploads": include_uploads,
+            },
+            identity=identity,
+            input_trust=input_trust,
+        )
+        if outcome is None:
+            return {
+                "success": False,
+                "sources": [],
+                "source_evidence": empty_summary,
+                "upload_texts": {},
+                "library_candidates": 0,
+                "dropped_unverifiable": 0,
+                "skipped_reason": "budget",
+                "uploads_skipped_reason": None,
+                "tool_invocation_id": None,
+            }
+        if not outcome.succeeded:
+            reason = (
+                "no_grant"
+                if outcome.status is ToolOutcomeStatus.DENIED
+                else (outcome.error_code or outcome.status.value)
+            )
+            return {
+                "success": False,
+                "sources": [],
+                "source_evidence": empty_summary,
+                "upload_texts": {},
+                "library_candidates": 0,
+                "dropped_unverifiable": 0,
+                "skipped_reason": reason,
+                "uploads_skipped_reason": None,
+                "tool_invocation_id": outcome.invocation.tool_invocation_id,
+            }
+
+        data = plain(outcome.unwrap())
+        status = str(data.get("status") or "ok")
+        hits = data.get("hits") or []
+        candidate_count = len(hits) if isinstance(hits, Sequence) else 0
+        if status != "ok":
+            return {
+                "success": True,
+                "sources": [],
+                "source_evidence": empty_summary,
+                "upload_texts": {},
+                "library_candidates": 0,
+                "dropped_unverifiable": 0,
+                "skipped_reason": status,
+                "uploads_skipped_reason": None,
+                "tool_invocation_id": outcome.invocation.tool_invocation_id,
+            }
+
+        try:
+            recorded = await self._library_recorder(
+                outcome.invocation, call_identity.organization_id
+            )
+        except BudgetExceededError:
+            raise
+        except Exception as error:
+            logger.warning(
+                "library_evidence_recorder_failed",
+                error_type=type(error).__name__,
+            )
+            return {
+                "success": False,
+                "sources": [],
+                "source_evidence": empty_summary,
+                "upload_texts": {},
+                "library_candidates": candidate_count,
+                "dropped_unverifiable": candidate_count,
+                "skipped_reason": None,
+                "uploads_skipped_reason": None,
+                "tool_invocation_id": outcome.invocation.tool_invocation_id,
+            }
+
+        return {
+            "success": True,
+            "sources": list(recorded.get("sources") or ()),
+            "source_evidence": dict(recorded.get("source_evidence") or empty_summary),
+            "upload_texts": dict(recorded.get("upload_texts") or {}),
+            "library_candidates": candidate_count,
+            "dropped_unverifiable": int(recorded.get("dropped_unverifiable", 0)),
+            "skipped_reason": None,
+            "uploads_skipped_reason": recorded.get("uploads_skipped_reason"),
+            "tool_invocation_id": outcome.invocation.tool_invocation_id,
+        }
 
     async def format_citations(
         self,

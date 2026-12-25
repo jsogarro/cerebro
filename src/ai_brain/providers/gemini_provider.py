@@ -19,6 +19,8 @@ from .base_provider import (
     ModelRequest,
     ModelResponse,
     ProviderHealthStatus,
+    ProviderHttpError,
+    sanitize_provider_error,
 )
 
 if TYPE_CHECKING:
@@ -155,8 +157,11 @@ class GeminiProvider(BaseProvider):
             return await self._postprocess_response(response, request)
 
         except Exception as e:
-            logger.error("Gemini generation failed", error=str(e), exc_info=True)
-            return self._create_error_response(request, e, "generation_error")
+            safe_error = sanitize_provider_error("Gemini", e)
+            logger.error("Gemini generation failed", error=safe_error)
+            return self._create_error_response(
+                request, ProviderHttpError(safe_error), "generation_error"
+            )
 
     def _resolve_max_output_tokens(
         self, requested_max_tokens: int, model_name: str
@@ -239,8 +244,9 @@ class GeminiProvider(BaseProvider):
             )
 
         except Exception as e:
-            logger.error("Gemini service call failed", error=str(e), exc_info=True)
-            raise
+            safe_error = sanitize_provider_error("Gemini", e)
+            logger.error("Gemini service call failed", error=safe_error)
+            raise ProviderHttpError(safe_error) from None
 
     async def _generate_via_direct_api(
         self, request: ModelRequest, model_name: str, start_time: datetime

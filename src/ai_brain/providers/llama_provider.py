@@ -20,6 +20,8 @@ from .base_provider import (
     ModelRequest,
     ModelResponse,
     ProviderHealthStatus,
+    ProviderHttpError,
+    sanitize_provider_error,
 )
 
 if TYPE_CHECKING:
@@ -185,8 +187,11 @@ class LlamaProvider(BaseProvider):
             IndexError,
             TypeError,
         ) as e:
-            logger.error("Llama generation failed", error=str(e), exc_info=True)
-            return self._create_error_response(request, e, "generation_error")
+            safe_error = sanitize_provider_error("Llama", e)
+            logger.error("Llama generation failed", error=safe_error)
+            return self._create_error_response(
+                request, ProviderHttpError(safe_error), "generation_error"
+            )
 
     async def stream(
         self, request: ModelRequest, model_name: str | None = None
@@ -214,13 +219,8 @@ class LlamaProvider(BaseProvider):
             json=payload,
         ) as response:
             if response.status_code != 200:
-                error_text = await response.aread()
-                error_str = (
-                    error_text.decode("utf-8")
-                    if isinstance(error_text, bytes)
-                    else str(error_text)
-                )
-                raise Exception(f"Ollama error: {response.status_code} - {error_str}")
+                await response.aread()
+                raise ProviderHttpError.from_response("Llama", response)
 
             async for line in response.aiter_lines():
                 if line.strip():
@@ -362,15 +362,8 @@ class LlamaProvider(BaseProvider):
         )
 
         if response.status_code != 200:
-            error_detail = await response.aread()
-            error_str = (
-                error_detail.decode("utf-8")
-                if isinstance(error_detail, bytes)
-                else str(error_detail)
-            )
-            raise RuntimeError(
-                f"Ollama API error: {response.status_code} - {error_str}"
-            )
+            await response.aread()
+            raise ProviderHttpError.from_response("Llama", response)
 
         return response
 

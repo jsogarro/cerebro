@@ -24,6 +24,7 @@ from .base_provider import (
     ModelRequest,
     ModelResponse,
     ProviderHealthStatus,
+    sanitize_provider_error,
 )
 
 logger = get_logger(__name__)
@@ -182,10 +183,11 @@ class ModelRouter:
                             return response
 
                     except (ValueError, RuntimeError) as e:
+                        safe_error = sanitize_provider_error(fallback_provider, e)
                         logger.warning(
                             "Fallback provider failed",
                             provider_name=fallback_provider,
-                            error=str(e),
+                            error=safe_error,
                         )
                         continue
 
@@ -194,8 +196,9 @@ class ModelRouter:
             return self._create_failure_response(request, "All providers failed")
 
         except (ValueError, RuntimeError) as e:
-            logger.error("Routing failed", error=str(e), exc_info=True)
-            return self._create_failure_response(request, str(e))
+            safe_error = sanitize_provider_error("router", e)
+            logger.error("Routing failed", error=safe_error)
+            return self._create_failure_response(request, safe_error)
 
     async def _try_provider(
         self, request: ModelRequest, provider_name: str, model_name: str
@@ -282,8 +285,16 @@ class ModelRouter:
         status.healthy = response.success
         self.registry.last_health_check[provider_name] = now
         if not response.success:
-            status.last_error = response.error_message
-            status.recent_errors.append(f"{now}: {response.error_message}")
+            safe_error = (
+                response.error_message
+                if isinstance(response.error_message, str)
+                and response.error_message.startswith(
+                    ("DeepSeek ", "OpenRouter ", "Gemini ", "Llama ", "router ")
+                )
+                else f"{provider_name} error: {response.error_type or 'provider_error'}"
+            )
+            status.last_error = safe_error
+            status.recent_errors.append(f"{now}: {safe_error}")
 
     def _is_observed_unhealthy(self, provider_name: str) -> bool:
         """Whether an explicit probe recently found the provider down.

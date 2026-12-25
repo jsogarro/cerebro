@@ -253,6 +253,18 @@ def _finalize_excerpt(
     )
 
 
+def _finalize_excerpt_with_digest(
+    data: bytes, evidence: Evidence, known_secret_values: frozenset[str]
+) -> tuple[str, str]:
+    _verify_snapshot_digest(data, evidence)
+    raw_slice = resolve(evidence.locator, data)
+    passage_sha256 = snapshot_digest(raw_slice)
+    redacted = resolve_redacted_excerpt(
+        evidence.locator, data, known_secret_values=known_secret_values
+    )
+    return redacted, passage_sha256
+
+
 def _pages_from_artifact_metadata(
     metadata: object,
 ) -> tuple[PageSpan, ...]:
@@ -1044,6 +1056,18 @@ class SourceAcquisitionService:
         )
         secret_values = self._secret_provider.secret_values()
         return await asyncio.to_thread(_finalize_excerpt, data, evidence, secret_values)
+
+    async def read_excerpt_with_digest(
+        self, evidence: Evidence, *, organization_id: str | None = None
+    ) -> tuple[str, str]:
+        """Return ``(redacted_excerpt, raw_passage_sha256)`` in one verified read."""
+        _, data = await self._load_snapshot_for_evidence(
+            evidence, organization_id=organization_id
+        )
+        secret_values = self._secret_provider.secret_values()
+        return await asyncio.to_thread(
+            _finalize_excerpt_with_digest, data, evidence, secret_values
+        )
 
     async def read_passages(
         self,

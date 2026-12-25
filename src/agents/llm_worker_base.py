@@ -797,12 +797,19 @@ class LLMWorkerAgentBase(BaseAgent):
         ):
             raise
         except Exception as exc:
+            from src.ai_brain.providers.base_provider import sanitize_provider_error
+
+            provider_name = str(
+                (route.routing_decision.get("primary_model") or {}).get("provider")
+                or "provider"
+            )
+            safe_err = sanitize_provider_error(provider_name, exc)
             if route.fail_closed:
                 raise PlanProviderUnavailableError(
-                    f"plan-backed provider routing failed: {exc}"
-                ) from exc
+                    f"plan-backed provider routing failed: {safe_err}"
+                ) from None
             self.log_warning(
-                f"ModelRouter routing failed: {exc}, falling back to GeminiService"
+                f"ModelRouter routing failed: {safe_err}, falling back to GeminiService"
             )
 
         # Fallback to GeminiService (legacy route only; plan routes raised above)
@@ -851,7 +858,12 @@ class LLMWorkerAgentBase(BaseAgent):
         except (BudgetExceededError, DeadlineExceededError):
             raise
         except Exception as exc:
-            self.log_error(f"{self.agent_type} generation failed: {exc}")
+            from src.ai_brain.providers.base_provider import sanitize_provider_error
+
+            self.log_error(
+                f"{self.agent_type} generation failed: "
+                f"{sanitize_provider_error('Gemini', exc)}"
+            )
             return None, 0.0
 
     @staticmethod
@@ -1107,12 +1119,19 @@ class LLMWorkerAgentBase(BaseAgent):
         ):
             raise
         except Exception as exc:
+            from src.ai_brain.providers.base_provider import sanitize_provider_error
+
+            provider_name = str(
+                (route.routing_decision.get("primary_model") or {}).get("provider")
+                or "provider"
+            )
+            safe_err = sanitize_provider_error(provider_name, exc)
             if route.fail_closed:
                 raise PlanProviderUnavailableError(
-                    f"plan-backed structured generation failed: {exc}"
-                ) from exc
+                    f"plan-backed structured generation failed: {safe_err}"
+                ) from None
             self.log_warning(
-                f"ModelRouter structured routing failed: {exc}, "
+                f"ModelRouter structured routing failed: {safe_err}, "
                 "falling back to GeminiService"
             )
 
