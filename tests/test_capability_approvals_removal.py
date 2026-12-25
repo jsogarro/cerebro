@@ -29,6 +29,7 @@ from src.repositories.capability_repository import CapabilityRepository
 from tests.integration.test_capability_approvals_drop_migration import (
     _snapshot_approval_schema,
 )
+from tests.unit import test_oauth_accounts_drop_migration_harness as oauth_harness
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS_DIR = REPO_ROOT / "alembic" / "versions"
@@ -116,7 +117,13 @@ def test_drop_migration_chains_after_parent_with_single_head() -> None:
     assert f'down_revision: str | Sequence[str] | None = "{PARENT_REVISION}"' in source
     script = ScriptDirectory.from_config(Config(str(REPO_ROOT / "alembic.ini")))
     heads = script.get_heads()
-    assert heads == [DROP_REVISION]
+    assert len(heads) == 1, heads
+    ancestry = [
+        rev.revision for rev in script.walk_revisions(base="base", head=heads[0])
+    ]
+    assert DROP_REVISION in ancestry
+    drop_idx = ancestry.index(DROP_REVISION)
+    assert ancestry[drop_idx + 1] == PARENT_REVISION
 
 
 def test_offline_upgrade_drops_approval_column_constraints_policy_and_table() -> None:
@@ -234,3 +241,50 @@ async def test_policy_snapshot_distinguishes_with_check_roles_and_permissive() -
         assert mutated_snapshot != baseline_snapshot, (
             f"Policy snapshot ignored {field}={mutated_value!r}"
         )
+
+
+def test_migration_and_doc_checks_accept_valid_successor_revision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    successor = "9f8e7d6c5b4a"
+    extra_versions = tmp_path / "versions"
+    extra_versions.mkdir()
+    (extra_versions / f"{successor}_future_successor.py").write_text(
+        f'revision = "{successor}"\n'
+        f'down_revision = "{DROP_REVISION}"\n'
+        "branch_labels = None\n"
+        "depends_on = None\n"
+        "def upgrade() -> None:\n    pass\n"
+        "def downgrade() -> None:\n    pass\n",
+        encoding="utf-8",
+    )
+
+    cfg = Config(str(REPO_ROOT / "alembic.ini"))
+    cfg.set_main_option(
+        "version_locations", f"{MIGRATIONS_DIR}{os.pathsep}{extra_versions}"
+    )
+    successor_script = ScriptDirectory.from_config(cfg)
+    assert successor_script.get_heads() == [successor]
+
+    monkeypatch.setattr(
+        ScriptDirectory, "from_config", classmethod(lambda _cls, _cfg: successor_script)
+    )
+
+    doc_copy = tmp_path / "14-data-model-and-persistence.md"
+    original_doc = oauth_harness.PERSISTENCE_DOC.read_text(encoding="utf-8")
+    updated_doc = original_doc.replace(
+        f"has a single head, `{DROP_REVISION}`:",
+        f"has a single head, `{successor}`:",
+        1,
+    )
+    drop_row_marker = f"| `{DROP_REVISION}` |"
+    lines = updated_doc.splitlines()
+    drop_line_idx = next(
+        idx for idx, line in enumerate(lines) if line.startswith(drop_row_marker)
+    )
+    lines.insert(drop_line_idx + 1, f"| `{successor}` | future successor migration |")
+    doc_copy.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    monkeypatch.setattr(oauth_harness, "PERSISTENCE_DOC", doc_copy)
+
+    test_drop_migration_chains_after_parent_with_single_head()
+    oauth_harness.test_persistence_doc_migration_inventory_chains_oauth_drop_after_parent()

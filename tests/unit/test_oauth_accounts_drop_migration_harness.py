@@ -30,8 +30,10 @@ from urllib.parse import urlsplit
 import asyncpg
 import pytest
 import sqlalchemy as sa
+from alembic.config import Config
 from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import async_engine_from_config, create_async_engine
@@ -2596,11 +2598,19 @@ def test_persistence_doc_documents_oauth_drop_row_count_guard() -> None:
 def test_persistence_doc_migration_inventory_chains_oauth_drop_after_parent() -> None:
     doc = PERSISTENCE_DOC.read_text(encoding="utf-8")
     migrations_section = _extract_markdown_section(doc, "Migrations")
-    assert "has a single head, `f4c8a2e6b9d1`:" in migrations_section
+    script = ScriptDirectory.from_config(Config(str(REPO_ROOT / "alembic.ini")))
+    heads = script.get_heads()
+    assert len(heads) == 1, heads
+    head_revision = heads[0]
+    assert f"has a single head, `{head_revision}`:" in migrations_section
     revisions = _extract_first_column_backtick_tables(migrations_section)
+    assert revisions[-1] == head_revision
     parent_idx = revisions.index("c3d4e5f6a7b8")
-    assert revisions[parent_idx : parent_idx + 2] == ["c3d4e5f6a7b8", "e2b4d6f8a1c3"]
-    assert revisions[-2:] == ["e2b4d6f8a1c3", "f4c8a2e6b9d1"]
+    assert revisions[parent_idx : parent_idx + 3] == [
+        "c3d4e5f6a7b8",
+        "e2b4d6f8a1c3",
+        "f4c8a2e6b9d1",
+    ]
 
 
 class _RefusalFakeConn:
