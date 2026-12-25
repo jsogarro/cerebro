@@ -17,7 +17,9 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 TABLE_NAME = "personal_access_tokens"
-_NULLIF = "organization_id = NULLIF(current_setting('app.current_org_id', true), '')::uuid"
+_NULLIF = (
+    "organization_id = NULLIF(current_setting('app.current_org_id', true), '')::uuid"
+)
 
 
 def _is_postgresql() -> bool:
@@ -113,17 +115,21 @@ def upgrade() -> None:
         f"CREATE POLICY maintenance_update_{TABLE_NAME} ON {TABLE_NAME} "
         "FOR UPDATE TO cerebro_maint USING (true)"
     )
-    op.execute(
-        f"GRANT SELECT, UPDATE (last_used_at) ON {TABLE_NAME} TO cerebro_maint"
-    )
+    op.execute(f"GRANT SELECT, UPDATE (last_used_at) ON {TABLE_NAME} TO cerebro_maint")
     op.execute("GRANT SELECT ON users TO cerebro_maint")
 
 
 def downgrade() -> None:
     if _is_postgresql():
-        op.execute(f"DROP POLICY IF EXISTS maintenance_update_{TABLE_NAME} ON {TABLE_NAME}")
-        op.execute(f"DROP POLICY IF EXISTS maintenance_select_{TABLE_NAME} ON {TABLE_NAME}")
-        op.execute(f"DROP POLICY IF EXISTS tenant_isolation_{TABLE_NAME} ON {TABLE_NAME}")
+        op.execute(
+            f"DROP POLICY IF EXISTS maintenance_update_{TABLE_NAME} ON {TABLE_NAME}"
+        )
+        op.execute(
+            f"DROP POLICY IF EXISTS maintenance_select_{TABLE_NAME} ON {TABLE_NAME}"
+        )
+        op.execute(
+            f"DROP POLICY IF EXISTS tenant_isolation_{TABLE_NAME} ON {TABLE_NAME}"
+        )
         op.execute(f"REVOKE ALL ON {TABLE_NAME} FROM cerebro_maint")
         op.execute("REVOKE SELECT ON users FROM cerebro_maint")
 

@@ -64,8 +64,7 @@ def downgrade() -> None:
 
     op.execute("DROP POLICY IF EXISTS tenant_isolation_agent_tasks ON agent_tasks")
     op.execute(
-        "DROP POLICY IF EXISTS tenant_isolation_research_projects "
-        "ON research_projects"
+        "DROP POLICY IF EXISTS tenant_isolation_research_projects ON research_projects"
     )
     op.execute("ALTER TABLE agent_tasks DISABLE ROW LEVEL SECURITY")
     op.execute("ALTER TABLE research_projects DISABLE ROW LEVEL SECURITY")

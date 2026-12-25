@@ -29,17 +29,18 @@ target_metadata = Base.metadata
 # my_important_option = config.get_main_option("my_important_option")
 # ... etc.
 
+
 # Get database URL from environment variable or use default
 def get_database_url():
     """Get database URL from environment or config."""
     # Migrations run as the schema owner when MIGRATION_DATABASE_URL is set.
     url = os.environ.get("MIGRATION_DATABASE_URL") or os.environ.get("DATABASE_URL")
-    
+
     if url:
         # Convert postgres:// to postgresql:// if needed (for Heroku compatibility)
         if url.startswith("postgres://"):
             url = url.replace("postgres://", "postgresql://", 1)
-        
+
         # Convert postgresql:// to postgresql+asyncpg:// for async support
         if url.startswith("postgresql://"):
             url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
@@ -49,7 +50,7 @@ def get_database_url():
         if not url:
             # Default for local development
             url = "postgresql+asyncpg://research:research123@localhost:5432/research_db"
-    
+
     return url
 
 
@@ -66,11 +67,11 @@ def run_migrations_offline() -> None:
 
     """
     url = get_database_url()
-    
+
     # For offline mode, use synchronous URL
     if "asyncpg" in url:
         url = url.replace("postgresql+asyncpg", "postgresql")
-    
+
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -99,11 +100,11 @@ def do_run_migrations(connection: Connection) -> None:
 
 async def run_async_migrations() -> None:
     """Run migrations in 'online' mode with async engine."""
-    
+
     # Create async engine
     configuration = config.get_section(config.config_ini_section, {})
     configuration["sqlalchemy.url"] = get_database_url()
-    
+
     connectable = async_engine_from_config(
         configuration,
         prefix="sqlalchemy.",
