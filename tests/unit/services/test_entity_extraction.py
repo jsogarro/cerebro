@@ -1518,3 +1518,171 @@ def test_scorer_wilson_reference_overlap_and_offline_dry_check(
     assert "| Metric | Exact | Exact 95% Boot LB |" in out
     assert "Cost per 1,000 passages:" in out
     assert "Overall L6 Part A Gate: PASS" in out
+
+
+def test_live_eval_refuses_tampered_and_non_public_passages_before_provider_call(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 3: live eval verifies public eligibility and authoritative text before calling any provider."""
+    import asyncio
+
+    from scripts import eval_l6_entity_extraction as scorer
+    from scripts import sample_l6_entity_passages as sampler
+    from src.core.config import settings
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path}/live_eval.db"
+    store_root = tmp_path / "snapshots"
+    store = FilesystemSnapshotStore(root=store_root)
+    org_id = uuid.uuid4()
+    authentic_text = "We evaluate BERT on SQuAD 2.0."
+
+    async def _seed() -> tuple[LibraryPassage, LibraryPassage]:
+        engine = create_async_engine(db_url)
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+            async with factory() as session:
+                pub = await _seed_public_search_passage(
+                    session,
+                    store=store,
+                    org_id=org_id,
+                    run_id="run-live-eval",
+                    text_body=authentic_text,
+                )
+                priv = await _seed_upload_passage(
+                    session,
+                    org_id=org_id,
+                    text_body="Confidential uploaded manuscript mentioning BERT.",
+                )
+                await session.commit()
+                return pub, priv
+        finally:
+            await engine.dispose()
+
+    pub_passage, upload_passage = asyncio.run(_seed())
+
+    monkeypatch.setattr(settings, "DATABASE_URL", db_url)
+    monkeypatch.setattr(settings, "MAINTENANCE_DATABASE_URL", None)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(store_root))
+
+    # Case A: tampered text in an otherwise valid sample -> zero provider calls.
+    tampered_provider = _StubProvider([json.dumps({"mentions": []})])
+    monkeypatch.setattr(
+        scorer, "build_single_provider", lambda _name: tampered_provider
+    )
+    tampered_file = tmp_path / "tampered.json"
+    tampered_payload = {
+        "schema_version": 1,
+        "mode": "live",
+        "organization_id": str(org_id),
+        "seed": 42,
+        "count": 1,
+        "passages": [
+            {
+                "passage_id": str(pub_passage.id),
+                "content_sha256": pub_passage.content_sha256,
+                "locator": pub_passage.locator,
+                "source_type": pub_passage.source_type,
+                "text": "REPLACEMENT UNVERIFIED SECRET TEXT",
+                "labels": [],
+            }
+        ],
+    }
+    tampered_file.write_text(json.dumps(tampered_payload), encoding="utf-8")
+
+    rc_tampered = scorer.main(
+        [
+            "--live",
+            "--labels",
+            str(tampered_file),
+            "--provider",
+            "deepseek",
+            "--model",
+            "deepseek-chat",
+            "--max-cost-usd",
+            "1.00",
+        ]
+    )
+    assert rc_tampered == 2
+    assert len(tampered_provider.calls) == 0
+
+    # Case B: non-public uploaded passage -> zero provider calls.
+    upload_provider = _StubProvider([json.dumps({"mentions": []})])
+    monkeypatch.setattr(scorer, "build_single_provider", lambda _name: upload_provider)
+    upload_file = tmp_path / "upload.json"
+    upload_payload = {
+        "schema_version": 1,
+        "mode": "live",
+        "organization_id": str(org_id),
+        "seed": 42,
+        "count": 1,
+        "passages": [
+            {
+                "passage_id": str(upload_passage.id),
+                "content_sha256": upload_passage.content_sha256,
+                "locator": upload_passage.locator,
+                "source_type": upload_passage.source_type,
+                "text": "Confidential uploaded manuscript mentioning BERT.",
+                "labels": [],
+            }
+        ],
+    }
+    upload_file.write_text(json.dumps(upload_payload), encoding="utf-8")
+
+    rc_upload = scorer.main(
+        [
+            "--live",
+            "--labels",
+            str(upload_file),
+            "--provider",
+            "deepseek",
+            "--model",
+            "deepseek-chat",
+            "--max-cost-usd",
+            "1.00",
+        ]
+    )
+    assert rc_upload == 2
+    assert len(upload_provider.calls) == 0
+
+    # Case C: authentic, verified public passage -> provider receives exact authoritative text.
+    good_provider = _StubProvider([json.dumps({"mentions": []})])
+    monkeypatch.setattr(scorer, "build_single_provider", lambda _name: good_provider)
+    good_file = tmp_path / "authentic.json"
+    good_payload = sampler.build_sample_payload(
+        [
+            sampler.SampledPassage(
+                passage_id=str(pub_passage.id),
+                content_sha256=pub_passage.content_sha256,
+                locator=pub_passage.locator,
+                source_type=pub_passage.source_type,
+                text=authentic_text,
+                labels=[],
+            )
+        ],
+        seed=42,
+        live=True,
+        organization_id=org_id,
+    )
+    good_file.write_text(json.dumps(good_payload), encoding="utf-8")
+
+    rc_good = scorer.main(
+        [
+            "--live",
+            "--labels",
+            str(good_file),
+            "--provider",
+            "deepseek",
+            "--model",
+            "deepseek-chat",
+            "--max-cost-usd",
+            "1.00",
+            "--bootstrap-samples",
+            "100",
+        ]
+    )
+    assert rc_good in (0, 1)
+    assert len(good_provider.calls) == 1
+    assert authentic_text in good_provider.calls[0][0].prompt

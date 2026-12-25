@@ -221,8 +221,9 @@ def build_sample_payload(
     *,
     seed: int,
     live: bool,
+    organization_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "schema_version": 1,
         "mode": "live" if live else "dry_run",
         "seed": seed,
@@ -230,6 +231,9 @@ def build_sample_payload(
         "labelling_guide": LABELLING_GUIDE,
         "passages": [asdict(p) for p in passages],
     }
+    if organization_id is not None:
+        payload["organization_id"] = str(organization_id)
+    return payload
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -313,7 +317,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     sampled = sample_passages_deterministic(pool, count=cfg.count, seed=cfg.seed)
-    payload = build_sample_payload(sampled, seed=cfg.seed, live=cfg.live)
+    payload = build_sample_payload(
+        sampled,
+        seed=cfg.seed,
+        live=cfg.live,
+        organization_id=cfg.org_id,
+    )
 
     cfg.output_path.parent.mkdir(parents=True, exist_ok=True)
     cfg.output_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

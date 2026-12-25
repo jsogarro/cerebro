@@ -23,6 +23,7 @@ import json
 import math
 import os
 import sys
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -36,16 +37,37 @@ if str(PROJECT_ROOT) not in sys.path:
 if "--live" not in sys.argv:
     os.environ.setdefault("SECRET_KEY", "x" * 32)
 
+from sqlalchemy import select  # noqa: E402
+
+from src.core.acquisition.snapshots import (  # noqa: E402
+    FilesystemSnapshotStore,
+    SnapshotIntegrityError,
+    SnapshotNotFoundError,
+    SourcePurgedError,
+)
 from src.core.budget import BudgetExceededError, BudgetLedger  # noqa: E402
+from src.core.config import settings  # noqa: E402
 from src.core.contracts import ExecutionBudget  # noqa: E402
 from src.core.library.entity_extraction import (  # noqa: E402
     DEFAULT_MAX_OUTPUT_TOKENS,
     ENTITY_TYPES,
     ModelEntityExtractor,
+    PassageReadConfig,
     RawMention,
     VerifiedMention,
     build_single_provider,
+    read_public_passage_text,
+    resolve_public_passage_evidence,
     verify_mentions,
+)
+from src.core.secret_settings import configured_secret_map  # noqa: E402
+from src.core.tools.secrets import MappingSecretProvider  # noqa: E402
+from src.models.db.library_passage import LibraryPassage  # noqa: E402
+from src.models.db.session import (  # noqa: E402
+    close_db,
+    get_session_factory,
+    init_db,
+    tenant_session,
 )
 
 EXACT_PRECISION_GATE = 0.75
@@ -68,6 +90,8 @@ class LabelledPassage:
     passage_id: str
     text: str
     labels: tuple[LabelledSpan, ...]
+    content_sha256: str | None = None
+    locator: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -399,8 +423,29 @@ def load_labelled_passages(path: Path) -> list[LabelledPassage]:
         if not isinstance(raw_labels, list):
             raise TypeError(f"passage {pid!r} labels must be a list")
         spans = [_parse_label_span(pid, text, label) for label in raw_labels]
-        parsed.append(LabelledPassage(passage_id=pid, text=text, labels=tuple(spans)))
+        content_sha256 = entry.get("content_sha256")
+        locator = entry.get("locator")
+        parsed.append(
+            LabelledPassage(
+                passage_id=pid,
+                text=text,
+                labels=tuple(spans),
+                content_sha256=str(content_sha256)
+                if content_sha256 is not None
+                else None,
+                locator=str(locator) if locator is not None else None,
+            )
+        )
     return parsed
+
+
+def _load_labels_organization_id(path: Path) -> str | None:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        org_id = raw.get("organization_id")
+        if isinstance(org_id, str) and org_id.strip():
+            return org_id.strip()
+    return None
 
 
 def _synthetic_labelled_fixture() -> list[LabelledPassage]:
@@ -482,13 +527,93 @@ def _stub_dry_run_predictions(
     return preds
 
 
+async def _verify_live_passages(
+    passages: Sequence[LabelledPassage],
+    *,
+    organization_id: uuid.UUID,
+) -> list[tuple[LabelledPassage, str]]:
+    """Verify every labelled passage against ``library_passages`` and public eligibility before any model call."""
+    read_config = PassageReadConfig(
+        organization_id=organization_id,
+        store=FilesystemSnapshotStore(root=Path(settings.SOURCE_SNAPSHOT_DIR)),
+        secret_provider=MappingSecretProvider(configured_secret_map()),
+    )
+    await init_db()
+    try:
+        session_factory = get_session_factory()
+        verified: list[tuple[LabelledPassage, str]] = []
+        for p in passages:
+            try:
+                passage_uuid = uuid.UUID(p.passage_id)
+            except ValueError as exc:
+                raise ValueError(
+                    f"passage_id {p.passage_id!r} is not a valid UUID"
+                ) from exc
+            async with tenant_session(session_factory, organization_id) as session:
+                row = await session.scalar(
+                    select(LibraryPassage).where(
+                        LibraryPassage.id == passage_uuid,
+                        LibraryPassage.organization_id == organization_id,
+                    )
+                )
+                if row is None:
+                    raise ValueError(
+                        f"passage {p.passage_id!r} not found in library_passages for organization {organization_id}"
+                    )
+                if (
+                    p.content_sha256 is not None
+                    and row.content_sha256 != p.content_sha256
+                ):
+                    raise ValueError(
+                        f"passage {p.passage_id!r} content_sha256 does not match library_passages"
+                    )
+                if p.locator is not None and row.locator != p.locator:
+                    raise ValueError(
+                        f"passage {p.passage_id!r} locator does not match library_passages"
+                    )
+                eligibility = await resolve_public_passage_evidence(
+                    session, row, organization_id=organization_id
+                )
+                if not eligibility.eligible or eligibility.evidence is None:
+                    raise ValueError(
+                        f"passage {p.passage_id!r} is not an eligible public source ({eligibility.reason})"
+                    )
+                try:
+                    authoritative_text = await read_public_passage_text(
+                        session,
+                        passage=row,
+                        evidence_row=eligibility.evidence,
+                        read_config=read_config,
+                    )
+                except (
+                    LookupError,
+                    SnapshotNotFoundError,
+                    SnapshotIntegrityError,
+                    SourcePurgedError,
+                    OSError,
+                ) as exc:
+                    raise ValueError(
+                        f"passage {p.passage_id!r} could not be re-read from verified snapshot: {type(exc).__name__}"
+                    ) from exc
+                if authoritative_text != p.text:
+                    raise ValueError(
+                        f"passage {p.passage_id!r} text does not match verified library passage"
+                    )
+                verified.append((p, authoritative_text))
+        return verified
+    finally:
+        await close_db()
+
+
 async def _run_live_extraction(
     passages: Sequence[LabelledPassage],
     *,
+    organization_id: uuid.UUID,
     provider_name: str,
     model_name: str,
     max_cost_usd: Decimal,
 ) -> tuple[dict[str, tuple[VerifiedMention, ...]], int, Decimal]:
+    verified = await _verify_live_passages(passages, organization_id=organization_id)
     provider = build_single_provider(provider_name)
     extractor = ModelEntityExtractor(
         provider=provider,
@@ -508,8 +633,8 @@ async def _run_live_extraction(
         tool_class_limits={},
     )
     preds: dict[str, tuple[VerifiedMention, ...]] = {}
-    for p in passages:
-        result = await extractor.extract(p.text, ledger=ledger)
+    for p, authoritative_text in verified:
+        result = await extractor.extract(authoritative_text, ledger=ledger)
         preds[p.passage_id] = result.verification.verified if result.succeeded else ()
     return preds, ledger.tokens_used, ledger.cost_used
 
@@ -545,6 +670,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Hard USD budget ceiling (required positive with --live)",
     )
     parser.add_argument(
+        "--organization-id",
+        default=None,
+        help="Tenant organization UUID (required with --live unless set in the labels file)",
+    )
+    parser.add_argument(
         "--bootstrap-samples",
         type=int,
         default=DEFAULT_BOOTSTRAP_SAMPLES,
@@ -568,10 +698,18 @@ def _execute_eval(args: argparse.Namespace) -> EvaluationReport:
             raise ValueError("--provider and --model are required with --live.")
         if max_cost <= 0:
             raise ValueError("--max-cost-usd must be > 0 with --live.")
-        passages = load_labelled_passages(Path(args.labels))
+        labels_path = Path(args.labels)
+        raw_org = args.organization_id or _load_labels_organization_id(labels_path)
+        if not raw_org:
+            raise ValueError(
+                "--organization-id is required with --live (CLI flag or labels file)."
+            )
+        organization_id = uuid.UUID(raw_org)
+        passages = load_labelled_passages(labels_path)
         preds, total_tokens, total_cost = asyncio.run(
             _run_live_extraction(
                 passages,
+                organization_id=organization_id,
                 provider_name=args.provider,
                 model_name=args.model,
                 max_cost_usd=max_cost,
