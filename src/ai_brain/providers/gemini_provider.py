@@ -114,7 +114,7 @@ class GeminiProvider(BaseProvider):
             return context
         return 100000
 
-    def _get_model_cost(self, model_name: str) -> float:
+    def _get_model_cost_legacy(self, model_name: str) -> float:
         cost = self.model_specs.get(model_name, {}).get("cost_per_1k_tokens", 0.001)
         if isinstance(cost, (int, float)):
             return float(cost)

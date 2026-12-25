@@ -285,6 +285,60 @@ async def test_gemini_provider_caps_max_tokens_to_configured_model_limit(
     assert invocations[0][1]["max_output_tokens"] == 512
 
 
+async def test_gemini_provider_prices_catalog_model_from_configured_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from src.ai_brain.providers.gemini_provider import GeminiProvider
+    from src.services import gemini_service as service_module
+
+    def fake_chat_model(**_kwargs: Any) -> Any:
+        stub = MagicMock()
+
+        async def fake_ainvoke(_prompt: str, **_call_kwargs: Any) -> Any:
+            msg = MagicMock()
+            msg.content = "catalog answer"
+            msg.response_metadata = {"finish_reason": "STOP"}
+            msg.usage_metadata = {
+                "input_tokens": 600,
+                "output_tokens": 400,
+                "total_tokens": 1000,
+            }
+            return msg
+
+        stub.ainvoke = AsyncMock(side_effect=fake_ainvoke)
+        return stub
+
+    class _Manager:
+        async def get_provider_configuration(self, _name: str) -> Any:
+            return SimpleNamespace(enabled=True)
+
+        async def get_models_for_provider(self, _name: str) -> dict[str, Any]:
+            return {
+                "gemini-2.5-pro": SimpleNamespace(
+                    capabilities=[],
+                    context_window=100000,
+                    cost_per_1k_tokens=0.002,
+                    max_output_tokens=512,
+                )
+            }
+
+    monkeypatch.setattr(service_module, "ChatGoogleGenerativeAI", fake_chat_model)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-env-model")
+    provider = GeminiProvider({"api_key": "k"})
+    provider.model_config_manager = _Manager()
+
+    response = await provider.generate(
+        ModelRequest(prompt="hi", max_tokens=256), "gemini-2.5-pro"
+    )
+
+    assert response.success, response.error_message
+    assert response.total_tokens == 1000
+    assert response.cost_estimate == pytest.approx(0.002)
+
+
 def test_optimizer_models_use_dispatchable_provider_names() -> None:
     from src.ai_brain.router.cost_optimizer import CostOptimizer
 
