@@ -996,16 +996,17 @@ class TestDirectExecutionPerformance:
         execution_service.masr_router.route.side_effect = gated_route
 
         try:
-            tasks = [
-                asyncio.create_task(
-                    execution_service.start_research_execution(
-                        sample_project,
-                        authority_reference=ref,
+            async with asyncio.TaskGroup() as task_group:
+                tasks = [
+                    task_group.create_task(
+                        execution_service.start_research_execution(
+                            sample_project,
+                            authority_reference=ref,
+                        )
                     )
-                )
-                for ref in authorities
-            ]
-            execution_ids = await asyncio.gather(*tasks)
+                    for ref in authorities
+                ]
+            execution_ids = [task.result() for task in tasks]
 
             assert len(execution_ids) == start_count
             assert len(set(execution_ids)) == start_count
@@ -1015,3 +1016,49 @@ class TestDirectExecutionPerformance:
             )
         finally:
             await execution_service.close()
+
+    @pytest.mark.asyncio
+    async def test_concurrent_execution_performance_cancels_siblings_before_close(
+        self, execution_service, sample_project
+    ):
+        """A failed start cancels and awaits sibling starts before close() runs."""
+        original_start = execution_service.start_research_execution
+        original_close = execution_service.close
+        injected_error = RuntimeError("injected start failure")
+        started_tasks: list[asyncio.Task[Any]] = []
+        pending_at_close: list[asyncio.Task[Any]] = []
+        calls = 0
+
+        async def failing_first_start(*args: Any, **kwargs: Any) -> str:
+            nonlocal calls
+            calls += 1
+            current = asyncio.current_task()
+            assert current is not None
+            started_tasks.append(current)
+            if calls == 1:
+                await asyncio.sleep(0)
+                raise injected_error
+            return await original_start(*args, **kwargs)
+
+        async def recording_close() -> None:
+            pending_at_close.extend(t for t in started_tasks if not t.done())
+            await original_close()
+
+        execution_service.start_research_execution = failing_first_start  # type: ignore[method-assign]
+        execution_service.close = recording_close  # type: ignore[method-assign]
+
+        with pytest.raises((RuntimeError, ExceptionGroup)) as exc_info:
+            await self.test_concurrent_execution_performance(
+                execution_service, sample_project
+            )
+
+        if isinstance(exc_info.value, ExceptionGroup):
+            assert exc_info.value.exceptions == (injected_error,)
+        else:
+            assert exc_info.value is injected_error
+
+        assert len(started_tasks) == 5
+        assert pending_at_close == []
+        sibling_tasks = started_tasks[1:]
+        assert all(task.done() for task in sibling_tasks)
+        assert all(task.cancelled() for task in sibling_tasks)
