@@ -188,6 +188,7 @@ class FinanceSupervisor(BaseSupervisor):
             )
             if response:
                 state.worker_results["financial_analysis"] = response.talkhier_content
+                state.current_pass_worker_completions += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state
@@ -212,6 +213,7 @@ class FinanceSupervisor(BaseSupervisor):
             )
             if response:
                 state.worker_results["valuation"] = response.talkhier_content
+                state.current_pass_worker_completions += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state
@@ -236,6 +238,7 @@ class FinanceSupervisor(BaseSupervisor):
             )
             if response:
                 state.worker_results["risk_assessment"] = response.talkhier_content
+                state.current_pass_worker_completions += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state
@@ -272,7 +275,9 @@ class FinanceSupervisor(BaseSupervisor):
             state.quality_score = base_score
 
         state.consensus_score = state.quality_score
-        state.completed_passes += 1
+        if state.current_pass_worker_completions > 0:
+            state.completed_passes += 1
+        state.current_pass_worker_completions = 0
 
         langgraph_state["supervision_state"] = state
         return langgraph_state

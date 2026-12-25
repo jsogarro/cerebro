@@ -101,6 +101,7 @@ class SupervisionState:
     # TalkHier refinement
     refinement_round: int = 1
     completed_passes: int = 0
+    current_pass_worker_completions: int = 0
     consensus_score: float = 0.0
     quality_score: float = 0.0
 

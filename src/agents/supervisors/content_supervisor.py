@@ -235,6 +235,7 @@ class ContentSupervisor(BaseSupervisor):
             )
             if response:
                 state.worker_results["content_planning"] = response.talkhier_content
+                state.current_pass_worker_completions += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state
@@ -266,6 +267,7 @@ class ContentSupervisor(BaseSupervisor):
             )
             if response:
                 state.worker_results["drafting"] = response.talkhier_content
+                state.current_pass_worker_completions += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state
@@ -293,6 +295,7 @@ class ContentSupervisor(BaseSupervisor):
             )
             if response:
                 state.worker_results["editing"] = response.talkhier_content
+                state.current_pass_worker_completions += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state
@@ -322,6 +325,7 @@ class ContentSupervisor(BaseSupervisor):
             )
             if response:
                 state.worker_results["optimization"] = response.talkhier_content
+                state.current_pass_worker_completions += 1
 
         langgraph_state["supervision_state"] = state
         return langgraph_state
@@ -358,7 +362,9 @@ class ContentSupervisor(BaseSupervisor):
             state.quality_score = base_score
 
         state.consensus_score = state.quality_score
-        state.completed_passes += 1
+        if state.current_pass_worker_completions > 0:
+            state.completed_passes += 1
+        state.current_pass_worker_completions = 0
 
         langgraph_state["supervision_state"] = state
         return langgraph_state

@@ -387,3 +387,103 @@ async def test_research_loop_bound_remains_max_refinement_rounds() -> None:
     assert len(passes) == 2
     assert result.output["supervision_quality"]["completed_passes"] == 2
     assert result.output["supervision_quality"]["refinement_rounds"] == 3
+
+
+@pytest.mark.asyncio
+async def test_supervisors_with_all_workers_returning_none_report_zero_completed_passes() -> (
+    None
+):
+    """A pass with zero worker reports must not increment completed_passes."""
+    research = ResearchSupervisor(
+        gemini_service=None,
+        config={"quality_threshold": 0.8, "max_refinement_rounds": 2},
+    )
+    for worker_type in research.worker_definitions:
+        research.active_workers[worker_type] = MagicMock()
+    research._send_worker_verified = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    research.execution_coordinator.send_talkhier_message = (
+        research._send_worker_verified
+    )
+    research.quality_validator._run_verification_via_supervisor = AsyncMock(  # type: ignore[method-assign]
+        return_value={"verdict": "pass", "report": "ok"}
+    )
+    research_res = await research.execute(
+        AgentTask(id="t-res-none", agent_type="research", input_data={"query": "q"})
+    )
+    assert research_res.output["supervision_quality"]["completed_passes"] == 0
+    assert research_res.metadata["completed_passes"] == 0
+
+    for supervisor_cls, agent_type in (
+        (ContentSupervisor, "content"),
+        (AnalyticsSupervisor, "analytics"),
+        (FinanceSupervisor, "finance"),
+    ):
+        sup = supervisor_cls(gemini_service=None)
+        for worker_type in sup.worker_definitions:
+            sup.active_workers[worker_type] = MagicMock()
+        sup._send_worker_verified = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        sup._run_verification = AsyncMock(  # type: ignore[method-assign]
+            return_value={"verdict": "pass", "report": "ok"}
+        )
+        res = await sup.execute(
+            AgentTask(
+                id=f"t-{agent_type}-none",
+                agent_type=agent_type,
+                input_data={"query": "q"},
+            )
+        )
+        assert res.output["supervision_quality"]["completed_passes"] == 0, agent_type
+        assert res.metadata["completed_passes"] == 0, agent_type
+
+
+@pytest.mark.asyncio
+async def test_research_second_pass_with_zero_worker_reports_does_not_increment() -> (
+    None
+):
+    """When pass 1 succeeds (below threshold) and pass 2 yields no worker reports, completed_passes stays 1."""
+    research = ResearchSupervisor(
+        gemini_service=None,
+        config={"quality_threshold": 0.9, "max_refinement_rounds": 2},
+    )
+    for worker_type in research.worker_definitions:
+        research.active_workers[worker_type] = MagicMock()
+
+    lit_calls = 0
+
+    async def send_pass1_only(
+        worker_type: str,
+        message_type: MessageType,
+        content: TalkHierContent | str,
+        context: dict[str, Any] | None = None,
+    ) -> TalkHierMessage | None:
+        nonlocal lit_calls
+        del message_type, content, context
+        if worker_type == "literature_review":
+            lit_calls += 1
+        if lit_calls >= 2:
+            return None
+        return TalkHierMessage(
+            from_agent=worker_type,
+            to_agent=research.get_agent_type(),
+            message_type=MessageType.WORKER_REPORT,
+            content=TalkHierContent(content=f"{worker_type} p1", confidence_score=0.5),
+        )
+
+    research._send_worker_verified = AsyncMock(side_effect=send_pass1_only)  # type: ignore[method-assign]
+    research.execution_coordinator.send_talkhier_message = (
+        research._send_worker_verified
+    )
+    research.quality_validator._run_verification_via_supervisor = AsyncMock(  # type: ignore[method-assign]
+        return_value={"verdict": "pass", "report": "ok"}
+    )
+    research.communication_protocol.consensus_builder.evaluate_consensus = AsyncMock(  # type: ignore[method-assign]
+        return_value=ConsensusScore(overall_score=0.5, evidence_quality=0.5)
+    )
+
+    res = await research.execute(
+        AgentTask(id="t-res-p2-none", agent_type="research", input_data={"query": "q"})
+    )
+    assert lit_calls == 2
+    assert res.output["supervision_quality"]["completed_passes"] == 1
+    assert res.metadata["completed_passes"] == 1
+    assert res.output["supervision_quality"]["refinement_rounds"] == 3
