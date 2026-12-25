@@ -67,7 +67,6 @@ TABLES = [
         "agent_run_tasks",
         "agent_task_attempts",
         "agent_capability_grants",
-        "agent_capability_approvals",
         "agent_tool_invocations",
         "agent_artifacts",
         "agent_evidence",

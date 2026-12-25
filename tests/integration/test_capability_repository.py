@@ -12,7 +12,6 @@ import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.contracts import (
-    ApprovalRef,
     CapabilityGrant,
     SensitivityClass,
     TrustClassification,
@@ -27,7 +26,6 @@ pytestmark = [pytest.mark.integration]
 NOW = datetime(2026, 8, 6, tzinfo=UTC)
 LATER = NOW + timedelta(hours=1)
 ORG_ID = uuid.UUID("00000000-0000-0000-0000-0000000000aa")
-OTHER_ORG_ID = uuid.UUID("00000000-0000-0000-0000-0000000000bb")
 
 
 def _make_grant(**overrides: object) -> CapabilityGrant:
@@ -46,19 +44,6 @@ def _make_grant(**overrides: object) -> CapabilityGrant:
     }
     values.update(overrides)
     return CapabilityGrant(**values)
-
-
-def _make_approval(**overrides: object) -> ApprovalRef:
-    values: dict[str, object] = {
-        "approval_id": "approval-1",
-        "grant_id": "grant-1",
-        "request_fingerprint": "a" * 64,
-        "approved_by": "user-1",
-        "approved_at": NOW,
-        "expires_at": LATER,
-    }
-    values.update(overrides)
-    return ApprovalRef(**values)
 
 
 @pytest_asyncio.fixture(name="repo")
@@ -152,44 +137,6 @@ async def test_the_database_backstops_a_waiving_grant_that_bypasses_the_contract
 
     with pytest.raises(IntegrityError):
         await repo.create_grant(invalid_grant, organization_id=ORG_ID)
-
-
-@pytest.mark.asyncio
-async def test_create_approval_copies_the_tenant_from_the_grant(
-    repo: CapabilityRepository, seeded_run: None
-) -> None:
-    await repo.create_grant(_make_grant(), organization_id=ORG_ID)
-
-    row = await repo.create_approval(_make_approval(), organization_id=ORG_ID)
-
-    assert row.organization_id == ORG_ID
-
-
-@pytest.mark.asyncio
-async def test_create_approval_rejects_a_mismatched_tenant(
-    repo: CapabilityRepository, seeded_run: None
-) -> None:
-    from src.repositories.tenant_scope import TenantMismatchError
-
-    await repo.create_grant(_make_grant(), organization_id=ORG_ID)
-
-    with pytest.raises(TenantMismatchError):
-        await repo.create_approval(_make_approval(), organization_id=OTHER_ORG_ID)
-
-
-@pytest.mark.asyncio
-async def test_a_grant_cannot_reuse_a_request_fingerprint(
-    repo: CapabilityRepository, seeded_run: None
-) -> None:
-    from sqlalchemy.exc import IntegrityError
-
-    await repo.create_grant(_make_grant(), organization_id=ORG_ID)
-    await repo.create_approval(_make_approval(), organization_id=ORG_ID)
-
-    with pytest.raises(IntegrityError):
-        await repo.create_approval(
-            _make_approval(approval_id="approval-2"), organization_id=ORG_ID
-        )
 
 
 @pytest.mark.asyncio
