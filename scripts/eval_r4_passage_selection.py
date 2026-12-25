@@ -834,10 +834,31 @@ def _validate_args(
     return queries, None
 
 
+def _resolve_eval_temp_parent() -> Path:
+    """Resolve the eval temp parent and refuse any directory inside the repository."""
+    env_dir = (
+        os.environ.get("TMPDIR") or os.environ.get("TEMP") or os.environ.get("TMP")
+    )
+    candidate = Path(env_dir) if env_dir else Path(tempfile.gettempdir())
+    resolved = candidate.resolve()
+    repo_root = PROJECT_ROOT.resolve()
+    if resolved.is_relative_to(repo_root):
+        raise ValueError(
+            f"temporary directory {resolved} must be outside the repository ({repo_root})"
+        )
+    return resolved
+
+
 async def _run_eval(args: argparse.Namespace) -> int:
     queries, err = _validate_args(args)
     if err is not None or queries is None:
         sys.stderr.write(f"{err}\n")
+        return 2
+
+    try:
+        temp_parent = _resolve_eval_temp_parent()
+    except ValueError as exc:
+        sys.stderr.write(f"ERROR: invalid temporary directory: {exc}\n")
         return 2
 
     ledger = (
@@ -863,7 +884,9 @@ async def _run_eval(args: argparse.Namespace) -> int:
 
     results: list[PairedQueryResult] = []
     try:
-        with tempfile.TemporaryDirectory(prefix="cerebro-r4-eval-") as tmp_root:
+        with tempfile.TemporaryDirectory(
+            prefix="cerebro-r4-eval-", dir=temp_parent
+        ) as tmp_root:
             tmp_path = Path(tmp_root)
             for idx, spec in enumerate(queries, start=1):
                 results.append(await _run_paired_query(spec, idx, config, tmp_path))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -275,3 +276,50 @@ async def test_run_arm_uses_provider_reported_prompt_tokens_and_marks_fallback_e
     )
     assert f"1142 / {fallback_metrics.input_tokens} (est.)" in table
     assert "1142 (est.)" not in table
+
+
+@pytest.mark.asyncio
+async def test_run_eval_refuses_tmpdir_inside_repository(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    queries_file = tmp_path / "q.txt"
+    queries_file.write_text("cryogenic qubit coherence\n", encoding="utf-8")
+
+    # Test both direct repo path and a symlink pointing into the repo.
+    symlink_to_repo = tmp_path / "repo-link"
+    symlink_to_repo.symlink_to(eval_mod.PROJECT_ROOT)
+
+    called: list[Path] = []
+
+    async def _fail_if_called(
+        _spec: Any, _idx: int, _cfg: Any, work_dir: Path
+    ) -> eval_mod.PairedQueryResult:
+        called.append(work_dir)
+        return _ft_pair(1)
+
+    monkeypatch.setattr(eval_mod, "_run_paired_query", _fail_if_called)
+
+    for bad_tmp in (
+        eval_mod.PROJECT_ROOT,
+        eval_mod.PROJECT_ROOT / "src",
+        symlink_to_repo,
+    ):
+        monkeypatch.setenv("TMPDIR", str(bad_tmp))
+        monkeypatch.setattr(tempfile, "tempdir", None)
+        args = eval_mod._build_parser().parse_args(["--queries", str(queries_file)])
+        code = await eval_mod._run_eval(args)
+        stderr = capsys.readouterr().err
+        assert code == 2, f"expected exit 2 for TMPDIR={bad_tmp}, got {code}"
+        assert "outside the repository" in stderr
+        assert not called
+
+    # A TMPDIR outside the repository is accepted.
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    args_ok = eval_mod._build_parser().parse_args(["--queries", str(queries_file)])
+    code_ok = await eval_mod._run_eval(args_ok)
+    assert code_ok == 0
+    assert len(called) == 1
+    assert not called[0].resolve().is_relative_to(eval_mod.PROJECT_ROOT.resolve())
