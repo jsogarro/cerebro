@@ -736,6 +736,13 @@ async def test_characterization_only_planned_keys_and_comparative_confidence_cha
             "findings_grounded": 1,
             "refs_not_shown": 0,
             "refs_unknown": 0,
+            "library_candidates": 0,
+            "library_shown": 0,
+            "library_dropped_unverifiable": 0,
+            "library_skipped_reason": "unavailable",
+            "uploads_skipped_reason": None,
+            "upload_passages_shown": 0,
+            "upload_verbatim_withheld": 0,
         }
     )
 

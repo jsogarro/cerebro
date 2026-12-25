@@ -61,6 +61,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.core.acquisition.doi import (
     TITLE_MATCH_THRESHOLD,
@@ -78,6 +79,12 @@ from src.core.acquisition.fetch_tool import (
 from src.core.acquisition.snapshots import FilesystemSnapshotStore, SnapshotStore
 from src.core.config import settings
 from src.core.contracts.capabilities import SensitivityClass
+from src.core.library.search import (
+    LibrarySearchBackend,
+    LibrarySearchError,
+    LibrarySearchInput,
+    LibrarySearchOutput,
+)
 from src.core.tools import ToolCallContext, ToolSpec
 from src.core.tools.boundary import (
     canonical_replay_hmac_key,
@@ -97,6 +104,7 @@ TOOL_FORMAT_CITATIONS: Final[str] = "mcp.format_citations"
 TOOL_RESOLVE_DOI: Final[str] = "citation.resolve_doi"
 TOOL_ANALYZE_STATISTICS: Final[str] = "mcp.analyze_statistics"
 TOOL_SOURCE_FETCH: Final[str] = SOURCE_FETCH_TOOL
+TOOL_LIBRARY_SEARCH: Final[str] = "library.search"
 TOOL_DATETIME_INFO: Final[str] = "datetime_info"
 TOOL_UNIT_CONVERSION: Final[str] = "unit_conversion"
 
@@ -127,6 +135,7 @@ MCP_TOOL_SENSITIVITIES: Final[Mapping[str, SensitivityClass]] = MappingProxyType
         TOOL_RESOLVE_DOI: MCP_OUTBOUND_SENSITIVITY,
         TOOL_ANALYZE_STATISTICS: MCP_LOCAL_SENSITIVITY,
         TOOL_SOURCE_FETCH: MCP_OUTBOUND_SENSITIVITY,
+        TOOL_LIBRARY_SEARCH: MCP_LOCAL_SENSITIVITY,
         TOOL_DATETIME_INFO: MCP_LOCAL_SENSITIVITY,
         TOOL_UNIT_CONVERSION: MCP_LOCAL_SENSITIVITY,
     }
@@ -139,6 +148,7 @@ MCP_TOOL_OUTBOUND_HOSTS: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType
         TOOL_RESOLVE_DOI: CITATION_OUTBOUND_HOSTS,
         TOOL_ANALYZE_STATISTICS: (),
         TOOL_SOURCE_FETCH: SOURCE_FETCH_OUTBOUND_HOSTS,
+        TOOL_LIBRARY_SEARCH: (),
         TOOL_DATETIME_INFO: (),
         TOOL_UNIT_CONVERSION: (),
     }
@@ -555,6 +565,7 @@ def build_specs(
     timeout_seconds: float = DEFAULT_MCP_TIMEOUT_SECONDS,
     snapshot_store: SnapshotStore | None = None,
     source_fetcher: SourceFetcher | None = None,
+    library_backend: LibrarySearchBackend | None = None,
 ) -> tuple[ToolSpec, ...]:
     """Return all mediated boundary specifications."""
 
@@ -739,6 +750,33 @@ def build_specs(
         )
         return dict(raw)
 
+    async def library_search(
+        params: BaseModel, context: ToolCallContext
+    ) -> dict[str, Any]:
+        if not isinstance(params, LibrarySearchInput):
+            raise LibrarySearchError("invalid_input")
+        if library_backend is None:
+            return {"hits": [], "status": "no_backend"}
+        try:
+            raw = await library_backend.search(
+                run_id=context.run_id,
+                request=params,
+            )
+        except LibrarySearchError:
+            raise
+        except (
+            RuntimeError,
+            ValueError,
+            TypeError,
+            LookupError,
+            OSError,
+            SQLAlchemyError,
+        ):
+            raise LibrarySearchError("backend_error") from None
+        if not isinstance(raw, Mapping):
+            raise LibrarySearchError("invalid_backend_output")
+        return dict(raw)
+
     active_store = snapshot_store or FilesystemSnapshotStore(
         root=Path(settings.SOURCE_SNAPSHOT_DIR)
     )
@@ -794,6 +832,16 @@ def build_specs(
             version=TOOL_VERSION,
         ),
         ToolSpec(
+            name=TOOL_LIBRARY_SEARCH,
+            version=TOOL_VERSION,
+            sensitivity=MCP_TOOL_SENSITIVITIES[TOOL_LIBRARY_SEARCH],
+            input_model=LibrarySearchInput,
+            output_model=LibrarySearchOutput,
+            timeout_seconds=timeout_seconds,
+            handler=library_search,
+            outbound_hosts=MCP_TOOL_OUTBOUND_HOSTS[TOOL_LIBRARY_SEARCH],
+        ),
+        ToolSpec(
             name=TOOL_DATETIME_INFO,
             version=TOOL_VERSION,
             sensitivity=MCP_TOOL_SENSITIVITIES[TOOL_DATETIME_INFO],
@@ -826,6 +874,7 @@ __all__ = [
     "TOOL_ANALYZE_STATISTICS",
     "TOOL_DATETIME_INFO",
     "TOOL_FORMAT_CITATIONS",
+    "TOOL_LIBRARY_SEARCH",
     "TOOL_RESOLVE_DOI",
     "TOOL_SOURCE_FETCH",
     "TOOL_UNIT_CONVERSION",

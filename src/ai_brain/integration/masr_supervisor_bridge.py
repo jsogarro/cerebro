@@ -35,6 +35,7 @@ from src.agents.supervisors.verification_loop import (
 )
 from src.agents.tools.durable_audit import SessionToolAuditStore
 from src.agents.tools.mediation import WORKER_SCOPE_CONTEXT_KEY, ToolCallIdentity
+from src.core.acquisition.library_evidence import LibraryEvidenceRecorder
 from src.core.acquisition.search_evidence import SearchEvidenceRecorder
 from src.core.acquisition.snapshots import FilesystemSnapshotStore
 from src.core.budget import BUDGET_LEDGER_CONTEXT_KEY, BudgetExceededError
@@ -49,6 +50,7 @@ from src.core.kernel.component_keys import (
     COLLABORATION_MODE_WORKFLOW_KEY,
     DOMAIN_KEYS,
 )
+from src.core.library.search import SessionLibrarySearchBackend
 from src.core.tools import ToolAuditStore
 from src.core.types import HealthCheckDict
 from src.services.model_invocation import DeadlineExceededError
@@ -728,28 +730,51 @@ class MASRSupervisorBridge:
                 and set(grant.allowed_hosts).issubset(worker_hosts)
             )
             audit_store = self._mcp_audit_store()
+            call_identity = ToolCallIdentity.from_agent_task(task)
             evidence_recorder = None
+            library_backend = None
+            library_recorder = None
             # Evidence cites the invocation row, so it is wired only to a
             # store that writes one.
             if isinstance(audit_store, SessionToolAuditStore):
+                snapshot_store = FilesystemSnapshotStore(
+                    root=Path(settings.SOURCE_SNAPSHOT_DIR)
+                )
                 evidence_recorder = SearchEvidenceRecorder(
                     session_factory=audit_store.session_factory,
-                    store=FilesystemSnapshotStore(
-                        root=Path(settings.SOURCE_SNAPSHOT_DIR)
-                    ),
+                    store=snapshot_store,
                 )
+                if call_identity.organization_id:
+                    try:
+                        org_uuid = uuid.UUID(str(call_identity.organization_id))
+                    except ValueError:
+                        org_uuid = None
+                    if org_uuid is not None:
+                        library_backend = SessionLibrarySearchBackend(
+                            session_factory=audit_store.session_factory,
+                            organization_id=org_uuid,
+                        )
+                        library_recorder = LibraryEvidenceRecorder(
+                            session_factory=audit_store.session_factory,
+                            store=snapshot_store,
+                        )
             else:
                 logger.warning("source_evidence_disabled_non_durable_audit_store")
-            worker_config["mcp_integration"] = MCPIntegration(
-                audit_store=audit_store,
-                evidence_recorder=evidence_recorder,
-                source_recorder=evidence_recorder,
-                enable_fallback=False,
-                identity=ToolCallIdentity.from_agent_task(task),
-                grants=grants,
-                budget=task.context.get(BUDGET_LEDGER_CONTEXT_KEY),
-                pinned_versions=task.context.get(PINNED_VERSIONS_CONTEXT_KEY),
-            )
+            mcp_kwargs: dict[str, Any] = {
+                "audit_store": audit_store,
+                "evidence_recorder": evidence_recorder,
+                "source_recorder": evidence_recorder,
+                "enable_fallback": False,
+                "identity": call_identity,
+                "grants": grants,
+                "budget": task.context.get(BUDGET_LEDGER_CONTEXT_KEY),
+                "pinned_versions": task.context.get(PINNED_VERSIONS_CONTEXT_KEY),
+            }
+            if library_backend is not None:
+                mcp_kwargs["library_backend"] = library_backend
+            if library_recorder is not None:
+                mcp_kwargs["library_recorder"] = library_recorder
+            worker_config["mcp_integration"] = MCPIntegration(**mcp_kwargs)
         worker_instance = worker_class(
             gemini_service=self.gemini_service,
             cache_client=None,

@@ -5,11 +5,15 @@ This agent specializes in conducting comprehensive literature reviews,
 searching academic sources, and identifying research gaps.
 """
 
+from __future__ import annotations
+
 import asyncio
 import contextvars
 import hashlib
 import inspect
+import uuid
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Any, Final
@@ -17,15 +21,18 @@ from urllib.parse import urlsplit
 
 import httpx
 import orjson
+from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from structlog import get_logger
 
+from src.agents.critique.model import content_tracing_enabled
 from src.agents.delegation_contract import (
     DELEGATION_BRIEF_CONTEXT_KEY,
     DelegationContract,
 )
 from src.agents.integrations.mcp_integration import MCPIntegration
 from src.agents.integrations.mcp_tool_specs import (
+    TOOL_LIBRARY_SEARCH,
     crossref_record_matches_doi,
     crossref_record_matches_title,
 )
@@ -54,6 +61,7 @@ from src.core.acquisition.search_result import (
     _source_block_header_lines,
     render_fulltext_source_block,
     render_prompt_ref,
+    render_selection_sources,
     select_bounded_sources,
     source_ref,
 )
@@ -74,6 +82,15 @@ from src.core.config import settings
 from src.core.constants import LONG_TERM_CACHE_TTL
 from src.core.contracts.pinning import PinnedComponentKind, PinnedVersions
 from src.core.contracts.trust import TrustClassification
+from src.core.library.search import (
+    DEFAULT_LIBRARY_SEARCH_K,
+    LIBRARY_SEARCH_MAX_QUERY_CHARS,
+    LibrarySearchInput,
+)
+from src.core.library.withhold import (
+    scrub_structure_verbatim,
+    withhold_upload_verbatim,
+)
 from src.core.observability import record_literature_selection
 from src.core.tools import RenderedPrompt, ToolOutcomeStatus
 from src.models.research_project import ResearchDepth
@@ -216,6 +233,201 @@ class _FullTextEntryBudget:
     max_dense_tokens: int
     fixed_dense_tokens: int
     avail_passage_dense: int
+
+
+@dataclass(frozen=True, slots=True)
+class _LibrarySearchTurn:
+    sources: list[dict[str, Any]]
+    source_evidence: dict[str, Any]
+    upload_texts: dict[str, str]
+    library_candidates: int = 0
+    dropped_unverifiable: int = 0
+    skipped_reason: str | None = None
+    uploads_skipped_reason: str | None = None
+    tool_invocation_id: str | None = None
+
+
+def _empty_library_turn(
+    *,
+    skipped_reason: str | None = None,
+    uploads_skipped_reason: str | None = None,
+) -> _LibrarySearchTurn:
+    return _LibrarySearchTurn(
+        sources=[],
+        source_evidence={
+            "recorded": [],
+            "already_recorded": 0,
+            "skipped": 0,
+            "failed": [],
+            "sources": [],
+        },
+        upload_texts={},
+        skipped_reason=skipped_reason,
+        uploads_skipped_reason=uploads_skipped_reason,
+    )
+
+
+def _merge_live_and_library(
+    academic_sources: dict[str, Any],
+    library_turn: _LibrarySearchTurn,
+) -> dict[str, Any]:
+    live_valid = academic_sources.get("data_source") == "mcp_tools" and bool(
+        academic_sources.get("sources")
+    )
+    lib_sources = list(library_turn.sources)
+    if not lib_sources:
+        return academic_sources
+    if not live_valid:
+        return {
+            **academic_sources,
+            "success": True,
+            "data_source": "mcp_tools",
+            "sources": lib_sources,
+            "total_found": len(lib_sources),
+            "source_evidence": dict(library_turn.source_evidence),
+        }
+
+    live_sources = list(academic_sources.get("sources") or ())
+    offset = len(live_sources)
+    live_se = academic_sources.get("source_evidence") or {}
+    lib_se = library_turn.source_evidence or {}
+    offset_lib_outcomes = [
+        {**outcome, "index": int(outcome["index"]) + offset}
+        for outcome in (lib_se.get("sources") or ())
+        if isinstance(outcome, Mapping) and "index" in outcome
+    ]
+    if "recorded" in live_se:
+        merged_se: dict[str, Any] = {
+            "recorded": [
+                *(live_se.get("recorded") or ()),
+                *(lib_se.get("recorded") or ()),
+            ],
+            "already_recorded": int(live_se.get("already_recorded", 0))
+            + int(lib_se.get("already_recorded", 0)),
+            "skipped": int(live_se.get("skipped", 0)) + int(lib_se.get("skipped", 0)),
+            "failed": [
+                *(live_se.get("failed") or ()),
+                *(lib_se.get("failed") or ()),
+            ],
+            "sources": [
+                *(live_se.get("sources") or ()),
+                *offset_lib_outcomes,
+            ],
+        }
+    else:
+        merged_se = {
+            **lib_se,
+            "sources": offset_lib_outcomes,
+        }
+    if library_turn.tool_invocation_id:
+        merged_se["library_invocation_id"] = library_turn.tool_invocation_id
+
+    merged_sources = [*live_sources, *lib_sources]
+    return {
+        **academic_sources,
+        "success": True,
+        "data_source": "mcp_tools",
+        "sources": merged_sources,
+        "total_found": len(merged_sources),
+        "source_evidence": merged_se,
+    }
+
+
+def _library_diagnostics_patch(
+    library_turn: _LibrarySearchTurn,
+    *,
+    selection: BoundedSelectionResult | None = None,
+    upload_verbatim_withheld: int = 0,
+) -> dict[str, Any]:
+    library_shown = 0
+    upload_passages_shown = 0
+    if selection is not None:
+        by_ref = {
+            str(src["ref"]): src
+            for src in selection.eligible_sources
+            if isinstance(src.get("ref"), str)
+        }
+        for entry in selection.prompt_entries:
+            if entry.is_upload:
+                upload_passages_shown += 1
+                library_shown += 1
+            else:
+                src = by_ref.get(entry.ref)
+                if src is not None and src.get("retrieved_from") in (
+                    "library",
+                    "library_upload",
+                ):
+                    library_shown += 1
+    return {
+        "library_candidates": library_turn.library_candidates,
+        "library_shown": library_shown,
+        "library_dropped_unverifiable": library_turn.dropped_unverifiable,
+        "library_skipped_reason": library_turn.skipped_reason,
+        "uploads_skipped_reason": library_turn.uploads_skipped_reason,
+        "upload_passages_shown": upload_passages_shown,
+        "upload_verbatim_withheld": upload_verbatim_withheld,
+    }
+
+
+def _apply_verbatim_withholding_to_analysis(
+    validated: ValidatedFindings,
+    gaps: list[str],
+    methodologies: list[str],
+    quality: str,
+    shown_upload_passages: Sequence[tuple[str, str]],
+) -> tuple[
+    list[str],
+    list[dict[str, Any]],
+    list[dict[str, str]],
+    list[str],
+    list[str],
+    str,
+    int,
+]:
+    if not shown_upload_passages:
+        return (
+            validated.key_findings,
+            validated.finding_sources,
+            validated.ungrounded_findings,
+            gaps,
+            methodologies,
+            quality,
+            0,
+        )
+
+    withheld_count = 0
+
+    def _scan_one(raw: str) -> str:
+        nonlocal withheld_count
+        cleaned, matched = withhold_upload_verbatim(raw, shown_upload_passages)
+        if matched:
+            withheld_count += 1
+        return cleaned
+
+    new_findings: list[str] = []
+    new_finding_sources: list[dict[str, Any]] = []
+    for text, fs in zip(validated.key_findings, validated.finding_sources, strict=True):
+        cleaned = _scan_one(text)
+        new_findings.append(cleaned)
+        new_finding_sources.append({**fs, "finding": cleaned})
+
+    new_ungrounded = [
+        {**item, "finding": _scan_one(item["finding"])}
+        for item in validated.ungrounded_findings
+    ]
+    new_gaps = [_scan_one(g) for g in gaps]
+    new_methods = [_scan_one(m) for m in methodologies]
+    new_quality = _scan_one(quality) if isinstance(quality, str) else quality
+
+    return (
+        new_findings,
+        new_finding_sources,
+        new_ungrounded,
+        new_gaps,
+        new_methods,
+        new_quality,
+        withheld_count,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -403,10 +615,17 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             AgentResult containing sources, findings, and gaps
         """
         full_text: list[dict[str, Any]] | None = None
+        upload_texts: dict[str, str] = {}
+        shown_upload_passages: list[tuple[str, str]] = []
+        upload_bearing_turn = False
         try:
             query = task.input_data.get("query", "").strip()
             if not query:
-                return self.handle_error(task, ValueError("Query cannot be empty"))
+                return self._finalize_turn_result(
+                    self.handle_error(task, ValueError("Query cannot be empty")),
+                    shown_upload_passages=shown_upload_passages,
+                    is_upload_bearing=upload_bearing_turn,
+                )
 
             call_identity = self._resolve_call_identity(task)
 
@@ -423,27 +642,52 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 academic_sources = await self._search_academic_sources(
                     task.input_data, task
                 )
+                library_turn = await self._search_library_sources(
+                    task.input_data, call_identity=call_identity
+                )
+                upload_texts = dict(library_turn.upload_texts)
+                upload_bearing_turn = bool(upload_texts)
+                merged_sources = _merge_live_and_library(academic_sources, library_turn)
                 # Only sources the tool boundary retrieved count, and when
                 # evidence is recorded only those that became evidence. Anything
                 # less is a failed run, never model-named or canned findings.
                 if not (
-                    academic_sources.get("data_source") == "mcp_tools"
-                    and academic_sources.get("sources")
+                    merged_sources.get("data_source") == "mcp_tools"
+                    and merged_sources.get("sources")
                 ):
-                    return self._failed_result(
-                        task,
-                        academic_sources,
-                        "INSUFFICIENT_EVIDENCE",
-                        str(
-                            academic_sources.get("error_code")
-                            or academic_sources.get("tool_outcome")
-                            or "no_sources_retrieved"
+                    return self._finalize_turn_result(
+                        self._failed_result(
+                            task,
+                            merged_sources,
+                            "INSUFFICIENT_EVIDENCE",
+                            str(
+                                merged_sources.get("error_code")
+                                or merged_sources.get("tool_outcome")
+                                or "no_sources_retrieved"
+                            ),
+                            is_upload_bearing=upload_bearing_turn,
                         ),
+                        shown_upload_passages=shown_upload_passages,
+                        is_upload_bearing=upload_bearing_turn,
                     )
-                selection = self._select_bounded_sources(
-                    task.input_data, academic_sources, task
+                selection = (
+                    self._select_bounded_sources(
+                        task.input_data,
+                        merged_sources,
+                        task,
+                        upload_texts=upload_texts,
+                    )
+                    if upload_texts
+                    else self._select_bounded_sources(
+                        task.input_data,
+                        merged_sources,
+                        task,
+                    )
                 )
-                diagnostics = selection.diagnostics.as_dict()
+                diagnostics = {
+                    **selection.diagnostics.as_dict(),
+                    **_library_diagnostics_patch(library_turn, selection=selection),
+                }
                 selected = selection.eligible_sources
                 if not selected:
                     reason = (
@@ -461,82 +705,176 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                         )
                         else "no_source_became_evidence"
                     )
-                    return self._failed_result(
-                        task,
-                        academic_sources,
-                        "INSUFFICIENT_EVIDENCE",
-                        reason,
-                        selection_diagnostics=diagnostics,
+                    return self._finalize_turn_result(
+                        self._failed_result(
+                            task,
+                            merged_sources,
+                            "INSUFFICIENT_EVIDENCE",
+                            reason,
+                            selection_diagnostics=diagnostics,
+                            is_upload_bearing=upload_bearing_turn,
+                        ),
+                        shown_upload_passages=shown_upload_passages,
+                        is_upload_bearing=upload_bearing_turn,
                     )
                 if not selection.prompt_entries:
-                    return self._failed_result(
-                        task,
-                        academic_sources,
-                        "INSUFFICIENT_EVIDENCE",
-                        "context_budget_exhausted",
-                        selection_diagnostics=diagnostics,
+                    return self._finalize_turn_result(
+                        self._failed_result(
+                            task,
+                            merged_sources,
+                            "INSUFFICIENT_EVIDENCE",
+                            "context_budget_exhausted",
+                            selection_diagnostics=diagnostics,
+                            is_upload_bearing=upload_bearing_turn,
+                        ),
+                        shown_upload_passages=shown_upload_passages,
+                        is_upload_bearing=upload_bearing_turn,
                     )
                 # Everything below sees only what the analysis was allowed to use.
-                grounded = {**academic_sources, "sources": selected}
+                grounded = {**merged_sources, "sources": selected}
                 full_text = await self._fetch_full_text_sources(selection, task)
                 selection = await self._apply_full_text_passages(
                     selection, full_text, query, task
                 )
-                diagnostics = selection.diagnostics.as_dict()
+                selection = await self._recheck_live_uploads(
+                    selection, upload_texts, call_identity=call_identity
+                )
+                selected = selection.eligible_sources
+                grounded = {**merged_sources, "sources": selected}
+                diagnostics = {
+                    **selection.diagnostics.as_dict(),
+                    **_library_diagnostics_patch(library_turn, selection=selection),
+                }
+                if not selection.prompt_entries:
+                    return self._finalize_turn_result(
+                        self._failed_result(
+                            task,
+                            merged_sources,
+                            "INSUFFICIENT_EVIDENCE",
+                            "uploaded_document_deleted",
+                            selection_diagnostics=diagnostics,
+                            full_text=full_text,
+                            is_upload_bearing=upload_bearing_turn,
+                        ),
+                        shown_upload_passages=shown_upload_passages,
+                        is_upload_bearing=upload_bearing_turn,
+                    )
+                shown_upload_passages = [
+                    (entry.evidence_id, upload_texts[entry.evidence_id])
+                    for entry in selection.prompt_entries
+                    if entry.is_upload
+                    and entry.evidence_id
+                    and entry.evidence_id in upload_texts
+                ]
                 try:
                     (
                         literature_analysis_dict,
                         rendered_prompt,
-                    ) = await self._analyze_literature_with_prompt(
-                        task.input_data,
-                        academic_sources,
-                        task,
-                        selection=selection,
+                    ) = (
+                        await self._analyze_literature_with_prompt(
+                            task.input_data,
+                            merged_sources,
+                            task,
+                            selection=selection,
+                            upload_texts=upload_texts,
+                        )
+                        if upload_texts
+                        else await self._analyze_literature_with_prompt(
+                            task.input_data,
+                            merged_sources,
+                            task,
+                            selection=selection,
+                        )
                     )
                 except LiteratureAnalysisError as error:
-                    return self._failed_result(
-                        task,
-                        grounded,
-                        "ANALYSIS_FAILED",
-                        str(error),
-                        selection_diagnostics=diagnostics,
-                        full_text=full_text,
+                    return self._finalize_turn_result(
+                        self._failed_result(
+                            task,
+                            grounded,
+                            "ANALYSIS_FAILED",
+                            str(error),
+                            selection_diagnostics=diagnostics,
+                            full_text=full_text,
+                            is_upload_bearing=upload_bearing_turn,
+                        ),
+                        shown_upload_passages=shown_upload_passages,
+                        is_upload_bearing=upload_bearing_turn,
                     )
                 validated = validate_literature_findings(
                     literature_analysis_dict.get("key_findings"),
                     selection,
                 )
+                raw_gaps = literature_analysis_dict.get("research_gaps", [])
+                raw_methods = literature_analysis_dict.get("methodologies_used", [])
+                raw_quality = literature_analysis_dict.get("quality_assessment", "")
+                if (
+                    not isinstance(raw_gaps, list)
+                    or not all(isinstance(g, str) for g in raw_gaps)
+                    or not isinstance(raw_methods, list)
+                    or not all(isinstance(m, str) for m in raw_methods)
+                    or not isinstance(raw_quality, str)
+                ):
+                    from src.agents.schemas import LiteratureAnalysisSchema
+
+                    LiteratureAnalysisSchema(
+                        sources=[],
+                        key_findings=validated.key_findings,
+                        research_gaps=raw_gaps,
+                        methodologies_used=raw_methods,
+                        quality_assessment=raw_quality,
+                    )
+                (
+                    key_findings,
+                    finding_sources,
+                    ungrounded_findings,
+                    gaps,
+                    methodologies_used,
+                    quality_assessment,
+                    withheld_count,
+                ) = _apply_verbatim_withholding_to_analysis(
+                    validated,
+                    list(raw_gaps),
+                    list(raw_methods),
+                    str(raw_quality),
+                    shown_upload_passages,
+                )
                 diagnostics = {
                     **diagnostics,
+                    **_library_diagnostics_patch(
+                        library_turn,
+                        selection=selection,
+                        upload_verbatim_withheld=withheld_count,
+                    ),
                     "findings_total": validated.findings_total,
                     "findings_grounded": validated.findings_grounded,
                     "refs_not_shown": validated.refs_not_shown,
                     "refs_unknown": validated.refs_unknown,
                 }
-                if not validated.key_findings:
-                    return self._failed_result(
-                        task,
-                        grounded,
-                        "ANALYSIS_FAILED",
-                        "no_grounded_finding",
-                        selection_diagnostics=diagnostics,
-                        full_text=full_text,
-                        ungrounded_findings=validated.ungrounded_findings,
-                        finding_sources=[],
-                        sources_cited=[],
+                if not key_findings:
+                    return self._finalize_turn_result(
+                        self._failed_result(
+                            task,
+                            grounded,
+                            "ANALYSIS_FAILED",
+                            "no_grounded_finding",
+                            selection_diagnostics=diagnostics,
+                            full_text=full_text,
+                            ungrounded_findings=ungrounded_findings,
+                            finding_sources=[],
+                            sources_cited=[],
+                            is_upload_bearing=upload_bearing_turn,
+                        ),
+                        shown_upload_passages=shown_upload_passages,
+                        is_upload_bearing=upload_bearing_turn,
                     )
                 from src.agents.schemas import LiteratureAnalysisSchema
 
                 literature_analysis = LiteratureAnalysisSchema(
                     sources=[],
-                    key_findings=validated.key_findings,
-                    research_gaps=literature_analysis_dict.get("research_gaps", []),
-                    methodologies_used=literature_analysis_dict.get(
-                        "methodologies_used", []
-                    ),
-                    quality_assessment=literature_analysis_dict.get(
-                        "quality_assessment", ""
-                    ),
+                    key_findings=key_findings,
+                    research_gaps=gaps,
+                    methodologies_used=methodologies_used,
+                    quality_assessment=quality_assessment,
                 )
 
                 doi_confirmation = await self._confirm_cited_source_dois(
@@ -562,30 +900,30 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 sources=ranked_sources,
                 quality=literature_analysis.quality_assessment,
                 findings=literature_analysis.key_findings,
-                mcp_data_quality=academic_sources.get("success", False),
+                mcp_data_quality=merged_sources.get("success", False),
             )
 
             output = {
                 "sources_found": ranked_sources,
                 "sources_cited": validated.sources_cited,
                 "key_findings": literature_analysis.key_findings,
-                "finding_sources": validated.finding_sources,
-                "ungrounded_findings": validated.ungrounded_findings,
+                "finding_sources": finding_sources,
+                "ungrounded_findings": ungrounded_findings,
                 "research_gaps": gaps,
                 "gap_analysis": gap_analysis,
                 "methodologies_used": literature_analysis.methodologies_used,
                 "quality_assessment": literature_analysis.quality_assessment,
-                "search_strategy": academic_sources.get(
+                "search_strategy": merged_sources.get(
                     "search_strategy", "Multi-database academic search"
                 ),
                 "total_sources": len(ranked_sources),
-                "databases_searched": academic_sources.get("databases_searched", []),
+                "databases_searched": merged_sources.get("databases_searched", []),
                 "formatted_citations": formatted_citations,
                 "analysis_status": "grounded",
                 "evidence_status": "recorded"
-                if "recorded" in (academic_sources.get("source_evidence") or {})
+                if "recorded" in (merged_sources.get("source_evidence") or {})
                 else "not_recorded",
-                "source_evidence": academic_sources.get("source_evidence", {}),
+                "source_evidence": merged_sources.get("source_evidence", {}),
                 "full_text": full_text,
                 "doi_confirmation": doi_confirmation,
                 "selection_diagnostics": diagnostics,
@@ -594,7 +932,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 # fallback set `success: True` -- so a fabricated stand-in was
                 # labelled `mcp_tools`. The flag is now trustworthy, and taking
                 # the label from its source removes the inference entirely.
-                "data_source": academic_sources["data_source"],
+                "data_source": merged_sources["data_source"],
                 "mcp_integration_status": self._get_mcp_status(),
             }
 
@@ -606,18 +944,22 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                     "search_strategy", "search"
                 )
 
-            result = AgentResult(
-                task_id=task.id,
-                status="success",
-                output=output,
-                confidence=confidence,
-                execution_time=0.0,  # Would be calculated in real implementation
-                metadata=self.build_execution_metadata(
-                    sources_count=len(ranked_sources),
-                    gaps_identified=len(gaps),
-                    selection_truncated=selection.diagnostics.truncated_count,
-                    selection_omitted=selection.diagnostics.omitted_count,
+            result = self._finalize_turn_result(
+                AgentResult(
+                    task_id=task.id,
+                    status="success",
+                    output=output,
+                    confidence=confidence,
+                    execution_time=0.0,  # Would be calculated in real implementation
+                    metadata=self.build_execution_metadata(
+                        sources_count=len(ranked_sources),
+                        gaps_identified=len(gaps),
+                        selection_truncated=selection.diagnostics.truncated_count,
+                        selection_omitted=selection.diagnostics.omitted_count,
+                    ),
                 ),
+                shown_upload_passages=shown_upload_passages,
+                is_upload_bearing=upload_bearing_turn,
             )
 
             if cache_key is not None:
@@ -630,11 +972,33 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         except (BudgetExceededError, asyncio.CancelledError):
             raise
         except Exception as e:
-            self.log_error(f"Literature review failed: {e!s}")
-            failed = self.handle_error(task, e)
+            if upload_bearing_turn:
+                self.log_error(
+                    "literature_review_failed",
+                    error_type=type(e).__name__,
+                    error_code="WORKER_EXCEPTION",
+                )
+                failed = AgentResult(
+                    task_id=task.id,
+                    status="failed",
+                    output={
+                        "error": type(e).__name__,
+                        "error_type": type(e).__name__,
+                    },
+                    confidence=0.0,
+                    execution_time=0.0,
+                    metadata=self.build_execution_metadata(task_type=task.agent_type),
+                )
+            else:
+                self.log_error(f"Literature review failed: {e!s}")
+                failed = self.handle_error(task, e)
             if full_text is not None:
                 failed.output["full_text"] = full_text
-            return failed
+            return self._finalize_turn_result(
+                failed,
+                shown_upload_passages=shown_upload_passages,
+                is_upload_bearing=upload_bearing_turn,
+            )
 
     async def validate_result(self, result: AgentResult) -> bool:
         """
@@ -995,6 +1359,178 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         )
         return result
 
+    async def _search_library_sources(
+        self,
+        input_data: dict[str, Any],
+        *,
+        call_identity: ToolCallIdentity,
+    ) -> _LibrarySearchTurn:
+        """Optionally query the persistent passage library without risking a budget breach."""
+        mcp = self.mcp_integration
+        if mcp is None or not getattr(mcp, "has_library_support", False):
+            return _empty_library_turn(skipped_reason="unavailable")
+
+        allowlist = self.config.get("tool_allowlist")
+        if allowlist is None or TOOL_LIBRARY_SEARCH not in allowlist:
+            return _empty_library_turn(skipped_reason="not_allowlisted")
+
+        has_grant = getattr(mcp, "has_grant", None)
+        if callable(has_grant) and not has_grant(
+            TOOL_LIBRARY_SEARCH, identity=call_identity
+        ):
+            return _empty_library_turn(skipped_reason="no_grant")
+
+        include_uploads = True
+        uploads_skipped_reason: str | None = None
+        if content_tracing_enabled():
+            include_uploads = False
+            uploads_skipped_reason = "tracing_enabled"
+        else:
+            has_cipher = getattr(mcp, "has_upload_cipher", None)
+            if callable(has_cipher) and not has_cipher():
+                include_uploads = False
+                uploads_skipped_reason = "no_cipher"
+
+        library_query = str(input_data.get("query") or "").strip()[
+            :LIBRARY_SEARCH_MAX_QUERY_CHARS
+        ]
+        try:
+            library_request = LibrarySearchInput(
+                query=library_query,
+                k=DEFAULT_LIBRARY_SEARCH_K,
+                year_start=input_data.get("year_start"),
+                year_end=input_data.get("year_end"),
+                include_uploads=include_uploads,
+            )
+        except ValidationError:
+            return _empty_library_turn(
+                skipped_reason="invalid_input",
+                uploads_skipped_reason=uploads_skipped_reason,
+            )
+
+        raw = await mcp.search_library(
+            library_request,
+            identity=call_identity,
+        )
+        return _LibrarySearchTurn(
+            sources=list(raw.get("sources") or ()),
+            source_evidence=dict(raw.get("source_evidence") or {}),
+            upload_texts=dict(raw.get("upload_texts") or {}),
+            library_candidates=int(raw.get("library_candidates", 0)),
+            dropped_unverifiable=int(raw.get("dropped_unverifiable", 0)),
+            skipped_reason=raw.get("skipped_reason"),
+            uploads_skipped_reason=(
+                uploads_skipped_reason or raw.get("uploads_skipped_reason")
+            ),
+            tool_invocation_id=raw.get("tool_invocation_id"),
+        )
+
+    @staticmethod
+    def _filter_live_upload_entries(
+        entries: Sequence[PromptSourceEntry],
+        live_ids: set[str],
+        upload_texts: dict[str, str],
+    ) -> tuple[list[PromptSourceEntry], set[str]]:
+        kept_entries: list[PromptSourceEntry] = []
+        dropped_refs: set[str] = set()
+        for entry in entries:
+            if entry.is_upload and entry.document_id not in live_ids:
+                dropped_refs.add(entry.ref)
+                if entry.evidence_id:
+                    upload_texts.pop(entry.evidence_id, None)
+                continue
+            kept_entries.append(replace(entry, index=len(kept_entries) + 1))
+        return kept_entries, dropped_refs
+
+    async def _recheck_live_uploads(
+        self,
+        selection: BoundedSelectionResult,
+        upload_texts: dict[str, str],
+        *,
+        call_identity: ToolCallIdentity,
+    ) -> BoundedSelectionResult:
+        """Drop upload entries whose backing document was deleted or expired before model dispatch."""
+        shown_doc_ids: list[uuid.UUID] = []
+        for entry in selection.prompt_entries:
+            if entry.is_upload and entry.document_id:
+                with suppress(ValueError):
+                    shown_doc_ids.append(uuid.UUID(entry.document_id))
+        checker = getattr(self.mcp_integration, "live_document_ids", None)
+        if not shown_doc_ids or not callable(checker):
+            return selection
+
+        live_ids = {
+            str(doc_id)
+            for doc_id in await checker(shown_doc_ids, identity=call_identity)
+        }
+        kept_entries, dropped_refs = self._filter_live_upload_entries(
+            selection.prompt_entries, live_ids, upload_texts
+        )
+        if not dropped_refs:
+            return selection
+
+        kept_eligible = [
+            src
+            for src in selection.eligible_sources
+            if src.get("ref") not in dropped_refs
+        ]
+        has_upload = any(entry.is_upload for entry in kept_entries)
+        if not kept_entries:
+            rendered_sources = "No sources found."
+            evidence_tokens_used = 0
+        elif has_upload:
+            evidence_tokens_used = estimate_prompt_tokens(
+                render_selection_sources(
+                    BoundedSelectionResult(
+                        eligible_sources=kept_eligible,
+                        prompt_entries=kept_entries,
+                        rendered_sources="",
+                        diagnostics=selection.diagnostics,
+                    ),
+                    upload_texts=upload_texts,
+                )
+            )
+            rendered_sources = ""
+        else:
+            rendered_sources = "\n\n".join(e.rendered_block for e in kept_entries)
+            evidence_tokens_used = estimate_prompt_tokens(rendered_sources)
+
+        updated_diag = replace(
+            selection.diagnostics,
+            selected_count=len(kept_entries),
+            evidence_tokens_used=evidence_tokens_used,
+            prompt_tokens_estimated=(
+                selection.diagnostics.instruction_tokens + evidence_tokens_used
+            ),
+        )
+        return BoundedSelectionResult(
+            eligible_sources=kept_eligible,
+            prompt_entries=kept_entries,
+            rendered_sources=rendered_sources,
+            diagnostics=updated_diag,
+        )
+
+    @staticmethod
+    def _finalize_turn_result(
+        result: AgentResult,
+        *,
+        shown_upload_passages: Sequence[tuple[str, str]],
+        is_upload_bearing: bool,
+    ) -> AgentResult:
+        """Run on every return path before anything is logged, cached, or returned."""
+        del is_upload_bearing
+        if not shown_upload_passages:
+            return result
+        scrubbed_output = scrub_structure_verbatim(result.output, shown_upload_passages)
+        return AgentResult(
+            task_id=result.task_id,
+            status=result.status,
+            output=scrubbed_output,
+            confidence=result.confidence,
+            execution_time=result.execution_time,
+            metadata=result.metadata,
+        )
+
     @staticmethod
     def _no_evidence_search(reason: str) -> dict[str, Any]:
         return {
@@ -1046,7 +1582,11 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         return DEFAULT_OUTPUT_TOKEN_RESERVE
 
     def _resolve_evidence_budget(
-        self, input_data: dict[str, Any], task: AgentTask | None
+        self,
+        input_data: dict[str, Any],
+        task: AgentTask | None,
+        *,
+        has_upload_candidates: bool = False,
     ) -> tuple[int, int, int, int, int | None]:
         """Compute ``(context_window, output_reserve, instruction_tokens, evidence_budget, budget_cap)``."""
         context_window = self._resolve_context_window(task)
@@ -1054,7 +1594,12 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         # Render with a sentinel space so the <RETRIEVED_SOURCES> wrapper is counted too.
         wrapper_prompt = self._with_brief(
             render_agent_prompt(
-                self.get_agent_type(), {**input_data, "found_sources": " "}
+                self.get_agent_type(),
+                {
+                    **input_data,
+                    "found_sources": " ",
+                    "has_upload_passages": has_upload_candidates,
+                },
             ),
             task,
         )
@@ -1095,19 +1640,28 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         input_data: dict[str, Any],
         academic_sources: dict[str, Any],
         task: AgentTask | None,
+        *,
+        upload_texts: Mapping[str, str] | None = None,
     ) -> BoundedSelectionResult:
+        sources = academic_sources.get("sources") or []
+        has_upload_candidates = any(
+            isinstance(src, Mapping) and src.get("retrieved_from") == "library_upload"
+            for src in sources
+        )
         (
             context_window,
             output_reserve,
             instruction_tokens,
             evidence_budget,
             budget_cap,
-        ) = self._resolve_evidence_budget(input_data, task)
+        ) = self._resolve_evidence_budget(
+            input_data, task, has_upload_candidates=has_upload_candidates
+        )
         max_prompt_sources = int(
             self.config.get("max_prompt_sources", DEFAULT_MAX_PROMPT_SOURCES)
         )
         result = select_bounded_sources(
-            academic_sources.get("sources") or [],
+            sources,
             query=str(input_data.get("query") or ""),
             evidence_budget_tokens=evidence_budget,
             source_evidence=academic_sources.get("source_evidence"),
@@ -1118,6 +1672,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             budget_cap_tokens=budget_cap,
             output_reserve_tokens=output_reserve,
             instruction_tokens=instruction_tokens,
+            upload_texts=upload_texts,
         )
         diag = result.diagnostics
         record_literature_selection(
@@ -1144,12 +1699,20 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         task: AgentTask,
         *,
         selection: BoundedSelectionResult | None = None,
+        upload_texts: Mapping[str, str] | None = None,
     ) -> tuple[dict[str, Any], RenderedPrompt]:
         """Analyze literature using tracked prompt verification and return the binding."""
         if selection is None:
-            selection = self._select_bounded_sources(input_data, academic_sources, task)
+            selection = self._select_bounded_sources(
+                input_data, academic_sources, task, upload_texts=upload_texts
+            )
         enhanced_input = input_data.copy()
-        enhanced_input["found_sources"] = selection.rendered_sources
+        enhanced_input["found_sources"] = render_selection_sources(
+            selection, upload_texts=upload_texts
+        )
+        enhanced_input["has_upload_passages"] = any(
+            entry.is_upload for entry in selection.prompt_entries
+        )
 
         (
             content,
@@ -1202,11 +1765,19 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         ungrounded_findings: list[dict[str, str]] | None = None,
         finding_sources: list[dict[str, Any]] | None = None,
         sources_cited: list[dict[str, Any]] | None = None,
+        is_upload_bearing: bool = False,
     ) -> AgentResult:
         """A failed result that carries what was retrieved and why it stopped."""
-        self.log_warning(
-            "literature_review_failed", error_code=error_code, reason=reason
-        )
+        if is_upload_bearing:
+            self.log_warning(
+                "literature_review_failed",
+                error_code=error_code,
+                error_type="AgentFailure",
+            )
+        else:
+            self.log_warning(
+                "literature_review_failed", error_code=error_code, reason=reason
+            )
         retrieved = (
             []
             if error_code == "INSUFFICIENT_EVIDENCE"
@@ -1976,7 +2547,11 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         if not self.mcp_integration:
             return {"success": False, "citations": []}
 
-        sources = academic_sources.get("sources", [])
+        sources = [
+            s
+            for s in academic_sources.get("sources", [])
+            if s.get("retrieved_from") != "library_upload"
+        ]
         if not sources:
             return {"success": True, "citations": []}
 

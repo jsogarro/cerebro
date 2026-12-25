@@ -402,6 +402,16 @@ class BudgetLedger:
         """Unspent, unreserved token headroom left in this ledger."""
         return max(0, self._max_tokens - self.tokens_used - self._reserved_tokens)
 
+    @property
+    def max_tool_invocations(self) -> int:
+        """Configured maximum tool invocations for this ledger."""
+        return self._max_tools
+
+    @property
+    def remaining_tool_invocations(self) -> int:
+        """Unspent tool invocations left before breaching this ledger."""
+        return max(0, self._max_tools - self.tool_invocations)
+
     def ensure_not_exceeded(self) -> None:
         if self.exceeded is not None:
             raise self.exceeded

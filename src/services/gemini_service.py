@@ -205,21 +205,54 @@ class GeminiService:
         try:
             target_model = self._model_for(requested_model)
             invoke_kwargs = _invoke_kwargs(options)
+        except BaseException as exc:
+            from src.ai_brain.providers.base_provider import (
+                log_sanitized_provider_error,
+            )
+
+            if isinstance(exc, Exception) and _is_provider_side(exc):
+                self.circuit.record_failure(datetime.now(UTC), epoch=epoch)
+            else:
+                self.circuit.record_abandoned()
+            log_sanitized_provider_error(logger, "gemini_api_error", "Gemini", exc)
+            if record_metrics and isinstance(exc, Exception):
+                self._record_call(
+                    None, started, success=False, model_name=effective_model
+                )
+            raise
+        try:
             async with self.rate_limiter.acquire():
                 message = await target_model.ainvoke(prompt, **invoke_kwargs)
             result = _result_from(message)
         except BaseException as exc:
+            from src.ai_brain.providers.base_provider import (
+                ProviderHttpError,
+                log_sanitized_provider_error,
+            )
+
             if isinstance(exc, Exception) and _is_provider_side(exc):
                 self.circuit.record_failure(datetime.now(UTC), epoch=epoch)
             else:
                 # Cancelled or caller-caused: no evidence about the provider,
                 # but a half-open trial slot must still go back.
                 self.circuit.record_abandoned()
-            logger.error("gemini_api_error", error=str(exc))
+            safe_error = log_sanitized_provider_error(
+                logger, "gemini_api_error", "Gemini", exc
+            )
             if record_metrics and isinstance(exc, Exception):
                 self._record_call(
                     None, started, success=False, model_name=effective_model
                 )
+            if (
+                isinstance(exc, Exception)
+                and not isinstance(exc, (GeminiCircuitOpenError, ProviderHttpError))
+                and (
+                    hasattr(exc, "response")
+                    or isinstance(getattr(exc, "status_code", None), int)
+                    or isinstance(getattr(exc, "code", None), int)
+                )
+            ):
+                raise ProviderHttpError(safe_error) from None
             raise
         self.circuit.record_success(epoch=epoch)
         if record_metrics:

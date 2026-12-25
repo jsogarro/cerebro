@@ -20,6 +20,8 @@ from .base_provider import (
     ModelRequest,
     ModelResponse,
     ProviderHealthStatus,
+    ProviderHttpError,
+    log_sanitized_provider_error,
 )
 
 if TYPE_CHECKING:
@@ -333,8 +335,12 @@ class OpenRouterProvider(BaseProvider):
             IndexError,
             TypeError,
         ) as e:
-            logger.error("OpenRouter generation failed", error=str(e), exc_info=True)
-            return self._create_error_response(request, e, "generation_error")
+            safe_error = log_sanitized_provider_error(
+                logger, "OpenRouter generation failed", "OpenRouter", e
+            )
+            return self._create_error_response(
+                request, ProviderHttpError(safe_error), "generation_error"
+            )
 
     def _build_request_payload(
         self, request: ModelRequest, model_name: str
@@ -398,6 +404,10 @@ class OpenRouterProvider(BaseProvider):
             self.api_endpoint, headers=headers, json=payload
         )
 
+        status_code = getattr(response, "status_code", None)
+        if isinstance(status_code, int) and status_code != 200:
+            await response.aread()
+            raise ProviderHttpError.from_response("OpenRouter", response)
         response.raise_for_status()
         json_response: dict[str, Any] = response.json()
         return json_response

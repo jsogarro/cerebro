@@ -74,7 +74,8 @@ async def test_llama_api_status_error_is_still_an_error_response():
     )
     response = await provider.generate(_request())
     assert response.success is False
-    assert "boom" in response.error_message
+    assert "500" in response.error_message
+    assert "boom" not in response.error_message
 
 
 async def test_deepseek_api_status_error_is_still_an_error_response():
@@ -85,7 +86,8 @@ async def test_deepseek_api_status_error_is_still_an_error_response():
     )
     response = await provider.generate(_request())
     assert response.success is False
-    assert "boom" in response.error_message
+    assert "500" in response.error_message
+    assert "boom" not in response.error_message
 
 
 # --- providers: stream() ------------------------------------------------------
