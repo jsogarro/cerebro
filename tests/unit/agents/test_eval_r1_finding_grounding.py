@@ -38,9 +38,7 @@ class _StubRegistry:
 
 
 class _StubRouter:
-    def __init__(
-        self, provider: _StubProvider, *, extra_prompt_tokens: int = 1
-    ) -> None:
+    def __init__(self, provider: _StubProvider, *, extra_prompt_tokens: int = 1) -> None:
         self.registry = _StubRegistry(provider)
         self._provider = provider
         self._extra_prompt_tokens = extra_prompt_tokens
@@ -58,13 +56,9 @@ class _StubRouter:
             if is_r1
             else [f"Stub baseline finding ({refs[0]})."]
         )
-        prompt_tokens = (
-            estimate_prompt_tokens(request.prompt) + self._extra_prompt_tokens
-        )
+        prompt_tokens = estimate_prompt_tokens(request.prompt) + self._extra_prompt_tokens
         completion_tokens = request.max_tokens
-        cost = self._provider.estimate_cost(
-            prompt_tokens, completion_tokens, "stub-model"
-        )
+        cost = self._provider.estimate_cost(prompt_tokens, completion_tokens, "stub-model")
         return ModelResponse(
             request_id=f"req-{len(self.calls)}",
             model_name="stub-model",
@@ -127,9 +121,7 @@ async def test_live_cost_cap_refuses_call_before_provider_when_worst_case_exceed
         "domains": list(spec.domains),
         "max_sources": spec.max_sources,
     }
-    probe_selection = probe_agent._select_bounded_sources(
-        probe_input, stub_search, None
-    )
+    probe_selection = probe_agent._select_bounded_sources(probe_input, stub_search, None)
     baseline_prompt = eval_mod._render_baseline_v110_prompt(
         {**probe_input, "found_sources": probe_selection.rendered_sources}
     )

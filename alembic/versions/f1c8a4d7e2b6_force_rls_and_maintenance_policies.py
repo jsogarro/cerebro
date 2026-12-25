@@ -80,9 +80,7 @@ BARE_CAST_TABLES = (
     "agent_claim_supports",
     "agent_execution_authorities",
 )
-_NULLIF = (
-    "organization_id = NULLIF(current_setting('app.current_org_id', true), '')::uuid"
-)
+_NULLIF = "organization_id = NULLIF(current_setting('app.current_org_id', true), '')::uuid"
 _BARE = "organization_id = current_setting('app.current_org_id', true)::uuid"
 
 # Only the columns the relay writes: a row must never change tenant.
@@ -103,18 +101,8 @@ _MAINTENANCE_POLICIES = (
     ("uploaded_documents", "SELECT", "expires_at <= now()", "SELECT, DELETE"),
     ("uploaded_documents", "DELETE", "expires_at <= now()", "SELECT, DELETE"),
     # One day is the lower bound any retention window can have.
-    (
-        "egress_events",
-        "SELECT",
-        "created_at <= now() - interval '1 day'",
-        "SELECT, DELETE",
-    ),
-    (
-        "egress_events",
-        "DELETE",
-        "created_at <= now() - interval '1 day'",
-        "SELECT, DELETE",
-    ),
+    ("egress_events", "SELECT", "created_at <= now() - interval '1 day'", "SELECT, DELETE"),
+    ("egress_events", "DELETE", "created_at <= now() - interval '1 day'", "SELECT, DELETE"),
 )
 
 
@@ -146,9 +134,7 @@ def upgrade() -> None:
             f"CREATE POLICY tenant_isolation_{table} ON {table} USING ({_NULLIF})"
         )
     for table in TENANT_TABLES:
-        op.execute(
-            f"ALTER POLICY tenant_isolation_{table} ON {table} USING ({_NULLIF})"
-        )
+        op.execute(f"ALTER POLICY tenant_isolation_{table} ON {table} USING ({_NULLIF})")
         op.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
     for table, _predicate in _PURGE_POLICIES:
         for command in ("select", "delete"):
@@ -182,9 +168,7 @@ def downgrade() -> None:
     for table in TENANT_TABLES:
         op.execute(f"ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY")
         predicate = _BARE if table in BARE_CAST_TABLES else _NULLIF
-        op.execute(
-            f"ALTER POLICY tenant_isolation_{table} ON {table} USING ({predicate})"
-        )
+        op.execute(f"ALTER POLICY tenant_isolation_{table} ON {table} USING ({predicate})")
     for table in NEW_POLICY_TABLES:
         op.execute(f"DROP POLICY tenant_isolation_{table} ON {table}")
         op.execute(f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY")

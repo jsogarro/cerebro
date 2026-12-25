@@ -117,7 +117,6 @@ class _HardCappedEvalAgent(LiteratureReviewAgent):
             ),
         )
 
-
 _DRY_RUN_QUERIES: tuple[dict[str, Any], ...] = (
     {"query": "graph neural networks inflation forecasting", "domains": ["economics"]},
     {"query": "retrieval augmented generation faithfulness", "domains": ["ai"]},

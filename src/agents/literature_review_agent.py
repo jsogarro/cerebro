@@ -794,7 +794,9 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         )
         return not resolved.durable
 
-    def _admitted_prompt_pin_key(self, task: AgentTask) -> dict[str, str | None] | None:
+    def _admitted_prompt_pin_key(
+        self, task: AgentTask
+    ) -> dict[str, str | None] | None:
         context = task.context or {}
         run_id = context.get(RUN_ID_CONTEXT_KEY)
         has_run_id = isinstance(run_id, str) and bool(run_id.strip())
