@@ -87,6 +87,7 @@ from src.core.tools import (
     ToolOutcome,
     ToolOutcomeStatus,
 )
+from src.core.tools.outbound import OUTBOUND_TOOL_MAX_INPUT_TRUST
 from src.security.content_sanitizer import ContentSanitizer
 
 logger = get_logger()
@@ -136,15 +137,12 @@ decorative.
 """
 
 MCP_MAX_INPUT_TRUST = TrustClassification.EXTERNAL_UNTRUSTED
-"""The ceiling declared for every MCP operation.
+"""Default input-trust ceiling for MCP operations without a stricter per-tool cap.
 
-`derived_untrusted` is model-rewritten text. Letting it reach these tools means
-a model can put content it generated -- from a poisoned source it just read --
-into an outbound query, or into a statistics summary that feeds the next
-prompt. That is the indirect-injection-to-exfiltration path this wave's threat
-model names. Declared statically here, never read off the call: packet
-4A demonstrated that a ceiling taken from the invocation allows all five trust
-levels and cannot fail.
+Free-text outbound tools declare a tighter ceiling in
+:data:`~src.core.tools.outbound.OUTBOUND_TOOL_MAX_INPUT_TRUST` so retrieved
+external text cannot steer outbound query arguments. ``derived_untrusted`` is
+refused across all MCP operations.
 """
 
 MCP_OUTPUT_TRUST = TrustClassification.EXTERNAL_UNTRUSTED
@@ -786,7 +784,9 @@ class MCPIntegration:
                             tool_name=spec.name,
                             policy=SelfIssuedPolicy(
                                 sensitivity=spec.sensitivity,
-                                max_input_trust=MCP_MAX_INPUT_TRUST,
+                                max_input_trust=OUTBOUND_TOOL_MAX_INPUT_TRUST.get(
+                                    spec.name, MCP_MAX_INPUT_TRUST
+                                ),
                                 tool_versions=(spec.version,),
                                 allowed_hosts=allowed_hosts,
                             ),
@@ -801,7 +801,9 @@ class MCPIntegration:
                         tool_name=spec.name,
                         policy=SelfIssuedPolicy(
                             sensitivity=spec.sensitivity,
-                            max_input_trust=MCP_MAX_INPUT_TRUST,
+                            max_input_trust=OUTBOUND_TOOL_MAX_INPUT_TRUST.get(
+                                spec.name, MCP_MAX_INPUT_TRUST
+                            ),
                             tool_versions=(spec.version,),
                             allowed_hosts=spec.outbound_hosts,
                         ),

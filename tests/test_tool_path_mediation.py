@@ -788,6 +788,114 @@ class TestTheCapabilityCheckIsNotVacuous:
         assert client.search_academic.await_count == 0
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("bounded", [False, True])
+    async def test_external_untrusted_input_is_refused_by_academic_search_self_issue(
+        self, bounded: bool
+    ) -> None:
+        """Free-text outbound search rejects EXTERNAL_UNTRUSTED on both self-issue paths."""
+        from src.agents.tools.mediation import SelfIssueLimits
+        from src.core.contracts.capabilities import CapabilityDenialReason
+        from src.core.contracts.trust import TrustClassification
+        from src.core.tools.outbound import ACADEMIC_SEARCH_OUTBOUND_HOSTS
+
+        client = _healthy_client()
+        client.search_academic.return_value = {"success": True, "results": []}
+        limits = (
+            SelfIssueLimits(
+                tools=frozenset({TOOL_ACADEMIC_SEARCH}),
+                hosts=frozenset(ACADEMIC_SEARCH_OUTBOUND_HOSTS),
+                not_after=datetime.now(UTC) + timedelta(minutes=5),
+            )
+            if bounded
+            else None
+        )
+        integration = MCPIntegration(
+            mcp_client=client,
+            enable_fallback=False,
+            self_issue_limits=limits,
+        )
+
+        result = await integration.search_academic_sources(
+            query="untrusted abstract text",
+            identity=_identity(),
+            input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+        )
+
+        assert result["success"] is False
+        assert result["tool_outcome"] == ToolOutcomeStatus.DENIED.value
+        assert (
+            result["detail"] == CapabilityDenialReason.INPUT_TRUST_EXCEEDS_GRANT.value
+        )
+        assert client.search_academic.await_count == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bounded", [False, True])
+    async def test_closed_shape_outbound_tools_allow_external_untrusted_on_self_issue(
+        self, bounded: bool, tmp_path: Any
+    ) -> None:
+        """DOI resolution and source.fetch keep EXTERNAL_UNTRUSTED on both self-issue paths."""
+        from src.agents.integrations.mcp_tool_specs import (
+            TOOL_RESOLVE_DOI,
+            TOOL_SOURCE_FETCH,
+        )
+        from src.agents.tools.mediation import SelfIssueLimits
+        from src.core.acquisition.fetch_tool import FetchedSource, SourceFetchInput
+        from src.core.acquisition.snapshots import FilesystemSnapshotStore
+        from src.core.contracts.trust import TrustClassification
+        from src.core.tools.outbound import (
+            CITATION_OUTBOUND_HOSTS,
+            SOURCE_FETCH_OUTBOUND_HOSTS,
+        )
+        from src.core.tools.spec import ToolCallContext
+
+        client = _healthy_client()
+        client.resolve_doi.return_value = {
+            "resolved": True,
+            "reason": None,
+            "record": {"crossref_doi": "10.1234/example", "title": "Example"},
+        }
+
+        async def _stub_fetcher(
+            request: SourceFetchInput, _context: ToolCallContext
+        ) -> FetchedSource:
+            return FetchedSource(
+                content=b"plain text",
+                media_type="text/plain",
+                final_uri=request.source_uri,
+            )
+
+        limits = (
+            SelfIssueLimits(
+                tools=frozenset({TOOL_RESOLVE_DOI, TOOL_SOURCE_FETCH}),
+                hosts=frozenset(CITATION_OUTBOUND_HOSTS)
+                | frozenset(SOURCE_FETCH_OUTBOUND_HOSTS),
+                not_after=datetime.now(UTC) + timedelta(minutes=5),
+            )
+            if bounded
+            else None
+        )
+        integration = MCPIntegration(
+            mcp_client=client,
+            enable_fallback=False,
+            self_issue_limits=limits,
+            snapshot_store=FilesystemSnapshotStore(root=tmp_path),
+            source_fetcher=_stub_fetcher,
+        )
+
+        doi_result = await integration.resolve_doi(
+            "10.1234/example",
+            identity=_identity(),
+        )
+        assert doi_result["resolved"] is True
+
+        fetch_result = await integration.fetch_source(
+            "https://arxiv.org/pdf/2401.00001",
+            identity=_identity(),
+            input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+        )
+        assert fetch_result["success"] is True
+
+    @pytest.mark.asyncio
     async def test_input_at_or_below_the_ceiling_is_allowed(self) -> None:
         """The other half — the ceiling must not refuse everything either."""
 
@@ -798,9 +906,9 @@ class TestTheCapabilityCheckIsNotVacuous:
         integration = MCPIntegration(mcp_client=client)
 
         result = await integration.search_academic_sources(
-            query="a paper abstract",
+            query="a user query",
             identity=_identity(),
-            input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+            input_trust=TrustClassification.USER_SUPPLIED,
         )
 
         assert result["success"] is True

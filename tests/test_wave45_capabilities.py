@@ -8,6 +8,10 @@ import pytest
 
 from src.core.capabilities.issuer import PlanCapabilityIssuer
 from src.core.contracts import (
+    CapabilityDecision,
+    CapabilityDecisionEffect,
+    CapabilityDenialReason,
+    CapabilityRequest,
     ExecutionBudget,
     FallbackMode,
     ProviderModelPolicy,
@@ -16,6 +20,7 @@ from src.core.contracts import (
     SensitivityClass,
     TrustClassification,
     WorkerAssignment,
+    decide_capability,
 )
 from src.models.execution_authority import ExecutionAuthorityBinding
 
@@ -25,6 +30,8 @@ NOW = datetime(2026, 9, 1, 12, 0, tzinfo=UTC)
 def _worker(
     worker_id: str,
     tools: tuple[str, ...],
+    *,
+    allowed_outbound_hosts: tuple[str, ...] = (),
 ) -> WorkerAssignment:
     return WorkerAssignment(
         worker_id=worker_id,
@@ -33,6 +40,7 @@ def _worker(
         output_schema={},
         permission_scopes=("research:read",),
         tool_allowlist=tools,
+        allowed_outbound_hosts=allowed_outbound_hosts,
     )
 
 
@@ -110,9 +118,14 @@ def test_issue_returns_one_static_safe_grant_per_allowlisted_tool() -> None:
     assert by_tool["mcp.format_citations"].sensitivity is SensitivityClass.EXTERNAL_READ
     assert by_tool["arithmetic"].sensitivity is SensitivityClass.READ_ONLY
     assert all(grant.allowed_hosts == () for grant in grants)
-    assert all(
-        grant.max_input_trust is TrustClassification.EXTERNAL_UNTRUSTED
-        for grant in grants
+    assert by_tool["mcp.academic_search"].max_input_trust is (
+        TrustClassification.USER_SUPPLIED
+    )
+    assert by_tool["mcp.format_citations"].max_input_trust is (
+        TrustClassification.EXTERNAL_UNTRUSTED
+    )
+    assert by_tool["arithmetic"].max_input_trust is (
+        TrustClassification.EXTERNAL_UNTRUSTED
     )
     assert all(grant.tool_versions == ("1.0.0",) for grant in grants)
     assert all(not grant.requires_approval for grant in grants)
@@ -167,3 +180,90 @@ def test_issue_cannot_take_invocation_data_as_authority() -> None:
             issued_at=NOW,
             input_trust=TrustClassification.DERIVED_UNTRUSTED,
         )
+
+
+def test_plan_issued_outbound_trust_ceilings_cap_free_text_and_allow_closed_shapes() -> (
+    None
+):
+    grants = PlanCapabilityIssuer.issue(
+        _binding(
+            workers=(
+                _worker(
+                    "researcher",
+                    ("mcp.academic_search", "citation.resolve_doi", "source.fetch"),
+                    allowed_outbound_hosts=(
+                        "export.arxiv.org",
+                        "api.crossref.org",
+                        "arxiv.org",
+                    ),
+                ),
+            )
+        ),
+        run_id="run-1",
+        task_id="task-1",
+        issued_at=NOW,
+    )
+    by_tool = {grant.tool_name: grant for grant in grants}
+
+    assert by_tool["mcp.academic_search"].max_input_trust is (
+        TrustClassification.USER_SUPPLIED
+    )
+    assert by_tool["citation.resolve_doi"].max_input_trust is (
+        TrustClassification.EXTERNAL_UNTRUSTED
+    )
+    assert by_tool["source.fetch"].max_input_trust is (
+        TrustClassification.EXTERNAL_UNTRUSTED
+    )
+
+    def _decide(
+        tool_name: str,
+        *,
+        input_trust: TrustClassification,
+        target_host: str,
+    ) -> CapabilityDecision:
+        request = CapabilityRequest(
+            run_id="run-1",
+            task_id="task-1",
+            attempt_id="attempt-1",
+            tool_name=tool_name,
+            tool_version="1.0.0",
+            capability_scope=f"plan-issued:{tool_name}",
+            sensitivity=SensitivityClass.EXTERNAL_READ,
+            input_trust=input_trust,
+            input_sha256="0" * 64,
+            target_hosts=(target_host,),
+            requested_at=NOW,
+        )
+        return decide_capability(request=request, grants=grants, now=NOW)
+
+    search_external = _decide(
+        "mcp.academic_search",
+        input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+        target_host="export.arxiv.org",
+    )
+    assert search_external.effect is CapabilityDecisionEffect.DENY
+    assert (
+        search_external.denial_reason
+        is CapabilityDenialReason.INPUT_TRUST_EXCEEDS_GRANT
+    )
+
+    search_user = _decide(
+        "mcp.academic_search",
+        input_trust=TrustClassification.USER_SUPPLIED,
+        target_host="export.arxiv.org",
+    )
+    assert search_user.effect is CapabilityDecisionEffect.ALLOW
+
+    doi_external = _decide(
+        "citation.resolve_doi",
+        input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+        target_host="api.crossref.org",
+    )
+    assert doi_external.effect is CapabilityDecisionEffect.ALLOW
+
+    fetch_external = _decide(
+        "source.fetch",
+        input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+        target_host="arxiv.org",
+    )
+    assert fetch_external.effect is CapabilityDecisionEffect.ALLOW

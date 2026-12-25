@@ -12,7 +12,10 @@ from src.core.contracts.execution_plan import (
     WorkerAssignment,
 )
 from src.core.contracts.provenance import TrustClassification
-from src.core.tools.outbound import OUTBOUND_TOOL_HOSTS
+from src.core.tools.outbound import (
+    OUTBOUND_TOOL_HOSTS,
+    OUTBOUND_TOOL_MAX_INPUT_TRUST,
+)
 
 CAPABILITY_GRANTS_CONTEXT_KEY = "capability_grants"
 """Agent-task context key reserved for the admitted grant contracts."""
@@ -113,7 +116,9 @@ class PlanCapabilityIssuer:
                         tool_name=tool_name,
                         tool_versions=(DEFAULT_TOOL_VERSION,),
                         sensitivity=sensitivity,
-                        max_input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                        max_input_trust=OUTBOUND_TOOL_MAX_INPUT_TRUST.get(
+                            tool_name, TrustClassification.EXTERNAL_UNTRUSTED
+                        ),
                         requires_approval=False,
                         allowed_hosts=allowed_hosts,
                         issued_at=issued_at,
