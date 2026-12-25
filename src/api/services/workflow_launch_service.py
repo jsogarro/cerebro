@@ -21,7 +21,7 @@ import json
 import uuid
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated, Any, cast
@@ -36,6 +36,7 @@ from src.ai_brain.integration.execution_plan_topology import (
 from src.ai_brain.router.hierarchical_cost_model import HierarchicalCostOptimizer
 from src.ai_brain.router.routing_types import (
     RoutingExecutionPolicy,
+    WorkflowShape,
     WorkflowShapeUnsupportedError,
 )
 from src.api.services.direct_execution_service import (
@@ -49,6 +50,7 @@ from src.api.services.execution_authority_resolver import (
     tenant_owns_authority,
 )
 from src.api.services.workflow_catalog import (
+    DEFAULT_RESEARCH_WORKFLOW_ID,
     ExecutableWorkflowCatalog,
     WorkflowCatalogEntry,
 )
@@ -197,7 +199,7 @@ class WorkflowLaunchRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    workflow_id: Annotated[str, Field(min_length=1, max_length=255)]
+    workflow_id: Annotated[str, Field(min_length=1, max_length=255)] | None = None
     workflow_version: Annotated[str, Field(min_length=1, max_length=100)] | None = None
     objective: Annotated[str, Field(min_length=1, max_length=10_000)]
     inputs: dict[str, object] = Field(default_factory=dict)
@@ -565,6 +567,9 @@ def compute_launch_digest(
     ).hexdigest()
 
 
+_STOCK_QUESTION_WORKFLOWS = frozenset({("research.single-worker", "1")})
+
+
 class WorkflowLaunchService:
     """Resolve, authorize, and durably launch governed workflows."""
 
@@ -613,7 +618,10 @@ class WorkflowLaunchService:
         normalized_objective = request.objective.strip()
         if not normalized_objective:
             raise _reject("INPUTS_INVALID", 422, "objective must not be blank")
-        entry = self._catalog.resolve(request.workflow_id, request.workflow_version)
+        entry = self._catalog.resolve(
+            request.workflow_id or DEFAULT_RESEARCH_WORKFLOW_ID,
+            request.workflow_version,
+        )
         if entry is None:
             raise _reject("WORKFLOW_NOT_FOUND", 404, "workflow is not available")
         policy = entry.routing_policy
@@ -648,6 +656,18 @@ class WorkflowLaunchService:
             idempotency_key=idempotency_key.strip(),
             launch_digest=digest,
             catalog_hash=self._catalog.catalog_hash,
+        )
+
+    @staticmethod
+    def _shape_for_request(
+        entry: WorkflowCatalogEntry, request: WorkflowLaunchRequest
+    ) -> WorkflowShape:
+        return replace(
+            entry.shape(),
+            admits_financial_stock=(
+                request.workflow_id is not None
+                and entry.key in _STOCK_QUESTION_WORKFLOWS
+            ),
         )
 
     async def launch(
@@ -775,7 +795,7 @@ class WorkflowLaunchService:
                 query=normalized_objective,
                 context=routing_context,
                 execution_policy=execution_policy,
-                shape=entry.shape(),
+                shape=self._shape_for_request(entry, request),
             )
         except WorkflowShapeUnsupportedError as exc:
             raise _reject(
@@ -1272,10 +1292,8 @@ class WorkflowLaunchService:
             "workflow_id": entry.workflow.workflow_definition_id,
             "workflow_version": entry.workflow.workflow_version,
         }
-        shape = entry.shape()
+        shape = self._shape_for_request(entry, request)
         if strategy_override is not None:
-            from dataclasses import replace
-
             strategy_val = getattr(strategy_override, "value", str(strategy_override))
             shape = replace(shape, strategy=strategy_val)
 

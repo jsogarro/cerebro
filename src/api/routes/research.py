@@ -543,7 +543,7 @@ async def create_research_project(
                 )
 
         launch_request = WorkflowLaunchRequest(
-            workflow_id=request.workflow_id or DEFAULT_RESEARCH_WORKFLOW_ID,
+            workflow_id=request.workflow_id,
             workflow_version=request.workflow_version,
             objective=request.query.text,
             inputs={},
@@ -718,7 +718,7 @@ async def start_research_project(
 
         raw_idem_key = _resolved_header(idempotency_key)
         launch_request = WorkflowLaunchRequest(
-            workflow_id=request.workflow_id or DEFAULT_RESEARCH_WORKFLOW_ID,
+            workflow_id=request.workflow_id,
             workflow_version=request.workflow_version,
             objective=project.query.text,
             inputs={},

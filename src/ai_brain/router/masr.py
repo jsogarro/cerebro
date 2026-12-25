@@ -597,7 +597,7 @@ class MASRouter:
                     )
                     if shape is not None:
                         complexity_analysis = self._fit_to_shape(
-                            complexity_analysis, shape
+                            complexity_analysis, shape, query
                         )
 
                     # Step 2: Optimize model selection.
@@ -880,21 +880,37 @@ class MASRouter:
             and "critical" not in complexity_analysis.priority_level
         )
 
-    @staticmethod
     def _fit_to_shape(
-        analysis: ComplexityAnalysis, shape: WorkflowShape
+        self,
+        analysis: ComplexityAnalysis,
+        shape: WorkflowShape,
+        query: str,
     ) -> ComplexityAnalysis:
         """Reject queries outside the entry's domains; label the rest with them.
 
         ``general`` fits because it is the analyzer's default for a query with
-        no domain signal; any other domain is a real mismatch.
+        no domain signal; any other domain is a real mismatch unless the shape
+        admits financial stock phrases and masking them leaves only allowed
+        domains.
         """
+        allowed = {*shape.domains, "general"}
         names = {MASRouter._domain_name(d) for d in analysis.domains}
-        if not names <= {*shape.domains, "general"}:
-            raise WorkflowShapeUnsupportedError(
-                f"query domain {sorted(names)} is outside the workflow's "
-                f"domain {list(shape.domains)}"
+        if not names <= allowed:
+            masked = (
+                self.complexity_analyzer.domains_without_financial_stock(query)
+                if shape.admits_financial_stock
+                else None
             )
+            masked_names = (
+                {MASRouter._domain_name(d) for d in masked}
+                if masked is not None
+                else None
+            )
+            if masked_names is None or not masked_names <= allowed:
+                raise WorkflowShapeUnsupportedError(
+                    f"query domain {sorted(names)} is outside the workflow's "
+                    f"domain {list(shape.domains)}"
+                )
         return replace(analysis, domains=[QueryDomain(d) for d in shape.domains])
 
     @staticmethod
