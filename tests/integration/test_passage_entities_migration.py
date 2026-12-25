@@ -403,6 +403,44 @@ async def test_rls_isolation_and_role_privileges(migrated: str) -> None:
             )
             assert visible_b == 0
 
+        # Finding 5: Tenant B (valid RLS for org_b) cannot attach an entity to Tenant A's passage.
+        with pytest.raises(IntegrityError):
+            async with tenant_session(app_factory, org_b) as session:
+                session.add(
+                    PassageEntity(
+                        organization_id=org_b,
+                        passage_id=pid,
+                        type="method",
+                        start=0,
+                        end=4,
+                        surface_sha256=surf_sha,
+                        normalized="bert",
+                        extractor="deepseek:deepseek-chat",
+                        extractor_version="v-cross-org",
+                    )
+                )
+                await session.flush()
+
+        # Tenant A can still write that exact span on its own passage.
+        async with tenant_session(app_factory, org_a) as session:
+            inserted_a = await PassageEntityRepository(session).upsert_entities(
+                [
+                    PassageEntityRecord(
+                        passage_id=pid,
+                        type="method",
+                        start=0,
+                        end=4,
+                        surface_sha256=surf_sha,
+                        normalized="bert",
+                        extractor="deepseek:deepseek-chat",
+                        extractor_version="v-cross-org",
+                    )
+                ],
+                organization_id=org_a,
+            )
+            await session.commit()
+        assert inserted_a == 1
+
         # Unscoped app session (no app.current_org_id) sees nothing and cannot insert.
         async with app_factory() as session:
             visible_none = await session.scalar(

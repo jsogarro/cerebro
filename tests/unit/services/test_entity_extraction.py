@@ -1111,6 +1111,78 @@ async def test_deleting_passage_cascades_to_passage_entities(
     assert after == []
 
 
+@pytest.mark.asyncio
+async def test_cross_organization_passage_entity_rejected_by_composite_fk(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """Finding 5: an org A entity referencing org B's passage raises IntegrityError and cannot block org B's span."""
+    from sqlalchemy.exc import IntegrityError
+
+    from src.repositories.passage_entity_repository import (
+        PassageEntityRecord,
+        PassageEntityRepository,
+    )
+
+    org_a = uuid.uuid4()
+    org_b = uuid.uuid4()
+    store = FilesystemSnapshotStore(root=tmp_path / "snapshots")
+    surf_sha = hashlib.sha256(b"BERT").hexdigest()
+
+    async with db_session_factory() as session:
+        passage_b = await _seed_public_search_passage(
+            session,
+            store=store,
+            org_id=org_b,
+            run_id="run-org-b",
+            text_body="Org B evaluates BERT on SQuAD.",
+        )
+        await session.commit()
+
+    with pytest.raises(IntegrityError):
+        async with db_session_factory() as session:
+            session.add(
+                PassageEntity(
+                    organization_id=org_a,
+                    passage_id=passage_b.id,
+                    type="method",
+                    start=16,
+                    end=20,
+                    surface_sha256=surf_sha,
+                    normalized="bert",
+                    extractor="deepseek:deepseek-chat",
+                    extractor_version="v1",
+                )
+            )
+            await session.flush()
+
+    async with db_session_factory() as session:
+        stored = await PassageEntityRepository(session).upsert_entities(
+            [
+                PassageEntityRecord(
+                    passage_id=passage_b.id,
+                    type="method",
+                    start=16,
+                    end=20,
+                    surface_sha256=surf_sha,
+                    normalized="bert",
+                    extractor="deepseek:deepseek-chat",
+                    extractor_version="v1",
+                )
+            ],
+            organization_id=org_b,
+        )
+        await session.commit()
+    assert stored == 1
+
+    uq = next(
+        c
+        for c in PassageEntity.__table__.constraints
+        if c.name == "uq_passage_entities_span"
+    )
+    assert "organization_id" in [col.name for col in uq.columns]
+
+
 # --- Test Step 7: Budget and provider ---
 
 

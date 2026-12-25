@@ -40,6 +40,20 @@ def _enable_tenant_rls() -> None:
 
 
 def upgrade() -> None:
+    dialect = op.get_bind().dialect.name
+    if dialect == "postgresql":
+        op.create_unique_constraint(
+            "uq_library_passages_id_org",
+            "library_passages",
+            ["id", "organization_id"],
+        )
+    else:
+        with op.batch_alter_table("library_passages") as batch_op:
+            batch_op.create_unique_constraint(
+                "uq_library_passages_id_org",
+                ["id", "organization_id"],
+            )
+
     op.create_table(
         TABLE_NAME,
         sa.Column("id", sa.UUID(), primary_key=True, nullable=False),
@@ -59,12 +73,13 @@ def upgrade() -> None:
             server_default=sa.func.now(),
         ),
         sa.ForeignKeyConstraint(
-            ["passage_id"],
-            ["library_passages.id"],
-            name="fk_passage_entities_passage_id_library_passages",
+            ["passage_id", "organization_id"],
+            ["library_passages.id", "library_passages.organization_id"],
+            name="fk_passage_entities_passage_org",
             ondelete="CASCADE",
         ),
         sa.UniqueConstraint(
+            "organization_id",
             "passage_id",
             "type",
             "start",
@@ -111,7 +126,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    if op.get_bind().dialect.name == "postgresql":
+    dialect = op.get_bind().dialect.name
+    if dialect == "postgresql":
         op.execute(
             f"DROP POLICY IF EXISTS tenant_isolation_{TABLE_NAME} ON {TABLE_NAME}"
         )
@@ -119,3 +135,12 @@ def downgrade() -> None:
     op.drop_index("ix_passage_entities_org_normalized", table_name=TABLE_NAME)
     op.drop_index("ix_passage_entities_org_passage", table_name=TABLE_NAME)
     op.drop_table(TABLE_NAME)
+    if dialect == "postgresql":
+        op.drop_constraint(
+            "uq_library_passages_id_org",
+            "library_passages",
+            type_="unique",
+        )
+    else:
+        with op.batch_alter_table("library_passages") as batch_op:
+            batch_op.drop_constraint("uq_library_passages_id_org", type_="unique")

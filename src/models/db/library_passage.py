@@ -24,6 +24,7 @@ from sqlalchemy import (
     String,
     Text,
     TypeDecorator,
+    UniqueConstraint,
     event,
     func,
     text,
@@ -181,6 +182,7 @@ class LibraryPassage(Base):
 
     # ponytail: exact scan; add an HNSW index when a library passes about 50,000 passages
     __table_args__ = (
+        UniqueConstraint("id", "organization_id", name="uq_library_passages_id_org"),
         CheckConstraint(
             "source_type IN ("
             + ", ".join(repr(s) for s in _ALLOWED_SOURCE_TYPES)

@@ -126,6 +126,7 @@ class PassageEntityRepository:
                 .values(chunk)
                 .on_conflict_do_nothing(
                     index_elements=[
+                        "organization_id",
                         "passage_id",
                         "type",
                         "start",

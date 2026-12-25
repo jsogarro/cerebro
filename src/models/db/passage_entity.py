@@ -16,7 +16,7 @@ from typing import Final
 from sqlalchemy import (
     CheckConstraint,
     DateTime,
-    ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -53,11 +53,7 @@ class PassageEntity(Base):
         UUID(), primary_key=True, default=uuid.uuid4, nullable=False
     )
     organization_id: Mapped[uuid.UUID] = mapped_column(UUID(), nullable=False)
-    passage_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(),
-        ForeignKey("library_passages.id", ondelete="CASCADE"),
-        nullable=False,
-    )
+    passage_id: Mapped[uuid.UUID] = mapped_column(UUID(), nullable=False)
     type: Mapped[str] = mapped_column(String(32), nullable=False)
     start: Mapped[int] = mapped_column(Integer, nullable=False)
     end: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -72,7 +68,14 @@ class PassageEntity(Base):
     )
 
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["passage_id", "organization_id"],
+            ["library_passages.id", "library_passages.organization_id"],
+            name="fk_passage_entities_passage_org",
+            ondelete="CASCADE",
+        ),
         UniqueConstraint(
+            "organization_id",
             "passage_id",
             "type",
             "start",
