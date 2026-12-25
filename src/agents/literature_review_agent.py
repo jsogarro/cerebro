@@ -1693,22 +1693,25 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             if rep is None:
                 updated_source_diags.append(dict(diag_entry))
             else:
+                passage_byte_counts = [
+                    len(p.text.encode("utf-8")) for p in rep.passages
+                ]
                 passage_records = [
                     {
                         "locator": p.locator,
                         "passage_sha256": p.passage_sha256,
-                        "excerpt_bytes": len(p.text.encode("utf-8")),
+                        "excerpt_bytes": byte_count,
                         "page": p.page,
                     }
-                    for p in rep.passages
+                    for p, byte_count in zip(
+                        rep.passages, passage_byte_counts, strict=True
+                    )
                 ]
                 updated_source_diags.append(
                     {
                         **diag_entry,
                         "fulltext_evidence_id": rep.fulltext_evidence_id,
-                        "fulltext_excerpt_bytes": sum(
-                            int(rec["excerpt_bytes"]) for rec in passage_records
-                        ),
+                        "fulltext_excerpt_bytes": sum(passage_byte_counts),
                         "passages": passage_records,
                     }
                 )
