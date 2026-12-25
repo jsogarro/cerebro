@@ -219,6 +219,7 @@ def _score_baseline_findings(
     returned = 0
     grounded = 0
     for item in raw_findings:
+        returned += 1
         if isinstance(item, str):
             text = item.strip()
         elif isinstance(item, dict) and isinstance(item.get("finding"), str):
@@ -227,7 +228,6 @@ def _score_baseline_findings(
             continue
         if not text:
             continue
-        returned += 1
         if any(ref and ref in text for ref in shown_refs):
             grounded += 1
     return returned, grounded

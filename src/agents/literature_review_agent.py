@@ -265,11 +265,12 @@ def validate_literature_findings(
     refs_unknown = 0
 
     for item in items:
+        findings_total += 1
         parsed = _parse_raw_finding(item)
         if parsed is None:
+            ungrounded_findings.append({"finding": "", "reason": "malformed_finding"})
             continue
         text, raw_refs = parsed
-        findings_total += 1
         accepted_refs, evidence_ids, cited_norm, not_shown, unknown = (
             _evaluate_finding_refs(raw_refs, shown_by_ref, eligible_by_ref)
         )

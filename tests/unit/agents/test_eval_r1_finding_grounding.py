@@ -304,3 +304,15 @@ async def test_empty_multi_database_search_records_no_sources_retrieved(
     assert comparison.after.status == "failed"
     assert comparison.after.reason == "no_sources_retrieved"
     assert comparison.after.sources_shown == 0
+
+
+def test_baseline_scorer_counts_malformed_findings_as_returned_and_ungrounded() -> None:
+    returned, grounded = eval_mod._score_baseline_findings(
+        [
+            "Valid finding citing doi:10.1000/123.",
+            {"text": "Wrong key citing doi:10.1000/123."},
+            12345,
+        ],
+        {"doi:10.1000/123"},
+    )
+    assert (returned, grounded) == (3, 1)

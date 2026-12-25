@@ -728,3 +728,28 @@ async def test_cache_key_includes_admitted_prompt_pin_so_mismatched_pin_cannot_h
     replayed_unpinned = await agent.execute(task_unpinned)
     assert replayed_unpinned.status == "failed"
     assert replayed_unpinned.output.get("error_type") == "PromptBindingRefusedError"
+
+
+@pytest.mark.asyncio
+async def test_malformed_finding_object_counts_as_returned_and_ungrounded() -> None:
+    search = _recorded_search([_source(1)], evidence_ids=["ev-1"])
+    agent = _agent(
+        search,
+        model_reply=_reply(
+            [
+                {"finding": "Valid grounded finding.", "refs": ["ev-1"]},
+                {"text": "Finding placed under wrong key.", "refs": ["ev-1"]},
+            ]
+        ),
+    )
+
+    result = await agent.execute(_task())
+
+    assert result.status == "success"
+    assert result.output["key_findings"] == ["Valid grounded finding."]
+    assert result.output["ungrounded_findings"] == [
+        {"finding": "", "reason": "malformed_finding"}
+    ]
+    diag = result.output["selection_diagnostics"]
+    assert diag["findings_total"] == 2
+    assert diag["findings_grounded"] == 1
