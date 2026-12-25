@@ -6,13 +6,20 @@ import re
 from collections.abc import Sequence
 from typing import Any, Final
 
+from src.security.content_sanitizer import escape_for_delimited_prompt
+
 UPLOAD_VERBATIM_MIN_WORDS: Final[int] = 8
 _WORD_RE: Final[re.Pattern[str]] = re.compile(r"\S+")
 _EDGE_PUNCT: Final[str] = ".,;:!?\"'()[]{}<>`~\u201c\u201d\u2018\u2019"
 
 
 def _normalize_word(raw: str) -> str:
-    folded = raw.casefold()
+    folded = (
+        raw.casefold()
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+    )
     stripped = folded.strip(_EDGE_PUNCT)
     return stripped or folded
 
@@ -30,12 +37,23 @@ def _build_ngram_index(
 ) -> tuple[list[tuple[str, list[str]]], dict[tuple[str, ...], list[tuple[int, int]]]]:
     passage_words_list: list[tuple[str, list[str]]] = []
     ngram_index: dict[tuple[str, ...], list[tuple[int, int]]] = {}
-    for p_idx, (ev_id, passage_text) in enumerate(shown_upload_passages):
-        p_words = [w for _, _, w in _tokenize_with_spans(passage_text)]
-        passage_words_list.append((ev_id, p_words))
-        for pos in range(max(0, len(p_words) - min_words + 1)):
-            gram = tuple(p_words[pos : pos + min_words])
-            ngram_index.setdefault(gram, []).append((p_idx, pos))
+    for ev_id, passage_text in shown_upload_passages:
+        raw_words = [w for _, _, w in _tokenize_with_spans(passage_text)]
+        escaped_words = [
+            w
+            for _, _, w in _tokenize_with_spans(
+                escape_for_delimited_prompt(passage_text)
+            )
+        ]
+        variants = (
+            (raw_words,) if escaped_words == raw_words else (raw_words, escaped_words)
+        )
+        for p_words in variants:
+            p_idx = len(passage_words_list)
+            passage_words_list.append((ev_id, p_words))
+            for pos in range(max(0, len(p_words) - min_words + 1)):
+                gram = tuple(p_words[pos : pos + min_words])
+                ngram_index.setdefault(gram, []).append((p_idx, pos))
     return passage_words_list, ngram_index
 
 

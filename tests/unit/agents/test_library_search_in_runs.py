@@ -2886,3 +2886,68 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
                     assert SENTINEL not in json.dumps(ob.__dict__, default=str)
         finally:
             await engine.dispose()
+
+
+class TestUploadVerbatimWithholdingEscapedEchoes:
+    """Escaped model-visible upload echoes and unescaped echoes are both withheld."""
+
+    def test_withholds_model_visible_escaped_and_unescaped_echoes(self) -> None:
+        from src.core.library.withhold import withhold_upload_verbatim
+
+        passage = "alpha beta gamma R&D delta epsilon zeta eta"
+        shown = [("ev-esc-1", passage)]
+
+        escaped_echo = "Finding: alpha beta gamma R&amp;D delta epsilon zeta eta."
+        cleaned_escaped, matched_escaped = withhold_upload_verbatim(escaped_echo, shown)
+        assert matched_escaped is True
+        assert "[withheld: uploaded document, evidence ev-esc-1]" in cleaned_escaped
+        assert "R&amp;D" not in cleaned_escaped
+
+        unescaped_echo = "Finding: alpha beta gamma R&D delta epsilon zeta eta."
+        cleaned_unescaped, matched_unescaped = withhold_upload_verbatim(
+            unescaped_echo, shown
+        )
+        assert matched_unescaped is True
+        assert "[withheld: uploaded document, evidence ev-esc-1]" in cleaned_unescaped
+        assert "R&D" not in cleaned_unescaped
+
+        markup_passage = "alpha beta gamma <tag> delta epsilon zeta eta"
+        markup_shown = [("ev-esc-2", markup_passage)]
+        cleaned_markup, matched_markup = withhold_upload_verbatim(
+            "Report: alpha beta gamma &lt;tag&gt; delta epsilon zeta eta.",
+            markup_shown,
+        )
+        assert matched_markup is True
+        assert "[withheld: uploaded document, evidence ev-esc-2]" in cleaned_markup
+        assert "&lt;tag&gt;" not in cleaned_markup
+
+        mixed_passage = "alpha R&D beta <tag> gamma delta epsilon zeta"
+        mixed_shown = [("ev-esc-3", mixed_passage)]
+        cleaned_mixed, matched_mixed = withhold_upload_verbatim(
+            "Mixed: alpha R&amp;D beta <tag> gamma delta epsilon zeta.",
+            mixed_shown,
+        )
+        assert matched_mixed is True
+        assert "[withheld: uploaded document, evidence ev-esc-3]" in cleaned_mixed
+
+        literal_entity_passage = "alpha beta gamma R&amp;D delta epsilon zeta eta"
+        literal_shown = [("ev-esc-4", literal_entity_passage)]
+        cleaned_double, matched_double = withhold_upload_verbatim(
+            "Double: alpha beta gamma R&amp;amp;D delta epsilon zeta eta.",
+            literal_shown,
+        )
+        assert matched_double is True
+        assert "[withheld: uploaded document, evidence ev-esc-4]" in cleaned_double
+        cleaned_single, matched_single = withhold_upload_verbatim(
+            "Single: alpha beta gamma R&amp;D delta epsilon zeta eta.",
+            literal_shown,
+        )
+        assert matched_single is True
+        assert "[withheld: uploaded document, evidence ev-esc-4]" in cleaned_single
+
+        short_escaped, matched_short = withhold_upload_verbatim(
+            "alpha beta gamma R&amp;D delta epsilon zeta", shown
+        )
+        assert matched_short is False
+        assert short_escaped == "alpha beta gamma R&amp;D delta epsilon zeta"
+
