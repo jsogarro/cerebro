@@ -547,3 +547,72 @@ async def test_tenant_session_rolls_back_failed_commit_instead_of_leaking_write_
             check.close()
     finally:
         await engine.dispose()
+
+
+async def test_postgres_fence_check_cancels_while_blocked() -> None:
+    """PostgreSQL fence checks must cancel promptly while checkout or query is blocked."""
+    from src.services.document_fence import is_fence_intact
+
+    async def assert_cancels_while_blocked(
+        factory: Any, entered: asyncio.Event, release: asyncio.Event
+    ) -> None:
+        task = asyncio.create_task(
+            is_fence_intact(
+                factory,
+                document_id=uuid.uuid4(),
+                organization_id=ORG,
+                user_id=USER,
+                table=DocumentRevision.__table__,
+                job_id=uuid.uuid4(),
+            )
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=0.5)
+            assert task in done, (
+                "fence check remained blocked across cancellation instead of "
+                "cancelling promptly"
+            )
+            assert task.cancelled()
+            assert not release.is_set()
+        finally:
+            release.set()
+            if not task.done():
+                await asyncio.gather(task, return_exceptions=True)
+
+    # 1. Blocked session checkout / factory entry.
+    factory_entered = asyncio.Event()
+    factory_release = asyncio.Event()
+
+    class BlockedCheckout:
+        async def __aenter__(self) -> Any:
+            factory_entered.set()
+            await factory_release.wait()
+            raise AssertionError("blocked checkout should have been cancelled")
+
+        async def __aexit__(self, *args: Any) -> bool:
+            return False
+
+    await assert_cancels_while_blocked(
+        BlockedCheckout, factory_entered, factory_release
+    )
+
+    # 2. Blocked query on a PostgreSQL AsyncSession.
+    query_entered = asyncio.Event()
+    query_release = asyncio.Event()
+
+    class BlockedPgSession(AsyncSession):
+        async def execute(self, *args: Any, **kwargs: Any) -> Any:
+            query_entered.set()
+            await query_release.wait()
+            raise AssertionError("blocked query should have been cancelled")
+
+    engine = create_async_engine("postgresql+asyncpg://user:pass@localhost:5432/db")
+    try:
+        pg_factory = async_sessionmaker(
+            engine, class_=BlockedPgSession, expire_on_commit=False
+        )
+        await assert_cancels_while_blocked(pg_factory, query_entered, query_release)
+    finally:
+        await engine.dispose()
