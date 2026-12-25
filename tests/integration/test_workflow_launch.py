@@ -279,6 +279,52 @@ async def test_concurrent_same_key_across_two_services_coalesces_to_one_run_and_
         await exec_b.close()
 
 
+async def test_concurrent_same_key_explicit_stock_question_coalesces_to_one_run_and_dispatch(
+    app: Factory, maint: Factory, admin: Factory
+) -> None:
+    launch_a, exec_a, _bridge_a = _stack(app, maint)
+    launch_b, exec_b, _bridge_b = _stack(app, maint)
+    ctx = TenantContext(user_id=USER_A, organization_id=ORG_A)
+    req = _request(objective="Compare stock prices of Apple and Microsoft")
+    try:
+        res_a, res_b = await asyncio.gather(
+            launch_a.launch(
+                req,
+                tenant_context=ctx,
+                idempotency_key="pg-race-stock-1",
+                execution_policy=RoutingExecutionPolicy.fixture(),
+                fixture_result={"summary": "coalesced"},
+            ),
+            launch_b.launch(
+                req,
+                tenant_context=ctx,
+                idempotency_key="pg-race-stock-1",
+                execution_policy=RoutingExecutionPolicy.fixture(),
+                fixture_result={"summary": "coalesced"},
+            ),
+        )
+        assert res_a.run_id == res_b.run_id
+        assert res_a.execution_id == res_b.execution_id
+        assert {res_a.replayed, res_b.replayed} == {False, True}
+
+        terminal_status = await _wait_run_terminal(app, res_a.run_id, ORG_A)
+        assert terminal_status == RunStatus.SUCCEEDED.value
+
+        async with admin() as session:
+            run_count = await session.scalar(text("SELECT count(*) FROM agent_runs"))
+            started_count = await session.scalar(
+                text(
+                    "SELECT count(*) FROM agent_run_events "
+                    "WHERE event_type = 'run.started'"
+                )
+            )
+            assert run_count == 1
+            assert started_count == 1
+    finally:
+        await exec_a.close()
+        await exec_b.close()
+
+
 async def test_same_key_with_changed_query_or_parent_returns_409_and_enforces_rls_parent(
     app: Factory, maint: Factory
 ) -> None:

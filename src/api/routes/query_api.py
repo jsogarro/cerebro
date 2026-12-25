@@ -57,10 +57,7 @@ from ..services.research_kernel import (
     resume_kernel_execution,
     start_intelligent_research,
 )
-from ..services.workflow_catalog import (
-    DEFAULT_RESEARCH_WORKFLOW_ID,
-    get_workflow_catalog,
-)
+from ..services.workflow_catalog import get_workflow_catalog
 from ..services.workflow_launch_service import (
     BudgetHint,
     WorkflowLaunchRejectedError,
@@ -403,7 +400,7 @@ async def intelligent_research_query(
             if normalized_domains:
                 launch_inputs["requested_domains"] = normalized_domains
             launch_request = WorkflowLaunchRequest(
-                workflow_id=request.workflow_id or DEFAULT_RESEARCH_WORKFLOW_ID,
+                workflow_id=request.workflow_id,
                 workflow_version=request.workflow_version,
                 objective=launch_objective,
                 inputs=launch_inputs,
@@ -1033,11 +1030,7 @@ async def get_routing_recommendation(
         if isinstance(token, TokenPayload) and token.organization_id is not None:
             preview_context["organization_id"] = token.organization_id
 
-        resolved_workflow_id = (
-            workflow_id
-            if isinstance(workflow_id, str)
-            else DEFAULT_RESEARCH_WORKFLOW_ID
-        )
+        resolved_workflow_id = workflow_id if isinstance(workflow_id, str) else None
         resolved_workflow_version = (
             workflow_version if isinstance(workflow_version, str) else None
         )

@@ -2588,3 +2588,291 @@ async def test_stock_question_service_preview_explicit_vs_omitted(
         assert omitted_preview.rejection_code == "WORKFLOW_SHAPE_UNSUPPORTED"
     finally:
         await exec_service.close()
+
+
+def test_stock_question_golden_digests_unchanged_for_explicit_and_omitted_id() -> None:
+    svc = WorkflowLaunchService(_catalog())
+    expected = {
+        "Summarize recent literature on sleep and memory": (
+            "f27f42daa0f1eafdc67f3378f59568884cc6735e3987d07d744c30846a547346"
+        ),
+        _STOCK_OBJECTIVE: (
+            "f80c9eca0ce66954eff7c0f77b507ca2bd8d5912e64b9bdedb1807b510fadb28"
+        ),
+    }
+    for objective, golden_digest in expected.items():
+        explicit = svc.select(
+            WorkflowLaunchRequest(
+                workflow_id=DEFAULT_RESEARCH_WORKFLOW_ID,
+                objective=objective,
+            ),
+            requester="user-golden",
+            idempotency_key="golden-key",
+        )
+        omitted = svc.select(
+            WorkflowLaunchRequest(
+                workflow_id=None,
+                objective=objective,
+            ),
+            requester="user-golden",
+            idempotency_key="golden-key",
+        )
+        assert explicit.launch_digest == golden_digest
+        assert omitted.launch_digest == golden_digest
+
+
+@pytest.mark.asyncio
+async def test_stock_question_http_launch_and_replay_pins(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    import httpx
+
+    launch_service, exec_service, bridge = _stack(sqlite_factory)
+    route_spy = AsyncMock(wraps=exec_service.masr_router.route)
+    exec_service.masr_router.route = route_spy  # type: ignore[method-assign]
+    holder = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    app = _build_p02c_app(
+        launch_service, exec_service, sqlite_factory, tenant_holder=holder
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            # Explicit workflow_id with no domains -> 200
+            explicit = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "http-stock-explicit-1"},
+                json={
+                    "query": _STOCK_OBJECTIVE,
+                    "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+                    "dry_run": False,
+                },
+            )
+            assert explicit.status_code == 200, explicit.text
+            explicit_body = explicit.json()
+            assert explicit_body["replayed"] is False
+            assert bridge.admit_calls == 1
+            await _wait_settled(exec_service, explicit_body["execution_id"])
+
+            # Replay pin (b): explicit success, then omitted ID with same key -> 200 replayed
+            replayed = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "http-stock-explicit-1"},
+                json={
+                    "query": _STOCK_OBJECTIVE,
+                    "dry_run": False,
+                },
+            )
+            assert replayed.status_code == 200, replayed.text
+            replayed_body = replayed.json()
+            assert replayed_body["replayed"] is True
+            assert replayed_body["run_id"] == explicit_body["run_id"]
+            assert bridge.admit_calls == 1
+
+            # Omitted workflow_id with new key -> 422 from fit check (route spy awaited)
+            before_omitted = route_spy.await_count
+            omitted = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "http-stock-refusal-first"},
+                json={
+                    "query": _STOCK_OBJECTIVE,
+                    "dry_run": False,
+                },
+            )
+            assert omitted.status_code == 422, omitted.text
+            assert omitted.json()["error"]["code"] == "WORKFLOW_SHAPE_UNSUPPORTED"
+            assert route_spy.await_count == before_omitted + 1
+            assert bridge.admit_calls == 1
+
+            # Replay pin (c): refusal first, then explicit with same key -> 200 admitted
+            after_refusal = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "http-stock-refusal-first"},
+                json={
+                    "query": _STOCK_OBJECTIVE,
+                    "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+                    "dry_run": False,
+                },
+            )
+            assert after_refusal.status_code == 200, after_refusal.text
+            assert after_refusal.json()["replayed"] is False
+            assert bridge.admit_calls == 2
+            await _wait_settled(exec_service, after_refusal.json()["execution_id"])
+
+            # Explicit workflow_id with domains=["finance"] -> 422 before MASR
+            before_finance_domain = route_spy.await_count
+            bad_dom = await client.post(
+                "/api/v1/query/research",
+                headers={"Idempotency-Key": "http-stock-finance-domain"},
+                json={
+                    "query": _STOCK_OBJECTIVE,
+                    "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+                    "domains": ["finance"],
+                    "dry_run": False,
+                },
+            )
+            assert bad_dom.status_code == 422, bad_dom.text
+            assert bad_dom.json()["error"]["code"] == "WORKFLOW_SHAPE_UNSUPPORTED"
+            assert route_spy.await_count == before_finance_domain
+            assert bridge.admit_calls == 2
+    finally:
+        await exec_service.close()
+
+
+@pytest.mark.asyncio
+async def test_stock_question_http_preview_explicit_vs_omitted(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    import httpx
+
+    launch_service, exec_service, bridge = _stack(sqlite_factory)
+    holder = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    app = _build_p02c_app(
+        launch_service, exec_service, sqlite_factory, tenant_holder=holder
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            explicit = await client.get(
+                "/api/v1/query/routing/recommend",
+                params={
+                    "query": _STOCK_OBJECTIVE,
+                    "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+                },
+            )
+            assert explicit.status_code == 200, explicit.text
+            assert explicit.json()["eligible"] is True
+            assert explicit.json()["workflow_id"] == DEFAULT_RESEARCH_WORKFLOW_ID
+
+            omitted = await client.get(
+                "/api/v1/query/routing/recommend",
+                params={"query": _STOCK_OBJECTIVE},
+            )
+            assert omitted.status_code == 200, omitted.text
+            assert omitted.json()["eligible"] is False
+            assert omitted.json()["rejection_code"] == "WORKFLOW_SHAPE_UNSUPPORTED"
+            assert bridge.admit_calls == 0
+    finally:
+        await exec_service.close()
+
+
+@pytest.mark.asyncio
+async def test_stock_question_projects_create_start_and_replay_pins(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    import httpx
+
+    launch_service, exec_service, bridge = _stack(sqlite_factory)
+    holder = {"ctx": TenantContext(user_id=USER_A, organization_id=ORG_A)}
+    app = _build_p02c_app(
+        launch_service, exec_service, sqlite_factory, tenant_holder=holder
+    )
+    base_payload = {
+        "title": "Stock Research Project",
+        "query": {"text": _STOCK_OBJECTIVE, "domains": ["research"]},
+    }
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            # Create-and-start with auto_start=True and omitted workflow_id -> 422, 0 rows
+            omitted_cas = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "proj-stock-omitted"},
+                json={**base_payload, "auto_start": True, "dry_run": False},
+            )
+            assert omitted_cas.status_code == 422, omitted_cas.text
+            assert omitted_cas.json()["error"]["code"] == "WORKFLOW_SHAPE_UNSUPPORTED"
+            async with sqlite_factory() as session:
+                assert (
+                    len(
+                        (await session.execute(select(DBResearchProject)))
+                        .scalars()
+                        .all()
+                    )
+                    == 0
+                )
+                assert (
+                    len((await session.execute(select(AgentRun))).scalars().all()) == 0
+                )
+
+            # Create-and-start with auto_start=True and explicit workflow_id -> 201 started
+            explicit_cas = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "proj-stock-explicit"},
+                json={
+                    **base_payload,
+                    "auto_start": True,
+                    "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+                    "dry_run": False,
+                },
+            )
+            assert explicit_cas.status_code == 201, explicit_cas.text
+            explicit_body = explicit_cas.json()
+            assert explicit_body["status"] == "in_progress"
+            assert explicit_body["metadata"]["replayed"] is False
+            assert bridge.admit_calls == 1
+            await _wait_settled(exec_service, explicit_body["metadata"]["execution_id"])
+
+            # Replay pin (d): omitted workflow_id with auto_start=True -> replayed project
+            replay_cas = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "proj-stock-explicit"},
+                json={**base_payload, "auto_start": True, "dry_run": False},
+            )
+            assert replay_cas.status_code == 201, replay_cas.text
+            assert replay_cas.json()["id"] == explicit_body["id"]
+            assert (
+                replay_cas.json()["metadata"]["run_id"]
+                == explicit_body["metadata"]["run_id"]
+            )
+            assert replay_cas.json()["metadata"]["replayed"] is True
+            assert bridge.admit_calls == 1
+
+            # Replay pin (d): omitted workflow_id with auto_start=False -> 409
+            draft_conflict = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "proj-stock-explicit"},
+                json={**base_payload, "auto_start": False, "dry_run": False},
+            )
+            assert draft_conflict.status_code == 409, draft_conflict.text
+
+            # Draft project + project start: omitted -> 422, explicit -> 200 started
+            draft = await client.post(
+                "/api/v1/research/projects",
+                headers={"Idempotency-Key": "proj-stock-draft"},
+                json={**base_payload, "title": "Stock Draft"},
+            )
+            assert draft.status_code == 201, draft.text
+            draft_id = draft.json()["id"]
+
+            omitted_start = await client.post(
+                f"/api/v1/research/projects/{draft_id}/start",
+                headers={"Idempotency-Key": "proj-stock-start-omitted"},
+                json={"dry_run": False},
+            )
+            assert omitted_start.status_code == 422, omitted_start.text
+            assert omitted_start.json()["error"]["code"] == "WORKFLOW_SHAPE_UNSUPPORTED"
+            assert bridge.admit_calls == 1
+
+            explicit_start = await client.post(
+                f"/api/v1/research/projects/{draft_id}/start",
+                headers={"Idempotency-Key": "proj-stock-start-explicit"},
+                json={
+                    "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+                    "dry_run": False,
+                },
+            )
+            assert explicit_start.status_code == 200, explicit_start.text
+            assert explicit_start.json()["id"] == draft_id
+            assert explicit_start.json()["status"] == "in_progress"
+            assert bridge.admit_calls == 2
+            await _wait_settled(
+                exec_service, explicit_start.json()["metadata"]["execution_id"]
+            )
+    finally:
+        await exec_service.close()
