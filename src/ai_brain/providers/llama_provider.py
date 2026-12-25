@@ -20,6 +20,9 @@ from .base_provider import (
     ModelRequest,
     ModelResponse,
     ProviderHealthStatus,
+    ProviderHttpError,
+    log_sanitized_provider_error,
+    sanitize_provider_error,
 )
 
 if TYPE_CHECKING:
@@ -185,8 +188,12 @@ class LlamaProvider(BaseProvider):
             IndexError,
             TypeError,
         ) as e:
-            logger.error("Llama generation failed", error=str(e), exc_info=True)
-            return self._create_error_response(request, e, "generation_error")
+            safe_error = log_sanitized_provider_error(
+                logger, "Llama generation failed", "Llama", e
+            )
+            return self._create_error_response(
+                request, ProviderHttpError(safe_error), "generation_error"
+            )
 
     async def stream(
         self, request: ModelRequest, model_name: str | None = None
@@ -214,13 +221,8 @@ class LlamaProvider(BaseProvider):
             json=payload,
         ) as response:
             if response.status_code != 200:
-                error_text = await response.aread()
-                error_str = (
-                    error_text.decode("utf-8")
-                    if isinstance(error_text, bytes)
-                    else str(error_text)
-                )
-                raise Exception(f"Ollama error: {response.status_code} - {error_str}")
+                await response.aread()
+                raise ProviderHttpError.from_response("Llama", response)
 
             async for line in response.aiter_lines():
                 if line.strip():
@@ -313,7 +315,7 @@ class LlamaProvider(BaseProvider):
             logger.warning(
                 "Failed to check model availability",
                 model_name=model_name,
-                error=str(e),
+                error=sanitize_provider_error("Llama", e),
             )
             # Continue anyway, let the generation request handle the error
 
@@ -329,21 +331,22 @@ class LlamaProvider(BaseProvider):
             "POST", f"{self.ollama_endpoint}/api/pull", json=pull_payload
         ) as response:
             if response.status_code != 200:
-                raise RuntimeError(f"Failed to pull model {model_name}")
+                await response.aread()
+                raise ProviderHttpError.from_response("Llama", response)
 
             # Stream the pull progress
             async for line in response.aiter_lines():
                 if line.strip():
                     try:
                         progress = json.loads(line)
-                        status = progress.get("status", "")
-                        if "error" in progress:
-                            raise RuntimeError(f"Model pull error: {progress['error']}")
+                        if isinstance(progress, dict) and "error" in progress:
+                            raise ProviderHttpError.from_payload(
+                                "Llama", response.status_code, progress
+                            )
 
                         logger.debug(
                             "Model pull progress",
                             model_name=model_name,
-                            status=status,
                         )
 
                     except json.JSONDecodeError:
@@ -362,15 +365,8 @@ class LlamaProvider(BaseProvider):
         )
 
         if response.status_code != 200:
-            error_detail = await response.aread()
-            error_str = (
-                error_detail.decode("utf-8")
-                if isinstance(error_detail, bytes)
-                else str(error_detail)
-            )
-            raise RuntimeError(
-                f"Ollama API error: {response.status_code} - {error_str}"
-            )
+            await response.aread()
+            raise ProviderHttpError.from_response("Llama", response)
 
         return response
 

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Final, cast
+from typing import Any, Final, Literal, cast
 
-from sqlalchemy import exists, select
+from sqlalchemy import and_, bindparam, exists, func, literal, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
@@ -17,7 +18,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.acquisition.sources import SourceType
 from src.core.contracts.locators import InvalidLocatorError, parse_locator
 from src.models.db.evidence import AgentEvidence
-from src.models.db.library_passage import LibraryPassage
+from src.models.db.library_passage import (
+    EMBEDDING_DIMENSIONS,
+    LibraryPassage,
+    format_vector_literal,
+)
 from src.models.db.run_lifecycle import AgentRun
 from src.models.db.uploaded_document import UploadedDocument
 from src.repositories.tenant_scope import normalize_organization_id
@@ -51,6 +56,74 @@ class UploadPassageRecord:
     passage_sha256: str
     embedding: Sequence[float]
     embedding_space: str
+
+
+@dataclass(frozen=True, slots=True)
+class NearestPassageHit:
+    """One ranked library hit returned by exact nearest-neighbour search."""
+
+    kind: Literal["public", "upload"]
+    content_sha256: str
+    passage_locator: str
+    score: float
+    document_id: uuid.UUID | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NearestSearchOptions:
+    """Optional filter and cap settings for ``search_nearest``."""
+
+    k: int = 10
+    similarity_cutoff: float = 0.45
+    requester_user_id: uuid.UUID | None = None
+    include_uploads: bool = False
+    max_upload_per_document: int = 3
+    now: datetime | None = None
+
+
+def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    dot = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+    for x, y in zip(a, b, strict=True):
+        dot += x * y
+        norm_a += x * x
+        norm_b += y * y
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    return dot / math.sqrt(norm_a * norm_b)
+
+
+def _rank_and_cap_hits(
+    scored: Sequence[NearestPassageHit],
+    *,
+    k: int,
+    max_upload_per_document: int,
+) -> list[NearestPassageHit]:
+    ordered = sorted(
+        scored,
+        key=lambda h: (-h.score, h.content_sha256, h.passage_locator),
+    )
+    selected: list[NearestPassageHit] = []
+    seen_public: set[str] = set()
+    upload_counts: dict[uuid.UUID, int] = {}
+    for hit in ordered:
+        if hit.kind == "public":
+            if hit.content_sha256 in seen_public:
+                continue
+            seen_public.add(hit.content_sha256)
+            selected.append(hit)
+        else:
+            if hit.document_id is None:
+                continue
+            count = upload_counts.get(hit.document_id, 0)
+            if count >= max_upload_per_document:
+                continue
+            upload_counts[hit.document_id] = count + 1
+            selected.append(hit)
+        if len(selected) >= k:
+            break
+    return selected
 
 
 def _validate_canonical_locator(locator: str) -> None:
@@ -287,9 +360,139 @@ class LibraryPassageRepository:
         )
         return list((await self.session.execute(stmt)).scalars().all())
 
+    async def search_nearest(
+        self,
+        *,
+        query_embedding: Sequence[float],
+        organization_id: OrganizationId,
+        embedding_space: str,
+        options: NearestSearchOptions | None = None,
+    ) -> list[NearestPassageHit]:
+        """Exact cosine nearest-neighbour search over public search results and owner uploads.
+
+        Never selects encrypted upload text or filename columns.
+        """
+        opts = options if options is not None else NearestSearchOptions()
+        org_id = normalize_organization_id(organization_id)
+        if opts.k <= 0:
+            return []
+        cutoff_time = opts.now if opts.now is not None else datetime.now(UTC)
+        qvec = [float(x) for x in query_embedding]
+        if len(qvec) != EMBEDDING_DIMENSIONS or not all(math.isfinite(x) for x in qvec):
+            raise ValueError("query_embedding must be a finite 384-d vector")
+
+        public_cond = and_(
+            LibraryPassage.source_type == SourceType.SEARCH_RESULT.value,
+            LibraryPassage.document_id.is_(None),
+        )
+        if opts.include_uploads and opts.requester_user_id is not None:
+            owned_live_upload = exists(
+                select(UploadedDocument.id).where(
+                    UploadedDocument.id == LibraryPassage.document_id,
+                    UploadedDocument.organization_id == org_id,
+                    UploadedDocument.user_id == opts.requester_user_id,
+                    UploadedDocument.expires_at > cutoff_time,
+                )
+            )
+            upload_cond = and_(
+                LibraryPassage.source_type == SourceType.UPLOADED_DOCUMENT.value,
+                LibraryPassage.document_id.is_not(None),
+                owned_live_upload,
+            )
+            kind_filter = or_(public_cond, upload_cond)
+        else:
+            kind_filter = public_cond
+
+        dialect = self.session.get_bind().dialect.name
+        if dialect == "postgresql":
+            vec_literal = format_vector_literal(qvec, dim=EMBEDDING_DIMENSIONS)
+            distance_expr = LibraryPassage.embedding.op("<=>")(
+                func.cast(
+                    bindparam("qvec", value=vec_literal),
+                    LibraryPassage.embedding.type,
+                )
+            )
+            sim_expr = literal(1.0) - distance_expr
+            pg_stmt = (
+                select(
+                    LibraryPassage.source_type,
+                    LibraryPassage.content_sha256,
+                    LibraryPassage.locator,
+                    LibraryPassage.document_id,
+                    sim_expr.label("score"),
+                )
+                .where(
+                    LibraryPassage.organization_id == org_id,
+                    LibraryPassage.embedding_space == embedding_space,
+                    kind_filter,
+                    sim_expr >= opts.similarity_cutoff,
+                )
+                .order_by(sim_expr.desc())
+            )
+            rows = (await self.session.execute(pg_stmt)).all()
+            scored = [
+                NearestPassageHit(
+                    kind=(
+                        "upload"
+                        if source_type == SourceType.UPLOADED_DOCUMENT.value
+                        else "public"
+                    ),
+                    content_sha256=str(content_sha256),
+                    passage_locator=str(locator),
+                    score=float(score),
+                    document_id=document_id,
+                )
+                for source_type, content_sha256, locator, document_id, score in rows
+                if score is not None and math.isfinite(float(score))
+            ]
+        else:
+            sql_stmt = select(
+                LibraryPassage.source_type,
+                LibraryPassage.content_sha256,
+                LibraryPassage.locator,
+                LibraryPassage.document_id,
+                LibraryPassage.embedding,
+            ).where(
+                LibraryPassage.organization_id == org_id,
+                LibraryPassage.embedding_space == embedding_space,
+                kind_filter,
+            )
+            sqlite_rows = (await self.session.execute(sql_stmt)).all()
+            scored = []
+            for (
+                source_type,
+                content_sha256,
+                locator,
+                document_id,
+                embedding,
+            ) in sqlite_rows:
+                sim = _cosine_similarity(qvec, embedding)
+                if math.isfinite(sim) and sim >= opts.similarity_cutoff:
+                    scored.append(
+                        NearestPassageHit(
+                            kind=(
+                                "upload"
+                                if source_type == SourceType.UPLOADED_DOCUMENT.value
+                                else "public"
+                            ),
+                            content_sha256=str(content_sha256),
+                            passage_locator=str(locator),
+                            score=sim,
+                            document_id=document_id,
+                        )
+                    )
+
+        return _rank_and_cap_hits(
+            scored,
+            k=opts.k,
+            max_upload_per_document=opts.max_upload_per_document,
+        )
+
 
 __all__ = [
     "LibraryPassageRepository",
+    "NearestPassageHit",
+    "NearestSearchOptions",
     "PublicPassageRecord",
     "UploadPassageRecord",
 ]

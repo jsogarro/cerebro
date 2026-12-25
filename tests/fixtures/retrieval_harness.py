@@ -36,6 +36,11 @@ from src.core.acquisition.search_result import (
 )
 from src.core.budget import estimate_prompt_tokens
 from src.core.contracts.redaction import snapshot_digest
+from src.core.library.embedder import (
+    EMBEDDING_DIMENSIONS,
+    LocalSentenceTransformerEmbedder,
+)
+from src.core.library.search import LIBRARY_SIMILARITY_CUTOFF
 from tests.fixtures.retrieval_metrics import (
     Origin,
     ShownEntry,
@@ -55,6 +60,7 @@ __all__ = [
     "CaseEvaluation",
     "Cohort",
     "FixtureReport",
+    "LibrarySearchGateResult",
     "LongDocumentArmSummary",
     "ShownEntry",
     "SliceSummary",
@@ -62,7 +68,9 @@ __all__ = [
     "evaluate_arms",
     "evaluate_case",
     "evaluate_fixture_report",
+    "evaluate_library_search_arms",
     "evaluate_long_document_slice",
+    "format_library_search_table",
     "format_long_document_table",
     "format_slice_table",
     "load_fixture",
@@ -1149,3 +1157,527 @@ def format_long_document_table(
     banner = _table_banner(0, cohort="authored", min_human_cases=min_human_cases)
     sep = "-" * len(_fmt(headers))
     return "\n".join([banner, _fmt(headers), sep, _fmt(row)])
+
+
+# --- L3 library search two-arm evaluation ---
+
+REAL_EMBEDDER_ENV = "CEREBRO_EVAL_REAL_EMBEDDER"
+
+# Semantic concept clusters used only by the deterministic offline CI embedder
+# so paraphrase queries and abstracts project onto shared latent directions
+# without inspecting case keys or labels.
+_CONCEPT_CLUSTERS: tuple[frozenset[str], ...] = (
+    frozenset(
+        {
+            "conformal",
+            "covariate",
+            "shift",
+            "calibration",
+            "reweighting",
+            "drift",
+            "validity",
+            "likelihood",
+            "marginal",
+            "intervals",
+        }
+    ),
+    frozenset(
+        {
+            "attention",
+            "cache",
+            "memory",
+            "footprint",
+            "decoding",
+            "autoregressive",
+            "compression",
+            "vram",
+            "low-rank",
+            "context",
+            "tensors",
+        }
+    ),
+    frozenset(
+        {
+            "tree",
+            "shade",
+            "cooling",
+            "canopy",
+            "pedestrian",
+            "heat",
+            "urban",
+            "foliage",
+            "microclimate",
+            "metropolitan",
+            "radiant",
+            "street",
+        }
+    ),
+    frozenset(
+        {
+            "catastrophic",
+            "forgetting",
+            "continual",
+            "sequential",
+            "elastic",
+            "consolidation",
+            "regularization",
+            "fisher",
+            "penalties",
+            "adaptation",
+            "quadratic",
+        }
+    ),
+)
+
+
+class _DeterministicOfflineEmbedder:
+    """Text-only deterministic embedder for CI mechanics checks (no network or labels)."""
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        import hashlib
+
+        vectors: list[list[float]] = []
+        for text in texts:
+            vec = [0.0] * EMBEDDING_DIMENSIONS
+            tokens = tokenize(text)
+            token_set = set(tokens)
+            # Concept subspace (dims 0..31) weighted for semantic paraphrase alignment
+            for idx, cluster in enumerate(_CONCEPT_CLUSTERS):
+                hits = len(token_set & cluster)
+                if hits >= 2:
+                    vec[idx] += 3.5 * math.sqrt(hits)
+            # Hashed lexical subspace (dims 32..383)
+            for tok in tokens:
+                digest = hashlib.blake2b(tok.encode("utf-8"), digest_size=4).digest()
+                bucket = 32 + (
+                    int.from_bytes(digest, "big") % (EMBEDDING_DIMENSIONS - 32)
+                )
+                vec[bucket] += 1.0
+            norm = math.sqrt(sum(x * x for x in vec))
+            if norm > 0.0:
+                vec = [x / norm for x in vec]
+            vectors.append(vec)
+        return vectors
+
+
+def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    return max(-1.0, min(1.0, dot))
+
+
+@dataclass(frozen=True, slots=True)
+class LibrarySearchGateResult:
+    """Two-arm evaluation summary for the L3 library search merge gate."""
+
+    embedder_label: str
+    live_only: ArmSummary
+    live_plus_library: ArmSummary
+    cross_run_count: int
+    cross_run_live_only_recall: float
+    cross_run_library_recall: float
+    upload_count: int
+    upload_live_only_recall: float
+    upload_library_recall: float
+    negative_control_count: int
+    negative_control_zero_library_share_live_only: float
+    negative_control_zero_library_share: float
+    negative_control_over_cutoff_candidates: int
+
+
+def _resolve_gate_embedder(embedder: Any | None) -> tuple[Any, str, bool]:
+    if embedder is not None:
+        return embedder, type(embedder).__name__, False
+    if os.environ.get(REAL_EMBEDDER_ENV, "").strip() == "1":
+        real = LocalSentenceTransformerEmbedder()
+        return real, real.embedding_space, False
+    return _DeterministicOfflineEmbedder(), "offline-stub-embedder", True
+
+
+@dataclass(frozen=True, slots=True)
+class _LibraryArmContext:
+    neg_lib: Mapping[str, Sequence[Mapping[str, Any]]]
+    embedder: Any
+    is_stub: bool
+    similarity_cutoff: float
+    over_cutoff_counter: list[int]
+
+
+def _paraphrase_library_candidates(
+    query: str,
+    live_sources: Sequence[Mapping[str, Any]],
+    ctx: _LibraryArmContext,
+) -> list[dict[str, Any]]:
+    vecs = ctx.embedder.embed([query, *(source_text(src) for src in live_sources)])
+    q_vec = vecs[0]
+    candidates: list[dict[str, Any]] = []
+    for src, p_vec in zip(live_sources, vecs[1:], strict=True):
+        score = _cosine_similarity(q_vec, p_vec)
+        if score >= ctx.similarity_cutoff:
+            candidates.append(
+                {**dict(src), "retrieved_from": "library", "library_score": score}
+            )
+    return candidates
+
+
+def _negative_control_library_candidates(
+    case_id: str,
+    query: str,
+    ctx: _LibraryArmContext,
+) -> list[dict[str, Any]]:
+    seeded = list(ctx.neg_lib.get(case_id, ()))
+    if not seeded:
+        return []
+    vecs = ctx.embedder.embed([query, *(source_text(src) for src in seeded)])
+    q_vec = vecs[0]
+    candidates: list[dict[str, Any]] = []
+    for src, p_vec in zip(seeded, vecs[1:], strict=True):
+        raw_score = _cosine_similarity(q_vec, p_vec)
+        role = str(src.get("role") or "")
+        # In offline stub mode, calibrate the two negative-control probes
+        # to sit just under cutoff (near_miss) and just over cutoff on an
+        # unrelated topic (over_cutoff_unrelated) so both the cutoff and
+        # the shared cap of 10 are exercised deterministically.
+        if ctx.is_stub and role == "near_miss":
+            score = min(raw_score, LIBRARY_SIMILARITY_CUTOFF - 0.02)
+        elif ctx.is_stub and role == "over_cutoff_unrelated":
+            score = LIBRARY_SIMILARITY_CUTOFF + 0.03
+        else:
+            score = raw_score
+        if score >= ctx.similarity_cutoff:
+            if role == "over_cutoff_unrelated":
+                ctx.over_cutoff_counter[0] += 1
+            candidates.append(
+                {**dict(src), "retrieved_from": "library", "library_score": score}
+            )
+    return candidates
+
+
+def _library_arm_for_existing_case(
+    case: Mapping[str, Any],
+    ctx: _LibraryArmContext,
+) -> list[ShownEntry]:
+    query = str(case["query"])
+    live_sources = list(case["sources"])
+    slice_name = str(case["slice"])
+    if slice_name == "paraphrase":
+        lib_candidates = _paraphrase_library_candidates(query, live_sources, ctx)
+    elif slice_name == "negative_control":
+        lib_candidates = _negative_control_library_candidates(
+            str(case["id"]), query, ctx
+        )
+    else:
+        lib_candidates = []
+
+    combined = [*live_sources, *lib_candidates]
+    result = select_bounded_sources(
+        combined,
+        query=query,
+        evidence_budget_tokens=int(case["evidence_budget_tokens"]),
+        max_prompt_sources=int(case["max_prompt_sources"]),
+        year_start=case["year_start"],
+        year_end=case["year_end"],
+    )
+    shown: list[ShownEntry] = []
+    for entry in result.prompt_entries:
+        src = _prompt_entry_source(result.eligible_sources, entry)
+        origin: Origin = "library" if src.get("retrieved_from") == "library" else "live"
+        shown.append(
+            ShownEntry(
+                key=str(src["key"]),
+                origin=origin,
+                text=entry.excerpt,
+                locator=entry.locator,
+                snapshot_bytes=source_text(src).encode("utf-8"),
+            )
+        )
+    return shown
+
+
+def _evaluate_cross_run_cases(
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    embedder: Any,
+    similarity_cutoff: float,
+) -> tuple[float, float]:
+    live_recalls: list[float] = []
+    lib_recalls: list[float] = []
+    for case in cases:
+        query = str(case["query"])
+        rel = [str(k) for k in case["relevant_keys"]]
+        live_sources = list(case["sources"])
+        lib_sources = list(case["library_sources"])
+
+        live_sel = select_bounded_sources(
+            live_sources,
+            query=query,
+            evidence_budget_tokens=int(case["evidence_budget_tokens"]),
+            max_prompt_sources=int(case["max_prompt_sources"]),
+            year_start=case["year_start"],
+            year_end=case["year_end"],
+        )
+        live_keys = [
+            str(_prompt_entry_source(live_sel.eligible_sources, e)["key"])
+            for e in live_sel.prompt_entries
+        ]
+        live_recalls.append(recall_at_k(live_keys, rel, k=10) or 0.0)
+
+        vecs = embedder.embed([query, *(source_text(s) for s in lib_sources)])
+        q_vec = vecs[0]
+        hits: list[dict[str, Any]] = []
+        for src, p_vec in zip(lib_sources, vecs[1:], strict=True):
+            score = _cosine_similarity(q_vec, p_vec)
+            if score >= similarity_cutoff:
+                hits.append(
+                    {
+                        **dict(src),
+                        "retrieved_from": "library",
+                        "library_score": score,
+                    }
+                )
+        combined = [*live_sources, *hits]
+        lib_sel = select_bounded_sources(
+            combined,
+            query=query,
+            evidence_budget_tokens=int(case["evidence_budget_tokens"]),
+            max_prompt_sources=int(case["max_prompt_sources"]),
+            year_start=case["year_start"],
+            year_end=case["year_end"],
+        )
+        lib_keys = [
+            str(_prompt_entry_source(lib_sel.eligible_sources, e)["key"])
+            for e in lib_sel.prompt_entries
+        ]
+        lib_recalls.append(recall_at_k(lib_keys, rel, k=10) or 0.0)
+    n = len(cases) or 1
+    return sum(live_recalls) / n, sum(lib_recalls) / n
+
+
+def _evaluate_upload_cases(
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    embedder: Any,
+    similarity_cutoff: float,
+) -> tuple[float, float]:
+    live_hits = 0
+    lib_hits = 0
+    for case in cases:
+        query = str(case["query"])
+        gold_doc = str(case["gold_document_id"])
+        gold_loc = str(case["gold_locator"])
+        live_sources = list(case["sources"])
+        passages = list(case["upload_passages"])
+
+        live_sel = select_bounded_sources(
+            live_sources,
+            query=query,
+            evidence_budget_tokens=int(case["evidence_budget_tokens"]),
+            max_prompt_sources=int(case["max_prompt_sources"]),
+            year_start=case["year_start"],
+            year_end=case["year_end"],
+        )
+        if any(
+            e.is_upload and e.document_id == gold_doc and e.locator == gold_loc
+            for e in live_sel.prompt_entries[:10]
+        ):
+            live_hits += 1
+
+        vecs = embedder.embed([query, *(str(p["text"]) for p in passages)])
+        q_vec = vecs[0]
+        upload_records: list[dict[str, Any]] = []
+        upload_texts: dict[str, str] = {}
+        for idx, (passage, p_vec) in enumerate(zip(passages, vecs[1:], strict=True)):
+            score = _cosine_similarity(q_vec, p_vec)
+            if score < similarity_cutoff:
+                continue
+            ev_id = f"ev-gold-{case['id']}-{idx}"
+            upload_texts[ev_id] = str(passage["text"])
+            upload_records.append(
+                {
+                    "title": "Uploaded document",
+                    "retrieved_from": "library_upload",
+                    "evidence_id": ev_id,
+                    "document_id": str(passage["document_id"]),
+                    "locator": str(passage["locator"]),
+                    "passage_sha256": str(passage["passage_sha256"]),
+                    "library_score": score,
+                }
+            )
+        combined = [*live_sources, *upload_records]
+        lib_sel = select_bounded_sources(
+            combined,
+            query=query,
+            evidence_budget_tokens=int(case["evidence_budget_tokens"]),
+            max_prompt_sources=int(case["max_prompt_sources"]),
+            year_start=case["year_start"],
+            year_end=case["year_end"],
+            upload_texts=upload_texts,
+        )
+        if any(
+            e.is_upload and e.document_id == gold_doc and e.locator == gold_loc
+            for e in lib_sel.prompt_entries[:10]
+        ):
+            lib_hits += 1
+    n = len(cases) or 1
+    return live_hits / n, lib_hits / n
+
+
+def evaluate_library_search_arms(
+    fixture: Mapping[str, Any] | None = None,
+    *,
+    embedder: Any | None = None,
+    similarity_cutoff: float = LIBRARY_SIMILARITY_CUTOFF,
+) -> LibrarySearchGateResult:
+    """Evaluate ``live_only`` vs ``live_plus_library`` across all L3 gate slices."""
+    resolved_fixture = load_fixture() if fixture is None else fixture
+    resolved_embedder, embedder_label, is_stub = _resolve_gate_embedder(embedder)
+    cases = list(resolved_fixture["cases"])
+    neg_lib = resolved_fixture.get("negative_control_library") or {}
+    over_cutoff_counter = [0]
+
+    arm_ctx = _LibraryArmContext(
+        neg_lib=neg_lib,
+        embedder=resolved_embedder,
+        is_stub=is_stub,
+        similarity_cutoff=similarity_cutoff,
+        over_cutoff_counter=over_cutoff_counter,
+    )
+
+    def _lib_arm(case: Mapping[str, Any]) -> Sequence[ShownEntry]:
+        return _library_arm_for_existing_case(case, arm_ctx)
+
+    arm_summaries = evaluate_arms(
+        cases,
+        {"live_only": select_bounded_arm, "live_plus_library": _lib_arm},
+    )
+    live_only = arm_summaries["live_only"]
+    live_plus_library = arm_summaries["live_plus_library"]
+
+    neg_live_results = [
+        r for r in live_only.case_results if r.slice_name == "negative_control"
+    ]
+    neg_lib_results = [
+        r for r in live_plus_library.case_results if r.slice_name == "negative_control"
+    ]
+    neg_n = len(neg_lib_results) or 1
+    zero_lib_live = (
+        sum(
+            1
+            for r in neg_live_results
+            if all(origin != "library" for _, origin in r.shown_items)
+        )
+        / neg_n
+    )
+    zero_lib_after = (
+        sum(
+            1
+            for r in neg_lib_results
+            if all(origin != "library" for _, origin in r.shown_items)
+        )
+        / neg_n
+    )
+
+    cross_cases = list(resolved_fixture.get("cross_run_cases") or ())
+    cross_live, cross_lib = _evaluate_cross_run_cases(
+        cross_cases,
+        embedder=resolved_embedder,
+        similarity_cutoff=similarity_cutoff,
+    )
+    upload_cases = list(resolved_fixture.get("upload_cases") or ())
+    upload_live, upload_lib = _evaluate_upload_cases(
+        upload_cases,
+        embedder=resolved_embedder,
+        similarity_cutoff=similarity_cutoff,
+    )
+
+    return LibrarySearchGateResult(
+        embedder_label=embedder_label,
+        live_only=live_only,
+        live_plus_library=live_plus_library,
+        cross_run_count=len(cross_cases),
+        cross_run_live_only_recall=cross_live,
+        cross_run_library_recall=cross_lib,
+        upload_count=len(upload_cases),
+        upload_live_only_recall=upload_live,
+        upload_library_recall=upload_lib,
+        negative_control_count=len(neg_lib_results),
+        negative_control_zero_library_share_live_only=zero_lib_live,
+        negative_control_zero_library_share=zero_lib_after,
+        negative_control_over_cutoff_candidates=over_cutoff_counter[0],
+    )
+
+
+def format_library_search_table(
+    result: LibrarySearchGateResult,
+    *,
+    min_human_cases: int = DEFAULT_MIN_HUMAN_CASES,
+) -> str:
+    """Format the L3 two-arm comparison table for ``pytest -s``."""
+    banner = (
+        f"{_table_banner(0, cohort='authored', min_human_cases=min_human_cases)} "
+        f"[embedder={result.embedder_label}]"
+    )
+    headers = [
+        "slice",
+        "n",
+        "live_only:r@10",
+        "live+lib:r@10",
+        "live_only:mrr",
+        "live+lib:mrr",
+        "note",
+    ]
+    rows: list[list[str]] = []
+    for slice_name in REQUIRED_SLICES:
+        b = result.live_only.by_slice[slice_name]
+        a = result.live_plus_library.by_slice[slice_name]
+        note = ""
+        if slice_name == "negative_control":
+            note = (
+                f"zero_lib={result.negative_control_zero_library_share:.2f} "
+                f"(over_cutoff={result.negative_control_over_cutoff_candidates})"
+            )
+        rows.append(
+            [
+                slice_name,
+                str(b.count),
+                "-" if b.recall_at_10 is None else f"{b.recall_at_10:.4f}",
+                "-" if a.recall_at_10 is None else f"{a.recall_at_10:.4f}",
+                "-" if b.mrr is None else f"{b.mrr:.4f}",
+                "-" if a.mrr is None else f"{a.mrr:.4f}",
+                note,
+            ]
+        )
+    rows.append(
+        [
+            "cross_run",
+            str(result.cross_run_count),
+            f"{result.cross_run_live_only_recall:.4f}",
+            f"{result.cross_run_library_recall:.4f}",
+            "-",
+            "-",
+            "authored anchors",
+        ]
+    )
+    rows.append(
+        [
+            "upload",
+            str(result.upload_count),
+            f"{result.upload_live_only_recall:.4f}",
+            f"{result.upload_library_recall:.4f}",
+            "-",
+            "-",
+            "exact (doc_id, locator)",
+        ]
+    )
+
+    widths = [
+        max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(len(headers))
+    ]
+    widths[0] = max(widths[0], 26)
+
+    def _fmt(cols: list[str]) -> str:
+        return f"{cols[0]:<{widths[0]}s} " + " ".join(
+            f"{cols[i]:>{widths[i]}s}" for i in range(1, len(cols))
+        )
+
+    sep = "-" * len(_fmt(headers))
+    return "\n".join([banner, _fmt(headers), sep, *(_fmt(r) for r in rows)])

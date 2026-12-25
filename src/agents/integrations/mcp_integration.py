@@ -43,6 +43,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Protocol
+from uuid import UUID
 
 from pydantic import JsonValue
 from sqlalchemy.exc import SQLAlchemyError
@@ -55,6 +56,7 @@ from src.agents.integrations.mcp_tool_specs import (
     TOOL_ANALYZE_STATISTICS,
     TOOL_DATETIME_INFO,
     TOOL_FORMAT_CITATIONS,
+    TOOL_LIBRARY_SEARCH,
     TOOL_RESOLVE_DOI,
     TOOL_SOURCE_FETCH,
     TOOL_UNIT_CONVERSION,
@@ -81,6 +83,12 @@ from src.core.contracts.capabilities import CapabilityGrant
 from src.core.contracts.pinning import PinnedVersions
 from src.core.contracts.provenance import ToolInvocation
 from src.core.contracts.trust import TrustClassification
+from src.core.library.search import (
+    DEFAULT_LIBRARY_SEARCH_K,
+    LIBRARY_MIN_SPARE_INVOCATIONS,
+    LibrarySearchBackend,
+    LibrarySearchInput,
+)
 from src.core.tools import (
     RenderedPrompt,
     ToolAuditStore,
@@ -178,6 +186,8 @@ class MCPIntegration:
         budget: BudgetLedger | None = None,
         snapshot_store: SnapshotStore | None = None,
         source_fetcher: SourceFetcher | None = None,
+        library_backend: LibrarySearchBackend | None = None,
+        library_recorder: Any | None = None,
         pinned_versions: PinnedVersions | None = None,
     ):
         """Initialize MCP integration.
@@ -205,6 +215,8 @@ class MCPIntegration:
         self._budget = budget
         self._evidence_recorder = evidence_recorder
         self._source_recorder = source_recorder
+        self._library_backend = library_backend
+        self._library_recorder = library_recorder
         self.config = config or {}
         self.enable_fallback = enable_fallback
         self._client = mcp_client
@@ -228,6 +240,7 @@ class MCPIntegration:
             ),
             snapshot_store=snapshot_store,
             source_fetcher=source_fetcher,
+            library_backend=library_backend,
         ):
             self._boundary.register(spec)
 
@@ -250,6 +263,57 @@ class MCPIntegration:
         """Admitted component pins configured on this integration, if any."""
 
         return self._pinned_versions
+
+    @property
+    def budget(self) -> BudgetLedger | None:
+        """Budget ledger bound to this integration, if any."""
+
+        return self._budget
+
+    @property
+    def has_library_support(self) -> bool:
+        """Return True when both a library backend and a durable library recorder are configured."""
+
+        return self._library_backend is not None and self._library_recorder is not None
+
+    def has_upload_cipher(self) -> bool:
+        """Return True when the configured library recorder has a document cipher."""
+        checker = getattr(self._library_recorder, "has_cipher", None)
+        return bool(checker()) if callable(checker) else False
+
+    def has_grant(
+        self, tool_name: str, *, identity: ToolCallIdentity | None = None
+    ) -> bool:
+        """Return True when this integration holds an active grant for ``tool_name``."""
+        now = datetime.now(UTC)
+        call_identity = self._resolve_identity(identity, tool_name=tool_name)
+        if self._grants is not None:
+            return any(
+                grant.tool_name == tool_name and grant.expires_at > now
+                for grant in self._grants
+            )
+        if call_identity.durable:
+            return False
+        if self._self_issue_limits is not None:
+            return (
+                tool_name in self._self_issue_limits.tools
+                and self._self_issue_limits.not_after > now
+            )
+        return True
+
+    async def live_document_ids(
+        self,
+        document_ids: Sequence[UUID],
+        *,
+        identity: ToolCallIdentity | None = None,
+    ) -> set[UUID]:
+        """Return the subset of ``document_ids`` still live and unexpired."""
+        del identity
+        checker = getattr(self._library_backend, "live_document_ids", None)
+        if not callable(checker) or not document_ids:
+            return set()
+        result: set[UUID] = await checker(document_ids)
+        return result
 
     async def initialize(self) -> None:
         """Construct and health-check the client, if that has not happened.
@@ -357,6 +421,142 @@ class MCPIntegration:
                 "search_strategy": "Unavailable",
             },
         )
+
+    @staticmethod
+    def _empty_library_summary() -> dict[str, Any]:
+        return {
+            "recorded": [],
+            "already_recorded": 0,
+            "skipped": 0,
+            "failed": [],
+            "sources": [],
+        }
+
+    @classmethod
+    def _empty_library_response(
+        cls,
+        skipped_reason: str | None,
+        *,
+        success: bool = False,
+        library_candidates: int = 0,
+        dropped_unverifiable: int = 0,
+        tool_invocation_id: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "success": success,
+            "sources": [],
+            "source_evidence": cls._empty_library_summary(),
+            "upload_texts": {},
+            "library_candidates": library_candidates,
+            "dropped_unverifiable": dropped_unverifiable,
+            "skipped_reason": skipped_reason,
+            "uploads_skipped_reason": None,
+            "tool_invocation_id": tool_invocation_id,
+        }
+
+    def _library_preflight_skip_reason(self) -> str | None:
+        if self._library_recorder is None:
+            return "no_recorder"
+        if self._budget is not None:
+            remaining_tools = getattr(self._budget, "remaining_tool_invocations", None)
+            if getattr(self._budget, "exceeded", None) is not None or (
+                isinstance(remaining_tools, int)
+                and (remaining_tools - 1) < LIBRARY_MIN_SPARE_INVOCATIONS
+            ):
+                return "budget"
+        return None
+
+    async def search_library(
+        self,
+        query: str | LibrarySearchInput,
+        k: int = DEFAULT_LIBRARY_SEARCH_K,
+        *,
+        include_uploads: bool = True,
+        identity: ToolCallIdentity | None = None,
+    ) -> dict[str, Any]:
+        """Search the persistent library through the tool boundary and register hits as run evidence."""
+        recorder = self._library_recorder
+        skip_reason = self._library_preflight_skip_reason()
+        if recorder is None or skip_reason is not None:
+            return self._empty_library_response(skip_reason or "no_recorder")
+
+        payload = (
+            query.model_dump()
+            if isinstance(query, LibrarySearchInput)
+            else {
+                "query": query,
+                "k": k,
+                "year_start": None,
+                "year_end": None,
+                "include_uploads": include_uploads,
+            }
+        )
+        outcome, call_identity = await self._invoke(
+            TOOL_LIBRARY_SEARCH,
+            payload,
+            identity=identity,
+            input_trust=DEFAULT_MCP_INPUT_TRUST,
+        )
+        if outcome is None:
+            return self._empty_library_response("budget")
+        if not outcome.succeeded:
+            reason = (
+                "no_grant"
+                if outcome.status is ToolOutcomeStatus.DENIED
+                else (outcome.error_code or outcome.status.value)
+            )
+            return self._empty_library_response(
+                reason,
+                tool_invocation_id=outcome.invocation.tool_invocation_id,
+            )
+
+        data = plain(outcome.unwrap())
+        status = str(data.get("status") or "ok")
+        hits = data.get("hits") or []
+        candidate_count = len(hits) if isinstance(hits, Sequence) else 0
+        if status != "ok":
+            return self._empty_library_response(
+                status,
+                success=True,
+                tool_invocation_id=outcome.invocation.tool_invocation_id,
+            )
+
+        try:
+            recorded = await recorder(outcome.invocation, call_identity.organization_id)
+        except BudgetExceededError:
+            raise
+        except (
+            RuntimeError,
+            ValueError,
+            TypeError,
+            LookupError,
+            OSError,
+            SQLAlchemyError,
+        ) as error:
+            logger.warning(
+                "library_evidence_recorder_failed",
+                error_type=type(error).__name__,
+            )
+            return self._empty_library_response(
+                None,
+                library_candidates=candidate_count,
+                dropped_unverifiable=candidate_count,
+                tool_invocation_id=outcome.invocation.tool_invocation_id,
+            )
+
+        return {
+            "success": True,
+            "sources": list(recorded.get("sources") or ()),
+            "source_evidence": dict(
+                recorded.get("source_evidence") or self._empty_library_summary()
+            ),
+            "upload_texts": dict(recorded.get("upload_texts") or {}),
+            "library_candidates": candidate_count,
+            "dropped_unverifiable": int(recorded.get("dropped_unverifiable", 0)),
+            "skipped_reason": None,
+            "uploads_skipped_reason": recorded.get("uploads_skipped_reason"),
+            "tool_invocation_id": outcome.invocation.tool_invocation_id,
+        }
 
     async def format_citations(
         self,
@@ -722,6 +922,7 @@ class MCPIntegration:
                 TOOL_RESOLVE_DOI,
                 TOOL_ANALYZE_STATISTICS,
                 TOOL_SOURCE_FETCH,
+                TOOL_LIBRARY_SEARCH,
                 TOOL_DATETIME_INFO,
                 TOOL_UNIT_CONVERSION,
             ],

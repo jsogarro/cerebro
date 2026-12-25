@@ -255,6 +255,9 @@ def test_library_model_imports_without_optional_vector_packages() -> None:
 def test_embedder_offline_mode_and_pull_model_disable_remote_code(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from src.core.library import embedder as embedder_mod
+
+    monkeypatch.setattr(embedder_mod, "_LOADED_MODELS", {})
     calls: list[dict[str, Any]] = []
 
     class _FakeST:

@@ -13776,5 +13776,4195 @@
         "Near-field electromagnetic side-channel probes detected zero TVLA leakage above 4.5 sigma across one million decapsulation traces."
       ]
     }
-  ]
+  ],
+  "cross_run_cases": [
+    {
+      "id": "cross_run_01_solid_state_electrolyte",
+      "slice": "cross_run",
+      "label_source": "authored",
+      "query": "garnet solid state electrolyte lithium dendrite suppression interfacial resistance",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "xr01_lib01"
+      ],
+      "sources": [
+        {
+          "key": "xr01_s01",
+          "id": "id-xr01-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr01-01",
+          "doi": "10.1000/xr01.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "xr01_s02",
+          "id": "id-xr01-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr01-02",
+          "doi": "10.1000/xr01.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "xr01_s03",
+          "id": "id-xr01-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr01-03",
+          "doi": "10.1000/xr01.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "xr01_s04",
+          "id": "id-xr01-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr01-04",
+          "doi": "10.1000/xr01.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "xr01_s05",
+          "id": "id-xr01-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr01-05",
+          "doi": "10.1000/xr01.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "xr01_s06",
+          "id": "id-xr01-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr01-06",
+          "doi": "10.1000/xr01.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "xr01_s07",
+          "id": "id-xr01-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr01-07",
+          "doi": "10.1000/xr01.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "xr01_s08",
+          "id": "id-xr01-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr01-08",
+          "doi": "10.1000/xr01.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "xr01_s09",
+          "id": "id-xr01-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr01-09",
+          "doi": "10.1000/xr01.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "xr01_s10",
+          "id": "id-xr01-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr01-10",
+          "doi": "10.1000/xr01.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "xr01_s11",
+          "id": "id-xr01-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr01-11",
+          "doi": "10.1000/xr01.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "xr01_s12",
+          "id": "id-xr01-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr01-12",
+          "doi": "10.1000/xr01.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "xr01_s13",
+          "id": "id-xr01-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr01-13",
+          "doi": "10.1000/xr01.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "xr01_s14",
+          "id": "id-xr01-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr01-14",
+          "doi": "10.1000/xr01.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "xr01_s15",
+          "id": "id-xr01-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/xr01-15",
+          "doi": "10.1000/xr01.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "xr01_lib01",
+          "id": "lib-xr01-01",
+          "source": "arxiv",
+          "title": "Interfacial Engineering of Garnet Solid-State Electrolytes Against Lithium Dendrites",
+          "abstract": "Atomic layer deposition of ultrathin alumina interlayers on garnet solid-state electrolytes lowers lithium interfacial resistance to 18 ohm-cm2 and suppresses dendrite propagation past 1200 cycles.",
+          "year": 2024,
+          "url": "https://example.org/library/xr01-01",
+          "doi": "10.1000/xr01.lib01",
+          "authors": [
+            "A. Researcher",
+            "B. Collaborator"
+          ]
+        },
+        {
+          "key": "xr01_lib02",
+          "id": "lib-xr01-02",
+          "source": "openalex",
+          "title": "Archival Tin-Glaze Ceramic Kiln Inventories in Seventeenth-Century Delft",
+          "abstract": "Municipal guild tax rolls record cobalt oxide import quantities and firing schedules across twelve canal-side earthenware workshops.",
+          "year": 2020,
+          "url": "https://example.org/library/xr01-02",
+          "doi": "10.1000/xr01.lib02",
+          "authors": [
+            "C. Vermeer"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross_run_02_crispr_prime_editing",
+      "slice": "cross_run",
+      "label_source": "authored",
+      "query": "prime editing efficiency mismatch repair inhibition human hematopoietic stem cells",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "xr02_lib01"
+      ],
+      "sources": [
+        {
+          "key": "xr02_s01",
+          "id": "id-xr02-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr02-01",
+          "doi": "10.1000/xr02.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "xr02_s02",
+          "id": "id-xr02-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr02-02",
+          "doi": "10.1000/xr02.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "xr02_s03",
+          "id": "id-xr02-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr02-03",
+          "doi": "10.1000/xr02.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "xr02_s04",
+          "id": "id-xr02-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr02-04",
+          "doi": "10.1000/xr02.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "xr02_s05",
+          "id": "id-xr02-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr02-05",
+          "doi": "10.1000/xr02.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "xr02_s06",
+          "id": "id-xr02-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr02-06",
+          "doi": "10.1000/xr02.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "xr02_s07",
+          "id": "id-xr02-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr02-07",
+          "doi": "10.1000/xr02.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "xr02_s08",
+          "id": "id-xr02-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr02-08",
+          "doi": "10.1000/xr02.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "xr02_s09",
+          "id": "id-xr02-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr02-09",
+          "doi": "10.1000/xr02.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "xr02_s10",
+          "id": "id-xr02-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr02-10",
+          "doi": "10.1000/xr02.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "xr02_s11",
+          "id": "id-xr02-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr02-11",
+          "doi": "10.1000/xr02.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "xr02_s12",
+          "id": "id-xr02-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr02-12",
+          "doi": "10.1000/xr02.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "xr02_s13",
+          "id": "id-xr02-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr02-13",
+          "doi": "10.1000/xr02.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "xr02_s14",
+          "id": "id-xr02-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr02-14",
+          "doi": "10.1000/xr02.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "xr02_s15",
+          "id": "id-xr02-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/xr02-15",
+          "doi": "10.1000/xr02.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "xr02_lib01",
+          "id": "lib-xr02-01",
+          "source": "pubmed",
+          "title": "Transient Mismatch Repair Inhibition Boosts Prime Editing in Hematopoietic Stem Cells",
+          "abstract": "Co-delivering dominant-negative MLH1 transiently inhibits mismatch repair and lifts prime editing installation efficiency in primary human hematopoietic stem cells from 14 percent to 58 percent without elevating indels.",
+          "year": 2024,
+          "url": "https://example.org/library/xr02-01",
+          "doi": "10.1000/xr02.lib01",
+          "authors": [
+            "A. Researcher",
+            "B. Collaborator"
+          ]
+        },
+        {
+          "key": "xr02_lib02",
+          "id": "lib-xr02-02",
+          "source": "openalex",
+          "title": "Archival Tin-Glaze Ceramic Kiln Inventories in Seventeenth-Century Delft",
+          "abstract": "Municipal guild tax rolls record cobalt oxide import quantities and firing schedules across twelve canal-side earthenware workshops.",
+          "year": 2020,
+          "url": "https://example.org/library/xr02-02",
+          "doi": "10.1000/xr02.lib02",
+          "authors": [
+            "C. Vermeer"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross_run_03_direct_air_capture_sorbent",
+      "slice": "cross_run",
+      "label_source": "authored",
+      "query": "amine functionalized metal organic framework direct air capture regeneration energy",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "xr03_lib01"
+      ],
+      "sources": [
+        {
+          "key": "xr03_s01",
+          "id": "id-xr03-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr03-01",
+          "doi": "10.1000/xr03.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "xr03_s02",
+          "id": "id-xr03-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr03-02",
+          "doi": "10.1000/xr03.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "xr03_s03",
+          "id": "id-xr03-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr03-03",
+          "doi": "10.1000/xr03.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "xr03_s04",
+          "id": "id-xr03-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr03-04",
+          "doi": "10.1000/xr03.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "xr03_s05",
+          "id": "id-xr03-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr03-05",
+          "doi": "10.1000/xr03.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "xr03_s06",
+          "id": "id-xr03-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr03-06",
+          "doi": "10.1000/xr03.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "xr03_s07",
+          "id": "id-xr03-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr03-07",
+          "doi": "10.1000/xr03.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "xr03_s08",
+          "id": "id-xr03-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr03-08",
+          "doi": "10.1000/xr03.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "xr03_s09",
+          "id": "id-xr03-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr03-09",
+          "doi": "10.1000/xr03.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "xr03_s10",
+          "id": "id-xr03-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr03-10",
+          "doi": "10.1000/xr03.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "xr03_s11",
+          "id": "id-xr03-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr03-11",
+          "doi": "10.1000/xr03.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "xr03_s12",
+          "id": "id-xr03-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr03-12",
+          "doi": "10.1000/xr03.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "xr03_s13",
+          "id": "id-xr03-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr03-13",
+          "doi": "10.1000/xr03.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "xr03_s14",
+          "id": "id-xr03-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr03-14",
+          "doi": "10.1000/xr03.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "xr03_s15",
+          "id": "id-xr03-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/xr03-15",
+          "doi": "10.1000/xr03.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "xr03_lib01",
+          "id": "lib-xr03-01",
+          "source": "openalex",
+          "title": "Low-Temperature Regeneration of Amine-Functionalized MOF Sorbents for Direct Air Capture",
+          "abstract": "Diamine-appended metal-organic framework beds capture ambient carbon dioxide at 400 ppm with a desorption enthalpy of 62 kJ/mol, cutting steam regeneration energy by 31 percent over aqueous potassium hydroxide.",
+          "year": 2023,
+          "url": "https://example.org/library/xr03-01",
+          "doi": "10.1000/xr03.lib01",
+          "authors": [
+            "A. Researcher",
+            "B. Collaborator"
+          ]
+        },
+        {
+          "key": "xr03_lib02",
+          "id": "lib-xr03-02",
+          "source": "openalex",
+          "title": "Archival Tin-Glaze Ceramic Kiln Inventories in Seventeenth-Century Delft",
+          "abstract": "Municipal guild tax rolls record cobalt oxide import quantities and firing schedules across twelve canal-side earthenware workshops.",
+          "year": 2020,
+          "url": "https://example.org/library/xr03-02",
+          "doi": "10.1000/xr03.lib02",
+          "authors": [
+            "C. Vermeer"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross_run_04_perovskite_tandem_stability",
+      "slice": "cross_run",
+      "label_source": "authored",
+      "query": "perovskite silicon tandem solar cell damp heat encapsulation degradation",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "xr04_lib01"
+      ],
+      "sources": [
+        {
+          "key": "xr04_s01",
+          "id": "id-xr04-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr04-01",
+          "doi": "10.1000/xr04.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "xr04_s02",
+          "id": "id-xr04-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr04-02",
+          "doi": "10.1000/xr04.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "xr04_s03",
+          "id": "id-xr04-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr04-03",
+          "doi": "10.1000/xr04.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "xr04_s04",
+          "id": "id-xr04-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr04-04",
+          "doi": "10.1000/xr04.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "xr04_s05",
+          "id": "id-xr04-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr04-05",
+          "doi": "10.1000/xr04.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "xr04_s06",
+          "id": "id-xr04-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr04-06",
+          "doi": "10.1000/xr04.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "xr04_s07",
+          "id": "id-xr04-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr04-07",
+          "doi": "10.1000/xr04.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "xr04_s08",
+          "id": "id-xr04-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr04-08",
+          "doi": "10.1000/xr04.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "xr04_s09",
+          "id": "id-xr04-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr04-09",
+          "doi": "10.1000/xr04.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "xr04_s10",
+          "id": "id-xr04-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr04-10",
+          "doi": "10.1000/xr04.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "xr04_s11",
+          "id": "id-xr04-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr04-11",
+          "doi": "10.1000/xr04.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "xr04_s12",
+          "id": "id-xr04-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr04-12",
+          "doi": "10.1000/xr04.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "xr04_s13",
+          "id": "id-xr04-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr04-13",
+          "doi": "10.1000/xr04.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "xr04_s14",
+          "id": "id-xr04-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr04-14",
+          "doi": "10.1000/xr04.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "xr04_s15",
+          "id": "id-xr04-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/xr04-15",
+          "doi": "10.1000/xr04.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "xr04_lib01",
+          "id": "lib-xr04-01",
+          "source": "semantic_scholar",
+          "title": "Damp-Heat Stability of Edge-Sealed Perovskite-Silicon Tandem Solar Cells",
+          "abstract": "Butyl-rubber edge sealing paired with atomic-layer tin oxide barrier layers enables monolithic perovskite-silicon tandem solar cells to retain 95 percent of initial efficiency after 1000 hours at 85 C and 85 percent relative humidity.",
+          "year": 2024,
+          "url": "https://example.org/library/xr04-01",
+          "doi": "10.1000/xr04.lib01",
+          "authors": [
+            "A. Researcher",
+            "B. Collaborator"
+          ]
+        },
+        {
+          "key": "xr04_lib02",
+          "id": "lib-xr04-02",
+          "source": "openalex",
+          "title": "Archival Tin-Glaze Ceramic Kiln Inventories in Seventeenth-Century Delft",
+          "abstract": "Municipal guild tax rolls record cobalt oxide import quantities and firing schedules across twelve canal-side earthenware workshops.",
+          "year": 2020,
+          "url": "https://example.org/library/xr04-02",
+          "doi": "10.1000/xr04.lib02",
+          "authors": [
+            "C. Vermeer"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross_run_05_protein_diffusion_design",
+      "slice": "cross_run",
+      "label_source": "authored",
+      "query": "de novo binder design diffusion models nanomolar affinity target receptors",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "xr05_lib01"
+      ],
+      "sources": [
+        {
+          "key": "xr05_s01",
+          "id": "id-xr05-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr05-01",
+          "doi": "10.1000/xr05.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "xr05_s02",
+          "id": "id-xr05-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr05-02",
+          "doi": "10.1000/xr05.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "xr05_s03",
+          "id": "id-xr05-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr05-03",
+          "doi": "10.1000/xr05.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "xr05_s04",
+          "id": "id-xr05-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr05-04",
+          "doi": "10.1000/xr05.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "xr05_s05",
+          "id": "id-xr05-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr05-05",
+          "doi": "10.1000/xr05.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "xr05_s06",
+          "id": "id-xr05-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr05-06",
+          "doi": "10.1000/xr05.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "xr05_s07",
+          "id": "id-xr05-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr05-07",
+          "doi": "10.1000/xr05.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "xr05_s08",
+          "id": "id-xr05-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr05-08",
+          "doi": "10.1000/xr05.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "xr05_s09",
+          "id": "id-xr05-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr05-09",
+          "doi": "10.1000/xr05.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "xr05_s10",
+          "id": "id-xr05-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr05-10",
+          "doi": "10.1000/xr05.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "xr05_s11",
+          "id": "id-xr05-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr05-11",
+          "doi": "10.1000/xr05.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "xr05_s12",
+          "id": "id-xr05-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr05-12",
+          "doi": "10.1000/xr05.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "xr05_s13",
+          "id": "id-xr05-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr05-13",
+          "doi": "10.1000/xr05.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "xr05_s14",
+          "id": "id-xr05-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr05-14",
+          "doi": "10.1000/xr05.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "xr05_s15",
+          "id": "id-xr05-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/xr05-15",
+          "doi": "10.1000/xr05.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "xr05_lib01",
+          "id": "lib-xr05-01",
+          "source": "arxiv",
+          "title": "De Novo Protein Binder Generation via Equivariant Backbone Diffusion",
+          "abstract": "Conditioned equivariant backbone diffusion paired with inverse folding designs high-specificity de novo protein binders achieving sub-nanomolar affinity against four therapeutically relevant cytokine receptors.",
+          "year": 2023,
+          "url": "https://example.org/library/xr05-01",
+          "doi": "10.1000/xr05.lib01",
+          "authors": [
+            "A. Researcher",
+            "B. Collaborator"
+          ]
+        },
+        {
+          "key": "xr05_lib02",
+          "id": "lib-xr05-02",
+          "source": "openalex",
+          "title": "Archival Tin-Glaze Ceramic Kiln Inventories in Seventeenth-Century Delft",
+          "abstract": "Municipal guild tax rolls record cobalt oxide import quantities and firing schedules across twelve canal-side earthenware workshops.",
+          "year": 2020,
+          "url": "https://example.org/library/xr05-02",
+          "doi": "10.1000/xr05.lib02",
+          "authors": [
+            "C. Vermeer"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross_run_06_ocean_alkalinity_enhancement",
+      "slice": "cross_run",
+      "label_source": "authored",
+      "query": "olivine dissolution coastal ocean alkalinity enhancement trace metal release",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "xr06_lib01"
+      ],
+      "sources": [
+        {
+          "key": "xr06_s01",
+          "id": "id-xr06-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr06-01",
+          "doi": "10.1000/xr06.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "xr06_s02",
+          "id": "id-xr06-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr06-02",
+          "doi": "10.1000/xr06.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "xr06_s03",
+          "id": "id-xr06-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr06-03",
+          "doi": "10.1000/xr06.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "xr06_s04",
+          "id": "id-xr06-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr06-04",
+          "doi": "10.1000/xr06.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "xr06_s05",
+          "id": "id-xr06-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr06-05",
+          "doi": "10.1000/xr06.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "xr06_s06",
+          "id": "id-xr06-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr06-06",
+          "doi": "10.1000/xr06.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "xr06_s07",
+          "id": "id-xr06-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr06-07",
+          "doi": "10.1000/xr06.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "xr06_s08",
+          "id": "id-xr06-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr06-08",
+          "doi": "10.1000/xr06.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "xr06_s09",
+          "id": "id-xr06-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr06-09",
+          "doi": "10.1000/xr06.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "xr06_s10",
+          "id": "id-xr06-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr06-10",
+          "doi": "10.1000/xr06.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "xr06_s11",
+          "id": "id-xr06-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr06-11",
+          "doi": "10.1000/xr06.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "xr06_s12",
+          "id": "id-xr06-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr06-12",
+          "doi": "10.1000/xr06.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "xr06_s13",
+          "id": "id-xr06-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr06-13",
+          "doi": "10.1000/xr06.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "xr06_s14",
+          "id": "id-xr06-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr06-14",
+          "doi": "10.1000/xr06.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "xr06_s15",
+          "id": "id-xr06-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/xr06-15",
+          "doi": "10.1000/xr06.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "xr06_lib01",
+          "id": "lib-xr06-01",
+          "source": "openalex",
+          "title": "Dissolution Kinetics and Trace Metal Fluxes During Coastal Olivine Alkalinity Enhancement",
+          "abstract": "Flow-through flume experiments measure forsteritic olivine weathering rates in coastal seawater and quantify dissolved nickel and chromium accumulation relative to alkalinity generation.",
+          "year": 2024,
+          "url": "https://example.org/library/xr06-01",
+          "doi": "10.1000/xr06.lib01",
+          "authors": [
+            "A. Researcher",
+            "B. Collaborator"
+          ]
+        },
+        {
+          "key": "xr06_lib02",
+          "id": "lib-xr06-02",
+          "source": "openalex",
+          "title": "Archival Tin-Glaze Ceramic Kiln Inventories in Seventeenth-Century Delft",
+          "abstract": "Municipal guild tax rolls record cobalt oxide import quantities and firing schedules across twelve canal-side earthenware workshops.",
+          "year": 2020,
+          "url": "https://example.org/library/xr06-02",
+          "doi": "10.1000/xr06.lib02",
+          "authors": [
+            "C. Vermeer"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross_run_07_quantum_error_correction_ldpc",
+      "slice": "cross_run",
+      "label_source": "authored",
+      "query": "bivariate bicycle quantum LDPC codes logical error rate threshold",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "xr07_lib01"
+      ],
+      "sources": [
+        {
+          "key": "xr07_s01",
+          "id": "id-xr07-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr07-01",
+          "doi": "10.1000/xr07.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "xr07_s02",
+          "id": "id-xr07-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr07-02",
+          "doi": "10.1000/xr07.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "xr07_s03",
+          "id": "id-xr07-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr07-03",
+          "doi": "10.1000/xr07.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "xr07_s04",
+          "id": "id-xr07-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr07-04",
+          "doi": "10.1000/xr07.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "xr07_s05",
+          "id": "id-xr07-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr07-05",
+          "doi": "10.1000/xr07.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "xr07_s06",
+          "id": "id-xr07-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr07-06",
+          "doi": "10.1000/xr07.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "xr07_s07",
+          "id": "id-xr07-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr07-07",
+          "doi": "10.1000/xr07.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "xr07_s08",
+          "id": "id-xr07-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr07-08",
+          "doi": "10.1000/xr07.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "xr07_s09",
+          "id": "id-xr07-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr07-09",
+          "doi": "10.1000/xr07.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "xr07_s10",
+          "id": "id-xr07-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr07-10",
+          "doi": "10.1000/xr07.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "xr07_s11",
+          "id": "id-xr07-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr07-11",
+          "doi": "10.1000/xr07.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "xr07_s12",
+          "id": "id-xr07-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr07-12",
+          "doi": "10.1000/xr07.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "xr07_s13",
+          "id": "id-xr07-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr07-13",
+          "doi": "10.1000/xr07.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "xr07_s14",
+          "id": "id-xr07-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr07-14",
+          "doi": "10.1000/xr07.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "xr07_s15",
+          "id": "id-xr07-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/xr07-15",
+          "doi": "10.1000/xr07.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "xr07_lib01",
+          "id": "lib-xr07-01",
+          "source": "arxiv",
+          "title": "Low-Overhead Quantum Error Correction with Bivariate Bicycle LDPC Codes",
+          "abstract": "Bivariate bicycle quantum low-density parity-check codes encode 12 logical qubits in 144 physical qubits with a circuit-level threshold near 0.7 percent, cutting qubit overhead tenfold compared to surface codes.",
+          "year": 2024,
+          "url": "https://example.org/library/xr07-01",
+          "doi": "10.1000/xr07.lib01",
+          "authors": [
+            "A. Researcher",
+            "B. Collaborator"
+          ]
+        },
+        {
+          "key": "xr07_lib02",
+          "id": "lib-xr07-02",
+          "source": "openalex",
+          "title": "Archival Tin-Glaze Ceramic Kiln Inventories in Seventeenth-Century Delft",
+          "abstract": "Municipal guild tax rolls record cobalt oxide import quantities and firing schedules across twelve canal-side earthenware workshops.",
+          "year": 2020,
+          "url": "https://example.org/library/xr07-02",
+          "doi": "10.1000/xr07.lib02",
+          "authors": [
+            "C. Vermeer"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross_run_08_gut_microbiome_immunotherapy",
+      "slice": "cross_run",
+      "label_source": "authored",
+      "query": "fecal microbiota transplantation PD-1 checkpoint blockade melanoma response",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "xr08_lib01"
+      ],
+      "sources": [
+        {
+          "key": "xr08_s01",
+          "id": "id-xr08-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr08-01",
+          "doi": "10.1000/xr08.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "xr08_s02",
+          "id": "id-xr08-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr08-02",
+          "doi": "10.1000/xr08.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "xr08_s03",
+          "id": "id-xr08-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr08-03",
+          "doi": "10.1000/xr08.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "xr08_s04",
+          "id": "id-xr08-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr08-04",
+          "doi": "10.1000/xr08.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "xr08_s05",
+          "id": "id-xr08-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr08-05",
+          "doi": "10.1000/xr08.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "xr08_s06",
+          "id": "id-xr08-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr08-06",
+          "doi": "10.1000/xr08.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "xr08_s07",
+          "id": "id-xr08-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr08-07",
+          "doi": "10.1000/xr08.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "xr08_s08",
+          "id": "id-xr08-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr08-08",
+          "doi": "10.1000/xr08.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "xr08_s09",
+          "id": "id-xr08-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr08-09",
+          "doi": "10.1000/xr08.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "xr08_s10",
+          "id": "id-xr08-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr08-10",
+          "doi": "10.1000/xr08.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "xr08_s11",
+          "id": "id-xr08-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr08-11",
+          "doi": "10.1000/xr08.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "xr08_s12",
+          "id": "id-xr08-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr08-12",
+          "doi": "10.1000/xr08.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "xr08_s13",
+          "id": "id-xr08-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr08-13",
+          "doi": "10.1000/xr08.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "xr08_s14",
+          "id": "id-xr08-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr08-14",
+          "doi": "10.1000/xr08.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "xr08_s15",
+          "id": "id-xr08-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/xr08-15",
+          "doi": "10.1000/xr08.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "xr08_lib01",
+          "id": "lib-xr08-01",
+          "source": "pubmed",
+          "title": "Microbiota-Derived Metabolites Restore Anti-PD-1 Response in Refractory Melanoma",
+          "abstract": "Responder-derived fecal microbiota transplantation shifts intratumoral CD8 T-cell infiltration and restores objective responses to PD-1 checkpoint blockade in 35 percent of previously refractory metastatic melanoma patients.",
+          "year": 2023,
+          "url": "https://example.org/library/xr08-01",
+          "doi": "10.1000/xr08.lib01",
+          "authors": [
+            "A. Researcher",
+            "B. Collaborator"
+          ]
+        },
+        {
+          "key": "xr08_lib02",
+          "id": "lib-xr08-02",
+          "source": "openalex",
+          "title": "Archival Tin-Glaze Ceramic Kiln Inventories in Seventeenth-Century Delft",
+          "abstract": "Municipal guild tax rolls record cobalt oxide import quantities and firing schedules across twelve canal-side earthenware workshops.",
+          "year": 2020,
+          "url": "https://example.org/library/xr08-02",
+          "doi": "10.1000/xr08.lib02",
+          "authors": [
+            "C. Vermeer"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross_run_09_geothermal_enhanced_stimulation",
+      "slice": "cross_run",
+      "label_source": "authored",
+      "query": "enhanced geothermal system multistage hydraulic stimulation induced seismicity control",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "xr09_lib01"
+      ],
+      "sources": [
+        {
+          "key": "xr09_s01",
+          "id": "id-xr09-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr09-01",
+          "doi": "10.1000/xr09.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "xr09_s02",
+          "id": "id-xr09-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr09-02",
+          "doi": "10.1000/xr09.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "xr09_s03",
+          "id": "id-xr09-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr09-03",
+          "doi": "10.1000/xr09.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "xr09_s04",
+          "id": "id-xr09-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr09-04",
+          "doi": "10.1000/xr09.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "xr09_s05",
+          "id": "id-xr09-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr09-05",
+          "doi": "10.1000/xr09.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "xr09_s06",
+          "id": "id-xr09-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr09-06",
+          "doi": "10.1000/xr09.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "xr09_s07",
+          "id": "id-xr09-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr09-07",
+          "doi": "10.1000/xr09.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "xr09_s08",
+          "id": "id-xr09-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr09-08",
+          "doi": "10.1000/xr09.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "xr09_s09",
+          "id": "id-xr09-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr09-09",
+          "doi": "10.1000/xr09.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "xr09_s10",
+          "id": "id-xr09-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr09-10",
+          "doi": "10.1000/xr09.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "xr09_s11",
+          "id": "id-xr09-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr09-11",
+          "doi": "10.1000/xr09.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "xr09_s12",
+          "id": "id-xr09-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr09-12",
+          "doi": "10.1000/xr09.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "xr09_s13",
+          "id": "id-xr09-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr09-13",
+          "doi": "10.1000/xr09.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "xr09_s14",
+          "id": "id-xr09-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr09-14",
+          "doi": "10.1000/xr09.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "xr09_s15",
+          "id": "id-xr09-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/xr09-15",
+          "doi": "10.1000/xr09.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "xr09_lib01",
+          "id": "lib-xr09-01",
+          "source": "semantic_scholar",
+          "title": "Multistage Hydraulic Stimulation and Microseismic Control in Crystalline Geothermal Reservoirs",
+          "abstract": "Cyclic soft-stimulation protocols with real-time traffic-light microseismic feedback establish inter-well hydraulic connectivity at 4.2 km depth while keeping induced events below magnitude 1.4.",
+          "year": 2024,
+          "url": "https://example.org/library/xr09-01",
+          "doi": "10.1000/xr09.lib01",
+          "authors": [
+            "A. Researcher",
+            "B. Collaborator"
+          ]
+        },
+        {
+          "key": "xr09_lib02",
+          "id": "lib-xr09-02",
+          "source": "openalex",
+          "title": "Archival Tin-Glaze Ceramic Kiln Inventories in Seventeenth-Century Delft",
+          "abstract": "Municipal guild tax rolls record cobalt oxide import quantities and firing schedules across twelve canal-side earthenware workshops.",
+          "year": 2020,
+          "url": "https://example.org/library/xr09-02",
+          "doi": "10.1000/xr09.lib02",
+          "authors": [
+            "C. Vermeer"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cross_run_10_sparse_autoencoder_interpretability",
+      "slice": "cross_run",
+      "label_source": "authored",
+      "query": "sparse autoencoder monosemantic feature extraction transformer residual stream",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "xr10_lib01"
+      ],
+      "sources": [
+        {
+          "key": "xr10_s01",
+          "id": "id-xr10-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr10-01",
+          "doi": "10.1000/xr10.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "xr10_s02",
+          "id": "id-xr10-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr10-02",
+          "doi": "10.1000/xr10.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "xr10_s03",
+          "id": "id-xr10-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr10-03",
+          "doi": "10.1000/xr10.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "xr10_s04",
+          "id": "id-xr10-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr10-04",
+          "doi": "10.1000/xr10.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "xr10_s05",
+          "id": "id-xr10-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr10-05",
+          "doi": "10.1000/xr10.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "xr10_s06",
+          "id": "id-xr10-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr10-06",
+          "doi": "10.1000/xr10.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "xr10_s07",
+          "id": "id-xr10-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr10-07",
+          "doi": "10.1000/xr10.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "xr10_s08",
+          "id": "id-xr10-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr10-08",
+          "doi": "10.1000/xr10.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "xr10_s09",
+          "id": "id-xr10-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr10-09",
+          "doi": "10.1000/xr10.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "xr10_s10",
+          "id": "id-xr10-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr10-10",
+          "doi": "10.1000/xr10.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "xr10_s11",
+          "id": "id-xr10-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/xr10-11",
+          "doi": "10.1000/xr10.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "xr10_s12",
+          "id": "id-xr10-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/xr10-12",
+          "doi": "10.1000/xr10.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "xr10_s13",
+          "id": "id-xr10-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/xr10-13",
+          "doi": "10.1000/xr10.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "xr10_s14",
+          "id": "id-xr10-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/xr10-14",
+          "doi": "10.1000/xr10.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "xr10_s15",
+          "id": "id-xr10-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/xr10-15",
+          "doi": "10.1000/xr10.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "xr10_lib01",
+          "id": "lib-xr10-01",
+          "source": "arxiv",
+          "title": "Scaling Sparse Autoencoders for Monosemantic Feature Decomposition in Transformers",
+          "abstract": "Top-k sparse autoencoders trained on residual stream activations recover interpretable monosemantic features with lower reconstruction distortion and fewer dead latents than L1-penalized baselines.",
+          "year": 2024,
+          "url": "https://example.org/library/xr10-01",
+          "doi": "10.1000/xr10.lib01",
+          "authors": [
+            "A. Researcher",
+            "B. Collaborator"
+          ]
+        },
+        {
+          "key": "xr10_lib02",
+          "id": "lib-xr10-02",
+          "source": "openalex",
+          "title": "Archival Tin-Glaze Ceramic Kiln Inventories in Seventeenth-Century Delft",
+          "abstract": "Municipal guild tax rolls record cobalt oxide import quantities and firing schedules across twelve canal-side earthenware workshops.",
+          "year": 2020,
+          "url": "https://example.org/library/xr10-02",
+          "doi": "10.1000/xr10.lib02",
+          "authors": [
+            "C. Vermeer"
+          ]
+        }
+      ]
+    }
+  ],
+  "upload_cases": [
+    {
+      "id": "upload_01_cryo_catalyst_bench",
+      "slice": "upload",
+      "label_source": "authored",
+      "query": "cryogenic ruthenium ammonia synthesis catalyst turnover frequency bench run",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "gold_document_id": "c1d88b10-4511-5222-ac1e-6f743d68dc71",
+      "gold_locator": "char:140-327",
+      "sources": [
+        {
+          "key": "up01_s01",
+          "id": "id-up01-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/up01-01",
+          "doi": "10.1000/up01.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "up01_s02",
+          "id": "id-up01-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/up01-02",
+          "doi": "10.1000/up01.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "up01_s03",
+          "id": "id-up01-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/up01-03",
+          "doi": "10.1000/up01.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "up01_s04",
+          "id": "id-up01-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/up01-04",
+          "doi": "10.1000/up01.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "up01_s05",
+          "id": "id-up01-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/up01-05",
+          "doi": "10.1000/up01.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "up01_s06",
+          "id": "id-up01-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/up01-06",
+          "doi": "10.1000/up01.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "up01_s07",
+          "id": "id-up01-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/up01-07",
+          "doi": "10.1000/up01.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "up01_s08",
+          "id": "id-up01-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/up01-08",
+          "doi": "10.1000/up01.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "up01_s09",
+          "id": "id-up01-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/up01-09",
+          "doi": "10.1000/up01.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "up01_s10",
+          "id": "id-up01-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/up01-10",
+          "doi": "10.1000/up01.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "up01_s11",
+          "id": "id-up01-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/up01-11",
+          "doi": "10.1000/up01.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "up01_s12",
+          "id": "id-up01-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/up01-12",
+          "doi": "10.1000/up01.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "up01_s13",
+          "id": "id-up01-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/up01-13",
+          "doi": "10.1000/up01.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "up01_s14",
+          "id": "id-up01-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/up01-14",
+          "doi": "10.1000/up01.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "up01_s15",
+          "id": "id-up01-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/up01-15",
+          "doi": "10.1000/up01.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "upload_passages": [
+        {
+          "document_id": "c1d88b10-4511-5222-ac1e-6f743d68dc71",
+          "locator": "char:0-138",
+          "text": "Bench Notes \u2014 Reactor Setup and Purge Checklist. Pressure gauges were zeroed at 08:15 UTC under dry argon purge prior to catalyst loading.",
+          "passage_sha256": "0dea638f3b82302145aabe710a594faccc9d4db012142aae6277d7644f4369da"
+        },
+        {
+          "document_id": "c1d88b10-4511-5222-ac1e-6f743d68dc71",
+          "locator": "char:140-327",
+          "text": "Cryogenic ruthenium catalyst trials for ammonia synthesis reached a steady turnover frequency of 4.6 s^-1 at 310 K under 12 bar feed pressure with zero measurable sintering over 48 hours.",
+          "passage_sha256": "1d329a21b9fb72e36729508978c64bc62211d527790cd08216211ea68b773e6b"
+        },
+        {
+          "document_id": "c1d88b10-4511-5222-ac1e-6f743d68dc71",
+          "locator": "char:329-414",
+          "text": "Appendix \u2014 Cylinder serial numbers and routine fume-hood airflow verification stamps.",
+          "passage_sha256": "6f69561bb0d6c6d06197d274ed5851a2a06ce282561bc08c0be0bb484803bbe6"
+        }
+      ]
+    },
+    {
+      "id": "upload_02_bioreactor_dissolved_oxygen",
+      "slice": "upload",
+      "label_source": "authored",
+      "query": "fed batch CHO bioreactor dissolved oxygen cascade lactate shift",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "gold_document_id": "5b25c436-4d00-5105-974b-a90706248c4e",
+      "gold_locator": "char:132-328",
+      "sources": [
+        {
+          "key": "up02_s01",
+          "id": "id-up02-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/up02-01",
+          "doi": "10.1000/up02.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "up02_s02",
+          "id": "id-up02-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/up02-02",
+          "doi": "10.1000/up02.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "up02_s03",
+          "id": "id-up02-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/up02-03",
+          "doi": "10.1000/up02.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "up02_s04",
+          "id": "id-up02-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/up02-04",
+          "doi": "10.1000/up02.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "up02_s05",
+          "id": "id-up02-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/up02-05",
+          "doi": "10.1000/up02.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "up02_s06",
+          "id": "id-up02-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/up02-06",
+          "doi": "10.1000/up02.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "up02_s07",
+          "id": "id-up02-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/up02-07",
+          "doi": "10.1000/up02.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "up02_s08",
+          "id": "id-up02-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/up02-08",
+          "doi": "10.1000/up02.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "up02_s09",
+          "id": "id-up02-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/up02-09",
+          "doi": "10.1000/up02.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "up02_s10",
+          "id": "id-up02-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/up02-10",
+          "doi": "10.1000/up02.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "up02_s11",
+          "id": "id-up02-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/up02-11",
+          "doi": "10.1000/up02.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "up02_s12",
+          "id": "id-up02-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/up02-12",
+          "doi": "10.1000/up02.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "up02_s13",
+          "id": "id-up02-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/up02-13",
+          "doi": "10.1000/up02.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "up02_s14",
+          "id": "id-up02-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/up02-14",
+          "doi": "10.1000/up02.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "up02_s15",
+          "id": "id-up02-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/up02-15",
+          "doi": "10.1000/up02.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "upload_passages": [
+        {
+          "document_id": "5b25c436-4d00-5105-974b-a90706248c4e",
+          "locator": "char:0-130",
+          "text": "Manufacturing Batch Record Header \u2014 Seed Train Passage 4. Media lot 884-B passed sterility inspection and osmolality verification.",
+          "passage_sha256": "fb874194c480590c46d4346a462bb54402ad8b80d755b9ce0cde4f0ca29c6f1b"
+        },
+        {
+          "document_id": "5b25c436-4d00-5105-974b-a90706248c4e",
+          "locator": "char:132-328",
+          "text": "Switching the fed-batch CHO bioreactor dissolved oxygen cascade to pure oxygen sparging at day 5 triggered a metabolic lactate consumption shift and raised monoclonal antibody titer by 27 percent.",
+          "passage_sha256": "08e98fa14f8a128fcd1e5e7217162149b3af8aac0e8d45bdf8b7d28d3c18da72"
+        },
+        {
+          "document_id": "5b25c436-4d00-5105-974b-a90706248c4e",
+          "locator": "char:330-398",
+          "text": "Shipping and cold-chain logger calibration certificate signed by QA.",
+          "passage_sha256": "cf527e3cfc8ca7daf13db5e7b8e936e38f1741e6d1e6ac18736b37d43f3d06b7"
+        }
+      ]
+    },
+    {
+      "id": "upload_03_silicon_carbide_inverter",
+      "slice": "upload",
+      "label_source": "authored",
+      "query": "silicon carbide traction inverter switching loss thermal cycling reliability",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "gold_document_id": "8ef7aa40-c123-5f0d-a019-3ea3cc0fb585",
+      "gold_locator": "char:131-337",
+      "sources": [
+        {
+          "key": "up03_s01",
+          "id": "id-up03-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/up03-01",
+          "doi": "10.1000/up03.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "up03_s02",
+          "id": "id-up03-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/up03-02",
+          "doi": "10.1000/up03.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "up03_s03",
+          "id": "id-up03-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/up03-03",
+          "doi": "10.1000/up03.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "up03_s04",
+          "id": "id-up03-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/up03-04",
+          "doi": "10.1000/up03.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "up03_s05",
+          "id": "id-up03-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/up03-05",
+          "doi": "10.1000/up03.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "up03_s06",
+          "id": "id-up03-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/up03-06",
+          "doi": "10.1000/up03.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "up03_s07",
+          "id": "id-up03-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/up03-07",
+          "doi": "10.1000/up03.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "up03_s08",
+          "id": "id-up03-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/up03-08",
+          "doi": "10.1000/up03.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "up03_s09",
+          "id": "id-up03-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/up03-09",
+          "doi": "10.1000/up03.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "up03_s10",
+          "id": "id-up03-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/up03-10",
+          "doi": "10.1000/up03.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "up03_s11",
+          "id": "id-up03-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/up03-11",
+          "doi": "10.1000/up03.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "up03_s12",
+          "id": "id-up03-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/up03-12",
+          "doi": "10.1000/up03.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "up03_s13",
+          "id": "id-up03-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/up03-13",
+          "doi": "10.1000/up03.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "up03_s14",
+          "id": "id-up03-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/up03-14",
+          "doi": "10.1000/up03.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "up03_s15",
+          "id": "id-up03-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/up03-15",
+          "doi": "10.1000/up03.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "upload_passages": [
+        {
+          "document_id": "8ef7aa40-c123-5f0d-a019-3ea3cc0fb585",
+          "locator": "char:0-129",
+          "text": "Qualification Protocol \u2014 Fixture Wiring and Environmental Chamber Log. Thermocouples were bonded to baseplate corners per SOP-19.",
+          "passage_sha256": "97fae7cb517906a2b93220f6ccc955887d6c2f4a0fd6a0888f7cd2a173dcafcb"
+        },
+        {
+          "document_id": "8ef7aa40-c123-5f0d-a019-3ea3cc0fb585",
+          "locator": "char:131-337",
+          "text": "Replacing insulated-gate bipolar modules with 1200 V silicon carbide MOSFETs cut traction inverter switching loss by 42 percent while surviving 90,000 active power thermal cycles without bond-wire lift-off.",
+          "passage_sha256": "5c59bea4296aabafbf6842e406dbe6a04e38b1dd4d9d424949e08043a3f87f6d"
+        },
+        {
+          "document_id": "8ef7aa40-c123-5f0d-a019-3ea3cc0fb585",
+          "locator": "char:339-408",
+          "text": "Instrument serial inventory and bench oscilloscope calibration dates.",
+          "passage_sha256": "a01c5dbad5c29f638f9b370a41cba235564b2f49b212822736da440d192de5c6"
+        }
+      ]
+    },
+    {
+      "id": "upload_04_hydrogel_wound_adhesion",
+      "slice": "upload",
+      "label_source": "authored",
+      "query": "zwitterionic hydrogel wet tissue adhesion burst pressure hemostasis",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "gold_document_id": "4c2bc3eb-13d4-5047-8804-a8e7a7b5fc0b",
+      "gold_locator": "char:124-321",
+      "sources": [
+        {
+          "key": "up04_s01",
+          "id": "id-up04-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/up04-01",
+          "doi": "10.1000/up04.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "up04_s02",
+          "id": "id-up04-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/up04-02",
+          "doi": "10.1000/up04.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "up04_s03",
+          "id": "id-up04-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/up04-03",
+          "doi": "10.1000/up04.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "up04_s04",
+          "id": "id-up04-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/up04-04",
+          "doi": "10.1000/up04.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "up04_s05",
+          "id": "id-up04-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/up04-05",
+          "doi": "10.1000/up04.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "up04_s06",
+          "id": "id-up04-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/up04-06",
+          "doi": "10.1000/up04.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "up04_s07",
+          "id": "id-up04-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/up04-07",
+          "doi": "10.1000/up04.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "up04_s08",
+          "id": "id-up04-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/up04-08",
+          "doi": "10.1000/up04.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "up04_s09",
+          "id": "id-up04-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/up04-09",
+          "doi": "10.1000/up04.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "up04_s10",
+          "id": "id-up04-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/up04-10",
+          "doi": "10.1000/up04.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "up04_s11",
+          "id": "id-up04-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/up04-11",
+          "doi": "10.1000/up04.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "up04_s12",
+          "id": "id-up04-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/up04-12",
+          "doi": "10.1000/up04.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "up04_s13",
+          "id": "id-up04-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/up04-13",
+          "doi": "10.1000/up04.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "up04_s14",
+          "id": "id-up04-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/up04-14",
+          "doi": "10.1000/up04.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "up04_s15",
+          "id": "id-up04-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/up04-15",
+          "doi": "10.1000/up04.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "upload_passages": [
+        {
+          "document_id": "4c2bc3eb-13d4-5047-8804-a8e7a7b5fc0b",
+          "locator": "char:0-122",
+          "text": "Material Synthesis Notebook \u2014 Buffer Preparation and Glassware Rinse. Deionized water resistivity exceeded 18.2 megohm-cm.",
+          "passage_sha256": "cae98f23fa6ee80da75ba3cd39438313e40904b635989e001deb4abde5bae964"
+        },
+        {
+          "document_id": "4c2bc3eb-13d4-5047-8804-a8e7a7b5fc0b",
+          "locator": "char:124-321",
+          "text": "Crosslinked zwitterionic catechol hydrogel patches achieved wet tissue adhesion with a burst pressure of 245 mmHg in porcine arterial hemostasis models while resisting non-specific protein fouling.",
+          "passage_sha256": "463464a8fa9681b930fcc6ade1fe13a9e848d3c825488b2f8014bedd355b78b7"
+        },
+        {
+          "document_id": "4c2bc3eb-13d4-5047-8804-a8e7a7b5fc0b",
+          "locator": "char:323-380",
+          "text": "Cold-room shelf inventory and reagent lot expiry summary.",
+          "passage_sha256": "e9070ca70e16776362120a91dc18ed726f768dd2190ea79f1404153b62c90f01"
+        }
+      ]
+    },
+    {
+      "id": "upload_05_microgrid_inertia_control",
+      "slice": "upload",
+      "label_source": "authored",
+      "query": "grid forming inverter virtual synchronous machine frequency nadir islanded microgrid",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "gold_document_id": "aad5ae3e-48a5-5749-ab71-cb60bfe3ed41",
+      "gold_locator": "char:128-344",
+      "sources": [
+        {
+          "key": "up05_s01",
+          "id": "id-up05-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/up05-01",
+          "doi": "10.1000/up05.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "up05_s02",
+          "id": "id-up05-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/up05-02",
+          "doi": "10.1000/up05.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "up05_s03",
+          "id": "id-up05-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/up05-03",
+          "doi": "10.1000/up05.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "up05_s04",
+          "id": "id-up05-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/up05-04",
+          "doi": "10.1000/up05.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "up05_s05",
+          "id": "id-up05-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/up05-05",
+          "doi": "10.1000/up05.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "up05_s06",
+          "id": "id-up05-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/up05-06",
+          "doi": "10.1000/up05.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "up05_s07",
+          "id": "id-up05-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/up05-07",
+          "doi": "10.1000/up05.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "up05_s08",
+          "id": "id-up05-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/up05-08",
+          "doi": "10.1000/up05.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "up05_s09",
+          "id": "id-up05-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/up05-09",
+          "doi": "10.1000/up05.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "up05_s10",
+          "id": "id-up05-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/up05-10",
+          "doi": "10.1000/up05.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "up05_s11",
+          "id": "id-up05-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/up05-11",
+          "doi": "10.1000/up05.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "up05_s12",
+          "id": "id-up05-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/up05-12",
+          "doi": "10.1000/up05.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "up05_s13",
+          "id": "id-up05-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/up05-13",
+          "doi": "10.1000/up05.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "up05_s14",
+          "id": "id-up05-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/up05-14",
+          "doi": "10.1000/up05.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "up05_s15",
+          "id": "id-up05-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/up05-15",
+          "doi": "10.1000/up05.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "upload_passages": [
+        {
+          "document_id": "aad5ae3e-48a5-5749-ab71-cb60bfe3ed41",
+          "locator": "char:0-126",
+          "text": "Field Commissioning Log \u2014 Substation Relay Settings and Telemetry Check. GPS clock lock verified across all three feeder bays.",
+          "passage_sha256": "1faeb90349f498ed98a014bf2bbce830d7347284072d5c0dd7ebb95303500a31"
+        },
+        {
+          "document_id": "aad5ae3e-48a5-5749-ab71-cb60bfe3ed41",
+          "locator": "char:128-344",
+          "text": "Deploying virtual synchronous machine control on grid-forming inverters limited the islanded microgrid frequency nadir to 59.62 Hz during a 40 percent step load increase, outperforming droop-only controls by 0.85 Hz.",
+          "passage_sha256": "fafaa2d903f6a7d723a9332042d2f34af566ab16b309aa2a5d6ff5516f4aada6"
+        },
+        {
+          "document_id": "aad5ae3e-48a5-5749-ab71-cb60bfe3ed41",
+          "locator": "char:346-419",
+          "text": "Transformer oil dielectric test ticket and enclosure inspection sign-off.",
+          "passage_sha256": "d84be48a827c8b42cec87fa0c8ea31956fc4379815d1e8be6247369580b29135"
+        }
+      ]
+    },
+    {
+      "id": "upload_06_lidar_canopy_biomass",
+      "slice": "upload",
+      "label_source": "authored",
+      "query": "airborne full waveform lidar tropical forest aboveground biomass calibration",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "gold_document_id": "e98ffea0-801f-5960-88e1-cd5ae61b87df",
+      "gold_locator": "char:132-325",
+      "sources": [
+        {
+          "key": "up06_s01",
+          "id": "id-up06-01",
+          "source": "openalex",
+          "title": "Devonian Trilobite Carapace Morphometrics in Podolia Shales",
+          "abstract": "Morphometric landmark ordination of 142 articulated phacopid carapaces across carbonate shelf horizons reveals stable thoracic segment ratios.",
+          "year": 2021,
+          "url": "https://example.org/papers/up06-01",
+          "doi": "10.1000/up06.01",
+          "authors": [
+            "L. Novak",
+            "R. Kowalski"
+          ]
+        },
+        {
+          "key": "up06_s02",
+          "id": "id-up06-02",
+          "source": "pubmed",
+          "title": "Baltic Herring Otolith Strontium Isotopes Across Salinity Gradients",
+          "abstract": "Laser-ablation mass spectrometry of juvenile clupeid otoliths documents brackish nursery fidelity along Gulf of Finland coastal reefs.",
+          "year": 2022,
+          "url": "https://example.org/papers/up06-02",
+          "doi": "10.1000/up06.02",
+          "authors": [
+            "H. Lindholm",
+            "M. Saarinen"
+          ]
+        },
+        {
+          "key": "up06_s03",
+          "id": "id-up06-03",
+          "source": "semantic_scholar",
+          "title": "Medieval Olive Press Stone Typology in Western Peloponnese",
+          "abstract": "Field inventory of limestone counterweight blocks classifies cylindrical rotary mills dating between the eleventh and thirteenth centuries.",
+          "year": 2020,
+          "url": "https://example.org/papers/up06-03",
+          "doi": "10.1000/up06.03",
+          "authors": [
+            "E. Petridis",
+            "D. Georgiou"
+          ]
+        },
+        {
+          "key": "up06_s04",
+          "id": "id-up06-04",
+          "source": "arxiv",
+          "title": "Subalpine Larch Ring Widths and Late Frost Events in Graubuenden",
+          "abstract": "Dendrochronological series from 88 high-elevation cores trace May freezing anomalies across four centuries of alpine timberline records.",
+          "year": 2023,
+          "url": "https://example.org/papers/up06-04",
+          "doi": "10.1000/up06.04",
+          "authors": [
+            "S. Keller",
+            "T. Moser"
+          ]
+        },
+        {
+          "key": "up06_s05",
+          "id": "id-up06-05",
+          "source": "openalex",
+          "title": "Pleistocene Loess Grain-Size Stratigraphy Along the Middle Danube",
+          "abstract": "Laser diffraction profiles of windblown silt horizons distinguish glacial dust deposition pulses from interglacial paleosol intervals.",
+          "year": 2021,
+          "url": "https://example.org/papers/up06-05",
+          "doi": "10.1000/up06.05",
+          "authors": [
+            "I. Horvath",
+            "K. Balogh"
+          ]
+        },
+        {
+          "key": "up06_s06",
+          "id": "id-up06-06",
+          "source": "pubmed",
+          "title": "Seagrass Meadow Carbon Burial in Microtidal Adriatic Lagoons",
+          "abstract": "Sediment core loss-on-ignition assays quantify organic matter accretion beneath Posidonia beds subjected to seasonal boat anchoring.",
+          "year": 2022,
+          "url": "https://example.org/papers/up06-06",
+          "doi": "10.1000/up06.06",
+          "authors": [
+            "G. Bianchi",
+            "F. Conti"
+          ]
+        },
+        {
+          "key": "up06_s07",
+          "id": "id-up06-07",
+          "source": "semantic_scholar",
+          "title": "Ochre Pigment Binder Chemistry in Late Bronze Age Terracotta Vessels",
+          "abstract": "Fourier-transform infrared microspectroscopy identifies hematite iron oxides mixed with plant resin slips on ceremonial amphorae.",
+          "year": 2020,
+          "url": "https://example.org/papers/up06-07",
+          "doi": "10.1000/up06.07",
+          "authors": [
+            "A. Morales",
+            "C. Delgado"
+          ]
+        },
+        {
+          "key": "up06_s08",
+          "id": "id-up06-08",
+          "source": "openalex",
+          "title": "Intertidal Barnacle Recruitment Along Wave-Exposed Galician Headlands",
+          "abstract": "Photographic quadrat surveys monitor seasonal cyprid settlement density across granite ledges exposed to Atlantic swell.",
+          "year": 2023,
+          "url": "https://example.org/papers/up06-08",
+          "doi": "10.1000/up06.08",
+          "authors": [
+            "P. Vazquez",
+            "M. Castro"
+          ]
+        },
+        {
+          "key": "up06_s09",
+          "id": "id-up06-09",
+          "source": "arxiv",
+          "title": "Glacial Lake Outburst Terraces in the Upper Hunza Valley",
+          "abstract": "Cosmogenic beryllium exposure dating constrains Holocene boulder bar deposition following ice-dammed tributary drainage events.",
+          "year": 2022,
+          "url": "https://example.org/papers/up06-09",
+          "doi": "10.1000/up06.09",
+          "authors": [
+            "N. Iqbal",
+            "Z. Farooq"
+          ]
+        },
+        {
+          "key": "up06_s10",
+          "id": "id-up06-10",
+          "source": "pubmed",
+          "title": "Boreal Peatland Sphagnum Hummock Thermal Conductivity Measurements",
+          "abstract": "Dual-needle heat-pulse probes record summer moisture-dependent heat flux across ombrotrophic bog microtopography.",
+          "year": 2021,
+          "url": "https://example.org/papers/up06-10",
+          "doi": "10.1000/up06.10",
+          "authors": [
+            "O. Nieminen",
+            "A. Laine"
+          ]
+        },
+        {
+          "key": "up06_s11",
+          "id": "id-up06-11",
+          "source": "semantic_scholar",
+          "title": "Early Modern Salt Pan Evaporation Yields on the Vendee Coast",
+          "abstract": "Archival ledger transcriptions reconstruct seventeenth-century coarse marine salt harvests across tidal clay basins.",
+          "year": 2020,
+          "url": "https://example.org/papers/up06-11",
+          "doi": "10.1000/up06.11",
+          "authors": [
+            "J. Moreau",
+            "C. Laurent"
+          ]
+        },
+        {
+          "key": "up06_s12",
+          "id": "id-up06-12",
+          "source": "openalex",
+          "title": "Karst Spring Discharge Recession Curves in the Dinaric Highlands",
+          "abstract": "Continuous stage hydrographs separate rapid conduit flow from slow epikarst drainage following autumn rainstorms.",
+          "year": 2023,
+          "url": "https://example.org/papers/up06-12",
+          "doi": "10.1000/up06.12",
+          "authors": [
+            "B. Petrovic",
+            "V. Markovic"
+          ]
+        },
+        {
+          "key": "up06_s13",
+          "id": "id-up06-13",
+          "source": "arxiv",
+          "title": "Aeolian Sand Ripple Wavelength Scaling in Namib Gravel Plains",
+          "abstract": "Close-range photogrammetry documents bimodal grain sorting along megaripple crests driven by southerly coastal winds.",
+          "year": 2022,
+          "url": "https://example.org/papers/up06-13",
+          "doi": "10.1000/up06.13",
+          "authors": [
+            "W. Botha",
+            "L. Kruger"
+          ]
+        },
+        {
+          "key": "up06_s14",
+          "id": "id-up06-14",
+          "source": "pubmed",
+          "title": "Freshwater Mussel Shell Nacre Trace Elements in Ozark Streams",
+          "abstract": "Inductively coupled plasma assays track manganese and barium incorporation across annual growth lines in riffle habitats.",
+          "year": 2021,
+          "url": "https://example.org/papers/up06-14",
+          "doi": "10.1000/up06.14",
+          "authors": [
+            "D. Turner",
+            "K. Miller"
+          ]
+        },
+        {
+          "key": "up06_s15",
+          "id": "id-up06-15",
+          "source": "openalex",
+          "title": "Volcanic Ash Tephra Glass Geochemistry in Patagonian Lakes",
+          "abstract": "Electron microprobe analyses correlate rhyolitic tephra marker beds across six Andean moraine-dammed sediment cores.",
+          "year": 2024,
+          "url": "https://example.org/papers/up06-15",
+          "doi": "10.1000/up06.15",
+          "authors": [
+            "R. Alvarez",
+            "S. Mendoza"
+          ]
+        }
+      ],
+      "upload_passages": [
+        {
+          "document_id": "e98ffea0-801f-5960-88e1-cd5ae61b87df",
+          "locator": "char:0-130",
+          "text": "Flight Operations Summary \u2014 Aircraft Fuel Weight and Weather Briefing. Cloud base remained above 2400 m throughout transect lines.",
+          "passage_sha256": "93731e8de77ff9abede9c95a56ff771fc6ee86339effa375b95c4532dbc70007"
+        },
+        {
+          "document_id": "e98ffea0-801f-5960-88e1-cd5ae61b87df",
+          "locator": "char:132-325",
+          "text": "Calibrating airborne full-waveform LiDAR height quantiles against 64 permanent field plots reduced tropical forest aboveground biomass prediction RMSE to 18.4 Mg/ha across closed-canopy stands.",
+          "passage_sha256": "39db4691dda43973166727c4c0532566a637b4f85a3f8f53bbc4f288d1dacb13"
+        },
+        {
+          "document_id": "e98ffea0-801f-5960-88e1-cd5ae61b87df",
+          "locator": "char:327-386",
+          "text": "GPS base station tripod coordinates and battery charge log.",
+          "passage_sha256": "4183405625a8e18c37665bb918df6d25c01f6e6bda99954bc0a31ef1b576d460"
+        }
+      ]
+    }
+  ],
+  "negative_control_library": {
+    "neg_ctrl_room_temp_ambient_superconductor": [
+      {
+        "key": "nc_lib_01_near",
+        "role": "near_miss",
+        "id": "nc-lib-01-near",
+        "source": "arxiv",
+        "title": "Cryogenic Niobium-Titanium Superconductor Winding Resistance in 4K MRI Magnets",
+        "abstract": "Manufacturing tolerance audits for clinical MRI cryostats measure joint resistance in niobium-titanium superconductor coils cooled by liquid helium at 4.2 Kelvin under high magnetic fields.",
+        "year": 2022,
+        "url": "https://example.org/nc/01-near",
+        "doi": "10.1000/nc.01.near",
+        "authors": [
+          "J. Braun"
+        ]
+      },
+      {
+        "key": "nc_lib_01_over",
+        "role": "over_cutoff_unrelated",
+        "id": "nc-lib-01-over",
+        "source": "openalex",
+        "title": "Estuarine Mudflat Foraminifera Assemblages Along the Severn Channel",
+        "abstract": "Quarterly sediment grabs document seasonal agglutinated foraminiferal abundance across tidal flats.",
+        "year": 2021,
+        "url": "https://example.org/nc/01-over",
+        "doi": "10.1000/nc.01.over",
+        "authors": [
+          "M. Owen"
+        ]
+      }
+    ],
+    "neg_ctrl_mars_subsurface_liquid_ocean": [
+      {
+        "key": "nc_lib_02_near",
+        "role": "near_miss",
+        "id": "nc-lib-02-near",
+        "source": "openalex",
+        "title": "Terrestrial Evaporite Brine Aquifer Chemistry in Atacama Salt Flats",
+        "abstract": "Shallow borehole assay campaigns in terrestrial Atacama playas report halite crust brine ionic composition and lithium extraction gradients.",
+        "year": 2023,
+        "url": "https://example.org/nc/02-near",
+        "doi": "10.1000/nc.02.near",
+        "authors": [
+          "P. Rojas"
+        ]
+      },
+      {
+        "key": "nc_lib_02_over",
+        "role": "over_cutoff_unrelated",
+        "id": "nc-lib-02-over",
+        "source": "semantic_scholar",
+        "title": "Baroque Organ Pipe Tin-Lead Alloy Metallography in Saxony",
+        "abstract": "Archival restoration samples document cast pipe wall thickness and eutectic grain textures.",
+        "year": 2020,
+        "url": "https://example.org/nc/02-over",
+        "doi": "10.1000/nc.02.over",
+        "authors": [
+          "K. Weber"
+        ]
+      }
+    ],
+    "neg_ctrl_quantum_factoring_rsa2048": [
+      {
+        "key": "nc_lib_03_near",
+        "role": "near_miss",
+        "id": "nc-lib-03-near",
+        "source": "arxiv",
+        "title": "Classical Number Field Sieve Modulus Factoring Benchmarks on CPU Clusters",
+        "abstract": "Distributed classical factoring benchmarks evaluate sieve polynomial selection and linear algebra memory bandwidth for 768-bit RSA modulus workloads.",
+        "year": 2021,
+        "url": "https://example.org/nc/03-near",
+        "doi": "10.1000/nc.03.near",
+        "authors": [
+          "L. Chen"
+        ]
+      },
+      {
+        "key": "nc_lib_03_over",
+        "role": "over_cutoff_unrelated",
+        "id": "nc-lib-03-over",
+        "source": "pubmed",
+        "title": "Alpine Meadow Bumblebee Foraging Distances Along Elevation Transects",
+        "abstract": "Mark-recapture observations quantify floral constancy across subalpine clover patches.",
+        "year": 2022,
+        "url": "https://example.org/nc/03-over",
+        "doi": "10.1000/nc.03.over",
+        "authors": [
+          "T. Hofer"
+        ]
+      }
+    ],
+    "neg_ctrl_alzheimer_complete_reversal_phase3": [
+      {
+        "key": "nc_lib_04_near",
+        "role": "near_miss",
+        "id": "nc-lib-04-near",
+        "source": "pubmed",
+        "title": "Caregiver Burden Scales in Observational Dementia Memory Clinic Cohorts",
+        "abstract": "Longitudinal outpatient registry surveys track caregiver sleep quality and respite scheduling among families managing stage-stratified Alzheimer dementia.",
+        "year": 2022,
+        "url": "https://example.org/nc/04-near",
+        "doi": "10.1000/nc.04.near",
+        "authors": [
+          "R. Patel"
+        ]
+      },
+      {
+        "key": "nc_lib_04_over",
+        "role": "over_cutoff_unrelated",
+        "id": "nc-lib-04-over",
+        "source": "openalex",
+        "title": "Fluvial Gravel Bar Mobility Below Small Run-of-River Weirs",
+        "abstract": "Tracer cobble tracking measures bedload displacement after winter snowmelt peaks.",
+        "year": 2021,
+        "url": "https://example.org/nc/04-over",
+        "doi": "10.1000/nc.04.over",
+        "authors": [
+          "D. Novak"
+        ]
+      }
+    ],
+    "neg_ctrl_fusion_net_electricity_commercial": [
+      {
+        "key": "nc_lib_05_near",
+        "role": "near_miss",
+        "id": "nc-lib-05-near",
+        "source": "openalex",
+        "title": "Substation Transformer Dispatch Scheduling for Regional Grid Electricity Export",
+        "abstract": "Transmission system operators optimize day-ahead reactive power reserves and tie-line transformer tap schedules for commercial regional electricity export.",
+        "year": 2023,
+        "url": "https://example.org/nc/05-near",
+        "doi": "10.1000/nc.05.near",
+        "authors": [
+          "S. Meyer"
+        ]
+      },
+      {
+        "key": "nc_lib_05_over",
+        "role": "over_cutoff_unrelated",
+        "id": "nc-lib-05-over",
+        "source": "semantic_scholar",
+        "title": "Early Neolithic Flint Blade Core Reduction Sequences in Moravia",
+        "abstract": "Refitting analyses classify pressure-flaked bladelet platforms from pit-house middens.",
+        "year": 2020,
+        "url": "https://example.org/nc/05-over",
+        "doi": "10.1000/nc.05.over",
+        "authors": [
+          "V. Kral"
+        ]
+      }
+    ],
+    "neg_ctrl_photonic_sub_femtojoule_training": [
+      {
+        "key": "nc_lib_06_near",
+        "role": "near_miss",
+        "id": "nc-lib-06-near",
+        "source": "arxiv",
+        "title": "Silicon Photonic Transceiver Packaging Thermal Budgets in Data Center Racks",
+        "abstract": "Co-packaged optical transceiver assemblies characterize waveguide coupling insertion loss and laser diode thermal drift in rack-scale interconnects.",
+        "year": 2023,
+        "url": "https://example.org/nc/06-near",
+        "doi": "10.1000/nc.06.near",
+        "authors": [
+          "E. Park"
+        ]
+      },
+      {
+        "key": "nc_lib_06_over",
+        "role": "over_cutoff_unrelated",
+        "id": "nc-lib-06-over",
+        "source": "pubmed",
+        "title": "Salt Marsh Cordgrass Root Aerenchyma Porosity Under Tidal Flooding",
+        "abstract": "Cross-sectional microscopy measures root cortical air-space fraction across inundation zones.",
+        "year": 2021,
+        "url": "https://example.org/nc/06-over",
+        "doi": "10.1000/nc.06.over",
+        "authors": [
+          "A. Reed"
+        ]
+      }
+    ]
+  }
 }
