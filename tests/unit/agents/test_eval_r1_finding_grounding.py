@@ -316,3 +316,22 @@ def test_baseline_scorer_counts_malformed_findings_as_returned_and_ungrounded() 
         {"doi:10.1000/123"},
     )
     assert (returned, grounded) == (3, 1)
+
+
+def test_baseline_scorer_matches_refs_on_token_boundaries_not_substrings() -> None:
+    shown = {"doi:10.1000/123", "catalog:a&amp;b"}
+    findings = [
+        "See doi:10.1000/1234",
+        "See doi:10.1000/123.4",
+        "See doi:10.1000/123-v2",
+        "See doi:10.1000/123/suppl",
+        "See xdoi:10.1000/123",
+        "See catalog:a&amp;bc",
+        "See doi:10.1000/123.",
+        "Finding (doi:10.1000/123).",
+        "Finding [doi:10.1000/123, doi:10.1000/999].",
+        "See doi:10.1000/123: details follow.",
+        "Finding (catalog:a&amp;b).",
+    ]
+    returned, grounded = eval_mod._score_baseline_findings(findings, shown)
+    assert (returned, grounded) == (11, 5)

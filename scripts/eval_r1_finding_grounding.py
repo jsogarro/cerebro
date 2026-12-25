@@ -27,6 +27,7 @@ import inspect
 import json
 import math
 import os
+import re
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -209,6 +210,18 @@ Please provide a comprehensive literature analysis following systematic review p
     return add_output_format(compose_prompt([system_prompt, task_description]), schema)
 
 
+_REF_LEFT_BOUNDARY = r"(?<![A-Za-z0-9_/\-:~#?=&+@%.])"
+_REF_RIGHT_BOUNDARY = r"(?![A-Za-z0-9_/\-~#?=&+@%]|[.:][A-Za-z0-9_/\-])"
+
+
+def _compile_ref_patterns(shown_refs: set[str]) -> tuple[re.Pattern[str], ...]:
+    return tuple(
+        re.compile(f"{_REF_LEFT_BOUNDARY}{re.escape(ref)}{_REF_RIGHT_BOUNDARY}")
+        for ref in shown_refs
+        if ref
+    )
+
+
 def _score_baseline_findings(
     raw_findings: Any,
     shown_refs: set[str],
@@ -216,6 +229,7 @@ def _score_baseline_findings(
     """Count (findings_returned, findings_grounded) for the 1.1.0 prose baseline."""
     if not isinstance(raw_findings, list):
         return 0, 0
+    patterns = _compile_ref_patterns(shown_refs)
     returned = 0
     grounded = 0
     for item in raw_findings:
@@ -228,7 +242,7 @@ def _score_baseline_findings(
             continue
         if not text:
             continue
-        if any(ref and ref in text for ref in shown_refs):
+        if any(pattern.search(text) for pattern in patterns):
             grounded += 1
     return returned, grounded
 
