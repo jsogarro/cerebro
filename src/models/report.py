@@ -11,7 +11,13 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+)
 
 
 def strip_control_chars(text: str) -> str:
@@ -263,6 +269,16 @@ class CitationGap(BaseModel):
     evidence_id: str | None = None
     field: str | None = None
     detail: str = ""
+
+    @model_serializer(mode="wrap")
+    def _serialize_gap(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        # Omit unset position so run-bound gaps keep their pre-C1 wire shape.
+        data: dict[str, Any] = handler(self)
+        if self.position is None:
+            data.pop("position", None)
+        return data
 
 
 class ReportMetadata(BaseModel):

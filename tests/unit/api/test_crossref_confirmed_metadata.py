@@ -344,6 +344,7 @@ async def _post_run_report(
     snapshot_dir: Path,
     fixture_manifest_path: str | None = None,
     fixture_manifest_sha256: str | None = None,
+    formats: list[str] | None = None,
 ) -> tuple[ReportResponse, Path]:
     report_settings = ReportSettings(
         report_storage_path=str(tmp_path / "reports"),
@@ -363,7 +364,7 @@ async def _post_run_report(
         title="Run Bound Report",
         query="surface codes",
         run_id=run_id,
-        formats=["html", "markdown"],
+        formats=formats or ["html", "markdown"],
     )
     async with run_db() as session:
         tasks = BackgroundTasks()
@@ -984,7 +985,10 @@ async def test_8_fixture_manifest_wins_over_crossref_and_is_byte_identical(
 
     async with run_db() as session:
         artifact_id, claims = await _seed_run(
-            session, run_id=run_id, org_id=org_id, report_text=CLAIM_ONE_TEXT
+            session,
+            run_id=run_id,
+            org_id=org_id,
+            report_text=f"{CLAIM_ONE_TEXT}\n\n{CLAIM_TWO_TEXT}",
         )
         search_digest = await _seed_search_evidence(
             session,
@@ -1022,6 +1026,16 @@ async def test_8_fixture_manifest_wins_over_crossref_and_is_byte_identical(
             status=ClaimSupportStatus.SUPPORTED,
             evidence_ids=("ev-search-fix",),
         )
+        await _seed_claim_support(
+            session,
+            run_id=run_id,
+            org_id=org_id,
+            artifact_id=artifact_id,
+            claim_id=claims[1].claim_id,
+            claim_text=claims[1].text,
+            status=ClaimSupportStatus.UNSUPPORTED,
+            evidence_ids=("ev-search-fix",),
+        )
         await session.commit()
 
     manifest_payload = json.dumps(
@@ -1055,11 +1069,23 @@ async def test_8_fixture_manifest_wins_over_crossref_and_is_byte_identical(
         snapshot_dir=snapshot_dir,
         fixture_manifest_path=str(manifest_file),
         fixture_manifest_sha256=manifest_sha,
+        formats=["html", "markdown", "json"],
     )
     assert len(response.citations) == 1
     assert response.citations[0]["authors"] == ["FixtureAuthor"]
     assert response.citations[0]["year"] == "2020"
     assert response.citations[0]["doi"] == "10.1000/from-fixture"
+    expected_gap = {
+        "reason": BindingGapReason.CLAIM_UNSUPPORTED.value,
+        "claim_id": claims[1].claim_id,
+        "evidence_id": None,
+        "field": None,
+        "detail": "",
+    }
+    assert response.citation_gaps == [expected_gap]
+    assert "position" not in response.citation_gaps[0]
+    report_json = json.loads((report_dir / "report.json").read_text(encoding="utf-8"))
+    assert report_json["metadata"]["citation_gaps"] == [expected_gap]
     md_text = (report_dir / "report.md").read_text(encoding="utf-8")
     assert (
         "- (FixtureAuthor, 2020) https://doi.org/10.1000/from-fixture "
