@@ -487,3 +487,33 @@ async def test_research_second_pass_with_zero_worker_reports_does_not_increment(
     assert res.output["supervision_quality"]["completed_passes"] == 1
     assert res.metadata["completed_passes"] == 1
     assert res.output["supervision_quality"]["refinement_rounds"] == 3
+
+
+def test_cursor_only_execution_metadata_without_completed_passes_returns_null() -> None:
+    """Missing completed_passes must not fall back to the legacy refinement_rounds cursor."""
+
+    class _CursorOnlyExecutor:
+        async def execute_with_workers(
+            self, *args: Any, **kwargs: Any
+        ) -> dict[str, Any]:
+            return {
+                "supervision_type": "research",
+                "_execution_metadata": {
+                    "quality_score": 0.9,
+                    "refinement_rounds": 2,
+                },
+            }
+
+    with _http_client_with_executor(_CursorOnlyExecutor()) as client:
+        response = client.post(
+            "/api/v1/supervisors/research/execute",
+            json={
+                "query": "Legacy cursor only metadata",
+                "supervision_strategy": "iterative",
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "completed"
+    assert body["refinement_rounds"] is None

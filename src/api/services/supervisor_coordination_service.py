@@ -240,8 +240,6 @@ class SupervisorCoordinationService:
             exec_meta = result.get("_execution_metadata")
             if isinstance(exec_meta, dict):
                 raw_rounds = exec_meta.get("completed_passes")
-                if raw_rounds is None:
-                    raw_rounds = exec_meta.get("refinement_rounds")
                 if isinstance(raw_rounds, int) and not isinstance(raw_rounds, bool):
                     refinement_rounds = raw_rounds
 
