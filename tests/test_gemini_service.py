@@ -318,3 +318,87 @@ class TestGeminiService:
 
         assert len(results) == 10
         assert all(r is not None for r in results)
+
+    async def test_generate_content_result_forwards_generation_overrides(
+        self, mock_gemini_model
+    ):
+        from src.services.gemini_service import GeminiGenerationOptions, GeminiService
+
+        service = GeminiService(api_key="test-key", model_name="gemini-2.5-flash")
+        service.model = mock_gemini_model
+
+        await service.generate_content_result(
+            "p",
+            options=GeminiGenerationOptions(
+                max_output_tokens=256,
+                temperature=0.0,
+                top_p=0.5,
+                top_k=12,
+            ),
+        )
+
+        mock_gemini_model.ainvoke.assert_awaited_once_with(
+            "p",
+            max_output_tokens=256,
+            temperature=0.0,
+            top_p=0.5,
+            top_k=12,
+        )
+
+    async def test_generate_content_result_honors_requested_model_name_and_caches_client(
+        self, monkeypatch
+    ):
+        from src.services import gemini_service as module
+
+        created_models: list[str] = []
+        calls: list[tuple[str, str, dict]] = []
+
+        def fake_chat(**kwargs):
+            model_id = kwargs["model"]
+            created_models.append(model_id)
+            stub = MagicMock()
+
+            async def fake_ainvoke(prompt, **call_kwargs):
+                calls.append((model_id, prompt, call_kwargs))
+                msg = MagicMock()
+                msg.content = f"from-{model_id}"
+                msg.response_metadata = {"finish_reason": "STOP"}
+                msg.usage_metadata = {
+                    "input_tokens": 5,
+                    "output_tokens": 3,
+                    "total_tokens": 8,
+                }
+                return msg
+
+            stub.ainvoke = AsyncMock(side_effect=fake_ainvoke)
+            return stub
+
+        monkeypatch.setattr(module, "ChatGoogleGenerativeAI", fake_chat)
+        service = module.GeminiService(
+            api_key="test-key", model_name="gemini-2.5-flash"
+        )
+
+        with patch("src.services.gemini_service.record_llm_call") as record:
+            first = await service.generate_content_result(
+                "p1",
+                options=module.GeminiGenerationOptions(
+                    model_name="gemini-ultra", max_output_tokens=128
+                ),
+            )
+            second = await service.generate_content_result(
+                "p2",
+                options=module.GeminiGenerationOptions(
+                    model_name="gemini-ultra", max_output_tokens=64
+                ),
+            )
+
+        assert first.content == "from-gemini-ultra"
+        assert second.content == "from-gemini-ultra"
+        assert created_models == ["gemini-2.5-flash", "gemini-ultra"]
+        assert calls == [
+            ("gemini-ultra", "p1", {"max_output_tokens": 128}),
+            ("gemini-ultra", "p2", {"max_output_tokens": 64}),
+        ]
+        assert record.call_count == 2
+        assert record.call_args_list[0].args[0].model == "gemini-ultra"
+        assert record.call_args_list[1].args[0].model == "gemini-ultra"

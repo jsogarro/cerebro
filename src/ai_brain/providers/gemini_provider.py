@@ -22,15 +22,19 @@ from .base_provider import (
 )
 
 if TYPE_CHECKING:
-    from src.services.gemini_service import GeminiService
+    from src.services.gemini_service import GeminiGenerationOptions, GeminiService
 
 try:
+    from src.services.gemini_service import (
+        GeminiGenerationOptions as GeminiGenerationOptionsClass,
+    )
     from src.services.gemini_service import GeminiService as GeminiServiceClass
 
     GEMINI_SERVICE_AVAILABLE = True
 except ImportError:
-    # Optional dep fallback: rebind name to None when the real class is unavailable.
+    # Optional dep fallback: rebind names to None when the real classes are unavailable.
     GeminiServiceClass = None  # type: ignore[assignment,misc]
+    GeminiGenerationOptionsClass = None  # type: ignore[assignment,misc]
     GEMINI_SERVICE_AVAILABLE = False
 
 logger = get_logger(__name__)
@@ -154,6 +158,17 @@ class GeminiProvider(BaseProvider):
             logger.error("Gemini generation failed", error=str(e), exc_info=True)
             return self._create_error_response(request, e, "generation_error")
 
+    def _resolve_max_output_tokens(
+        self, requested_max_tokens: int, model_name: str
+    ) -> int:
+        if self._config_loaded and model_name in self._model_specs:
+            configured_limit = int(self._model_specs[model_name].max_output_tokens)
+            return min(requested_max_tokens, configured_limit)
+        legacy_limit = self.model_specs.get(model_name, {}).get("max_output_tokens")
+        if isinstance(legacy_limit, int):
+            return min(requested_max_tokens, legacy_limit)
+        return requested_max_tokens
+
     async def _generate_via_service(
         self, request: ModelRequest, model_name: str, start_time: datetime
     ) -> ModelResponse:
@@ -171,14 +186,24 @@ class GeminiProvider(BaseProvider):
         if not self.gemini_service:
             raise ValueError("GeminiService not available")
 
+        options: GeminiGenerationOptions | None = None
+        if GeminiGenerationOptionsClass is not None:
+            options = GeminiGenerationOptionsClass(
+                model_name=model_name,
+                max_output_tokens=self._resolve_max_output_tokens(
+                    request.max_tokens, model_name
+                ),
+                temperature=request.temperature,
+                top_p=request.top_p,
+                top_k=request.top_k,
+            )
+
         try:
             # The provider records this call itself, so the service must not.
             generated = await self.gemini_service.generate_content_result(
-                prompt, record_metrics=False
+                prompt, record_metrics=False, options=options
             )
             service_text = generated.content
-            # The service runs its own configured model, whatever was requested.
-            model_name = self.gemini_service.model_name
 
             end_time = datetime.now()
             latency_ms = int((end_time - start_time).total_seconds() * 1000)

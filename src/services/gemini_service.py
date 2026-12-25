@@ -42,6 +42,29 @@ class GeminiResult:
     total_tokens: int | None
 
 
+@dataclass(frozen=True)
+class GeminiGenerationOptions:
+    """Per-request model and sampling overrides for a single GeminiService call."""
+
+    model_name: str | None = None
+    max_output_tokens: int | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
+
+
+def _invoke_kwargs(options: GeminiGenerationOptions | None) -> dict[str, Any]:
+    if options is None:
+        return {}
+    candidates: dict[str, Any] = {
+        "max_output_tokens": options.max_output_tokens,
+        "temperature": options.temperature,
+        "top_p": options.top_p,
+        "top_k": options.top_k,
+    }
+    return {key: value for key, value in candidates.items() if value is not None}
+
+
 _PROVIDER_SIDE_HTTP = frozenset({408, 429})
 
 
@@ -124,16 +147,8 @@ class GeminiService:
         self.api_key = self.config.api_key
         self.model_name = self.config.model_name
 
-        self.model = ChatGoogleGenerativeAI(
-            model=self.config.model_name,
-            google_api_key=self.config.api_key,
-            temperature=self.config.temperature,
-            top_p=self.config.top_p,
-            top_k=self.config.top_k,
-            max_output_tokens=self.config.max_output_tokens,
-            # The SDK default is 6 resends, each billed under one reservation.
-            max_retries=1,
-        )
+        self.model = self._build_model(self.config.model_name)
+        self._models: dict[str, ChatGoogleGenerativeAI] = {}
 
         self.rate_limiter = RateLimiter(
             rate_limit=kwargs.get("rate_limit", self.config.rate_limit),
@@ -147,8 +162,33 @@ class GeminiService:
 
         logger.info("gemini_service_initialized", model=self.config.model_name)
 
+    def _build_model(self, model_name: str) -> ChatGoogleGenerativeAI:
+        return ChatGoogleGenerativeAI(
+            model=model_name,
+            google_api_key=self.config.api_key,
+            temperature=self.config.temperature,
+            top_p=self.config.top_p,
+            top_k=self.config.top_k,
+            max_output_tokens=self.config.max_output_tokens,
+            # The SDK default is 6 resends, each billed under one reservation.
+            max_retries=1,
+        )
+
+    def _model_for(self, model_name: str | None) -> ChatGoogleGenerativeAI:
+        if model_name is None or model_name == self.model_name:
+            return self.model
+        cached = self._models.get(model_name)
+        if cached is None:
+            cached = self._build_model(model_name)
+            self._models[model_name] = cached
+        return cached
+
     async def generate_content_result(
-        self, prompt: str, *, record_metrics: bool = True
+        self,
+        prompt: str,
+        *,
+        record_metrics: bool = True,
+        options: GeminiGenerationOptions | None = None,
     ) -> GeminiResult:
         """One Gemini call, one attempt, with the metadata the provider reported.
 
@@ -158,11 +198,15 @@ class GeminiService:
         """
         if not self.circuit.allows(datetime.now(UTC)):
             raise GeminiCircuitOpenError("gemini circuit is open")
+        requested_model = options.model_name if options is not None else None
+        effective_model = requested_model or self.model_name
+        target_model = self._model_for(requested_model)
+        invoke_kwargs = _invoke_kwargs(options)
         epoch = self.circuit.epoch
         started = time.monotonic()
         try:
             async with self.rate_limiter.acquire():
-                message = await self.model.ainvoke(prompt)
+                message = await target_model.ainvoke(prompt, **invoke_kwargs)
             result = _result_from(message)
         except BaseException as exc:
             if isinstance(exc, Exception) and _is_provider_side(exc):
@@ -173,22 +217,29 @@ class GeminiService:
                 self.circuit.record_abandoned()
             logger.error("gemini_api_error", error=str(exc))
             if record_metrics and isinstance(exc, Exception):
-                self._record_call(None, started, success=False)
+                self._record_call(
+                    None, started, success=False, model_name=effective_model
+                )
             raise
         self.circuit.record_success(epoch=epoch)
         if record_metrics:
-            self._record_call(result, started, success=True)
+            self._record_call(result, started, success=True, model_name=effective_model)
         return result
 
     def _record_call(
-        self, result: GeminiResult | None, started: float, *, success: bool
+        self,
+        result: GeminiResult | None,
+        started: float,
+        *,
+        success: bool,
+        model_name: str | None = None,
     ) -> None:
         # Cost is not priced here, so it is recorded as 0.0 on the counter and
         # never presented as a measurement; budgets price calls at the provider.
         record_llm_call(
             LLMCallMetrics(
                 provider="gemini",
-                model=self.model_name,
+                model=model_name or self.model_name,
                 prompt_tokens=(result.prompt_tokens or 0) if result else 0,
                 completion_tokens=(result.completion_tokens or 0) if result else 0,
                 latency_ms=int((time.monotonic() - started) * 1000),
