@@ -9,12 +9,13 @@ comparison, reports lookup/coverage counts across real runs, and prints before/a
 reference counts for completed projects with no run id):
     .venv/bin/python scripts/eval_c1_crossref_citations.py \\
         --live --database-url "$DATABASE_URL" \\
+        --organization-id "$ORGANIZATION_ID" \\
         --snapshot-dir data/source_snapshots \\
         --max-citations 30 --max-runs 10
 
 Exit codes:
   0: evaluation completed cleanly
-  2: invalid CLI arguments or missing --database-url in --live mode
+  2: invalid CLI arguments or missing --database-url / --organization-id in --live mode
 """
 
 from __future__ import annotations
@@ -45,13 +46,23 @@ if str(PROJECT_ROOT) not in sys.path:
 # Allow offline dry-runs under CEREBRO_DISABLE_DOTENV=1 without loading any .env.
 if "--live" not in sys.argv:
     os.environ.setdefault("SECRET_KEY", "x" * 32)
-elif not any(
-    arg == "--database-url" or arg.startswith("--database-url=") for arg in sys.argv
-) and not os.environ.get("DATABASE_URL"):
-    sys.stderr.write(
-        "Error: --live requires --database-url or DATABASE_URL in the environment.\n"
-    )
-    raise SystemExit(2)
+else:
+    if not any(
+        arg == "--database-url" or arg.startswith("--database-url=")
+        for arg in sys.argv
+    ) and not os.environ.get("DATABASE_URL"):
+        sys.stderr.write(
+            "Error: --live requires --database-url or DATABASE_URL in the environment.\n"
+        )
+        raise SystemExit(2)
+    if not any(
+        arg == "--organization-id" or arg.startswith("--organization-id=")
+        for arg in sys.argv
+    ):
+        sys.stderr.write(
+            "Error: --live requires --organization-id to scope PostgreSQL row-level security.\n"
+        )
+        raise SystemExit(2)
 
 from src.agents.integrations.mcp_integration import MCPIntegration  # noqa: E402
 from src.agents.integrations.mcp_tool_specs import (  # noqa: E402
@@ -92,6 +103,7 @@ from src.models.db.research_project import (  # noqa: E402
 )
 from src.models.db.research_result import ResearchResult  # noqa: E402
 from src.models.db.run_lifecycle import AgentRun  # noqa: E402
+from src.models.db.session import tenant_session  # noqa: E402
 from src.models.db.tool_invocation import AgentToolInvocation  # noqa: E402
 from src.repositories.artifact_repository import ArtifactRepository  # noqa: E402
 from src.repositories.claim_support_repository import (  # noqa: E402
@@ -109,7 +121,7 @@ NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
 class _LiveCheckConfig:
     database_url: str
     snapshot_dir: Path
-    organization_id: UUID | None
+    organization_id: UUID
     max_citations: int
     max_runs: int
     max_projects: int
@@ -502,12 +514,13 @@ async def _screen_live_runs(
 
     run_query = (
         select(AgentRun)
-        .where(AgentRun.status == "succeeded")
+        .where(
+            AgentRun.status == "succeeded",
+            AgentRun.organization_id == cfg.organization_id,
+        )
         .order_by(AgentRun.created_at.desc())
         .limit(cfg.max_runs)
     )
-    if cfg.organization_id is not None:
-        run_query = run_query.where(AgentRun.organization_id == cfg.organization_id)
     runs = list((await session.execute(run_query)).scalars().all())
 
     for run in runs:
@@ -564,14 +577,11 @@ async def _screen_live_projects(
         .where(
             ResearchProject.status == ProjectStatus.COMPLETED,
             ResearchProject.deleted_at.is_(None),
+            ResearchProject.organization_id == cfg.organization_id,
         )
         .order_by(ResearchProject.created_at.desc())
         .limit(cfg.max_projects)
     )
-    if cfg.organization_id is not None:
-        proj_query = proj_query.where(
-            ResearchProject.organization_id == cfg.organization_id
-        )
     projects = list((await session.execute(proj_query)).scalars().all())
 
     project_rows: list[dict[str, Any]] = []
@@ -615,7 +625,7 @@ async def _run_live_owner_check(cfg: _LiveCheckConfig) -> dict[str, Any]:
     engine = create_async_engine(cfg.database_url)
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
-    async with factory() as session:
+    async with tenant_session(factory, cfg.organization_id) as session:
         minted_rows, run_stats, coverage_gaps = await _screen_live_runs(session, cfg)
         project_rows = await _screen_live_projects(session, cfg)
 
@@ -711,7 +721,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--organization-id",
         default=None,
-        help="Optional organization UUID filter for --live mode.",
+        help="Organization UUID to scope PostgreSQL RLS and queries in --live mode (required with --live).",
     )
     parser.add_argument("--max-citations", type=int, default=30)
     parser.add_argument("--max-runs", type=int, default=10)
@@ -728,12 +738,22 @@ def main(argv: list[str] | None = None) -> int:
                 "Error: --live requires --database-url or DATABASE_URL in the environment.\n"
             )
             return 2
+        if not args.organization_id:
+            sys.stderr.write(
+                "Error: --live requires --organization-id to scope PostgreSQL row-level security.\n"
+            )
+            return 2
+        try:
+            org_uuid = UUID(args.organization_id)
+        except ValueError:
+            sys.stderr.write(
+                f"Error: invalid --organization-id UUID: {args.organization_id!r}\n"
+            )
+            return 2
         cfg = _LiveCheckConfig(
             database_url=args.database_url,
             snapshot_dir=Path(args.snapshot_dir),
-            organization_id=(
-                UUID(args.organization_id) if args.organization_id else None
-            ),
+            organization_id=org_uuid,
             max_citations=args.max_citations,
             max_runs=args.max_runs,
             max_projects=args.max_projects,
