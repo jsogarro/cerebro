@@ -1915,3 +1915,160 @@ async def test_cost_read_model_includes_document_job_cost(
     assert overview.known_calls == 5
     owners = {(r.owner_kind, r.owner_id) for r in overview.runs}
     assert ("document_job", f"critique:{critique_id}") in owners
+
+
+# ---- Test 12: Reservation uses the effective request output cap ------------
+
+
+async def test_critique_and_revision_admit_short_prompt_with_twelve_cent_daily_budget(
+    factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With $0.12 daily budget left, a 32,768-capped short prompt reserves <$0.083 and is admitted."""
+    monkeypatch.setattr(settings, "COST_DAILY_BUDGET_LIMIT", 1.0)
+    await _seed_daily_spend(factory, ORG_A, Decimal("0.88"))
+    doc_id = await _seed_document(factory)
+    critique_chat, gen_chat, ver_chat = _chat(), _chat(), _chat()
+    limiter = _serial_limiter()
+    critique_prompts: list[str] = []
+    revision_prompts: list[str] = []
+
+    async def fake_ainvoke(self: Any, prompt: str, *a: Any, **kw: Any) -> AIMessage:
+        if self is critique_chat:
+            critique_prompts.append(prompt)
+            issues = [issue(S_B, category="overclaim")] if "overclaim" in prompt else []
+            r = critique_reply(issues)
+            return AIMessage(
+                content=r.text,
+                response_metadata={"finish_reason": "STOP"},
+                usage_metadata={
+                    "input_tokens": 40,
+                    "output_tokens": 10,
+                    "total_tokens": 50,
+                },
+            )
+        if self is gen_chat:
+            revision_prompts.append(prompt)
+            payload = {
+                "action": "edit",
+                "replacement": B_SOFT,
+                "note": "softened",
+                "complete": True,
+            }
+            return AIMessage(
+                content=json.dumps(payload),
+                response_metadata={"finish_reason": "STOP"},
+                usage_metadata={
+                    "input_tokens": 30,
+                    "output_tokens": 10,
+                    "total_tokens": 40,
+                },
+            )
+        if self is ver_chat:
+            revision_prompts.append(prompt)
+            return AIMessage(
+                content="VERDICT: PASS\nISSUES: None",
+                response_metadata={"finish_reason": "STOP"},
+                usage_metadata={
+                    "input_tokens": 20,
+                    "output_tokens": 5,
+                    "total_tokens": 25,
+                },
+            )
+        raise AssertionError("unexpected chat instance")
+
+    monkeypatch.setattr(ChatGoogleGenerativeAI, "ainvoke", fake_ainvoke)
+
+    async with _api_client(
+        factory,
+        critique_model_factory=lambda: GeminiReviewModel(critique_chat, limiter),
+        revision_models_factory=lambda: (
+            GeminiReviewModel(gen_chat, limiter),
+            GeminiReviewModel(ver_chat, limiter),
+        ),
+    ) as http:
+        r1 = await http.post(
+            f"/api/v1/documents/{doc_id}/critiques",
+            json={
+                "model_id": CRITIQUE_MODEL_ID,
+                "hosts": ["generativelanguage.googleapis.com"],
+                "consent_text_version": "critique-consent-v1",
+                "acknowledged": True,
+            },
+        )
+        assert r1.status_code == 202, r1.text
+        critique_id = r1.json()["id"]
+        await _drain()
+
+        r2 = await http.post(
+            f"/api/v1/critiques/{critique_id}/revisions",
+            json={
+                "consent": {
+                    "model_id": CRITIQUE_MODEL_ID,
+                    "hosts": ["generativelanguage.googleapis.com"],
+                    "consent_text_version": "revision-consent-v1",
+                    "includes_similarity_check": False,
+                    "acknowledged": True,
+                }
+            },
+        )
+        assert r2.status_code == 202, r2.text
+        revision_id = r2.json()["id"]
+        await _drain()
+
+    pricing = DOCUMENT_MODEL_PRICING[CRITIQUE_MODEL_ID]
+    critique_rows = await _reservations(factory, owner_id=f"critique:{critique_id}")
+    assert len(critique_prompts) == 5
+    assert len(critique_rows) == 5
+    assert sorted(r.reserved_tokens for r in critique_rows) == sorted(
+        len(p.encode("utf-8")) + 32_768 for p in critique_prompts
+    )
+    assert all(r.reserved_cost_usd < Decimal("0.083") for r in critique_rows)
+    assert all(
+        r.reserved_cost_usd
+        == Decimal(r.reserved_tokens - 32_768) * pricing.input_usd_per_token
+        + Decimal(32_768) * pricing.output_usd_per_token
+        for r in critique_rows
+    )
+
+    revision_rows = await _reservations(factory, owner_id=f"revision:{revision_id}")
+    assert len(revision_prompts) == 2
+    assert len(revision_rows) == 2
+    assert sorted(r.reserved_tokens for r in revision_rows) == sorted(
+        len(p.encode("utf-8")) + 32_768 for p in revision_prompts
+    )
+    assert all(r.reserved_cost_usd < Decimal("0.083") for r in revision_rows)
+
+
+async def test_governor_clamps_output_reservation_to_effective_cap_and_rejects_non_positive(
+    factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc_id = await _seed_document(factory)
+    critique_id = await _seed_critique(factory, doc_id, status="running")
+    pricing = DOCUMENT_MODEL_PRICING[CRITIQUE_MODEL_ID]
+    journal = _journal(factory, job_kind="critique", job_id=critique_id)
+
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="max_output_tokens"):
+            make_document_job_governor(
+                journal=journal, model_id=CRITIQUE_MODEL_ID, max_output_tokens=bad
+            )
+
+    async def fake_ainvoke(self: Any, p: str, *a: Any, **kw: Any) -> AIMessage:
+        return AIMessage(
+            content="ok",
+            response_metadata={"finish_reason": "STOP"},
+            usage_metadata={"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
+        )
+
+    monkeypatch.setattr(ChatGoogleGenerativeAI, "ainvoke", fake_ainvoke)
+
+    # Request cap above the model's published output limit clamps to pricing.max_output_tokens.
+    govern_clamped = make_document_job_governor(
+        journal=journal,
+        model_id=CRITIQUE_MODEL_ID,
+        max_output_tokens=pricing.max_output_tokens + 10_000,
+    )
+    model = GeminiReviewModel(_chat(), _serial_limiter()).governed(govern_clamped)
+    await model.complete("ping")
+    (row,) = await _reservations(factory, owner_id=f"critique:{critique_id}")
+    assert row.reserved_tokens == len(b"ping") + pricing.max_output_tokens

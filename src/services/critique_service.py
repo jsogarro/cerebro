@@ -361,9 +361,14 @@ def make_document_job_governor(
     *,
     journal: CallJournal,
     model_id: str,
+    max_output_tokens: int | None = None,
     fence_check: Callable[[], Awaitable[bool]] | None = None,
 ) -> ModelGovernor:
     """Wrap one review model send with deletion-fence re-check and ``invoke_model``."""
+    if max_output_tokens is not None and (
+        isinstance(max_output_tokens, bool) or max_output_tokens <= 0
+    ):
+        raise ValueError("max_output_tokens must be a positive integer")
     governed_journal: CallJournal = (
         _FencedCallJournal(journal, fence_check) if fence_check is not None else journal
     )
@@ -382,7 +387,11 @@ def make_document_job_governor(
             raise RuntimeError("invoke_model must refuse an unpriced call")
 
         input_bound = len(prompt.encode("utf-8"))
-        output_bound = pricing.max_output_tokens
+        output_bound = (
+            min(max_output_tokens, pricing.max_output_tokens)
+            if max_output_tokens is not None
+            else pricing.max_output_tokens
+        )
         estimated_tokens = input_bound + output_bound
         reserved_cost = (
             Decimal(input_bound) * pricing.input_usd_per_token
@@ -395,7 +404,7 @@ def make_document_job_governor(
                 model_id,
                 pricing.input_usd_per_token,
                 pricing.output_usd_per_token,
-                pricing.max_output_tokens,
+                output_bound,
             ),
         )
         raw_reply: ModelReply | None = None

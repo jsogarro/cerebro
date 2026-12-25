@@ -358,6 +358,7 @@ async def start_critique(
                 service.make_document_job_governor(
                     journal=journal,
                     model_id=model.model_id,
+                    max_output_tokens=model.max_output_tokens,
                     fence_check=lambda: is_fence_intact(
                         session_factory,
                         document_id=document_id,
