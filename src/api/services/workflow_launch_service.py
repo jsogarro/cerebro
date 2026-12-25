@@ -51,7 +51,6 @@ from src.api.services.execution_authority_resolver import (
 )
 from src.api.services.workflow_catalog import (
     DEFAULT_RESEARCH_WORKFLOW_ID,
-    DEFAULT_RESEARCH_WORKFLOW_VERSION,
     ExecutableWorkflowCatalog,
     WorkflowCatalogEntry,
 )
@@ -568,9 +567,7 @@ def compute_launch_digest(
     ).hexdigest()
 
 
-_STOCK_QUESTION_WORKFLOWS = frozenset(
-    {(DEFAULT_RESEARCH_WORKFLOW_ID, DEFAULT_RESEARCH_WORKFLOW_VERSION)}
-)
+_STOCK_QUESTION_WORKFLOWS = frozenset({("research.single-worker", "1")})
 
 
 class WorkflowLaunchService:

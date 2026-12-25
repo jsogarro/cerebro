@@ -56,6 +56,7 @@ from src.api.services.workflow_catalog import (
     test_only_workflow_entries as _test_only_workflow_entries,
 )
 from src.api.services.workflow_launch_service import (
+    _STOCK_QUESTION_WORKFLOWS,
     BudgetHint,
     WorkflowIdempotencyConflictError,
     WorkflowLaunchRejectedError,
@@ -2559,6 +2560,51 @@ async def test_stock_question_service_selection_explicit_vs_omitted_and_allowlis
             )
         assert route_spy.await_count == before_404
         assert bridge.admit_calls == 1
+    finally:
+        await exec_service.close()
+
+
+def test_stock_question_allowlist_is_pinned_to_v1_literal() -> None:
+    assert frozenset({("research.single-worker", "1")}) == _STOCK_QUESTION_WORKFLOWS
+
+
+@pytest.mark.asyncio
+async def test_stock_question_rejects_enabled_same_id_v2_at_fit_check(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    (default_entry,) = default_workflow_entries()
+    v2_entry = default_entry.model_copy(
+        update={
+            "workflow": default_entry.workflow.model_copy(
+                update={"workflow_version": "2"}
+            )
+        }
+    )
+    catalog = ExecutableWorkflowCatalog(
+        (v2_entry,), registered_workers=tuple(AGENT_KEYS)
+    )
+    launch_service, exec_service, bridge = _stack(sqlite_factory, catalog=catalog)
+    route_spy = AsyncMock(wraps=exec_service.masr_router.route)
+    exec_service.masr_router.route = route_spy  # type: ignore[method-assign]
+    ctx = TenantContext(user_id=USER_A, organization_id=ORG_A)
+    try:
+        with pytest.raises(WorkflowLaunchRejectedError) as exc_v2:
+            await launch_service.launch(
+                WorkflowLaunchRequest(
+                    workflow_id=DEFAULT_RESEARCH_WORKFLOW_ID,
+                    workflow_version="2",
+                    objective=_STOCK_OBJECTIVE,
+                ),
+                tenant_context=ctx,
+                idempotency_key="stock-v2-1",
+                execution_policy=RoutingExecutionPolicy.fixture(),
+            )
+        assert (exc_v2.value.code, exc_v2.value.http_status) == (
+            "WORKFLOW_SHAPE_UNSUPPORTED",
+            422,
+        )
+        assert route_spy.await_count == 1
+        assert bridge.admit_calls == 0
     finally:
         await exec_service.close()
 
