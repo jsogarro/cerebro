@@ -1,0 +1,731 @@
+#!/usr/bin/env python3
+"""Evaluate C1 Crossref-confirmed citations and produce owner hand-check tables.
+
+Offline dry-run (default, no network or external database):
+    CEREBRO_DISABLE_DOTENV=1 .venv/bin/python scripts/eval_c1_crossref_citations.py
+
+Live owner check (lists up to 30 minted citations from real runs for publisher-page
+comparison, reports lookup/coverage counts across real runs, and prints before/after
+reference counts for completed projects with no run id):
+    .venv/bin/python scripts/eval_c1_crossref_citations.py \\
+        --live --database-url "$DATABASE_URL" \\
+        --snapshot-dir data/source_snapshots \\
+        --max-citations 30 --max-runs 10
+
+Exit codes:
+  0: evaluation completed cleanly
+  2: invalid CLI arguments or missing --database-url in --live mode
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import sys
+import tempfile
+from collections import Counter
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+# Allow offline dry-runs under CEREBRO_DISABLE_DOTENV=1 without loading any .env.
+if "--live" not in sys.argv:
+    os.environ.setdefault("SECRET_KEY", "x" * 32)
+elif not any(
+    arg == "--database-url" or arg.startswith("--database-url=") for arg in sys.argv
+) and not os.environ.get("DATABASE_URL"):
+    print(
+        "Error: --live requires --database-url or DATABASE_URL in the environment.",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
+from src.agents.integrations.mcp_integration import MCPIntegration  # noqa: E402
+from src.agents.integrations.mcp_tool_specs import (  # noqa: E402
+    TOOL_RESOLVE_DOI,
+    ResearchToolSet,
+)
+from src.core.acquisition.snapshots import FilesystemSnapshotStore  # noqa: E402
+from src.core.acquisition.sources import SourceType  # noqa: E402
+from src.core.claims.crossref_metadata import (  # noqa: E402
+    confirm_unbound_citations,
+    preload_run_crossref_metadata,
+)
+from src.core.claims.materiality import build_inventory  # noqa: E402
+from src.core.claims.run_citations import REPORT_KIND, bind_run_citations  # noqa: E402
+from src.core.config import settings  # noqa: E402
+from src.core.contracts import (  # noqa: E402
+    Artifact,
+    ArtifactStatus,
+    CapabilityDecision,
+    CapabilityDecisionEffect,
+    ClaimSupport,
+    ClaimSupportStatus,
+    Evidence,
+    ProducerKind,
+    ToolInvocation,
+    ToolInvocationStatus,
+    TrustClassification,
+)
+from src.core.contracts.citation import BindingGapReason, CitationStatus  # noqa: E402
+from src.mcp.tools.citation_tool import CitationTool  # noqa: E402
+from src.models.db.artifact import AgentArtifact  # noqa: E402
+from src.models.db.base import Base  # noqa: E402
+from src.models.db.claim_support import AgentClaimSupport  # noqa: E402
+from src.models.db.evidence import AgentEvidence  # noqa: E402
+from src.models.db.research_project import (  # noqa: E402
+    ProjectStatus,
+    ResearchProject,
+)
+from src.models.db.research_result import ResearchResult  # noqa: E402
+from src.models.db.run_lifecycle import AgentRun  # noqa: E402
+from src.models.db.tool_invocation import AgentToolInvocation  # noqa: E402
+from src.repositories.artifact_repository import ArtifactRepository  # noqa: E402
+from src.repositories.claim_support_repository import (  # noqa: E402
+    ClaimSupportRepository,
+)
+from src.repositories.evidence_repository import EvidenceRepository  # noqa: E402
+from src.repositories.tool_invocation_repository import (  # noqa: E402
+    ToolInvocationRepository,
+)
+
+NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+
+
+def _status_counts(bound: Any) -> dict[str, int]:
+    counts: Counter[str] = Counter()
+    if bound is None:
+        return {"minted": 0, "minted_partial": 0, "incomplete": 0, "metadata_missing": 0}
+    for rec in bound.result.records:
+        counts[rec.status.value] += 1
+    for gap in bound.result.gaps:
+        if gap.reason is BindingGapReason.METADATA_MISSING:
+            counts["metadata_missing"] += 1
+    return {
+        "minted": counts[CitationStatus.MINTED.value],
+        "minted_partial": counts[CitationStatus.MINTED_PARTIAL.value],
+        "incomplete": counts[CitationStatus.INCOMPLETE.value],
+        "metadata_missing": counts["metadata_missing"],
+    }
+
+
+def _minted_rows_from_bound(run_id: str, bound: Any) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    if bound is None:
+        return rows
+    for rec in bound.minted:
+        first_author = rec.metadata.authors[0].value if rec.metadata.authors else ""
+        year = rec.metadata.year.value if rec.metadata.year else ""
+        doi = rec.metadata.doi.value if rec.metadata.doi else ""
+        crossref_eid = rec.metadata.doi.evidence_id if rec.metadata.doi else None
+        rows.append(
+            {
+                "run_id": run_id,
+                "citation_id": rec.citation_id,
+                "evidence_id": rec.evidence_id,
+                "crossref_evidence_id": crossref_eid,
+                "doi": doi,
+                "year": year,
+                "first_author": first_author,
+                "publisher_url": f"https://doi.org/{doi}" if doi else "",
+            }
+        )
+    return rows
+
+
+def _offline_crossref_handler(request: httpx.Request) -> httpx.Response:
+    doi = request.url.path.removeprefix("/works/")
+    if doi == "10.1000/good":
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "DOI": "10.1000/good",
+                    "title": ["Analytical Engine Notes"],
+                    "author": [{"family": "Lovelace", "given": "Ada"}],
+                    "published-print": {"date-parts": [[2024]]},
+                    "container-title": ["Annals of Computing"],
+                }
+            },
+        )
+    if doi == "10.1000/wrong-title":
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "DOI": "10.1000/wrong-title",
+                    "title": ["Unrelated Botanical Survey"],
+                    "author": [{"family": "Other", "given": "O."}],
+                    "published-print": {"date-parts": [[2019]]},
+                }
+            },
+        )
+    if doi == "10.1000/wrong-doi":
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "DOI": "10.1000/other-doi",
+                    "title": ["Matching Title Wrong DOI"],
+                    "author": [{"family": "Other", "given": "O."}],
+                    "published-print": {"date-parts": [[2021]]},
+                }
+            },
+        )
+    return httpx.Response(404, json={"message": "not found"})
+
+
+async def _run_offline_dry_check(max_citations: int) -> dict[str, Any]:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(
+            Base.metadata.create_all,
+            tables=[
+                AgentRun.__table__,
+                AgentArtifact.__table__,
+                AgentToolInvocation.__table__,
+                AgentEvidence.__table__,
+                AgentClaimSupport.__table__,
+            ],
+        )
+
+    org_id = uuid4()
+    run_id = "offline-dry-run-1"
+    claim_text = "Surface codes reduce logical error rates exponentially with distance."
+
+    with tempfile.TemporaryDirectory() as tmp:
+        store = FilesystemSnapshotStore(root=Path(tmp) / "snapshots")
+        async with factory() as session:
+            session.add(
+                AgentRun(
+                    run_id=run_id,
+                    tenant_id=str(org_id),
+                    organization_id=org_id,
+                    workflow_definition_id="research.single-worker",
+                    workflow_definition_version="1.0.0",
+                    routing_policy_id="default",
+                    routing_policy_version="1.0.0",
+                    idempotency_key="idem-offline-1",
+                    requested_by="eval-c1",
+                    status="succeeded",
+                )
+            )
+            await session.flush()
+
+            report_id = "report-offline-1"
+            await ArtifactRepository(session).create_artifact(
+                Artifact(
+                    artifact_id=report_id,
+                    run_id=run_id,
+                    task_id="task-1",
+                    attempt_id="attempt-1",
+                    kind=REPORT_KIND,
+                    media_type="text/plain",
+                    storage_uri=f"memory://artifacts/{report_id}",
+                    content_sha256=hashlib.sha256(claim_text.encode()).hexdigest(),
+                    status=ArtifactStatus.FINAL,
+                    trust=TrustClassification.DERIVED_UNTRUSTED,
+                    producer="report-builder",
+                    producer_kind=ProducerKind.SYSTEM,
+                    created_at=NOW,
+                    metadata={"content": claim_text},
+                ),
+                organization_id=org_id,
+            )
+            claims = build_inventory(
+                artifact_id=report_id, artifact_kind=REPORT_KIND, source=claim_text
+            ).claims
+
+            search_body = b"Surface codes reduce logical error rates exponentially."
+            search_uri = store.put(search_body)
+            search_sha = hashlib.sha256(search_body).hexdigest()
+            await ArtifactRepository(session).create_artifact(
+                Artifact(
+                    artifact_id="snap-search-1",
+                    run_id=run_id,
+                    task_id="task-1",
+                    attempt_id="attempt-1",
+                    kind="source_snapshot",
+                    media_type="text/plain",
+                    storage_uri=search_uri,
+                    content_sha256=search_sha,
+                    status=ArtifactStatus.FINAL,
+                    trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    producer="mcp.academic_search",
+                    producer_kind=ProducerKind.SYSTEM,
+                    created_at=NOW,
+                    metadata={
+                        "bibliography": {
+                            "title": "Surface Codes for Fault-Tolerant Quantum Computation",
+                            "doi": "10.1000/surface.2024",
+                        }
+                    },
+                ),
+                organization_id=org_id,
+            )
+            await EvidenceRepository(session).record_evidence(
+                Evidence(
+                    evidence_id="ev-search-1",
+                    run_id=run_id,
+                    task_id="task-1",
+                    source_type=SourceType.SEARCH_RESULT.value,
+                    source_uri="https://example.org/surface",
+                    snapshot_artifact_id="snap-search-1",
+                    content_sha256=search_sha,
+                    locator=f"bytes:0-{len(search_body)}",
+                    trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    producer_kind=ProducerKind.SYSTEM,
+                    acquired_at=NOW,
+                ),
+                organization_id=org_id,
+            )
+
+            cr_record = {
+                "crossref_doi": "10.1000/surface.2024",
+                "requested_doi": "10.1000/surface.2024",
+                "title": "Surface Codes for Fault-Tolerant Quantum Computation",
+                "author_families": ["Fowler", "Kitaev"],
+                "authors": ["Fowler, Austin", "Kitaev, Alexei"],
+                "year": 2024,
+                "journal": "Physical Review A",
+            }
+            cr_bytes = json.dumps(
+                cr_record, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+            cr_uri = store.put(cr_bytes)
+            cr_sha = hashlib.sha256(cr_bytes).hexdigest()
+            inv_id = "inv-cr-1"
+            await ToolInvocationRepository(session).create_tool_invocation(
+                ToolInvocation(
+                    tool_invocation_id=inv_id,
+                    run_id=run_id,
+                    task_id="task-1",
+                    attempt_id="attempt-1",
+                    tool_name=TOOL_RESOLVE_DOI,
+                    tool_version="1.0.0",
+                    status=ToolInvocationStatus.SUCCEEDED,
+                    capability_scope=TOOL_RESOLVE_DOI,
+                    idempotency_key="idem-inv-cr-1",
+                    input={"doi": "10.1000/surface.2024"},
+                    input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    output={"resolved": True, "record": cr_record},
+                    output_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    producer_kind=ProducerKind.SYSTEM,
+                    requested_at=NOW,
+                    completed_at=NOW,
+                ),
+                organization_id=org_id,
+                capability_decision=CapabilityDecision(
+                    effect=CapabilityDecisionEffect.ALLOW,
+                    grant_id="grant-cr-1",
+                    request_fingerprint=hashlib.sha256(inv_id.encode()).hexdigest(),
+                    decided_at=NOW,
+                ),
+            )
+            await ArtifactRepository(session).create_artifact(
+                Artifact(
+                    artifact_id="snap-cr-1",
+                    run_id=run_id,
+                    task_id="task-1",
+                    attempt_id="attempt-1",
+                    kind="source_snapshot",
+                    media_type="application/json",
+                    storage_uri=cr_uri,
+                    content_sha256=cr_sha,
+                    status=ArtifactStatus.FINAL,
+                    trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    producer=TOOL_RESOLVE_DOI,
+                    producer_kind=ProducerKind.SYSTEM,
+                    created_at=NOW,
+                    metadata={"source_type": SourceType.API_RESPONSE.value},
+                ),
+                organization_id=org_id,
+            )
+            await EvidenceRepository(session).record_evidence(
+                Evidence(
+                    evidence_id="ev-cr-1",
+                    run_id=run_id,
+                    task_id="task-1",
+                    source_type=SourceType.API_RESPONSE.value,
+                    source_uri="https://doi.org/10.1000/surface.2024",
+                    snapshot_artifact_id="snap-cr-1",
+                    content_sha256=cr_sha,
+                    locator=f"bytes:0-{len(cr_bytes)}",
+                    trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    producer_kind=ProducerKind.SYSTEM,
+                    producer_tool_invocation_id=inv_id,
+                    acquired_at=NOW,
+                ),
+                organization_id=org_id,
+            )
+            await ClaimSupportRepository(session).record_claim_support(
+                ClaimSupport(
+                    claim_support_id="cs-offline-1",
+                    run_id=run_id,
+                    artifact_id=report_id,
+                    claim_id=claims[0].claim_id,
+                    claim_text=claims[0].text,
+                    status=ClaimSupportStatus.SUPPORTED,
+                    evidence_ids=("ev-search-1",),
+                    evaluator_id="offline.check",
+                    evaluator_version="1",
+                    producer_kind=ProducerKind.SYSTEM,
+                    explanation="offline fixture",
+                    evaluated_at=NOW,
+                ),
+                organization_id=org_id,
+            )
+            await session.commit()
+
+            before_bound = await bind_run_citations(
+                session,
+                run_id=run_id,
+                organization_id=org_id,
+                metadata_source=None,
+            )
+            preloaded = await preload_run_crossref_metadata(
+                session,
+                run_id=run_id,
+                organization_id=org_id,
+                snapshot_root=store.root,
+            )
+            after_bound = await bind_run_citations(
+                session,
+                run_id=run_id,
+                organization_id=org_id,
+                metadata_source=preloaded,
+            )
+
+    await engine.dispose()
+
+    minted_rows = _minted_rows_from_bound(run_id, after_bound)[:max_citations]
+
+    citation_tool = CitationTool()
+    citation_tool.client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_offline_crossref_handler),
+        follow_redirects=False,
+    )
+    stub_integration = MCPIntegration(
+        mcp_client=ResearchToolSet(citation=citation_tool), enable_fallback=False
+    )
+    sample_refs = [
+        {
+            "title": "Analytical Engine Notes",
+            "authors": ["WrongSupplied"],
+            "year": 1901,
+            "doi": "10.1000/good",
+        },
+        {"title": "Book Without DOI", "authors": ["BookAuthor"], "year": 2015},
+        {
+            "title": "Quantum Optics Monograph",
+            "authors": ["TitleMismatch"],
+            "doi": "10.1000/wrong-title",
+        },
+        {
+            "title": "Matching Title Wrong DOI",
+            "authors": ["DoiMismatch"],
+            "doi": "10.1000/wrong-doi",
+        },
+    ]
+    confirmed_input = await confirm_unbound_citations(
+        {"aggregated_results": {"citations": sample_refs}},
+        mcp_integration=stub_integration,
+    )
+    await citation_tool.client.aclose()
+
+    gap_counts = dict(
+        Counter(g["reason"] for g in confirmed_input.get("citation_gaps", []))
+    )
+    return {
+        "mode": "offline",
+        "deterministic_route_check": {
+            "before": _status_counts(before_bound),
+            "after": _status_counts(after_bound),
+        },
+        "minted_citations": minted_rows,
+        "coverage": {
+            "runs_screened": 1,
+            "minted": len(minted_rows),
+            "doi_lookups_total": 1,
+            "skipped_cap_total": 0,
+            "agent_tool_invocations_total": 0,
+        },
+        "no_run_projects": [
+            {
+                "project_id": "offline-sample-project",
+                "title": "Offline Sample Project",
+                "references_before": len(sample_refs),
+                "references_after": len(
+                    confirmed_input["aggregated_results"]["citations"]
+                ),
+                "gap_reasons": gap_counts,
+            }
+        ],
+    }
+
+
+async def _run_live_owner_check(
+    *,
+    database_url: str,
+    snapshot_dir: Path,
+    organization_id: UUID | None,
+    max_citations: int,
+    max_runs: int,
+    max_projects: int,
+) -> dict[str, Any]:
+    engine = create_async_engine(database_url)
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    minted_rows: list[dict[str, Any]] = []
+    run_stats: list[dict[str, Any]] = []
+    project_rows: list[dict[str, Any]] = []
+    coverage_gaps: Counter[str] = Counter()
+
+    async with factory() as session:
+        run_query = (
+            select(AgentRun)
+            .where(AgentRun.status == "succeeded")
+            .order_by(AgentRun.created_at.desc())
+            .limit(max_runs)
+        )
+        if organization_id is not None:
+            run_query = run_query.where(AgentRun.organization_id == organization_id)
+        runs = list((await session.execute(run_query)).scalars().all())
+
+        for run in runs:
+            if run.organization_id is None:
+                continue
+            preloaded = await preload_run_crossref_metadata(
+                session,
+                run_id=run.run_id,
+                organization_id=run.organization_id,
+                snapshot_root=snapshot_dir,
+            )
+            bound = await bind_run_citations(
+                session,
+                run_id=run.run_id,
+                organization_id=run.organization_id,
+                metadata_source=preloaded,
+            )
+            if bound is not None:
+                for row in _minted_rows_from_bound(run.run_id, bound):
+                    if len(minted_rows) < max_citations:
+                        minted_rows.append(row)
+                for gap in bound.result.gaps:
+                    coverage_gaps[gap.reason.value] += 1
+
+            inv_rows = list(
+                (
+                    await session.execute(
+                        select(AgentToolInvocation).where(
+                            AgentToolInvocation.run_id == run.run_id,
+                            AgentToolInvocation.organization_id == run.organization_id,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            doi_lookups = sum(1 for i in inv_rows if i.tool_name == TOOL_RESOLVE_DOI)
+            agent_tools = sum(1 for i in inv_rows if i.tool_name != TOOL_RESOLVE_DOI)
+            run_stats.append(
+                {
+                    "run_id": run.run_id,
+                    "doi_lookups": doi_lookups,
+                    "agent_tool_invocations": agent_tools,
+                }
+            )
+
+        proj_query = (
+            select(ResearchProject)
+            .where(
+                ResearchProject.status == ProjectStatus.COMPLETED,
+                ResearchProject.deleted_at.is_(None),
+            )
+            .order_by(ResearchProject.created_at.desc())
+            .limit(max_projects)
+        )
+        if organization_id is not None:
+            proj_query = proj_query.where(
+                ResearchProject.organization_id == organization_id
+            )
+        projects = list((await session.execute(proj_query)).scalars().all())
+
+        for project in projects:
+            res_rows = list(
+                (
+                    await session.execute(
+                        select(ResearchResult.content)
+                        .where(
+                            ResearchResult.project_id == project.id,
+                            ResearchResult.result_type == "citation",
+                            ResearchResult.deleted_at.is_(None),
+                        )
+                        .order_by(ResearchResult.created_at, ResearchResult.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not res_rows:
+                continue
+            confirmed = await confirm_unbound_citations(
+                {"aggregated_results": {"citations": list(res_rows)}}
+            )
+            gap_counts = dict(
+                Counter(g["reason"] for g in confirmed.get("citation_gaps", []))
+            )
+            project_rows.append(
+                {
+                    "project_id": str(project.id),
+                    "title": project.title,
+                    "references_before": len(res_rows),
+                    "references_after": len(
+                        confirmed["aggregated_results"]["citations"]
+                    ),
+                    "gap_reasons": gap_counts,
+                }
+            )
+
+    await engine.dispose()
+
+    return {
+        "mode": "live",
+        "minted_citations": minted_rows,
+        "coverage": {
+            "runs_screened": len(run_stats),
+            "minted": len(minted_rows),
+            "gap_counts": dict(coverage_gaps),
+            "doi_lookups_total": sum(r["doi_lookups"] for r in run_stats),
+            "agent_tool_invocations_total": sum(
+                r["agent_tool_invocations"] for r in run_stats
+            ),
+            "per_run": run_stats,
+        },
+        "no_run_projects": project_rows,
+    }
+
+
+def _print_report(payload: dict[str, Any]) -> None:
+    print(f"=== C1 Crossref Citation Check ({payload['mode']}) ===\n")
+    if "deterministic_route_check" in payload:
+        det = payload["deterministic_route_check"]
+        print("Deterministic Route Check (Test 0: Before vs After)")
+        print(f"{'Stage':<10} {'Minted':>8} {'Partial':>8} {'Incomplete':>12} {'MetadataMissing':>16}")
+        for stage in ("before", "after"):
+            row = det[stage]
+            print(
+                f"{stage:<10} {row['minted']:>8} {row['minted_partial']:>8} "
+                f"{row['incomplete']:>12} {row['metadata_missing']:>16}"
+            )
+        print()
+
+    print("Minted Citations for Publisher Page Comparison")
+    print(f"{'#':<4} {'Run':<22} {'DOI':<28} {'Year':<6} {'First Author':<18} {'Publisher URL'}")
+    for idx, item in enumerate(payload["minted_citations"], 1):
+        print(
+            f"{idx:<4} {item['run_id']!s:<22} {item['doi']!s:<28} "
+            f"{item['year']!s:<6} {item['first_author']!s:<18} {item['publisher_url']}"
+        )
+    if not payload["minted_citations"]:
+        print("(none)")
+    print()
+
+    cov = payload["coverage"]
+    print("Coverage & Lookup Summary")
+    print(
+        f"runs_screened={cov['runs_screened']} minted={cov['minted']} "
+        f"doi_lookups_total={cov['doi_lookups_total']} "
+        f"agent_tool_invocations_total={cov['agent_tool_invocations_total']}"
+    )
+    print()
+
+    print("Reports With No Run ID (Before vs After)")
+    print(f"{'Project':<36} {'Before':>8} {'After':>8} {'Delta':>8}  Gap Reasons")
+    for proj in payload["no_run_projects"]:
+        delta = proj["references_after"] - proj["references_before"]
+        print(
+            f"{proj['project_id']!s:<36} {proj['references_before']:>8} "
+            f"{proj['references_after']:>8} {delta:>+8}  {proj['gap_reasons']}"
+        )
+    if not payload["no_run_projects"]:
+        print("(none)")
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Query a real database and Crossref for owner verification (default: offline dry-run).",
+    )
+    parser.add_argument(
+        "--database-url",
+        default=os.environ.get("DATABASE_URL"),
+        help="Async SQLAlchemy database URL for --live mode.",
+    )
+    parser.add_argument(
+        "--snapshot-dir",
+        default=settings.SOURCE_SNAPSHOT_DIR,
+        help="Snapshot directory backing evidence rows in --live mode.",
+    )
+    parser.add_argument(
+        "--organization-id",
+        default=None,
+        help="Optional organization UUID filter for --live mode.",
+    )
+    parser.add_argument("--max-citations", type=int, default=30)
+    parser.add_argument("--max-runs", type=int, default=10)
+    parser.add_argument("--max-projects", type=int, default=20)
+    parser.add_argument("--json-out", type=Path, default=None)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    if args.live:
+        if not args.database_url:
+            print(
+                "Error: --live requires --database-url or DATABASE_URL in the environment.",
+                file=sys.stderr,
+            )
+            return 2
+        org_uuid = UUID(args.organization_id) if args.organization_id else None
+        payload = asyncio.run(
+            _run_live_owner_check(
+                database_url=args.database_url,
+                snapshot_dir=Path(args.snapshot_dir),
+                organization_id=org_uuid,
+                max_citations=args.max_citations,
+                max_runs=args.max_runs,
+                max_projects=args.max_projects,
+            )
+        )
+    else:
+        payload = asyncio.run(_run_offline_dry_check(max_citations=args.max_citations))
+
+    _print_report(payload)
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(
+            json.dumps(payload, indent=2, default=str), encoding="utf-8"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
