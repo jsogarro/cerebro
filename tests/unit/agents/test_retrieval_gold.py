@@ -34,6 +34,8 @@ from tests.fixtures.retrieval_harness import (
     evaluate_arms,
     evaluate_case,
     evaluate_fixture_report,
+    evaluate_long_document_slice,
+    format_long_document_table,
     format_slice_table,
     load_fixture,
     resolve_private_fixture_path,
@@ -2267,3 +2269,52 @@ def test_null_or_non_mapping_ratchet_floor_is_rejected_even_when_optional(
             {"version": "1.0.0", floor_key: bad_floor, "cases": [case]},
             require_floor=False,
         )
+
+
+# --- R4 long_document slice evaluation gate ---
+
+
+def test_long_document_slice_three_arms_meet_r4_gate() -> None:
+    """R4 evaluation gate: 3-arm comparison on >=15 long-document authored cases."""
+    import sys
+
+    fixture = load_fixture()
+    cases = fixture["long_document_cases"]
+    assert len(cases) >= 15
+
+    two_sentence_far_apart = 0
+    for case in cases:
+        assert case["slice"] == "long_document"
+        assert case["label_source"] == "authored"
+        abstract = str(case["abstract"])
+        full_text = "\n".join(case["pages"])
+        gold = list(case["gold_sentences"])
+        assert 1 <= len(gold) <= 2
+        for sentence in gold:
+            assert sentence not in abstract, (
+                f"{case['id']}: gold sentence must not appear in abstract"
+            )
+            assert sentence in full_text, (
+                f"{case['id']}: gold sentence missing from document pages"
+            )
+        if len(gold) == 2:
+            pos0 = full_text.index(gold[0])
+            pos1 = full_text.index(gold[1])
+            assert abs(pos1 - pos0) > int(case["token_budget"]) * 3, (
+                f"{case['id']}: two gold sentences are not far apart"
+            )
+            two_sentence_far_apart += 1
+    assert two_sentence_far_apart >= 5
+
+    summaries = evaluate_long_document_slice(cases)
+    table = format_long_document_table(
+        summaries, min_human_cases=fixture["min_human_cases_for_claims"]
+    )
+    sys.stdout.write("\n" + table + "\n")
+
+    assert summaries["abstract_only"].span_survival == pytest.approx(0.0)
+    assert summaries["select_passages"].span_survival >= 0.80
+    assert (
+        summaries["select_passages"].span_survival
+        >= summaries["single_excerpt"].span_survival + 0.20
+    )

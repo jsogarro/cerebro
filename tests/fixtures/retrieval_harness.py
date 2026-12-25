@@ -12,12 +12,27 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeGuard, get_args
 
+from src.core.acquisition.passages import (
+    DEFAULT_TOP_K_PASSAGES,
+    DEFAULT_WINDOW_CHARS,
+    ReadPassage,
+    passage_windows,
+    select_passages,
+)
+from src.core.acquisition.pdf_text import PageSpan
+from src.core.acquisition.resolution import locate, resolve
 from src.core.acquisition.search_result import (
     PromptSourceEntry,
     _deduplicate_candidates,
+    _extract_bounded_excerpt,
+    idf_weights,
+    query_identifiers,
     select_bounded_sources,
     source_text,
+    tokenize,
 )
+from src.core.budget import estimate_prompt_tokens
+from src.core.contracts.redaction import snapshot_digest
 from tests.fixtures.retrieval_metrics import (
     Origin,
     ShownEntry,
@@ -37,12 +52,15 @@ __all__ = [
     "CaseEvaluation",
     "Cohort",
     "FixtureReport",
+    "LongDocumentArmSummary",
     "ShownEntry",
     "SliceSummary",
     "assert_ratchet_floor",
     "evaluate_arms",
     "evaluate_case",
     "evaluate_fixture_report",
+    "evaluate_long_document_slice",
+    "format_long_document_table",
     "format_slice_table",
     "load_fixture",
     "resolve_private_fixture_path",
@@ -842,3 +860,197 @@ def evaluate_fixture_report(
             resolved_fixture, base_cohorts, require_floor=require_floor
         )
     return FixtureReport(table=table, cohorts=cohorts)
+
+
+@dataclass(frozen=True, slots=True)
+class LongDocumentArmSummary:
+    """Span-survival summary for one arm on the ``long_document`` slice."""
+
+    name: str
+    survived_count: int
+    total_count: int
+    mean_tokens_used: float
+
+    @property
+    def span_survival(self) -> float:
+        return self.survived_count / self.total_count if self.total_count else 0.0
+
+
+def _long_doc_page_spans(
+    pages: Sequence[str],
+) -> tuple[str, bytes, tuple[PageSpan, ...]]:
+    spans: list[PageSpan] = []
+    cursor = 0
+    for idx, page_text in enumerate(pages, start=1):
+        spans.append(PageSpan(page=idx, start=cursor, end=cursor + len(page_text)))
+        cursor += len(page_text) + 1
+    full_text = "\n".join(pages)
+    return full_text, full_text.encode("utf-8"), tuple(spans)
+
+
+def _eval_long_doc_abstract_only(case: Mapping[str, Any]) -> tuple[bool, int]:
+    budget = int(case["token_budget"])
+    title = str(case["title"])
+    abstract = str(case["abstract"])
+    max_chars = max(1, budget * 3 - 1)
+    query_terms = tokenize(str(case["query"]))
+    query_ids = query_identifiers(str(case["query"]))
+    idf = idf_weights(query_terms, [{"title": title, "abstract": abstract}])
+    start_c, end_c = _extract_bounded_excerpt(
+        abstract,
+        max_chars=max_chars,
+        query_terms=query_terms,
+        query_ids=query_ids,
+        idf=idf,
+    )
+    prefix_bytes = len(f"{title}\n\n".encode()) if title else 0
+    full_bytes = f"{title}\n\n{abstract}".encode() if title else abstract.encode()
+    start_b = prefix_bytes + len(abstract[:start_c].encode("utf-8"))
+    end_b = prefix_bytes + len(abstract[:end_c].encode("utf-8"))
+    resolved = resolve(locate("bytes", start_b, end_b), full_bytes).decode("utf-8")
+    tokens = estimate_prompt_tokens(abstract[start_c:end_c])
+    if tokens > budget:
+        raise AssertionError(
+            f"abstract_only exceeded token budget: {tokens} > {budget}"
+        )
+    survived = all(sent in resolved for sent in case["gold_sentences"])
+    return survived, tokens
+
+
+def _eval_long_doc_single_excerpt(case: Mapping[str, Any]) -> tuple[bool, int]:
+    budget = int(case["token_budget"])
+    pages = list(case["pages"])
+    full_text, full_bytes, _spans = _long_doc_page_spans(pages)
+    max_chars = max(1, budget * 3 - 1)
+    query_terms = tokenize(str(case["query"]))
+    query_ids = query_identifiers(str(case["query"]))
+    idf = idf_weights(query_terms, [{"abstract": p} for p in pages])
+    start_c, end_c = _extract_bounded_excerpt(
+        full_text,
+        max_chars=max_chars,
+        query_terms=query_terms,
+        query_ids=query_ids,
+        idf=idf,
+    )
+    start_b = len(full_text[:start_c].encode("utf-8"))
+    end_b = len(full_text[:end_c].encode("utf-8"))
+    resolved = resolve(locate("bytes", start_b, end_b), full_bytes).decode("utf-8")
+    tokens = estimate_prompt_tokens(full_text[start_c:end_c])
+    if tokens > budget:
+        raise AssertionError(
+            f"single_excerpt exceeded token budget: {tokens} > {budget}"
+        )
+    survived = all(sent in resolved for sent in case["gold_sentences"])
+    return survived, tokens
+
+
+def _eval_long_doc_select_passages(case: Mapping[str, Any]) -> tuple[bool, int]:
+    budget = int(case["token_budget"])
+    pages = list(case["pages"])
+    full_text, full_bytes, spans = _long_doc_page_spans(pages)
+    max_chars = min(
+        DEFAULT_WINDOW_CHARS,
+        max(180, (budget * 3 - 1) // DEFAULT_TOP_K_PASSAGES),
+    )
+    raw_windows = passage_windows(
+        full_text, pages=spans, max_chars=max_chars, overlap_chars=0
+    )
+    read_windows: list[ReadPassage] = []
+    for win in raw_windows:
+        start_b = len(full_text[: win.start].encode("utf-8"))
+        end_b = len(full_text[: win.end].encode("utf-8"))
+        read_windows.append(
+            ReadPassage(
+                locator=locate("bytes", start_b, end_b),
+                passage_sha256=snapshot_digest(full_bytes[start_b:end_b]),
+                text=win.text,
+                page=win.page,
+            )
+        )
+    selected = select_passages(
+        str(case["query"]),
+        read_windows,
+        k=DEFAULT_TOP_K_PASSAGES,
+        token_budget=budget,
+    )
+    tokens = sum(estimate_prompt_tokens(p.text) for p in selected)
+    if tokens > budget:
+        raise AssertionError(
+            f"select_passages exceeded token budget: {tokens} > {budget}"
+        )
+    resolved_passages: list[str] = []
+    for passage in selected:
+        raw_slice = resolve(passage.locator, full_bytes)
+        if snapshot_digest(raw_slice) != passage.passage_sha256:
+            raise AssertionError(
+                f"digest mismatch for passage locator {passage.locator!r}"
+            )
+        resolved_passages.append(raw_slice.decode("utf-8"))
+    survived = all(
+        any(sent in chunk for chunk in resolved_passages)
+        for sent in case["gold_sentences"]
+    )
+    return survived, tokens
+
+
+def evaluate_long_document_slice(
+    cases: Sequence[Mapping[str, Any]],
+) -> dict[str, LongDocumentArmSummary]:
+    """Evaluate the three R4 arms on ``long_document`` cases at equal token budgets."""
+    arm_fns = {
+        "abstract_only": _eval_long_doc_abstract_only,
+        "single_excerpt": _eval_long_doc_single_excerpt,
+        "select_passages": _eval_long_doc_select_passages,
+    }
+    summaries: dict[str, LongDocumentArmSummary] = {}
+    for name, fn in arm_fns.items():
+        survived = 0
+        total_tokens = 0
+        for case in cases:
+            ok, toks = fn(case)
+            if ok:
+                survived += 1
+            total_tokens += toks
+        n = len(cases)
+        summaries[name] = LongDocumentArmSummary(
+            name=name,
+            survived_count=survived,
+            total_count=n,
+            mean_tokens_used=total_tokens / n if n else 0.0,
+        )
+    return summaries
+
+
+def format_long_document_table(
+    summaries: Mapping[str, LongDocumentArmSummary],
+    *,
+    min_human_cases: int = DEFAULT_MIN_HUMAN_CASES,
+) -> str:
+    """Format the 3-arm ``long_document`` comparison table for ``pytest -s``."""
+    first = next(iter(summaries.values()))
+    headers = [
+        "slice",
+        "n",
+        *(f"{name}:span" for name in summaries),
+        *(f"{name}:tok" for name in summaries),
+    ]
+    row = [
+        "long_document",
+        str(first.total_count),
+        *(
+            f"{s.span_survival:.4f} ({s.survived_count}/{s.total_count})"
+            for s in summaries.values()
+        ),
+        *(f"{s.mean_tokens_used:.1f}" for s in summaries.values()),
+    ]
+    widths = [max(len(headers[i]), len(row[i])) for i in range(len(headers))]
+    widths[0] = max(widths[0], 16)
+
+    def _fmt(cols: list[str]) -> str:
+        return f"{cols[0]:<{widths[0]}s} " + " ".join(
+            f"{cols[i]:>{widths[i]}s}" for i in range(1, len(cols))
+        )
+
+    banner = _table_banner(0, cohort="authored", min_human_cases=min_human_cases)
+    sep = "-" * len(_fmt(headers))
+    return "\n".join([banner, _fmt(headers), sep, _fmt(row)])
