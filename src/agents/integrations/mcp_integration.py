@@ -55,6 +55,7 @@ from src.agents.integrations.mcp_tool_specs import (
     TOOL_ANALYZE_STATISTICS,
     TOOL_DATETIME_INFO,
     TOOL_FORMAT_CITATIONS,
+    TOOL_LIBRARY_SEARCH,
     TOOL_RESOLVE_DOI,
     TOOL_SOURCE_FETCH,
     TOOL_UNIT_CONVERSION,
@@ -81,6 +82,7 @@ from src.core.contracts.capabilities import CapabilityGrant
 from src.core.contracts.pinning import PinnedVersions
 from src.core.contracts.provenance import ToolInvocation
 from src.core.contracts.trust import TrustClassification
+from src.core.library.search import LibrarySearchBackend
 from src.core.tools import (
     RenderedPrompt,
     ToolAuditStore,
@@ -178,6 +180,7 @@ class MCPIntegration:
         budget: BudgetLedger | None = None,
         snapshot_store: SnapshotStore | None = None,
         source_fetcher: SourceFetcher | None = None,
+        library_backend: LibrarySearchBackend | None = None,
         pinned_versions: PinnedVersions | None = None,
     ):
         """Initialize MCP integration.
@@ -205,6 +208,7 @@ class MCPIntegration:
         self._budget = budget
         self._evidence_recorder = evidence_recorder
         self._source_recorder = source_recorder
+        self._library_backend = library_backend
         self.config = config or {}
         self.enable_fallback = enable_fallback
         self._client = mcp_client
@@ -228,6 +232,7 @@ class MCPIntegration:
             ),
             snapshot_store=snapshot_store,
             source_fetcher=source_fetcher,
+            library_backend=library_backend,
         ):
             self._boundary.register(spec)
 
@@ -722,6 +727,7 @@ class MCPIntegration:
                 TOOL_RESOLVE_DOI,
                 TOOL_ANALYZE_STATISTICS,
                 TOOL_SOURCE_FETCH,
+                TOOL_LIBRARY_SEARCH,
                 TOOL_DATETIME_INFO,
                 TOOL_UNIT_CONVERSION,
             ],

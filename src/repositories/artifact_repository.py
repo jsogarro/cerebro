@@ -174,6 +174,26 @@ class ArtifactRepository:
         result = await self.session.execute(query)
         return {row.artifact_id: row for row in result.scalars().all()}
 
+    async def find_public_snapshot_by_digest(
+        self, content_sha256: str, *, organization_id: OrganizationId
+    ) -> AgentArtifact | None:
+        """Return the earliest final public ``source_snapshot`` artifact for a digest."""
+        normalized_organization_id = normalize_organization_id(organization_id)
+        query = (
+            select(AgentArtifact)
+            .where(
+                AgentArtifact.organization_id == normalized_organization_id,
+                AgentArtifact.content_sha256 == content_sha256,
+                AgentArtifact.kind == "source_snapshot",
+                AgentArtifact.status == ArtifactStatus.FINAL.value,
+                ~AgentArtifact.storage_uri.startswith(UPLOADED_DOCUMENT_URI_PREFIX),
+            )
+            .order_by(AgentArtifact.created_at.asc(), AgentArtifact.artifact_id.asc())
+            .limit(1)
+        )
+        result = await self.session.execute(query)
+        return result.scalar_one_or_none()
+
     async def invalidate_upload_artifacts(
         self,
         organization_id: OrganizationId,

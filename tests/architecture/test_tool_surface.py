@@ -227,6 +227,7 @@ EXPECTED_BOUNDARY_TOOL_NAMES: frozenset[str] = frozenset(
     {
         "citation.resolve_doi",
         "datetime_info",
+        "library.search",
         "mcp.academic_search",
         "mcp.analyze_statistics",
         "mcp.format_citations",
