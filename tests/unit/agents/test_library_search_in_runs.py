@@ -3264,7 +3264,6 @@ class TestLibrarySearchQueryValidationGuard:
 
         turn_blank = await agent._search_library_sources(
             {"query": "   "},
-            None,
             call_identity=ToolCallIdentity.unbound(label="blank-query"),
         )
         assert turn_blank.skipped_reason == "invalid_input"
@@ -3553,6 +3552,3 @@ class TestUploadInstructionTokenBudget:
             },
         )
         assert estimate_prompt_tokens(final_prompt) <= fit_window - output_reserve
-
-
-

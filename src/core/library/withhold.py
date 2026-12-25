@@ -15,10 +15,7 @@ _EDGE_PUNCT: Final[str] = ".,;:!?\"'()[]{}<>`~\u201c\u201d\u2018\u2019"
 
 def _normalize_word(raw: str) -> str:
     folded = (
-        raw.casefold()
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+        raw.casefold().replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
     )
     stripped = folded.strip(_EDGE_PUNCT)
     return stripped or folded

@@ -625,7 +625,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                     task.input_data, task
                 )
                 library_turn = await self._search_library_sources(
-                    task.input_data, task, call_identity=call_identity
+                    task.input_data, call_identity=call_identity
                 )
                 upload_texts = dict(library_turn.upload_texts)
                 upload_bearing_turn = bool(upload_texts)
@@ -1339,7 +1339,6 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
     async def _search_library_sources(
         self,
         input_data: dict[str, Any],
-        task: AgentTask | None,
         *,
         call_identity: ToolCallIdentity,
     ) -> _LibrarySearchTurn:
@@ -1623,8 +1622,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
     ) -> BoundedSelectionResult:
         sources = academic_sources.get("sources") or []
         has_upload_candidates = any(
-            isinstance(src, Mapping)
-            and src.get("retrieved_from") == "library_upload"
+            isinstance(src, Mapping) and src.get("retrieved_from") == "library_upload"
             for src in sources
         )
         (

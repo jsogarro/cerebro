@@ -422,6 +422,50 @@ class MCPIntegration:
             },
         )
 
+    @staticmethod
+    def _empty_library_summary() -> dict[str, Any]:
+        return {
+            "recorded": [],
+            "already_recorded": 0,
+            "skipped": 0,
+            "failed": [],
+            "sources": [],
+        }
+
+    @classmethod
+    def _empty_library_response(
+        cls,
+        skipped_reason: str | None,
+        *,
+        success: bool = False,
+        library_candidates: int = 0,
+        dropped_unverifiable: int = 0,
+        tool_invocation_id: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "success": success,
+            "sources": [],
+            "source_evidence": cls._empty_library_summary(),
+            "upload_texts": {},
+            "library_candidates": library_candidates,
+            "dropped_unverifiable": dropped_unverifiable,
+            "skipped_reason": skipped_reason,
+            "uploads_skipped_reason": None,
+            "tool_invocation_id": tool_invocation_id,
+        }
+
+    def _library_preflight_skip_reason(self) -> str | None:
+        if self._library_recorder is None:
+            return "no_recorder"
+        if self._budget is not None:
+            remaining_tools = getattr(self._budget, "remaining_tool_invocations", None)
+            if getattr(self._budget, "exceeded", None) is not None or (
+                isinstance(remaining_tools, int)
+                and (remaining_tools - 1) < LIBRARY_MIN_SPARE_INVOCATIONS
+            ):
+                return "budget"
+        return None
+
     async def search_library(
         self,
         query: str | LibrarySearchInput,
@@ -431,43 +475,10 @@ class MCPIntegration:
         identity: ToolCallIdentity | None = None,
     ) -> dict[str, Any]:
         """Search the persistent library through the tool boundary and register hits as run evidence."""
-        empty_summary = {
-            "recorded": [],
-            "already_recorded": 0,
-            "skipped": 0,
-            "failed": [],
-            "sources": [],
-        }
-        if self._library_recorder is None:
-            return {
-                "success": False,
-                "sources": [],
-                "source_evidence": empty_summary,
-                "upload_texts": {},
-                "library_candidates": 0,
-                "dropped_unverifiable": 0,
-                "skipped_reason": "no_recorder",
-                "uploads_skipped_reason": None,
-                "tool_invocation_id": None,
-            }
-
-        if self._budget is not None:
-            remaining_tools = getattr(self._budget, "remaining_tool_invocations", None)
-            if getattr(self._budget, "exceeded", None) is not None or (
-                isinstance(remaining_tools, int)
-                and (remaining_tools - 1) < LIBRARY_MIN_SPARE_INVOCATIONS
-            ):
-                return {
-                    "success": False,
-                    "sources": [],
-                    "source_evidence": empty_summary,
-                    "upload_texts": {},
-                    "library_candidates": 0,
-                    "dropped_unverifiable": 0,
-                    "skipped_reason": "budget",
-                    "uploads_skipped_reason": None,
-                    "tool_invocation_id": None,
-                }
+        recorder = self._library_recorder
+        skip_reason = self._library_preflight_skip_reason()
+        if recorder is None or skip_reason is not None:
+            return self._empty_library_response(skip_reason or "no_recorder")
 
         payload = (
             query.model_dump()
@@ -487,56 +498,31 @@ class MCPIntegration:
             input_trust=DEFAULT_MCP_INPUT_TRUST,
         )
         if outcome is None:
-            return {
-                "success": False,
-                "sources": [],
-                "source_evidence": empty_summary,
-                "upload_texts": {},
-                "library_candidates": 0,
-                "dropped_unverifiable": 0,
-                "skipped_reason": "budget",
-                "uploads_skipped_reason": None,
-                "tool_invocation_id": None,
-            }
+            return self._empty_library_response("budget")
         if not outcome.succeeded:
             reason = (
                 "no_grant"
                 if outcome.status is ToolOutcomeStatus.DENIED
                 else (outcome.error_code or outcome.status.value)
             )
-            return {
-                "success": False,
-                "sources": [],
-                "source_evidence": empty_summary,
-                "upload_texts": {},
-                "library_candidates": 0,
-                "dropped_unverifiable": 0,
-                "skipped_reason": reason,
-                "uploads_skipped_reason": None,
-                "tool_invocation_id": outcome.invocation.tool_invocation_id,
-            }
+            return self._empty_library_response(
+                reason,
+                tool_invocation_id=outcome.invocation.tool_invocation_id,
+            )
 
         data = plain(outcome.unwrap())
         status = str(data.get("status") or "ok")
         hits = data.get("hits") or []
         candidate_count = len(hits) if isinstance(hits, Sequence) else 0
         if status != "ok":
-            return {
-                "success": True,
-                "sources": [],
-                "source_evidence": empty_summary,
-                "upload_texts": {},
-                "library_candidates": 0,
-                "dropped_unverifiable": 0,
-                "skipped_reason": status,
-                "uploads_skipped_reason": None,
-                "tool_invocation_id": outcome.invocation.tool_invocation_id,
-            }
+            return self._empty_library_response(
+                status,
+                success=True,
+                tool_invocation_id=outcome.invocation.tool_invocation_id,
+            )
 
         try:
-            recorded = await self._library_recorder(
-                outcome.invocation, call_identity.organization_id
-            )
+            recorded = await recorder(outcome.invocation, call_identity.organization_id)
         except BudgetExceededError:
             raise
         except (
@@ -551,22 +537,19 @@ class MCPIntegration:
                 "library_evidence_recorder_failed",
                 error_type=type(error).__name__,
             )
-            return {
-                "success": False,
-                "sources": [],
-                "source_evidence": empty_summary,
-                "upload_texts": {},
-                "library_candidates": candidate_count,
-                "dropped_unverifiable": candidate_count,
-                "skipped_reason": None,
-                "uploads_skipped_reason": None,
-                "tool_invocation_id": outcome.invocation.tool_invocation_id,
-            }
+            return self._empty_library_response(
+                None,
+                library_candidates=candidate_count,
+                dropped_unverifiable=candidate_count,
+                tool_invocation_id=outcome.invocation.tool_invocation_id,
+            )
 
         return {
             "success": True,
             "sources": list(recorded.get("sources") or ()),
-            "source_evidence": dict(recorded.get("source_evidence") or empty_summary),
+            "source_evidence": dict(
+                recorded.get("source_evidence") or self._empty_library_summary()
+            ),
             "upload_texts": dict(recorded.get("upload_texts") or {}),
             "library_candidates": candidate_count,
             "dropped_unverifiable": int(recorded.get("dropped_unverifiable", 0)),
