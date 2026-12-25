@@ -1227,6 +1227,187 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
             await engine.dispose()
 
     @pytest.mark.asyncio
+    async def test_production_default_catalog_excludes_library_search_and_skips_not_allowlisted(
+        self, tmp_path: Path
+    ) -> None:
+        """Production research.single-worker omits library.search; agent skips with not_allowlisted."""
+        import re
+
+        from src.agents.literature_review_agent import LiteratureReviewAgent
+        from src.agents.models import AgentTask
+        from src.api.services.workflow_catalog import (
+            DEFAULT_RESEARCH_WORKFLOW_ID,
+            default_workflow_entries,
+            get_workflow_catalog,
+        )
+        from src.core.acquisition.search_evidence import SearchEvidenceRecorder
+        from src.core.capabilities import PlanCapabilityIssuer
+        from src.core.contracts.execution_plan import WorkerAssignment
+
+        get_workflow_catalog.cache_clear()
+        (entry,) = default_workflow_entries()
+        catalog_entry = get_workflow_catalog().resolve(
+            DEFAULT_RESEARCH_WORKFLOW_ID, None
+        )
+        assert catalog_entry is not None
+        assert entry == catalog_entry
+        assert TOOL_LIBRARY_SEARCH not in entry.tool_allowlist
+
+        now = datetime.now(UTC)
+        issued_grants = PlanCapabilityIssuer.issue(
+            type(
+                "_Auth",
+                (),
+                {
+                    "workers": (
+                        WorkerAssignment(
+                            worker_id="w1",
+                            worker_type="literature_review",
+                            objective="o",
+                            output_schema={"type": "object"},
+                            permission_scopes=entry.permission_scopes,
+                            tool_allowlist=entry.tool_allowlist,
+                            allowed_outbound_hosts=entry.allowed_outbound_hosts,
+                        ),
+                    ),
+                    "budget": entry.budget_ceiling,
+                    "deadline": now + timedelta(hours=1),
+                },
+            )(),
+            run_id="run-prod",
+            task_id="task-prod",
+            issued_at=now,
+        )
+        assert all(g.tool_name != TOOL_LIBRARY_SEARCH for g in issued_grants)
+
+        session_factory, engine = await _make_db(tmp_path)
+        store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+        try:
+            org_id = uuid.uuid4()
+            user_id = uuid.uuid4()
+            await _seed_run(
+                session_factory,
+                org_id=org_id,
+                run_id="run-prev",
+                task_id="task-prev",
+                attempt_id="att-prev",
+                requested_by=str(user_id),
+                status=RunStatus.SUCCEEDED,
+            )
+            await _seed_prior_public_source(
+                session_factory,
+                store,
+                org_id=org_id,
+                run_id="run-prev",
+                task_id="task-prev",
+                title="Prior Library Paper",
+                abstract=f"Library passage containing {SENTINEL}.",
+            )
+            await _seed_run(
+                session_factory,
+                org_id=org_id,
+                run_id="run-prod",
+                task_id="task-prod",
+                attempt_id="att-prod",
+                requested_by=str(user_id),
+                status=RunStatus.RUNNING,
+            )
+            async with session_factory() as session:
+                cap_repo = CapabilityRepository(session)
+                for grant in issued_grants:
+                    await cap_repo.create_grant(grant, organization_id=org_id)
+                await session.commit()
+
+            live_paper = {
+                "id": "live-prod-1",
+                "source": "semantic_scholar",
+                "title": "Live Production Paper",
+                "abstract": "Live result for production catalog run.",
+                "authors": ["Author A"],
+                "year": 2024,
+                "url": "https://example.org/papers/live-prod-1",
+                "doi": "10.1000/live.prod.1",
+            }
+            integ = MCPIntegration(
+                mcp_client=self._stub_academic_client([live_paper]),
+                enable_fallback=False,
+                audit_store=SessionToolAuditStore(session_factory),
+                evidence_recorder=SearchEvidenceRecorder(
+                    session_factory=session_factory, store=store
+                ),
+                library_backend=SessionLibrarySearchBackend(
+                    session_factory=session_factory,
+                    organization_id=org_id,
+                    embedder=_FixedEmbedder(),
+                    clock=lambda: now,
+                ),
+                library_recorder=LibraryEvidenceRecorder(
+                    session_factory=session_factory, store=store, clock=lambda: now
+                ),
+                identity=ToolCallIdentity(
+                    "run-prod", "task-prod", "att-prod", str(org_id)
+                ),
+                grants=list(issued_grants),
+                pinned_versions=self._pinned_versions(),
+            )
+            assert integ.boundary.specification(TOOL_LIBRARY_SEARCH).name == (
+                TOOL_LIBRARY_SEARCH
+            )
+
+            captured_prompts: list[str] = []
+
+            async def _reply_live(prompt: str, _task: Any) -> tuple[str, float]:
+                captured_prompts.append(prompt)
+                refs = re.findall(r"^Ref:\s*(\S+)", prompt, flags=re.MULTILINE)
+                return (
+                    json.dumps(
+                        {
+                            "literature_analysis": {
+                                "key_findings": [
+                                    {
+                                        "finding": "Live paper finding.",
+                                        "refs": refs[:1],
+                                    }
+                                ],
+                                "research_gaps": [],
+                                "methodologies_used": [],
+                                "quality_assessment": "Good.",
+                            }
+                        }
+                    ),
+                    0.9,
+                )
+
+            agent = LiteratureReviewAgent(
+                config={
+                    "mcp_integration": integ,
+                    "tool_allowlist": list(entry.tool_allowlist),
+                }
+            )
+            agent._send_with_routing = AsyncMock(side_effect=_reply_live)  # type: ignore[method-assign]
+            res = await agent.execute(
+                AgentTask(
+                    id="task-prod",
+                    agent_type="literature_review",
+                    input_data={"query": "production catalog query"},
+                    context={
+                        "run_id": "run-prod",
+                        "organization_id": str(org_id),
+                        "pinned_versions": self._pinned_versions(),
+                    },
+                )
+            )
+            assert res.status == "success"
+            diag = res.output["selection_diagnostics"]
+            assert diag["library_skipped_reason"] == "not_allowlisted"
+            assert diag["library_candidates"] == 0
+            assert diag["library_shown"] == 0
+            assert len(captured_prompts) == 1
+            assert SENTINEL not in captured_prompts[0]
+        finally:
+            await engine.dispose()
+
+    @pytest.mark.asyncio
     async def test_pairing_dedupe_cap_budget_allowlist_and_grant(
         self, tmp_path: Path
     ) -> None:
@@ -1242,8 +1423,11 @@ class TestLiteratureReviewLibraryAndUploadIntegration:
         from src.core.contracts import ExecutionBudget
         from src.core.contracts.execution_plan import WorkerAssignment
 
-        # Catalog check (Change 6)
-        (entry,) = default_workflow_entries()
+        # Catalog grant-issuance check on a test catalog entry that allowlists library.search
+        (base_entry,) = default_workflow_entries()
+        entry = base_entry.model_copy(
+            update={"tool_allowlist": (*base_entry.tool_allowlist, TOOL_LIBRARY_SEARCH)}
+        )
         assert TOOL_LIBRARY_SEARCH in entry.tool_allowlist
         issued_grants = PlanCapabilityIssuer.issue(
             type(
