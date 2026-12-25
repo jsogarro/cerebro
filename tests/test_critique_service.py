@@ -107,7 +107,7 @@ async def test_build_review_model_caps_max_output_tokens_on_provider_requests(
     assert isinstance(built, GeminiReviewModel)
     pricing = service.DOCUMENT_MODEL_PRICING[service.CRITIQUE_MODEL_ID]
     assert isinstance(built._chat.max_output_tokens, int)
-    assert built._chat.max_output_tokens == service.CRITIQUE_MAX_OUTPUT_TOKENS
+    assert built._chat.max_output_tokens == 32_768
     assert 0 < built._chat.max_output_tokens <= pricing.max_output_tokens
 
     captured: dict[str, Any] = {}
@@ -135,7 +135,7 @@ async def test_build_review_model_caps_max_output_tokens_on_provider_requests(
         built._chat.async_client.models, "generate_content", fake_generate_content
     )
     await built.governed(passthrough).complete("ping")
-    assert captured["config"].max_output_tokens == service.CRITIQUE_MAX_OUTPUT_TOKENS
+    assert captured["config"].max_output_tokens == 32_768
 
 
 def test_critique_limits_are_the_documented_constants() -> None:
