@@ -673,6 +673,11 @@ def _escape_single_line(value: Any) -> str:
     return escape_for_delimited_prompt(" ".join(str(value).split()))
 
 
+def render_prompt_ref(ref: str) -> str:
+    """Return the exact escaped single-line form shown after ``Ref:`` in prompts."""
+    return _escape_single_line(ref)
+
+
 def _render_source_block(
     *,
     index: int,
@@ -690,7 +695,7 @@ def _render_source_block(
         lines.append(f"Authors: {_escape_single_line(', '.join(authors[:3]))}")
     if source.get("year"):
         lines.append(f"Year: {_escape_single_line(source['year'])}")
-    lines.append(f"Ref: {_escape_single_line(ref)}")
+    lines.append(f"Ref: {render_prompt_ref(ref)}")
     if evidence_id and locator:
         lines.append(
             f"Evidence: {_escape_single_line(evidence_id)} @ {_escape_single_line(locator)}"
@@ -718,7 +723,7 @@ def _source_block_header_lines(
         lines.append(f"Authors: {_escape_single_line(', '.join(authors[:3]))}")
     if source.get("year"):
         lines.append(f"Year: {_escape_single_line(source['year'])}")
-    lines.append(f"Ref: {_escape_single_line(ref)}")
+    lines.append(f"Ref: {render_prompt_ref(ref)}")
     return lines
 
 

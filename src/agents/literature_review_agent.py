@@ -29,7 +29,7 @@ from src.agents.llm_worker_base import (
     LLMWorkerAgentBase,
 )
 from src.agents.models import AgentResult, AgentTask
-from src.agents.tools.mediation import ToolCallIdentity
+from src.agents.tools.mediation import RUN_ID_CONTEXT_KEY, ToolCallIdentity
 from src.core.acquisition.fetch_tool import is_valid_arxiv_id
 from src.core.acquisition.passages import (
     DEFAULT_TOP_K_PASSAGES,
@@ -46,6 +46,7 @@ from src.core.acquisition.search_result import (
     _escape_single_line,
     _source_block_header_lines,
     render_fulltext_source_block,
+    render_prompt_ref,
     select_bounded_sources,
     source_ref,
 )
@@ -61,14 +62,17 @@ from src.core.budget import (
     BudgetExceededError,
     estimate_prompt_tokens,
 )
+from src.core.capabilities import PINNED_VERSIONS_CONTEXT_KEY
 from src.core.config import settings
 from src.core.constants import LONG_TERM_CACHE_TTL
+from src.core.contracts.pinning import PinnedComponentKind, PinnedVersions
 from src.core.contracts.trust import TrustClassification
 from src.core.observability import record_literature_selection
 from src.core.tools import RenderedPrompt, ToolOutcomeStatus
 from src.models.research_project import ResearchDepth
 from src.services.parsers.json_parser import parse_json_response
 from src.services.prompts.agent_prompts import (
+    get_agent_prompt_pin,
     get_agent_prompt_version,
     render_agent_prompt,
 )
@@ -261,7 +265,7 @@ def _collect_cited_sources(
     sources_cited: list[dict[str, Any]] = []
     seen: set[str] = set()
     for entry in selection.prompt_entries:
-        norm = _normalize_ref(entry.ref)
+        norm = render_prompt_ref(entry.ref)
         if norm in cited_norm_refs and norm not in seen:
             seen.add(norm)
             source = eligible_by_ref.get(norm)
@@ -277,14 +281,14 @@ def validate_literature_findings(
     """Accept only findings citing at least one ref shown in ``selection.prompt_entries``."""
     shown_by_ref: dict[str, list[PromptSourceEntry]] = defaultdict(list)
     for entry in selection.prompt_entries:
-        norm = _normalize_ref(entry.ref)
+        norm = render_prompt_ref(entry.ref)
         if norm:
             shown_by_ref[norm].append(entry)
 
     eligible_by_ref: dict[str, dict[str, Any]] = {}
     for source in selection.eligible_sources:
         raw_ref = source.get("ref")
-        if isinstance(raw_ref, str) and (norm := _normalize_ref(raw_ref)):
+        if isinstance(raw_ref, str) and (norm := render_prompt_ref(raw_ref)):
             eligible_by_ref.setdefault(norm, source)
 
     items = raw_findings if isinstance(raw_findings, list) else []
@@ -297,11 +301,12 @@ def validate_literature_findings(
     refs_unknown = 0
 
     for item in items:
+        findings_total += 1
         parsed = _parse_raw_finding(item)
         if parsed is None:
+            ungrounded_findings.append({"finding": "", "reason": "malformed_finding"})
             continue
         text, raw_refs = parsed
-        findings_total += 1
         accepted_refs, evidence_ids, cited_norm, not_shown, unknown = (
             _evaluate_finding_refs(raw_refs, shown_by_ref, eligible_by_ref)
         )
@@ -829,6 +834,31 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         )
         return not resolved.durable
 
+    def _admitted_prompt_pin_key(self, task: AgentTask) -> dict[str, str | None] | None:
+        context = task.context or {}
+        run_id = context.get(RUN_ID_CONTEXT_KEY)
+        has_run_id = isinstance(run_id, str) and bool(run_id.strip())
+        pinned = context.get(PINNED_VERSIONS_CONTEXT_KEY)
+        if PINNED_VERSIONS_CONTEXT_KEY not in context and not has_run_id:
+            resolved_identity = self._resolved_integration_identity(task)
+            if resolved_identity is not None and resolved_identity.durable:
+                mcp_pins = getattr(
+                    getattr(self, "mcp_integration", None), "pinned_versions", None
+                )
+                if isinstance(mcp_pins, PinnedVersions):
+                    pinned = mcp_pins
+        installed_pin = get_agent_prompt_pin(self.get_agent_type())
+        if not isinstance(pinned, PinnedVersions) or installed_pin is None:
+            return None
+        prompt_id = installed_pin.component_id
+        return {
+            "prompt_id": prompt_id,
+            "version": pinned.version_of(PinnedComponentKind.PROMPT, prompt_id),
+            "content_sha256": pinned.content_hash_of(
+                PinnedComponentKind.PROMPT, prompt_id
+            ),
+        }
+
     def _generate_cache_key(
         self, task: AgentTask, *, identity: ToolCallIdentity | None = None
     ) -> str:
@@ -857,6 +887,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             "v": 5,
             "agent_type": self.get_agent_type(),
             "prompt_version": get_agent_prompt_version(self.get_agent_type()),
+            "admitted_prompt_pin": self._admitted_prompt_pin_key(task),
             "agent_task_id": task.id,
             "query": task.input_data.get("query", ""),
             "domains": domains,
