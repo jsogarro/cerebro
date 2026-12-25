@@ -235,10 +235,13 @@ class SupervisorCoordinationService:
 
         supervisor.active_tasks -= 1
 
-        # Determine refinement rounds based on quality
-        refinement_rounds = 1
-        if request.supervision_strategy == SupervisionStrategy.ITERATIVE:
-            refinement_rounds = min(3, max(1, int((1.0 - (quality_score or 0.0)) * 5)))
+        refinement_rounds: int | None = None
+        if not failed and isinstance(result, dict):
+            exec_meta = result.get("_execution_metadata")
+            if isinstance(exec_meta, dict):
+                raw_rounds = exec_meta.get("completed_passes")
+                if isinstance(raw_rounds, int) and not isinstance(raw_rounds, bool):
+                    refinement_rounds = raw_rounds
 
         return SupervisorExecuteResponse(
             execution_id=execution_id,
@@ -720,10 +723,7 @@ class SupervisorCoordinationService:
             worker_utilization=worker_utilization,
             top_worker_types=top_worker_types,
             recent_performance_trend=trend,
-            cost_metrics={
-                "average_cost_per_execution": 0.25,  # Placeholder
-                "cost_efficiency": 0.85,  # Placeholder
-            },
+            cost_metrics={},
         )
 
     async def get_supervisor_health(
@@ -820,26 +820,16 @@ class SupervisorCoordinationService:
                 request.available_workers, complexity, quality_target
             )
 
-        expected_performance = {
-            "quality": min(1.0, quality_target + 0.1),
-            "speed": 1.0
-            / (sum(allocation.values()) * 5),  # Simplified speed calculation
-            "cost": sum(allocation.values()) * 0.1,  # Simplified cost calculation
-            "efficiency": 0.85,
-        }
-
-        # Generate reasoning
         reasoning = (
             f"For {request.optimization_goal} optimization with complexity {complexity:.2f}, "
-            f"allocated {sum(allocation.values())} workers across {len(allocation)} types. "
-            f"This configuration balances resource usage with expected quality of {expected_performance['quality']:.2f}."
+            f"allocated {sum(allocation.values())} workers across {len(allocation)} types."
         )
 
         return WorkerAllocationOptimizationResponse(
             optimization_id=optimization_id,
             recommended_allocation=allocation,
-            expected_performance=expected_performance,
-            optimization_score=0.88,
+            expected_performance=None,
+            optimization_score=None,
             reasoning=reasoning,
             alternative_allocations=None,
         )

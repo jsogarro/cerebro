@@ -45,7 +45,6 @@ from src.models.masr_api_models import (
     StrategyComparison,
     StrategyEvaluationRequest,
     StrategyEvaluationResponse,
-    SupervisorAllocation,
 )
 from src.utils.type_coercion import coerce_float
 
@@ -188,19 +187,6 @@ class MASRRoutingService:
                 routing_id, decision, organization_id=organization_id
             )
 
-            supervisor_allocations = []
-            if hasattr(decision.agent_allocation, "supervisors"):
-                for supervisor in decision.agent_allocation.supervisors:
-                    allocation = SupervisorAllocation(
-                        supervisor_type=supervisor.get("type", "research"),
-                        worker_count=supervisor.get("worker_count", 3),
-                        refinement_rounds=supervisor.get("refinement_rounds", 1),
-                        estimated_latency_ms=supervisor.get(
-                            "estimated_latency_ms", 1000
-                        ),
-                    )
-                    supervisor_allocations.append(allocation)
-
             # Get selected models info. The chosen tier lives on the optimization
             # result's ``primary_model`` (a cost-optimizer ModelTier); there is no
             # ``model_tier`` attribute, so the previous ``hasattr`` check always
@@ -254,7 +240,7 @@ class MASRRoutingService:
                 complexity=complexity,
                 strategy=decision.routing_strategy,
                 collaboration_mode=decision.collaboration_mode,
-                supervisor_allocations=supervisor_allocations,
+                supervisor_allocations=None,
                 selected_models=selected_models,
                 estimated_cost=cost_result.estimated_cost,
                 estimated_latency_ms=None,
@@ -486,18 +472,13 @@ class MASRRoutingService:
         features = None
         if request.include_features:
             domains = analysis.domains if hasattr(analysis, "domains") else []
-            uncertainty = (
-                analysis.uncertainty_level
-                if hasattr(analysis, "uncertainty_level")
-                else 0.5
-            )
             features = ComplexityFeatures(
                 query_length=len(request.query.split()),
                 domain_count=len(domains),
                 reasoning_depth=self._estimate_reasoning_depth(analysis),
                 data_requirements=self._identify_data_requirements(request.query),
                 coordination_needs=self._identify_coordination_needs(analysis),
-                uncertainty_level=uncertainty,
+                uncertainty_level=analysis.uncertainty,
             )
 
         # Generate recommendations
@@ -638,8 +619,6 @@ class MASRRoutingService:
             sum(success_rates) / len(success_rates) if success_rates else 1.0
         )
 
-        active_supervisors = getattr(self.bridge, "active_supervisor_count", 0)
-
         model_availability = self._check_model_availability()
 
         total_routes_int = int(
@@ -662,7 +641,7 @@ class MASRRoutingService:
             total_routes=total_routes_int,
             average_latency_ms=avg_latency,
             success_rate=avg_success_rate,
-            active_supervisors=active_supervisors,
+            active_supervisors=None,
             performance_metrics={
                 strategy: {
                     "requests": int(metrics["total_requests"]),

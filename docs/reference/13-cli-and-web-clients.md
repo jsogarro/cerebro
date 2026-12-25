@@ -88,7 +88,7 @@ A failed API call in an `agents` or `projects` command prints an error and exits
 | `chain` | `QUERY_TEXT`; `--agents`/`-a` (repeatable, required, in order); `--authority-id`; `--authority-version` | `POST /api/v1/agents/chain` |
 | `status` | none | `GET /api/v1/masr/status` |
 
-`--authority-id` and `--authority-version` must be given together; either one alone is a usage error. Together they are sent as `authority_reference` with `authority_id` and `authority_version`. `query`, `execute` and `chain` print the `results` field of the response or the whole response when it has none.
+`--authority-id` and `--authority-version` must be given together; either one alone is a usage error. Together they are sent as `authority_reference` with `authority_id` and `authority_version`. `query`, `execute` and `chain` print the `results` field of the response or the whole response when it has none. `route` and `estimate` print `n/a` when `estimated_cost` is `null`, and `route` treats a `null` `supervisor_allocations` value as empty.
 
 **`research-cli projects`**
 

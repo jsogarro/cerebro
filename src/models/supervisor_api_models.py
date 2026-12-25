@@ -297,8 +297,8 @@ class SupervisorExecuteResponse(BaseModel):
     execution_time_ms: int | None = Field(
         None, description="Execution time in milliseconds"
     )
-    refinement_rounds: int = Field(
-        1, description="Number of refinement rounds performed"
+    refinement_rounds: int | None = Field(
+        None, description="Number of completed worker passes, or null if unavailable"
     )
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -379,11 +379,11 @@ class WorkerAllocationOptimizationResponse(BaseModel):
     recommended_allocation: dict[str, int] = Field(
         ..., description="Recommended worker allocation"
     )
-    expected_performance: dict[str, float] = Field(
-        ..., description="Expected performance metrics"
+    expected_performance: dict[str, float] | None = Field(
+        default=None, description="Expected performance metrics"
     )
-    optimization_score: float = Field(
-        ..., ge=0.0, le=1.0, description="Optimization quality"
+    optimization_score: float | None = Field(
+        default=None, ge=0.0, le=1.0, description="Optimization quality"
     )
     reasoning: str = Field(..., description="Explanation of allocation decision")
     alternative_allocations: list[dict[str, Any]] | None = Field(None)

@@ -412,7 +412,7 @@ class AgentExecutionService:
                 execution_time_seconds=execution_time,
                 started_at=start_time,
                 completed_at=datetime.now(),
-                refinement_rounds=0,  # Would be extracted from agent metadata
+                refinement_rounds=None,
                 consensus_achieved=agent_result.status == "success",
             )
 
@@ -1021,8 +1021,6 @@ class AgentExecutionService:
                 "complexity_handling": ["simple", "moderate", "complex"],
                 "optimal_domains": ["research", "academic", "literature"],
                 "average_execution_time_ms": 45000,
-                "reliability_score": 0.95,
-                "quality_score": 0.90,
             },
             AgentType.CITATION: {
                 "name": "Citation & Verification Agent",
@@ -1034,8 +1032,6 @@ class AgentExecutionService:
                 "complexity_handling": ["simple", "moderate"],
                 "optimal_domains": ["citation", "verification", "academic"],
                 "average_execution_time_ms": 20000,
-                "reliability_score": 0.98,
-                "quality_score": 0.85,
             },
             AgentType.METHODOLOGY: {
                 "name": "Methodology Agent",
@@ -1047,8 +1043,6 @@ class AgentExecutionService:
                 "complexity_handling": ["moderate", "complex"],
                 "optimal_domains": ["methodology", "research_design", "validation"],
                 "average_execution_time_ms": 30000,
-                "reliability_score": 0.92,
-                "quality_score": 0.88,
             },
             AgentType.COMPARATIVE_ANALYSIS: {
                 "name": "Comparative Analysis Agent",
@@ -1060,8 +1054,6 @@ class AgentExecutionService:
                 "complexity_handling": ["moderate", "complex"],
                 "optimal_domains": ["comparison", "analysis", "evaluation"],
                 "average_execution_time_ms": 35000,
-                "reliability_score": 0.90,
-                "quality_score": 0.87,
             },
             AgentType.SYNTHESIS: {
                 "name": "Synthesis Agent",
@@ -1073,8 +1065,6 @@ class AgentExecutionService:
                 "complexity_handling": ["moderate", "complex"],
                 "optimal_domains": ["synthesis", "integration", "narrative"],
                 "average_execution_time_ms": 40000,
-                "reliability_score": 0.93,
-                "quality_score": 0.91,
             },
             AgentType.FINANCIAL_ANALYSIS: {
                 "name": "Financial Analysis Agent",
@@ -1086,8 +1076,6 @@ class AgentExecutionService:
                 "complexity_handling": ["moderate", "complex"],
                 "optimal_domains": ["finance", "financial_analysis", "accounting"],
                 "average_execution_time_ms": 30000,
-                "reliability_score": 0.92,
-                "quality_score": 0.88,
             },
             AgentType.VALUATION: {
                 "name": "Valuation Agent",
@@ -1099,8 +1087,6 @@ class AgentExecutionService:
                 "complexity_handling": ["moderate", "complex"],
                 "optimal_domains": ["finance", "valuation", "investment"],
                 "average_execution_time_ms": 35000,
-                "reliability_score": 0.90,
-                "quality_score": 0.87,
             },
             AgentType.RISK_ASSESSMENT: {
                 "name": "Risk Assessment Agent",
@@ -1112,8 +1098,6 @@ class AgentExecutionService:
                 "complexity_handling": ["moderate", "complex"],
                 "optimal_domains": ["finance", "risk", "investment"],
                 "average_execution_time_ms": 25000,
-                "reliability_score": 0.93,
-                "quality_score": 0.89,
             },
             AgentType.FINANCIAL_CALCULATOR: {
                 "name": "Financial Calculator Agent",
@@ -1124,8 +1108,6 @@ class AgentExecutionService:
                 "complexity_handling": ["simple", "moderate"],
                 "optimal_domains": ["finance", "calculation", "analytics"],
                 "average_execution_time_ms": 50,
-                "reliability_score": 1.0,
-                "quality_score": 1.0,
             },
             AgentType.VERIFICATION: {
                 "name": "Verification Agent",
@@ -1137,8 +1119,6 @@ class AgentExecutionService:
                 "complexity_handling": ["simple", "moderate", "complex"],
                 "optimal_domains": ["verification", "quality_assurance", "review"],
                 "average_execution_time_ms": 20000,
-                "reliability_score": 0.94,
-                "quality_score": 0.9,
             },
         }
 
@@ -1154,8 +1134,8 @@ class AgentExecutionService:
                     average_execution_time_ms=cast(
                         int, info["average_execution_time_ms"]
                     ),
-                    reliability_score=cast(float, info["reliability_score"]),
-                    quality_score=cast(float, info["quality_score"]),
+                    reliability_score=None,
+                    quality_score=None,
                     complexity_handling=cast(list[str], info["complexity_handling"]),
                     optimal_domains=cast(list[str], info["optimal_domains"]),
                     endpoints=[
@@ -1212,18 +1192,17 @@ class AgentExecutionService:
             success_rate=success_rate,
             average_execution_time_ms=avg_execution_time,
             average_quality_score=avg_quality,
-            average_cost_per_execution=0.01,  # Would be calculated from actual costs
-            total_cost_last_30_days=total_executions
-            * 0.01,  # Simplified cost calculation
-            cost_efficiency_score=0.85,  # Would be calculated from cost vs quality
-            peak_usage_hour=14,  # Would be calculated from usage patterns
-            most_common_domains=["research", "academic"],  # Would be tracked
-            complexity_distribution={"simple": 30, "moderate": 50, "complex": 20},
+            average_cost_per_execution=None,
+            total_cost_last_30_days=None,
+            cost_efficiency_score=None,
+            peak_usage_hour=None,
+            most_common_domains=None,
+            complexity_distribution=None,
             quality_trend_7_days=quality_trend,
             reliability_trend_7_days=reliability_trend,
-            recent_executions=len([h for h in quality_history if h]),  # Simplified
-            recent_success_rate=success_rate,  # Would calculate from recent data
-            recent_average_quality=avg_quality,  # Would calculate from recent data
+            recent_executions=len([h for h in quality_history if h]),
+            recent_success_rate=None,
+            recent_average_quality=None,
             last_updated=datetime.now(),
         )
 
@@ -1245,18 +1224,12 @@ class AgentExecutionService:
             if organization_id is None or ex.get("organization_id") == organization_id
         ]
 
-        # Determine health status
-        if (
-            metrics.recent_success_rate >= 0.95
-            and metrics.average_execution_time_ms < 60000
-        ):
+        # Determine health status from measured lifetime success rate
+        if metrics.success_rate >= 0.95 and metrics.average_execution_time_ms < 60000:
             status = "healthy"
-        elif (
-            metrics.recent_success_rate >= 0.8
-            and metrics.average_execution_time_ms < 120000
-        ):
+        elif metrics.success_rate >= 0.8 and metrics.average_execution_time_ms < 120000:
             status = "degraded"
-        elif metrics.recent_success_rate >= 0.5:
+        elif metrics.success_rate >= 0.5:
             status = "unhealthy"
         else:
             status = "unavailable"
@@ -1264,9 +1237,9 @@ class AgentExecutionService:
         return AgentHealthStatus(
             agent_type=agent_type,
             status=status,
-            success_rate_24h=metrics.recent_success_rate,
+            success_rate_24h=None,
             average_response_time_ms=metrics.average_execution_time_ms,
-            error_rate=1.0 - metrics.recent_success_rate,
+            error_rate=1.0 - metrics.success_rate,
             resource_utilization=len(in_scope) / max(self.max_concurrent_executions, 1),
             queue_length=len([ex for ex in in_scope if ex["status"] == "pending"]),
             current_issues=[],  # Would be populated from actual health checks
