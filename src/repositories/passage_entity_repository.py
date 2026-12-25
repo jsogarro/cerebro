@@ -74,7 +74,9 @@ def _dialect_insert(session: AsyncSession, model: type[Any] = PassageEntity) -> 
         return pg_insert(model)
     if dialect == "sqlite":
         return sqlite_insert(model)
-    raise ValueError(f"unsupported dialect for {model.__tablename__} upsert: {dialect!r}")
+    raise ValueError(
+        f"unsupported dialect for {model.__tablename__} upsert: {dialect!r}"
+    )
 
 
 class PassageEntityRepository:
