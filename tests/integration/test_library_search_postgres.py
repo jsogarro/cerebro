@@ -16,7 +16,7 @@ from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from testcontainers.postgres import PostgresContainer
 
-from src.core.acquisition.pdf_text import ExtractedText
+from src.core.acquisition.pdf_text import ExtractedText, PageSpan
 from src.core.contracts.redaction import snapshot_digest
 from src.core.library.embedder import DEFAULT_EMBEDDING_SPACE, EMBEDDING_DIMENSIONS
 from src.core.memory_encryption import MemoryEncryption
@@ -41,6 +41,10 @@ PASSWORDS = {
     "cerebro_app": "app-pw",
     "cerebro_maint": "maint-pw",
 }
+
+
+def _extracted(text: str) -> ExtractedText:
+    return ExtractedText(text, (PageSpan(1, 0, len(text)),), "a" * 64, "b" * 64)
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -170,11 +174,10 @@ async def test_pgvector_search_nearest_filters_space_type_owner_expiry_and_cutof
                 user_id=owner_id,
                 filename="owner.txt",
                 media_type="plain",
-                extracted=ExtractedText(
-                    text="Owner secret upload passage.",
-                    page_count=1,
-                    invisible_chars_removed=0,
-                ),
+                extracted=_extracted("Owner secret upload passage."),
+                extractor_version="test-1",
+                invisible_chars_removed=0,
+                declared_authors=[],
                 expires_at=now + timedelta(days=7),
             )
             expired_doc = await doc_repo.create(
@@ -182,11 +185,10 @@ async def test_pgvector_search_nearest_filters_space_type_owner_expiry_and_cutof
                 user_id=owner_id,
                 filename="expired.txt",
                 media_type="plain",
-                extracted=ExtractedText(
-                    text="Expired owner upload passage.",
-                    page_count=1,
-                    invisible_chars_removed=0,
-                ),
+                extracted=_extracted("Expired owner upload passage."),
+                extractor_version="test-1",
+                invisible_chars_removed=0,
+                declared_authors=[],
                 expires_at=now - timedelta(hours=1),
             )
             other_doc = await doc_repo.create(
@@ -194,11 +196,10 @@ async def test_pgvector_search_nearest_filters_space_type_owner_expiry_and_cutof
                 user_id=other_user_id,
                 filename="other.txt",
                 media_type="plain",
-                extracted=ExtractedText(
-                    text="Other user upload passage.",
-                    page_count=1,
-                    invisible_chars_removed=0,
-                ),
+                extracted=_extracted("Other user upload passage."),
+                extractor_version="test-1",
+                invisible_chars_removed=0,
+                declared_authors=[],
                 expires_at=now + timedelta(days=7),
             )
 
