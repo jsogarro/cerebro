@@ -410,11 +410,14 @@ async def test_a_call_timeout_during_fence_check_does_not_lock_sqlite_commits(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A call timeout cancelling ``is_fence_intact`` mid-query must not leave a zombie SQLite lock."""
+    import contextlib
+    import contextvars
     import sqlite3
-    import time
+    import threading
 
     import aiosqlite
 
+    from src.services.document_fence import FencedReviewModel
     from src.services.revision import core
 
     monkeypatch.setattr(
@@ -432,34 +435,75 @@ async def test_a_call_timeout_during_fence_check_does_not_lock_sqlite_commits(
         document_id, critique_id, revision_id, created_at = await seed(factory, 3)
 
         orig_execute = aiosqlite.Cursor.execute
+        orig_complete = FencedReviewModel.complete
+        stall_this_call: contextvars.ContextVar[bool] = contextvars.ContextVar(
+            "stall_this_call", default=False
+        )
+        selected_once = False
         stalled_once = False
+        cursor_open = asyncio.Event()
+        release_worker = threading.Event()
+        loop = asyncio.get_running_loop()
 
         async def slow_first_fence_execute(
             self: aiosqlite.Cursor, sql: str, parameters: Any = None
         ) -> aiosqlite.Cursor:
             nonlocal stalled_once
             if (
-                not stalled_once
+                stall_this_call.get()
+                and not stalled_once
                 and "expires_at" in sql
                 and "captured_deletion_generation" in sql
             ):
                 stalled_once = True
-                future = asyncio.get_running_loop().create_future()
+                future = loop.create_future()
 
-                def execute_then_pause() -> Any:
+                def execute_then_hold() -> Any:
                     res = self._cursor.execute(sql, parameters or [])
-                    # Keep the read statement open on the worker thread past the
-                    # 0.03 s call timeout so wait_for cancels mid-query.
-                    time.sleep(0.08)
+                    # Signal the loop once the SQLite cursor is open and hold it
+                    # until cancellation has been delivered to the awaiting read.
+                    loop.call_soon_threadsafe(cursor_open.set)
+                    release_worker.wait(timeout=5.0)
                     return res
 
-                self._conn._tx.put_nowait((future, execute_then_pause))
+                self._conn._tx.put_nowait((future, execute_then_hold))
                 await future
                 return self
             return await orig_execute(self, sql, parameters)
 
+        async def cancel_selected_call_when_cursor_opens(
+            self: FencedReviewModel, prompt: str
+        ) -> ModelReply:
+            nonlocal selected_once
+            if selected_once:
+                return await orig_complete(self, prompt)
+            selected_once = True
+            token = stall_this_call.set(True)
+            deadline = asyncio.timeout(None)
+
+            async def _cancel_on_open() -> None:
+                await cursor_open.wait()
+                deadline.reschedule(loop.time())
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                release_worker.set()
+
+            canceller = asyncio.create_task(_cancel_on_open())
+            try:
+                async with deadline:
+                    return await orig_complete(self, prompt)
+            finally:
+                stall_this_call.reset(token)
+                release_worker.set()
+                canceller.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await canceller
+
         monkeypatch.setattr(aiosqlite.Cursor, "execute", slow_first_fence_execute)
-        monkeypatch.setattr(core, "REVISION_CALL_TIMEOUT_S", 0.03)
+        monkeypatch.setattr(
+            FencedReviewModel, "complete", cancel_selected_call_when_cursor_opens
+        )
+        monkeypatch.setattr(core, "REVISION_CALL_TIMEOUT_S", 5.0)
 
         now = [0.0]
         await asyncio.wait_for(
