@@ -2357,7 +2357,7 @@ def test_persistence_doc_inventory_matches_all_registered_orm_tables() -> None:
     ]
     assert len(documented_direct_base) == len(set(documented_direct_base))
     assert set(documented_direct_base) == expected_direct_base
-    assert "Nineteen tables extend `Base` directly" in base_section
+    assert f"{len(expected_direct_base)} tables extend `Base` directly" in base_section
 
     tenancy_section = _extract_markdown_section(doc, "Tenancy in the data layer")
     assert len(expected_tenant_tables) == 37
