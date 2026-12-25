@@ -208,3 +208,57 @@ async def test_live_cost_cap_admits_pair_when_worst_case_fits_and_stays_under_ca
     assert comparison.before.status == "success"
     assert comparison.after.status == "success"
     assert ledger.cost_used <= generous_cap
+
+
+@pytest.mark.asyncio
+async def test_baseline_arm_redacts_secrets_like_production_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = eval_mod.QuerySpec(
+        query="cloud credential leakage",
+        domains=("ai",),
+        max_sources=1,
+    )
+    stub_search = eval_mod._stub_search_result(spec, 1)
+    stub_search["sources"] = [
+        {
+            **stub_search["sources"][0],
+            "abstract": "Example key AKIAIOSFODNN7EXAMPLE leaked in paper abstract.",
+        }
+    ]
+    stub_search["total_found"] = 1
+    monkeypatch.setattr(
+        eval_mod, "_fetch_live_sources", AsyncMock(return_value=stub_search)
+    )
+
+    provider = _StubProvider()
+    router = _StubRouter(provider, extra_prompt_tokens=0)
+    route = _GenerationRoute(
+        router=router,
+        routing_decision={
+            "primary_model": {"provider": "stub", "name": "stub-model"},
+            "fallback_models": [],
+        },
+        fail_closed=True,
+    )
+    monkeypatch.setattr(
+        eval_mod.LiteratureReviewAgent,
+        "_build_plan_route",
+        lambda self, policy: route,
+    )
+
+    config = eval_mod.EvalRunConfig(
+        live=True,
+        provider="stub",
+        model="stub-model",
+        ledger=None,
+    )
+
+    await eval_mod._run_query_pair(spec, 1, config)
+
+    assert len(router.calls) == 2
+    baseline_prompt, r1_prompt = router.calls
+    assert "AKIAIOSFODNN7EXAMPLE" not in r1_prompt
+    assert "[REDACTED]" in r1_prompt
+    assert "AKIAIOSFODNN7EXAMPLE" not in baseline_prompt
+    assert "[REDACTED]" in baseline_prompt

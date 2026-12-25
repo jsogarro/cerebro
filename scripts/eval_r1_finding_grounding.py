@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import math
 import os
@@ -53,9 +54,11 @@ from src.core.budget import (  # noqa: E402
 )
 from src.core.config import settings  # noqa: E402
 from src.core.contracts import ExecutionBudget  # noqa: E402
+from src.core.tools.prompts import PromptTemplate  # noqa: E402
 from src.mcp.tools.academic_search_tool import AcademicSearchTool  # noqa: E402
 from src.services.model_invocation import invoke_model  # noqa: E402
 from src.services.parsers.json_parser import parse_json_response  # noqa: E402
+from src.services.prompts.agent_prompts import bind_agent_prompt  # noqa: E402
 from src.services.prompts.base_prompts import (  # noqa: E402
     add_output_format,
     compose_prompt,
@@ -476,7 +479,20 @@ async def _run_query_pair(
         baseline_prompt = _render_baseline_v110_prompt(
             {**base_input, "found_sources": selection.rendered_sources}
         )
-        content, _conf = await agent._send_with_routing(baseline_prompt, before_task)
+        baseline_template = PromptTemplate(
+            prompt_id="literature_review:_render_baseline_v110_prompt",
+            version="1.1.0",
+            source=inspect.getsource(_render_baseline_v110_prompt),
+        )
+        rendered_baseline = bind_agent_prompt(
+            "literature_review",
+            agent._with_brief(baseline_prompt, before_task),
+            secret_provider=agent._prompt_secret_provider(),
+            template=baseline_template,
+        )
+        content, _conf = await agent._send_with_routing(
+            rendered_baseline.text, before_task
+        )
         before_metrics = _parse_baseline_metrics(
             content, shown_refs, len(selection.prompt_entries)
         )
