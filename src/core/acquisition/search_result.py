@@ -727,6 +727,15 @@ def _source_block_header_lines(
     return lines
 
 
+def _format_passage_locators(passages: Sequence[SelectedPassage]) -> str:
+    if passages and all(p.locator.startswith("bytes:") for p in passages):
+        ranges = ",".join(
+            _escape_single_line(p.locator.removeprefix("bytes:")) for p in passages
+        )
+        return f"bytes:{ranges}"
+    return ",".join(_escape_single_line(p.locator) for p in passages)
+
+
 def render_fulltext_source_block(
     *,
     index: int,
@@ -737,13 +746,11 @@ def render_fulltext_source_block(
 ) -> str:
     """Render a source block whose body is selected full-text passages."""
     lines = _source_block_header_lines(index=index, source=source, ref=ref)
-    escaped_ev_id = _escape_single_line(fulltext_evidence_id)
-    for passage in passages:
-        lines.append(
-            f"Evidence: {escaped_ev_id} @ {_escape_single_line(passage.locator)} "
-            f"(sha256:{_escape_single_line(passage.passage_sha256)}): "
-            f"{_escape_single_line(passage.text)}"
-        )
+    if passages:
+        escaped_ev_id = _escape_single_line(fulltext_evidence_id)
+        locators = _format_passage_locators(passages)
+        body = " ".join(_escape_single_line(p.text) for p in passages)
+        lines.append(f"Evidence: {escaped_ev_id} @ {locators}: {body}")
     lines.append("</SOURCE>")
     return "\n".join(lines)
 

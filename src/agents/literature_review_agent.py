@@ -87,8 +87,10 @@ DEFAULT_CONTEXT_WINDOW_TOKENS: Final[int] = 100_000
 DEFAULT_OUTPUT_TOKEN_RESERVE: Final[int] = MIN_WORKER_CALL_TOKENS
 _FULL_TEXT_FETCH_TIMEOUT_SECONDS: Final[float] = 30.0
 _FULL_TEXT_FETCH_CLEANUP_TIMEOUT_SECONDS: Final[float] = 2.0
-_MIN_MULTI_PASSAGE_CHARS: Final[int] = 180
+_MIN_MULTI_PASSAGE_SLOT_CHARS: Final[int] = 120
+_MIN_SENTENCE_WINDOW_CHARS: Final[int] = 180
 _MIN_SINGLE_PASSAGE_CHARS: Final[int] = 24
+_PER_PASSAGE_LOCATOR_OVERHEAD_CHARS: Final[int] = len("99999-99999, ")
 _PASSAGE_READ_ERRORS: Final[tuple[type[BaseException], ...]] = (
     LookupError,
     OSError,
@@ -1453,15 +1455,20 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
 
     @staticmethod
     def _choose_passage_window_chars(
-        body_chars: int, per_line_overhead: int, k: int
+        body_chars: int,
+        base_overhead: int,
+        per_passage_overhead: int,
+        k: int,
     ) -> int | None:
-        for count in (k, 2):
-            if count > k or count < 2:
-                continue
-            avail = body_chars - count * per_line_overhead
-            if avail // count >= _MIN_MULTI_PASSAGE_CHARS:
-                return min(DEFAULT_WINDOW_CHARS, avail // count)
-        single_avail = body_chars - per_line_overhead
+        for count in range(k, 1, -1):
+            avail = body_chars - base_overhead - count * per_passage_overhead
+            if avail >= count * _MIN_MULTI_PASSAGE_SLOT_CHARS:
+                per_slot = avail // count
+                return min(
+                    DEFAULT_WINDOW_CHARS,
+                    max(per_slot, min(_MIN_SENTENCE_WINDOW_CHARS, avail)),
+                )
+        single_avail = body_chars - base_overhead - per_passage_overhead
         if single_avail >= _MIN_SINGLE_PASSAGE_CHARS:
             return min(DEFAULT_WINDOW_CHARS, single_avail)
         return None
@@ -1540,12 +1547,14 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         skeleton = "\n".join([*header_lines, "</SOURCE>"])
         max_block_chars = len(entry.rendered_block)
         body_chars = max_block_chars - len(skeleton)
-        per_line_overhead = len(
-            f"\nEvidence: {_escape_single_line(fulltext_evidence_id)} "
-            f"@ bytes:9999999-9999999 (sha256:{'0' * 64}): "
+        base_overhead = len(
+            f"\nEvidence: {_escape_single_line(fulltext_evidence_id)} @ bytes:: "
         )
         window_max_chars = self._choose_passage_window_chars(
-            body_chars, per_line_overhead, DEFAULT_TOP_K_PASSAGES
+            body_chars,
+            base_overhead,
+            _PER_PASSAGE_LOCATOR_OVERHEAD_CHARS,
+            DEFAULT_TOP_K_PASSAGES,
         )
         if window_max_chars is None:
             return None
@@ -1555,14 +1564,13 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             max_chars=window_max_chars,
             ctx=ctx,
         )
-        body_token_budget = body_chars // 3 + 1
-        overhead_tokens = per_line_overhead // 3
+        body_token_budget = max(1, body_chars // 3 + 1)
         selected = select_passages(
             ctx.query,
             windows,
             k=DEFAULT_TOP_K_PASSAGES,
             token_budget=body_token_budget,
-            per_passage_overhead_tokens=overhead_tokens,
+            per_passage_overhead_tokens=0,
         )
         if not selected:
             return None
@@ -1591,7 +1599,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                     tight_windows,
                     k=1,
                     token_budget=body_token_budget,
-                    per_passage_overhead_tokens=overhead_tokens,
+                    per_passage_overhead_tokens=0,
                 )
                 if tight_selected:
                     chosen, rendered = self._fit_passages_to_block(

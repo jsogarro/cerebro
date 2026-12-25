@@ -49,9 +49,17 @@ from src.repositories.evidence_repository import EvidenceRepository
 from src.services.prompts.agent_prompts import get_agent_prompt_pin
 from tests.integration.wave4_helpers import seed_run_task_attempt
 
-_EVIDENCE_LINE_RE = re.compile(
-    r"^Evidence:\s+(\S+)\s+@\s+(\S+)\s+\(sha256:([0-9a-f]{64})\):\s+(.*)$"
-)
+_EVIDENCE_LINE_RE = re.compile(r"^Evidence:\s+(\S+)\s+@\s+(\S+):\s+(.*)$")
+
+
+def _expand_locators(raw_locators: str) -> list[str]:
+    if raw_locators.startswith("bytes:"):
+        return [
+            f"bytes:{part}"
+            for part in raw_locators.removeprefix("bytes:").split(",")
+            if part
+        ]
+    return [part for part in raw_locators.split(",") if part]
 
 
 @pytest.fixture(autouse=True)
@@ -408,7 +416,7 @@ async def test_passages_resolve_against_fulltext_artifact_and_link_r1_evidence_i
         block = _source_block(prompt, index=1)
         assert f"Ref: {search_evidence_id}" in block
         ev_lines = [ln for ln in block.splitlines() if ln.startswith("Evidence:")]
-        assert len(ev_lines) >= 1
+        assert len(ev_lines) == 1
 
         async with session_factory() as session:
             ev_row = await EvidenceRepository(session).get_evidence(
@@ -421,16 +429,24 @@ async def test_passages_resolve_against_fulltext_artifact_and_link_r1_evidence_i
             assert art_row is not None
             ft_bytes = store.get(art_row.storage_uri)
 
-        for line in ev_lines:
-            match = _EVIDENCE_LINE_RE.match(line)
-            assert match is not None, f"malformed passage line: {line!r}"
-            cited_ev_id, locator, digest_hex, shown_text = match.groups()
-            assert cited_ev_id == ft_evidence_id
+        match = _EVIDENCE_LINE_RE.match(ev_lines[0])
+        assert match is not None, f"malformed passage line: {ev_lines[0]!r}"
+        cited_ev_id, raw_locators, shown_text = match.groups()
+        assert cited_ev_id == ft_evidence_id
+        locators = _expand_locators(raw_locators)
+        diag_passages = result.output["selection_diagnostics"]["sources"][0]["passages"]
+        assert len(locators) == len(diag_passages) >= 1
+
+        resolved_norms: list[str] = []
+        for locator, diag_passage in zip(locators, diag_passages, strict=True):
+            assert locator == diag_passage["locator"]
             resolved_bytes = resolve(locator, ft_bytes)
-            assert hashlib.sha256(resolved_bytes).hexdigest() == digest_hex
-            # Escaped single-line text matches whitespace-collapsed resolved bytes.
-            resolved_norm = " ".join(resolved_bytes.decode("utf-8").split())
-            assert shown_text == resolved_norm
+            assert (
+                hashlib.sha256(resolved_bytes).hexdigest()
+                == diag_passage["passage_sha256"]
+            )
+            resolved_norms.append(" ".join(resolved_bytes.decode("utf-8").split()))
+        assert shown_text == " ".join(resolved_norms)
 
         # Step 10: R1 finding_sources.evidence_ids includes the full-text evidence id.
         finding_sources = result.output["finding_sources"]
@@ -720,7 +736,15 @@ async def test_fulltext_passages_in_prompt_never_cross_page_boundaries(
         "year": 2024,
     }
 
-    agent, task, model, _sf, _store, _org, engine = await _setup_durable_env(
+    (
+        agent,
+        task,
+        model,
+        session_factory,
+        store,
+        org_id,
+        engine,
+    ) = await _setup_durable_env(
         tmp_path,
         sources=[source],
         pdf_by_arxiv_id={"2406.00501": _make_pdf(pages)},
@@ -728,15 +752,34 @@ async def test_fulltext_passages_in_prompt_never_cross_page_boundaries(
     try:
         result = await agent.execute(task)
         assert result.status == "success"
+        ft_evidence_id = result.output["full_text"][0]["evidence_id"]
+        async with session_factory() as session:
+            ev_row = await EvidenceRepository(session).get_evidence(
+                ft_evidence_id, organization_id=org_id
+            )
+            assert ev_row is not None
+            art_row = await ArtifactRepository(session).get_artifact(
+                ev_row.snapshot_artifact_id, organization_id=org_id
+            )
+            assert art_row is not None
+            ft_bytes = store.get(art_row.storage_uri)
+
         prompt = model.await_args.args[0]
         block = _source_block(prompt, index=1)
         ev_lines = [ln for ln in block.splitlines() if ln.startswith("Evidence:")]
-        assert len(ev_lines) >= 2
-        for line in ev_lines:
+        assert len(ev_lines) == 1
+        match = _EVIDENCE_LINE_RE.match(ev_lines[0])
+        assert match is not None
+        locators = _expand_locators(match.group(2))
+        assert len(locators) >= 2
+        for locator in locators:
+            resolved_text = resolve(locator, ft_bytes).decode("utf-8")
             markers_present = sum(
-                m in line
+                m in resolved_text
                 for m in ("PAGE_ONE_ALPHA", "PAGE_TWO_BETA", "PAGE_THREE_GAMMA")
             )
-            assert markers_present <= 1, f"passage crossed page boundary: {line!r}"
+            assert markers_present <= 1, (
+                f"passage crossed page boundary: {resolved_text!r}"
+            )
     finally:
         await engine.dispose()  # type: ignore[attr-defined]
