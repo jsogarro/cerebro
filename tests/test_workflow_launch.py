@@ -47,9 +47,13 @@ from src.api.services.execution_authority_resolver import (
 )
 from src.api.services.workflow_catalog import (
     DEFAULT_RESEARCH_WORKFLOW_ID,
+    TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
     ExecutableWorkflowCatalog,
     WorkflowCatalogError,
     default_workflow_entries,
+)
+from src.api.services.workflow_catalog import (
+    test_only_workflow_entries as _test_only_workflow_entries,
 )
 from src.api.services.workflow_launch_service import (
     BudgetHint,
@@ -122,6 +126,7 @@ class _RealTopologyCountingBridge:
     def __init__(self) -> None:
         self.admit_calls = 0
         self.execute_calls = 0
+        self.admitted_plans: list[Any] = []
         self._topology = ExecutionPlanTopologyExecutor(
             worker_executor=self._never_called,
             capability_checker=lambda worker_type: (
@@ -135,6 +140,7 @@ class _RealTopologyCountingBridge:
 
     def admit_execution_plan(self, plan: Any) -> None:
         self.admit_calls += 1
+        self.admitted_plans.append(plan)
         self._topology.admit(plan)
 
     async def execute_execution_plan(
@@ -158,6 +164,13 @@ class _RealTopologyCountingBridge:
 def _catalog() -> ExecutableWorkflowCatalog:
     return ExecutableWorkflowCatalog(
         default_workflow_entries(), registered_workers=tuple(AGENT_KEYS)
+    )
+
+
+def _catalog_with_test_variants() -> ExecutableWorkflowCatalog:
+    return ExecutableWorkflowCatalog(
+        (*default_workflow_entries(), *_test_only_workflow_entries()),
+        registered_workers=tuple(AGENT_KEYS),
     )
 
 
@@ -194,6 +207,8 @@ async def sqlite_factory_fixture(
 
 def _stack(
     factory: async_sessionmaker[AsyncSession] | None,
+    *,
+    catalog: ExecutableWorkflowCatalog | None = None,
 ) -> tuple[WorkflowLaunchService, DirectExecutionService, _RealTopologyCountingBridge]:
     bridge = _RealTopologyCountingBridge()
     resolver = PersistedExecutionAuthorityResolver(session_factory=factory)
@@ -206,7 +221,7 @@ def _stack(
         execution_plan_compiler=ExecutionPlanCompiler(),
     )
     launch_service = WorkflowLaunchService(
-        _catalog(),
+        catalog or _catalog(),
         execution_service=exec_service,
         session_factory=factory,
     )
@@ -2429,5 +2444,147 @@ async def test_l1_masr_preserves_http_exception_and_l2_query_convenience_bounds_
                 },
             )
             assert dom_conflict.status_code == 409
+    finally:
+        await exec_service.close()
+
+
+_STOCK_OBJECTIVE = "Compare stock prices of Apple and Microsoft"
+
+
+@pytest.mark.asyncio
+async def test_stock_question_service_selection_explicit_vs_omitted_and_allowlist(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    catalog = _catalog_with_test_variants()
+    launch_service, exec_service, bridge = _stack(sqlite_factory, catalog=catalog)
+    route_spy = AsyncMock(wraps=exec_service.masr_router.route)
+    exec_service.masr_router.route = route_spy  # type: ignore[method-assign]
+    ctx = TenantContext(user_id=USER_A, organization_id=ORG_A)
+    (default_entry,) = default_workflow_entries()
+    try:
+        # Explicit allowlisted research.single-worker/1 admits stock objective
+        explicit = await launch_service.launch(
+            _request(
+                workflow_id=DEFAULT_RESEARCH_WORKFLOW_ID,
+                objective=_STOCK_OBJECTIVE,
+                dry_run=True,
+            ),
+            tenant_context=ctx,
+            idempotency_key="stock-explicit-1",
+            execution_policy=RoutingExecutionPolicy.fixture(),
+            fixture_result={"summary": "ok"},
+        )
+        assert explicit.replayed is False
+        assert explicit.workflow_id == DEFAULT_RESEARCH_WORKFLOW_ID
+        assert bridge.admit_calls == 1
+        admitted_plan = bridge.admitted_plans[-1]
+        assert [w.worker_type for w in admitted_plan.routing_decision.workers] == list(
+            default_entry.routing_policy.worker_types
+        )
+        assert (
+            admitted_plan.routing_decision.workers[0].tool_allowlist
+            == default_entry.tool_allowlist
+        )
+        assert (
+            admitted_plan.routing_decision.provider_model_policy.provider_allowlist
+            == default_entry.routing_policy.provider_allowlist
+        )
+        assert (
+            admitted_plan.routing_decision.provider_model_policy.primary.provider
+            in default_entry.routing_policy.provider_allowlist
+        )
+        assert admitted_plan.routing_decision.budget == default_entry.budget_ceiling
+        await _wait_settled(exec_service, explicit.execution_id)
+
+        # Same objective with omitted workflow_id fails fit check (422)
+        before_omitted = route_spy.await_count
+        with pytest.raises(WorkflowLaunchRejectedError) as exc_omitted:
+            await launch_service.launch(
+                WorkflowLaunchRequest(
+                    workflow_id=None,
+                    objective=_STOCK_OBJECTIVE,
+                ),
+                tenant_context=ctx,
+                idempotency_key="stock-omitted-1",
+                execution_policy=RoutingExecutionPolicy.fixture(),
+            )
+        assert (exc_omitted.value.code, exc_omitted.value.http_status) == (
+            "WORKFLOW_SHAPE_UNSUPPORTED",
+            422,
+        )
+        assert route_spy.await_count == before_omitted + 1
+        assert bridge.admit_calls == 1
+
+        # Enabled test-only research.verified-synthesis/2 explicit -> 422 at fit check
+        before_variant = route_spy.await_count
+        with pytest.raises(WorkflowLaunchRejectedError) as exc_variant:
+            await launch_service.launch(
+                WorkflowLaunchRequest(
+                    workflow_id=TEST_VERIFIED_SYNTHESIS_WORKFLOW_ID,
+                    workflow_version="2",
+                    objective=_STOCK_OBJECTIVE,
+                ),
+                tenant_context=ctx,
+                idempotency_key="stock-variant-1",
+                execution_policy=RoutingExecutionPolicy.fixture(),
+            )
+        assert (exc_variant.value.code, exc_variant.value.http_status) == (
+            "WORKFLOW_SHAPE_UNSUPPORTED",
+            422,
+        )
+        assert route_spy.await_count == before_variant + 1
+        assert bridge.admit_calls == 1
+
+        # Display name, unknown version, and crafted ID -> 404 before routing
+        before_404 = route_spy.await_count
+        for bad_id, bad_ver, key in [
+            ("Single-worker research", None, "stock-404-display"),
+            (DEFAULT_RESEARCH_WORKFLOW_ID, "2", "stock-404-version"),
+            (f"{DEFAULT_RESEARCH_WORKFLOW_ID} stock", None, "stock-404-crafted"),
+        ]:
+            with pytest.raises(WorkflowLaunchRejectedError) as exc_404:
+                await launch_service.launch(
+                    WorkflowLaunchRequest(
+                        workflow_id=bad_id,
+                        workflow_version=bad_ver,
+                        objective=_STOCK_OBJECTIVE,
+                    ),
+                    tenant_context=ctx,
+                    idempotency_key=key,
+                    execution_policy=RoutingExecutionPolicy.fixture(),
+                )
+            assert (exc_404.value.code, exc_404.value.http_status) == (
+                "WORKFLOW_NOT_FOUND",
+                404,
+            )
+        assert route_spy.await_count == before_404
+        assert bridge.admit_calls == 1
+    finally:
+        await exec_service.close()
+
+
+@pytest.mark.asyncio
+async def test_stock_question_service_preview_explicit_vs_omitted(
+    sqlite_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    launch_service, exec_service, _bridge = _stack(sqlite_factory)
+    try:
+        explicit_preview = await launch_service.preview(
+            WorkflowLaunchRequest(
+                workflow_id=DEFAULT_RESEARCH_WORKFLOW_ID,
+                objective=_STOCK_OBJECTIVE,
+            )
+        )
+        assert explicit_preview.eligible is True
+        assert explicit_preview.workflow_id == DEFAULT_RESEARCH_WORKFLOW_ID
+
+        omitted_preview = await launch_service.preview(
+            WorkflowLaunchRequest(
+                workflow_id=None,
+                objective=_STOCK_OBJECTIVE,
+            )
+        )
+        assert omitted_preview.eligible is False
+        assert omitted_preview.rejection_code == "WORKFLOW_SHAPE_UNSUPPORTED"
     finally:
         await exec_service.close()
