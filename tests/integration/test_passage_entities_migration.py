@@ -447,3 +447,219 @@ def test_downgrade_and_reupgrade_round_trip(migrated: str) -> None:
         MIGRATION_DATABASE_URL=migrator_sync,
     )
     _apply_roles(migrated)
+
+
+async def test_cli_extract_entities_without_org_id_discovers_org_under_rls(
+    migrated: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 2: unscoped CLI extract-entities discovers organizations under PostgreSQL FORCE RLS."""
+    import json
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    from src.ai_brain.providers.base_provider import (
+        BaseProvider,
+        ModelRequest,
+        ModelResponse,
+    )
+    from src.cli.commands.library import _ExtractEntitiesRequest, _run_extract_entities
+    from src.core.acquisition.snapshots import FilesystemSnapshotStore
+    from src.core.acquisition.sources import SourceType
+    from src.core.config import settings
+    from src.core.contracts import ProducerKind, TrustClassification
+    from src.core.contracts.redaction import snapshot_digest
+    from src.core.library import entity_extraction as ee_mod
+    from src.models.db.artifact import AgentArtifact
+    from src.models.db.evidence import AgentEvidence
+    from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
+
+    org_id = uuid.uuid4()
+    run_id = f"run-cli-rls-{uuid.uuid4().hex[:8]}"
+    task_id = f"task-{run_id}"
+    attempt_id = f"attempt-{run_id}"
+    passage_text = "We evaluate BERT on SQuAD 2.0."
+    raw = passage_text.encode("utf-8")
+    digest = snapshot_digest(raw)
+    store_root = tmp_path / "snapshots"
+    store = FilesystemSnapshotStore(root=store_root)
+    storage_uri = store.put(raw)
+    locator = f"bytes:0-{len(raw)}"
+    now = datetime.now(UTC)
+
+    app_url = _role_url(migrated, "cerebro_app")
+    maint_url = _role_url(migrated, "cerebro_maint")
+    app_engine = create_async_engine(app_url)
+    app_factory = async_sessionmaker(app_engine, expire_on_commit=False)
+
+    try:
+        async with tenant_session(app_factory, org_id) as session:
+            session.add(
+                AgentRun(
+                    run_id=run_id,
+                    tenant_id=str(org_id),
+                    organization_id=org_id,
+                    workflow_definition_id="research.single-worker",
+                    workflow_definition_version="1.0.0",
+                    routing_policy_id="research.single-worker.policy",
+                    routing_policy_version="1",
+                    idempotency_key=f"idem-{run_id}",
+                    requested_by="user-1",
+                    status="succeeded",
+                )
+            )
+            session.add(
+                AgentRunTask(
+                    task_id=task_id,
+                    run_id=run_id,
+                    organization_id=org_id,
+                    task_key="lit",
+                    task_type="literature_review",
+                    objective="test",
+                    idempotency_key=f"idem-{task_id}",
+                    assigned_worker_type="literature_review",
+                    status="succeeded",
+                )
+            )
+            session.add(
+                AgentTaskAttempt(
+                    attempt_id=attempt_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    organization_id=org_id,
+                    ordinal=1,
+                    idempotency_key=f"idem-{attempt_id}",
+                    status="succeeded",
+                    started_at=now,
+                    completed_at=now,
+                )
+            )
+            await session.flush()
+            artifact_id = f"art-{uuid.uuid4().hex[:10]}"
+            session.add(
+                AgentArtifact(
+                    artifact_id=artifact_id,
+                    run_id=run_id,
+                    task_id=task_id,
+                    attempt_id=attempt_id,
+                    organization_id=org_id,
+                    kind="source_snapshot",
+                    media_type="text/plain; charset=utf-8",
+                    storage_uri=storage_uri,
+                    content_sha256=digest,
+                    status="final",
+                    trust=TrustClassification.EXTERNAL_UNTRUSTED.value,
+                    producer="mcp.academic_search",
+                    metadata_={"source_uri": "https://arxiv.org/abs/2401.00001"},
+                    producer_kind=ProducerKind.SYSTEM.value,
+                    created_at=now,
+                )
+            )
+            await session.flush()
+            session.add(
+                AgentEvidence(
+                    evidence_id=f"ev-{uuid.uuid4().hex[:10]}",
+                    run_id=run_id,
+                    task_id=task_id,
+                    organization_id=org_id,
+                    source_type=SourceType.SEARCH_RESULT.value,
+                    source_uri="https://arxiv.org/abs/2401.00001",
+                    snapshot_artifact_id=artifact_id,
+                    content_sha256=digest,
+                    locator=locator,
+                    locator_scheme="bytes",
+                    locator_start=0,
+                    locator_end=len(raw),
+                    trust=TrustClassification.EXTERNAL_UNTRUSTED.value,
+                    producer_kind=ProducerKind.SYSTEM.value,
+                    parent_evidence_ids=[],
+                    acquired_at=now,
+                )
+            )
+            await session.flush()
+            await LibraryPassageRepository(session).upsert_public_passages(
+                [
+                    PublicPassageRecord(
+                        content_sha256=digest,
+                        locator=locator,
+                        passage_sha256=digest,
+                        source_type=SourceType.SEARCH_RESULT.value,
+                        embedding=_unit_vec(),
+                        embedding_space="cli-rls@v1",
+                        first_seen_run_id=run_id,
+                    )
+                ],
+                organization_id=org_id,
+            )
+            await session.commit()
+    finally:
+        await app_engine.dispose()
+
+    bert_start = passage_text.index("BERT")
+    canned = json.dumps(
+        {
+            "mentions": [
+                {
+                    "type": "method",
+                    "start": bert_start,
+                    "end": bert_start + 4,
+                    "surface": "BERT",
+                }
+            ]
+        }
+    )
+
+    class _RecordingProvider(BaseProvider):
+        def _get_provider_name(self) -> str:
+            return "stub_provider"
+
+        def _get_model_cost_legacy(self, model_name: str) -> float:
+            return 0.001
+
+        async def generate(
+            self, request: ModelRequest, model_name: str | None = None
+        ) -> ModelResponse:
+            return ModelResponse(
+                request_id=request.request_id,
+                content=canned,
+                model_name=model_name or "stub-model",
+                provider="stub_provider",
+                prompt_tokens=20,
+                completion_tokens=10,
+                total_tokens=30,
+                cost_estimate=0.00003,
+                success=True,
+                finish_reason="stop",
+            )
+
+    monkeypatch.setattr(settings, "DATABASE_URL", app_url)
+    monkeypatch.setattr(settings, "MAINTENANCE_DATABASE_URL", maint_url)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(store_root))
+    monkeypatch.setattr(
+        ee_mod, "build_single_provider", lambda _name: _RecordingProvider({})
+    )
+
+    unscoped = await _run_extract_entities(
+        _ExtractEntitiesRequest(
+            provider="stub_provider",
+            model="stub-model",
+            max_cost_usd=Decimal("1.00"),
+            limit=None,
+            organization_id=None,
+            extractor_version="v-cli-unscoped",
+        )
+    )
+    scoped = await _run_extract_entities(
+        _ExtractEntitiesRequest(
+            provider="stub_provider",
+            model="stub-model",
+            max_cost_usd=Decimal("1.00"),
+            limit=None,
+            organization_id=org_id,
+            extractor_version="v-cli-scoped",
+        )
+    )
+    assert unscoped["organizations_processed"] >= 1
+    assert unscoped["passages_extracted"] == scoped["passages_extracted"] == 1
+    assert unscoped["mentions_stored"] == scoped["mentions_stored"] == 1

@@ -1374,6 +1374,61 @@ def test_cli_extract_entities_rejects_invalid_args() -> None:
     assert res.exit_code != 0
 
 
+@pytest.mark.asyncio
+async def test_cli_discover_passage_orgs_uses_rls_safe_tables(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 2: org discovery queries agent_runs (maintenance factory) and users, not RLS-hidden library_passages."""
+    from src.cli.commands.library import _discover_passage_orgs
+    from src.models.db import session as db_session
+
+    app_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/app.db")
+    maint_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/maint.db")
+    try:
+        async with app_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with maint_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+        app_factory = async_sessionmaker(app_engine, expire_on_commit=False)
+        maint_factory = async_sessionmaker(maint_engine, expire_on_commit=False)
+
+        org_from_run = uuid.uuid4()
+        org_from_user = uuid.uuid4()
+
+        # Simulate PostgreSQL FORCE RLS on library_passages: app session sees no
+        # library_passages rows without app.current_org_id, while maintenance
+        # session can read agent_runs and app session can read users.
+        async with maint_factory() as session:
+            await _seed_run(session, org_id=org_from_run, run_id="run-discover-1")
+            await session.commit()
+
+        async with app_factory() as session:
+            session.add(
+                User(
+                    id=uuid.uuid4(),
+                    email="discover@example.test",
+                    username="discover_user",
+                    hashed_password="x",
+                    organization_id=org_from_user,
+                    is_active=True,
+                )
+            )
+            await session.commit()
+
+        monkeypatch.setattr(db_session, "get_session_factory", lambda: app_factory)
+        monkeypatch.setattr(
+            db_session, "get_maintenance_session_factory", lambda: maint_factory
+        )
+
+        discovered = await _discover_passage_orgs()
+        assert set(discovered) == {org_from_run, org_from_user}
+    finally:
+        await app_engine.dispose()
+        await maint_engine.dispose()
+
+
 def test_default_extractor_version_and_model_extractor_contract() -> None:
     assert DEFAULT_EXTRACTOR_VERSION
     provider = _StubProvider([json.dumps({"mentions": []})])

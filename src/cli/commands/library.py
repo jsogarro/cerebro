@@ -396,18 +396,33 @@ class _ExtractEntitiesRequest:
 async def _discover_passage_orgs() -> list[uuid.UUID]:
     from sqlalchemy import select
 
-    from src.models.db.library_passage import LibraryPassage
-    from src.models.db.session import get_session_factory
+    from src.models.db.run_lifecycle import AgentRun
+    from src.models.db.session import (
+        get_maintenance_session_factory,
+        get_session_factory,
+    )
+    from src.models.db.user import User
 
-    async with get_session_factory()() as session:
-        rows = (
+    orgs: set[uuid.UUID] = set()
+    async with get_maintenance_session_factory()() as session:
+        run_orgs = (
             await session.execute(
-                select(LibraryPassage.organization_id)
-                .where(LibraryPassage.document_id.is_(None))
+                select(AgentRun.organization_id)
+                .where(AgentRun.organization_id.is_not(None))
                 .distinct()
             )
         ).scalars()
-        return [org for org in rows if org is not None]
+        orgs.update(org for org in run_orgs if org is not None)
+    async with get_session_factory()() as session:
+        user_orgs = (
+            await session.execute(
+                select(User.organization_id)
+                .where(User.organization_id.is_not(None))
+                .distinct()
+            )
+        ).scalars()
+        orgs.update(org for org in user_orgs if org is not None)
+    return sorted(orgs, key=str)
 
 
 async def _run_extract_entities(req: _ExtractEntitiesRequest) -> dict[str, Any]:
