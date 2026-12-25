@@ -33,6 +33,7 @@ from src.models.report import (
     ReportSection,
     format_score,
     source_label,
+    strip_control_chars,
 )
 from src.services.report_config import ReportSettings
 
@@ -279,8 +280,8 @@ class DOCXExporter:
 
         for i, citation in enumerate(report.citations, 1):
             # Format citation
-            citation_text = citation.format_citation(
-                report.configuration.citation_style
+            citation_text = strip_control_chars(
+                citation.format_citation(report.configuration.citation_style)
             )
 
             citation_paragraph = doc.add_paragraph(f"{i}. {citation_text}")

@@ -854,6 +854,7 @@ async def test_fractional_cent_ceiling_from_workflows_api_reaches_positive_price
 
     orig_deepseek = component_catalog._PROVIDER_COMPONENTS["deepseek"]
     orig_search_prop = mcp_tool_specs.ResearchToolSet.academic_search
+    orig_citation_prop = mcp_tool_specs.ResearchToolSet.citation
     install_fixture_workbench_adapters()
     component_catalog._PROVIDER_COMPONENTS["deepseek"] = (
         _PositivePricedRecordingProvider
@@ -976,6 +977,7 @@ async def test_fractional_cent_ceiling_from_workflows_api_reaches_positive_price
         component_catalog.get_default_component_registry.cache_clear()
         llm_worker_base._PLAN_ROUTERS.clear()
         mcp_tool_specs.ResearchToolSet.academic_search = orig_search_prop  # type: ignore[method-assign]
+        mcp_tool_specs.ResearchToolSet.citation = orig_citation_prop  # type: ignore[method-assign]
 
 
 def test_fixture_status_marker_only_exists_on_e2e_stack_app() -> None:

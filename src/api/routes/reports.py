@@ -17,6 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
+from src.core.claims.crossref_metadata import preload_run_crossref_metadata
 from src.core.claims.run_citations import MetadataSource, bind_run_citations
 from src.core.config import settings
 from src.core.evaluation.fixture_support import load_fixture_manifest
@@ -288,6 +289,18 @@ def _citation_metadata_source() -> MetadataSource | None:
         # The stored failure message must not carry a server path.
         raise ReportStorageError("Claim-support manifest is unavailable") from exc
     return manifest.metadata_candidates if manifest else None
+
+
+async def _resolve_citation_metadata_source(
+    session: AsyncSession, *, run_id: str, organization_id: UUID
+) -> MetadataSource:
+    """Fixture manifest wins when configured; otherwise use Crossref evidence from this run."""
+    fixture = _citation_metadata_source()
+    if fixture is not None:
+        return fixture
+    return await preload_run_crossref_metadata(
+        session, run_id=run_id, organization_id=organization_id
+    )
 
 
 def _trusted_workflow_data(
@@ -875,19 +888,25 @@ async def _generate_report_task(
                 )
                 if projection is None:
                     raise ReportStorageError(f"Project {project_id} is not available")
-            input_data = await generator._extract_input_data(request, projection)
+            run_citations = None
             if request.run_id is not None:
+                metadata_source = await _resolve_citation_metadata_source(
+                    session, run_id=request.run_id, organization_id=organization_id
+                )
                 bound = await bind_run_citations(
                     session,
                     run_id=request.run_id,
                     organization_id=organization_id,
-                    metadata_source=_citation_metadata_source(),
+                    metadata_source=metadata_source,
                 )
                 if bound is None:
                     raise ReportStorageError(
                         f"Run {request.run_id} has no verifiable final report"
                     )
-                input_data = {**input_data, **run_citation_input(request.run_id, bound)}
+                run_citations = run_citation_input(request.run_id, bound)
+            input_data = await generator._extract_input_data(
+                request, projection, run_citations
+            )
             report = await generator._build_report_structure(
                 input_data,
                 request.configuration,

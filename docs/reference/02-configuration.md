@@ -207,6 +207,7 @@ A field is listed here when a production module outside `src/core/config.py` rea
 | `MCP_TOOL_PATH_ENABLED` | `true` | `src/ai_brain/integration/masr_supervisor_bridge.py` (`_mcp_tool_path_enabled`, `_execute_plan_worker`) | when true (the default), plan workers are configured with an `MCPIntegration` (capability grants, audit store, evidence recorder); when false, the bridge adds no such configuration |
 | `SOURCE_SNAPSHOT_DIR` | `data/source_snapshots` | `src/ai_brain/integration/masr_supervisor_bridge.py` (`_execute_plan_worker`) | root of the filesystem snapshot store for cited sources; the validator resolves a relative path against the working directory at startup |
 | `SOURCE_FETCH_MAX_PER_RUN` | `3` | `src/core/budget.py` (`BudgetLedger`), `src/agents/literature_review_agent.py` (`_fetch_full_text_sources`) | maximum full-text PDF fetches per run (`>= 0`; `0` disables fetching) |
+| `DOI_LOOKUPS_PER_RUN` | `10` | `src/core/budget.py` (`BudgetLedger`), `src/core/claims/crossref_metadata.py` (`confirm_unbound_citations`) | maximum Crossref DOI lookups per run on the ledger (`doi_lookup` class, separate from `max_tool_invocations`) and per report with no run id (`>= 0`) |
 
 ### Uploaded documents, critique and similarity
 

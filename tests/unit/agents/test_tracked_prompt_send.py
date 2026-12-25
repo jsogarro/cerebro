@@ -246,6 +246,11 @@ def _stub_mcp_client(
         "style": "APA",
         "total_sources": len(chosen_sources),
     }
+    client.resolve_doi.return_value = {
+        "resolved": False,
+        "reason": "not_found",
+        "record": None,
+    }
     client.analyze_statistics.return_value = {
         "success": True,
         "analysis": {"mean": 0.85, "std": 0.05},
@@ -641,10 +646,12 @@ class TestWhichCallsCarryPromptBinding:
         assert set(by_tool) == {
             "mcp.academic_search",
             "source.fetch",
+            "citation.resolve_doi",
             "mcp.format_citations",
         }
         assert by_tool["mcp.academic_search"].prompt is None
         assert by_tool["source.fetch"].prompt is None
+        assert by_tool["citation.resolve_doi"].prompt is None
         cit_prompt = by_tool["mcp.format_citations"].prompt
         assert cit_prompt is not None
         assert (
@@ -1290,6 +1297,7 @@ class TestPlanPathCompletesWithAdmittedPins:
                     tool_allowlist=(
                         TOOL_ACADEMIC_SEARCH,
                         TOOL_SOURCE_FETCH,
+                        "citation.resolve_doi",
                         TOOL_FORMAT_CITATIONS,
                     ),
                     allowed_outbound_hosts=outbound_hosts,
@@ -1508,6 +1516,7 @@ async def _assert_plan_path_invocations(
     expected_tools = {
         TOOL_ACADEMIC_SEARCH,
         TOOL_SOURCE_FETCH,
+        "citation.resolve_doi",
         TOOL_FORMAT_CITATIONS,
     }
     by_tool = {call.tool_name: call for call in recorded_boundary_calls}
@@ -1517,6 +1526,7 @@ async def _assert_plan_path_invocations(
     )
     assert by_tool[TOOL_ACADEMIC_SEARCH].prompt is None
     assert by_tool[TOOL_SOURCE_FETCH].prompt is None
+    assert by_tool["citation.resolve_doi"].prompt is None
     for tool in (TOOL_FORMAT_CITATIONS,):
         carried = by_tool[tool].prompt
         assert carried is not None
@@ -1544,6 +1554,8 @@ async def _assert_plan_path_invocations(
     assert persisted[TOOL_ACADEMIC_SEARCH].prompt_id is None
     assert persisted[TOOL_SOURCE_FETCH].producer_kind == ProducerKind.SYSTEM.value
     assert persisted[TOOL_SOURCE_FETCH].prompt_id is None
+    assert persisted["citation.resolve_doi"].producer_kind == ProducerKind.SYSTEM.value
+    assert persisted["citation.resolve_doi"].prompt_id is None
     for tool in (TOOL_FORMAT_CITATIONS,):
         row = persisted[tool]
         assert row.producer_kind == ProducerKind.MODEL_TURN.value

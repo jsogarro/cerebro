@@ -201,6 +201,11 @@ def evidence_from_row(row: AgentEvidence) -> Evidence:
 
 
 def _support(row: AgentClaimSupport) -> ClaimSupport:
+    evaluated_at = (
+        row.evaluated_at
+        if row.evaluated_at.tzinfo is not None
+        else row.evaluated_at.replace(tzinfo=UTC)
+    )
     return ClaimSupport(
         claim_support_id=row.claim_support_id,
         run_id=row.run_id,
@@ -219,5 +224,5 @@ def _support(row: AgentClaimSupport) -> ClaimSupport:
         producer_kind=ProducerKind(row.producer_kind),
         prompt_binding=_binding(row),
         explanation=row.explanation,
-        evaluated_at=row.evaluated_at,
+        evaluated_at=evaluated_at,
     )
