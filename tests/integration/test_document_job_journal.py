@@ -42,6 +42,7 @@ from src.repositories.model_call_reservation_repository import (
 )
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 from src.services.critique_service import (
+    CRITIQUE_MAX_OUTPUT_TOKENS,
     CRITIQUE_MODEL_ID,
     DOCUMENT_MODEL_PRICING,
     make_document_job_governor,
@@ -101,6 +102,7 @@ def _chat(model_id: str = CRITIQUE_MODEL_ID) -> ChatGoogleGenerativeAI:
         model=model_id,
         google_api_key="test-key",
         temperature=0.2,
+        max_output_tokens=CRITIQUE_MAX_OUTPUT_TOKENS,
         max_retries=1,
     )
 
