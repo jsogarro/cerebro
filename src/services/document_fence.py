@@ -33,7 +33,7 @@ from src.models.db.document_critique import CritiqueFinding, DocumentCritique
 from src.models.db.document_revision import DocumentRevision, RevisionItem
 from src.models.db.job_constants import ACTIVE_STATUSES
 from src.models.db.library_passage import LibraryPassage
-from src.models.db.session import tenant_session
+from src.models.db.session import await_uninterruptible, tenant_session
 from src.models.db.similarity_check import SimilarityCheck, SimilarityMatch
 from src.models.db.uploaded_document import UploadedDocument
 from src.repositories.artifact_repository import ArtifactRepository
@@ -82,37 +82,43 @@ async def is_fence_intact(
     job_id: uuid.UUID,
 ) -> bool:
     """Short non-locking check before a provider/network call; never holds a DB lock."""
-    now = datetime.now(UTC)
-    async with tenant_session(session_factory, organization_id) as session:
-        row = (
-            await session.execute(
-                select(
-                    UploadedDocument.expires_at,
-                    table.c.status,
+
+    async def _check() -> bool:
+        now = datetime.now(UTC)
+        async with tenant_session(session_factory, organization_id) as session:
+            row = (
+                await session.execute(
+                    select(
+                        UploadedDocument.expires_at,
+                        table.c.status,
+                    )
+                    .select_from(UploadedDocument)
+                    .join(
+                        table,
+                        (table.c.id == job_id)
+                        & (table.c.organization_id == UploadedDocument.organization_id)
+                        & (table.c.user_id == UploadedDocument.user_id)
+                        & (
+                            table.c.captured_deletion_generation
+                            == UploadedDocument.deletion_generation
+                        ),
+                    )
+                    .where(
+                        UploadedDocument.id == document_id,
+                        UploadedDocument.organization_id == organization_id,
+                        UploadedDocument.user_id == user_id,
+                    )
                 )
-                .select_from(UploadedDocument)
-                .join(
-                    table,
-                    (table.c.id == job_id)
-                    & (table.c.organization_id == UploadedDocument.organization_id)
-                    & (table.c.user_id == UploadedDocument.user_id)
-                    & (
-                        table.c.captured_deletion_generation
-                        == UploadedDocument.deletion_generation
-                    ),
-                )
-                .where(
-                    UploadedDocument.id == document_id,
-                    UploadedDocument.organization_id == organization_id,
-                    UploadedDocument.user_id == user_id,
-                )
+            ).first()
+            return (
+                row is not None
+                and _aware(row.expires_at) > now
+                and row.status in ACTIVE_STATUSES
             )
-        ).first()
-        return (
-            row is not None
-            and _aware(row.expires_at) > now
-            and row.status in ACTIVE_STATUSES
-        )
+
+    # Joining the short query across cancellation ensures the cursor and session
+    # close cleanly instead of terminating an in-flight DBAPI connection mid-read.
+    return bool(await await_uninterruptible(_check()))
 
 
 class FencedReviewModel:
