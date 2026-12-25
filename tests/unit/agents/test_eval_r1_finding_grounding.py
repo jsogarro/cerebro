@@ -335,3 +335,71 @@ def test_baseline_scorer_matches_refs_on_token_boundaries_not_substrings() -> No
     ]
     returned, grounded = eval_mod._score_baseline_findings(findings, shown)
     assert (returned, grounded) == (11, 5)
+
+
+@pytest.mark.asyncio
+async def test_baseline_arm_uses_v110_instruction_budget_at_context_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.core.acquisition.search_result import select_bounded_sources
+    from src.services.prompts.agent_prompts import render_agent_prompt
+
+    spec = eval_mod.QuerySpec(
+        query="inflation dynamics",
+        domains=("economics",),
+        max_sources=4,
+    )
+    stub_search = eval_mod._stub_search_result(spec, 1)
+    # Two sources with short abstracts so the second source sits inside the 28-token
+    # gap between v1.1.0 (460 tokens) and v1.2.0 (432 tokens) instruction overhead.
+    stub_search["sources"] = [
+        {**stub_search["sources"][0], "abstract": "Short abstract one."},
+        {**stub_search["sources"][1], "abstract": "Short abstract two."},
+    ]
+    stub_search["total_found"] = 2
+
+    base_input = {
+        "query": spec.query,
+        "domains": list(spec.domains),
+        "max_sources": spec.max_sources,
+    }
+    v110_instr = estimate_prompt_tokens(
+        eval_mod._render_baseline_v110_prompt({**base_input, "found_sources": " "})
+    )
+    v120_instr = estimate_prompt_tokens(
+        render_agent_prompt("literature_review", {**base_input, "found_sources": " "})
+    )
+    assert v110_instr > v120_instr
+
+    full_sel = select_bounded_sources(
+        stub_search["sources"],
+        query=spec.query,
+        evidence_budget_tokens=10_000,
+        source_evidence=stub_search["source_evidence"],
+    )
+    two_source_tokens = full_sel.diagnostics.evidence_tokens_used
+    output_reserve = eval_mod.LiteratureReviewAgent()._resolve_output_reserve()
+    # Fits both sources under v1.2.0, but under v1.1.0 the budget is strictly smaller
+    # than two_source_tokens so v1.1.0 must omit the second source.
+    boundary_window = output_reserve + v120_instr + two_source_tokens
+    assert boundary_window - output_reserve - v110_instr < two_source_tokens
+
+    monkeypatch.setattr(
+        eval_mod, "_stub_search_result", lambda _spec, _idx: stub_search
+    )
+    monkeypatch.setattr(
+        eval_mod.LiteratureReviewAgent,
+        "_resolve_context_window",
+        lambda self, task: boundary_window,
+    )
+
+    config = eval_mod.EvalRunConfig(
+        live=False,
+        provider="stub",
+        model="stub-model",
+        ledger=None,
+    )
+    comparison = await eval_mod._run_query_pair(spec, 1, config)
+
+    assert comparison.after.sources_shown == 2
+    assert comparison.before.sources_shown == 1

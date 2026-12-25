@@ -47,11 +47,17 @@ if "--live" not in sys.argv:
 from src.agents.literature_review_agent import LiteratureReviewAgent  # noqa: E402
 from src.agents.models import AgentTask  # noqa: E402
 from src.api.services.workflow_catalog import default_workflow_entries  # noqa: E402
-from src.core.acquisition.search_result import render_prompt_ref  # noqa: E402
+from src.core.acquisition.search_result import (  # noqa: E402
+    DEFAULT_MAX_PROMPT_SOURCES,
+    BoundedSelectionResult,
+    render_prompt_ref,
+    select_bounded_sources,
+)
 from src.core.budget import (  # noqa: E402
     BUDGET_LEDGER_CONTEXT_KEY,
     BudgetExceededError,
     BudgetLedger,
+    estimate_prompt_tokens,
 )
 from src.core.config import settings  # noqa: E402
 from src.core.contracts import ExecutionBudget  # noqa: E402
@@ -442,6 +448,59 @@ def _parse_baseline_metrics(
     return ArmRunMetrics(sources_shown, returned, grounded, "success", None)
 
 
+def _select_baseline_v110_sources(
+    agent: LiteratureReviewAgent,
+    input_data: dict[str, Any],
+    academic_sources: dict[str, Any],
+    task: AgentTask | None,
+) -> BoundedSelectionResult:
+    """Select sources using the 1.1.0 prompt instruction length, matching main."""
+    context_window = agent._resolve_context_window(task)
+    output_reserve = agent._resolve_output_reserve()
+    wrapper_prompt = agent._with_brief(
+        _render_baseline_v110_prompt({**input_data, "found_sources": " "}),
+        task,
+    )
+    instruction_tokens = estimate_prompt_tokens(wrapper_prompt)
+
+    ledger = None
+    if task is not None:
+        ctx = agent._invocation_context(task)
+        ledger = (
+            ctx.ledger
+            if ctx is not None
+            else task.context.get(BUDGET_LEDGER_CONTEXT_KEY)
+        )
+    remaining = getattr(ledger, "remaining_tokens", None)
+    effective_window = context_window
+    budget_cap: int | None = None
+    if (
+        isinstance(remaining, int)
+        and remaining > instruction_tokens + output_reserve
+        and remaining < context_window
+    ):
+        effective_window = remaining
+        budget_cap = remaining
+
+    evidence_budget = max(0, effective_window - output_reserve - instruction_tokens)
+    max_prompt_sources = int(
+        agent.config.get("max_prompt_sources", DEFAULT_MAX_PROMPT_SOURCES)
+    )
+    return select_bounded_sources(
+        academic_sources.get("sources") or [],
+        query=str(input_data.get("query") or ""),
+        evidence_budget_tokens=evidence_budget,
+        source_evidence=academic_sources.get("source_evidence"),
+        max_prompt_sources=max_prompt_sources,
+        year_start=input_data.get("year_start"),
+        year_end=input_data.get("year_end"),
+        context_window_tokens=context_window,
+        budget_cap_tokens=budget_cap,
+        output_reserve_tokens=output_reserve,
+        instruction_tokens=instruction_tokens,
+    )
+
+
 async def _run_query_pair(
     spec: QuerySpec,
     query_idx: int,
@@ -491,30 +550,37 @@ async def _run_query_pair(
     if not search_result.get("sources"):
         before_metrics = ArmRunMetrics(0, 0, 0, "failed", "no_sources_retrieved")
     else:
-        selection = agent._select_bounded_sources(
-            base_input, search_result, before_task
+        selection = _select_baseline_v110_sources(
+            agent, base_input, search_result, before_task
         )
-        shown_refs = {render_prompt_ref(entry.ref) for entry in selection.prompt_entries}
-        baseline_prompt = _render_baseline_v110_prompt(
-            {**base_input, "found_sources": selection.rendered_sources}
-        )
-        baseline_template = PromptTemplate(
-            prompt_id="literature_review:_render_baseline_v110_prompt",
-            version="1.1.0",
-            source=inspect.getsource(_render_baseline_v110_prompt),
-        )
-        rendered_baseline = bind_agent_prompt(
-            "literature_review",
-            agent._with_brief(baseline_prompt, before_task),
-            secret_provider=agent._prompt_secret_provider(),
-            template=baseline_template,
-        )
-        content, _conf = await agent._send_with_routing(
-            rendered_baseline.text, before_task
-        )
-        before_metrics = _parse_baseline_metrics(
-            content, shown_refs, len(selection.prompt_entries)
-        )
+        if not selection.prompt_entries:
+            before_metrics = ArmRunMetrics(
+                0, 0, 0, "failed", "context_budget_exhausted"
+            )
+        else:
+            shown_refs = {
+                render_prompt_ref(entry.ref) for entry in selection.prompt_entries
+            }
+            baseline_prompt = _render_baseline_v110_prompt(
+                {**base_input, "found_sources": selection.rendered_sources}
+            )
+            baseline_template = PromptTemplate(
+                prompt_id="literature_review:_render_baseline_v110_prompt",
+                version="1.1.0",
+                source=inspect.getsource(_render_baseline_v110_prompt),
+            )
+            rendered_baseline = bind_agent_prompt(
+                "literature_review",
+                agent._with_brief(baseline_prompt, before_task),
+                secret_provider=agent._prompt_secret_provider(),
+                template=baseline_template,
+            )
+            content, _conf = await agent._send_with_routing(
+                rendered_baseline.text, before_task
+            )
+            before_metrics = _parse_baseline_metrics(
+                content, shown_refs, len(selection.prompt_entries)
+            )
 
     after_task = AgentTask(
         id=f"r1-eval-after-{query_idx}",
