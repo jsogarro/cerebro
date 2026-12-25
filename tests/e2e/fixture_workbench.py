@@ -27,6 +27,7 @@ from src.ai_brain.providers.base_provider import (
 )
 from src.api.services import component_catalog
 from src.core.acquisition.search_result import source_text
+from src.mcp.tools.citation_tool import CitationTool
 
 FIXTURE_HOLD_SENTINEL: Final[str] = "[fixture:hold-for-cancel]"
 FIXTURE_MANIFEST_PATH: Final[Path] = (
@@ -166,13 +167,33 @@ class FixtureDeepSeekProvider(BaseProvider):
         return await self._postprocess_response(response, request)
 
 
+class FixtureCitationTool(CitationTool):
+    """Deterministic zero-network citation tool for offline fixture runs."""
+
+    async def resolve_doi_record(
+        self,
+        doi: str,
+        *,
+        allowed_hosts: Any = None,
+    ) -> dict[str, Any]:
+        del doi, allowed_hosts
+        return {"resolved": False, "reason": "not_found", "record": None}
+
+
 def _fixture_academic_search(self: mcp_tool_specs.ResearchToolSet) -> Any:
     if self._academic_search is None:
         self._academic_search = FixtureAcademicSearchTool()
     return self._academic_search
 
 
+def _fixture_citation_tool(self: mcp_tool_specs.ResearchToolSet) -> Any:
+    if self._citation is None:
+        self._citation = FixtureCitationTool()
+    return self._citation
+
+
 _FIXTURE_ACADEMIC_SEARCH_PROPERTY = property(_fixture_academic_search)
+_FIXTURE_CITATION_PROPERTY = property(_fixture_citation_tool)
 
 
 def install_fixture_workbench_adapters() -> None:
@@ -183,13 +204,17 @@ def install_fixture_workbench_adapters() -> None:
     mcp_tool_specs.ResearchToolSet.academic_search = (  # type: ignore[assignment]
         _FIXTURE_ACADEMIC_SEARCH_PROPERTY
     )
+    mcp_tool_specs.ResearchToolSet.citation = (  # type: ignore[assignment]
+        _FIXTURE_CITATION_PROPERTY
+    )
 
 
 def is_fixture_workbench_installed() -> bool:
-    """Return True only while both deterministic fixture adapters are active."""
+    """Return True only while all deterministic fixture adapters are active."""
     return (
         component_catalog._PROVIDER_COMPONENTS.get("deepseek")
         is FixtureDeepSeekProvider
         and mcp_tool_specs.ResearchToolSet.academic_search
         is _FIXTURE_ACADEMIC_SEARCH_PROPERTY
+        and mcp_tool_specs.ResearchToolSet.citation is _FIXTURE_CITATION_PROPERTY
     )

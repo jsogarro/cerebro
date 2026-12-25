@@ -1552,7 +1552,8 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 "evidence_id": None,
             }
         canon_doi = normalize_doi(raw_doi)
-        if canon_doi is None or self.mcp_integration is None:
+        resolve_doi = getattr(self.mcp_integration, "resolve_doi", None)
+        if canon_doi is None or not callable(resolve_doi):
             return {
                 "ref": source.get("ref"),
                 "doi": canon_doi,
@@ -1564,9 +1565,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             lookup: Any = lookup_cache[canon_doi]
         else:
             try:
-                lookup = await self.mcp_integration.resolve_doi(
-                    canon_doi, identity=call_identity
-                )
+                lookup = await resolve_doi(canon_doi, identity=call_identity)
             except (BudgetExceededError, asyncio.CancelledError):
                 raise
             except _DOI_LOOKUP_ERRORS as error:
