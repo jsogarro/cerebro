@@ -577,3 +577,68 @@ def test_v120_prompt_fits_same_sources_as_v110_at_margin() -> None:
         {**task.input_data, "found_sources": selection.rendered_sources}
     )
     assert '"finding"' in prompt and '"refs"' in prompt
+
+
+@pytest.mark.asyncio
+async def test_escaped_prompt_ref_grounds_finding_and_raw_unshown_form_does_not() -> (
+    None
+):
+    source_with_amp = {
+        "id": "a&b",
+        "source": "catalog",
+        "title": "Ampersand Identifier Study",
+        "abstract": "Empirical study indexed with an ampersand in its provider id.",
+        "year": 2024,
+        "relevance_score": 0.9,
+    }
+    search = _unrecorded_search([source_with_amp])
+
+    agent_rendered = _agent(
+        search,
+        model_reply=_reply(
+            [
+                {
+                    "finding": "Quoting the exact escaped Ref shown in the prompt.",
+                    "refs": ["catalog:a&amp;b"],
+                }
+            ]
+        ),
+    )
+    rendered_result = await agent_rendered.execute(_task())
+    sent_prompt = agent_rendered._send_with_routing.await_args.args[0]
+    assert "Ref: catalog:a&amp;b" in sent_prompt
+    assert rendered_result.status == "success"
+    assert rendered_result.output["key_findings"] == [
+        "Quoting the exact escaped Ref shown in the prompt."
+    ]
+    assert rendered_result.output["finding_sources"] == [
+        {
+            "finding": "Quoting the exact escaped Ref shown in the prompt.",
+            "refs": ["catalog:a&b"],
+            "evidence_ids": [],
+        }
+    ]
+    assert [s["ref"] for s in rendered_result.output["sources_cited"]] == [
+        "catalog:a&b"
+    ]
+
+    agent_raw = _agent(
+        search,
+        model_reply=_reply(
+            [
+                {
+                    "finding": "Returning the unescaped raw ref not shown in the prompt.",
+                    "refs": ["catalog:a&b"],
+                }
+            ]
+        ),
+    )
+    raw_result = await agent_raw.execute(_task())
+    assert raw_result.status == "failed"
+    assert raw_result.output["reason"] == "no_grounded_finding"
+    assert raw_result.output["ungrounded_findings"] == [
+        {
+            "finding": "Returning the unescaped raw ref not shown in the prompt.",
+            "reason": "ref_unknown",
+        }
+    ]

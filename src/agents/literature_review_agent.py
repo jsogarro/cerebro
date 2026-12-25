@@ -35,6 +35,7 @@ from src.core.acquisition.search_result import (
     PromptSourceEntry,
     RetrievedSource,
     SelectionReason,
+    render_prompt_ref,
     select_bounded_sources,
     source_ref,
 )
@@ -225,7 +226,7 @@ def _collect_cited_sources(
     sources_cited: list[dict[str, Any]] = []
     seen: set[str] = set()
     for entry in selection.prompt_entries:
-        norm = _normalize_ref(entry.ref)
+        norm = render_prompt_ref(entry.ref)
         if norm in cited_norm_refs and norm not in seen:
             seen.add(norm)
             source = eligible_by_ref.get(norm)
@@ -241,14 +242,14 @@ def validate_literature_findings(
     """Accept only findings citing at least one ref shown in ``selection.prompt_entries``."""
     shown_by_ref: dict[str, list[PromptSourceEntry]] = defaultdict(list)
     for entry in selection.prompt_entries:
-        norm = _normalize_ref(entry.ref)
+        norm = render_prompt_ref(entry.ref)
         if norm:
             shown_by_ref[norm].append(entry)
 
     eligible_by_ref: dict[str, dict[str, Any]] = {}
     for source in selection.eligible_sources:
         raw_ref = source.get("ref")
-        if isinstance(raw_ref, str) and (norm := _normalize_ref(raw_ref)):
+        if isinstance(raw_ref, str) and (norm := render_prompt_ref(raw_ref)):
             eligible_by_ref.setdefault(norm, source)
 
     items = raw_findings if isinstance(raw_findings, list) else []

@@ -44,6 +44,7 @@ if "--live" not in sys.argv:
 from src.agents.literature_review_agent import LiteratureReviewAgent  # noqa: E402
 from src.agents.models import AgentTask  # noqa: E402
 from src.api.services.workflow_catalog import default_workflow_entries  # noqa: E402
+from src.core.acquisition.search_result import render_prompt_ref  # noqa: E402
 from src.core.budget import (  # noqa: E402
     BUDGET_LEDGER_CONTEXT_KEY,
     BudgetExceededError,
@@ -427,7 +428,7 @@ async def _run_query_pair(
         selection = agent._select_bounded_sources(
             base_input, search_result, before_task
         )
-        shown_refs = {entry.ref for entry in selection.prompt_entries}
+        shown_refs = {render_prompt_ref(entry.ref) for entry in selection.prompt_entries}
         baseline_prompt = _render_baseline_v110_prompt(
             {**base_input, "found_sources": selection.rendered_sources}
         )
