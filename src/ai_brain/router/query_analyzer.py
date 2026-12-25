@@ -28,6 +28,7 @@ _FINANCIAL_STOCK_PHRASE_RE = re.compile(
     r"\bstocks?(?=\s+(?:prices?|markets?|tickers?|exchange|splits?|buybacks?)\b)"
     r"|"
     r"(?P<prefix>\b(?:common|preferred|penny|blue-chip)\s+)stocks?\b"
+    r"(?!\s+(?:photos?|images?|pictures?|footage|videos?)\b)"
     r")"
 )
 

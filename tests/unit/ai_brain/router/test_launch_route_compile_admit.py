@@ -228,6 +228,11 @@ async def test_financial_stock_queries_admit_when_shape_flag_is_enabled(query: s
     [
         "Compare stock photos",
         "Find stock photos of offices",
+        "Compare common stock photos of office desks",
+        "Compare common stock images of office desks",
+        "Compare common stock pictures of office desks",
+        "Compare common stock footage of office desks",
+        "Compare common stock videos of office desks",
         "Compare stocks and bond yields",
         "Compare stock dividends",
         "Compare stock prices and bond yields",
