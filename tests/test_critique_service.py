@@ -95,6 +95,49 @@ def test_the_provider_model_makes_one_request_per_call(
     )
 
 
+async def test_build_review_model_caps_max_output_tokens_on_provider_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from google.genai import types
+
+    from src.agents.critique.model import GeminiReviewModel, ModelReply
+
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "not-a-real-key")
+    built = service.build_review_model()
+    assert isinstance(built, GeminiReviewModel)
+    pricing = service.DOCUMENT_MODEL_PRICING[service.CRITIQUE_MODEL_ID]
+    assert isinstance(built._chat.max_output_tokens, int)
+    assert built._chat.max_output_tokens == service.CRITIQUE_MAX_OUTPUT_TOKENS
+    assert 0 < built._chat.max_output_tokens <= pricing.max_output_tokens
+
+    captured: dict[str, Any] = {}
+
+    async def fake_generate_content(**kwargs: Any) -> types.GenerateContentResponse:
+        captured.update(kwargs)
+        return types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(role="model", parts=[types.Part(text="ok")]),
+                    finish_reason=types.FinishReason.STOP,
+                )
+            ],
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=5,
+                candidates_token_count=2,
+                total_token_count=7,
+            ),
+        )
+
+    async def passthrough(prompt: str, send: Any) -> ModelReply:
+        return await send(prompt)
+
+    monkeypatch.setattr(
+        built._chat.async_client.models, "generate_content", fake_generate_content
+    )
+    await built.governed(passthrough).complete("ping")
+    assert captured["config"].max_output_tokens == service.CRITIQUE_MAX_OUTPUT_TOKENS
+
+
 def test_critique_limits_are_the_documented_constants() -> None:
     limits = service.CRITIQUE_LIMITS
     assert (

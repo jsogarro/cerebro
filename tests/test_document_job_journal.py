@@ -105,6 +105,7 @@ def _chat(model_id: str = CRITIQUE_MODEL_ID) -> ChatGoogleGenerativeAI:
         model=model_id,
         google_api_key="test-key",
         temperature=0.2,
+        max_output_tokens=critique_service.CRITIQUE_MAX_OUTPUT_TOKENS,
         max_retries=1,
     )
 

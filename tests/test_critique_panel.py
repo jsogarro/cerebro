@@ -646,7 +646,11 @@ class TestPreCallRefusals:
     ) -> None:
         monkeypatch.setenv("LANGSMITH_TRACING", "true")
         chat = ChatGoogleGenerativeAI(
-            model="m", google_api_key="x", max_retries=1, temperature=0.2
+            model="m",
+            google_api_key="x",
+            max_retries=1,
+            temperature=0.2,
+            max_output_tokens=1024,
         )
         with pytest.raises(TracingEnabledRefusal):
             asyncio.run(GeminiReviewModel(chat, _Limiter()).complete("p"))
@@ -691,7 +695,11 @@ class TestGeminiReviewModel:
 
     def chat(self, retries: int) -> ChatGoogleGenerativeAI:
         return ChatGoogleGenerativeAI(
-            model="m", google_api_key="x", max_retries=retries, temperature=0.2
+            model="m",
+            google_api_key="x",
+            max_retries=retries,
+            temperature=0.2,
+            max_output_tokens=1024,
         )
 
     def test_single_attempt_model_accepted(self) -> None:
@@ -701,6 +709,20 @@ class TestGeminiReviewModel:
     def test_retrying_model_rejected(self) -> None:
         with pytest.raises(ValueError, match="max_retries"):
             GeminiReviewModel(self.chat(6), _Limiter())
+
+    @pytest.mark.parametrize("max_output_tokens", [None, 0, -1])
+    def test_uncapped_or_non_positive_max_output_tokens_rejected(
+        self, max_output_tokens: int | None
+    ) -> None:
+        chat = ChatGoogleGenerativeAI(
+            model="m",
+            google_api_key="x",
+            max_retries=1,
+            temperature=0.2,
+            max_output_tokens=max_output_tokens,
+        )
+        with pytest.raises(ValueError, match="max_output_tokens"):
+            GeminiReviewModel(chat, _Limiter())
 
     def test_one_ainvoke_reads_finish_reason_and_tokens(
         self, monkeypatch: pytest.MonkeyPatch

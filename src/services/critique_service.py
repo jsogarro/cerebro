@@ -72,6 +72,9 @@ from src.services.revision.core import GENERATION_ATTEMPTS, REVISION_MAX_FINDING
 CRITIQUE_MAX_CHARS = panel.CRITIQUE_MAX_CHARS
 CRITIQUE_MODEL_ID = "gemini-2.5-flash"
 CRITIQUE_TEMPERATURE = 0.2
+# Matches GeminiConfig.max_output_tokens: covers gemini-2.5-flash dynamic thinking
+# (up to 24,576 tokens) plus structured JSON output within the model's 65,536 limit.
+CRITIQUE_MAX_OUTPUT_TOKENS = 32_768
 
 
 @dataclass(frozen=True)
@@ -416,6 +419,7 @@ def build_review_model() -> ReviewModel:
         model=CRITIQUE_MODEL_ID,
         google_api_key=settings.GEMINI_API_KEY,
         temperature=CRITIQUE_TEMPERATURE,
+        max_output_tokens=CRITIQUE_MAX_OUTPUT_TOKENS,
         max_retries=1,
     )
     return GeminiReviewModel(chat, MODEL_RATE_LIMITER)
