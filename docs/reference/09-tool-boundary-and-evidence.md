@@ -9,7 +9,6 @@ Every tool call made by an agent goes through one mediator, `ToolBoundary`, whic
 | Tool boundary (validation, authorization, redaction, deadline, circuit breaker, idempotency, audit) | Active | `ToolRegistry.execute` | `src/core/tools/boundary.py` (`ToolBoundary`) |
 | Capability grants issued at admission and stored | Active | `DirectExecutionService._admit_run` | `src/core/capabilities/issuer.py` (`PlanCapabilityIssuer`) |
 | Self-issued grants for callers without a durable identity | Active | `ToolRegistry.execute`, `MCPIntegration` | `src/agents/tools/mediation.py` (`self_issued_grant`) |
-| Capability approvals | Not wired | none | `src/repositories/capability_repository.py` (`create_approval`) |
 | Budget ledger | Active | one ledger per execution | `src/core/budget.py` (`BudgetLedger`) |
 | Local tool `arithmetic` on `DataAnalysisAgent` | Active | `LLMWorkerAgentBase._execute_model_tool_call` | `src/agents/tools/registry.py` (`ToolRegistry`) |
 | Local tools `datetime_info` and `unit_conversion` | Active | `MCPIntegration` (`get_datetime_info`, `convert_units`) and `ToolBoundary` | `src/agents/integrations/mcp_tool_specs.py`, `src/agents/tools/datetime_tool.py`, `unit_conversion_tool.py` |
@@ -75,7 +74,7 @@ A `CapabilityGrant` (`src/core/contracts/capabilities.py`) authorizes one tool f
 
 **Self-issued grants.** `ToolRegistry.execute` and `MCPIntegration` fall back to `self_issued_grant` when the caller supplies no grants and its `ToolCallIdentity` is not durable (`ToolCallIdentity.durable` requires a bound identity with run, task, attempt and organization ids). The grant carries scope `self-issued:<tool>`, lasts at most 5 minutes (`DEFAULT_GRANT_TTL`, capped by the remaining worker deadline when `SelfIssueLimits` applies) and takes its ceilings from a static `SelfIssuedPolicy`, never from the call: the tool's declared sensitivity, `user_supplied` as the maximum input trust for local tools, and `OUTBOUND_TOOL_MAX_INPUT_TRUST.get(tool_name, MCP_MAX_INPUT_TRUST)` for MCP operations (`user_supplied` for `mcp.academic_search`, `external_untrusted` for other MCP operations). `self_issued_grant` raises for any sensitivity that requires approval. A self-issued grant records that a check ran; it is not authorization by an authority. For a durable identity with no grants supplied, the registry passes an empty list and the boundary denies the call.
 
-> **Not wired.** `agent_capability_approvals` and `CapabilityRepository.create_approval` have no production caller, so no approval is ever stored, and neither `ToolRegistry.execute` nor `MCPIntegration` passes approvals to `ToolBoundary.invoke`. Boundaries built by `build_tool_boundary` decide through `decide_without_approver`: any approval a caller supplies is ignored, and a grant that requires one is denied as `approval_unavailable` before the handler runs.
+> **Fail-closed approvals.** No approval persistence or approver exists, and neither `ToolRegistry.execute` nor `MCPIntegration` passes approvals to `ToolBoundary.invoke`. Boundaries built by `build_tool_boundary` decide through `decide_without_approver`: any approval a caller supplies is ignored, and a grant that requires one is denied as `approval_unavailable` before the handler runs.
 
 ## Budget ledger
 
@@ -109,7 +108,7 @@ A `CapabilityGrant` (`src/core/contracts/capabilities.py`) authorizes one tool f
 - identity: `tool_invocation_id` (unique), `run_id`, `task_id`, `attempt_id` (each a foreign key), `organization_id`;
 - request: `tool_name`, `tool_version`, `capability_scope`, `idempotency_key`, `replay_scope_tag` (nullable versioned `v1:` HMAC-SHA256 scope tag), redacted `input` with `input_sha256` and `input_trust`;
 - result: `status` (`requested`, `running`, `succeeded`, `failed`, `cancelled`, `timed_out`, `denied`), redacted `output` with `output_sha256` and `output_trust`, `error_code`, `status_reason`, `requested_at`, `completed_at`;
-- decision: `capability_decision_effect`, `capability_grant_id`, `capability_approval_id`, `capability_denial_reason`, `request_fingerprint`;
+- decision: `capability_decision_effect`, `capability_grant_id`, `capability_denial_reason`, `request_fingerprint`;
 - lease: `lease_owner_id`, `lease_expires_at`;
 - prompt binding: `producer_kind` (no default) and the four prompt digest columns, all set together or all null.
 

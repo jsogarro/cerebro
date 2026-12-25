@@ -201,7 +201,6 @@ async def test_an_invalid_input_row_persists_with_no_capability_decision(
     assert fetched is not None
     assert fetched.capability_decision_effect is None
     assert fetched.capability_grant_id is None
-    assert fetched.capability_approval_id is None
     assert fetched.capability_denial_reason is None
     assert fetched.request_fingerprint is None
     assert row.error_code == "invalid_input"
@@ -256,7 +255,6 @@ async def test_the_database_backstops_a_missing_decision_that_bypasses_the_repos
         output_sha256=None,
         capability_decision_effect=None,
         capability_grant_id=None,
-        capability_approval_id=None,
         capability_denial_reason=None,
         request_fingerprint=None,
         producer_kind="system",

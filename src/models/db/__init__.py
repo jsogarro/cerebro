@@ -9,7 +9,7 @@ from src.models.db.append_only import AppendOnlyViolationError
 from src.models.db.artifact import AgentArtifact
 from src.models.db.audit_log import AuditEventType, AuditLog, AuditSeverity
 from src.models.db.base import Base, BaseModel
-from src.models.db.capability import AgentCapabilityApproval, AgentCapabilityGrant
+from src.models.db.capability import AgentCapabilityGrant
 from src.models.db.claim_support import AgentClaimSupport
 from src.models.db.document_critique import CritiqueFinding, DocumentCritique
 from src.models.db.document_revision import DocumentRevision, RevisionItem
@@ -55,7 +55,6 @@ from src.models.db.workflow_checkpoint import WorkflowCheckpoint
 
 __all__ = [
     "AgentArtifact",
-    "AgentCapabilityApproval",
     "AgentCapabilityGrant",
     "AgentClaimSupport",
     "AgentEvaluationResult",

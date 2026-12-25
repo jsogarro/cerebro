@@ -52,7 +52,6 @@ NO_MAINTENANCE = frozenset(
         "research_projects",
         "agent_run_events",
         "agent_capability_grants",
-        "agent_capability_approvals",
         "agent_artifacts",
         "agent_tool_invocations",
         "agent_evidence",

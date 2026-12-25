@@ -8788,10 +8788,7 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
         load_run_provenance_records,
     )
     from src.models.db.base import Base
-    from src.models.db.capability import (  # noqa: F401
-        AgentCapabilityApproval,
-        AgentCapabilityGrant,
-    )
+    from src.models.db.capability import AgentCapabilityGrant  # noqa: F401
     from tests.integration.container_lifecycle import managed_postgres_container
 
     with managed_postgres_container(image="pgvector/pgvector:pg16") as container:

@@ -103,7 +103,6 @@ async def _applied_revision(database_url: str) -> str:
 NEW_TABLES = frozenset(
     {
         "agent_capability_grants",
-        "agent_capability_approvals",
         "agent_artifacts",
         "agent_tool_invocations",
         "agent_evidence",

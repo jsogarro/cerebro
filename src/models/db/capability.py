@@ -1,9 +1,9 @@
-"""Durable persistence for task-scoped capability grants and their approvals.
+"""Durable persistence for task-scoped capability grants.
 
-Mirrors ``src.core.contracts.capabilities.CapabilityGrant`` and
-``ApprovalRef``. Both tables are mutable ``BaseModel`` rows, not append-only:
-a grant or approval is a standing permission an operator can revise, unlike
-the evidence and claim-support records these grants ultimately authorize.
+Mirrors ``src.core.contracts.capabilities.CapabilityGrant``. Rows are mutable
+``BaseModel`` rows, not append-only: a grant is a standing permission an
+operator can revise, unlike the evidence and claim-support records these grants
+ultimately authorize.
 
 ``ck_agent_capability_grant_approval_required`` is the persistence half of the
 contract's construction-time guarantee
@@ -23,7 +23,6 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     String,
-    UniqueConstraint,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -119,68 +118,4 @@ class AgentCapabilityGrant(BaseModel):
         )
 
 
-class AgentCapabilityApproval(BaseModel):
-    """One human approval bound to one grant and one exact request fingerprint.
-
-    The ``(grant_id, request_fingerprint)`` uniqueness is what makes an
-    approval unreplayable against a different request: the fingerprint covers
-    every field of the request that determines authorization, so two distinct
-    requests can never share a row here.
-    """
-
-    __tablename__ = "agent_capability_approvals"
-
-    approval_id: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
-    grant_id: Mapped[str] = mapped_column(
-        String(255),
-        ForeignKey("agent_capability_grants.grant_id"),
-        nullable=False,
-        index=True,
-    )
-    organization_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(),
-        nullable=True,
-        index=True,
-        comment="Tenant organization boundary identifier; copied from the parent grant",
-    )
-
-    request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
-    approved_by: Mapped[str] = mapped_column(String(255), nullable=False)
-    approved_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False
-    )
-    expires_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False
-    )
-
-    contract_schema_version: Mapped[str] = mapped_column(
-        String(20),
-        nullable=False,
-        default=CONTRACT_SCHEMA_VERSION,
-        server_default=CONTRACT_SCHEMA_VERSION,
-    )
-
-    __table_args__ = (
-        UniqueConstraint(
-            "grant_id",
-            "request_fingerprint",
-            name="uq_agent_capability_approval_grant_fingerprint",
-        ),
-        CheckConstraint(
-            "length(request_fingerprint) = 64",
-            name="ck_agent_capability_approval_fingerprint_digest",
-        ),
-        CheckConstraint(
-            "expires_at > approved_at", name="ck_agent_capability_approval_window"
-        ),
-        Index("idx_agent_capability_approval_org", "organization_id", "grant_id"),
-    )
-
-    def __repr__(self) -> str:
-        return (
-            f"<AgentCapabilityApproval(approval_id={self.approval_id}, "
-            f"grant_id={self.grant_id})>"
-        )
-
-
-__all__ = ["AgentCapabilityApproval", "AgentCapabilityGrant"]
+__all__ = ["AgentCapabilityGrant"]

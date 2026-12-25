@@ -121,12 +121,11 @@ class ToolAuditStore(Protocol):
 
         ``capability_decision`` is here because without it no adapter to Wave
         3's ``ToolInvocationRepository`` can be written at all.
-        ``create_tool_invocation`` sources five columns from it —
+        ``create_tool_invocation`` sources four columns from it —
         ``capability_decision_effect``, ``capability_grant_id``,
-        ``capability_approval_id``, ``capability_denial_reason``, and
-        ``request_fingerprint`` — none of which is recoverable from the
-        ``ToolInvocation``, by design. The boundary holds the value; it had no
-        way to hand it over.
+        ``capability_denial_reason``, and ``request_fingerprint`` — none of
+        which is recoverable from the ``ToolInvocation``, by design. The
+        boundary holds the value; it had no way to hand it over.
 
         **``None`` is no longer reachable from the boundary.** This paragraph
         used to argue the opposite — that input validation "runs before
