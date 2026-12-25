@@ -103,7 +103,6 @@ class ReportGenerator:
         try:
             # Extract and validate input data
             input_data = await self._extract_input_data(request)
-            input_data = await self.prepare_citations(input_data)
 
             report = await self._build_report_structure(
                 input_data, request.configuration, report_id
@@ -171,14 +170,18 @@ class ReportGenerator:
                 raise ReportGenerationError(
                     "Project report requires its stored results to be loaded"
                 )
-            return projection.as_input_data()
-        if request.workflow_data:
-            return ReportSourceProjection.user_supplied(
+            input_data = projection.as_input_data()
+        elif request.workflow_data:
+            input_data = ReportSourceProjection.user_supplied(
                 self._validate_workflow_data(request.workflow_data)
             ).as_input_data()
-        raise ReportGenerationError(
-            "No report content provided: workflow_data is required"
-        )
+        else:
+            raise ReportGenerationError(
+                "No report content provided: workflow_data is required"
+            )
+        if request.run_id is None:
+            return await self.prepare_citations(input_data)
+        return input_data
 
     def _validate_workflow_data(self, data: dict[str, Any]) -> dict[str, Any]:
         """Require the identifying fields; leave everything else as supplied."""

@@ -904,8 +904,6 @@ async def _generate_report_task(
                         f"Run {request.run_id} has no verifiable final report"
                     )
                 input_data = {**input_data, **run_citation_input(request.run_id, bound)}
-            else:
-                input_data = await generator.prepare_citations(input_data)
             report = await generator._build_report_structure(
                 input_data,
                 request.configuration,
