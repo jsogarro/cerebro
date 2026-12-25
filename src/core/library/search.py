@@ -29,6 +29,7 @@ from src.repositories.tenant_scope import normalize_organization_id
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 
 DEFAULT_LIBRARY_SEARCH_K: Final[int] = 10
+LIBRARY_SEARCH_MAX_QUERY_CHARS: Final[int] = 2000
 LIBRARY_SIMILARITY_CUTOFF: Final[float] = 0.45
 LIBRARY_SEMANTIC_BOOST_FLOOR: Final[float] = 0.53
 MAX_UPLOAD_PASSAGES_PER_DOCUMENT: Final[int] = 3
@@ -62,7 +63,7 @@ class LibrarySearchInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
-    query: str = Field(min_length=1, max_length=2000)
+    query: str = Field(min_length=1, max_length=LIBRARY_SEARCH_MAX_QUERY_CHARS)
     k: int = Field(default=DEFAULT_LIBRARY_SEARCH_K, ge=1, le=50)
     year_start: int | None = None
     year_end: int | None = None
@@ -259,6 +260,7 @@ class SessionLibrarySearchBackend:
 __all__ = [
     "DEFAULT_LIBRARY_SEARCH_K",
     "LIBRARY_MIN_SPARE_INVOCATIONS",
+    "LIBRARY_SEARCH_MAX_QUERY_CHARS",
     "LIBRARY_SEMANTIC_BOOST_FLOOR",
     "LIBRARY_SIMILARITY_CUTOFF",
     "MAX_UPLOAD_PASSAGES_PER_DOCUMENT",

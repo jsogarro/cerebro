@@ -20,6 +20,7 @@ from typing import Any, Final
 from urllib.parse import urlsplit
 
 import orjson
+from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from structlog import get_logger
 
@@ -77,6 +78,7 @@ from src.core.contracts.pinning import PinnedComponentKind, PinnedVersions
 from src.core.contracts.trust import TrustClassification
 from src.core.library.search import (
     DEFAULT_LIBRARY_SEARCH_K,
+    LIBRARY_SEARCH_MAX_QUERY_CHARS,
     LibrarySearchInput,
 )
 from src.core.library.withhold import (
@@ -1367,14 +1369,25 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 include_uploads = False
                 uploads_skipped_reason = "no_cipher"
 
-        raw = await mcp.search_library(
-            LibrarySearchInput(
-                query=str(input_data.get("query") or ""),
+        library_query = str(input_data.get("query") or "").strip()[
+            :LIBRARY_SEARCH_MAX_QUERY_CHARS
+        ]
+        try:
+            library_request = LibrarySearchInput(
+                query=library_query,
                 k=DEFAULT_LIBRARY_SEARCH_K,
                 year_start=input_data.get("year_start"),
                 year_end=input_data.get("year_end"),
                 include_uploads=include_uploads,
-            ),
+            )
+        except ValidationError:
+            return _empty_library_turn(
+                skipped_reason="invalid_input",
+                uploads_skipped_reason=uploads_skipped_reason,
+            )
+
+        raw = await mcp.search_library(
+            library_request,
             identity=call_identity,
         )
         return _LibrarySearchTurn(

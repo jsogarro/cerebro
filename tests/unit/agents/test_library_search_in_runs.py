@@ -3033,3 +3033,155 @@ class TestUploadVerbatimWithholdingEscapedEchoes:
         assert matched_short is False
         assert short_escaped == "alpha beta gamma R&amp;D delta epsilon zeta"
 
+
+class TestLibrarySearchQueryValidationGuard:
+    """Overlong or invalid library inputs never fail the run or discard live results."""
+
+    @pytest.mark.asyncio
+    async def test_overlong_and_invalid_library_input_preserves_live_results(
+        self,
+    ) -> None:
+        import re
+
+        from src.agents.literature_review_agent import LiteratureReviewAgent
+        from src.agents.models import AgentTask
+        from src.core.library.search import LibrarySearchInput
+
+        live_source = {
+            "title": "Cryogenic Catalyst Breakthrough",
+            "authors": ["A. Researcher"],
+            "year": 2024,
+            "doi": "10.1000/live-cryo-2024",
+            "url": "https://example.org/live-cryo-2024",
+            "provider": "semantic_scholar",
+            "provider_id": "s2-live-1",
+            "abstract": "Cryogenic catalyst achieves record efficiency in controlled trials.",
+        }
+        seen_library_inputs: list[LibrarySearchInput] = []
+
+        class _StubMCP:
+            has_library_support = True
+
+            def has_grant(self, _tool: str, **_kw: Any) -> bool:
+                return True
+
+            def has_upload_cipher(self) -> bool:
+                return False
+
+            async def search_academic_sources(
+                self, *_args: Any, **_kw: Any
+            ) -> dict[str, Any]:
+                return {
+                    "success": True,
+                    "data_source": "mcp_tools",
+                    "sources": [dict(live_source)],
+                    "total_found": 1,
+                }
+
+            async def search_library(
+                self, request: LibrarySearchInput, **_kw: Any
+            ) -> dict[str, Any]:
+                seen_library_inputs.append(request)
+                return {
+                    "success": True,
+                    "sources": [],
+                    "source_evidence": {
+                        "recorded": [],
+                        "already_recorded": 0,
+                        "skipped": 0,
+                        "failed": [],
+                        "sources": [],
+                    },
+                    "upload_texts": {},
+                    "library_candidates": 0,
+                    "dropped_unverifiable": 0,
+                    "skipped_reason": None,
+                    "uploads_skipped_reason": None,
+                    "tool_invocation_id": None,
+                }
+
+            async def format_citations(self, *_args: Any, **_kw: Any) -> dict[str, Any]:
+                return {"success": True, "formatted_citations": []}
+
+        async def _reply_from_prompt(
+            prompt: str, _task: Any, **_kw: Any
+        ) -> tuple[str, float]:
+            refs = re.findall(r"Ref: ([^\n]+)", prompt)
+            assert refs, "Live source must reach the prompt"
+            return (
+                json.dumps(
+                    {
+                        "literature_analysis": {
+                            "key_findings": [
+                                {
+                                    "finding": "Cryogenic catalyst achieved record efficiency.",
+                                    "refs": [refs[0]],
+                                }
+                            ],
+                            "research_gaps": [],
+                            "methodologies_used": ["Controlled trial"],
+                            "quality_assessment": "High.",
+                        }
+                    }
+                ),
+                0.9,
+            )
+
+        agent = LiteratureReviewAgent(
+            config={
+                "mcp_integration": _StubMCP(),
+                "tool_allowlist": [
+                    "mcp.academic_search",
+                    "library.search",
+                    "mcp.format_citations",
+                ],
+            }
+        )
+        agent._send_with_routing = AsyncMock(side_effect=_reply_from_prompt)  # type: ignore[method-assign]
+
+        # Case 1: 2,001-character query -> truncated to 2,000 for library search; live results preserved
+        long_query = "cryogenic catalyst " + ("x" * 1982)
+        assert len(long_query) == 2001
+        res_long = await agent.execute(
+            AgentTask(
+                id="task-long-query",
+                agent_type="literature_review",
+                input_data={"query": long_query},
+                context={},
+            )
+        )
+        assert res_long.status == "success", res_long.output
+        assert len(seen_library_inputs) == 1
+        assert len(seen_library_inputs[0].query) == 2000
+        assert len(res_long.output["sources_found"]) == 1
+
+        # Case 2: invalid LibrarySearchInput (inverted year range) -> library skipped with reason, never raises ValidationError
+        seen_library_inputs.clear()
+        res_bad_years = await agent.execute(
+            AgentTask(
+                id="task-bad-years",
+                agent_type="literature_review",
+                input_data={
+                    "query": "cryogenic catalyst",
+                    "year_start": 2025,
+                    "year_end": 2020,
+                },
+                context={},
+            )
+        )
+        assert res_bad_years.output.get("error_type") != "ValidationError"
+        assert seen_library_inputs == []
+        assert (
+            res_bad_years.output["selection_diagnostics"]["library_skipped_reason"]
+            == "invalid_input"
+        )
+
+        turn_blank = await agent._search_library_sources(
+            {"query": "   "},
+            None,
+            call_identity=ToolCallIdentity.unbound(label="blank-query"),
+        )
+        assert turn_blank.skipped_reason == "invalid_input"
+        assert seen_library_inputs == []
+
+
