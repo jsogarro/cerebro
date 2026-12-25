@@ -481,9 +481,7 @@ def crossref_record_matches_doi(
             return False, None
         return True, matched_key
     crossref_canon = doi_lookup_key(record.get("crossref_doi"))
-    return (
-        crossref_canon is not None and crossref_canon == expected_canon_doi
-    ), None
+    return (crossref_canon is not None and crossref_canon == expected_canon_doi), None
 
 
 def crossref_record_matches_title(

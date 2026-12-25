@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Final
 from urllib.parse import urlsplit
 
+import httpx
 import orjson
 from sqlalchemy.exc import SQLAlchemyError
 from structlog import get_logger
@@ -110,6 +111,18 @@ _PASSAGE_READ_ERRORS: Final[tuple[type[BaseException], ...]] = (
     SourcePurgedError,
 )
 _BACKGROUND_FETCH_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
+
+
+_DOI_LOOKUP_ERRORS: Final[tuple[type[BaseException], ...]] = (
+    httpx.HTTPError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    LookupError,
+    TimeoutError,
+    SQLAlchemyError,
+)
 
 
 def _consume_task_exception(task: asyncio.Task[Any]) -> None:
@@ -1484,11 +1497,8 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             return "failed", None
         if not lookup.get("resolved"):
             reason = lookup.get("reason")
-            if reason == "not_found":
-                return "not_found", None
-            if reason == "skipped_cap":
-                return "skipped_cap", None
-            return "failed", None
+            status = reason if reason in ("not_found", "skipped_cap") else "failed"
+            return status, None
         raw_eid = lookup.get("evidence_id")
         evidence_id = raw_eid if isinstance(raw_eid, str) and raw_eid else None
         record = lookup.get("record")
@@ -1497,25 +1507,22 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         doi_ok, matched_key = crossref_record_matches_doi(record, canon_doi)
         if not doi_ok:
             return "doi_mismatch", evidence_id
-        if not crossref_record_matches_title(
-            record, source.get("title"), matched_key=matched_key
-        ):
-            return "title_mismatch", evidence_id
-        return "confirmed", evidence_id
+        status = (
+            "confirmed"
+            if crossref_record_matches_title(
+                record, source.get("title"), matched_key=matched_key
+            )
+            else "title_mismatch"
+        )
+        return status, evidence_id
 
-    async def _confirm_cited_source_dois(
-        self, validated: ValidatedFindings, task: AgentTask
-    ) -> list[dict[str, Any]]:
-        """Resolve DOIs of cited sources (most-cited first) via MCPIntegration.resolve_doi."""
-        if not validated.sources_cited:
-            return []
-
+    @staticmethod
+    def _order_cited_sources(validated: ValidatedFindings) -> list[dict[str, Any]]:
         cite_counts: dict[str, int] = defaultdict(int)
         for finding in validated.finding_sources:
             for ref in finding.get("refs", ()):
                 if isinstance(ref, str) and (norm := render_prompt_ref(ref)):
                     cite_counts[norm] += 1
-
         ordered = sorted(
             enumerate(validated.sources_cited),
             key=lambda item: (
@@ -1528,88 +1535,77 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 item[0],
             ),
         )
+        return [source for _, source in ordered]
 
+    async def _confirm_single_cited_source(
+        self,
+        source: dict[str, Any],
+        call_identity: ToolCallIdentity,
+        lookup_cache: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        raw_doi = RetrievedSource.from_record(source).doi
+        if not raw_doi:
+            return {
+                "ref": source.get("ref"),
+                "doi": None,
+                "status": "no_doi",
+                "evidence_id": None,
+            }
+        canon_doi = normalize_doi(raw_doi)
+        if canon_doi is None or self.mcp_integration is None:
+            return {
+                "ref": source.get("ref"),
+                "doi": canon_doi,
+                "status": "failed",
+                "evidence_id": None,
+            }
+
+        if canon_doi in lookup_cache:
+            lookup: Any = lookup_cache[canon_doi]
+        else:
+            try:
+                lookup = await self.mcp_integration.resolve_doi(
+                    canon_doi, identity=call_identity
+                )
+            except (BudgetExceededError, asyncio.CancelledError):
+                raise
+            except _DOI_LOOKUP_ERRORS as error:
+                self.log_warning(
+                    f"DOI confirmation failed for {canon_doi}: {type(error).__name__}"
+                )
+                return {
+                    "ref": source.get("ref"),
+                    "doi": canon_doi,
+                    "status": "failed",
+                    "evidence_id": None,
+                }
+            if isinstance(lookup, dict) and (
+                lookup.get("resolved") or lookup.get("reason") == "not_found"
+            ):
+                lookup_cache[canon_doi] = lookup
+
+        status, evidence_id = self._classify_doi_confirmation(source, canon_doi, lookup)
+        return {
+            "ref": source.get("ref"),
+            "doi": canon_doi,
+            "status": status,
+            "evidence_id": evidence_id,
+        }
+
+    async def _confirm_cited_source_dois(
+        self, validated: ValidatedFindings, task: AgentTask
+    ) -> list[dict[str, Any]]:
+        """Resolve DOIs of cited sources (most-cited first) via MCPIntegration.resolve_doi."""
+        if not validated.sources_cited:
+            return []
         call_identity = _CURRENT_CALL_IDENTITY.get() or self._resolve_call_identity(
             task
         )
-        entries: list[dict[str, Any]] = []
         lookup_cache: dict[str, dict[str, Any]] = {}
-
-        for _, source in ordered:
-            raw_doi = RetrievedSource.from_record(source).doi
-            if not raw_doi:
-                entries.append(
-                    {
-                        "ref": source.get("ref"),
-                        "doi": None,
-                        "status": "no_doi",
-                        "evidence_id": None,
-                    }
-                )
-                continue
-
-            canon_doi = normalize_doi(raw_doi)
-            if canon_doi is None:
-                entries.append(
-                    {
-                        "ref": source.get("ref"),
-                        "doi": None,
-                        "status": "failed",
-                        "evidence_id": None,
-                    }
-                )
-                continue
-
-            if self.mcp_integration is None:
-                entries.append(
-                    {
-                        "ref": source.get("ref"),
-                        "doi": canon_doi,
-                        "status": "failed",
-                        "evidence_id": None,
-                    }
-                )
-                continue
-
-            if canon_doi in lookup_cache:
-                lookup: Any = lookup_cache[canon_doi]
-            else:
-                try:
-                    lookup = await self.mcp_integration.resolve_doi(
-                        canon_doi, identity=call_identity
-                    )
-                except (BudgetExceededError, asyncio.CancelledError):
-                    raise
-                except Exception as error:
-                    self.log_warning(
-                        f"DOI confirmation failed for {canon_doi}: {type(error).__name__}"
-                    )
-                    entries.append(
-                        {
-                            "ref": source.get("ref"),
-                            "doi": canon_doi,
-                            "status": "failed",
-                            "evidence_id": None,
-                        }
-                    )
-                    continue
-                if isinstance(lookup, dict) and (
-                    lookup.get("resolved") or lookup.get("reason") == "not_found"
-                ):
-                    lookup_cache[canon_doi] = lookup
-
-            status, evidence_id = self._classify_doi_confirmation(
-                source, canon_doi, lookup
-            )
-            entries.append(
-                {
-                    "ref": source.get("ref"),
-                    "doi": canon_doi,
-                    "status": status,
-                    "evidence_id": evidence_id,
-                }
-            )
-        return entries
+        return [
+            await self._confirm_single_cited_source(source, call_identity, lookup_cache)
+            for source in self._order_cited_sources(validated)
+        ]
 
     @staticmethod
     def _choose_passage_window_chars(

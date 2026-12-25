@@ -233,7 +233,11 @@ async def _seed_crossref_evidence(
         status=invocation_status,
         capability_scope=tool_name,
         idempotency_key=f"idem-{inv_id}",
-        input={"doi": str(record.get("requested_doi") or record.get("crossref_doi") or "10.1000/x")},
+        input={
+            "doi": str(
+                record.get("requested_doi") or record.get("crossref_doi") or "10.1000/x"
+            )
+        },
         input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
         output={"resolved": True, "record": record}
         if invocation_status is ToolInvocationStatus.SUCCEEDED
@@ -472,7 +476,11 @@ async def test_0_mints_through_route_with_crossref_evidence_provenance(
     (record,) = bound.minted
     assert record.status is CitationStatus.MINTED
     assert [a.value for a in record.metadata.authors] == ["Fowler", "Kitaev"]
-    for sourced in (*record.metadata.authors, record.metadata.year, record.metadata.doi):
+    for sourced in (
+        *record.metadata.authors,
+        record.metadata.year,
+        record.metadata.doi,
+    ):
         assert sourced is not None
         assert sourced.provenance is MetadataProvenance.REGISTRY
         assert sourced.evidence_id == "ev-crossref-1"
@@ -1171,9 +1179,7 @@ async def test_10_hostile_record_inert_in_pdf(tmp_path: Path) -> None:
         assert ctrl not in pdf_text
 
 
-def _patch_crossref_transport(
-    monkeypatch: pytest.MonkeyPatch, handler: Any
-) -> None:
+def _patch_crossref_transport(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:
     """Stub httpx transport inside CitationTool below the real ToolBoundary."""
     original_init = CitationTool.__init__
 
@@ -1318,9 +1324,7 @@ async def test_11_no_run_id_confirmed_and_rebuilt_all_entry_points(
         title="Unbound Supplied Report",
         query="computing history",
         formats=["html", "markdown"],
-        workflow_data={
-            "aggregated_results": {"citations": _four_unbound_references()}
-        },
+        workflow_data={"aggregated_results": {"citations": _four_unbound_references()}},
     )
     async with run_db() as session:
         tasks = BackgroundTasks()
@@ -1542,7 +1546,9 @@ async def test_13_no_run_id_hostile_supplied_citation_never_reaches_output(
                 "citations": [
                     {
                         "title": "Clean Crossref Paper Title",
-                        "authors": ["<script>supplied_evil()</script>[x](https://bad.invalid)"],
+                        "authors": [
+                            "<script>supplied_evil()</script>[x](https://bad.invalid)"
+                        ],
                         "year": 1999,
                         "doi": "10.1000/clean",
                     },
@@ -1573,4 +1579,3 @@ async def test_13_no_run_id_hostile_supplied_citation_never_reaches_output(
     assert "CleanAuthor, C." in md
     assert "1 reference not shown" in html
     assert "1 reference not shown" in md
-

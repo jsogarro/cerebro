@@ -12,12 +12,13 @@ from __future__ import annotations
 import json
 import uuid
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -50,6 +51,8 @@ from src.core.contracts.citation import (
 )
 from src.core.secret_settings import configured_secret_map
 from src.core.tools.secrets import MappingSecretProvider
+from src.models.db.artifact import AgentArtifact
+from src.models.db.evidence import AgentEvidence
 from src.models.db.tool_invocation import AgentToolInvocation
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.evidence_repository import EvidenceRepository
@@ -66,17 +69,26 @@ _SNAPSHOT_READ_ERRORS = (
     SnapshotNotFoundError,
     SourcePurgedError,
 )
+_UNBOUND_LOOKUP_ERRORS = (
+    httpx.HTTPError,
+    OSError,
+    RuntimeError,
+    ValueError,
+    TypeError,
+    LookupError,
+    TimeoutError,
+)
 
 
 def _extract_author_families(record: Mapping[str, Any]) -> list[str]:
     raw_families = record.get("author_families")
     if not isinstance(raw_families, list):
         return []
-    families: list[str] = []
-    for item in raw_families:
-        if isinstance(item, str) and (cleaned := item.strip()):
-            families.append(cleaned)
-    return families
+    return [
+        cleaned
+        for item in raw_families
+        if isinstance(item, str) and (cleaned := item.strip())
+    ]
 
 
 def _extract_year_string(record: Mapping[str, Any]) -> str | None:
@@ -166,56 +178,26 @@ async def _succeeded_resolve_doi_invocations(
     return set(result.scalars().all())
 
 
-async def preload_run_crossref_metadata(
-    session: AsyncSession,
-    *,
-    run_id: str,
-    organization_id: uuid.UUID | str,
-    snapshot_root: Path | None = None,
-) -> MetadataSource:
-    """Preload Crossref-confirmed metadata candidates keyed by supporting evidence id."""
-    normalized_org = normalize_organization_id(organization_id)
-    evidence_repo = EvidenceRepository(session)
-    artifact_repo = ArtifactRepository(session)
+def _is_valid_snapshot_artifact(
+    row: AgentEvidence, artifacts_by_id: Mapping[str, AgentArtifact]
+) -> AgentArtifact | None:
+    artifact = artifacts_by_id.get(row.snapshot_artifact_id)
+    if (
+        artifact is None
+        or artifact.content_sha256 != row.content_sha256
+        or artifact.status == ArtifactStatus.INVALIDATED.value
+    ):
+        return None
+    return artifact
 
-    evidence_rows = await evidence_repo.list_evidence_for_run(
-        run_id, organization_id=normalized_org
-    )
-    if not evidence_rows:
-        return lambda _digests: {}
 
-    artifacts = await artifact_repo.list_artifacts_for_run(
-        run_id, organization_id=normalized_org
-    )
-    artifacts_by_id = {a.artifact_id: a for a in artifacts}
-
-    candidate_inv_ids = {
-        row.producer_tool_invocation_id
-        for row in evidence_rows
-        if row.source_type == SourceType.API_RESPONSE.value
-        and row.producer_tool_invocation_id
-    }
-    valid_inv_ids = await _succeeded_resolve_doi_invocations(
-        session,
-        run_id=run_id,
-        organization_id=normalized_org,
-        invocation_ids=candidate_inv_ids,
-    )
-    if not valid_inv_ids:
-        return lambda _digests: {}
-
-    store = FilesystemSnapshotStore(
-        root=snapshot_root or Path(settings.SOURCE_SNAPSHOT_DIR)
-    )
-    acquisition = SourceAcquisitionService(
-        boundary=None,
-        store=store,
-        artifacts=artifact_repo,
-        evidence=evidence_repo,
-        secret_provider=MappingSecretProvider(configured_secret_map()),
-        clock=lambda: datetime.now(UTC),
-    )
-
+async def _load_crossref_records_for_run(
+    evidence_rows: Sequence[AgentEvidence],
+    artifacts_by_id: Mapping[str, AgentArtifact],
+    valid_inv_ids: set[str],
+    acquisition: SourceAcquisitionService,
+    organization_id: str,
+) -> tuple[dict[str, list[tuple[str, dict[str, Any]]]], set[str]]:
     crossref_by_doi: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
     crossref_evidence_ids: set[str] = set()
 
@@ -223,18 +205,12 @@ async def preload_run_crossref_metadata(
         if (
             row.source_type != SourceType.API_RESPONSE.value
             or row.producer_tool_invocation_id not in valid_inv_ids
-        ):
-            continue
-        artifact = artifacts_by_id.get(row.snapshot_artifact_id)
-        if (
-            artifact is None
-            or artifact.content_sha256 != row.content_sha256
-            or artifact.status == ArtifactStatus.INVALIDATED.value
+            or _is_valid_snapshot_artifact(row, artifacts_by_id) is None
         ):
             continue
         try:
             raw_text = await acquisition.read_excerpt(
-                evidence_from_row(row), organization_id=str(normalized_org)
+                evidence_from_row(row), organization_id=organization_id
             )
             parsed = json.loads(raw_text)
         except _SNAPSHOT_READ_ERRORS as error:
@@ -253,50 +229,113 @@ async def preload_run_crossref_metadata(
         crossref_evidence_ids.add(row.evidence_id)
         crossref_by_doi[crossref_canon].append((row.evidence_id, parsed))
 
+    return crossref_by_doi, crossref_evidence_ids
+
+
+def _match_supporting_row_candidates(
+    row: AgentEvidence,
+    artifacts_by_id: Mapping[str, AgentArtifact],
+    crossref_by_doi: Mapping[str, list[tuple[str, dict[str, Any]]]],
+) -> tuple[MetadataCandidate, ...]:
+    artifact = _is_valid_snapshot_artifact(row, artifacts_by_id)
+    if artifact is None:
+        return ()
+    bib = (artifact.metadata_ or {}).get("bibliography")
+    if not isinstance(bib, Mapping):
+        return ()
+    source_doi = canonical_doi(
+        bib.get("doi") if isinstance(bib.get("doi"), str) else None
+    )
+    source_title = bib.get("title")
+    if (
+        source_doi is None
+        or not isinstance(source_title, str)
+        or not source_title.strip()
+    ):
+        return ()
+
+    matched: list[MetadataCandidate] = []
+    for crossref_eid, record in crossref_by_doi.get(source_doi, ()):
+        doi_ok, matched_key = crossref_record_matches_doi(record, source_doi)
+        if not doi_ok or not crossref_record_matches_title(
+            record, source_title, matched_key=matched_key
+        ):
+            continue
+        matched.extend(
+            _candidates_from_crossref_record(record, crossref_evidence_id=crossref_eid)
+        )
+    return tuple(matched)
+
+
+async def preload_run_crossref_metadata(
+    session: AsyncSession,
+    *,
+    run_id: str,
+    organization_id: uuid.UUID | str,
+    snapshot_root: Path | None = None,
+) -> MetadataSource:
+    """Preload Crossref-confirmed metadata candidates keyed by supporting evidence id."""
+    normalized_org = normalize_organization_id(organization_id)
+    evidence_repo = EvidenceRepository(session)
+    artifact_repo = ArtifactRepository(session)
+
+    evidence_rows = await evidence_repo.list_evidence_for_run(
+        run_id, organization_id=normalized_org
+    )
+    if not evidence_rows:
+        return lambda _digests: {}
+
+    candidate_inv_ids = {
+        row.producer_tool_invocation_id
+        for row in evidence_rows
+        if row.source_type == SourceType.API_RESPONSE.value
+        and row.producer_tool_invocation_id
+    }
+    valid_inv_ids = await _succeeded_resolve_doi_invocations(
+        session,
+        run_id=run_id,
+        organization_id=normalized_org,
+        invocation_ids=candidate_inv_ids,
+    )
+    if not valid_inv_ids:
+        return lambda _digests: {}
+
+    artifacts = await artifact_repo.list_artifacts_for_run(
+        run_id, organization_id=normalized_org
+    )
+    artifacts_by_id = {a.artifact_id: a for a in artifacts}
+    store = FilesystemSnapshotStore(
+        root=snapshot_root or Path(settings.SOURCE_SNAPSHOT_DIR)
+    )
+    acquisition = SourceAcquisitionService(
+        boundary=None,
+        store=store,
+        artifacts=artifact_repo,
+        evidence=evidence_repo,
+        secret_provider=MappingSecretProvider(configured_secret_map()),
+        clock=lambda: datetime.now(UTC),
+    )
+
+    crossref_by_doi, crossref_evidence_ids = await _load_crossref_records_for_run(
+        evidence_rows,
+        artifacts_by_id,
+        valid_inv_ids,
+        acquisition,
+        str(normalized_org),
+    )
     if not crossref_by_doi:
         return lambda _digests: {}
 
-    preloaded: dict[str, tuple[MetadataCandidate, ...]] = {}
-    for row in evidence_rows:
-        if row.evidence_id in crossref_evidence_ids:
-            continue
-        artifact = artifacts_by_id.get(row.snapshot_artifact_id)
-        if (
-            artifact is None
-            or artifact.content_sha256 != row.content_sha256
-            or artifact.status == ArtifactStatus.INVALIDATED.value
-        ):
-            continue
-        bib = (artifact.metadata_ or {}).get("bibliography")
-        if not isinstance(bib, Mapping):
-            continue
-        source_doi = canonical_doi(
-            bib.get("doi") if isinstance(bib.get("doi"), str) else None
-        )
-        source_title = bib.get("title")
-        if (
-            source_doi is None
-            or not isinstance(source_title, str)
-            or not source_title.strip()
-        ):
-            continue
-
-        matched_candidates: list[MetadataCandidate] = []
-        for crossref_eid, record in crossref_by_doi.get(source_doi, ()):
-            doi_ok, matched_key = crossref_record_matches_doi(record, source_doi)
-            if not doi_ok:
-                continue
-            if not crossref_record_matches_title(
-                record, source_title, matched_key=matched_key
-            ):
-                continue
-            matched_candidates.extend(
-                _candidates_from_crossref_record(
-                    record, crossref_evidence_id=crossref_eid
-                )
+    preloaded = {
+        row.evidence_id: matched
+        for row in evidence_rows
+        if row.evidence_id not in crossref_evidence_ids
+        and (
+            matched := _match_supporting_row_candidates(
+                row, artifacts_by_id, crossref_by_doi
             )
-        if matched_candidates:
-            preloaded[row.evidence_id] = tuple(matched_candidates)
+        )
+    }
 
     def _source(
         digests: Mapping[str, str],
@@ -334,7 +373,9 @@ def _rebuild_citation_from_crossref(
     _, display_doi = doi_pair
     raw_title = record.get("title")
     title = (
-        raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else "Untitled"
+        raw_title.strip()
+        if isinstance(raw_title, str) and raw_title.strip()
+        else "Untitled"
     )
     raw_journal = record.get("journal")
     journal = (
@@ -361,105 +402,101 @@ async def _close_unbound_integration(integration: MCPIntegration) -> None:
                 await http_client.aclose()
 
 
+def _evaluate_unbound_lookup(
+    entry: Mapping[str, Any], canon: str, lookup: Any, *, position: int
+) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(lookup, Mapping) or not lookup.get("resolved"):
+        reason = lookup.get("reason") if isinstance(lookup, Mapping) else None
+        if reason in ("not_found", "skipped_cap"):
+            return None, str(reason)
+        return None, "lookup_failed"
+
+    record = lookup.get("record")
+    if not isinstance(record, Mapping):
+        return None, "lookup_failed"
+
+    doi_ok, matched_key = crossref_record_matches_doi(record, canon)
+    if not doi_ok:
+        return None, "doi_mismatch"
+
+    supplied_title = entry.get("title") if isinstance(entry.get("title"), str) else None
+    if not crossref_record_matches_title(
+        record, supplied_title, matched_key=matched_key
+    ):
+        return None, "title_mismatch"
+
+    rebuilt = _rebuild_citation_from_crossref(record, position=position)
+    return (rebuilt, None) if rebuilt is not None else (None, "lookup_failed")
+
+
+async def _confirm_unbound_entry(
+    entry: Mapping[str, Any],
+    canon: str,
+    integration: MCPIntegration,
+    *,
+    position: int,
+) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        lookup = await integration.resolve_doi(canon)
+    except _UNBOUND_LOOKUP_ERRORS as error:
+        logger.warning(
+            "unbound_report_doi_lookup_failed",
+            position=position,
+            error_type=type(error).__name__,
+        )
+        return None, "lookup_failed"
+    return _evaluate_unbound_lookup(entry, canon, lookup, position=position)
+
+
 async def confirm_unbound_citations(
     input_data: dict[str, Any],
     *,
     mcp_integration: MCPIntegration | None = None,
 ) -> dict[str, Any]:
-    """Confirm references on a no-run-id report through Crossref and record gaps.
-
-    Confirmed references are rebuilt solely from the Crossref record. Every
-    other reference is removed from ``aggregated_results.citations`` and
-    recorded in ``citation_gaps`` with its 0-based input ``position`` and
-    ``reason`` (never copying supplied text).
-    """
-    if input_data.get("citation_binding") == "run_bound":
-        return input_data
-
+    """Confirm references on a no-run-id report through Crossref and record gaps."""
     raw_results = input_data.get("aggregated_results")
-    if not isinstance(raw_results, Mapping):
-        return input_data
-    raw_citations = raw_results.get("citations")
-    if not isinstance(raw_citations, list) or not raw_citations:
+    raw_citations = (
+        raw_results.get("citations") if isinstance(raw_results, Mapping) else None
+    )
+    if (
+        input_data.get("citation_binding") == "run_bound"
+        or not isinstance(raw_results, Mapping)
+        or not isinstance(raw_citations, list)
+        or not raw_citations
+    ):
         return input_data
 
     cap = settings.DOI_LOOKUPS_PER_RUN
     attempts = 0
     confirmed: list[dict[str, Any]] = []
     gaps: list[dict[str, Any]] = []
-
     owned_integration: MCPIntegration | None = None
     active_integration = mcp_integration
 
-    def _gap(position: int, reason: str) -> None:
-        gaps.append({"position": position, "reason": reason, "detail": ""})
-
     try:
         for position, entry in enumerate(raw_citations):
-            if not isinstance(entry, Mapping):
-                _gap(position, "no_doi")
-                continue
-
-            raw_doi = entry.get("doi")
+            raw_doi = entry.get("doi") if isinstance(entry, Mapping) else None
             canon = normalize_doi(raw_doi) if isinstance(raw_doi, str) else None
-            if canon is None:
-                _gap(position, "no_doi")
+            if canon is None or not isinstance(entry, Mapping):
+                gaps.append({"position": position, "reason": "no_doi", "detail": ""})
                 continue
-
             if attempts >= cap:
-                _gap(position, "skipped_cap")
+                gaps.append(
+                    {"position": position, "reason": "skipped_cap", "detail": ""}
+                )
                 continue
-
             if active_integration is None:
                 owned_integration = MCPIntegration(enable_fallback=False)
                 active_integration = owned_integration
 
             attempts += 1
-            try:
-                lookup = await active_integration.resolve_doi(canon)
-            except Exception as error:  # slop-ok: swallowed-exception lookup failure must degrade to a gap, never fail the report
-                logger.warning(
-                    "unbound_report_doi_lookup_failed",
-                    position=position,
-                    error_type=type(error).__name__,
-                )
-                _gap(position, "lookup_failed")
-                continue
-
-            if not isinstance(lookup, Mapping) or not lookup.get("resolved"):
-                reason = lookup.get("reason") if isinstance(lookup, Mapping) else None
-                if reason == "not_found":
-                    _gap(position, "not_found")
-                elif reason == "skipped_cap":
-                    _gap(position, "skipped_cap")
-                else:
-                    _gap(position, "lookup_failed")
-                continue
-
-            record = lookup.get("record")
-            if not isinstance(record, Mapping):
-                _gap(position, "lookup_failed")
-                continue
-
-            doi_ok, matched_key = crossref_record_matches_doi(record, canon)
-            if not doi_ok:
-                _gap(position, "doi_mismatch")
-                continue
-
-            supplied_title = (
-                entry.get("title") if isinstance(entry.get("title"), str) else None
+            rebuilt, gap_reason = await _confirm_unbound_entry(
+                entry, canon, active_integration, position=position
             )
-            if not crossref_record_matches_title(
-                record, supplied_title, matched_key=matched_key
-            ):
-                _gap(position, "title_mismatch")
-                continue
-
-            rebuilt = _rebuild_citation_from_crossref(record, position=position)
-            if rebuilt is None:
-                _gap(position, "lookup_failed")
-                continue
-            confirmed.append(rebuilt)
+            if rebuilt is not None:
+                confirmed.append(rebuilt)
+            elif gap_reason is not None:
+                gaps.append({"position": position, "reason": gap_reason, "detail": ""})
     finally:
         if owned_integration is not None:
             await _close_unbound_integration(owned_integration)

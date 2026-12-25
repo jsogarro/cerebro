@@ -404,17 +404,14 @@ class LaTeXExporter:
     def _format_link_latex(self, citation: Citation) -> str:
         """A DOI or URL as a link when it is a plain one, else as escaped text."""
         doi = _DOI_PREFIX.sub("", citation.doi or "", count=1).strip()
-        if (
-            _SAFE_DOI.fullmatch(doi)
-            and not any(unicodedata.category(ch).startswith("C") for ch in doi)
+        if _SAFE_DOI.fullmatch(doi) and not any(
+            unicodedata.category(ch).startswith("C") for ch in doi
         ):
             return f"DOI: \\url{{https://doi.org/{self._url_argument(doi)}}}"
         if (
             citation.url
             and _SAFE_URL.fullmatch(citation.url)
-            and not any(
-                unicodedata.category(ch).startswith("C") for ch in citation.url
-            )
+            and not any(unicodedata.category(ch).startswith("C") for ch in citation.url)
         ):
             return f"\\url{{{self._url_argument(citation.url)}}}"
         text = citation.doi or citation.url

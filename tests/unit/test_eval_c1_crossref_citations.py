@@ -54,4 +54,6 @@ def test_offline_dry_check_prints_before_after_tables_and_json(tmp_path: Path) -
 def test_live_mode_requires_database_url() -> None:
     proc = _run_script("--live")
     assert proc.returncode == 2
-    assert "database-url" in proc.stderr.lower() or "database_url" in proc.stderr.lower()
+    assert (
+        "database-url" in proc.stderr.lower() or "database_url" in proc.stderr.lower()
+    )

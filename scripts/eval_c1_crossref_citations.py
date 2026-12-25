@@ -27,6 +27,7 @@ import os
 import sys
 import tempfile
 from collections import Counter
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -47,9 +48,8 @@ if "--live" not in sys.argv:
 elif not any(
     arg == "--database-url" or arg.startswith("--database-url=") for arg in sys.argv
 ) and not os.environ.get("DATABASE_URL"):
-    print(
-        "Error: --live requires --database-url or DATABASE_URL in the environment.",
-        file=sys.stderr,
+    sys.stderr.write(
+        "Error: --live requires --database-url or DATABASE_URL in the environment.\n"
     )
     raise SystemExit(2)
 
@@ -105,10 +105,25 @@ from src.repositories.tool_invocation_repository import (  # noqa: E402
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
 
 
+@dataclass(frozen=True)
+class _LiveCheckConfig:
+    database_url: str
+    snapshot_dir: Path
+    organization_id: UUID | None
+    max_citations: int
+    max_runs: int
+    max_projects: int
+
+
 def _status_counts(bound: Any) -> dict[str, int]:
     counts: Counter[str] = Counter()
     if bound is None:
-        return {"minted": 0, "minted_partial": 0, "incomplete": 0, "metadata_missing": 0}
+        return {
+            "minted": 0,
+            "minted_partial": 0,
+            "incomplete": 0,
+            "metadata_missing": 0,
+        }
     for rec in bound.result.records:
         counts[rec.status.value] += 1
     for gap in bound.result.gaps:
@@ -478,128 +493,131 @@ async def _run_offline_dry_check(max_citations: int) -> dict[str, Any]:
     }
 
 
-async def _run_live_owner_check(
-    *,
-    database_url: str,
-    snapshot_dir: Path,
-    organization_id: UUID | None,
-    max_citations: int,
-    max_runs: int,
-    max_projects: int,
-) -> dict[str, Any]:
-    engine = create_async_engine(database_url)
-    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
-
+async def _screen_live_runs(
+    session: AsyncSession, cfg: _LiveCheckConfig
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Counter[str]]:
     minted_rows: list[dict[str, Any]] = []
     run_stats: list[dict[str, Any]] = []
-    project_rows: list[dict[str, Any]] = []
     coverage_gaps: Counter[str] = Counter()
 
+    run_query = (
+        select(AgentRun)
+        .where(AgentRun.status == "succeeded")
+        .order_by(AgentRun.created_at.desc())
+        .limit(cfg.max_runs)
+    )
+    if cfg.organization_id is not None:
+        run_query = run_query.where(AgentRun.organization_id == cfg.organization_id)
+    runs = list((await session.execute(run_query)).scalars().all())
+
+    for run in runs:
+        if run.organization_id is None:
+            continue
+        preloaded = await preload_run_crossref_metadata(
+            session,
+            run_id=run.run_id,
+            organization_id=run.organization_id,
+            snapshot_root=cfg.snapshot_dir,
+        )
+        bound = await bind_run_citations(
+            session,
+            run_id=run.run_id,
+            organization_id=run.organization_id,
+            metadata_source=preloaded,
+        )
+        if bound is not None:
+            remaining = cfg.max_citations - len(minted_rows)
+            if remaining > 0:
+                minted_rows.extend(
+                    _minted_rows_from_bound(run.run_id, bound)[:remaining]
+                )
+            coverage_gaps.update(gap.reason.value for gap in bound.result.gaps)
+
+        inv_rows = list(
+            (
+                await session.execute(
+                    select(AgentToolInvocation).where(
+                        AgentToolInvocation.run_id == run.run_id,
+                        AgentToolInvocation.organization_id == run.organization_id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        doi_lookups = sum(1 for i in inv_rows if i.tool_name == TOOL_RESOLVE_DOI)
+        run_stats.append(
+            {
+                "run_id": run.run_id,
+                "doi_lookups": doi_lookups,
+                "agent_tool_invocations": len(inv_rows) - doi_lookups,
+            }
+        )
+    return minted_rows, run_stats, coverage_gaps
+
+
+async def _screen_live_projects(
+    session: AsyncSession, cfg: _LiveCheckConfig
+) -> list[dict[str, Any]]:
+    proj_query = (
+        select(ResearchProject)
+        .where(
+            ResearchProject.status == ProjectStatus.COMPLETED,
+            ResearchProject.deleted_at.is_(None),
+        )
+        .order_by(ResearchProject.created_at.desc())
+        .limit(cfg.max_projects)
+    )
+    if cfg.organization_id is not None:
+        proj_query = proj_query.where(
+            ResearchProject.organization_id == cfg.organization_id
+        )
+    projects = list((await session.execute(proj_query)).scalars().all())
+
+    project_rows: list[dict[str, Any]] = []
+    for project in projects:
+        res_rows = list(
+            (
+                await session.execute(
+                    select(ResearchResult.content)
+                    .where(
+                        ResearchResult.project_id == project.id,
+                        ResearchResult.result_type == "citation",
+                        ResearchResult.deleted_at.is_(None),
+                    )
+                    .order_by(ResearchResult.created_at, ResearchResult.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not res_rows:
+            continue
+        confirmed = await confirm_unbound_citations(
+            {"aggregated_results": {"citations": list(res_rows)}}
+        )
+        gap_counts = dict(
+            Counter(g["reason"] for g in confirmed.get("citation_gaps", []))
+        )
+        project_rows.append(
+            {
+                "project_id": str(project.id),
+                "title": project.title,
+                "references_before": len(res_rows),
+                "references_after": len(confirmed["aggregated_results"]["citations"]),
+                "gap_reasons": gap_counts,
+            }
+        )
+    return project_rows
+
+
+async def _run_live_owner_check(cfg: _LiveCheckConfig) -> dict[str, Any]:
+    engine = create_async_engine(cfg.database_url)
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
     async with factory() as session:
-        run_query = (
-            select(AgentRun)
-            .where(AgentRun.status == "succeeded")
-            .order_by(AgentRun.created_at.desc())
-            .limit(max_runs)
-        )
-        if organization_id is not None:
-            run_query = run_query.where(AgentRun.organization_id == organization_id)
-        runs = list((await session.execute(run_query)).scalars().all())
-
-        for run in runs:
-            if run.organization_id is None:
-                continue
-            preloaded = await preload_run_crossref_metadata(
-                session,
-                run_id=run.run_id,
-                organization_id=run.organization_id,
-                snapshot_root=snapshot_dir,
-            )
-            bound = await bind_run_citations(
-                session,
-                run_id=run.run_id,
-                organization_id=run.organization_id,
-                metadata_source=preloaded,
-            )
-            if bound is not None:
-                for row in _minted_rows_from_bound(run.run_id, bound):
-                    if len(minted_rows) < max_citations:
-                        minted_rows.append(row)
-                for gap in bound.result.gaps:
-                    coverage_gaps[gap.reason.value] += 1
-
-            inv_rows = list(
-                (
-                    await session.execute(
-                        select(AgentToolInvocation).where(
-                            AgentToolInvocation.run_id == run.run_id,
-                            AgentToolInvocation.organization_id == run.organization_id,
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            doi_lookups = sum(1 for i in inv_rows if i.tool_name == TOOL_RESOLVE_DOI)
-            agent_tools = sum(1 for i in inv_rows if i.tool_name != TOOL_RESOLVE_DOI)
-            run_stats.append(
-                {
-                    "run_id": run.run_id,
-                    "doi_lookups": doi_lookups,
-                    "agent_tool_invocations": agent_tools,
-                }
-            )
-
-        proj_query = (
-            select(ResearchProject)
-            .where(
-                ResearchProject.status == ProjectStatus.COMPLETED,
-                ResearchProject.deleted_at.is_(None),
-            )
-            .order_by(ResearchProject.created_at.desc())
-            .limit(max_projects)
-        )
-        if organization_id is not None:
-            proj_query = proj_query.where(
-                ResearchProject.organization_id == organization_id
-            )
-        projects = list((await session.execute(proj_query)).scalars().all())
-
-        for project in projects:
-            res_rows = list(
-                (
-                    await session.execute(
-                        select(ResearchResult.content)
-                        .where(
-                            ResearchResult.project_id == project.id,
-                            ResearchResult.result_type == "citation",
-                            ResearchResult.deleted_at.is_(None),
-                        )
-                        .order_by(ResearchResult.created_at, ResearchResult.id)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            if not res_rows:
-                continue
-            confirmed = await confirm_unbound_citations(
-                {"aggregated_results": {"citations": list(res_rows)}}
-            )
-            gap_counts = dict(
-                Counter(g["reason"] for g in confirmed.get("citation_gaps", []))
-            )
-            project_rows.append(
-                {
-                    "project_id": str(project.id),
-                    "title": project.title,
-                    "references_before": len(res_rows),
-                    "references_after": len(
-                        confirmed["aggregated_results"]["citations"]
-                    ),
-                    "gap_reasons": gap_counts,
-                }
-            )
+        minted_rows, run_stats, coverage_gaps = await _screen_live_runs(session, cfg)
+        project_rows = await _screen_live_projects(session, cfg)
 
     await engine.dispose()
 
@@ -621,49 +639,56 @@ async def _run_live_owner_check(
 
 
 def _print_report(payload: dict[str, Any]) -> None:
-    print(f"=== C1 Crossref Citation Check ({payload['mode']}) ===\n")
+    lines: list[str] = [f"=== C1 Crossref Citation Check ({payload['mode']}) ===", ""]
     if "deterministic_route_check" in payload:
         det = payload["deterministic_route_check"]
-        print("Deterministic Route Check (Test 0: Before vs After)")
-        print(f"{'Stage':<10} {'Minted':>8} {'Partial':>8} {'Incomplete':>12} {'MetadataMissing':>16}")
+        lines.append("Deterministic Route Check (Test 0: Before vs After)")
+        lines.append(
+            f"{'Stage':<10} {'Minted':>8} {'Partial':>8} {'Incomplete':>12} {'MetadataMissing':>16}"
+        )
         for stage in ("before", "after"):
             row = det[stage]
-            print(
+            lines.append(
                 f"{stage:<10} {row['minted']:>8} {row['minted_partial']:>8} "
                 f"{row['incomplete']:>12} {row['metadata_missing']:>16}"
             )
-        print()
+        lines.append("")
 
-    print("Minted Citations for Publisher Page Comparison")
-    print(f"{'#':<4} {'Run':<22} {'DOI':<28} {'Year':<6} {'First Author':<18} {'Publisher URL'}")
+    lines.append("Minted Citations for Publisher Page Comparison")
+    lines.append(
+        f"{'#':<4} {'Run':<22} {'DOI':<28} {'Year':<6} {'First Author':<18} {'Publisher URL'}"
+    )
     for idx, item in enumerate(payload["minted_citations"], 1):
-        print(
+        lines.append(
             f"{idx:<4} {item['run_id']!s:<22} {item['doi']!s:<28} "
             f"{item['year']!s:<6} {item['first_author']!s:<18} {item['publisher_url']}"
         )
     if not payload["minted_citations"]:
-        print("(none)")
-    print()
+        lines.append("(none)")
+    lines.append("")
 
     cov = payload["coverage"]
-    print("Coverage & Lookup Summary")
-    print(
+    lines.append("Coverage & Lookup Summary")
+    lines.append(
         f"runs_screened={cov['runs_screened']} minted={cov['minted']} "
         f"doi_lookups_total={cov['doi_lookups_total']} "
         f"agent_tool_invocations_total={cov['agent_tool_invocations_total']}"
     )
-    print()
+    lines.append("")
 
-    print("Reports With No Run ID (Before vs After)")
-    print(f"{'Project':<36} {'Before':>8} {'After':>8} {'Delta':>8}  Gap Reasons")
+    lines.append("Reports With No Run ID (Before vs After)")
+    lines.append(
+        f"{'Project':<36} {'Before':>8} {'After':>8} {'Delta':>8}  Gap Reasons"
+    )
     for proj in payload["no_run_projects"]:
         delta = proj["references_after"] - proj["references_before"]
-        print(
+        lines.append(
             f"{proj['project_id']!s:<36} {proj['references_before']:>8} "
             f"{proj['references_after']:>8} {delta:>+8}  {proj['gap_reasons']}"
         )
     if not payload["no_run_projects"]:
-        print("(none)")
+        lines.append("(none)")
+    sys.stdout.write("\n".join(lines) + "\n")
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -699,22 +724,21 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     if args.live:
         if not args.database_url:
-            print(
-                "Error: --live requires --database-url or DATABASE_URL in the environment.",
-                file=sys.stderr,
+            sys.stderr.write(
+                "Error: --live requires --database-url or DATABASE_URL in the environment.\n"
             )
             return 2
-        org_uuid = UUID(args.organization_id) if args.organization_id else None
-        payload = asyncio.run(
-            _run_live_owner_check(
-                database_url=args.database_url,
-                snapshot_dir=Path(args.snapshot_dir),
-                organization_id=org_uuid,
-                max_citations=args.max_citations,
-                max_runs=args.max_runs,
-                max_projects=args.max_projects,
-            )
+        cfg = _LiveCheckConfig(
+            database_url=args.database_url,
+            snapshot_dir=Path(args.snapshot_dir),
+            organization_id=(
+                UUID(args.organization_id) if args.organization_id else None
+            ),
+            max_citations=args.max_citations,
+            max_runs=args.max_runs,
+            max_projects=args.max_projects,
         )
+        payload = asyncio.run(_run_live_owner_check(cfg))
     else:
         payload = asyncio.run(_run_offline_dry_check(max_citations=args.max_citations))
 
