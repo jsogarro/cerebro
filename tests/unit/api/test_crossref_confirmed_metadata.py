@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+import httpx
+import markdown as markdown_lib
 import pytest
+from docx import Document as DocxDocument
 from fastapi import BackgroundTasks
+from pypdf import PdfReader
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -41,20 +47,36 @@ from src.core.contracts.citation import (
     CitationStatus,
     MetadataProvenance,
 )
+from src.mcp.tools.citation_tool import CitationTool
 from src.middleware.tenant_context import TenantContext
 from src.models.db.artifact import AgentArtifact
 from src.models.db.base import Base
 from src.models.db.claim_support import AgentClaimSupport
 from src.models.db.evidence import AgentEvidence
 from src.models.db.generated_report import GeneratedReport, ReportFormat
+from src.models.db.research_project import ProjectStatus, ResearchProject
+from src.models.db.research_result import ResearchResult
 from src.models.db.run_lifecycle import AgentRun
 from src.models.db.tool_invocation import AgentToolInvocation
+from src.models.report import (
+    Citation,
+    Report,
+    ReportConfiguration,
+    ReportGenerationRequest,
+)
+from src.models.report import ReportFormat as OutputFormat
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.claim_support_repository import ClaimSupportRepository
 from src.repositories.evidence_repository import EvidenceRepository
 from src.repositories.report_repository import ReportRepository
 from src.repositories.tool_invocation_repository import ToolInvocationRepository
-from src.services.report_config import ReportSettings
+from src.services.report_config import (
+    ReportFormatConfig,
+    ReportSettings,
+    ReportTemplateConfig,
+)
+from src.services.report_generator import ReportGenerator
+from src.services.report_output_generator import ReportOutputGenerator
 
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
 CLAIM_ONE_TEXT = "Surface codes reduce logical error rates exponentially with distance."
@@ -76,6 +98,8 @@ async def run_db():
                 AgentClaimSupport.__table__,
                 GeneratedReport.__table__,
                 ReportFormat.__table__,
+                ResearchProject.__table__,
+                ResearchResult.__table__,
             ],
         )
     yield factory
@@ -1034,3 +1058,519 @@ async def test_8_fixture_manifest_wins_over_crossref_and_is_byte_identical(
         "https://example.org/paper\n" in md_text
     )
     assert "CrossrefAuthor" not in md_text
+
+
+HOSTILE_AUTHOR = (
+    "<script>alert(1)</script>[click](https://evil.example)"
+    r"\input{/etc/passwd}%$&#_{}^~"
+    "\x00\x07\x1b[31m\r\nEvilTail"
+)
+
+
+def _hostile_citation_report() -> Report:
+    return Report(
+        id="hostile-report-1",
+        title="Hostile Citation Test",
+        query="security check",
+        citations=[
+            Citation(
+                id="cit-hostile",
+                authors=[HOSTILE_AUTHOR],
+                title="Normal Paper Title",
+                year=2024,
+                journal="Journal of Tests",
+                doi="10.1000/hostile",
+            )
+        ],
+    )
+
+
+def _output_generator(tmp_path: Path) -> ReportOutputGenerator:
+    rsettings = ReportSettings(
+        report_storage_path=str(tmp_path / "reports"),
+        template_path="src/templates/reports",
+        enable_pdf_generation=True,
+        enable_latex_generation=True,
+    )
+    return ReportOutputGenerator(
+        rsettings, ReportFormatConfig(rsettings), ReportTemplateConfig(rsettings)
+    )
+
+
+@pytest.mark.asyncio
+async def test_10_hostile_record_inert_in_html(tmp_path: Path) -> None:
+    """Test 10 (HTML): hostile Crossref author has HTML escaped and control chars stripped."""
+    gen = _output_generator(tmp_path)
+    report = _hostile_citation_report()
+    for html in (
+        (await gen.generate_html(report)).content,
+        gen.generate_basic_html(report),
+    ):
+        assert isinstance(html, str)
+        assert "<script>" not in html
+        assert "&lt;script&gt;" in html
+        for ctrl in ("\x00", "\x07", "\x1b"):
+            assert ctrl not in html
+
+
+@pytest.mark.asyncio
+async def test_10_hostile_record_inert_in_markdown(tmp_path: Path) -> None:
+    """Test 10 (Markdown): hostile author cannot inject links, raw HTML, or control chars."""
+    gen = _output_generator(tmp_path)
+    md = (await gen.generate_markdown(_hostile_citation_report())).content
+    assert isinstance(md, str)
+    assert "<script>" not in md
+    for ctrl in ("\x00", "\x07", "\x1b"):
+        assert ctrl not in md
+    rendered_html = markdown_lib.markdown(md)
+    assert "<script>" not in rendered_html
+    assert 'href="https://evil.example"' not in rendered_html
+    # Hostile newline must not break out of the single reference bullet.
+    refs_section = md.split("## References\n\n", 1)[1]
+    bullet_lines = [line for line in refs_section.splitlines() if line.strip()]
+    assert len(bullet_lines) == 1
+    assert bullet_lines[0].startswith("- ")
+
+
+@pytest.mark.asyncio
+async def test_10_hostile_record_inert_in_docx(tmp_path: Path) -> None:
+    """Test 10 (DOCX): hostile control characters never crash python-docx or enter XML."""
+    gen = _output_generator(tmp_path)
+    output = await gen.generate_docx(_hostile_citation_report())
+    assert isinstance(output.content, bytes)
+    doc = DocxDocument(io.BytesIO(output.content))
+    all_text = "\n".join(p.text for p in doc.paragraphs)
+    assert "EvilTail" in all_text
+    for ctrl in ("\x00", "\x07", "\x1b"):
+        assert ctrl not in all_text
+
+
+@pytest.mark.asyncio
+async def test_10_hostile_record_inert_in_latex(tmp_path: Path) -> None:
+    """Test 10 (LaTeX): hostile specials are escaped and control chars stripped."""
+    gen = _output_generator(tmp_path)
+    tex = (await gen.generate_latex(_hostile_citation_report())).content
+    assert isinstance(tex, str)
+    assert r"\input{" not in tex
+    assert r"\textbackslash{}input" in tex
+    for ctrl in ("\x00", "\x07", "\x1b"):
+        assert ctrl not in tex
+
+
+@pytest.mark.asyncio
+async def test_10_hostile_record_inert_in_pdf(tmp_path: Path) -> None:
+    """Test 10 (PDF): hostile author produces valid PDF with no control chars or raw HTML."""
+    gen = _output_generator(tmp_path)
+    output = await gen.generate_pdf(_hostile_citation_report())
+    assert isinstance(output.content, bytes)
+    assert output.content.startswith(b"%PDF")
+    reader = PdfReader(io.BytesIO(output.content))
+    pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    assert "<script>alert(1)</script>" in pdf_text
+    for ctrl in ("\x00", "\x07", "\x1b"):
+        assert ctrl not in pdf_text
+
+
+def _patch_crossref_transport(
+    monkeypatch: pytest.MonkeyPatch, handler: Any
+) -> None:
+    """Stub httpx transport inside CitationTool below the real ToolBoundary."""
+    original_init = CitationTool.__init__
+
+    def _patched_init(self: CitationTool, config: dict[str, Any] | None = None) -> None:
+        original_init(self, config)
+        self.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        )
+
+    monkeypatch.setattr(CitationTool, "__init__", _patched_init)
+
+
+def _four_unbound_references() -> list[dict[str, Any]]:
+    return [
+        {
+            "id": "supplied-0",
+            "title": "Analytical Engine Notes",
+            "authors": ["SuppliedWrongAuthor"],
+            "year": 1901,
+            "journal": "Supplied Wrong Journal",
+            "doi": "10.1000/good",
+        },
+        {
+            "id": "supplied-1",
+            "title": "Book Without Any DOI",
+            "authors": ["BookAuthor"],
+            "year": 2015,
+        },
+        {
+            "id": "supplied-2",
+            "title": "Quantum Optics Monograph",
+            "authors": ["MismatchTitleAuthor"],
+            "year": 2020,
+            "doi": "10.1000/wrong-title",
+        },
+        {
+            "id": "supplied-3",
+            "title": "Matching Title Wrong DOI",
+            "authors": ["MismatchDoiAuthor"],
+            "year": 2021,
+            "doi": "10.1000/wrong-doi",
+        },
+    ]
+
+
+def _four_ref_crossref_handler(request: httpx.Request) -> httpx.Response:
+    doi = request.url.path.removeprefix("/works/")
+    if doi == "10.1000/good":
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "DOI": "10.1000/good",
+                    "title": ["Analytical Engine Notes"],
+                    "author": [{"family": "Lovelace", "given": "Ada"}],
+                    "published-print": {"date-parts": [[2024]]},
+                    "container-title": ["Annals of Computing"],
+                }
+            },
+        )
+    if doi == "10.1000/wrong-title":
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "DOI": "10.1000/wrong-title",
+                    "title": ["Medieval Agriculture in Northern Europe"],
+                    "author": [{"family": "Other", "given": "O."}],
+                    "published-print": {"date-parts": [[2019]]},
+                }
+            },
+        )
+    if doi == "10.1000/wrong-doi":
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "DOI": "10.1000/completely-different",
+                    "title": ["Matching Title Wrong DOI"],
+                    "author": [{"family": "Other", "given": "O."}],
+                    "published-print": {"date-parts": [[2021]]},
+                }
+            },
+        )
+    return httpx.Response(404, json={"message": "not found"})
+
+
+def _assert_four_ref_outputs(
+    *,
+    html: str,
+    md: str,
+    gaps: list[dict[str, Any]],
+) -> None:
+    for rendered in (html, md):
+        assert "Lovelace, Ada" in rendered
+        assert "2024" in rendered
+        assert "Annals of Computing" in rendered
+        assert "SuppliedWrongAuthor" not in rendered
+        assert "1901" not in rendered
+        assert "Supplied Wrong Journal" not in rendered
+        assert "Book Without Any DOI" not in rendered
+        assert "BookAuthor" not in rendered
+        assert "MismatchTitleAuthor" not in rendered
+        assert "MismatchDoiAuthor" not in rendered
+        assert "3 references not shown" in rendered
+
+    assert [(g["position"], g["reason"]) for g in gaps] == [
+        (1, "no_doi"),
+        (2, "title_mismatch"),
+        (3, "doi_mismatch"),
+    ]
+    serialized_gaps = json.dumps(gaps)
+    for forbidden in (
+        "Book Without Any DOI",
+        "BookAuthor",
+        "Quantum Optics Monograph",
+        "MismatchTitleAuthor",
+        "Matching Title Wrong DOI",
+        "MismatchDoiAuthor",
+    ):
+        assert forbidden not in serialized_gaps
+
+
+@pytest.mark.asyncio
+async def test_11_no_run_id_confirmed_and_rebuilt_all_entry_points(
+    run_db: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test 11 (RED on main): no-run-id reports confirm via Crossref across route, generator, and project."""
+    _patch_crossref_transport(monkeypatch, _four_ref_crossref_handler)
+    report_settings = ReportSettings(
+        report_storage_path=str(tmp_path / "reports"),
+        template_path="src/templates/reports",
+    )
+    monkeypatch.setattr(routes, "create_report_settings", lambda: report_settings)
+    monkeypatch.setattr(routes, "get_session_factory", lambda: run_db)
+
+    org_id, user_id = uuid4(), uuid4()
+
+    # (a) Route background job with user-supplied workflow_data
+    req = CreateReportRequest(
+        title="Unbound Supplied Report",
+        query="computing history",
+        formats=["html", "markdown"],
+        workflow_data={
+            "aggregated_results": {"citations": _four_unbound_references()}
+        },
+    )
+    async with run_db() as session:
+        tasks = BackgroundTasks()
+        pending = await routes.generate_report(
+            req, tasks, session, TenantContext(str(user_id), str(org_id))
+        )
+        await session.commit()
+    for task in tasks.tasks:
+        await task.func(*task.args, **task.kwargs)
+    async with run_db() as session:
+        stored = await ReportRepository(session).get_report_with_formats(
+            pending.id, organization_id=org_id, user_id=user_id
+        )
+    assert stored is not None
+    route_resp = ReportResponse.from_db_report(stored)
+    route_dir = tmp_path / "reports" / str(pending.id)
+    _assert_four_ref_outputs(
+        html=(route_dir / "report.html").read_text(encoding="utf-8"),
+        md=(route_dir / "report.md").read_text(encoding="utf-8"),
+        gaps=route_resp.citation_gaps,
+    )
+
+    # (b) Direct ReportGenerator.generate_report entry point
+    gen_settings = ReportSettings(
+        report_storage_path=str(tmp_path / "direct_reports"),
+        template_path="src/templates/reports",
+    )
+    generator = ReportGenerator(gen_settings)
+    gen_req = ReportGenerationRequest(
+        workflow_data={
+            "title": "Direct Entry Report",
+            "query": "computing history",
+            "aggregated_results": {"citations": _four_unbound_references()},
+        },
+        configuration=ReportConfiguration(),
+        formats=[OutputFormat.HTML, OutputFormat.MARKDOWN, OutputFormat.JSON],
+        save_to_storage=True,
+    )
+    gen_resp = await generator.generate_report(gen_req)
+    assert gen_resp.status == "completed"
+    direct_dir = tmp_path / "direct_reports" / gen_resp.report_id
+    report_json = json.loads((direct_dir / "report.json").read_text(encoding="utf-8"))
+    _assert_four_ref_outputs(
+        html=(direct_dir / "report.html").read_text(encoding="utf-8"),
+        md=(direct_dir / "report.md").read_text(encoding="utf-8"),
+        gaps=report_json["metadata"]["citation_gaps"],
+    )
+
+    # (c) Route background job with references stored on a ResearchProject
+    project_id = uuid4()
+    async with run_db() as session:
+        session.add(
+            ResearchProject(
+                id=project_id,
+                title="Stored Project Report",
+                query="computing history",
+                user_id=user_id,
+                organization_id=org_id,
+                status=ProjectStatus.COMPLETED,
+                domains=["CS"],
+            )
+        )
+        for idx, ref in enumerate(_four_unbound_references()):
+            session.add(
+                ResearchResult(
+                    project_id=project_id,
+                    result_type="citation",
+                    content=ref,
+                    created_at=NOW + timedelta(seconds=idx),
+                )
+            )
+        await session.commit()
+
+    proj_req = CreateReportRequest(
+        title="Stored Project Report",
+        query="computing history",
+        project_id=project_id,
+        formats=["html", "markdown"],
+    )
+    async with run_db() as session:
+        tasks = BackgroundTasks()
+        proj_pending = await routes.generate_report(
+            proj_req, tasks, session, TenantContext(str(user_id), str(org_id))
+        )
+        await session.commit()
+    for task in tasks.tasks:
+        await task.func(*task.args, **task.kwargs)
+    async with run_db() as session:
+        proj_stored = await ReportRepository(session).get_report_with_formats(
+            proj_pending.id, organization_id=org_id, user_id=user_id
+        )
+    assert proj_stored is not None
+    proj_resp = ReportResponse.from_db_report(proj_stored)
+    proj_dir = tmp_path / "reports" / str(proj_pending.id)
+    _assert_four_ref_outputs(
+        html=(proj_dir / "report.html").read_text(encoding="utf-8"),
+        md=(proj_dir / "report.md").read_text(encoding="utf-8"),
+        gaps=proj_resp.citation_gaps,
+    )
+
+
+@pytest.mark.asyncio
+async def test_12_no_run_id_failure_and_cap_below_real_boundary(
+    run_db: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test 12: 404 -> not_found, unreachable -> lookup_failed, cap counts failures, no evidence written."""
+    monkeypatch.setattr(app_settings, "DOI_LOOKUPS_PER_RUN", 2)
+    transport_hosts: list[str] = []
+    transport_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        transport_hosts.append(request.url.host or "")
+        transport_paths.append(request.url.path)
+        doi = request.url.path.removeprefix("/works/")
+        if doi == "10.1000/missing-404":
+            return httpx.Response(404, json={"message": "not found"})
+        if doi == "10.1000/unreachable":
+            raise httpx.ConnectError("connection refused")
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "DOI": doi,
+                    "title": ["Should Not Be Reached"],
+                    "author": [{"family": "Never", "given": "N."}],
+                    "published-print": {"date-parts": [[2024]]},
+                }
+            },
+        )
+
+    _patch_crossref_transport(monkeypatch, handler)
+    report_settings = ReportSettings(
+        report_storage_path=str(tmp_path / "reports"),
+        template_path="src/templates/reports",
+    )
+    monkeypatch.setattr(routes, "create_report_settings", lambda: report_settings)
+    monkeypatch.setattr(routes, "get_session_factory", lambda: run_db)
+
+    org_id, user_id = uuid4(), uuid4()
+    req = CreateReportRequest(
+        title="Cap and Failure Report",
+        query="resilience",
+        formats=["html", "markdown"],
+        workflow_data={
+            "aggregated_results": {
+                "citations": [
+                    {"title": "Missing", "doi": "10.1000/missing-404"},
+                    {"title": "Unreachable", "doi": "10.1000/unreachable"},
+                    {"title": "Capped Three", "doi": "10.1000/capped-3"},
+                    {"title": "Capped Four", "doi": "10.1000/capped-4"},
+                ]
+            }
+        },
+    )
+    async with run_db() as session:
+        tasks = BackgroundTasks()
+        pending = await routes.generate_report(
+            req, tasks, session, TenantContext(str(user_id), str(org_id))
+        )
+        await session.commit()
+    for task in tasks.tasks:
+        await task.func(*task.args, **task.kwargs)
+    async with run_db() as session:
+        stored = await ReportRepository(session).get_report_with_formats(
+            pending.id, organization_id=org_id, user_id=user_id
+        )
+        ev_rows = (await session.execute(select(AgentEvidence))).scalars().all()
+    assert stored is not None
+    resp = ReportResponse.from_db_report(stored)
+    assert resp.generation_status == "completed"
+    assert [(g["position"], g["reason"]) for g in resp.citation_gaps] == [
+        (0, "not_found"),
+        (1, "lookup_failed"),
+        (2, "skipped_cap"),
+        (3, "skipped_cap"),
+    ]
+    assert len(transport_paths) == 2
+    assert all(host == "api.crossref.org" for host in transport_hosts)
+    assert ev_rows == []
+    report_dir = tmp_path / "reports" / str(pending.id)
+    assert "4 references not shown" in (report_dir / "report.html").read_text()
+    assert "4 references not shown" in (report_dir / "report.md").read_text()
+
+
+@pytest.mark.asyncio
+async def test_13_no_run_id_hostile_supplied_citation_never_reaches_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test 13: hostile markup in supplied title/authors never appears in output or gaps."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        doi = request.url.path.removeprefix("/works/")
+        if doi == "10.1000/clean":
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "DOI": "10.1000/clean",
+                        "title": ["Clean Crossref Paper Title"],
+                        "author": [{"family": "CleanAuthor", "given": "C."}],
+                        "published-print": {"date-parts": [[2024]]},
+                        "container-title": ["Clean Journal"],
+                    }
+                },
+            )
+        return httpx.Response(404, json={"message": "not found"})
+
+    _patch_crossref_transport(monkeypatch, handler)
+    gen_settings = ReportSettings(
+        report_storage_path=str(tmp_path / "hostile_supplied"),
+        template_path="src/templates/reports",
+    )
+    generator = ReportGenerator(gen_settings)
+    req = ReportGenerationRequest(
+        workflow_data={
+            "title": "Hostile Supplied Citations",
+            "query": "sanitization",
+            "aggregated_results": {
+                "citations": [
+                    {
+                        "title": "Clean Crossref Paper Title",
+                        "authors": ["<script>supplied_evil()</script>[x](https://bad.invalid)"],
+                        "year": 1999,
+                        "doi": "10.1000/clean",
+                    },
+                    {
+                        "title": "<img src=x onerror=alert(9)>Unconfirmed Hostile",
+                        "authors": ["<b>EvilUnconfirmed</b>"],
+                        "doi": "10.1000/not-found",
+                    },
+                ]
+            },
+        },
+        configuration=ReportConfiguration(),
+        formats=[OutputFormat.HTML, OutputFormat.MARKDOWN, OutputFormat.JSON],
+        save_to_storage=True,
+    )
+    resp = await generator.generate_report(req)
+    assert resp.status == "completed"
+    out_dir = tmp_path / "hostile_supplied" / resp.report_id
+    html = (out_dir / "report.html").read_text(encoding="utf-8")
+    md = (out_dir / "report.md").read_text(encoding="utf-8")
+    report_json_text = (out_dir / "report.json").read_text(encoding="utf-8")
+    for text in (html, md, report_json_text):
+        assert "supplied_evil" not in text
+        assert "bad.invalid" not in text
+        assert "onerror=alert(9)" not in text
+        assert "EvilUnconfirmed" not in text
+    assert "CleanAuthor, C." in html
+    assert "CleanAuthor, C." in md
+    assert "1 reference not shown" in html
+    assert "1 reference not shown" in md
+

@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from structlog import get_logger
 
+from src.core.claims.crossref_metadata import confirm_unbound_citations
 from src.models.report import (
     Report,
     ReportConfiguration,
@@ -102,6 +103,7 @@ class ReportGenerator:
         try:
             # Extract and validate input data
             input_data = await self._extract_input_data(request)
+            input_data = await self.prepare_citations(input_data)
 
             report = await self._build_report_structure(
                 input_data, request.configuration, report_id
@@ -148,6 +150,10 @@ class ReportGenerator:
                 download_urls={},
                 errors=[str(e)],
             )
+
+    async def prepare_citations(self, input_data: dict[str, Any]) -> dict[str, Any]:
+        """Confirm references on unbound reports through Crossref before structure building."""
+        return await confirm_unbound_citations(input_data)
 
     async def _extract_input_data(
         self,

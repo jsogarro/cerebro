@@ -5,12 +5,24 @@ This module defines the Pydantic models for representing research reports
 and their components following functional programming principles.
 """
 
+import unicodedata
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
+
+
+def strip_control_chars(text: str) -> str:
+    """Replace line/tab breaks with spaces and drop all other Unicode control characters."""
+    out: list[str] = []
+    for ch in text:
+        if ch in "\r\n\t":
+            out.append(" ")
+        elif not unicodedata.category(ch).startswith("C"):
+            out.append(ch)
+    return "".join(out)
 
 
 class ReportFormat(StrEnum):
@@ -119,22 +131,23 @@ class Citation(BaseModel):
     def format_citation(self, style: CitationStyle) -> str:
         """Format the citation according to the specified style."""
         if self.rendered is not None:
-            return self.rendered
+            return strip_control_chars(self.rendered)
         authors_str = ", ".join(self.authors) if self.authors else "Unknown"
         year_str = f"({self.year})" if self.year else "(n.d.)"
 
         if style == CitationStyle.APA:
-            return self._format_apa(authors_str, year_str)
+            formatted = self._format_apa(authors_str, year_str)
         elif style == CitationStyle.MLA:
-            return self._format_mla(authors_str)
+            formatted = self._format_mla(authors_str)
         elif style == CitationStyle.CHICAGO:
-            return self._format_chicago(authors_str, year_str)
+            formatted = self._format_chicago(authors_str, year_str)
         elif style == CitationStyle.IEEE:
-            return self._format_ieee(authors_str, year_str)
+            formatted = self._format_ieee(authors_str, year_str)
         elif style == CitationStyle.HARVARD:
-            return self._format_harvard(authors_str, year_str)
+            formatted = self._format_harvard(authors_str, year_str)
         else:
-            return f"{authors_str} {year_str}. {self.title}."
+            formatted = f"{authors_str} {year_str}. {self.title}."
+        return strip_control_chars(formatted)
 
     def _format_apa(self, authors: str, year: str) -> str:
         """Format citation in APA style."""
@@ -242,9 +255,10 @@ class BoundCitation(BaseModel):
 
 
 class CitationGap(BaseModel):
-    """Why a claim has no minted citation; shown, never papered over."""
+    """Why a claim or unbound reference has no printed citation; shown, never papered over."""
 
     reason: str
+    position: int | None = None
     claim_id: str | None = None
     evidence_id: str | None = None
     field: str | None = None
@@ -283,6 +297,11 @@ class ReportMetadata(BaseModel):
     word_count: int = Field(0, ge=0, description="Total word count")
     page_count: int | None = Field(None, ge=1, description="Estimated page count")
     version: str = Field(default="1.0", description="Report version")
+
+    @property
+    def unconfirmed_reference_count(self) -> int:
+        """Count of unbound input references withheld after Crossref confirmation."""
+        return sum(1 for gap in self.citation_gaps if gap.position is not None)
 
     @field_validator("quality_score", "confidence_score")
     @classmethod
