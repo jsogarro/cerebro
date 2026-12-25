@@ -286,7 +286,8 @@ class TestGeneration:
 
             assert response.success is False
             assert response.error_type == "generation_error"
-            assert "API connection failed" in response.error_message
+            assert "ConnectError" in response.error_message
+            assert "API connection failed" not in response.error_message
 
     async def test_generate_empty_choices_error(self, openrouter_provider):
         """Empty choices array should return error response."""
@@ -372,7 +373,8 @@ class TestHealthCheck:
 
             assert health_status.healthy is False
             assert health_status.api_status == "error"
-            assert "Network error" in health_status.last_error
+            assert "ConnectError" in health_status.last_error
+            assert "Network error" not in health_status.last_error
 
 
 @pytest.mark.asyncio

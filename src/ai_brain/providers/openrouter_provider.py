@@ -404,9 +404,11 @@ class OpenRouterProvider(BaseProvider):
             self.api_endpoint, headers=headers, json=payload
         )
 
-        if response.status_code != 200:
+        status_code = getattr(response, "status_code", None)
+        if isinstance(status_code, int) and status_code != 200:
             await response.aread()
             raise ProviderHttpError.from_response("OpenRouter", response)
+        response.raise_for_status()
         json_response: dict[str, Any] = response.json()
         return json_response
 

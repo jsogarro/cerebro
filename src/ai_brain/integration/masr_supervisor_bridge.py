@@ -745,14 +745,19 @@ class MASRSupervisorBridge:
                     store=snapshot_store,
                 )
                 if call_identity.organization_id:
-                    library_backend = SessionLibrarySearchBackend(
-                        session_factory=audit_store.session_factory,
-                        organization_id=call_identity.organization_id,
-                    )
-                    library_recorder = LibraryEvidenceRecorder(
-                        session_factory=audit_store.session_factory,
-                        store=snapshot_store,
-                    )
+                    try:
+                        org_uuid = uuid.UUID(str(call_identity.organization_id))
+                    except ValueError:
+                        org_uuid = None
+                    if org_uuid is not None:
+                        library_backend = SessionLibrarySearchBackend(
+                            session_factory=audit_store.session_factory,
+                            organization_id=org_uuid,
+                        )
+                        library_recorder = LibraryEvidenceRecorder(
+                            session_factory=audit_store.session_factory,
+                            store=snapshot_store,
+                        )
             else:
                 logger.warning("source_evidence_disabled_non_durable_audit_store")
             mcp_kwargs: dict[str, Any] = {

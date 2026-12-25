@@ -33,6 +33,10 @@ logger = get_logger(__name__)
 _REQUEST_FAULTS = frozenset({"validation_error", "model_error"})
 
 
+class _RouterStateError(RuntimeError):
+    """Static router-owned availability message (never carries provider content)."""
+
+
 @dataclass
 class ProviderRegistry:
     """Registry of available model providers."""
@@ -196,6 +200,9 @@ class ModelRouter:
             logger.error("All providers failed for request")
             return self._create_failure_response(request, "All providers failed")
 
+        except _RouterStateError as e:
+            logger.warning("routing_unavailable", error=str(e))
+            return self._create_failure_response(request, str(e))
         except (ValueError, RuntimeError) as e:
             safe_error = log_sanitized_provider_error(
                 logger, "Routing failed", "router", e
@@ -212,7 +219,7 @@ class ModelRouter:
             raise ValueError(f"Provider not available: {provider_name}")
 
         if self._is_observed_unhealthy(provider_name):
-            raise RuntimeError(f"Provider {provider_name} is unhealthy")
+            raise _RouterStateError(f"Provider {provider_name} is unhealthy")
 
         response = await provider.generate(request, model_name)
 
@@ -233,7 +240,7 @@ class ModelRouter:
         ]
 
         if not available_providers:
-            raise RuntimeError("No healthy providers available")
+            raise _RouterStateError("No healthy providers available")
 
         # Simple heuristic-based selection
         if request.complexity_score and request.complexity_score > 0.7:
