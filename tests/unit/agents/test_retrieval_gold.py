@@ -2474,4 +2474,3 @@ def test_citation_snowball_two_arms_meet_l4_part_b_gate() -> None:
         result.negative_control_zero_added_share_after
         >= result.negative_control_zero_added_share_l3 - 1e-4
     )
-

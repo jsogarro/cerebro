@@ -1752,7 +1752,9 @@ def _run_snowball_case(
                 SnowballPassageCandidate(
                     work_id=work_id,
                     content_sha256=digest,
-                    passage_locator=locate("bytes", 0, len(source_text(src).encode("utf-8"))),
+                    passage_locator=locate(
+                        "bytes", 0, len(source_text(src).encode("utf-8"))
+                    ),
                     passage_score=score,
                 )
             )
