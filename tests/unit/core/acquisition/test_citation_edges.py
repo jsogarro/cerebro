@@ -975,3 +975,146 @@ class TestPartBSnowball:
             )
             == []
         )
+
+    @pytest.mark.asyncio
+    async def test_snowball_respects_request_k_cap(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        tmp_path: Path,
+    ) -> None:
+        """Enabling citation snowball never returns more than ``request.k`` handles."""
+        from src.core.library.search import (
+            LibrarySearchInput,
+            SessionLibrarySearchBackend,
+        )
+        from src.repositories.library_passage_repository import (
+            LibraryPassageRepository,
+            PublicPassageRecord,
+        )
+        from src.repositories.work_citation_repository import WorkCitationRepository
+
+        run_id = "run-l4-kcap"
+        await _seed_run_chain(
+            session_factory,
+            run_id=run_id,
+            task_id="task-l4-kcap",
+            attempt_id="att-l4-kcap",
+        )
+        store = FilesystemSnapshotStore(root=tmp_path / "snapshots")
+        ev_id = await _record_direct_crossref_evidence(
+            session_factory,
+            store,
+            run_id="run-l4-kcap-ev",
+            task_id="task-l4-kcap-ev",
+            attempt_id="att-l4-kcap-ev",
+            record={"crossref_doi": "10.1000/ev-kcap", "title": "Seed"},
+        )
+
+        q_vec = _unit_vec({0: 1.0})
+        w1_snap = snapshot_digest(b"kcap-w1")
+        w2_snap = snapshot_digest(b"kcap-w2")
+        w3_weak_snap = snapshot_digest(b"kcap-w3-weak")
+        cited_snap = snapshot_digest(b"kcap-cited")
+
+        async with session_factory() as session:
+            w_repo = WorkRepository(session, clock=lambda: NOW)
+            p_repo = LibraryPassageRepository(session)
+            c_repo = WorkCitationRepository(session, clock=lambda: NOW)
+
+            w1 = await w_repo.resolve_work(
+                record={"doi": "10.1000/kcap-w1", "provider": "pubmed"},
+                organization_id=ORG_ID,
+                content_sha256=w1_snap,
+                run_id=run_id,
+            )
+            w2 = await w_repo.resolve_work(
+                record={"doi": "10.1000/kcap-w2", "provider": "pubmed"},
+                organization_id=ORG_ID,
+                content_sha256=w2_snap,
+                run_id=run_id,
+            )
+            w3_weak = await w_repo.resolve_work(
+                record={"doi": "10.1000/kcap-w3", "provider": "pubmed"},
+                organization_id=ORG_ID,
+                content_sha256=w3_weak_snap,
+                run_id=run_id,
+            )
+            cited = await w_repo.resolve_work(
+                record={"doi": "10.1000/kcap-cited", "provider": "pubmed"},
+                organization_id=ORG_ID,
+                content_sha256=cited_snap,
+                run_id=run_id,
+            )
+            assert w1.work_id and w2.work_id and w3_weak.work_id and cited.work_id
+            for citing_id in (w1.work_id, w2.work_id):
+                await c_repo.upsert_citation(
+                    organization_id=ORG_ID,
+                    citing_work_id=citing_id,
+                    cited_work_id=cited.work_id,
+                    source_evidence_id=ev_id,
+                )
+            await p_repo.upsert_public_passages(
+                [
+                    PublicPassageRecord(
+                        content_sha256=w1_snap,
+                        locator="bytes:0-80",
+                        passage_sha256=snapshot_digest(b"kcap-w1-p"),
+                        source_type="search_result",
+                        embedding=_unit_vec({0: 0.95, 1: 0.31}),
+                        embedding_space="test-space@v1",
+                        first_seen_run_id=run_id,
+                    ),
+                    PublicPassageRecord(
+                        content_sha256=w2_snap,
+                        locator="bytes:0-80",
+                        passage_sha256=snapshot_digest(b"kcap-w2-p"),
+                        source_type="search_result",
+                        embedding=_unit_vec({0: 0.90, 2: 0.43}),
+                        embedding_space="test-space@v1",
+                        first_seen_run_id=run_id,
+                    ),
+                    PublicPassageRecord(
+                        content_sha256=w3_weak_snap,
+                        locator="bytes:0-80",
+                        passage_sha256=snapshot_digest(b"kcap-w3-p"),
+                        source_type="search_result",
+                        embedding=_unit_vec({0: 0.50, 3: 0.86}),
+                        embedding_space="test-space@v1",
+                        first_seen_run_id=run_id,
+                    ),
+                    PublicPassageRecord(
+                        content_sha256=cited_snap,
+                        locator="bytes:0-80",
+                        passage_sha256=snapshot_digest(b"kcap-cited-p"),
+                        source_type="search_result",
+                        embedding=_unit_vec({0: 0.25, 4: 0.97}),
+                        embedding_space="test-space@v1",
+                        first_seen_run_id=run_id,
+                    ),
+                ],
+                organization_id=ORG_ID,
+            )
+            await session.commit()
+
+        backend = SessionLibrarySearchBackend(
+            session_factory=session_factory,
+            organization_id=ORG_ID,
+            embedder=_FixedMapEmbedder({"kcap query": q_vec}),  # type: ignore[arg-type]
+            enable_citation_snowball=True,
+        )
+
+        out_k2 = await backend.search(
+            run_id=run_id, request=LibrarySearchInput(query="kcap query", k=2)
+        )
+        assert len(out_k2["hits"]) == 2
+        assert {h["content_sha256"] for h in out_k2["hits"]} == {w1_snap, w2_snap}
+
+        out_k3 = await backend.search(
+            run_id=run_id, request=LibrarySearchInput(query="kcap query", k=3)
+        )
+        assert len(out_k3["hits"]) == 3
+        assert {h["content_sha256"] for h in out_k3["hits"]} == {
+            w1_snap,
+            w2_snap,
+            cited_snap,
+        }

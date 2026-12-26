@@ -109,12 +109,13 @@ def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     return dot / math.sqrt(norm_a * norm_b)
 
 
-def _rank_and_cap_hits(
+def rank_and_cap_hits(
     scored: Sequence[NearestPassageHit],
     *,
     k: int,
     max_upload_per_document: int,
 ) -> list[NearestPassageHit]:
+    """Sort hits by score descending and apply public dedup, upload-per-doc, and ``k`` caps."""
     ordered = sorted(
         scored,
         key=lambda h: (-h.score, h.content_sha256, h.passage_locator),
@@ -497,7 +498,7 @@ class LibraryPassageRepository:
                         )
                     )
 
-        return _rank_and_cap_hits(
+        return rank_and_cap_hits(
             scored,
             k=opts.k,
             max_upload_per_document=opts.max_upload_per_document,
@@ -683,4 +684,5 @@ __all__ = [
     "PublicPassageRecord",
     "SnowballSearchOptions",
     "UploadPassageRecord",
+    "rank_and_cap_hits",
 ]

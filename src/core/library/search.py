@@ -25,6 +25,7 @@ from src.repositories.library_passage_repository import (
     LibraryPassageRepository,
     NearestSearchOptions,
     SnowballSearchOptions,
+    rank_and_cap_hits,
 )
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 from src.repositories.tenant_scope import normalize_organization_id
@@ -240,8 +241,25 @@ class SessionLibrarySearchBackend:
                     options=SnowballSearchOptions(max_candidates=request.k),
                 )
                 if snowball_hits:
-                    library_citation_snowball_candidates_total.inc(len(snowball_hits))
-                    hits = [*hits, *snowball_hits]
+                    snowball_keys = {
+                        (h.kind, h.content_sha256, h.passage_locator)
+                        for h in snowball_hits
+                    }
+                    hits = rank_and_cap_hits(
+                        [*hits, *snowball_hits],
+                        k=request.k,
+                        max_upload_per_document=MAX_UPLOAD_PASSAGES_PER_DOCUMENT,
+                    )
+                    retained_snowball = sum(
+                        1
+                        for h in hits
+                        if (h.kind, h.content_sha256, h.passage_locator)
+                        in snowball_keys
+                    )
+                    if retained_snowball:
+                        library_citation_snowball_candidates_total.inc(
+                            retained_snowball
+                        )
 
         return {
             "hits": [
