@@ -24,6 +24,7 @@ from src.models.db.session import tenant_session
 from src.repositories.library_passage_repository import (
     LibraryPassageRepository,
     NearestSearchOptions,
+    SnowballSearchOptions,
 )
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 from src.repositories.tenant_scope import normalize_organization_id
@@ -236,7 +237,7 @@ class SessionLibrarySearchBackend:
                     query_embedding=query_vector,
                     organization_id=self._organization_id,
                     embedding_space=embedder.embedding_space,
-                    max_candidates=request.k,
+                    options=SnowballSearchOptions(max_candidates=request.k),
                 )
                 if snowball_hits:
                     library_citation_snowball_candidates_total.inc(len(snowball_hits))

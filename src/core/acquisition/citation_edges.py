@@ -1,6 +1,6 @@
 """Ingest directed citation edges and preprint relations from recorded Crossref evidence.
 
-Reads only from a persisted, digest-checked ``api_response`` evidence snapshot
+Reads only from a persisted, digest-checked ``api_response`` evidence snapshot,
 never from a live HTTP response. Every reference or relation DOI is validated
 against ``is_valid_citation_doi`` (N13's DOI rule plus printable ASCII without
 markup quotes), resolved through ``WorkRepository.resolve_work`` without title
@@ -56,6 +56,14 @@ _SNAPSHOT_READ_ERRORS: Final[tuple[type[BaseException], ...]] = (
 
 
 @dataclass(frozen=True, slots=True)
+class CitationIngestionOptions:
+    """Optional secret provider and clock overrides for citation ingestion."""
+
+    secret_provider: SecretProvider | None = None
+    clock: Callable[[], datetime] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class CitationIngestionSummary:
     """Counts produced when ingesting citation edges from one Crossref evidence row."""
 
@@ -70,6 +78,37 @@ class CitationIngestionSummary:
     self_edges_dropped: int = 0
     dropped_over_limit: int = 0
     work_conflicts: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _LoadedRecord:
+    content_sha256: str
+    source_uri: str
+    run_id: str
+    record: Mapping[str, Any]
+
+
+@dataclass(slots=True)
+class _IngestionCounts:
+    edges_inserted: int = 0
+    edges_existing: int = 0
+    relations_inserted: int = 0
+    relations_existing: int = 0
+    invalid_doi: int = 0
+    self_edges_dropped: int = 0
+    dropped_over_limit: int = 0
+    work_conflicts: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _EdgeWriter:
+    org_id: uuid.UUID
+    evidence_id: str
+    citing_doi: str
+    citing_work_id: uuid.UUID
+    loaded: _LoadedRecord
+    work_repo: WorkRepository
+    citation_repo: WorkCitationRepository
 
 
 def _non_negative_int(value: Any) -> int:
@@ -92,9 +131,8 @@ async def _load_recorded_crossref_record(
     store: SnapshotStore,
     evidence_id: str,
     org_id: uuid.UUID,
-    secret_provider: SecretProvider | None,
-    clock: Callable[[], datetime],
-) -> tuple[str, str, str, Mapping[str, Any]] | None:
+    options: CitationIngestionOptions,
+) -> _LoadedRecord | None:
     row = await EvidenceRepository(session).get_evidence(
         evidence_id, organization_id=org_id
     )
@@ -106,8 +144,8 @@ async def _load_recorded_crossref_record(
         store=store,
         artifacts=ArtifactRepository(session),
         evidence=EvidenceRepository(session),
-        secret_provider=_reading_secret_provider(secret_provider),
-        clock=clock,
+        secret_provider=_reading_secret_provider(options.secret_provider),
+        clock=options.clock or (lambda: datetime.now(UTC)),
     )
     try:
         raw_text = await acquisition.read_excerpt(
@@ -123,7 +161,105 @@ async def _load_recorded_crossref_record(
         return None
     if not isinstance(parsed, Mapping):
         return None
-    return row.content_sha256, row.source_uri, row.run_id, parsed
+    return _LoadedRecord(
+        content_sha256=row.content_sha256,
+        source_uri=row.source_uri,
+        run_id=row.run_id,
+        record=parsed,
+    )
+
+
+async def _resolve_target_work(
+    writer: _EdgeWriter, target_doi: str
+) -> uuid.UUID | None:
+    res = await writer.work_repo.resolve_work(
+        record={"doi": target_doi, "provider": "crossref"},
+        organization_id=writer.org_id,
+        content_sha256=writer.loaded.content_sha256,
+        source_uri=writer.loaded.source_uri,
+        run_id=writer.loaded.run_id,
+        link_snapshot=False,
+    )
+    return res.work_id
+
+
+async def _ingest_reference_dois(
+    writer: _EdgeWriter,
+    raw_refs: Any,
+    counts: _IngestionCounts,
+) -> None:
+    if not isinstance(raw_refs, list):
+        return
+    ingested_refs = 0
+    for raw_ref in raw_refs:
+        cited_doi = normalize_citation_doi(raw_ref)
+        if cited_doi is None:
+            counts.invalid_doi += 1
+            continue
+        if ingested_refs >= MAX_CROSSREF_REFERENCE_DOIS:
+            counts.dropped_over_limit += 1
+            continue
+        ingested_refs += 1
+        if cited_doi == writer.citing_doi:
+            counts.self_edges_dropped += 1
+            continue
+        target_work_id = await _resolve_target_work(writer, cited_doi)
+        if target_work_id is None:
+            counts.work_conflicts += 1
+            continue
+        if target_work_id == writer.citing_work_id:
+            counts.self_edges_dropped += 1
+            continue
+        inserted = await writer.citation_repo.upsert_citation(
+            organization_id=writer.org_id,
+            citing_work_id=writer.citing_work_id,
+            cited_work_id=target_work_id,
+            source_evidence_id=writer.evidence_id,
+            source="crossref",
+        )
+        if inserted:
+            counts.edges_inserted += 1
+        else:
+            counts.edges_existing += 1
+
+
+async def _ingest_preprint_relations(
+    writer: _EdgeWriter,
+    raw_preprints: Any,
+    counts: _IngestionCounts,
+) -> None:
+    if not isinstance(raw_preprints, list):
+        return
+    ingested_rels = 0
+    for raw_rel in raw_preprints:
+        rel_doi = normalize_citation_doi(raw_rel)
+        if rel_doi is None:
+            counts.invalid_doi += 1
+            continue
+        if ingested_rels >= MAX_CROSSREF_RELATION_DOIS:
+            break
+        ingested_rels += 1
+        if rel_doi == writer.citing_doi:
+            counts.self_edges_dropped += 1
+            continue
+        target_work_id = await _resolve_target_work(writer, rel_doi)
+        if target_work_id is None:
+            counts.work_conflicts += 1
+            continue
+        if target_work_id == writer.citing_work_id:
+            counts.self_edges_dropped += 1
+            continue
+        inserted = await writer.citation_repo.upsert_relation(
+            organization_id=writer.org_id,
+            work_id=writer.citing_work_id,
+            related_work_id=target_work_id,
+            source_evidence_id=writer.evidence_id,
+            relation="is_preprint_of",
+        )
+        if inserted:
+            counts.relations_inserted += 1
+        else:
+            counts.relations_existing += 1
 
 
 async def ingest_crossref_evidence_citations(
@@ -132,161 +268,80 @@ async def ingest_crossref_evidence_citations(
     store: SnapshotStore,
     evidence_id: str,
     organization_id: uuid.UUID | str,
-    secret_provider: SecretProvider | None = None,
-    clock: Callable[[], datetime] | None = None,
+    options: CitationIngestionOptions | None = None,
 ) -> CitationIngestionSummary:
     """Ingest ``work_citations`` and ``work_relations`` from one recorded Crossref evidence row."""
+    opts = options if options is not None else CitationIngestionOptions()
     org_id = normalize_organization_id(organization_id)
-    now_fn = clock or (lambda: datetime.now(UTC))
+    now_fn = opts.clock or (lambda: datetime.now(UTC))
 
     loaded = await _load_recorded_crossref_record(
         session,
         store=store,
         evidence_id=evidence_id,
         org_id=org_id,
-        secret_provider=secret_provider,
-        clock=now_fn,
+        options=opts,
     )
-    if loaded is None:
+    if loaded is None or loaded.record.get("doi_matched") is False:
         return CitationIngestionSummary(evidence_id=evidence_id)
 
-    content_sha256, source_uri, run_id, record = loaded
-    if record.get("doi_matched") is False:
-        return CitationIngestionSummary(evidence_id=evidence_id)
-
-    citing_doi = normalize_citation_doi(record.get("crossref_doi"))
+    citing_doi = normalize_citation_doi(loaded.record.get("crossref_doi"))
     if citing_doi is None:
         return CitationIngestionSummary(evidence_id=evidence_id)
 
     work_repo = WorkRepository(session, clock=now_fn)
-    citation_repo = WorkCitationRepository(session, clock=now_fn)
-
     citing_res = await work_repo.resolve_work(
         record={"doi": citing_doi, "provider": "crossref"},
         organization_id=org_id,
-        content_sha256=content_sha256,
-        source_uri=source_uri,
-        run_id=run_id,
+        content_sha256=loaded.content_sha256,
+        source_uri=loaded.source_uri,
+        run_id=loaded.run_id,
         link_snapshot=False,
     )
     if citing_res.work_id is None:
-        return CitationIngestionSummary(
-            evidence_id=evidence_id,
-            work_conflicts=1,
-        )
-    citing_work_id = citing_res.work_id
+        return CitationIngestionSummary(evidence_id=evidence_id, work_conflicts=1)
 
-    unresolved_without_doi = _non_negative_int(record.get("references_without_doi"))
-    invalid_doi = _non_negative_int(
-        record.get("references_invalid_doi")
-    ) + _non_negative_int(record.get("relations_invalid_doi"))
-    dropped_over_limit = _non_negative_int(record.get("references_dropped_over_limit"))
-    self_edges_dropped = 0
-    edges_inserted = 0
-    edges_existing = 0
-    relations_inserted = 0
-    relations_existing = 0
-    work_conflicts = 0
-
-    raw_refs = record.get("reference_dois")
-    if isinstance(raw_refs, list):
-        ingested_refs = 0
-        for raw_ref in raw_refs:
-            cited_doi = normalize_citation_doi(raw_ref)
-            if cited_doi is None:
-                invalid_doi += 1
-                continue
-            if ingested_refs >= MAX_CROSSREF_REFERENCE_DOIS:
-                dropped_over_limit += 1
-                continue
-            ingested_refs += 1
-            if cited_doi == citing_doi:
-                self_edges_dropped += 1
-                continue
-            cited_res = await work_repo.resolve_work(
-                record={"doi": cited_doi, "provider": "crossref"},
-                organization_id=org_id,
-                content_sha256=content_sha256,
-                source_uri=source_uri,
-                run_id=run_id,
-                link_snapshot=False,
-            )
-            if cited_res.work_id is None:
-                work_conflicts += 1
-                continue
-            if cited_res.work_id == citing_work_id:
-                self_edges_dropped += 1
-                continue
-            inserted = await citation_repo.upsert_citation(
-                organization_id=org_id,
-                citing_work_id=citing_work_id,
-                cited_work_id=cited_res.work_id,
-                source_evidence_id=evidence_id,
-                source="crossref",
-            )
-            if inserted:
-                edges_inserted += 1
-            else:
-                edges_existing += 1
-
-    raw_preprints = record.get("is_preprint_of")
-    if isinstance(raw_preprints, list):
-        ingested_rels = 0
-        for raw_rel in raw_preprints:
-            rel_doi = normalize_citation_doi(raw_rel)
-            if rel_doi is None:
-                invalid_doi += 1
-                continue
-            if ingested_rels >= MAX_CROSSREF_RELATION_DOIS:
-                break
-            ingested_rels += 1
-            if rel_doi == citing_doi:
-                self_edges_dropped += 1
-                continue
-            rel_res = await work_repo.resolve_work(
-                record={"doi": rel_doi, "provider": "crossref"},
-                organization_id=org_id,
-                content_sha256=content_sha256,
-                source_uri=source_uri,
-                run_id=run_id,
-                link_snapshot=False,
-            )
-            if rel_res.work_id is None:
-                work_conflicts += 1
-                continue
-            if rel_res.work_id == citing_work_id:
-                self_edges_dropped += 1
-                continue
-            inserted = await citation_repo.upsert_relation(
-                organization_id=org_id,
-                work_id=citing_work_id,
-                related_work_id=rel_res.work_id,
-                source_evidence_id=evidence_id,
-                relation="is_preprint_of",
-            )
-            if inserted:
-                relations_inserted += 1
-            else:
-                relations_existing += 1
+    record = loaded.record
+    counts = _IngestionCounts(
+        invalid_doi=(
+            _non_negative_int(record.get("references_invalid_doi"))
+            + _non_negative_int(record.get("relations_invalid_doi"))
+        ),
+        dropped_over_limit=_non_negative_int(
+            record.get("references_dropped_over_limit")
+        ),
+    )
+    writer = _EdgeWriter(
+        org_id=org_id,
+        evidence_id=evidence_id,
+        citing_doi=citing_doi,
+        citing_work_id=citing_res.work_id,
+        loaded=loaded,
+        work_repo=work_repo,
+        citation_repo=WorkCitationRepository(session, clock=now_fn),
+    )
+    await _ingest_reference_dois(writer, record.get("reference_dois"), counts)
+    await _ingest_preprint_relations(writer, record.get("is_preprint_of"), counts)
 
     return CitationIngestionSummary(
         evidence_id=evidence_id,
-        citing_work_id=citing_work_id,
-        edges_inserted=edges_inserted,
-        edges_existing=edges_existing,
-        relations_inserted=relations_inserted,
-        relations_existing=relations_existing,
-        unresolved_without_doi=unresolved_without_doi,
-        invalid_doi=invalid_doi,
-        self_edges_dropped=self_edges_dropped,
-        dropped_over_limit=dropped_over_limit,
-        work_conflicts=work_conflicts,
+        citing_work_id=citing_res.work_id,
+        edges_inserted=counts.edges_inserted,
+        edges_existing=counts.edges_existing,
+        relations_inserted=counts.relations_inserted,
+        relations_existing=counts.relations_existing,
+        unresolved_without_doi=_non_negative_int(record.get("references_without_doi")),
+        invalid_doi=counts.invalid_doi,
+        self_edges_dropped=counts.self_edges_dropped,
+        dropped_over_limit=counts.dropped_over_limit,
+        work_conflicts=counts.work_conflicts,
     )
 
 
 __all__ = [
     "CROSSREF_RESOLVE_DOI_TOOL",
     "MAX_CROSSREF_RELATION_DOIS",
+    "CitationIngestionOptions",
     "CitationIngestionSummary",
     "ingest_crossref_evidence_citations",
 ]

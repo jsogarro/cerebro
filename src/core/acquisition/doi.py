@@ -57,13 +57,10 @@ def is_valid_doi(value: object, *, max_length: int = MAX_DOI_LENGTH) -> bool:
     return not any(seg in {".", ".."} for seg in suffix.replace("\\", "/").split("/"))
 
 
-def is_valid_citation_doi(
-    value: object, *, max_length: int = MAX_DOI_LENGTH
-) -> bool:
+def is_valid_citation_doi(value: object, *, max_length: int = MAX_DOI_LENGTH) -> bool:
     """Return True when ``value`` passes ``is_valid_doi`` and holds printable ASCII without markup quotes."""
-    if not is_valid_doi(value, max_length=max_length):
+    if not isinstance(value, str) or not is_valid_doi(value, max_length=max_length):
         return False
-    assert isinstance(value, str)
     return all(
         0x21 <= ord(ch) <= 0x7E and ch not in _FORBIDDEN_CITATION_DOI_CHARS
         for ch in value
@@ -74,9 +71,10 @@ def normalize_citation_doi(
     value: object, *, max_length: int = MAX_DOI_LENGTH
 ) -> str | None:
     """Validate a reference/relation DOI strictly and return its ASCII-lowercased form."""
-    if not is_valid_citation_doi(value, max_length=max_length):
+    if not isinstance(value, str) or not is_valid_citation_doi(
+        value, max_length=max_length
+    ):
         return None
-    assert isinstance(value, str)
     return ascii_lower_doi(value)
 
 

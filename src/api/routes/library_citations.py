@@ -5,8 +5,9 @@ from __future__ import annotations
 import base64
 import json
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Final, Literal
+from typing import Annotated, Final, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
@@ -25,6 +26,36 @@ MAX_CITATIONS_LIMIT: Final[int] = 500
 _NO_STORE_HEADERS: Final[dict[str, str]] = {"Cache-Control": "no-store"}
 
 router = APIRouter(dependencies=[Depends(get_current_token)])
+
+
+@dataclass(frozen=True, slots=True)
+class _CitationsQuery:
+    direction: CitationDirection = "cites"
+    cursor: str | None = None
+    limit: int = DEFAULT_CITATIONS_LIMIT
+
+
+def _citations_query(
+    direction: Annotated[
+        CitationDirection,
+        Query(
+            description="Edge direction to traverse: 'cites' (outgoing) or 'cited_by' (incoming)"
+        ),
+    ] = "cites",
+    cursor: Annotated[
+        str | None,
+        Query(description="Opaque keyset cursor returned by a previous page"),
+    ] = None,
+    limit: Annotated[
+        int,
+        Query(
+            ge=1,
+            le=MAX_CITATIONS_LIMIT,
+            description="Maximum edges to return (default 100, cap 500)",
+        ),
+    ] = DEFAULT_CITATIONS_LIMIT,
+) -> _CitationsQuery:
+    return _CitationsQuery(direction=direction, cursor=cursor, limit=limit)
 
 
 class WorkIdentifierOut(BaseModel):
@@ -59,21 +90,27 @@ def _encode_cursor(recorded_at: datetime, edge_id: uuid.UUID) -> str:
     return base64.urlsafe_b64encode(payload).decode("ascii")
 
 
+def _parse_cursor_payload(cursor: str) -> tuple[datetime, uuid.UUID]:
+    raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise TypeError("cursor payload must be a JSON object")
+    recorded_at = datetime.fromisoformat(str(data["recorded_at"]))
+    edge_id = uuid.UUID(str(data["id"]))
+    return recorded_at, edge_id
+
+
 def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
     try:
-        raw = base64.urlsafe_b64decode(cursor.encode("ascii"))
-        data = json.loads(raw.decode("utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError("cursor payload must be a JSON object")
-        recorded_at = datetime.fromisoformat(str(data["recorded_at"]))
-        edge_id = uuid.UUID(str(data["id"]))
-        return recorded_at, edge_id
+        parsed = _parse_cursor_payload(cursor)
     except (ValueError, KeyError, TypeError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid citations pagination cursor",
             headers=_NO_STORE_HEADERS,
         ) from exc
+    else:
+        return parsed
 
 
 @router.get(
@@ -83,27 +120,17 @@ def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
 async def get_work_citations(
     work_id: uuid.UUID,
     response: Response,
-    direction: CitationDirection = Query(
-        "cites",
-        description="Edge direction to traverse: 'cites' (outgoing) or 'cited_by' (incoming)",
-    ),
-    cursor: str | None = Query(
-        None, description="Opaque keyset cursor returned by a previous page"
-    ),
-    limit: int = Query(
-        DEFAULT_CITATIONS_LIMIT,
-        ge=1,
-        le=MAX_CITATIONS_LIMIT,
-        description="Maximum edges to return (default 100, cap 500)",
-    ),
-    tenant_context: TenantContext = Depends(get_tenant_context),
+    params: Annotated[_CitationsQuery, Depends(_citations_query)],
+    tenant_context: Annotated[TenantContext, Depends(get_tenant_context)],
     session: AsyncSession = SessionDep,
 ) -> WorkCitationsPage:
     """Return paged work ids and identifiers for works citing or cited by ``work_id``."""
     response.headers["Cache-Control"] = "no-store"
-    after = _decode_cursor(cursor) if cursor is not None else None
+    after = _decode_cursor(params.cursor) if params.cursor is not None else None
     repo = WorkCitationRepository(session)
-    if not await repo.work_exists(work_id, organization_id=tenant_context.organization_id):
+    if not await repo.work_exists(
+        work_id, organization_id=tenant_context.organization_id
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Work not found",
@@ -113,12 +140,12 @@ async def get_work_citations(
     rows = await repo.list_citations_page(
         work_id,
         organization_id=tenant_context.organization_id,
-        direction=direction,
+        direction=params.direction,
         after=after,
-        limit=limit,
+        limit=params.limit,
     )
-    has_more = len(rows) > limit
-    page_rows = rows[:limit]
+    has_more = len(rows) > params.limit
+    page_rows = rows[: params.limit]
     next_cursor = (
         _encode_cursor(page_rows[-1].recorded_at, page_rows[-1].edge_id)
         if has_more and page_rows
@@ -143,7 +170,7 @@ async def get_work_citations(
     ]
     return WorkCitationsPage(
         work_id=str(work_id),
-        direction=direction,
+        direction=params.direction,
         items=items,
         next_cursor=next_cursor,
         has_more=has_more,

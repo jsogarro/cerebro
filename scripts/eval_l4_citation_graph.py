@@ -72,6 +72,7 @@ else:
         raise SystemExit(2)
 
 from src.core.acquisition.citation_edges import (  # noqa: E402
+    CitationIngestionOptions,
     ingest_crossref_evidence_citations,
 )
 from src.core.acquisition.service import SourceAcquisitionService  # noqa: E402
@@ -217,9 +218,7 @@ async def _seed_offline_run(
     )
 
 
-async def _run_offline_part_a(
-    *, min_papers: int, min_edges: int
-) -> dict[str, Any]:
+async def _run_offline_part_a(*, min_papers: int, min_edges: int) -> dict[str, Any]:
     paper_count = max(10, min_papers)
     refs_per_paper = max(21, math.ceil(min_edges / paper_count))
     unstructured_per_paper = 3
@@ -327,7 +326,7 @@ async def _run_offline_part_a(
                         store=store,
                         evidence_id=ev_id,
                         organization_id=org_id,
-                        clock=lambda: NOW,
+                        options=CitationIngestionOptions(clock=lambda: NOW),
                     )
                     stored = summary.edges_inserted + summary.edges_existing
                     per_paper.append(
@@ -490,9 +489,7 @@ async def _run_live_part_a(cfg: _LiveCheckConfig) -> dict[str, Any]:
                         )
                         parsed = json.loads(raw_text)
                         if isinstance(parsed, dict):
-                            listed = max(
-                                listed, _references_listed_from_record(parsed)
-                            )
+                            listed = max(listed, _references_listed_from_record(parsed))
                     except (OSError, ValueError, TypeError, json.JSONDecodeError):
                         pass
 
@@ -611,11 +608,7 @@ def _score_hand_check(path: Path) -> int:
     precision = correct / total
     low, high = wilson_interval_95(correct, total)
     papers = len(per_paper_totals)
-    passed = (
-        papers >= 10
-        and total >= 200
-        and precision >= EDGE_PRECISION_THRESHOLD
-    )
+    passed = papers >= 10 and total >= 200 and precision >= EDGE_PRECISION_THRESHOLD
     verdict_label = "PASS" if passed else "FAIL"
 
     lines = [
@@ -632,9 +625,7 @@ def _score_hand_check(path: Path) -> int:
     for citing in sorted(per_paper_totals):
         c_ok = per_paper_ok[citing]
         c_tot = per_paper_totals[citing]
-        lines.append(
-            f"{citing:<34} {c_ok:>8} {c_tot:>8} {c_ok / c_tot:>10.4f}"
-        )
+        lines.append(f"{citing:<34} {c_ok:>8} {c_tot:>8} {c_ok / c_tot:>10.4f}")
     sys.stdout.write("\n".join(lines) + "\n")
     return 0 if passed else 1
 
@@ -655,11 +646,11 @@ def _print_report(payload: dict[str, Any], part_b_table: str) -> None:
         f"({part_a['edges_sampled']}/{part_a['references_listed_total']})",
         f"{'Citing DOI':<34} {'Edges':>8} {'Listed':>8} {'Coverage':>10}",
     ]
-    for row in part_a["per_paper"]:
-        lines.append(
-            f"{row['citing_doi']:<34} {row['edges_stored']:>8} "
-            f"{row['references_listed']:>8} {row['coverage']:>10.4f}"
-        )
+    lines.extend(
+        f"{row['citing_doi']:<34} {row['edges_stored']:>8} "
+        f"{row['references_listed']:>8} {row['coverage']:>10.4f}"
+        for row in part_a["per_paper"]
+    )
     lines.extend(
         [
             "",
@@ -714,6 +705,24 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _build_live_config(args: argparse.Namespace) -> _LiveCheckConfig | str:
+    if not args.database_url:
+        return "Error: --live requires --database-url or DATABASE_URL in the environment.\n"
+    if not args.organization_id:
+        return "Error: --live requires --organization-id to scope PostgreSQL row-level security.\n"
+    try:
+        org_uuid = UUID(args.organization_id)
+    except ValueError:
+        return f"Error: invalid --organization-id UUID: {args.organization_id!r}\n"
+    return _LiveCheckConfig(
+        database_url=args.database_url,
+        snapshot_dir=Path(args.snapshot_dir),
+        organization_id=org_uuid,
+        min_papers=args.min_papers,
+        min_edges=args.min_edges,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     if args.score_hand_check is not None:
@@ -727,34 +736,11 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     if args.live:
-        if not args.database_url:
-            sys.stderr.write(
-                "Error: --live requires --database-url or DATABASE_URL in the environment.\n"
-            )
+        cfg_or_err = _build_live_config(args)
+        if isinstance(cfg_or_err, str):
+            sys.stderr.write(cfg_or_err)
             return 2
-        if not args.organization_id:
-            sys.stderr.write(
-                "Error: --live requires --organization-id to scope PostgreSQL row-level security.\n"
-            )
-            return 2
-        try:
-            org_uuid = UUID(args.organization_id)
-        except ValueError:
-            sys.stderr.write(
-                f"Error: invalid --organization-id UUID: {args.organization_id!r}\n"
-            )
-            return 2
-        part_a = asyncio.run(
-            _run_live_part_a(
-                _LiveCheckConfig(
-                    database_url=args.database_url,
-                    snapshot_dir=Path(args.snapshot_dir),
-                    organization_id=org_uuid,
-                    min_papers=args.min_papers,
-                    min_edges=args.min_edges,
-                )
-            )
-        )
+        part_a = asyncio.run(_run_live_part_a(cfg_or_err))
         mode = "live"
     else:
         part_a = asyncio.run(

@@ -51,6 +51,7 @@ from src.repositories.work_repository import WorkRepository
 
 from .citation_edges import (
     CROSSREF_RESOLVE_DOI_TOOL,
+    CitationIngestionOptions,
     ingest_crossref_evidence_citations,
 )
 from .fetch_tool import SourceFetchOutput
@@ -402,8 +403,10 @@ class SearchEvidenceRecorder:
                     store=self._store,
                     evidence_id=evidence_id,
                     organization_id=organization_id,
-                    secret_provider=self._secret_provider,
-                    clock=self._clock,
+                    options=CitationIngestionOptions(
+                        secret_provider=self._secret_provider,
+                        clock=self._clock,
+                    ),
                 )
                 await session.commit()
         except Exception as error:  # slop-ok: swallowed-exception citation graph ingestion must never lose the recorded Crossref evidence row; counted and logged

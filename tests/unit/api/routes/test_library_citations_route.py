@@ -75,7 +75,9 @@ def _build_app(
     return app
 
 
-async def _seed_evidence(session: AsyncSession, *, org_id: uuid.UUID, label: str) -> str:
+async def _seed_evidence(
+    session: AsyncSession, *, org_id: uuid.UUID, label: str
+) -> str:
     run_id = f"run-{label}"
     task_id = f"task-{label}"
     attempt_id = f"att-{label}"
@@ -241,7 +243,7 @@ async def test_citations_route_both_directions_paging_and_identifiers_only(
             {"scheme": "doi", "value": "10.1000/cited-0"},
         ]
 
-        # direction=cited_by
+        # Incoming citations for hub.
         r_by = await client.get(
             f"/api/v1/library/works/{hub}/citations",
             params={"direction": "cited_by"},

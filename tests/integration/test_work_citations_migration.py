@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import CheckConstraint, text
+from sqlalchemy import CheckConstraint, func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import (
     AsyncConnection,
@@ -260,9 +260,7 @@ async def test_constraints_uniqueness_and_self_edge_checks(
                 await session.flush()
 
         # Duplicate citation edge rejected
-        with pytest.raises(
-            IntegrityError, match="uq_work_citations_org_citing_cited"
-        ):
+        with pytest.raises(IntegrityError, match="uq_work_citations_org_citing_cited"):
             async with session.begin_nested():
                 session.add(
                     WorkCitation(
@@ -310,8 +308,9 @@ async def test_constraints_uniqueness_and_self_edge_checks(
 async def test_rls_enforces_tenant_isolation_for_cerebro_app(
     migrated: str,
 ) -> None:
+    creds = migrated.split("://", 1)[1].split("@", 1)[0]
     app_url = migrated.replace("postgresql://", "postgresql+asyncpg://").replace(
-        f"{migrated.split('://')[1].split('@')[0]}@",
+        f"{creds}@",
         "cerebro_app:app-pw@",
     )
     engine = create_async_engine(app_url)
@@ -354,11 +353,11 @@ async def test_rls_enforces_tenant_isolation_for_cerebro_app(
                     text("SELECT set_config('app.current_org_id', :org, true)"),
                     {"org": str(ORG_B)},
                 )
-                for table in NEW_TABLES:
+                for model in (WorkCitation, WorkRelation):
                     count = (
-                        await conn.execute(text(f"SELECT count(*) FROM {table}"))
+                        await conn.execute(select(func.count()).select_from(model))
                     ).scalar_one()
-                    assert count == 0, table
+                    assert count == 0, model.__tablename__
 
                 # Cross-org insert is blocked by forced RLS.
                 with pytest.raises(DBAPIError):

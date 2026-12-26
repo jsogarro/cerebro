@@ -24,6 +24,7 @@ from src.agents.integrations.mcp_tool_specs import (
 from src.agents.tools.durable_audit import SessionToolAuditStore
 from src.agents.tools.mediation import ToolCallIdentity, build_tool_boundary
 from src.core.acquisition.citation_edges import (
+    CitationIngestionOptions,
     CitationIngestionSummary,
     ingest_crossref_evidence_citations,
 )
@@ -316,7 +317,7 @@ class TestPartACitationEdges:
                 store=store,
                 evidence_id=evidence_id,
                 organization_id=ORG_ID,
-                clock=lambda: NOW,
+                options=CitationIngestionOptions(clock=lambda: NOW),
             )
             assert isinstance(summary, CitationIngestionSummary)
             assert summary.edges_inserted == 0
@@ -337,7 +338,7 @@ class TestPartACitationEdges:
                 store=store,
                 evidence_id="ev-does-not-exist",
                 organization_id=ORG_ID,
-                clock=lambda: NOW,
+                options=CitationIngestionOptions(clock=lambda: NOW),
             )
             assert summary.edges_inserted == 0
             edges = (await session.execute(select(WorkCitation))).scalars().all()
@@ -372,7 +373,7 @@ class TestPartACitationEdges:
                 store=store,
                 evidence_id=ev_id,
                 organization_id=ORG_ID,
-                clock=lambda: NOW,
+                options=CitationIngestionOptions(clock=lambda: NOW),
             )
             await session.commit()
             second = await ingest_crossref_evidence_citations(
@@ -380,7 +381,7 @@ class TestPartACitationEdges:
                 store=store,
                 evidence_id=ev_id,
                 organization_id=ORG_ID,
-                clock=lambda: NOW,
+                options=CitationIngestionOptions(clock=lambda: NOW),
             )
             await session.commit()
 
@@ -391,8 +392,12 @@ class TestPartACitationEdges:
             assert second.relations_inserted == 0
             assert second.relations_existing == 1
 
-            edge_count = len((await session.execute(select(WorkCitation))).scalars().all())
-            rel_count = len((await session.execute(select(WorkRelation))).scalars().all())
+            edge_count = len(
+                (await session.execute(select(WorkCitation))).scalars().all()
+            )
+            rel_count = len(
+                (await session.execute(select(WorkRelation))).scalars().all()
+            )
             assert edge_count == 2
             assert rel_count == 1
 
@@ -438,7 +443,7 @@ class TestPartACitationEdges:
                 store=store,
                 evidence_id=ev_id,
                 organization_id=ORG_ID,
-                clock=lambda: NOW,
+                options=CitationIngestionOptions(clock=lambda: NOW),
             )
             await session.commit()
             assert summary.edges_inserted == 0
@@ -527,7 +532,7 @@ class TestPartACitationEdges:
                 store=store,
                 evidence_id=ev_id,
                 organization_id=ORG_ID,
-                clock=lambda: NOW,
+                options=CitationIngestionOptions(clock=lambda: NOW),
             )
             await session.commit()
             assert summary.relations_inserted == 1
@@ -595,7 +600,7 @@ class TestPartACitationEdges:
                 store=store,
                 evidence_id=evidence_id,
                 organization_id=ORG_ID,
-                clock=lambda: NOW,
+                options=CitationIngestionOptions(clock=lambda: NOW),
             )
             assert summary.edges_existing == 500
             assert summary.dropped_over_limit == 1500
@@ -620,7 +625,7 @@ class TestPartACitationEdges:
                 store=store,
                 evidence_id=ev_direct,
                 organization_id=ORG_ID,
-                clock=lambda: NOW,
+                options=CitationIngestionOptions(clock=lambda: NOW),
             )
             await session.commit()
             assert direct_summary.edges_inserted == 500
@@ -650,7 +655,9 @@ class TestPartACitationEdges:
             "10.1234/../traversal",
         ]
         for bad in hostile_dois:
-            assert not is_valid_citation_doi(bad), f"expected hostile DOI rejected: {bad!r}"
+            assert not is_valid_citation_doi(bad), (
+                f"expected hostile DOI rejected: {bad!r}"
+            )
 
         store = FilesystemSnapshotStore(root=tmp_path / "snapshots")
         ev_id = await _record_direct_crossref_evidence(
@@ -673,7 +680,7 @@ class TestPartACitationEdges:
                 store=store,
                 evidence_id=ev_id,
                 organization_id=ORG_ID,
-                clock=lambda: NOW,
+                options=CitationIngestionOptions(clock=lambda: NOW),
             )
             await session.commit()
             assert summary.edges_inserted == 1
@@ -711,7 +718,7 @@ class TestPartACitationEdges:
                 store=store,
                 evidence_id=ev_id,
                 organization_id=ORG_ID,
-                clock=lambda: NOW,
+                options=CitationIngestionOptions(clock=lambda: NOW),
             )
             await session.commit()
             assert summary.edges_inserted == 0
@@ -757,12 +764,11 @@ class TestPartBSnowball:
         session_factory: async_sessionmaker[AsyncSession],
         tmp_path: Path,
     ) -> None:
-        from src.core.library.snowball import select_snowball_candidates
-
         from src.core.library.search import (
             LibrarySearchInput,
             SessionLibrarySearchBackend,
         )
+        from src.core.library.snowball import select_snowball_candidates
         from src.repositories.library_passage_repository import (
             LibraryPassageRepository,
             PublicPassageRecord,
@@ -956,7 +962,9 @@ class TestPartBSnowball:
         assert cited_two_snap in by_digest
         assert by_digest[cited_two_snap]["passage_locator"] == "bytes:80-160"
         assert cited_one_snap not in by_digest
-        assert len(by_digest) == 4  # w1_a, w1_b, w2, cited_two (no missing work fetched)
+        assert (
+            len(by_digest) == 4
+        )  # w1_a, w1_b, w2, cited_two (no missing work fetched)
 
         # Direct proof on pure selector: two passages of ONE work never trigger snowball.
         assert (
@@ -967,4 +975,3 @@ class TestPartBSnowball:
             )
             == []
         )
-
