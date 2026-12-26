@@ -19,6 +19,7 @@ from typing import Any, Protocol
 
 from src.ai_brain.integration.execution_plan_topology import schema_rejection_reason
 from src.ai_brain.router.routing_types import WorkflowShape
+from src.core.config import get_settings
 from src.core.contracts import (
     COLLABORATION_MODE_SUPPORT,
     CollaborationMode,
@@ -272,7 +273,7 @@ def default_workflow_entries() -> tuple[WorkflowCatalogEntry, ...]:
         max_parallel_tasks=1,
         max_attempts_per_task=1,
         task_timeout_seconds=_RESEARCH_BUDGET.task_timeout_seconds,
-        provider_allowlist=("deepseek",),
+        provider_allowlist=(get_settings().RESEARCH_WORKFLOW_PROVIDER,),
     )
     return (
         WorkflowCatalogEntry(

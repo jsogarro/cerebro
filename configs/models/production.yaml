@@ -18,7 +18,7 @@ models:
   deepseek-v3:
     enabled: true
 
-  gemini-pro:
+  gemini-2.5-flash:
     enabled: true
 
   gemini-pro-vision:
@@ -72,20 +72,20 @@ routing_config:
 # Production selection rules - optimized for quality and reliability
 selection_rules:
   simple_queries:
-    preferred_models: ["llama3.3:70b", "gemini-pro"]
+    preferred_models: ["llama3.3:70b", "gemini-2.5-flash"]
     avoid_models: ["llama3.3:8b"]
     max_cost: 0.02
     target_latency_ms: 500
     require_fallback: true
 
   moderate_queries:
-    preferred_models: ["gemini-pro", "deepseek-v3", "llama3.3:70b"]
+    preferred_models: ["gemini-2.5-flash", "deepseek-v3", "llama3.3:70b"]
     max_cost: 0.05
     target_latency_ms: 1500
     require_fallback: true
 
   complex_queries:
-    preferred_models: ["deepseek-v3", "gemini-pro"]
+    preferred_models: ["deepseek-v3", "gemini-2.5-flash"]
     max_cost: 0.08
     target_latency_ms: 3000
     require_fallback: true
@@ -93,12 +93,12 @@ selection_rules:
 
   domain_preferences:
     research:
-      preferred_models: ["deepseek-v3", "gemini-pro"]
+      preferred_models: ["deepseek-v3", "gemini-2.5-flash"]
       quality_threshold: 0.90
       require_validation: true
 
     content:
-      preferred_models: ["llama3.3:70b", "gemini-pro"]
+      preferred_models: ["llama3.3:70b", "gemini-2.5-flash"]
       quality_threshold: 0.85
 
     analytics:
@@ -107,7 +107,7 @@ selection_rules:
       cost_threshold: 0.08
 
     service:
-      preferred_models: ["gemini-pro", "llama3.3:70b"]
+      preferred_models: ["gemini-2.5-flash", "llama3.3:70b"]
       max_latency_ms: 1000
       quality_threshold: 0.80
 
@@ -144,7 +144,7 @@ security:
 disaster_recovery:
   enable_cross_provider_fallback: true
   fallback_order:
-    - "gemini-pro"
+    - "gemini-2.5-flash"
     - "llama3.3:70b"
     - "deepseek-v3"
 

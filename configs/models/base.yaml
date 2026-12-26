@@ -117,15 +117,15 @@ models:
       domains: ["general", "content"]
 
   # Gemini Models
-  gemini-pro:
+  gemini-2.5-flash:
     provider: "gemini"
     tier: "standard"
     enabled: true
 
     cost_per_1k_tokens: 0.001
     avg_latency_ms: 100
-    context_window: 100000
-    max_output_tokens: 8000
+    context_window: 1000000
+    max_output_tokens: 65536
     quality_score: 0.85
     availability: 0.99
     rate_limit: 5000
