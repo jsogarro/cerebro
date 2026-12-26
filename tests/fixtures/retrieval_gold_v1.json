@@ -17799,6 +17799,16 @@
         "doi": "10.1000/nc.01.near",
         "authors": [
           "J. Braun"
+        ],
+        "entities": [
+          {
+            "type": "metric",
+            "normalized": "resistance"
+          },
+          {
+            "type": "method",
+            "normalized": "superconductor"
+          }
         ]
       },
       {
@@ -17813,6 +17823,12 @@
         "doi": "10.1000/nc.01.over",
         "authors": [
           "M. Owen"
+        ],
+        "entities": [
+          {
+            "type": "dataset",
+            "normalized": "severn channel"
+          }
         ]
       }
     ],
@@ -17829,6 +17845,16 @@
         "doi": "10.1000/nc.02.near",
         "authors": [
           "P. Rojas"
+        ],
+        "entities": [
+          {
+            "type": "dataset",
+            "normalized": "brine aquifer"
+          },
+          {
+            "type": "method",
+            "normalized": "assay"
+          }
         ]
       },
       {
@@ -17843,6 +17869,12 @@
         "doi": "10.1000/nc.02.over",
         "authors": [
           "K. Weber"
+        ],
+        "entities": [
+          {
+            "type": "method",
+            "normalized": "metallography"
+          }
         ]
       }
     ],
@@ -17859,6 +17891,12 @@
         "doi": "10.1000/nc.03.near",
         "authors": [
           "L. Chen"
+        ],
+        "entities": [
+          {
+            "type": "task",
+            "normalized": "rsa modulus"
+          }
         ]
       },
       {
@@ -17873,6 +17911,12 @@
         "doi": "10.1000/nc.03.over",
         "authors": [
           "T. Hofer"
+        ],
+        "entities": [
+          {
+            "type": "metric",
+            "normalized": "foraging distances"
+          }
         ]
       }
     ],
@@ -17889,6 +17933,12 @@
         "doi": "10.1000/nc.04.near",
         "authors": [
           "R. Patel"
+        ],
+        "entities": [
+          {
+            "type": "task",
+            "normalized": "alzheimer dementia"
+          }
         ]
       },
       {
@@ -17903,6 +17953,12 @@
         "doi": "10.1000/nc.04.over",
         "authors": [
           "D. Novak"
+        ],
+        "entities": [
+          {
+            "type": "metric",
+            "normalized": "bedload displacement"
+          }
         ]
       }
     ],
@@ -17919,6 +17975,12 @@
         "doi": "10.1000/nc.05.near",
         "authors": [
           "S. Meyer"
+        ],
+        "entities": [
+          {
+            "type": "task",
+            "normalized": "grid electricity export"
+          }
         ]
       },
       {
@@ -17933,6 +17995,12 @@
         "doi": "10.1000/nc.05.over",
         "authors": [
           "V. Kral"
+        ],
+        "entities": [
+          {
+            "type": "method",
+            "normalized": "refitting analyses"
+          }
         ]
       }
     ],
@@ -17949,6 +18017,12 @@
         "doi": "10.1000/nc.06.near",
         "authors": [
           "E. Park"
+        ],
+        "entities": [
+          {
+            "type": "method",
+            "normalized": "silicon photonic"
+          }
         ]
       },
       {
@@ -17963,6 +18037,12 @@
         "doi": "10.1000/nc.06.over",
         "authors": [
           "A. Reed"
+        ],
+        "entities": [
+          {
+            "type": "metric",
+            "normalized": "aerenchyma porosity"
+          }
         ]
       }
     ]

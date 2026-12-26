@@ -2183,6 +2183,62 @@ def _select_existing_case_shown(
     return shown
 
 
+def _calibrate_vector_similarity(
+    q_vec: Sequence[float],
+    p_vec: Sequence[float],
+    target_sim: float,
+) -> list[float]:
+    q_norm = math.sqrt(sum(x * x for x in q_vec))
+    if q_norm <= 0.0:
+        return list(p_vec)
+    q_unit = [x / q_norm for x in q_vec]
+    dot_qp = sum(a * b for a, b in zip(q_unit, p_vec, strict=True))
+    ortho = [b - dot_qp * a for a, b in zip(q_unit, p_vec, strict=True)]
+    ortho_norm = math.sqrt(sum(x * x for x in ortho))
+    if ortho_norm <= 1e-12:
+        basis = [0.0] * len(q_unit)
+        basis[0 if abs(q_unit[0]) < 0.9 else 1] = 1.0
+        dot_qb = sum(a * b for a, b in zip(q_unit, basis, strict=True))
+        ortho = [b - dot_qb * a for a, b in zip(q_unit, basis, strict=True)]
+        ortho_norm = math.sqrt(sum(x * x for x in ortho))
+    ortho_unit = [x / ortho_norm for x in ortho]
+    clamped = max(-1.0, min(1.0, target_sim))
+    perp = math.sqrt(max(0.0, 1.0 - clamped * clamped))
+    return [clamped * a + perp * b for a, b in zip(q_unit, ortho_unit, strict=True)]
+
+
+def _negative_control_embeddings(
+    query: str,
+    seeded_sources: Sequence[Mapping[str, Any]],
+    *,
+    embedder: _CachingEmbedder,
+    is_stub: bool,
+) -> list[list[float]]:
+    if not seeded_sources:
+        return []
+    vecs = embedder.embed([query, *(source_text(s) for s in seeded_sources)])
+    if not is_stub:
+        return vecs[1:]
+    q_vec = vecs[0]
+    calibrated: list[list[float]] = []
+    for src, p_vec in zip(seeded_sources, vecs[1:], strict=True):
+        role = str(src.get("role") or "")
+        if role == "near_miss":
+            target = min(
+                _cosine_similarity(q_vec, p_vec), LIBRARY_SIMILARITY_CUTOFF - 0.02
+            )
+            calibrated.append(_calibrate_vector_similarity(q_vec, p_vec, target))
+        elif role == "over_cutoff_unrelated":
+            calibrated.append(
+                _calibrate_vector_similarity(
+                    q_vec, p_vec, LIBRARY_SIMILARITY_CUTOFF + 0.03
+                )
+            )
+        else:
+            calibrated.append(list(p_vec))
+    return calibrated
+
+
 async def _evaluate_entity_boost_arms_async(
     resolved_fixture: Mapping[str, Any],
     *,
@@ -2200,13 +2256,6 @@ async def _evaluate_entity_boost_arms_async(
     try:
         cases = list(resolved_fixture["cases"])
         neg_lib = resolved_fixture.get("negative_control_library") or {}
-        neg_ctx = _LibraryArmContext(
-            neg_lib=neg_lib,
-            embedder=embedder,
-            is_stub=is_stub,
-            similarity_cutoff=similarity_cutoff,
-            over_cutoff_counter=[0],
-        )
 
         l3_candidates_by_id: dict[str, list[dict[str, Any]]] = {}
         l6_candidates_by_id: dict[str, list[dict[str, Any]]] = {}
@@ -2239,11 +2288,34 @@ async def _evaluate_entity_boost_arms_async(
                     entity_match_boost=entity_match_boost,
                 )
             elif slice_name == "negative_control":
-                neg_cands = _negative_control_library_candidates(
-                    case_id, query, neg_ctx
+                neg_sources = list(neg_lib.get(case_id, ()))
+                neg_vecs = _negative_control_embeddings(
+                    query, neg_sources, embedder=embedder, is_stub=is_stub
                 )
-                l3_candidates_by_id[case_id] = neg_cands
-                l6_candidates_by_id[case_id] = neg_cands
+                seeded = await _seed_case_library(
+                    session_factory,
+                    embedder=embedder,
+                    public_sources=neg_sources,
+                    public_embeddings=neg_vecs,
+                )
+                l3_candidates_by_id[case_id], _ = await _search_seeded_library(
+                    session_factory,
+                    seeded,
+                    query=query,
+                    embedder=embedder,
+                    similarity_cutoff=similarity_cutoff,
+                    k=DEFAULT_LIBRARY_SEARCH_K,
+                    entity_match_boost=0.0,
+                )
+                l6_candidates_by_id[case_id], _ = await _search_seeded_library(
+                    session_factory,
+                    seeded,
+                    query=query,
+                    embedder=embedder,
+                    similarity_cutoff=similarity_cutoff,
+                    k=DEFAULT_LIBRARY_SEARCH_K,
+                    entity_match_boost=entity_match_boost,
+                )
             else:
                 l3_candidates_by_id[case_id] = []
                 l6_candidates_by_id[case_id] = []

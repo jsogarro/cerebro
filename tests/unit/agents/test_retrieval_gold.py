@@ -2473,6 +2473,29 @@ def test_entity_boost_two_arms_meet_l6b_gate() -> None:
 
     assert {"dataset", "metric", "method"}.issubset(covered_types)
 
+    neg_lib = fixture["negative_control_library"]
+    for neg_case in fixture["cases"]:
+        if neg_case["slice"] != "negative_control":
+            continue
+        neg_sources = neg_lib.get(str(neg_case["id"])) or ()
+        neg_query_cands = extract_query_entity_candidates(str(neg_case["query"]))
+        matched_neg = False
+        for src in neg_sources:
+            norm_text = " ".join(
+                f"{src.get('title', '')} {src.get('abstract', '')}".lower().split()
+            )
+            for ent in src.get("entities") or ():
+                assert str(ent["type"]) in ENTITY_TYPES
+                norm_ent = str(ent["normalized"])
+                assert norm_ent in norm_text, (
+                    f"{neg_case['id']}/{src['key']}: stored entity {norm_ent!r} not in passage text"
+                )
+                if norm_ent in neg_query_cands:
+                    matched_neg = True
+        assert matched_neg, (
+            f"{neg_case['id']}: negative_control_library needs a query-matching entity"
+        )
+
     result = evaluate_entity_boost_arms(fixture)
     table = format_entity_boost_table(
         result, min_human_cases=fixture["min_human_cases_for_claims"]
