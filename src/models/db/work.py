@@ -259,9 +259,9 @@ class WorkCitation(Base):
             ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
-            ["source_evidence_id"],
-            ["agent_evidence.evidence_id"],
-            name="fk_work_citations_source_evidence",
+            ["source_evidence_id", "organization_id"],
+            ["agent_evidence.evidence_id", "agent_evidence.organization_id"],
+            name="fk_work_citations_source_evidence_org",
         ),
         UniqueConstraint(
             "organization_id",
@@ -339,9 +339,9 @@ class WorkRelation(Base):
             ondelete="CASCADE",
         ),
         ForeignKeyConstraint(
-            ["source_evidence_id"],
-            ["agent_evidence.evidence_id"],
-            name="fk_work_relations_source_evidence",
+            ["source_evidence_id", "organization_id"],
+            ["agent_evidence.evidence_id", "agent_evidence.organization_id"],
+            name="fk_work_relations_source_evidence_org",
         ),
         UniqueConstraint(
             "organization_id",

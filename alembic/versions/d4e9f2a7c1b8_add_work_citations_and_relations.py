@@ -5,10 +5,10 @@ Revises: f4c8a2e6b9d1
 Create Date: 2026-12-25
 
 Creates ``work_citations`` and ``work_relations`` with organization-scoped
-uniqueness, composite foreign keys to ``works (id, organization_id)``, evidence
-provenance foreign keys to ``agent_evidence (evidence_id)``, self-edge and
-domain CHECK constraints, and forced NULLIF tenant row-level security policies
-on PostgreSQL.
+uniqueness, composite foreign keys to ``works (id, organization_id)``, composite
+tenant evidence provenance foreign keys to
+``agent_evidence (evidence_id, organization_id)``, self-edge and domain CHECK
+constraints, and forced NULLIF tenant row-level security policies on PostgreSQL.
 """
 
 from collections.abc import Sequence
@@ -44,7 +44,24 @@ def _enable_tenant_rls() -> None:
         op.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
 
 
+_EVIDENCE_ORG_UNIQUE = "uq_agent_evidence_evidence_id_org"
+
+
 def upgrade() -> None:
+    if op.get_bind().dialect.name == "postgresql":
+        op.create_unique_constraint(
+            _EVIDENCE_ORG_UNIQUE,
+            "agent_evidence",
+            ["evidence_id", "organization_id"],
+        )
+    else:
+        op.create_index(
+            _EVIDENCE_ORG_UNIQUE,
+            "agent_evidence",
+            ["evidence_id", "organization_id"],
+            unique=True,
+        )
+
     op.create_table(
         "work_citations",
         sa.Column("id", sa.UUID(), primary_key=True),
@@ -72,9 +89,9 @@ def upgrade() -> None:
             ondelete="CASCADE",
         ),
         sa.ForeignKeyConstraint(
-            ["source_evidence_id"],
-            ["agent_evidence.evidence_id"],
-            name="fk_work_citations_source_evidence",
+            ["source_evidence_id", "organization_id"],
+            ["agent_evidence.evidence_id", "agent_evidence.organization_id"],
+            name="fk_work_citations_source_evidence_org",
         ),
         sa.UniqueConstraint(
             "organization_id",
@@ -134,9 +151,9 @@ def upgrade() -> None:
             ondelete="CASCADE",
         ),
         sa.ForeignKeyConstraint(
-            ["source_evidence_id"],
-            ["agent_evidence.evidence_id"],
-            name="fk_work_relations_source_evidence",
+            ["source_evidence_id", "organization_id"],
+            ["agent_evidence.evidence_id", "agent_evidence.organization_id"],
+            name="fk_work_relations_source_evidence_org",
         ),
         sa.UniqueConstraint(
             "organization_id",
@@ -175,8 +192,17 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    if op.get_bind().dialect.name == "postgresql":
+    is_pg = op.get_bind().dialect.name == "postgresql"
+    if is_pg:
         for table in TENANT_TABLES:
             op.execute(f"DROP POLICY IF EXISTS tenant_isolation_{table} ON {table}")
     op.drop_table("work_relations")
     op.drop_table("work_citations")
+    if is_pg:
+        op.drop_constraint(
+            _EVIDENCE_ORG_UNIQUE,
+            "agent_evidence",
+            type_="unique",
+        )
+    else:
+        op.drop_index(_EVIDENCE_ORG_UNIQUE, table_name="agent_evidence")

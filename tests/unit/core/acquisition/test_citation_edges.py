@@ -693,6 +693,61 @@ class TestPartACitationEdges:
             assert rels == []
 
     @pytest.mark.asyncio
+    async def test_cross_tenant_evidence_fk_rejected_on_citations_and_relations(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        tmp_path: Path,
+    ) -> None:
+        """Both edge tables reject source_evidence_id owned by another organization."""
+        from sqlalchemy.exc import IntegrityError
+
+        org_b = uuid.UUID("00000000-0000-0000-0000-0000000000b4")
+        store = FilesystemSnapshotStore(root=tmp_path / "snapshots")
+        org_b_ev_id = await _record_direct_crossref_evidence(
+            session_factory,
+            store,
+            run_id="run-l4-xtenant-b",
+            task_id="task-l4-xtenant-b",
+            attempt_id="att-l4-xtenant-b",
+            record={"crossref_doi": "10.1000/org-b-paper", "title": "Org B"},
+            org_id=org_b,
+        )
+
+        async with session_factory() as session:
+            w1 = Work(id=uuid.uuid4(), organization_id=ORG_ID, created_at=NOW)
+            w2 = Work(id=uuid.uuid4(), organization_id=ORG_ID, created_at=NOW)
+            session.add_all([w1, w2])
+            await session.flush()
+
+            with pytest.raises(IntegrityError):
+                async with session.begin_nested():
+                    session.add(
+                        WorkCitation(
+                            organization_id=ORG_ID,
+                            citing_work_id=w1.id,
+                            cited_work_id=w2.id,
+                            source="crossref",
+                            source_evidence_id=org_b_ev_id,
+                            recorded_at=NOW,
+                        )
+                    )
+                    await session.flush()
+
+            with pytest.raises(IntegrityError):
+                async with session.begin_nested():
+                    session.add(
+                        WorkRelation(
+                            organization_id=ORG_ID,
+                            work_id=w1.id,
+                            related_work_id=w2.id,
+                            relation="is_preprint_of",
+                            source_evidence_id=org_b_ev_id,
+                            recorded_at=NOW,
+                        )
+                    )
+                    await session.flush()
+
+    @pytest.mark.asyncio
     async def test_legacy_record_without_reference_fields_yields_no_edges(
         self,
         session_factory: async_sessionmaker[AsyncSession],

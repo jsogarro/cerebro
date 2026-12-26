@@ -304,6 +304,40 @@ async def test_constraints_uniqueness_and_self_edge_checks(
                 )
                 await session.flush()
 
+        # Cross-tenant evidence provenance rejected on both edge tables
+        ev_b = await _seed_evidence(session, org_id=ORG_B, label="cit-b")
+        with pytest.raises(
+            IntegrityError, match="fk_work_citations_source_evidence_org"
+        ):
+            async with session.begin_nested():
+                session.add(
+                    WorkCitation(
+                        organization_id=ORG_A,
+                        citing_work_id=w2.id,
+                        cited_work_id=w1.id,
+                        source="crossref",
+                        source_evidence_id=ev_b,
+                        recorded_at=NOW,
+                    )
+                )
+                await session.flush()
+
+        with pytest.raises(
+            IntegrityError, match="fk_work_relations_source_evidence_org"
+        ):
+            async with session.begin_nested():
+                session.add(
+                    WorkRelation(
+                        organization_id=ORG_A,
+                        work_id=w2.id,
+                        related_work_id=w1.id,
+                        relation="is_preprint_of",
+                        source_evidence_id=ev_b,
+                        recorded_at=NOW,
+                    )
+                )
+                await session.flush()
+
 
 async def test_rls_enforces_tenant_isolation_for_cerebro_app(
     migrated: str,
