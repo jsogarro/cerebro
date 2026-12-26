@@ -2478,6 +2478,8 @@ def test_entity_boost_two_arms_meet_l6b_gate() -> None:
         result, min_human_cases=fixture["min_human_cases_for_claims"]
     )
     sys.stdout.write("\n" + table + "\n")
+    assert "cross_run" in table
+    assert "upload" in table
     assert "entity" in table
 
     # Every existing slice: recall@10 and MRR no lower than L3 arm
@@ -2490,6 +2492,17 @@ def test_entity_boost_two_arms_meet_l6b_gate() -> None:
         if l3_s.mrr is not None:
             assert l6_s.mrr is not None
             assert l6_s.mrr >= l3_s.mrr - 1e-4
+
+    # L3 cross_run and upload slices: reported and no lower than L3 arm
+    assert result.cross_run_count >= 10
+    assert result.cross_run_l6b_recall_at_10 >= result.cross_run_l3_recall_at_10 - 1e-4
+    assert result.cross_run_l6b_recall_at_10 >= 0.80
+    assert result.cross_run_l6b_mrr >= result.cross_run_l3_mrr - 1e-4
+
+    assert result.upload_count >= 5
+    assert result.upload_l6b_recall_at_10 >= result.upload_l3_recall_at_10 - 1e-4
+    assert result.upload_l6b_recall_at_10 >= 0.80
+    assert result.upload_l6b_mrr >= result.upload_l3_mrr - 1e-4
 
     # entity slice: MRR gain >= 0.10 absolute vs L3 arm
     assert result.entity_l6b_mrr >= result.entity_l3_mrr + 0.10

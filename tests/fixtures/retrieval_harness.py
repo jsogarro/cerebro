@@ -12,7 +12,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, TypeGuard, get_args
 
@@ -63,9 +63,12 @@ from src.models.db.passage_entity import (
     MAX_ENTITY_SPAN_CHARS,
     MIN_ENTITY_SPAN_CHARS,
 )
+from src.models.db.uploaded_document import UploadedDocument
+from src.models.db.user import User
 from src.repositories.library_passage_repository import (
     LibraryPassageRepository,
     PublicPassageRecord,
+    UploadPassageRecord,
 )
 from src.repositories.passage_entity_repository import (
     PassageEntityRecord,
@@ -1729,6 +1732,16 @@ class EntityBoostGateResult:
     embedder_label: str
     l3_arm: ArmSummary
     l6b_arm: ArmSummary
+    cross_run_count: int
+    cross_run_l3_recall_at_10: float
+    cross_run_l6b_recall_at_10: float
+    cross_run_l3_mrr: float
+    cross_run_l6b_mrr: float
+    upload_count: int
+    upload_l3_recall_at_10: float
+    upload_l6b_recall_at_10: float
+    upload_l3_mrr: float
+    upload_l6b_mrr: float
     entity_count: int
     entity_l3_recall_at_10: float
     entity_l6b_recall_at_10: float
@@ -1761,6 +1774,7 @@ class _SeededCaseLibrary:
     run_id: str
     now: datetime
     public_by_handle: dict[tuple[str, str], Mapping[str, Any]]
+    upload_by_handle: dict[tuple[str, str], Mapping[str, Any]]
 
 
 def _entity_span_for_fixture(text: str, normalized: str) -> tuple[int, int]:
@@ -1771,19 +1785,20 @@ def _entity_span_for_fixture(text: str, normalized: str) -> tuple[int, int]:
     return 0, len(normalized)
 
 
-async def _seed_case_public_library(
+async def _seed_case_library(
     session_factory: async_sessionmaker[AsyncSession],
     *,
     embedder: _CachingEmbedder,
-    public_sources: Sequence[Mapping[str, Any]],
+    public_sources: Sequence[Mapping[str, Any]] = (),
     public_embeddings: Sequence[Sequence[float]] | None = None,
+    upload_passages: Sequence[Mapping[str, Any]] = (),
 ) -> _SeededCaseLibrary:
     org_id = uuid.uuid4()
     user_id = uuid.uuid4()
     run_id = f"gold-{org_id.hex[:12]}"
     now = datetime.now(UTC)
 
-    vecs = (
+    pub_vecs = (
         list(public_embeddings)
         if public_embeddings is not None
         else (
@@ -1794,7 +1809,7 @@ async def _seed_case_public_library(
     )
     public_by_handle: dict[tuple[str, str], Mapping[str, Any]] = {}
     passage_records: list[PublicPassageRecord] = []
-    for src, vec in zip(public_sources, vecs, strict=True):
+    for src, vec in zip(public_sources, pub_vecs, strict=True):
         raw = source_text(src).encode("utf-8")
         digest = snapshot_digest(raw)
         locator = locate("bytes", 0, len(raw))
@@ -1810,6 +1825,28 @@ async def _seed_case_public_library(
                 first_seen_run_id=run_id,
             )
         )
+
+    upload_by_handle: dict[tuple[str, str], Mapping[str, Any]] = {}
+    upload_records_by_doc: dict[uuid.UUID, list[UploadPassageRecord]] = {}
+    upload_texts_by_doc: dict[uuid.UUID, list[str]] = {}
+    if upload_passages:
+        up_vecs = embedder.embed([str(p["text"]) for p in upload_passages])
+        for passage, vec in zip(upload_passages, up_vecs, strict=True):
+            doc_str = str(passage["document_id"])
+            doc_uuid = uuid.UUID(doc_str)
+            loc = str(passage["locator"])
+            p_sha = str(passage["passage_sha256"])
+            upload_by_handle[(doc_str, loc)] = passage
+            upload_records_by_doc.setdefault(doc_uuid, []).append(
+                UploadPassageRecord(
+                    content_sha256=p_sha,
+                    locator=loc,
+                    passage_sha256=p_sha,
+                    embedding=vec,
+                    embedding_space=embedder.embedding_space,
+                )
+            )
+            upload_texts_by_doc.setdefault(doc_uuid, []).append(str(passage["text"]))
 
     async with session_factory() as session:
         await RunLifecycleRepository(session).create_run(
@@ -1829,8 +1866,8 @@ async def _seed_case_public_library(
             ),
             organization_id=org_id,
         )
+        passage_repo = LibraryPassageRepository(session)
         if passage_records:
-            passage_repo = LibraryPassageRepository(session)
             await passage_repo.upsert_public_passages(
                 passage_records, organization_id=org_id
             )
@@ -1867,6 +1904,48 @@ async def _seed_case_public_library(
                 await PassageEntityRepository(session).upsert_entities(
                     entity_records, organization_id=org_id
                 )
+
+        if upload_records_by_doc:
+            session.add(
+                User(
+                    id=user_id,
+                    email=f"gold-{user_id.hex[:8]}@example.test",
+                    username=f"gold_{user_id.hex[:8]}",
+                    hashed_password="x",
+                    organization_id=org_id,
+                    is_active=True,
+                )
+            )
+            await session.flush()
+            for doc_uuid, records in upload_records_by_doc.items():
+                combined_text = "\n".join(upload_texts_by_doc[doc_uuid])
+                doc_digest = snapshot_digest(combined_text.encode("utf-8"))
+                char_len = max(1, len(combined_text))
+                session.add(
+                    UploadedDocument(
+                        id=doc_uuid,
+                        user_id=user_id,
+                        organization_id=org_id,
+                        filename_enc="enc-filename",
+                        media_type="plain",
+                        source_sha256=doc_digest,
+                        text_sha256=doc_digest,
+                        char_count=char_len,
+                        page_count=1,
+                        pages=[[1, 0, char_len]],
+                        extractor_version="gold-v1",
+                        invisible_chars_removed=0,
+                        text_enc="enc-text",
+                        declared_authors_enc="enc-authors",
+                        expires_at=now + timedelta(days=7),
+                    )
+                )
+            await session.flush()
+            for doc_uuid, records in upload_records_by_doc.items():
+                await passage_repo.upsert_upload_passages(
+                    records, organization_id=org_id, document_id=doc_uuid
+                )
+
         await session.commit()
 
     return _SeededCaseLibrary(
@@ -1874,10 +1953,11 @@ async def _seed_case_public_library(
         run_id=run_id,
         now=now,
         public_by_handle=public_by_handle,
+        upload_by_handle=upload_by_handle,
     )
 
 
-async def _search_seeded_public_library(
+async def _search_seeded_library(
     session_factory: async_sessionmaker[AsyncSession],
     seeded: _SeededCaseLibrary,
     *,
@@ -1886,9 +1966,14 @@ async def _search_seeded_public_library(
     similarity_cutoff: float,
     k: int,
     entity_match_boost: float,
-) -> list[dict[str, Any]]:
-    if not seeded.public_by_handle or k <= 0:
-        return []
+    include_uploads: bool = False,
+    evidence_prefix: str = "ev-gold",
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    if (
+        (not seeded.public_by_handle and not (include_uploads and seeded.upload_by_handle))
+        or k <= 0
+    ):
+        return [], {}
     backend = SessionLibrarySearchBackend(
         session_factory=session_factory,
         organization_id=seeded.org_id,
@@ -1899,22 +1984,45 @@ async def _search_seeded_public_library(
     )
     response = await backend.search(
         run_id=seeded.run_id,
-        request=LibrarySearchInput(query=query, k=k, include_uploads=False),
+        request=LibrarySearchInput(
+            query=query, k=k, include_uploads=include_uploads
+        ),
     )
     candidates: list[dict[str, Any]] = []
-    for hit in response["hits"]:
-        src = seeded.public_by_handle[(hit["content_sha256"], hit["passage_locator"])]
-        candidates.append(
-            {
-                **dict(src),
-                "retrieved_from": "library",
-                "library_score": float(hit["score"]),
-            }
-        )
-    return candidates
+    upload_texts: dict[str, str] = {}
+    for idx, hit in enumerate(response["hits"]):
+        if hit["kind"] == "upload":
+            doc_id = str(hit["document_id"])
+            loc = str(hit["passage_locator"])
+            passage = seeded.upload_by_handle[(doc_id, loc)]
+            ev_id = f"{evidence_prefix}-{idx}"
+            upload_texts[ev_id] = str(passage["text"])
+            candidates.append(
+                {
+                    "title": "Uploaded document",
+                    "retrieved_from": "library_upload",
+                    "evidence_id": ev_id,
+                    "document_id": doc_id,
+                    "locator": loc,
+                    "passage_sha256": str(passage["passage_sha256"]),
+                    "library_score": float(hit["score"]),
+                }
+            )
+        else:
+            src = seeded.public_by_handle[
+                (hit["content_sha256"], hit["passage_locator"])
+            ]
+            candidates.append(
+                {
+                    **dict(src),
+                    "retrieved_from": "library",
+                    "library_score": float(hit["score"]),
+                }
+            )
+    return candidates, upload_texts
 
 
-async def _evaluate_entity_cases_async(
+async def _evaluate_public_library_slice_async(
     session_factory: async_sessionmaker[AsyncSession],
     cases: Sequence[Mapping[str, Any]],
     *,
@@ -1932,7 +2040,7 @@ async def _evaluate_entity_cases_async(
         live_sources = list(case["sources"])
         lib_sources = list(case["library_sources"])
         lib_k = int(case.get("library_k", DEFAULT_LIBRARY_SEARCH_K))
-        seeded = await _seed_case_public_library(
+        seeded = await _seed_case_library(
             session_factory,
             embedder=embedder,
             public_sources=lib_sources,
@@ -1942,7 +2050,7 @@ async def _evaluate_entity_cases_async(
             (0.0, l3_recalls, l3_mrrs),
             (entity_match_boost, l6_recalls, l6_mrrs),
         ):
-            lib_hits = await _search_seeded_public_library(
+            lib_hits, _ = await _search_seeded_library(
                 session_factory,
                 seeded,
                 query=query,
@@ -1950,6 +2058,7 @@ async def _evaluate_entity_cases_async(
                 similarity_cutoff=similarity_cutoff,
                 k=lib_k,
                 entity_match_boost=boost_val,
+                include_uploads=False,
             )
             sel = select_bounded_sources(
                 [*live_sources, *lib_hits],
@@ -1965,6 +2074,77 @@ async def _evaluate_entity_cases_async(
             ]
             r_list.append(recall_at_k(keys, rel, k=10) or 0.0)
             m_list.append(mrr(keys, rel) or 0.0)
+
+    n = len(cases) or 1
+    return (
+        sum(l3_recalls) / n,
+        sum(l6_recalls) / n,
+        sum(l3_mrrs) / n,
+        sum(l6_mrrs) / n,
+    )
+
+
+async def _evaluate_upload_cases_entity_async(
+    session_factory: async_sessionmaker[AsyncSession],
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    embedder: _CachingEmbedder,
+    similarity_cutoff: float,
+    entity_match_boost: float,
+) -> tuple[float, float, float, float]:
+    l3_recalls: list[float] = []
+    l6_recalls: list[float] = []
+    l3_mrrs: list[float] = []
+    l6_mrrs: list[float] = []
+    for case in cases:
+        query = str(case["query"])
+        gold_doc = str(case["gold_document_id"])
+        gold_loc = str(case["gold_locator"])
+        live_sources = list(case["sources"])
+        lib_k = int(case.get("library_k", DEFAULT_LIBRARY_SEARCH_K))
+        seeded = await _seed_case_library(
+            session_factory,
+            embedder=embedder,
+            public_sources=list(case.get("library_sources") or ()),
+            upload_passages=list(case["upload_passages"]),
+        )
+
+        for boost_val, r_list, m_list in (
+            (0.0, l3_recalls, l3_mrrs),
+            (entity_match_boost, l6_recalls, l6_mrrs),
+        ):
+            lib_hits, upload_texts = await _search_seeded_library(
+                session_factory,
+                seeded,
+                query=query,
+                embedder=embedder,
+                similarity_cutoff=similarity_cutoff,
+                k=lib_k,
+                entity_match_boost=boost_val,
+                include_uploads=True,
+                evidence_prefix=f"ev-gold-{case['id']}",
+            )
+            sel = select_bounded_sources(
+                [*live_sources, *lib_hits],
+                query=query,
+                evidence_budget_tokens=int(case["evidence_budget_tokens"]),
+                max_prompt_sources=int(case["max_prompt_sources"]),
+                year_start=case["year_start"],
+                year_end=case["year_end"],
+                upload_texts=upload_texts,
+            )
+            first_rank = next(
+                (
+                    idx + 1
+                    for idx, e in enumerate(sel.prompt_entries)
+                    if e.is_upload
+                    and e.document_id == gold_doc
+                    and e.locator == gold_loc
+                ),
+                None,
+            )
+            r_list.append(1.0 if first_rank is not None and first_rank <= 10 else 0.0)
+            m_list.append(1.0 / first_rank if first_rank is not None else 0.0)
 
     n = len(cases) or 1
     return (
@@ -2035,12 +2215,12 @@ async def _evaluate_entity_boost_arms_async(
             slice_name = str(case["slice"])
             query = str(case["query"])
             if slice_name == "paraphrase":
-                seeded = await _seed_case_public_library(
+                seeded = await _seed_case_library(
                     session_factory,
                     embedder=embedder,
                     public_sources=list(case["sources"]),
                 )
-                l3_candidates_by_id[case_id] = await _search_seeded_public_library(
+                l3_candidates_by_id[case_id], _ = await _search_seeded_library(
                     session_factory,
                     seeded,
                     query=query,
@@ -2049,7 +2229,7 @@ async def _evaluate_entity_boost_arms_async(
                     k=DEFAULT_LIBRARY_SEARCH_K,
                     entity_match_boost=0.0,
                 )
-                l6_candidates_by_id[case_id] = await _search_seeded_public_library(
+                l6_candidates_by_id[case_id], _ = await _search_seeded_library(
                     session_factory,
                     seeded,
                     query=query,
@@ -2102,9 +2282,31 @@ async def _evaluate_entity_boost_arms_async(
             / neg_n
         )
 
+        cross_cases = list(resolved_fixture.get("cross_run_cases") or ())
+        cross_l3_r10, cross_l6_r10, cross_l3_mrr, cross_l6_mrr = (
+            await _evaluate_public_library_slice_async(
+                session_factory,
+                cross_cases,
+                embedder=embedder,
+                similarity_cutoff=similarity_cutoff,
+                entity_match_boost=entity_match_boost,
+            )
+        )
+
+        upload_cases = list(resolved_fixture.get("upload_cases") or ())
+        up_l3_r10, up_l6_r10, up_l3_mrr, up_l6_mrr = (
+            await _evaluate_upload_cases_entity_async(
+                session_factory,
+                upload_cases,
+                embedder=embedder,
+                similarity_cutoff=similarity_cutoff,
+                entity_match_boost=entity_match_boost,
+            )
+        )
+
         entity_cases = list(resolved_fixture.get("entity_cases") or ())
         ent_l3_r10, ent_l6_r10, ent_l3_mrr, ent_l6_mrr = (
-            await _evaluate_entity_cases_async(
+            await _evaluate_public_library_slice_async(
                 session_factory,
                 entity_cases,
                 embedder=embedder,
@@ -2119,6 +2321,16 @@ async def _evaluate_entity_boost_arms_async(
         embedder_label=embedder_label,
         l3_arm=l3_arm,
         l6b_arm=l6b_arm,
+        cross_run_count=len(cross_cases),
+        cross_run_l3_recall_at_10=cross_l3_r10,
+        cross_run_l6b_recall_at_10=cross_l6_r10,
+        cross_run_l3_mrr=cross_l3_mrr,
+        cross_run_l6b_mrr=cross_l6_mrr,
+        upload_count=len(upload_cases),
+        upload_l3_recall_at_10=up_l3_r10,
+        upload_l6b_recall_at_10=up_l6_r10,
+        upload_l3_mrr=up_l3_mrr,
+        upload_l6b_mrr=up_l6_mrr,
         entity_count=len(entity_cases),
         entity_l3_recall_at_10=ent_l3_r10,
         entity_l6b_recall_at_10=ent_l6_r10,
@@ -2194,6 +2406,28 @@ def format_entity_boost_table(
                 note,
             ]
         )
+    rows.append(
+        [
+            "cross_run",
+            str(result.cross_run_count),
+            f"{result.cross_run_l3_recall_at_10:.4f}",
+            f"{result.cross_run_l6b_recall_at_10:.4f}",
+            f"{result.cross_run_l3_mrr:.4f}",
+            f"{result.cross_run_l6b_mrr:.4f}",
+            "authored anchors",
+        ]
+    )
+    rows.append(
+        [
+            "upload",
+            str(result.upload_count),
+            f"{result.upload_l3_recall_at_10:.4f}",
+            f"{result.upload_l6b_recall_at_10:.4f}",
+            f"{result.upload_l3_mrr:.4f}",
+            f"{result.upload_l6b_mrr:.4f}",
+            "exact (doc_id, locator)",
+        ]
+    )
     delta_mrr = result.entity_l6b_mrr - result.entity_l3_mrr
     rows.append(
         [
