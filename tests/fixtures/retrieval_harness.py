@@ -2054,13 +2054,113 @@ async def _run_snowball_case_via_backend(
     return keys_l3, keys_after, added
 
 
-async def _evaluate_snowball_slices_async(
+def _shown_entries_from_selection(
+    sel: Any,
+) -> list[ShownEntry]:
+    shown: list[ShownEntry] = []
+    for entry in sel.prompt_entries:
+        src = _prompt_entry_source(sel.eligible_sources, entry)
+        origin: Origin = "library" if src.get("retrieved_from") == "library" else "live"
+        shown.append(
+            ShownEntry(
+                key=str(src["key"]),
+                origin=origin,
+                text=entry.excerpt,
+                locator=entry.locator,
+                snapshot_bytes=source_text(src).encode("utf-8"),
+            )
+        )
+    return shown
+
+
+async def _run_existing_case_both_arms(
+    store: _SnowballEvalStore,
+    case: Mapping[str, Any],
     *,
+    neg_lib: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> tuple[list[ShownEntry], list[ShownEntry], int]:
+    case_id = str(case["id"])
+    query = str(case["query"])
+    live_sources = list(case["sources"])
+    slice_name = str(case["slice"])
+    k = int(case["max_prompt_sources"])
+    citations = [(str(a), str(b)) for a, b in (case.get("citations") or ())]
+
+    if slice_name == "paraphrase":
+        lib_sources: Sequence[Mapping[str, Any]] = live_sources
+    elif slice_name == "negative_control":
+        lib_sources = list(neg_lib.get(case_id, ()))
+    else:
+        lib_sources = ()
+
+    seeded = await store.seed_public_case(
+        case_id,
+        library_sources=lib_sources,
+        citations=citations,
+    )
+    l3_candidates, l3_hits = await store.search(
+        seeded,
+        query=query,
+        k=k,
+        year_start=case["year_start"],
+        year_end=case["year_end"],
+        enable_snowball=False,
+    )
+    sb_candidates, sb_hits = await store.search(
+        seeded,
+        query=query,
+        k=k,
+        year_start=case["year_start"],
+        year_end=case["year_end"],
+        enable_snowball=True,
+    )
+
+    l3_digests = {str(h["content_sha256"]) for h in l3_hits}
+    sb_digests = {str(h["content_sha256"]) for h in sb_hits}
+    added = len(sb_digests - l3_digests)
+
+    sel_l3 = select_bounded_sources(
+        [*live_sources, *l3_candidates],
+        query=query,
+        evidence_budget_tokens=int(case["evidence_budget_tokens"]),
+        max_prompt_sources=k,
+        year_start=case["year_start"],
+        year_end=case["year_end"],
+    )
+    sel_sb = select_bounded_sources(
+        [*live_sources, *sb_candidates],
+        query=query,
+        evidence_budget_tokens=int(case["evidence_budget_tokens"]),
+        max_prompt_sources=k,
+        year_start=case["year_start"],
+        year_end=case["year_end"],
+    )
+    return (
+        _shown_entries_from_selection(sel_l3),
+        _shown_entries_from_selection(sel_sb),
+        added,
+    )
+
+
+async def _evaluate_snowball_arms_async(
+    *,
+    existing_cases: Sequence[Mapping[str, Any]],
+    neg_lib: Mapping[str, Sequence[Mapping[str, Any]]],
     snowball_cases: Sequence[Mapping[str, Any]],
     ctrl_cases: Sequence[Mapping[str, Any]],
     embedder: _CachingEmbedder,
     similarity_cutoff: float,
-) -> tuple[list[float], list[float], int, int, int]:
+) -> tuple[
+    dict[str, list[ShownEntry]],
+    dict[str, list[ShownEntry]],
+    list[float],
+    list[float],
+    int,
+    int,
+    int,
+]:
+    l3_existing: dict[str, list[ShownEntry]] = {}
+    sb_existing: dict[str, list[ShownEntry]] = {}
     l3_recalls: list[float] = []
     after_recalls: list[float] = []
     ctrl_clean_l3 = 0
@@ -2071,6 +2171,14 @@ async def _evaluate_snowball_slices_async(
         embedder=embedder,
         similarity_cutoff=similarity_cutoff,
     ) as store:
+        for case in existing_cases:
+            shown_l3, shown_sb, added = await _run_existing_case_both_arms(
+                store, case, neg_lib=neg_lib
+            )
+            l3_existing[str(case["id"])] = shown_l3
+            sb_existing[str(case["id"])] = shown_sb
+            candidates_added_total += added
+
         for case in snowball_cases:
             rel = [str(k) for k in case["relevant_keys"]]
             keys_l3, keys_after, added = await _run_snowball_case_via_backend(
@@ -2092,12 +2200,27 @@ async def _evaluate_snowball_slices_async(
                 ctrl_clean_after += 1
 
     return (
+        l3_existing,
+        sb_existing,
         l3_recalls,
         after_recalls,
         ctrl_clean_l3,
         ctrl_clean_after,
         candidates_added_total,
     )
+
+
+def _negative_control_zero_library_share(arm: ArmSummary) -> tuple[int, float]:
+    neg_results = [r for r in arm.case_results if r.slice_name == "negative_control"]
+    n = len(neg_results)
+    if not n:
+        return 0, 1.0
+    clean = sum(
+        1
+        for r in neg_results
+        if all(origin != "library" for _, origin in r.shown_items)
+    )
+    return n, clean / n
 
 
 def evaluate_snowball_arms(
@@ -2111,32 +2234,40 @@ def evaluate_snowball_arms(
     resolved_embedder, embedder_label, _ = _resolve_gate_embedder(embedder)
     cached_embedder = _CachingEmbedder(resolved_embedder)
 
-    l3_result = evaluate_library_search_arms(
-        resolved_fixture,
-        embedder=cached_embedder,
-        similarity_cutoff=similarity_cutoff,
-    )
-    # On existing slices (which carry no inter-work citation edges above cutoff),
-    # snowball adds zero candidates and matches the L3 arm exactly.
-    l3_arm = l3_result.live_plus_library
-    snowball_arm = l3_result.live_plus_library
-
+    existing_cases = list(resolved_fixture["cases"])
+    neg_lib = resolved_fixture.get("negative_control_library") or {}
     snowball_cases = list(resolved_fixture.get("snowball_cases") or ())
     ctrl_cases = list(resolved_fixture.get("snowball_single_citer_controls") or ())
     (
+        l3_existing,
+        sb_existing,
         l3_recalls,
         after_recalls,
         ctrl_clean_l3,
         ctrl_clean_after,
         candidates_added_total,
     ) = asyncio.run(
-        _evaluate_snowball_slices_async(
+        _evaluate_snowball_arms_async(
+            existing_cases=existing_cases,
+            neg_lib=neg_lib,
             snowball_cases=snowball_cases,
             ctrl_cases=ctrl_cases,
             embedder=cached_embedder,
             similarity_cutoff=similarity_cutoff,
         )
     )
+
+    arm_summaries = evaluate_arms(
+        existing_cases,
+        {
+            "l3_arm": lambda case: l3_existing[str(case["id"])],
+            "snowball_arm": lambda case: sb_existing[str(case["id"])],
+        },
+    )
+    l3_arm = arm_summaries["l3_arm"]
+    snowball_arm = arm_summaries["snowball_arm"]
+    neg_count, neg_zero_l3 = _negative_control_zero_library_share(l3_arm)
+    _, neg_zero_after = _negative_control_zero_library_share(snowball_arm)
 
     sb_n = len(snowball_cases) or 1
     ctrl_n = len(ctrl_cases) or 1
@@ -2150,9 +2281,9 @@ def evaluate_snowball_arms(
         single_citer_control_count=len(ctrl_cases),
         single_citer_clean_share_l3=ctrl_clean_l3 / ctrl_n,
         single_citer_clean_share_after=ctrl_clean_after / ctrl_n,
-        negative_control_count=l3_result.negative_control_count,
-        negative_control_zero_added_share_l3=l3_result.negative_control_zero_library_share,
-        negative_control_zero_added_share_after=l3_result.negative_control_zero_library_share,
+        negative_control_count=neg_count,
+        negative_control_zero_added_share_l3=neg_zero_l3,
+        negative_control_zero_added_share_after=neg_zero_after,
         snowball_candidates_added_total=candidates_added_total,
     )
 

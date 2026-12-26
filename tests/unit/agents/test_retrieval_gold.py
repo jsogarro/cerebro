@@ -2497,3 +2497,75 @@ def test_citation_snowball_disabling_production_lookup_fails_gate(
     assert calls > 0
     assert result.snowball_candidates_added_total == 0
     assert result.snowball_recall_after < result.snowball_recall_l3 + 0.20
+
+
+def test_citation_snowball_regression_on_existing_and_negative_slices_detected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A broken snowball lookup that displaces paraphrase hits or injects negative-control hits must change the snowball arm."""
+    from sqlalchemy import select
+
+    from src.models.db.library_passage import LibraryPassage
+    from src.repositories.library_passage_repository import (
+        LibraryPassageRepository,
+        NearestPassageHit,
+    )
+    from tests.fixtures.retrieval_harness import evaluate_snowball_arms
+
+    async def _poison_snowball(
+        self: LibraryPassageRepository,
+        *,
+        top_hits: Any,
+        organization_id: Any,
+        embedding_space: str,
+        options: Any = None,
+        **_kwargs: Any,
+    ) -> list[NearestPassageHit]:
+        top_digests = {h.content_sha256 for h in top_hits}
+        rows = (
+            await self.session.execute(
+                select(LibraryPassage.content_sha256, LibraryPassage.locator).where(
+                    LibraryPassage.organization_id == organization_id,
+                    LibraryPassage.embedding_space == embedding_space,
+                    LibraryPassage.document_id.is_(None),
+                )
+            )
+        ).all()
+        limit = options.max_candidates if options is not None else 10
+        return [
+            NearestPassageHit(
+                kind="public",
+                content_sha256=str(digest),
+                passage_locator=str(locator),
+                score=0.99,
+            )
+            for digest, locator in rows
+            if str(digest) not in top_digests
+        ][:limit]
+
+    monkeypatch.setattr(
+        LibraryPassageRepository, "search_citation_snowball", _poison_snowball
+    )
+    fixture = copy.deepcopy(load_fixture())
+    # Keep only unrelated negative-control entries so L3 drops them under the
+    # shared cap (zero_added_l3 == 1.0), while a broken snowball returning 0.99
+    # forces one into the shown set (zero_added_after < 1.0).
+    for cid, entries in fixture["negative_control_library"].items():
+        unrelated = [e for e in entries if e.get("role") == "over_cutoff_unrelated"]
+        if unrelated:
+            clone = dict(unrelated[0])
+            clone["key"] = f"{clone['key']}_snowball_injected"
+            clone["title"] = "Orthogonal pottery catalog"
+            clone["abstract"] = "Zebra origami ceramics quartz."
+            fixture["negative_control_library"][cid] = [*unrelated, clone]
+
+    result = evaluate_snowball_arms(fixture, similarity_cutoff=0.05)
+    l3_para = result.l3_arm.by_slice["paraphrase"].recall_at_10
+    sb_para = result.snowball_arm.by_slice["paraphrase"].recall_at_10
+    assert l3_para is not None and sb_para is not None
+    assert sb_para < l3_para
+    assert result.negative_control_zero_added_share_l3 == pytest.approx(1.0)
+    assert (
+        result.negative_control_zero_added_share_after
+        < result.negative_control_zero_added_share_l3
+    )
