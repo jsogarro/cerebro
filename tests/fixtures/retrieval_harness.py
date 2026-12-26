@@ -1769,12 +1769,29 @@ class _CachingEmbedder:
 
 
 @dataclass(frozen=True, slots=True)
+class _EntityGateContext:
+    session_factory: async_sessionmaker[AsyncSession]
+    embedder: _CachingEmbedder
+    similarity_cutoff: float
+    entity_match_boost: float
+
+
+@dataclass(frozen=True, slots=True)
 class _SeededCaseLibrary:
     org_id: uuid.UUID
     run_id: str
     now: datetime
     public_by_handle: dict[tuple[str, str], Mapping[str, Any]]
     upload_by_handle: dict[tuple[str, str], Mapping[str, Any]]
+
+
+@dataclass(frozen=True, slots=True)
+class _LibrarySearchCall:
+    query: str
+    k: int
+    entity_match_boost: float
+    include_uploads: bool = False
+    evidence_prefix: str = "ev-gold"
 
 
 def _entity_span_for_fixture(text: str, normalized: str) -> tuple[int, int]:
@@ -1785,10 +1802,156 @@ def _entity_span_for_fixture(text: str, normalized: str) -> tuple[int, int]:
     return 0, len(normalized)
 
 
-async def _seed_case_library(
-    session_factory: async_sessionmaker[AsyncSession],
+def _build_public_passage_records(
+    public_sources: Sequence[Mapping[str, Any]],
+    pub_vecs: Sequence[Sequence[float]],
     *,
+    embedding_space: str,
+    run_id: str,
+) -> tuple[dict[tuple[str, str], Mapping[str, Any]], list[PublicPassageRecord]]:
+    public_by_handle: dict[tuple[str, str], Mapping[str, Any]] = {}
+    records: list[PublicPassageRecord] = []
+    for src, vec in zip(public_sources, pub_vecs, strict=True):
+        raw = source_text(src).encode("utf-8")
+        digest = snapshot_digest(raw)
+        locator = locate("bytes", 0, len(raw))
+        public_by_handle[(digest, locator)] = src
+        records.append(
+            PublicPassageRecord(
+                content_sha256=digest,
+                locator=locator,
+                passage_sha256=digest,
+                source_type=SourceType.SEARCH_RESULT.value,
+                embedding=vec,
+                embedding_space=embedding_space,
+                first_seen_run_id=run_id,
+            )
+        )
+    return public_by_handle, records
+
+
+def _build_upload_passage_records(
+    upload_passages: Sequence[Mapping[str, Any]],
     embedder: _CachingEmbedder,
+) -> tuple[
+    dict[tuple[str, str], Mapping[str, Any]],
+    dict[uuid.UUID, list[UploadPassageRecord]],
+    dict[uuid.UUID, list[str]],
+]:
+    upload_by_handle: dict[tuple[str, str], Mapping[str, Any]] = {}
+    records_by_doc: dict[uuid.UUID, list[UploadPassageRecord]] = {}
+    texts_by_doc: dict[uuid.UUID, list[str]] = {}
+    if not upload_passages:
+        return upload_by_handle, records_by_doc, texts_by_doc
+    up_vecs = embedder.embed([str(p["text"]) for p in upload_passages])
+    for passage, vec in zip(upload_passages, up_vecs, strict=True):
+        doc_str = str(passage["document_id"])
+        doc_uuid = uuid.UUID(doc_str)
+        loc = str(passage["locator"])
+        p_sha = str(passage["passage_sha256"])
+        upload_by_handle[(doc_str, loc)] = passage
+        records_by_doc.setdefault(doc_uuid, []).append(
+            UploadPassageRecord(
+                content_sha256=p_sha,
+                locator=loc,
+                passage_sha256=p_sha,
+                embedding=vec,
+                embedding_space=embedder.embedding_space,
+            )
+        )
+        texts_by_doc.setdefault(doc_uuid, []).append(str(passage["text"]))
+    return upload_by_handle, records_by_doc, texts_by_doc
+
+
+def _collect_fixture_entity_records(
+    public_by_handle: Mapping[tuple[str, str], Mapping[str, Any]],
+    pid_by_handle: Mapping[tuple[str, str], uuid.UUID],
+) -> list[PassageEntityRecord]:
+    entity_records: list[PassageEntityRecord] = []
+    for handle, src in public_by_handle.items():
+        pid = pid_by_handle.get(handle)
+        if pid is None:
+            continue
+        full_text = source_text(src)
+        for ent in src.get("entities") or ():
+            norm = " ".join(str(ent.get("normalized") or "").lower().split())
+            if not (MIN_ENTITY_SPAN_CHARS <= len(norm) <= MAX_ENTITY_SPAN_CHARS):
+                continue
+            start, end = _entity_span_for_fixture(full_text, norm)
+            entity_records.append(
+                PassageEntityRecord(
+                    passage_id=pid,
+                    type=str(ent["type"]),
+                    start=start,
+                    end=end,
+                    surface_sha256=snapshot_digest(norm.encode("utf-8")),
+                    normalized=norm,
+                    extractor="gold-fixture",
+                    extractor_version="gold-v1",
+                )
+            )
+    return entity_records
+
+
+async def _persist_upload_passages(
+    session: AsyncSession,
+    *,
+    org_id: uuid.UUID,
+    user_id: uuid.UUID,
+    now: datetime,
+    upload_data: tuple[
+        dict[uuid.UUID, list[UploadPassageRecord]],
+        dict[uuid.UUID, list[str]],
+    ],
+) -> None:
+    records_by_doc, texts_by_doc = upload_data
+    if not records_by_doc:
+        return
+    session.add(
+        User(
+            id=user_id,
+            email=f"gold-{user_id.hex[:8]}@example.test",
+            username=f"gold_{user_id.hex[:8]}",
+            hashed_password=uuid.uuid4().hex,
+            organization_id=org_id,
+            is_active=True,
+        )
+    )
+    await session.flush()
+    for doc_uuid in records_by_doc:
+        combined_text = "\n".join(texts_by_doc[doc_uuid])
+        doc_digest = snapshot_digest(combined_text.encode("utf-8"))
+        char_len = max(1, len(combined_text))
+        session.add(
+            UploadedDocument(
+                id=doc_uuid,
+                user_id=user_id,
+                organization_id=org_id,
+                filename_enc="enc-filename",
+                media_type="plain",
+                source_sha256=doc_digest,
+                text_sha256=doc_digest,
+                char_count=char_len,
+                page_count=1,
+                pages=[[1, 0, char_len]],
+                extractor_version="gold-v1",
+                invisible_chars_removed=0,
+                text_enc="enc-text",
+                declared_authors_enc="enc-authors",
+                expires_at=now + timedelta(days=7),
+            )
+        )
+    await session.flush()
+    passage_repo = LibraryPassageRepository(session)
+    for doc_uuid, records in records_by_doc.items():
+        await passage_repo.upsert_upload_passages(
+            records, organization_id=org_id, document_id=doc_uuid
+        )
+
+
+async def _seed_case_library(
+    ctx: _EntityGateContext,
+    *,
     public_sources: Sequence[Mapping[str, Any]] = (),
     public_embeddings: Sequence[Sequence[float]] | None = None,
     upload_passages: Sequence[Mapping[str, Any]] = (),
@@ -1802,53 +1965,22 @@ async def _seed_case_library(
         list(public_embeddings)
         if public_embeddings is not None
         else (
-            embedder.embed([source_text(s) for s in public_sources])
+            ctx.embedder.embed([source_text(s) for s in public_sources])
             if public_sources
             else []
         )
     )
-    public_by_handle: dict[tuple[str, str], Mapping[str, Any]] = {}
-    passage_records: list[PublicPassageRecord] = []
-    for src, vec in zip(public_sources, pub_vecs, strict=True):
-        raw = source_text(src).encode("utf-8")
-        digest = snapshot_digest(raw)
-        locator = locate("bytes", 0, len(raw))
-        public_by_handle[(digest, locator)] = src
-        passage_records.append(
-            PublicPassageRecord(
-                content_sha256=digest,
-                locator=locator,
-                passage_sha256=digest,
-                source_type=SourceType.SEARCH_RESULT.value,
-                embedding=vec,
-                embedding_space=embedder.embedding_space,
-                first_seen_run_id=run_id,
-            )
-        )
+    public_by_handle, passage_records = _build_public_passage_records(
+        public_sources,
+        pub_vecs,
+        embedding_space=ctx.embedder.embedding_space,
+        run_id=run_id,
+    )
+    upload_by_handle, records_by_doc, texts_by_doc = _build_upload_passage_records(
+        upload_passages, ctx.embedder
+    )
 
-    upload_by_handle: dict[tuple[str, str], Mapping[str, Any]] = {}
-    upload_records_by_doc: dict[uuid.UUID, list[UploadPassageRecord]] = {}
-    upload_texts_by_doc: dict[uuid.UUID, list[str]] = {}
-    if upload_passages:
-        up_vecs = embedder.embed([str(p["text"]) for p in upload_passages])
-        for passage, vec in zip(upload_passages, up_vecs, strict=True):
-            doc_str = str(passage["document_id"])
-            doc_uuid = uuid.UUID(doc_str)
-            loc = str(passage["locator"])
-            p_sha = str(passage["passage_sha256"])
-            upload_by_handle[(doc_str, loc)] = passage
-            upload_records_by_doc.setdefault(doc_uuid, []).append(
-                UploadPassageRecord(
-                    content_sha256=p_sha,
-                    locator=loc,
-                    passage_sha256=p_sha,
-                    embedding=vec,
-                    embedding_space=embedder.embedding_space,
-                )
-            )
-            upload_texts_by_doc.setdefault(doc_uuid, []).append(str(passage["text"]))
-
-    async with session_factory() as session:
+    async with ctx.session_factory() as session:
         await RunLifecycleRepository(session).create_run(
             Run(
                 run_id=run_id,
@@ -1866,86 +1998,29 @@ async def _seed_case_library(
             ),
             organization_id=org_id,
         )
-        passage_repo = LibraryPassageRepository(session)
         if passage_records:
+            passage_repo = LibraryPassageRepository(session)
             await passage_repo.upsert_public_passages(
                 passage_records, organization_id=org_id
             )
             stored = await passage_repo.list_passages(
-                organization_id=org_id, embedding_space=embedder.embedding_space
+                organization_id=org_id, embedding_space=ctx.embedder.embedding_space
             )
             pid_by_handle = {(p.content_sha256, p.locator): p.id for p in stored}
-            entity_records: list[PassageEntityRecord] = []
-            for (digest, locator), src in public_by_handle.items():
-                pid = pid_by_handle.get((digest, locator))
-                if pid is None:
-                    continue
-                full_text = source_text(src)
-                for ent in src.get("entities") or ():
-                    norm = " ".join(str(ent.get("normalized") or "").lower().split())
-                    if not (
-                        MIN_ENTITY_SPAN_CHARS <= len(norm) <= MAX_ENTITY_SPAN_CHARS
-                    ):
-                        continue
-                    start, end = _entity_span_for_fixture(full_text, norm)
-                    entity_records.append(
-                        PassageEntityRecord(
-                            passage_id=pid,
-                            type=str(ent["type"]),
-                            start=start,
-                            end=end,
-                            surface_sha256=snapshot_digest(norm.encode("utf-8")),
-                            normalized=norm,
-                            extractor="gold-fixture",
-                            extractor_version="gold-v1",
-                        )
-                    )
+            entity_records = _collect_fixture_entity_records(
+                public_by_handle, pid_by_handle
+            )
             if entity_records:
                 await PassageEntityRepository(session).upsert_entities(
                     entity_records, organization_id=org_id
                 )
-
-        if upload_records_by_doc:
-            session.add(
-                User(
-                    id=user_id,
-                    email=f"gold-{user_id.hex[:8]}@example.test",
-                    username=f"gold_{user_id.hex[:8]}",
-                    hashed_password="x",
-                    organization_id=org_id,
-                    is_active=True,
-                )
-            )
-            await session.flush()
-            for doc_uuid, records in upload_records_by_doc.items():
-                combined_text = "\n".join(upload_texts_by_doc[doc_uuid])
-                doc_digest = snapshot_digest(combined_text.encode("utf-8"))
-                char_len = max(1, len(combined_text))
-                session.add(
-                    UploadedDocument(
-                        id=doc_uuid,
-                        user_id=user_id,
-                        organization_id=org_id,
-                        filename_enc="enc-filename",
-                        media_type="plain",
-                        source_sha256=doc_digest,
-                        text_sha256=doc_digest,
-                        char_count=char_len,
-                        page_count=1,
-                        pages=[[1, 0, char_len]],
-                        extractor_version="gold-v1",
-                        invisible_chars_removed=0,
-                        text_enc="enc-text",
-                        declared_authors_enc="enc-authors",
-                        expires_at=now + timedelta(days=7),
-                    )
-                )
-            await session.flush()
-            for doc_uuid, records in upload_records_by_doc.items():
-                await passage_repo.upsert_upload_passages(
-                    records, organization_id=org_id, document_id=doc_uuid
-                )
-
+        await _persist_upload_passages(
+            session,
+            org_id=org_id,
+            user_id=user_id,
+            now=now,
+            upload_data=(records_by_doc, texts_by_doc),
+        )
         await session.commit()
 
     return _SeededCaseLibrary(
@@ -1958,34 +2033,25 @@ async def _seed_case_library(
 
 
 async def _search_seeded_library(
-    session_factory: async_sessionmaker[AsyncSession],
+    ctx: _EntityGateContext,
     seeded: _SeededCaseLibrary,
-    *,
-    query: str,
-    embedder: _CachingEmbedder,
-    similarity_cutoff: float,
-    k: int,
-    entity_match_boost: float,
-    include_uploads: bool = False,
-    evidence_prefix: str = "ev-gold",
+    call: _LibrarySearchCall,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    if (
-        (not seeded.public_by_handle and not (include_uploads and seeded.upload_by_handle))
-        or k <= 0
-    ):
+    has_uploads = call.include_uploads and bool(seeded.upload_by_handle)
+    if (not seeded.public_by_handle and not has_uploads) or call.k <= 0:
         return [], {}
     backend = SessionLibrarySearchBackend(
-        session_factory=session_factory,
+        session_factory=ctx.session_factory,
         organization_id=seeded.org_id,
-        embedder=embedder,
+        embedder=ctx.embedder,
         clock=lambda: seeded.now,
-        similarity_cutoff=similarity_cutoff,
-        entity_match_boost=entity_match_boost,
+        similarity_cutoff=ctx.similarity_cutoff,
+        entity_match_boost=call.entity_match_boost,
     )
     response = await backend.search(
         run_id=seeded.run_id,
         request=LibrarySearchInput(
-            query=query, k=k, include_uploads=include_uploads
+            query=call.query, k=call.k, include_uploads=call.include_uploads
         ),
     )
     candidates: list[dict[str, Any]] = []
@@ -1995,7 +2061,7 @@ async def _search_seeded_library(
             doc_id = str(hit["document_id"])
             loc = str(hit["passage_locator"])
             passage = seeded.upload_by_handle[(doc_id, loc)]
-            ev_id = f"{evidence_prefix}-{idx}"
+            ev_id = f"{call.evidence_prefix}-{idx}"
             upload_texts[ev_id] = str(passage["text"])
             candidates.append(
                 {
@@ -2023,12 +2089,8 @@ async def _search_seeded_library(
 
 
 async def _evaluate_public_library_slice_async(
-    session_factory: async_sessionmaker[AsyncSession],
+    ctx: _EntityGateContext,
     cases: Sequence[Mapping[str, Any]],
-    *,
-    embedder: _CachingEmbedder,
-    similarity_cutoff: float,
-    entity_match_boost: float,
 ) -> tuple[float, float, float, float]:
     l3_recalls: list[float] = []
     l6_recalls: list[float] = []
@@ -2038,27 +2100,24 @@ async def _evaluate_public_library_slice_async(
         query = str(case["query"])
         rel = [str(k) for k in case["relevant_keys"]]
         live_sources = list(case["sources"])
-        lib_sources = list(case["library_sources"])
         lib_k = int(case.get("library_k", DEFAULT_LIBRARY_SEARCH_K))
         seeded = await _seed_case_library(
-            session_factory,
-            embedder=embedder,
-            public_sources=lib_sources,
+            ctx, public_sources=list(case["library_sources"])
         )
 
         for boost_val, r_list, m_list in (
             (0.0, l3_recalls, l3_mrrs),
-            (entity_match_boost, l6_recalls, l6_mrrs),
+            (ctx.entity_match_boost, l6_recalls, l6_mrrs),
         ):
             lib_hits, _ = await _search_seeded_library(
-                session_factory,
+                ctx,
                 seeded,
-                query=query,
-                embedder=embedder,
-                similarity_cutoff=similarity_cutoff,
-                k=lib_k,
-                entity_match_boost=boost_val,
-                include_uploads=False,
+                _LibrarySearchCall(
+                    query=query,
+                    k=lib_k,
+                    entity_match_boost=boost_val,
+                    include_uploads=False,
+                ),
             )
             sel = select_bounded_sources(
                 [*live_sources, *lib_hits],
@@ -2085,12 +2144,8 @@ async def _evaluate_public_library_slice_async(
 
 
 async def _evaluate_upload_cases_entity_async(
-    session_factory: async_sessionmaker[AsyncSession],
+    ctx: _EntityGateContext,
     cases: Sequence[Mapping[str, Any]],
-    *,
-    embedder: _CachingEmbedder,
-    similarity_cutoff: float,
-    entity_match_boost: float,
 ) -> tuple[float, float, float, float]:
     l3_recalls: list[float] = []
     l6_recalls: list[float] = []
@@ -2103,26 +2158,25 @@ async def _evaluate_upload_cases_entity_async(
         live_sources = list(case["sources"])
         lib_k = int(case.get("library_k", DEFAULT_LIBRARY_SEARCH_K))
         seeded = await _seed_case_library(
-            session_factory,
-            embedder=embedder,
+            ctx,
             public_sources=list(case.get("library_sources") or ()),
             upload_passages=list(case["upload_passages"]),
         )
 
         for boost_val, r_list, m_list in (
             (0.0, l3_recalls, l3_mrrs),
-            (entity_match_boost, l6_recalls, l6_mrrs),
+            (ctx.entity_match_boost, l6_recalls, l6_mrrs),
         ):
             lib_hits, upload_texts = await _search_seeded_library(
-                session_factory,
+                ctx,
                 seeded,
-                query=query,
-                embedder=embedder,
-                similarity_cutoff=similarity_cutoff,
-                k=lib_k,
-                entity_match_boost=boost_val,
-                include_uploads=True,
-                evidence_prefix=f"ev-gold-{case['id']}",
+                _LibrarySearchCall(
+                    query=query,
+                    k=lib_k,
+                    entity_match_boost=boost_val,
+                    include_uploads=True,
+                    evidence_prefix=f"ev-gold-{case['id']}",
+                ),
             )
             sel = select_bounded_sources(
                 [*live_sources, *lib_hits],
@@ -2239,100 +2293,94 @@ def _negative_control_embeddings(
     return calibrated
 
 
+async def _evaluate_existing_cases_entity_async(
+    ctx: _EntityGateContext,
+    cases: Sequence[Mapping[str, Any]],
+    neg_lib: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    is_stub: bool,
+) -> tuple[ArmSummary, ArmSummary]:
+    l3_candidates_by_id: dict[str, list[dict[str, Any]]] = {}
+    l6_candidates_by_id: dict[str, list[dict[str, Any]]] = {}
+    for case in cases:
+        case_id = str(case["id"])
+        slice_name = str(case["slice"])
+        query = str(case["query"])
+        if slice_name == "paraphrase":
+            seeded = await _seed_case_library(ctx, public_sources=list(case["sources"]))
+        elif slice_name == "negative_control":
+            neg_sources = list(neg_lib.get(case_id, ()))
+            neg_vecs = _negative_control_embeddings(
+                query, neg_sources, embedder=ctx.embedder, is_stub=is_stub
+            )
+            seeded = await _seed_case_library(
+                ctx, public_sources=neg_sources, public_embeddings=neg_vecs
+            )
+        else:
+            l3_candidates_by_id[case_id] = []
+            l6_candidates_by_id[case_id] = []
+            continue
+
+        l3_candidates_by_id[case_id], _ = await _search_seeded_library(
+            ctx,
+            seeded,
+            _LibrarySearchCall(
+                query=query, k=DEFAULT_LIBRARY_SEARCH_K, entity_match_boost=0.0
+            ),
+        )
+        l6_candidates_by_id[case_id], _ = await _search_seeded_library(
+            ctx,
+            seeded,
+            _LibrarySearchCall(
+                query=query,
+                k=DEFAULT_LIBRARY_SEARCH_K,
+                entity_match_boost=ctx.entity_match_boost,
+            ),
+        )
+
+    arm_summaries = evaluate_arms(
+        cases,
+        {
+            "l3": lambda c: _select_existing_case_shown(
+                c, l3_candidates_by_id[str(c["id"])]
+            ),
+            "l6b": lambda c: _select_existing_case_shown(
+                c, l6_candidates_by_id[str(c["id"])]
+            ),
+        },
+    )
+    return arm_summaries["l3"], arm_summaries["l6b"]
+
+
+@dataclass(frozen=True, slots=True)
+class _EntityGateRunConfig:
+    embedder: _CachingEmbedder
+    embedder_label: str
+    is_stub: bool
+    similarity_cutoff: float
+    entity_match_boost: float
+
+
 async def _evaluate_entity_boost_arms_async(
     resolved_fixture: Mapping[str, Any],
-    *,
-    embedder: _CachingEmbedder,
-    embedder_label: str,
-    is_stub: bool,
-    similarity_cutoff: float,
-    entity_match_boost: float,
+    config: _EntityGateRunConfig,
 ) -> EntityBoostGateResult:
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    ctx = _EntityGateContext(
+        session_factory=async_sessionmaker(engine, expire_on_commit=False),
+        embedder=config.embedder,
+        similarity_cutoff=config.similarity_cutoff,
+        entity_match_boost=config.entity_match_boost,
+    )
 
     try:
         cases = list(resolved_fixture["cases"])
         neg_lib = resolved_fixture.get("negative_control_library") or {}
-
-        l3_candidates_by_id: dict[str, list[dict[str, Any]]] = {}
-        l6_candidates_by_id: dict[str, list[dict[str, Any]]] = {}
-        for case in cases:
-            case_id = str(case["id"])
-            slice_name = str(case["slice"])
-            query = str(case["query"])
-            if slice_name == "paraphrase":
-                seeded = await _seed_case_library(
-                    session_factory,
-                    embedder=embedder,
-                    public_sources=list(case["sources"]),
-                )
-                l3_candidates_by_id[case_id], _ = await _search_seeded_library(
-                    session_factory,
-                    seeded,
-                    query=query,
-                    embedder=embedder,
-                    similarity_cutoff=similarity_cutoff,
-                    k=DEFAULT_LIBRARY_SEARCH_K,
-                    entity_match_boost=0.0,
-                )
-                l6_candidates_by_id[case_id], _ = await _search_seeded_library(
-                    session_factory,
-                    seeded,
-                    query=query,
-                    embedder=embedder,
-                    similarity_cutoff=similarity_cutoff,
-                    k=DEFAULT_LIBRARY_SEARCH_K,
-                    entity_match_boost=entity_match_boost,
-                )
-            elif slice_name == "negative_control":
-                neg_sources = list(neg_lib.get(case_id, ()))
-                neg_vecs = _negative_control_embeddings(
-                    query, neg_sources, embedder=embedder, is_stub=is_stub
-                )
-                seeded = await _seed_case_library(
-                    session_factory,
-                    embedder=embedder,
-                    public_sources=neg_sources,
-                    public_embeddings=neg_vecs,
-                )
-                l3_candidates_by_id[case_id], _ = await _search_seeded_library(
-                    session_factory,
-                    seeded,
-                    query=query,
-                    embedder=embedder,
-                    similarity_cutoff=similarity_cutoff,
-                    k=DEFAULT_LIBRARY_SEARCH_K,
-                    entity_match_boost=0.0,
-                )
-                l6_candidates_by_id[case_id], _ = await _search_seeded_library(
-                    session_factory,
-                    seeded,
-                    query=query,
-                    embedder=embedder,
-                    similarity_cutoff=similarity_cutoff,
-                    k=DEFAULT_LIBRARY_SEARCH_K,
-                    entity_match_boost=entity_match_boost,
-                )
-            else:
-                l3_candidates_by_id[case_id] = []
-                l6_candidates_by_id[case_id] = []
-
-        arm_summaries = evaluate_arms(
-            cases,
-            {
-                "l3": lambda c: _select_existing_case_shown(
-                    c, l3_candidates_by_id[str(c["id"])]
-                ),
-                "l6b": lambda c: _select_existing_case_shown(
-                    c, l6_candidates_by_id[str(c["id"])]
-                ),
-            },
+        l3_arm, l6b_arm = await _evaluate_existing_cases_entity_async(
+            ctx, cases, neg_lib, is_stub=config.is_stub
         )
-        l3_arm = arm_summaries["l3"]
-        l6b_arm = arm_summaries["l6b"]
 
         neg_l3 = [r for r in l3_arm.case_results if r.slice_name == "negative_control"]
         neg_l6 = [r for r in l6b_arm.case_results if r.slice_name == "negative_control"]
@@ -2355,42 +2403,33 @@ async def _evaluate_entity_boost_arms_async(
         )
 
         cross_cases = list(resolved_fixture.get("cross_run_cases") or ())
-        cross_l3_r10, cross_l6_r10, cross_l3_mrr, cross_l6_mrr = (
-            await _evaluate_public_library_slice_async(
-                session_factory,
-                cross_cases,
-                embedder=embedder,
-                similarity_cutoff=similarity_cutoff,
-                entity_match_boost=entity_match_boost,
-            )
-        )
+        (
+            cross_l3_r10,
+            cross_l6_r10,
+            cross_l3_mrr,
+            cross_l6_mrr,
+        ) = await _evaluate_public_library_slice_async(ctx, cross_cases)
 
         upload_cases = list(resolved_fixture.get("upload_cases") or ())
-        up_l3_r10, up_l6_r10, up_l3_mrr, up_l6_mrr = (
-            await _evaluate_upload_cases_entity_async(
-                session_factory,
-                upload_cases,
-                embedder=embedder,
-                similarity_cutoff=similarity_cutoff,
-                entity_match_boost=entity_match_boost,
-            )
-        )
+        (
+            up_l3_r10,
+            up_l6_r10,
+            up_l3_mrr,
+            up_l6_mrr,
+        ) = await _evaluate_upload_cases_entity_async(ctx, upload_cases)
 
         entity_cases = list(resolved_fixture.get("entity_cases") or ())
-        ent_l3_r10, ent_l6_r10, ent_l3_mrr, ent_l6_mrr = (
-            await _evaluate_public_library_slice_async(
-                session_factory,
-                entity_cases,
-                embedder=embedder,
-                similarity_cutoff=similarity_cutoff,
-                entity_match_boost=entity_match_boost,
-            )
-        )
+        (
+            ent_l3_r10,
+            ent_l6_r10,
+            ent_l3_mrr,
+            ent_l6_mrr,
+        ) = await _evaluate_public_library_slice_async(ctx, entity_cases)
     finally:
         await engine.dispose()
 
     return EntityBoostGateResult(
-        embedder_label=embedder_label,
+        embedder_label=config.embedder_label,
         l3_arm=l3_arm,
         l6b_arm=l6b_arm,
         cross_run_count=len(cross_cases),
@@ -2429,11 +2468,13 @@ def evaluate_entity_boost_arms(
     return asyncio.run(
         _evaluate_entity_boost_arms_async(
             resolved_fixture,
-            embedder=caching_embedder,
-            embedder_label=embedder_label,
-            is_stub=is_stub,
-            similarity_cutoff=similarity_cutoff,
-            entity_match_boost=entity_match_boost,
+            _EntityGateRunConfig(
+                embedder=caching_embedder,
+                embedder_label=embedder_label,
+                is_stub=is_stub,
+                similarity_cutoff=similarity_cutoff,
+                entity_match_boost=entity_match_boost,
+            ),
         )
     )
 

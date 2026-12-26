@@ -2418,21 +2418,30 @@ def test_library_search_removing_cutoff_fails_negative_control_gate() -> None:
 # --- L6 Part B entity-boost two-arm evaluation gate ---
 
 
-def test_entity_boost_two_arms_meet_l6b_gate() -> None:
-    """L6 Part B evaluation gate: L3 arm vs L6 Part B entity-boost arm across existing, entity, and negative_control slices."""
-    import sys
+def _assert_passage_entities_verbatim(
+    case_id: str,
+    sources: Sequence[Mapping[str, Any]],
+    entity_types: frozenset[str],
+) -> None:
+    for src in sources:
+        norm_text = " ".join(
+            f"{src.get('title', '')} {src.get('abstract', '')}".lower().split()
+        )
+        for ent in src.get("entities") or ():
+            assert str(ent["type"]) in entity_types
+            norm_ent = str(ent["normalized"])
+            assert norm_ent in norm_text, (
+                f"{case_id}/{src['key']}: stored entity {norm_ent!r} not in passage text"
+            )
 
+
+def _assert_entity_cases_contract(
+    entity_cases: Sequence[Mapping[str, Any]],
+) -> None:
     from src.core.library.search import extract_query_entity_candidates
     from src.models.db.passage_entity import ENTITY_TYPES
-    from tests.fixtures.retrieval_harness import (
-        evaluate_entity_boost_arms,
-        format_entity_boost_table,
-    )
 
-    fixture = load_fixture()
-    entity_cases = fixture["entity_cases"]
     assert len(entity_cases) >= 10
-
     covered_types: set[str] = set()
     for case in entity_cases:
         assert case["slice"] == "entity"
@@ -2458,43 +2467,45 @@ def test_entity_boost_two_arms_meet_l6b_gate() -> None:
             assert matched_rel, (
                 f"{case['id']}: query does not match any stored entity on {rel_key}"
             )
-            for ent in matched_rel:
-                covered_types.add(str(ent["type"]))
-        for src in lib_sources:
-            norm_text = " ".join(
-                f"{src.get('title', '')} {src.get('abstract', '')}".lower().split()
-            )
-            for ent in src.get("entities") or ():
-                assert str(ent["type"]) in ENTITY_TYPES
-                norm_ent = str(ent["normalized"])
-                assert norm_ent in norm_text, (
-                    f"{case['id']}/{src['key']}: stored entity {norm_ent!r} not in passage text"
-                )
-
+            covered_types.update(str(ent["type"]) for ent in matched_rel)
+        _assert_passage_entities_verbatim(str(case["id"]), lib_sources, ENTITY_TYPES)
     assert {"dataset", "metric", "method"}.issubset(covered_types)
+
+
+def _assert_negative_control_entities_contract(fixture: Mapping[str, Any]) -> None:
+    from src.core.library.search import extract_query_entity_candidates
+    from src.models.db.passage_entity import ENTITY_TYPES
 
     neg_lib = fixture["negative_control_library"]
     for neg_case in fixture["cases"]:
         if neg_case["slice"] != "negative_control":
             continue
-        neg_sources = neg_lib.get(str(neg_case["id"])) or ()
+        case_id = str(neg_case["id"])
+        neg_sources = neg_lib.get(case_id) or ()
+        _assert_passage_entities_verbatim(case_id, neg_sources, ENTITY_TYPES)
         neg_query_cands = extract_query_entity_candidates(str(neg_case["query"]))
-        matched_neg = False
-        for src in neg_sources:
-            norm_text = " ".join(
-                f"{src.get('title', '')} {src.get('abstract', '')}".lower().split()
-            )
-            for ent in src.get("entities") or ():
-                assert str(ent["type"]) in ENTITY_TYPES
-                norm_ent = str(ent["normalized"])
-                assert norm_ent in norm_text, (
-                    f"{neg_case['id']}/{src['key']}: stored entity {norm_ent!r} not in passage text"
-                )
-                if norm_ent in neg_query_cands:
-                    matched_neg = True
-        assert matched_neg, (
-            f"{neg_case['id']}: negative_control_library needs a query-matching entity"
+        matched_neg = any(
+            str(ent["normalized"]) in neg_query_cands
+            for src in neg_sources
+            for ent in (src.get("entities") or ())
         )
+        assert matched_neg, (
+            f"{case_id}: negative_control_library needs a query-matching entity"
+        )
+
+
+def test_entity_boost_two_arms_meet_l6b_gate() -> None:
+    """L6 Part B evaluation gate: L3 arm vs L6 Part B entity-boost arm across existing, cross_run, upload, entity, and negative_control slices."""
+    import sys
+
+    from tests.fixtures.retrieval_harness import (
+        evaluate_entity_boost_arms,
+        format_entity_boost_table,
+    )
+
+    fixture = load_fixture()
+    _assert_entity_cases_contract(fixture["entity_cases"])
+    _assert_negative_control_entities_contract(fixture)
 
     result = evaluate_entity_boost_arms(fixture)
     table = format_entity_boost_table(
