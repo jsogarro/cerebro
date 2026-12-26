@@ -11,20 +11,17 @@ import pytest
 from pydantic import ValidationError
 
 from src.agents.llm_worker_base import _PLAN_ROUTERS, LLMWorkerAgentBase
-from src.agents.models import AgentTask
+from src.agents.models import AgentResult, AgentTask
 from src.ai_brain.config.model_config_manager import ModelConfigManager
 from src.ai_brain.integration.execution_plan_topology import (
     ExecutionPlanTopologyExecutor,
     PlanExecutionResult,
-    WorkerOutcome,
-    WorkerOutcomeStatus,
 )
 from src.ai_brain.providers.base_provider import ModelRequest
 from src.ai_brain.router.cost_optimizer import ModelSpec, ModelTier
 from src.ai_brain.router.execution_plan_compiler import ExecutionPlanCompiler
 from src.ai_brain.router.factory import settings_to_router_config
 from src.ai_brain.router.masr import MASRouter
-from src.ai_brain.router.routing_types import RoutingExecutionPolicy
 from src.api.services.direct_execution_service import DirectExecutionService
 from src.api.services.workflow_catalog import (
     DEFAULT_RESEARCH_WORKFLOW_ID,
@@ -48,45 +45,46 @@ from src.services.gemini_service import GeminiResult
 _TEST_SECRET = "x" * 32
 
 
-class _AdmittingBridge:
+class _RecordingTopologyBridge:
     def __init__(self) -> None:
         self.admitted_plans: list[Any] = []
+        self.received_tasks: list[tuple[Any, AgentTask]] = []
         self._topology = ExecutionPlanTopologyExecutor(
-            worker_executor=self._never_called,
+            worker_executor=self._record_worker,
             capability_checker=lambda wt: AGENT_KEYS.get(wt) is not None,
         )
 
-    @staticmethod
-    async def _never_called(_worker: Any, _task: Any) -> Any:
-        raise AssertionError("worker should not execute during admission")
+    async def _record_worker(self, worker: Any, task: AgentTask) -> AgentResult:
+        self.received_tasks.append((worker, task))
+        return AgentResult(
+            task_id=task.id,
+            status="success",
+            output={"summary": "ok"},
+            confidence=0.9,
+            execution_time=0.01,
+        )
 
     def admit_execution_plan(self, plan: Any) -> None:
         self.admitted_plans.append(plan)
         self._topology.admit(plan)
 
     async def execute_execution_plan(
-        self, plan: Any, _task: Any
+        self, plan: Any, task: AgentTask
     ) -> PlanExecutionResult:
-        await asyncio.sleep(0)
-        return PlanExecutionResult(
-            worker_results={
-                w.worker_id: SimpleNamespace(output={"summary": "ok"})
-                for w in plan.routing_decision.workers
-            },  # type: ignore[dict-item]
-            outcomes={
-                w.worker_id: WorkerOutcome(w.worker_id, WorkerOutcomeStatus.SUCCESS)
-                for w in plan.routing_decision.workers
-            },
-        )
+        return await self._topology.execute(plan, task)
 
 
-def test_research_workflow_provider_defaults_to_deepseek() -> None:
+def test_research_workflow_provider_defaults_to_deepseek(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RESEARCH_WORKFLOW_PROVIDER", raising=False)
+    monkeypatch.delenv("GEMINI_DEFAULT_MODEL", raising=False)
     loaded = Settings(_env_file=None, SECRET_KEY=_TEST_SECRET)
     assert loaded.RESEARCH_WORKFLOW_PROVIDER == "deepseek"
     assert loaded.GEMINI_DEFAULT_MODEL == "gemini-2.5-flash"
 
 
-@pytest.mark.parametrize("provider", ["deepseek", "llama", "gemini", "openrouter"])
+@pytest.mark.parametrize("provider", ["deepseek", "llama", "gemini"])
 def test_research_workflow_provider_accepts_known_providers(provider: str) -> None:
     loaded = Settings(
         _env_file=None,
@@ -94,6 +92,52 @@ def test_research_workflow_provider_accepts_known_providers(provider: str) -> No
         RESEARCH_WORKFLOW_PROVIDER=provider,
     )
     assert provider == loaded.RESEARCH_WORKFLOW_PROVIDER
+
+
+def test_research_workflow_provider_rejects_unroutable_openrouter() -> None:
+    with pytest.raises(
+        ValidationError,
+        match=r"RESEARCH_WORKFLOW_PROVIDER.*no routable model",
+    ):
+        Settings(
+            _env_file=None,
+            SECRET_KEY=_TEST_SECRET,
+            RESEARCH_WORKFLOW_PROVIDER="openrouter",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["development", "production"])
+async def test_research_workflow_provider_matches_masr_catalogs(
+    environment: str,
+) -> None:
+    from src.ai_brain.router.cost_optimizer import CostOptimizer
+
+    manager = ModelConfigManager({"environment": environment})
+    await manager.initialize()
+    try:
+        snapshot = await manager.get_snapshot()
+        enabled_providers = snapshot.config.get_enabled_providers()
+        yaml_routable = {
+            spec.provider
+            for spec in snapshot.config.get_enabled_models().values()
+            if spec.provider in enabled_providers
+        }
+        legacy_routable = {
+            spec.provider
+            for spec in CostOptimizer({})._initialize_models_legacy().values()
+        }
+        assert yaml_routable == legacy_routable
+        for provider in sorted(yaml_routable):
+            loaded = Settings(
+                _env_file=None,
+                SECRET_KEY=_TEST_SECRET,
+                ENVIRONMENT=environment,
+                RESEARCH_WORKFLOW_PROVIDER=provider,
+            )
+            assert provider == loaded.RESEARCH_WORKFLOW_PROVIDER
+    finally:
+        await manager.close()
 
 
 def test_research_workflow_provider_normalizes_case_and_whitespace() -> None:
@@ -145,7 +189,7 @@ async def test_launch_with_gemini_produces_gemini_plan_and_worker_builds_gemini_
         config=settings_to_router_config(get_settings(), fixture_mode=True),
         model_config_manager=manager,
     )
-    bridge = _AdmittingBridge()
+    bridge = _RecordingTopologyBridge()
     exec_service = DirectExecutionService(
         masr_router=router,
         supervisor_bridge=bridge,
@@ -166,19 +210,25 @@ async def test_launch_with_gemini_produces_gemini_plan_and_worker_builds_gemini_
     )
 
     try:
-        await launch_service.launch(
+        launched = await launch_service.launch(
             request,
             tenant_context=ctx,
             idempotency_key=f"gemini-launch-{use_yaml_catalog}",
-            execution_policy=RoutingExecutionPolicy.fixture(),
         )
+        await asyncio.gather(*exec_service._background_tasks)
 
+        assert exec_service.active_executions[launched.execution_id].status == (
+            "completed"
+        )
         assert len(bridge.admitted_plans) == 1
         policy = bridge.admitted_plans[0].routing_decision.provider_model_policy
         assert policy.primary.provider == "gemini"
         assert policy.primary.model == "gemini-2.5-flash"
         assert policy.provider_allowlist == ("gemini",)
         assert policy.fallbacks == ()
+
+        assert len(bridge.received_tasks) == 1
+        _received_worker, received_task = bridge.received_tasks[0]
 
         sent_options: list[Any] = []
 
@@ -203,15 +253,8 @@ async def test_launch_with_gemini_produces_gemini_plan_and_worker_builds_gemini_
 
         worker = LLMWorkerAgentBase.__new__(LLMWorkerAgentBase)
         worker.config = {}
-        task = AgentTask(
-            id="t-gemini",
-            agent_type="literature_review",
-            input_data={
-                "provider_model_policy": policy.model_dump(mode="json"),
-            },
-        )
         _PLAN_ROUTERS.clear()
-        route = worker._select_generation_route(task)
+        route = worker._select_generation_route(received_task)
         assert route is not None
         assert route.fail_closed is True
         assert route.routing_decision == {
@@ -262,7 +305,7 @@ async def test_launch_rejects_routed_provider_outside_configured_allowlist(
     )
     exec_service = DirectExecutionService(
         masr_router=fake_router,
-        supervisor_bridge=_AdmittingBridge(),
+        supervisor_bridge=_RecordingTopologyBridge(),
         supervisor_factory=Mock(),
         execution_plan_compiler=ExecutionPlanCompiler(),
     )

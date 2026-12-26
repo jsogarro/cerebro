@@ -61,7 +61,7 @@ The lifespan in `src/api/main.py` skips building the service and logs a warning 
 | `DeepSeekProvider` | `endpoint` (default `https://api.deepseek.com/v1`), `api_key`, `default_model` (`deepseek-v3`) | `deepseek-v3`, `deepseek-coder`, `deepseek-math` | `max_tokens` up to 8000 |
 | `LlamaProvider` (Ollama) | `endpoint` (default `http://localhost:11434`), `default_model` (`llama3.3:70b`), `keep_alive` (`5m`) | `llama3.3:70b`, `llama3.3:8b`, `codellama:34b` | `max_tokens` up to 4000 |
 | `OpenRouterProvider` | `endpoint`, `api_key`, `tier_mapping` | the slugs in `tier_mapping`; cost table for three slugs | `max_tokens` up to 8000 |
-| `GeminiProvider` | `api_key` (required; the constructor raises `ValueError` without it), `default_model` (`gemini-2.5-flash`) | `gemini-2.5-flash`, `gemini-pro`, `gemini-pro-vision`, `gemini-ultra` | `max_tokens` up to 8000 |
+| `GeminiProvider` | `api_key` (required; the constructor raises `ValueError` without it), `default_model` (`gemini-2.5-flash`) | `gemini-2.5-flash`, `gemini-pro`, `gemini-pro-vision`, `gemini-ultra` | per-model limits from `model_specs` (`gemini-2.5-flash`: 1,000,000 context / 65,536 `max_tokens`; legacy models: 100,000 / 8,000) |
 
 Behaviour specific to each provider:
 
