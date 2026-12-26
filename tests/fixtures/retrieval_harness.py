@@ -40,7 +40,12 @@ from src.core.library.embedder import (
     EMBEDDING_DIMENSIONS,
     LocalSentenceTransformerEmbedder,
 )
-from src.core.library.search import LIBRARY_SIMILARITY_CUTOFF
+from src.core.library.search import (
+    DEFAULT_LIBRARY_SEARCH_K,
+    LIBRARY_ENTITY_MATCH_BOOST,
+    LIBRARY_SIMILARITY_CUTOFF,
+    extract_query_entity_candidates,
+)
 from tests.fixtures.retrieval_metrics import (
     Origin,
     ShownEntry,
@@ -59,6 +64,7 @@ __all__ = [
     "ArmSummary",
     "CaseEvaluation",
     "Cohort",
+    "EntityBoostGateResult",
     "FixtureReport",
     "LibrarySearchGateResult",
     "LongDocumentArmSummary",
@@ -67,9 +73,11 @@ __all__ = [
     "assert_ratchet_floor",
     "evaluate_arms",
     "evaluate_case",
+    "evaluate_entity_boost_arms",
     "evaluate_fixture_report",
     "evaluate_library_search_arms",
     "evaluate_long_document_slice",
+    "format_entity_boost_table",
     "format_library_search_table",
     "format_long_document_table",
     "format_slice_table",
@@ -1666,6 +1674,322 @@ def format_library_search_table(
             "-",
             "-",
             "exact (doc_id, locator)",
+        ]
+    )
+
+    widths = [
+        max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(len(headers))
+    ]
+    widths[0] = max(widths[0], 26)
+
+    def _fmt(cols: list[str]) -> str:
+        return f"{cols[0]:<{widths[0]}s} " + " ".join(
+            f"{cols[i]:>{widths[i]}s}" for i in range(1, len(cols))
+        )
+
+    sep = "-" * len(_fmt(headers))
+    return "\n".join([banner, _fmt(headers), sep, *(_fmt(r) for r in rows)])
+
+
+# --- L6 Part B entity-boost two-arm evaluation ---
+
+
+@dataclass(frozen=True, slots=True)
+class EntityBoostGateResult:
+    """Two-arm evaluation summary comparing L3 vs L6 Part B entity-match boost."""
+
+    embedder_label: str
+    l3_arm: ArmSummary
+    l6b_arm: ArmSummary
+    entity_count: int
+    entity_l3_recall_at_10: float
+    entity_l6b_recall_at_10: float
+    entity_l3_mrr: float
+    entity_l6b_mrr: float
+    negative_control_count: int
+    negative_control_zero_library_share_l3: float
+    negative_control_zero_library_share_l6b: float
+
+
+@dataclass(frozen=True, slots=True)
+class _EntitySearchParams:
+    embedder: Any
+    similarity_cutoff: float
+    k: int
+    entity_match_boost: float
+
+
+def _select_library_candidates_with_entity_boost(
+    query: str,
+    library_sources: Sequence[Mapping[str, Any]],
+    params: _EntitySearchParams,
+) -> list[dict[str, Any]]:
+    if not library_sources or params.k <= 0:
+        return []
+    vecs = params.embedder.embed([query, *(source_text(s) for s in library_sources)])
+    q_vec = vecs[0]
+    query_candidates = (
+        extract_query_entity_candidates(query)
+        if params.entity_match_boost > 0.0
+        else frozenset()
+    )
+    ranked: list[tuple[float, float, str, Mapping[str, Any]]] = []
+    for src, p_vec in zip(library_sources, vecs[1:], strict=True):
+        sim = _cosine_similarity(q_vec, p_vec)
+        if sim < params.similarity_cutoff:
+            continue
+        has_entity_match = bool(query_candidates) and any(
+            str(ent.get("normalized") or "") in query_candidates
+            for ent in (src.get("entities") or ())
+        )
+        rank_score = sim + params.entity_match_boost if has_entity_match else sim
+        ranked.append((rank_score, sim, str(src["key"]), src))
+
+    ranked.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    return [
+        {**dict(src), "retrieved_from": "library", "library_score": sim}
+        for _rank_score, sim, _key, src in ranked[: params.k]
+    ]
+
+
+def _evaluate_entity_cases(
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    embedder: Any,
+    similarity_cutoff: float,
+    entity_match_boost: float,
+) -> tuple[float, float, float, float]:
+    l3_recalls: list[float] = []
+    l6_recalls: list[float] = []
+    l3_mrrs: list[float] = []
+    l6_mrrs: list[float] = []
+    for case in cases:
+        query = str(case["query"])
+        rel = [str(k) for k in case["relevant_keys"]]
+        live_sources = list(case["sources"])
+        lib_sources = list(case["library_sources"])
+        lib_k = int(case.get("library_k", DEFAULT_LIBRARY_SEARCH_K))
+
+        for boost_val, r_list, m_list in (
+            (0.0, l3_recalls, l3_mrrs),
+            (entity_match_boost, l6_recalls, l6_mrrs),
+        ):
+            lib_hits = _select_library_candidates_with_entity_boost(
+                query,
+                lib_sources,
+                _EntitySearchParams(
+                    embedder=embedder,
+                    similarity_cutoff=similarity_cutoff,
+                    k=lib_k,
+                    entity_match_boost=boost_val,
+                ),
+            )
+            sel = select_bounded_sources(
+                [*live_sources, *lib_hits],
+                query=query,
+                evidence_budget_tokens=int(case["evidence_budget_tokens"]),
+                max_prompt_sources=int(case["max_prompt_sources"]),
+                year_start=case["year_start"],
+                year_end=case["year_end"],
+            )
+            keys = [
+                str(_prompt_entry_source(sel.eligible_sources, e)["key"])
+                for e in sel.prompt_entries
+            ]
+            r_list.append(recall_at_k(keys, rel, k=10) or 0.0)
+            m_list.append(mrr(keys, rel) or 0.0)
+
+    n = len(cases) or 1
+    return (
+        sum(l3_recalls) / n,
+        sum(l6_recalls) / n,
+        sum(l3_mrrs) / n,
+        sum(l6_mrrs) / n,
+    )
+
+
+def _existing_case_entity_boost_arm(
+    case: Mapping[str, Any],
+    ctx: _LibraryArmContext,
+    *,
+    entity_match_boost: float,
+) -> list[ShownEntry]:
+    query = str(case["query"])
+    live_sources = list(case["sources"])
+    slice_name = str(case["slice"])
+    if slice_name == "paraphrase":
+        lib_candidates = _select_library_candidates_with_entity_boost(
+            query,
+            live_sources,
+            _EntitySearchParams(
+                embedder=ctx.embedder,
+                similarity_cutoff=ctx.similarity_cutoff,
+                k=DEFAULT_LIBRARY_SEARCH_K,
+                entity_match_boost=entity_match_boost,
+            ),
+        )
+    elif slice_name == "negative_control":
+        lib_candidates = _negative_control_library_candidates(
+            str(case["id"]), query, ctx
+        )
+    else:
+        lib_candidates = []
+
+    result = select_bounded_sources(
+        [*live_sources, *lib_candidates],
+        query=query,
+        evidence_budget_tokens=int(case["evidence_budget_tokens"]),
+        max_prompt_sources=int(case["max_prompt_sources"]),
+        year_start=case["year_start"],
+        year_end=case["year_end"],
+    )
+    shown: list[ShownEntry] = []
+    for entry in result.prompt_entries:
+        src = _prompt_entry_source(result.eligible_sources, entry)
+        origin: Origin = "library" if src.get("retrieved_from") == "library" else "live"
+        shown.append(
+            ShownEntry(
+                key=str(src["key"]),
+                origin=origin,
+                text=entry.excerpt,
+                locator=entry.locator,
+                snapshot_bytes=source_text(src).encode("utf-8"),
+            )
+        )
+    return shown
+
+
+def evaluate_entity_boost_arms(
+    fixture: Mapping[str, Any] | None = None,
+    *,
+    embedder: Any | None = None,
+    similarity_cutoff: float = LIBRARY_SIMILARITY_CUTOFF,
+    entity_match_boost: float = LIBRARY_ENTITY_MATCH_BOOST,
+) -> EntityBoostGateResult:
+    """Evaluate L3 (no entity boost) vs L6 Part B (with entity boost) across all gate slices."""
+    resolved_fixture = load_fixture() if fixture is None else fixture
+    resolved_embedder, embedder_label, is_stub = _resolve_gate_embedder(embedder)
+    cases = list(resolved_fixture["cases"])
+    neg_lib = resolved_fixture.get("negative_control_library") or {}
+
+    l3_ctx = _LibraryArmContext(
+        neg_lib=neg_lib,
+        embedder=resolved_embedder,
+        is_stub=is_stub,
+        similarity_cutoff=similarity_cutoff,
+        over_cutoff_counter=[0],
+    )
+    l6_ctx = _LibraryArmContext(
+        neg_lib=neg_lib,
+        embedder=resolved_embedder,
+        is_stub=is_stub,
+        similarity_cutoff=similarity_cutoff,
+        over_cutoff_counter=[0],
+    )
+
+    arm_summaries = evaluate_arms(
+        cases,
+        {
+            "l3": lambda c: _existing_case_entity_boost_arm(
+                c, l3_ctx, entity_match_boost=0.0
+            ),
+            "l6b": lambda c: _existing_case_entity_boost_arm(
+                c, l6_ctx, entity_match_boost=entity_match_boost
+            ),
+        },
+    )
+    l3_arm = arm_summaries["l3"]
+    l6b_arm = arm_summaries["l6b"]
+
+    neg_l3 = [r for r in l3_arm.case_results if r.slice_name == "negative_control"]
+    neg_l6 = [r for r in l6b_arm.case_results if r.slice_name == "negative_control"]
+    neg_n = len(neg_l3) or 1
+    zero_l3 = (
+        sum(
+            1 for r in neg_l3 if all(origin != "library" for _, origin in r.shown_items)
+        )
+        / neg_n
+    )
+    zero_l6 = (
+        sum(
+            1 for r in neg_l6 if all(origin != "library" for _, origin in r.shown_items)
+        )
+        / neg_n
+    )
+
+    entity_cases = list(resolved_fixture.get("entity_cases") or ())
+    ent_l3_r10, ent_l6_r10, ent_l3_mrr, ent_l6_mrr = _evaluate_entity_cases(
+        entity_cases,
+        embedder=resolved_embedder,
+        similarity_cutoff=similarity_cutoff,
+        entity_match_boost=entity_match_boost,
+    )
+
+    return EntityBoostGateResult(
+        embedder_label=embedder_label,
+        l3_arm=l3_arm,
+        l6b_arm=l6b_arm,
+        entity_count=len(entity_cases),
+        entity_l3_recall_at_10=ent_l3_r10,
+        entity_l6b_recall_at_10=ent_l6_r10,
+        entity_l3_mrr=ent_l3_mrr,
+        entity_l6b_mrr=ent_l6_mrr,
+        negative_control_count=len(neg_l3),
+        negative_control_zero_library_share_l3=zero_l3,
+        negative_control_zero_library_share_l6b=zero_l6,
+    )
+
+
+def format_entity_boost_table(
+    result: EntityBoostGateResult,
+    *,
+    min_human_cases: int = DEFAULT_MIN_HUMAN_CASES,
+) -> str:
+    """Format the L6 Part B two-arm comparison table (L3 vs L6 Part B) for ``pytest -s``."""
+    banner = (
+        f"{_table_banner(0, cohort='authored', min_human_cases=min_human_cases)} "
+        f"[embedder={result.embedder_label}]"
+    )
+    headers = [
+        "slice",
+        "n",
+        "l3:r@10",
+        "l6b:r@10",
+        "l3:mrr",
+        "l6b:mrr",
+        "note",
+    ]
+    rows: list[list[str]] = []
+    for slice_name in REQUIRED_SLICES:
+        b = result.l3_arm.by_slice[slice_name]
+        a = result.l6b_arm.by_slice[slice_name]
+        note = ""
+        if slice_name == "negative_control":
+            note = (
+                f"zero_lib={result.negative_control_zero_library_share_l3:.2f}"
+                f"->{result.negative_control_zero_library_share_l6b:.2f}"
+            )
+        rows.append(
+            [
+                slice_name,
+                str(b.count),
+                "-" if b.recall_at_10 is None else f"{b.recall_at_10:.4f}",
+                "-" if a.recall_at_10 is None else f"{a.recall_at_10:.4f}",
+                "-" if b.mrr is None else f"{b.mrr:.4f}",
+                "-" if a.mrr is None else f"{a.mrr:.4f}",
+                note,
+            ]
+        )
+    delta_mrr = result.entity_l6b_mrr - result.entity_l3_mrr
+    rows.append(
+        [
+            "entity",
+            str(result.entity_count),
+            f"{result.entity_l3_recall_at_10:.4f}",
+            f"{result.entity_l6b_recall_at_10:.4f}",
+            f"{result.entity_l3_mrr:.4f}",
+            f"{result.entity_l6b_mrr:.4f}",
+            f"delta_mrr={delta_mrr:+.4f} (authored anchors)",
         ]
     )
 

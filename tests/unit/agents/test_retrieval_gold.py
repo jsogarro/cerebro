@@ -2413,3 +2413,99 @@ def test_library_search_removing_cutoff_fails_negative_control_gate() -> None:
     fixture = load_fixture()
     no_cutoff = evaluate_library_search_arms(fixture, similarity_cutoff=0.0)
     assert no_cutoff.negative_control_zero_library_share < 0.80
+
+
+# --- L6 Part B entity-boost two-arm evaluation gate ---
+
+
+def test_entity_boost_two_arms_meet_l6b_gate() -> None:
+    """L6 Part B evaluation gate: L3 arm vs L6 Part B entity-boost arm across existing, entity, and negative_control slices."""
+    import sys
+
+    from src.core.library.search import extract_query_entity_candidates
+    from src.models.db.passage_entity import ENTITY_TYPES
+    from tests.fixtures.retrieval_harness import (
+        evaluate_entity_boost_arms,
+        format_entity_boost_table,
+    )
+
+    fixture = load_fixture()
+    entity_cases = fixture["entity_cases"]
+    assert len(entity_cases) >= 10
+
+    covered_types: set[str] = set()
+    for case in entity_cases:
+        assert case["slice"] == "entity"
+        assert case["label_source"] == "authored"
+        lib_k = int(case.get("library_k", 10))
+        lib_sources = case["library_sources"]
+        assert len(lib_sources) > lib_k, (
+            f"{case['id']}: library pool ({len(lib_sources)}) must exceed k ({lib_k})"
+        )
+        live_keys = {str(s["key"]) for s in case["sources"]}
+        lib_by_key = {str(s["key"]): s for s in lib_sources}
+        query_candidates = extract_query_entity_candidates(str(case["query"]))
+        for rel_key in case["relevant_keys"]:
+            assert rel_key in lib_by_key
+            assert rel_key not in live_keys
+            rel_entities = lib_by_key[rel_key].get("entities") or ()
+            assert rel_entities, (
+                f"{case['id']}: relevant passage has no stored entities"
+            )
+            matched_rel = [
+                e for e in rel_entities if str(e["normalized"]) in query_candidates
+            ]
+            assert matched_rel, (
+                f"{case['id']}: query does not match any stored entity on {rel_key}"
+            )
+            for ent in matched_rel:
+                covered_types.add(str(ent["type"]))
+        for src in lib_sources:
+            norm_text = " ".join(
+                f"{src.get('title', '')} {src.get('abstract', '')}".lower().split()
+            )
+            for ent in src.get("entities") or ():
+                assert str(ent["type"]) in ENTITY_TYPES
+                norm_ent = str(ent["normalized"])
+                assert norm_ent in norm_text, (
+                    f"{case['id']}/{src['key']}: stored entity {norm_ent!r} not in passage text"
+                )
+
+    assert {"dataset", "metric", "method"}.issubset(covered_types)
+
+    result = evaluate_entity_boost_arms(fixture)
+    table = format_entity_boost_table(
+        result, min_human_cases=fixture["min_human_cases_for_claims"]
+    )
+    sys.stdout.write("\n" + table + "\n")
+    assert "entity" in table
+
+    # Every existing slice: recall@10 and MRR no lower than L3 arm
+    for slice_name in REQUIRED_SLICES:
+        l3_s = result.l3_arm.by_slice[slice_name]
+        l6_s = result.l6b_arm.by_slice[slice_name]
+        if l3_s.recall_at_10 is not None:
+            assert l6_s.recall_at_10 is not None
+            assert l6_s.recall_at_10 >= l3_s.recall_at_10 - 1e-4
+        if l3_s.mrr is not None:
+            assert l6_s.mrr is not None
+            assert l6_s.mrr >= l3_s.mrr - 1e-4
+
+    # entity slice: MRR gain >= 0.10 absolute vs L3 arm
+    assert result.entity_l6b_mrr >= result.entity_l3_mrr + 0.10
+
+    # negative_control: not lower than L3 arm
+    assert (
+        result.negative_control_zero_library_share_l6b
+        >= result.negative_control_zero_library_share_l3 - 1e-4
+    )
+
+
+def test_entity_boost_zero_boost_misses_l6b_entity_gate() -> None:
+    """With boost disabled, the entity slice shows zero MRR gain over L3."""
+    from tests.fixtures.retrieval_harness import evaluate_entity_boost_arms
+
+    fixture = load_fixture()
+    no_boost = evaluate_entity_boost_arms(fixture, entity_match_boost=0.0)
+    assert no_boost.entity_l6b_mrr == pytest.approx(no_boost.entity_l3_mrr)
+    assert no_boost.entity_l6b_mrr < no_boost.entity_l3_mrr + 0.10
