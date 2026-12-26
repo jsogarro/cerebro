@@ -74,6 +74,8 @@ NO_MAINTENANCE = frozenset(
         "experiment_results",
         "experiment_analyses",
         "library_passages",
+        "passage_entities",
+        "passage_entity_extractions",
         "works",
         "work_identifiers",
         "work_snapshots",

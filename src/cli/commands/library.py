@@ -13,6 +13,7 @@ import asyncio
 import json
 import uuid
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 
 import click
@@ -380,6 +381,232 @@ def unlink_snapshot_command(content_sha256: str, organization_id: str) -> None:
         f"snapshots_removed={result.snapshots_removed} "
         f"identifiers_removed={result.identifiers_removed}"
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _ExtractEntitiesRequest:
+    provider: str
+    model: str
+    max_cost_usd: Decimal
+    limit: int | None
+    organization_id: uuid.UUID | None
+    extractor_version: str
+
+
+async def _discover_passage_orgs() -> list[uuid.UUID]:
+    from sqlalchemy import select
+
+    from src.models.db.run_lifecycle import AgentRun
+    from src.models.db.session import (
+        get_maintenance_session_factory,
+        get_session_factory,
+    )
+    from src.models.db.user import User
+
+    orgs: set[uuid.UUID] = set()
+    async with get_maintenance_session_factory()() as session:
+        run_orgs = (
+            await session.execute(
+                select(AgentRun.organization_id)
+                .where(AgentRun.organization_id.is_not(None))
+                .distinct()
+            )
+        ).scalars()
+        orgs.update(org for org in run_orgs if org is not None)
+    async with get_session_factory()() as session:
+        user_orgs = (
+            await session.execute(
+                select(User.organization_id)
+                .where(User.organization_id.is_not(None))
+                .distinct()
+            )
+        ).scalars()
+        orgs.update(org for org in user_orgs if org is not None)
+    return sorted(orgs, key=str)
+
+
+async def _run_extract_entities(req: _ExtractEntitiesRequest) -> dict[str, Any]:
+    from src.core.library.entity_extraction import (
+        EntityExtractionConfig,
+        extract_entities_batch,
+    )
+    from src.models.db.session import close_db, get_session_factory, init_db
+
+    await init_db()
+    try:
+        session_factory = get_session_factory()
+        orgs = (
+            [req.organization_id]
+            if req.organization_id is not None
+            else await _discover_passage_orgs()
+        )
+        remaining_budget = req.max_cost_usd
+        remaining_limit = req.limit
+        orgs_processed = 0
+        passages_scanned = 0
+        passages_extracted = 0
+        passages_skipped_existing = 0
+        passages_refused_non_public = 0
+        passages_unreadable = 0
+        provider_failures = 0
+        mentions_stored = 0
+        mentions_rejected = 0
+        total_tokens = 0
+        total_cost_usd = Decimal("0")
+        stopped_reason: str | None = None
+        for org in orgs:
+            if remaining_limit is not None and remaining_limit <= 0:
+                stopped_reason = "limit_reached"
+                break
+            summary = await extract_entities_batch(
+                organization_id=org,
+                session_factory=session_factory,
+                config=EntityExtractionConfig(
+                    provider_name=req.provider,
+                    model_name=req.model,
+                    max_cost_usd=remaining_budget,
+                    extractor_version=req.extractor_version,
+                    limit=remaining_limit,
+                ),
+            )
+            orgs_processed += 1
+            passages_scanned += summary.passages_scanned
+            passages_extracted += summary.passages_extracted
+            passages_skipped_existing += summary.passages_skipped_existing
+            passages_refused_non_public += summary.passages_refused_non_public
+            passages_unreadable += summary.passages_unreadable
+            provider_failures += summary.provider_failures
+            mentions_stored += summary.mentions_stored
+            mentions_rejected += summary.mentions_rejected
+            total_tokens += summary.total_tokens
+            total_cost_usd += summary.total_cost_usd
+            remaining_budget = max(
+                Decimal("0"), remaining_budget - summary.total_cost_usd
+            )
+            if remaining_limit is not None:
+                remaining_limit = max(0, remaining_limit - summary.passages_extracted)
+            if summary.stopped_reason is not None:
+                stopped_reason = summary.stopped_reason
+                break
+        return {
+            "provider": req.provider,
+            "model": req.model,
+            "extractor_version": req.extractor_version,
+            "organizations_processed": orgs_processed,
+            "passages_scanned": passages_scanned,
+            "passages_extracted": passages_extracted,
+            "passages_skipped_existing": passages_skipped_existing,
+            "passages_refused_non_public": passages_refused_non_public,
+            "passages_unreadable": passages_unreadable,
+            "provider_failures": provider_failures,
+            "mentions_stored": mentions_stored,
+            "mentions_rejected": mentions_rejected,
+            "total_tokens": total_tokens,
+            "total_cost_usd": str(total_cost_usd),
+            "stopped_reason": stopped_reason,
+        }
+    finally:
+        await close_db()
+
+
+@library_group.command(name="extract-entities")
+@click.option(
+    "--provider",
+    required=True,
+    help="Single model provider name (no fallback)",
+)
+@click.option(
+    "--model",
+    required=True,
+    help="Model identifier on --provider",
+)
+@click.option(
+    "--max-cost-usd",
+    required=True,
+    help="Hard USD budget ceiling reserved before each call",
+)
+@click.option(
+    "--limit",
+    default=None,
+    type=int,
+    help="Optional maximum number of public passages to extract",
+)
+@click.option(
+    "--organization-id",
+    default=None,
+    help="Optional organization UUID scope",
+)
+@click.option(
+    "--extractor-version",
+    default="l6-v1",
+    show_default=True,
+    help="Extractor version tag stored alongside mentions",
+)
+@click.pass_context
+def extract_entities_command(ctx: click.Context, /, **kwargs: Any) -> None:
+    """Extract verified scientific entity mentions from public library passages."""
+    provider: str = kwargs["provider"]
+    model: str = kwargs["model"]
+    max_cost_usd: str = kwargs["max_cost_usd"]
+    limit: int | None = kwargs["limit"]
+    organization_id: str | None = kwargs["organization_id"]
+    extractor_version: str = kwargs["extractor_version"]
+    try:
+        parsed_cost = Decimal(max_cost_usd)
+    except InvalidOperation as exc:
+        print_error(f"Invalid --max-cost-usd: {max_cost_usd!r}")
+        raise click.exceptions.Exit(1) from exc
+    if not parsed_cost.is_finite() or parsed_cost < 0:
+        print_error("--max-cost-usd must be a finite non-negative number.")
+        raise click.exceptions.Exit(1)
+    if limit is not None and limit < 0:
+        print_error("--limit must be non-negative.")
+        raise click.exceptions.Exit(1)
+
+    parsed_org: uuid.UUID | None = None
+    if organization_id is not None:
+        try:
+            parsed_org = uuid.UUID(organization_id)
+        except ValueError as exc:
+            print_error(f"Invalid --organization-id: {exc}")
+            raise click.exceptions.Exit(1) from exc
+
+    try:
+        summary = asyncio.run(
+            _run_extract_entities(
+                _ExtractEntitiesRequest(
+                    provider=provider,
+                    model=model,
+                    max_cost_usd=parsed_cost,
+                    limit=limit,
+                    organization_id=parsed_org,
+                    extractor_version=extractor_version,
+                )
+            )
+        )
+    except ValueError as exc:
+        print_error(str(exc))
+        raise click.exceptions.Exit(1) from exc
+
+    fmt = (
+        getattr(ctx.obj.get("formatter"), "format_type", "table")
+        if ctx.obj
+        else "table"
+    )
+    if fmt == "json":
+        click.echo(json.dumps(summary, indent=2))
+    else:
+        print_success(
+            f"Entity extraction ({summary['provider']}:{summary['model']} "
+            f"{summary['extractor_version']}): "
+            f"extracted={summary['passages_extracted']} "
+            f"stored={summary['mentions_stored']} "
+            f"rejected={summary['mentions_rejected']} "
+            f"refused={summary['passages_refused_non_public']} "
+            f"tokens={summary['total_tokens']} "
+            f"cost_usd={summary['total_cost_usd']} "
+            f"stopped={summary['stopped_reason'] or 'complete'}"
+        )
 
 
 __all__ = ["library_group"]
