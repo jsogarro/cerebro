@@ -1997,12 +1997,13 @@ class _SnowballEvalStore:
             )
 
         async with self._factory() as session:
+            placeholder_hash = snapshot_digest(f"eval-user-{user_id}".encode())
             session.add(
                 User(
                     id=user_id,
                     email=f"{user_id.hex[:12]}@eval.local",
                     username=f"eval_{user_id.hex[:12]}",
-                    hashed_password="x",
+                    hashed_password=placeholder_hash,
                     organization_id=org_id,
                     is_active=True,
                 )
@@ -2065,12 +2066,8 @@ class _SnowballEvalStore:
         self,
         seeded: _SeededLibraryCase,
         *,
-        query: str,
-        k: int,
-        year_start: int | None,
-        year_end: int | None,
+        request: LibrarySearchInput,
         enable_snowball: bool,
-        include_uploads: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]]]:
         backend = SessionLibrarySearchBackend(
             session_factory=self._factory,
@@ -2082,13 +2079,7 @@ class _SnowballEvalStore:
         )
         response = await backend.search(
             run_id=seeded.run_id,
-            request=LibrarySearchInput(
-                query=query,
-                k=k,
-                year_start=year_start,
-                year_end=year_end,
-                include_uploads=include_uploads,
-            ),
+            request=request,
         )
         raw_hits = list(response.get("hits") or ())
         candidates: list[dict[str, Any]] = []
@@ -2129,7 +2120,7 @@ class _SnowballEvalStore:
 async def _run_snowball_case_via_backend(
     store: _SnowballEvalStore,
     case: Mapping[str, Any],
-) -> tuple[list[str], list[str], int]:
+) -> tuple[list[str], list[str], set[str], set[str], int]:
     query = str(case["query"])
     live_sources = list(case["sources"])
     lib_sources = list(case["library_sources"])
@@ -2141,26 +2132,29 @@ async def _run_snowball_case_via_backend(
         library_sources=lib_sources,
         citations=citations,
     )
-    l3_candidates, _, l3_hits = await store.search(
-        seeded,
+    req = LibrarySearchInput(
         query=query,
         k=k,
         year_start=case["year_start"],
         year_end=case["year_end"],
+        include_uploads=False,
+    )
+    l3_candidates, _, l3_hits = await store.search(
+        seeded,
+        request=req,
         enable_snowball=False,
     )
     sb_candidates, _, sb_hits = await store.search(
         seeded,
-        query=query,
-        k=k,
-        year_start=case["year_start"],
-        year_end=case["year_end"],
+        request=req,
         enable_snowball=True,
     )
 
     l3_digests = {str(h["content_sha256"]) for h in l3_hits}
     sb_digests = {str(h["content_sha256"]) for h in sb_hits}
     added = len(sb_digests - l3_digests)
+    admitted_l3 = {str(src["key"]) for src in l3_candidates}
+    admitted_after = {str(src["key"]) for src in sb_candidates}
 
     sel_l3 = select_bounded_sources(
         [*live_sources, *l3_candidates],
@@ -2186,7 +2180,7 @@ async def _run_snowball_case_via_backend(
         str(_prompt_entry_source(sel_sb.eligible_sources, e)["key"])
         for e in sel_sb.prompt_entries
     ]
-    return keys_l3, keys_after, added
+    return keys_l3, keys_after, admitted_l3, admitted_after, added
 
 
 def _shown_entries_from_selection(
@@ -2233,20 +2227,21 @@ async def _run_existing_case_both_arms(
         library_sources=lib_sources,
         citations=citations,
     )
-    l3_candidates, _, l3_hits = await store.search(
-        seeded,
+    req = LibrarySearchInput(
         query=query,
         k=k,
         year_start=case["year_start"],
         year_end=case["year_end"],
+        include_uploads=False,
+    )
+    l3_candidates, _, l3_hits = await store.search(
+        seeded,
+        request=req,
         enable_snowball=False,
     )
     sb_candidates, _, sb_hits = await store.search(
         seeded,
-        query=query,
-        k=k,
-        year_start=case["year_start"],
-        year_end=case["year_end"],
+        request=req,
         enable_snowball=True,
     )
 
@@ -2292,23 +2287,22 @@ async def _run_upload_case_both_arms(
         str(case["id"]),
         upload_passages=passages,
     )
-    l3_candidates, l3_texts, l3_hits = await store.search(
-        seeded,
+    req = LibrarySearchInput(
         query=query,
         k=k,
         year_start=case["year_start"],
         year_end=case["year_end"],
-        enable_snowball=False,
         include_uploads=True,
+    )
+    l3_candidates, l3_texts, l3_hits = await store.search(
+        seeded,
+        request=req,
+        enable_snowball=False,
     )
     sb_candidates, sb_texts, sb_hits = await store.search(
         seeded,
-        query=query,
-        k=k,
-        year_start=case["year_start"],
-        year_end=case["year_end"],
+        request=req,
         enable_snowball=True,
-        include_uploads=True,
     )
     l3_keys = {
         (h.get("kind"), h.get("content_sha256"), h.get("passage_locator"))
@@ -2350,13 +2344,8 @@ async def _run_upload_case_both_arms(
 
 
 async def _evaluate_snowball_arms_async(
+    resolved_fixture: Mapping[str, Any],
     *,
-    existing_cases: Sequence[Mapping[str, Any]],
-    neg_lib: Mapping[str, Sequence[Mapping[str, Any]]],
-    cross_run_cases: Sequence[Mapping[str, Any]],
-    upload_cases: Sequence[Mapping[str, Any]],
-    snowball_cases: Sequence[Mapping[str, Any]],
-    ctrl_cases: Sequence[Mapping[str, Any]],
     embedder: _CachingEmbedder,
     similarity_cutoff: float,
 ) -> tuple[
@@ -2372,6 +2361,12 @@ async def _evaluate_snowball_arms_async(
     int,
     int,
 ]:
+    existing_cases = list(resolved_fixture["cases"])
+    neg_lib = resolved_fixture.get("negative_control_library") or {}
+    cross_run_cases = list(resolved_fixture.get("cross_run_cases") or ())
+    upload_cases = list(resolved_fixture.get("upload_cases") or ())
+    snowball_cases = list(resolved_fixture.get("snowball_cases") or ())
+    ctrl_cases = list(resolved_fixture.get("snowball_single_citer_controls") or ())
     l3_existing: dict[str, list[ShownEntry]] = {}
     sb_existing: dict[str, list[ShownEntry]] = {}
     cross_l3_recalls: list[float] = []
@@ -2398,7 +2393,7 @@ async def _evaluate_snowball_arms_async(
 
         for case in cross_run_cases:
             rel = [str(k) for k in case["relevant_keys"]]
-            keys_l3, keys_after, added = await _run_snowball_case_via_backend(
+            keys_l3, keys_after, _, _, added = await _run_snowball_case_via_backend(
                 store, case
             )
             candidates_added_total += added
@@ -2415,7 +2410,7 @@ async def _evaluate_snowball_arms_async(
 
         for case in snowball_cases:
             rel = [str(k) for k in case["relevant_keys"]]
-            keys_l3, keys_after, added = await _run_snowball_case_via_backend(
+            keys_l3, keys_after, _, _, added = await _run_snowball_case_via_backend(
                 store, case
             )
             candidates_added_total += added
@@ -2424,13 +2419,17 @@ async def _evaluate_snowball_arms_async(
 
         for case in ctrl_cases:
             forbidden = {str(k) for k in case["forbidden_cited_keys"]}
-            keys_l3, keys_after, added = await _run_snowball_case_via_backend(
-                store, case
-            )
+            (
+                keys_l3,
+                keys_after,
+                admitted_l3,
+                admitted_after,
+                added,
+            ) = await _run_snowball_case_via_backend(store, case)
             candidates_added_total += added
-            if not (set(keys_l3[:10]) & forbidden):
+            if not ((admitted_l3 | set(keys_l3[:10])) & forbidden):
                 ctrl_clean_l3 += 1
-            if not (set(keys_after[:10]) & forbidden):
+            if not ((admitted_after | set(keys_after[:10])) & forbidden):
                 ctrl_clean_after += 1
 
     return (
@@ -2473,7 +2472,6 @@ def evaluate_snowball_arms(
     cached_embedder = _CachingEmbedder(resolved_embedder)
 
     existing_cases = list(resolved_fixture["cases"])
-    neg_lib = resolved_fixture.get("negative_control_library") or {}
     cross_run_cases = list(resolved_fixture.get("cross_run_cases") or ())
     upload_cases = list(resolved_fixture.get("upload_cases") or ())
     snowball_cases = list(resolved_fixture.get("snowball_cases") or ())
@@ -2492,12 +2490,7 @@ def evaluate_snowball_arms(
         candidates_added_total,
     ) = asyncio.run(
         _evaluate_snowball_arms_async(
-            existing_cases=existing_cases,
-            neg_lib=neg_lib,
-            cross_run_cases=cross_run_cases,
-            upload_cases=upload_cases,
-            snowball_cases=snowball_cases,
-            ctrl_cases=ctrl_cases,
+            resolved_fixture,
             embedder=cached_embedder,
             similarity_cutoff=similarity_cutoff,
         )

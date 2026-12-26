@@ -2577,3 +2577,43 @@ def test_citation_snowball_regression_on_existing_and_negative_slices_detected(
         result.negative_control_zero_added_share_after
         < result.negative_control_zero_added_share_l3
     )
+
+
+def test_citation_snowball_single_citer_control_fails_on_admitted_but_not_displayed_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-citer controls must catch a 1-citer candidate admitted by search even when dropped by the prompt budget."""
+    from dataclasses import replace
+
+    from src.repositories.library_passage_repository import (
+        LibraryPassageRepository,
+        SnowballSearchOptions,
+    )
+    from tests.fixtures.retrieval_harness import evaluate_snowball_arms
+
+    orig_snowball = LibraryPassageRepository.search_citation_snowball
+
+    async def _one_citer_low_score(
+        self: LibraryPassageRepository,
+        *args: Any,
+        options: SnowballSearchOptions | None = None,
+        **kwargs: Any,
+    ) -> list[Any]:
+        max_c = options.max_candidates if options is not None else 10
+        hits = await orig_snowball(
+            self,
+            *args,
+            options=SnowballSearchOptions(min_citing_works=1, max_candidates=max_c),
+            **kwargs,
+        )
+        return [replace(h, score=0.01) for h in hits]
+
+    monkeypatch.setattr(
+        LibraryPassageRepository, "search_citation_snowball", _one_citer_low_score
+    )
+    fixture = copy.deepcopy(load_fixture())
+    # Tight prompt budget drops the low-score admitted 1-citer candidate before display.
+    for case in fixture["snowball_single_citer_controls"]:
+        case["evidence_budget_tokens"] = 120
+    result = evaluate_snowball_arms(fixture)
+    assert result.single_citer_clean_share_after < 1.0
