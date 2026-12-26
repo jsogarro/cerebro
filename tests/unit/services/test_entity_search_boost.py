@@ -297,6 +297,22 @@ class TestQueryEntityCandidateExtraction:
         assert "c++" not in subword_check
         assert "gpt-4" not in subword_check
 
+    def test_extracts_many_segment_exact_entity_within_max_span_chars(self) -> None:
+        # 22 hyphen-separated tokens = 43 chars (<= 80) with >20 boundary ends.
+        hyphenated_43 = "-".join(["x"] * 22)
+        assert len(hyphenated_43) == 43
+        assert hyphenated_43 in extract_query_entity_candidates(hyphenated_43)
+
+        # Up to the 80-character entity span limit (40 tokens = 79 chars) is included;
+        # beyond 80 characters (41 tokens = 81 chars) is excluded.
+        hyphenated_79 = "-".join(["x"] * 40)
+        assert len(hyphenated_79) == 79
+        assert hyphenated_79 in extract_query_entity_candidates(hyphenated_79)
+
+        hyphenated_81 = "-".join(["x"] * 41)
+        assert len(hyphenated_81) == 81
+        assert hyphenated_81 not in extract_query_entity_candidates(hyphenated_81)
+
 
 class TestPassageEntityMatchingRepository:
     @pytest.mark.asyncio

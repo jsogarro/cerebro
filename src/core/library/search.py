@@ -43,7 +43,6 @@ MAX_UPLOAD_PASSAGES_PER_DOCUMENT: Final[int] = 3
 # ponytail: constant 2; fetches and DOI lookups no longer draw on this ceiling,
 # so revisit only if another worker shares the ledger.
 LIBRARY_MIN_SPARE_INVOCATIONS: Final[int] = 2
-_MAX_ENTITY_ENDS_PER_START: Final[int] = 20
 
 _HEX64_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _LIBRARY_ERROR_CODES: Final[frozenset[str]] = frozenset(
@@ -193,8 +192,7 @@ def extract_query_entity_candidates(query: str) -> frozenset[str]:
     candidates: set[str] = set()
     for start in starts:
         end_idx = bisect.bisect_left(ends, start + MIN_ENTITY_SPAN_CHARS)
-        limit = min(len(ends), end_idx + _MAX_ENTITY_ENDS_PER_START)
-        for pos in range(end_idx, limit):
+        for pos in range(end_idx, len(ends)):
             end = ends[pos]
             if end - start > MAX_ENTITY_SPAN_CHARS:
                 break
