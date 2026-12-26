@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from langchain_core.messages import AIMessage
 from pydantic import BaseModel, Field
 
 from src.agents.llm_worker_base import LLMWorkerAgentBase
@@ -497,11 +498,7 @@ class TestStructuredGeminiMaxTokensForwarding:
 
             async def fake_ainvoke(_prompt, **call_kwargs):
                 invocations.append(call_kwargs)
-                msg = MagicMock()
-                msg.content = '{"message": "ok", "count": 1}'
-                msg.response_metadata = {}
-                msg.usage_metadata = None
-                return msg
+                return AIMessage(content='{"message": "ok", "count": 1}')
 
             stub.ainvoke = AsyncMock(side_effect=fake_ainvoke)
             return stub
@@ -543,11 +540,7 @@ class TestStructuredGeminiMaxTokensForwarding:
 
             async def fake_ainvoke(_prompt, **call_kwargs):
                 invocations.append(call_kwargs)
-                msg = MagicMock()
-                msg.content = '{"message": "fb", "count": 2}'
-                msg.response_metadata = {}
-                msg.usage_metadata = None
-                return msg
+                return AIMessage(content='{"message": "fb", "count": 2}')
 
             stub.ainvoke = AsyncMock(side_effect=fake_ainvoke)
             return stub
