@@ -19,6 +19,7 @@ from src.core.library.embedder import (
     PassageEmbedder,
     default_embedder,
 )
+from src.core.observability import library_citation_snowball_candidates_total
 from src.models.db.session import tenant_session
 from src.repositories.library_passage_repository import (
     LibraryPassageRepository,
@@ -174,12 +175,14 @@ class SessionLibrarySearchBackend:
         embedder: PassageEmbedder | None = None,
         clock: Callable[[], datetime] = _utc_now,
         similarity_cutoff: float = LIBRARY_SIMILARITY_CUTOFF,
+        enable_citation_snowball: bool = False,
     ) -> None:
         self._session_factory = session_factory
         self._organization_id = normalize_organization_id(organization_id)
         self._embedder = embedder
         self._clock = clock
         self._similarity_cutoff = similarity_cutoff
+        self._enable_citation_snowball = enable_citation_snowball
 
     def _active_embedder(self) -> PassageEmbedder:
         return self._embedder if self._embedder is not None else default_embedder()
@@ -212,7 +215,8 @@ class SessionLibrarySearchBackend:
                 if request.include_uploads
                 else None
             )
-            hits = await LibraryPassageRepository(session).search_nearest(
+            passage_repo = LibraryPassageRepository(session)
+            hits = await passage_repo.search_nearest(
                 query_embedding=query_vector,
                 organization_id=self._organization_id,
                 embedding_space=embedder.embedding_space,
@@ -226,6 +230,17 @@ class SessionLibrarySearchBackend:
                     now=self._clock(),
                 ),
             )
+            if self._enable_citation_snowball and hits:
+                snowball_hits = await passage_repo.search_citation_snowball(
+                    top_hits=hits,
+                    query_embedding=query_vector,
+                    organization_id=self._organization_id,
+                    embedding_space=embedder.embedding_space,
+                    max_candidates=request.k,
+                )
+                if snowball_hits:
+                    library_citation_snowball_candidates_total.inc(len(snowball_hits))
+                    hits = [*hits, *snowball_hits]
 
         return {
             "hits": [

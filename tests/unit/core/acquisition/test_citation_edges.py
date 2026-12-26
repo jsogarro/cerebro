@@ -717,3 +717,254 @@ class TestPartACitationEdges:
             assert summary.edges_inserted == 0
             assert summary.relations_inserted == 0
             assert summary.unresolved_without_doi == 0
+
+
+class _FixedMapEmbedder:
+    """Deterministic unit-vector embedder keyed by text substring for Part B tests."""
+
+    embedding_space = "test-space@v1"
+
+    def __init__(self, vectors: dict[str, list[float]]) -> None:
+        self._vectors = vectors
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        out: list[list[float]] = []
+        for text in texts:
+            vec = self._vectors.get(text)
+            if vec is None:
+                vec = [0.0] * 384
+                vec[0] = 1.0
+            out.append(vec)
+        return out
+
+
+def _unit_vec(components: dict[int, float]) -> list[float]:
+    import math
+
+    vec = [0.0] * 384
+    for idx, val in components.items():
+        vec[idx] = val
+    norm = math.sqrt(sum(v * v for v in vec))
+    return [v / norm for v in vec] if norm > 0 else vec
+
+
+class TestPartBSnowball:
+    """Test 8 from L4-citation-graph.md: two-distinct-work citation snowball in library.search."""
+
+    @pytest.mark.asyncio
+    async def test_8_two_distinct_citers_added_one_citer_two_passages_not_added_and_missing_not_fetched(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        tmp_path: Path,
+    ) -> None:
+        from src.core.library.snowball import select_snowball_candidates
+
+        from src.core.library.search import (
+            LibrarySearchInput,
+            SessionLibrarySearchBackend,
+        )
+        from src.repositories.library_passage_repository import (
+            LibraryPassageRepository,
+            PublicPassageRecord,
+        )
+        from src.repositories.work_citation_repository import WorkCitationRepository
+
+        run_id = "run-l4-b8"
+        await _seed_run_chain(
+            session_factory, run_id=run_id, task_id="task-l4-b8", attempt_id="att-l4-b8"
+        )
+        store = FilesystemSnapshotStore(root=tmp_path / "snapshots")
+        ev_id = await _record_direct_crossref_evidence(
+            session_factory,
+            store,
+            run_id="run-l4-b8-ev",
+            task_id="task-l4-b8-ev",
+            attempt_id="att-l4-b8-ev",
+            record={"crossref_doi": "10.1000/ev-seed", "title": "Seed"},
+        )
+
+        # Query vector points along axis 0.
+        q_vec = _unit_vec({0: 1.0})
+        # Two distinct top-hit works (W1 has TWO snapshots/passages; W2 has ONE).
+        w1_snap_a = snapshot_digest(b"w1-snap-a")
+        w1_snap_b = snapshot_digest(b"w1-snap-b")
+        w2_snap = snapshot_digest(b"w2-snap")
+        # Cited by BOTH W1 and W2, present in library with two passages (best vs weak):
+        cited_two_snap = snapshot_digest(b"cited-two-in-lib")
+        # Cited by ONLY W1 (even though W1 has two top-hit snapshots/passages), present in library:
+        cited_one_snap = snapshot_digest(b"cited-one-in-lib")
+
+        async with session_factory() as session:
+            w_repo = WorkRepository(session, clock=lambda: NOW)
+            p_repo = LibraryPassageRepository(session)
+            c_repo = WorkCitationRepository(session, clock=lambda: NOW)
+
+            w1_a = await w_repo.resolve_work(
+                record={"doi": "10.1000/citer-w1", "provider": "pubmed"},
+                organization_id=ORG_ID,
+                content_sha256=w1_snap_a,
+                run_id=run_id,
+            )
+            w1_b = await w_repo.resolve_work(
+                record={"doi": "10.1000/citer-w1", "provider": "arxiv"},
+                organization_id=ORG_ID,
+                content_sha256=w1_snap_b,
+                run_id=run_id,
+            )
+            assert w1_a.work_id is not None and w1_a.work_id == w1_b.work_id
+            w1_id = w1_a.work_id
+
+            w2 = await w_repo.resolve_work(
+                record={"doi": "10.1000/citer-w2", "provider": "pubmed"},
+                organization_id=ORG_ID,
+                content_sha256=w2_snap,
+                run_id=run_id,
+            )
+            assert w2.work_id is not None
+            w2_id = w2.work_id
+
+            cited_two = await w_repo.resolve_work(
+                record={"doi": "10.1000/cited-by-two", "provider": "pubmed"},
+                organization_id=ORG_ID,
+                content_sha256=cited_two_snap,
+                run_id=run_id,
+            )
+            assert cited_two.work_id is not None
+
+            cited_one = await w_repo.resolve_work(
+                record={"doi": "10.1000/cited-by-one", "provider": "pubmed"},
+                organization_id=ORG_ID,
+                content_sha256=cited_one_snap,
+                run_id=run_id,
+            )
+            assert cited_one.work_id is not None
+
+            # Cited by BOTH W1 and W2, but NOT in library (no library_passages row).
+            cited_missing = await w_repo.resolve_work(
+                record={"doi": "10.1000/cited-not-in-library", "provider": "crossref"},
+                organization_id=ORG_ID,
+                content_sha256=snapshot_digest(b"crossref-only"),
+                link_snapshot=False,
+            )
+            assert cited_missing.work_id is not None
+
+            # Citation edges
+            for citing_id, cited_id in (
+                (w1_id, cited_two.work_id),
+                (w2_id, cited_two.work_id),
+                (w1_id, cited_one.work_id),
+                (w1_id, cited_missing.work_id),
+                (w2_id, cited_missing.work_id),
+            ):
+                await c_repo.upsert_citation(
+                    organization_id=ORG_ID,
+                    citing_work_id=citing_id,
+                    cited_work_id=cited_id,
+                    source_evidence_id=ev_id,
+                )
+
+            # Library passages: W1 has two snapshots both high-sim; W2 high-sim;
+            # cited_two has two passages (both below 0.45 cutoff, second is better);
+            # cited_one is below cutoff too.
+            await p_repo.upsert_public_passages(
+                [
+                    PublicPassageRecord(
+                        content_sha256=w1_snap_a,
+                        locator="bytes:0-100",
+                        passage_sha256=snapshot_digest(b"w1a-p1"),
+                        source_type="search_result",
+                        embedding=_unit_vec({0: 0.9, 1: 0.1}),
+                        embedding_space="test-space@v1",
+                        first_seen_run_id=run_id,
+                    ),
+                    PublicPassageRecord(
+                        content_sha256=w1_snap_b,
+                        locator="bytes:0-100",
+                        passage_sha256=snapshot_digest(b"w1b-p1"),
+                        source_type="search_result",
+                        embedding=_unit_vec({0: 0.85, 1: 0.2}),
+                        embedding_space="test-space@v1",
+                        first_seen_run_id=run_id,
+                    ),
+                    PublicPassageRecord(
+                        content_sha256=w2_snap,
+                        locator="bytes:0-100",
+                        passage_sha256=snapshot_digest(b"w2-p1"),
+                        source_type="search_result",
+                        embedding=_unit_vec({0: 0.80, 2: 0.2}),
+                        embedding_space="test-space@v1",
+                        first_seen_run_id=run_id,
+                    ),
+                    PublicPassageRecord(
+                        content_sha256=cited_two_snap,
+                        locator="bytes:0-80",
+                        passage_sha256=snapshot_digest(b"c2-weak"),
+                        source_type="search_result",
+                        embedding=_unit_vec({0: 0.10, 3: 0.99}),
+                        embedding_space="test-space@v1",
+                        first_seen_run_id=run_id,
+                    ),
+                    PublicPassageRecord(
+                        content_sha256=cited_two_snap,
+                        locator="bytes:80-160",
+                        passage_sha256=snapshot_digest(b"c2-best"),
+                        source_type="search_result",
+                        embedding=_unit_vec({0: 0.35, 3: 0.93}),
+                        embedding_space="test-space@v1",
+                        first_seen_run_id=run_id,
+                    ),
+                    PublicPassageRecord(
+                        content_sha256=cited_one_snap,
+                        locator="bytes:0-80",
+                        passage_sha256=snapshot_digest(b"c1-p1"),
+                        source_type="search_result",
+                        embedding=_unit_vec({0: 0.30, 4: 0.95}),
+                        embedding_space="test-space@v1",
+                        first_seen_run_id=run_id,
+                    ),
+                ],
+                organization_id=ORG_ID,
+            )
+            await session.commit()
+
+        embedder = _FixedMapEmbedder({"snowball query": q_vec})
+
+        # Default backend keeps Part B out of the default path.
+        default_backend = SessionLibrarySearchBackend(
+            session_factory=session_factory,
+            organization_id=ORG_ID,
+            embedder=embedder,  # type: ignore[arg-type]
+        )
+        default_out = await default_backend.search(
+            run_id=run_id, request=LibrarySearchInput(query="snowball query", k=10)
+        )
+        default_digests = {h["content_sha256"] for h in default_out["hits"]}
+        assert default_digests == {w1_snap_a, w1_snap_b, w2_snap}
+
+        # With Part B enabled: cited_two is added with its BEST passage (bytes:80-160);
+        # cited_one is NOT added even though W1 had TWO top hits; cited_missing is NOT fetched.
+        snowball_backend = SessionLibrarySearchBackend(
+            session_factory=session_factory,
+            organization_id=ORG_ID,
+            embedder=embedder,  # type: ignore[arg-type]
+            enable_citation_snowball=True,
+        )
+        snowball_out = await snowball_backend.search(
+            run_id=run_id, request=LibrarySearchInput(query="snowball query", k=10)
+        )
+        by_digest = {h["content_sha256"]: h for h in snowball_out["hits"]}
+        assert cited_two_snap in by_digest
+        assert by_digest[cited_two_snap]["passage_locator"] == "bytes:80-160"
+        assert cited_one_snap not in by_digest
+        assert len(by_digest) == 4  # w1_a, w1_b, w2, cited_two (no missing work fetched)
+
+        # Direct proof on pure selector: two passages of ONE work never trigger snowball.
+        assert (
+            select_snowball_candidates(
+                top_hit_work_scores=[(str(w1_id), 0.9), (str(w1_id), 0.85)],
+                citations=[(str(w1_id), str(cited_one.work_id))],
+                library_passages_by_work={},
+            )
+            == []
+        )
+

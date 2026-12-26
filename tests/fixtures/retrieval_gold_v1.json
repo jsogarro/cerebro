@@ -17966,5 +17966,4204 @@
         ]
       }
     ]
-  }
+  },
+  "snowball_cases": [
+    {
+      "id": "snowball_01",
+      "slice": "snowball",
+      "label_source": "authored",
+      "query": "mitochondrial fission dynamics during ischemic reperfusion injury in cardiomyocytes",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "sb01_lib03"
+      ],
+      "sources": [
+        {
+          "key": "sb01_s01",
+          "id": "live-sb01-01",
+          "source": "arxiv",
+          "title": "Paleomagnetic Inclination Drift in Devonian Redbeds",
+          "abstract": "Core samples from Appalachian sedimentary strata quantify remanent declination angles across marine transgressions without volcanic overprints.",
+          "year": 2021,
+          "url": "https://example.org/live/sb01/01",
+          "doi": "10.1000/sb01.s01",
+          "authors": [
+            "M. Author1",
+            "R. Coauthor1"
+          ]
+        },
+        {
+          "key": "sb01_s02",
+          "id": "live-sb01-02",
+          "source": "pubmed",
+          "title": "Benthic Foraminifera Shell Calcification Under Alkalinity Shifts",
+          "abstract": "Cultured deep-sea foraminifera adjust magnesium incorporation rates during gradual carbonate saturation fluctuations in abyssal sediments.",
+          "year": 2022,
+          "url": "https://example.org/live/sb01/02",
+          "doi": "10.1000/sb01.s02",
+          "authors": [
+            "M. Author2",
+            "R. Coauthor2"
+          ]
+        },
+        {
+          "key": "sb01_s03",
+          "id": "live-sb01-03",
+          "source": "arxiv",
+          "title": "Acoustic Telemetry of Juvenile Salmonid Migration Through Estuaries",
+          "abstract": "Tagged smolts traverse brackish tidal channels faster during spring ebb currents than under stratified summer low-flow conditions.",
+          "year": 2023,
+          "url": "https://example.org/live/sb01/03",
+          "doi": "10.1000/sb01.s03",
+          "authors": [
+            "M. Author3",
+            "R. Coauthor3"
+          ]
+        },
+        {
+          "key": "sb01_s04",
+          "id": "live-sb01-04",
+          "source": "pubmed",
+          "title": "Metallographic Hardness Profiles of Bronze Age Socketed Axes",
+          "abstract": "Microstructural etching reveals cold-worked cutting edges annealed over charcoal hearths across northern Alpine hoard assemblages.",
+          "year": 2024,
+          "url": "https://example.org/live/sb01/04",
+          "doi": "10.1000/sb01.s04",
+          "authors": [
+            "M. Author4",
+            "R. Coauthor4"
+          ]
+        },
+        {
+          "key": "sb01_s05",
+          "id": "live-sb01-05",
+          "source": "arxiv",
+          "title": "Lichen Colonization Chronosequences on Proglacial Moraines",
+          "abstract": "Thallus diameter measurements calibrate exposure ages across alpine glacial retreat zones spanning three centuries of debris stabilization.",
+          "year": 2020,
+          "url": "https://example.org/live/sb01/05",
+          "doi": "10.1000/sb01.s05",
+          "authors": [
+            "M. Author5",
+            "R. Coauthor5"
+          ]
+        },
+        {
+          "key": "sb01_s06",
+          "id": "live-sb01-06",
+          "source": "pubmed",
+          "title": "Spectroscopic Line Broadening in White Dwarf Photospheres",
+          "abstract": "Stark profile fitting constrains surface gravity estimates for cool hydrogen-rich stellar remnants observed with high-resolution echelle spectrographs.",
+          "year": 2021,
+          "url": "https://example.org/live/sb01/06",
+          "doi": "10.1000/sb01.s06",
+          "authors": [
+            "M. Author6",
+            "R. Coauthor6"
+          ]
+        },
+        {
+          "key": "sb01_s07",
+          "id": "live-sb01-07",
+          "source": "arxiv",
+          "title": "Pollen Stratigraphy of Holocene Peat Bogs in Boreal Watersheds",
+          "abstract": "Radiocarbon-dated cores document postglacial spruce expansion and charcoal fire frequency transitions across northern fen basins.",
+          "year": 2022,
+          "url": "https://example.org/live/sb01/07",
+          "doi": "10.1000/sb01.s07",
+          "authors": [
+            "M. Author7",
+            "R. Coauthor7"
+          ]
+        },
+        {
+          "key": "sb01_s08",
+          "id": "live-sb01-08",
+          "source": "pubmed",
+          "title": "Fluid Inclusion Thermometry in Epithermal Quartz Veins",
+          "abstract": "Microthermometric homogenization temperatures indicate boiling hydrothermal brines precipitating electrum along fractured caldera margins.",
+          "year": 2023,
+          "url": "https://example.org/live/sb01/08",
+          "doi": "10.1000/sb01.s08",
+          "authors": [
+            "M. Author8",
+            "R. Coauthor8"
+          ]
+        },
+        {
+          "key": "sb01_s09",
+          "id": "live-sb01-09",
+          "source": "arxiv",
+          "title": "Wingbeat Kinematics of Hovering Hawkmoths in Turbulent Wakes",
+          "abstract": "High-speed stereophotogrammetry tracks asymmetric stroke amplitude adjustments as insects stabilize flight behind bluff cylinders.",
+          "year": 2024,
+          "url": "https://example.org/live/sb01/09",
+          "doi": "10.1000/sb01.s09",
+          "authors": [
+            "M. Author9",
+            "R. Coauthor9"
+          ]
+        },
+        {
+          "key": "sb01_s10",
+          "id": "live-sb01-10",
+          "source": "pubmed",
+          "title": "Seismic Reflection Imaging of Buried Paleochannels on Continental Shelves",
+          "abstract": "Chirp sub-bottom profiles map incised Pleistocene river valleys filled with transgressive estuarine muds and shelly sands.",
+          "year": 2020,
+          "url": "https://example.org/live/sb01/10",
+          "doi": "10.1000/sb01.s10",
+          "authors": [
+            "M. Author10",
+            "R. Coauthor10"
+          ]
+        },
+        {
+          "key": "sb01_s11",
+          "id": "live-sb01-11",
+          "source": "arxiv",
+          "title": "Isotopic Fractionation of Strontium in Archaeological Tooth Enamel",
+          "abstract": "Mass spectrometry traces seasonal pastoralist herd mobility across limestone plateaus and volcanic foothills during late antiquity.",
+          "year": 2021,
+          "url": "https://example.org/live/sb01/11",
+          "doi": "10.1000/sb01.s11",
+          "authors": [
+            "M. Author11",
+            "R. Coauthor11"
+          ]
+        },
+        {
+          "key": "sb01_s12",
+          "id": "live-sb01-12",
+          "source": "pubmed",
+          "title": "Thermoluminescence Dating of Windblown Loess Deposits in Steppe Basins",
+          "abstract": "Quartz grain luminescence signals establish dust accumulation pulses synchronized with Pleistocene aridification intervals.",
+          "year": 2022,
+          "url": "https://example.org/live/sb01/12",
+          "doi": "10.1000/sb01.s12",
+          "authors": [
+            "M. Author12",
+            "R. Coauthor12"
+          ]
+        },
+        {
+          "key": "sb01_s13",
+          "id": "live-sb01-13",
+          "source": "arxiv",
+          "title": "Stomatal Conductance Responses of Boreal Conifers to Vapor Pressure Deficit",
+          "abstract": "Sap-flow sensors show midday hydraulic regulation limiting transpiration across mature black spruce stands during dry summers.",
+          "year": 2023,
+          "url": "https://example.org/live/sb01/13",
+          "doi": "10.1000/sb01.s13",
+          "authors": [
+            "M. Author13",
+            "R. Coauthor13"
+          ]
+        },
+        {
+          "key": "sb01_s14",
+          "id": "live-sb01-14",
+          "source": "pubmed",
+          "title": "X-Ray Fluorescence Provenance of Medieval Stained Glass Windows",
+          "abstract": "Trace potash and cobalt ratios distinguish Rhenish forest-glass workshops from Mediterranean soda-ash imports in cathedral glazing.",
+          "year": 2024,
+          "url": "https://example.org/live/sb01/14",
+          "doi": "10.1000/sb01.s14",
+          "authors": [
+            "M. Author14",
+            "R. Coauthor14"
+          ]
+        },
+        {
+          "key": "sb01_s15",
+          "id": "live-sb01-15",
+          "source": "arxiv",
+          "title": "Tidal Resonance Amplification in Funnel-Shaped Coastal Embayments",
+          "abstract": "Harmonic gauge records demonstrate quarter-wave shoaling effects elevating spring tidal ranges along narrow shelf estuaries.",
+          "year": 2020,
+          "url": "https://example.org/live/sb01/15",
+          "doi": "10.1000/sb01.s15",
+          "authors": [
+            "M. Author15",
+            "R. Coauthor15"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "sb01_lib01",
+          "id": "lib-sb01-01",
+          "work_id": "work-sb01-c1",
+          "source": "arxiv",
+          "title": "Drp1 Phosphorylation Drives Mitochondrial Fission Dynamics During Ischemic Reperfusion Injury",
+          "abstract": "In cardiomyocytes exposed to ischemic reperfusion injury, heightened mitochondrial fission dynamics accelerate cristae fragmentation and impair oxidative recovery.",
+          "year": 2024,
+          "url": "https://example.org/library/sb01-01",
+          "doi": "10.1000/sb01.c1",
+          "authors": [
+            "E. CiterA",
+            "K. PartnerA"
+          ]
+        },
+        {
+          "key": "sb01_lib02",
+          "id": "lib-sb01-02",
+          "work_id": "work-sb01-c2",
+          "source": "pubmed",
+          "title": "Pharmacologic Blockade of Mitochondrial Fission Dynamics Limits Cardiomyocyte Ischemic Reperfusion Injury",
+          "abstract": "Suppressing mitochondrial fission dynamics in cardiomyocytes during ischemic reperfusion injury preserves membrane potential and reduces infarct volume.",
+          "year": 2025,
+          "url": "https://example.org/library/sb01-02",
+          "doi": "10.1000/sb01.c2",
+          "authors": [
+            "L. CiterB",
+            "T. PartnerB"
+          ]
+        },
+        {
+          "key": "sb01_lib03",
+          "id": "lib-sb01-03",
+          "work_id": "work-sb01-tgt",
+          "source": "pubmed",
+          "title": "Ultrastructural Morphometry of Cristae Remodeling and Permeabilization Thresholds",
+          "abstract": "Electron tomography quantifies inner-membrane junction widening and proton-leak kinetics in isolated rodent organellar preparations under calcium overload.",
+          "year": 2019,
+          "url": "https://example.org/library/sb01-03",
+          "doi": "10.1000/sb01.tgt",
+          "authors": [
+            "H. Foundation",
+            "P. Pioneer"
+          ]
+        }
+      ],
+      "citations": [
+        [
+          "work-sb01-c1",
+          "work-sb01-tgt"
+        ],
+        [
+          "work-sb01-c2",
+          "work-sb01-tgt"
+        ]
+      ]
+    },
+    {
+      "id": "snowball_02",
+      "slice": "snowball",
+      "label_source": "authored",
+      "query": "perovskite solar cell halide segregation under continuous illumination stress",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "sb02_lib03"
+      ],
+      "sources": [
+        {
+          "key": "sb02_s01",
+          "id": "live-sb02-01",
+          "source": "arxiv",
+          "title": "Paleomagnetic Inclination Drift in Devonian Redbeds",
+          "abstract": "Core samples from Appalachian sedimentary strata quantify remanent declination angles across marine transgressions without volcanic overprints.",
+          "year": 2021,
+          "url": "https://example.org/live/sb02/01",
+          "doi": "10.1000/sb02.s01",
+          "authors": [
+            "M. Author1",
+            "R. Coauthor1"
+          ]
+        },
+        {
+          "key": "sb02_s02",
+          "id": "live-sb02-02",
+          "source": "pubmed",
+          "title": "Benthic Foraminifera Shell Calcification Under Alkalinity Shifts",
+          "abstract": "Cultured deep-sea foraminifera adjust magnesium incorporation rates during gradual carbonate saturation fluctuations in abyssal sediments.",
+          "year": 2022,
+          "url": "https://example.org/live/sb02/02",
+          "doi": "10.1000/sb02.s02",
+          "authors": [
+            "M. Author2",
+            "R. Coauthor2"
+          ]
+        },
+        {
+          "key": "sb02_s03",
+          "id": "live-sb02-03",
+          "source": "arxiv",
+          "title": "Acoustic Telemetry of Juvenile Salmonid Migration Through Estuaries",
+          "abstract": "Tagged smolts traverse brackish tidal channels faster during spring ebb currents than under stratified summer low-flow conditions.",
+          "year": 2023,
+          "url": "https://example.org/live/sb02/03",
+          "doi": "10.1000/sb02.s03",
+          "authors": [
+            "M. Author3",
+            "R. Coauthor3"
+          ]
+        },
+        {
+          "key": "sb02_s04",
+          "id": "live-sb02-04",
+          "source": "pubmed",
+          "title": "Metallographic Hardness Profiles of Bronze Age Socketed Axes",
+          "abstract": "Microstructural etching reveals cold-worked cutting edges annealed over charcoal hearths across northern Alpine hoard assemblages.",
+          "year": 2024,
+          "url": "https://example.org/live/sb02/04",
+          "doi": "10.1000/sb02.s04",
+          "authors": [
+            "M. Author4",
+            "R. Coauthor4"
+          ]
+        },
+        {
+          "key": "sb02_s05",
+          "id": "live-sb02-05",
+          "source": "arxiv",
+          "title": "Lichen Colonization Chronosequences on Proglacial Moraines",
+          "abstract": "Thallus diameter measurements calibrate exposure ages across alpine glacial retreat zones spanning three centuries of debris stabilization.",
+          "year": 2020,
+          "url": "https://example.org/live/sb02/05",
+          "doi": "10.1000/sb02.s05",
+          "authors": [
+            "M. Author5",
+            "R. Coauthor5"
+          ]
+        },
+        {
+          "key": "sb02_s06",
+          "id": "live-sb02-06",
+          "source": "pubmed",
+          "title": "Spectroscopic Line Broadening in White Dwarf Photospheres",
+          "abstract": "Stark profile fitting constrains surface gravity estimates for cool hydrogen-rich stellar remnants observed with high-resolution echelle spectrographs.",
+          "year": 2021,
+          "url": "https://example.org/live/sb02/06",
+          "doi": "10.1000/sb02.s06",
+          "authors": [
+            "M. Author6",
+            "R. Coauthor6"
+          ]
+        },
+        {
+          "key": "sb02_s07",
+          "id": "live-sb02-07",
+          "source": "arxiv",
+          "title": "Pollen Stratigraphy of Holocene Peat Bogs in Boreal Watersheds",
+          "abstract": "Radiocarbon-dated cores document postglacial spruce expansion and charcoal fire frequency transitions across northern fen basins.",
+          "year": 2022,
+          "url": "https://example.org/live/sb02/07",
+          "doi": "10.1000/sb02.s07",
+          "authors": [
+            "M. Author7",
+            "R. Coauthor7"
+          ]
+        },
+        {
+          "key": "sb02_s08",
+          "id": "live-sb02-08",
+          "source": "pubmed",
+          "title": "Fluid Inclusion Thermometry in Epithermal Quartz Veins",
+          "abstract": "Microthermometric homogenization temperatures indicate boiling hydrothermal brines precipitating electrum along fractured caldera margins.",
+          "year": 2023,
+          "url": "https://example.org/live/sb02/08",
+          "doi": "10.1000/sb02.s08",
+          "authors": [
+            "M. Author8",
+            "R. Coauthor8"
+          ]
+        },
+        {
+          "key": "sb02_s09",
+          "id": "live-sb02-09",
+          "source": "arxiv",
+          "title": "Wingbeat Kinematics of Hovering Hawkmoths in Turbulent Wakes",
+          "abstract": "High-speed stereophotogrammetry tracks asymmetric stroke amplitude adjustments as insects stabilize flight behind bluff cylinders.",
+          "year": 2024,
+          "url": "https://example.org/live/sb02/09",
+          "doi": "10.1000/sb02.s09",
+          "authors": [
+            "M. Author9",
+            "R. Coauthor9"
+          ]
+        },
+        {
+          "key": "sb02_s10",
+          "id": "live-sb02-10",
+          "source": "pubmed",
+          "title": "Seismic Reflection Imaging of Buried Paleochannels on Continental Shelves",
+          "abstract": "Chirp sub-bottom profiles map incised Pleistocene river valleys filled with transgressive estuarine muds and shelly sands.",
+          "year": 2020,
+          "url": "https://example.org/live/sb02/10",
+          "doi": "10.1000/sb02.s10",
+          "authors": [
+            "M. Author10",
+            "R. Coauthor10"
+          ]
+        },
+        {
+          "key": "sb02_s11",
+          "id": "live-sb02-11",
+          "source": "arxiv",
+          "title": "Isotopic Fractionation of Strontium in Archaeological Tooth Enamel",
+          "abstract": "Mass spectrometry traces seasonal pastoralist herd mobility across limestone plateaus and volcanic foothills during late antiquity.",
+          "year": 2021,
+          "url": "https://example.org/live/sb02/11",
+          "doi": "10.1000/sb02.s11",
+          "authors": [
+            "M. Author11",
+            "R. Coauthor11"
+          ]
+        },
+        {
+          "key": "sb02_s12",
+          "id": "live-sb02-12",
+          "source": "pubmed",
+          "title": "Thermoluminescence Dating of Windblown Loess Deposits in Steppe Basins",
+          "abstract": "Quartz grain luminescence signals establish dust accumulation pulses synchronized with Pleistocene aridification intervals.",
+          "year": 2022,
+          "url": "https://example.org/live/sb02/12",
+          "doi": "10.1000/sb02.s12",
+          "authors": [
+            "M. Author12",
+            "R. Coauthor12"
+          ]
+        },
+        {
+          "key": "sb02_s13",
+          "id": "live-sb02-13",
+          "source": "arxiv",
+          "title": "Stomatal Conductance Responses of Boreal Conifers to Vapor Pressure Deficit",
+          "abstract": "Sap-flow sensors show midday hydraulic regulation limiting transpiration across mature black spruce stands during dry summers.",
+          "year": 2023,
+          "url": "https://example.org/live/sb02/13",
+          "doi": "10.1000/sb02.s13",
+          "authors": [
+            "M. Author13",
+            "R. Coauthor13"
+          ]
+        },
+        {
+          "key": "sb02_s14",
+          "id": "live-sb02-14",
+          "source": "pubmed",
+          "title": "X-Ray Fluorescence Provenance of Medieval Stained Glass Windows",
+          "abstract": "Trace potash and cobalt ratios distinguish Rhenish forest-glass workshops from Mediterranean soda-ash imports in cathedral glazing.",
+          "year": 2024,
+          "url": "https://example.org/live/sb02/14",
+          "doi": "10.1000/sb02.s14",
+          "authors": [
+            "M. Author14",
+            "R. Coauthor14"
+          ]
+        },
+        {
+          "key": "sb02_s15",
+          "id": "live-sb02-15",
+          "source": "arxiv",
+          "title": "Tidal Resonance Amplification in Funnel-Shaped Coastal Embayments",
+          "abstract": "Harmonic gauge records demonstrate quarter-wave shoaling effects elevating spring tidal ranges along narrow shelf estuaries.",
+          "year": 2020,
+          "url": "https://example.org/live/sb02/15",
+          "doi": "10.1000/sb02.s15",
+          "authors": [
+            "M. Author15",
+            "R. Coauthor15"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "sb02_lib01",
+          "id": "lib-sb02-01",
+          "work_id": "work-sb02-c1",
+          "source": "arxiv",
+          "title": "Ion Migration Kinetics Governing Perovskite Solar Cell Halide Segregation Under Continuous Illumination Stress",
+          "abstract": "Mixed-anion absorbers undergo perovskite solar cell halide segregation under continuous illumination stress, forming iodide-rich recombination domains.",
+          "year": 2024,
+          "url": "https://example.org/library/sb02-01",
+          "doi": "10.1000/sb02.c1",
+          "authors": [
+            "E. CiterA",
+            "K. PartnerA"
+          ]
+        },
+        {
+          "key": "sb02_lib02",
+          "id": "lib-sb02-02",
+          "work_id": "work-sb02-c2",
+          "source": "pubmed",
+          "title": "Grain Boundary Passivation Suppresses Perovskite Solar Cell Halide Segregation Under Continuous Illumination Stress",
+          "abstract": "Zwitterionic surface ligands retard perovskite solar cell halide segregation under continuous illumination stress and stabilize open-circuit voltage.",
+          "year": 2025,
+          "url": "https://example.org/library/sb02-02",
+          "doi": "10.1000/sb02.c2",
+          "authors": [
+            "L. CiterB",
+            "T. PartnerB"
+          ]
+        },
+        {
+          "key": "sb02_lib03",
+          "id": "lib-sb02-03",
+          "work_id": "work-sb02-tgt",
+          "source": "pubmed",
+          "title": "Polycrystalline Defect Chemistry and Lattice Strain Relaxation in Layered Semiconductors",
+          "abstract": "Synchrotron diffraction profiles measure twin-plane stacking faults and vacancy diffusion activation barriers in solution-grown inorganic crystals.",
+          "year": 2019,
+          "url": "https://example.org/library/sb02-03",
+          "doi": "10.1000/sb02.tgt",
+          "authors": [
+            "H. Foundation",
+            "P. Pioneer"
+          ]
+        }
+      ],
+      "citations": [
+        [
+          "work-sb02-c1",
+          "work-sb02-tgt"
+        ],
+        [
+          "work-sb02-c2",
+          "work-sb02-tgt"
+        ]
+      ]
+    },
+    {
+      "id": "snowball_03",
+      "slice": "snowball",
+      "label_source": "authored",
+      "query": "crispr base editing off-target deamination profiling in primary human hepatocytes",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "sb03_lib03"
+      ],
+      "sources": [
+        {
+          "key": "sb03_s01",
+          "id": "live-sb03-01",
+          "source": "arxiv",
+          "title": "Paleomagnetic Inclination Drift in Devonian Redbeds",
+          "abstract": "Core samples from Appalachian sedimentary strata quantify remanent declination angles across marine transgressions without volcanic overprints.",
+          "year": 2021,
+          "url": "https://example.org/live/sb03/01",
+          "doi": "10.1000/sb03.s01",
+          "authors": [
+            "M. Author1",
+            "R. Coauthor1"
+          ]
+        },
+        {
+          "key": "sb03_s02",
+          "id": "live-sb03-02",
+          "source": "pubmed",
+          "title": "Benthic Foraminifera Shell Calcification Under Alkalinity Shifts",
+          "abstract": "Cultured deep-sea foraminifera adjust magnesium incorporation rates during gradual carbonate saturation fluctuations in abyssal sediments.",
+          "year": 2022,
+          "url": "https://example.org/live/sb03/02",
+          "doi": "10.1000/sb03.s02",
+          "authors": [
+            "M. Author2",
+            "R. Coauthor2"
+          ]
+        },
+        {
+          "key": "sb03_s03",
+          "id": "live-sb03-03",
+          "source": "arxiv",
+          "title": "Acoustic Telemetry of Juvenile Salmonid Migration Through Estuaries",
+          "abstract": "Tagged smolts traverse brackish tidal channels faster during spring ebb currents than under stratified summer low-flow conditions.",
+          "year": 2023,
+          "url": "https://example.org/live/sb03/03",
+          "doi": "10.1000/sb03.s03",
+          "authors": [
+            "M. Author3",
+            "R. Coauthor3"
+          ]
+        },
+        {
+          "key": "sb03_s04",
+          "id": "live-sb03-04",
+          "source": "pubmed",
+          "title": "Metallographic Hardness Profiles of Bronze Age Socketed Axes",
+          "abstract": "Microstructural etching reveals cold-worked cutting edges annealed over charcoal hearths across northern Alpine hoard assemblages.",
+          "year": 2024,
+          "url": "https://example.org/live/sb03/04",
+          "doi": "10.1000/sb03.s04",
+          "authors": [
+            "M. Author4",
+            "R. Coauthor4"
+          ]
+        },
+        {
+          "key": "sb03_s05",
+          "id": "live-sb03-05",
+          "source": "arxiv",
+          "title": "Lichen Colonization Chronosequences on Proglacial Moraines",
+          "abstract": "Thallus diameter measurements calibrate exposure ages across alpine glacial retreat zones spanning three centuries of debris stabilization.",
+          "year": 2020,
+          "url": "https://example.org/live/sb03/05",
+          "doi": "10.1000/sb03.s05",
+          "authors": [
+            "M. Author5",
+            "R. Coauthor5"
+          ]
+        },
+        {
+          "key": "sb03_s06",
+          "id": "live-sb03-06",
+          "source": "pubmed",
+          "title": "Spectroscopic Line Broadening in White Dwarf Photospheres",
+          "abstract": "Stark profile fitting constrains surface gravity estimates for cool hydrogen-rich stellar remnants observed with high-resolution echelle spectrographs.",
+          "year": 2021,
+          "url": "https://example.org/live/sb03/06",
+          "doi": "10.1000/sb03.s06",
+          "authors": [
+            "M. Author6",
+            "R. Coauthor6"
+          ]
+        },
+        {
+          "key": "sb03_s07",
+          "id": "live-sb03-07",
+          "source": "arxiv",
+          "title": "Pollen Stratigraphy of Holocene Peat Bogs in Boreal Watersheds",
+          "abstract": "Radiocarbon-dated cores document postglacial spruce expansion and charcoal fire frequency transitions across northern fen basins.",
+          "year": 2022,
+          "url": "https://example.org/live/sb03/07",
+          "doi": "10.1000/sb03.s07",
+          "authors": [
+            "M. Author7",
+            "R. Coauthor7"
+          ]
+        },
+        {
+          "key": "sb03_s08",
+          "id": "live-sb03-08",
+          "source": "pubmed",
+          "title": "Fluid Inclusion Thermometry in Epithermal Quartz Veins",
+          "abstract": "Microthermometric homogenization temperatures indicate boiling hydrothermal brines precipitating electrum along fractured caldera margins.",
+          "year": 2023,
+          "url": "https://example.org/live/sb03/08",
+          "doi": "10.1000/sb03.s08",
+          "authors": [
+            "M. Author8",
+            "R. Coauthor8"
+          ]
+        },
+        {
+          "key": "sb03_s09",
+          "id": "live-sb03-09",
+          "source": "arxiv",
+          "title": "Wingbeat Kinematics of Hovering Hawkmoths in Turbulent Wakes",
+          "abstract": "High-speed stereophotogrammetry tracks asymmetric stroke amplitude adjustments as insects stabilize flight behind bluff cylinders.",
+          "year": 2024,
+          "url": "https://example.org/live/sb03/09",
+          "doi": "10.1000/sb03.s09",
+          "authors": [
+            "M. Author9",
+            "R. Coauthor9"
+          ]
+        },
+        {
+          "key": "sb03_s10",
+          "id": "live-sb03-10",
+          "source": "pubmed",
+          "title": "Seismic Reflection Imaging of Buried Paleochannels on Continental Shelves",
+          "abstract": "Chirp sub-bottom profiles map incised Pleistocene river valleys filled with transgressive estuarine muds and shelly sands.",
+          "year": 2020,
+          "url": "https://example.org/live/sb03/10",
+          "doi": "10.1000/sb03.s10",
+          "authors": [
+            "M. Author10",
+            "R. Coauthor10"
+          ]
+        },
+        {
+          "key": "sb03_s11",
+          "id": "live-sb03-11",
+          "source": "arxiv",
+          "title": "Isotopic Fractionation of Strontium in Archaeological Tooth Enamel",
+          "abstract": "Mass spectrometry traces seasonal pastoralist herd mobility across limestone plateaus and volcanic foothills during late antiquity.",
+          "year": 2021,
+          "url": "https://example.org/live/sb03/11",
+          "doi": "10.1000/sb03.s11",
+          "authors": [
+            "M. Author11",
+            "R. Coauthor11"
+          ]
+        },
+        {
+          "key": "sb03_s12",
+          "id": "live-sb03-12",
+          "source": "pubmed",
+          "title": "Thermoluminescence Dating of Windblown Loess Deposits in Steppe Basins",
+          "abstract": "Quartz grain luminescence signals establish dust accumulation pulses synchronized with Pleistocene aridification intervals.",
+          "year": 2022,
+          "url": "https://example.org/live/sb03/12",
+          "doi": "10.1000/sb03.s12",
+          "authors": [
+            "M. Author12",
+            "R. Coauthor12"
+          ]
+        },
+        {
+          "key": "sb03_s13",
+          "id": "live-sb03-13",
+          "source": "arxiv",
+          "title": "Stomatal Conductance Responses of Boreal Conifers to Vapor Pressure Deficit",
+          "abstract": "Sap-flow sensors show midday hydraulic regulation limiting transpiration across mature black spruce stands during dry summers.",
+          "year": 2023,
+          "url": "https://example.org/live/sb03/13",
+          "doi": "10.1000/sb03.s13",
+          "authors": [
+            "M. Author13",
+            "R. Coauthor13"
+          ]
+        },
+        {
+          "key": "sb03_s14",
+          "id": "live-sb03-14",
+          "source": "pubmed",
+          "title": "X-Ray Fluorescence Provenance of Medieval Stained Glass Windows",
+          "abstract": "Trace potash and cobalt ratios distinguish Rhenish forest-glass workshops from Mediterranean soda-ash imports in cathedral glazing.",
+          "year": 2024,
+          "url": "https://example.org/live/sb03/14",
+          "doi": "10.1000/sb03.s14",
+          "authors": [
+            "M. Author14",
+            "R. Coauthor14"
+          ]
+        },
+        {
+          "key": "sb03_s15",
+          "id": "live-sb03-15",
+          "source": "arxiv",
+          "title": "Tidal Resonance Amplification in Funnel-Shaped Coastal Embayments",
+          "abstract": "Harmonic gauge records demonstrate quarter-wave shoaling effects elevating spring tidal ranges along narrow shelf estuaries.",
+          "year": 2020,
+          "url": "https://example.org/live/sb03/15",
+          "doi": "10.1000/sb03.s15",
+          "authors": [
+            "M. Author15",
+            "R. Coauthor15"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "sb03_lib01",
+          "id": "lib-sb03-01",
+          "work_id": "work-sb03-c1",
+          "source": "arxiv",
+          "title": "Genome-Wide Assay for CRISPR Base Editing Off-Target Deamination Profiling in Primary Human Hepatocytes",
+          "abstract": "Unbiased sequencing reveals guide-independent hotspots during CRISPR base editing off-target deamination profiling in primary human hepatocytes.",
+          "year": 2024,
+          "url": "https://example.org/library/sb03-01",
+          "doi": "10.1000/sb03.c1",
+          "authors": [
+            "E. CiterA",
+            "K. PartnerA"
+          ]
+        },
+        {
+          "key": "sb03_lib02",
+          "id": "lib-sb03-02",
+          "work_id": "work-sb03-c2",
+          "source": "pubmed",
+          "title": "Engineered Cytidine Deaminases Reduce CRISPR Base Editing Off-Target Deamination in Primary Human Hepatocytes",
+          "abstract": "Structure-guided substitutions lower collateral mutations during CRISPR base editing off-target deamination profiling in primary human hepatocytes.",
+          "year": 2025,
+          "url": "https://example.org/library/sb03-02",
+          "doi": "10.1000/sb03.c2",
+          "authors": [
+            "L. CiterB",
+            "T. PartnerB"
+          ]
+        },
+        {
+          "key": "sb03_lib03",
+          "id": "lib-sb03-03",
+          "work_id": "work-sb03-tgt",
+          "source": "pubmed",
+          "title": "Enzymatic Kinetics of Single-Stranded Polynucleotide Hydrolysis by APOBEC Homologs",
+          "abstract": "Stopped-flow fluorescence assays determine catalytic turnover rates and zinc-coordinating loop conformations across vertebrate nucleic-acid hydrolases.",
+          "year": 2019,
+          "url": "https://example.org/library/sb03-03",
+          "doi": "10.1000/sb03.tgt",
+          "authors": [
+            "H. Foundation",
+            "P. Pioneer"
+          ]
+        }
+      ],
+      "citations": [
+        [
+          "work-sb03-c1",
+          "work-sb03-tgt"
+        ],
+        [
+          "work-sb03-c2",
+          "work-sb03-tgt"
+        ]
+      ]
+    },
+    {
+      "id": "snowball_04",
+      "slice": "snowball",
+      "label_source": "authored",
+      "query": "graph neural network oversmoothing mitigation in heterophilic node classification",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "sb04_lib03"
+      ],
+      "sources": [
+        {
+          "key": "sb04_s01",
+          "id": "live-sb04-01",
+          "source": "arxiv",
+          "title": "Paleomagnetic Inclination Drift in Devonian Redbeds",
+          "abstract": "Core samples from Appalachian sedimentary strata quantify remanent declination angles across marine transgressions without volcanic overprints.",
+          "year": 2021,
+          "url": "https://example.org/live/sb04/01",
+          "doi": "10.1000/sb04.s01",
+          "authors": [
+            "M. Author1",
+            "R. Coauthor1"
+          ]
+        },
+        {
+          "key": "sb04_s02",
+          "id": "live-sb04-02",
+          "source": "pubmed",
+          "title": "Benthic Foraminifera Shell Calcification Under Alkalinity Shifts",
+          "abstract": "Cultured deep-sea foraminifera adjust magnesium incorporation rates during gradual carbonate saturation fluctuations in abyssal sediments.",
+          "year": 2022,
+          "url": "https://example.org/live/sb04/02",
+          "doi": "10.1000/sb04.s02",
+          "authors": [
+            "M. Author2",
+            "R. Coauthor2"
+          ]
+        },
+        {
+          "key": "sb04_s03",
+          "id": "live-sb04-03",
+          "source": "arxiv",
+          "title": "Acoustic Telemetry of Juvenile Salmonid Migration Through Estuaries",
+          "abstract": "Tagged smolts traverse brackish tidal channels faster during spring ebb currents than under stratified summer low-flow conditions.",
+          "year": 2023,
+          "url": "https://example.org/live/sb04/03",
+          "doi": "10.1000/sb04.s03",
+          "authors": [
+            "M. Author3",
+            "R. Coauthor3"
+          ]
+        },
+        {
+          "key": "sb04_s04",
+          "id": "live-sb04-04",
+          "source": "pubmed",
+          "title": "Metallographic Hardness Profiles of Bronze Age Socketed Axes",
+          "abstract": "Microstructural etching reveals cold-worked cutting edges annealed over charcoal hearths across northern Alpine hoard assemblages.",
+          "year": 2024,
+          "url": "https://example.org/live/sb04/04",
+          "doi": "10.1000/sb04.s04",
+          "authors": [
+            "M. Author4",
+            "R. Coauthor4"
+          ]
+        },
+        {
+          "key": "sb04_s05",
+          "id": "live-sb04-05",
+          "source": "arxiv",
+          "title": "Lichen Colonization Chronosequences on Proglacial Moraines",
+          "abstract": "Thallus diameter measurements calibrate exposure ages across alpine glacial retreat zones spanning three centuries of debris stabilization.",
+          "year": 2020,
+          "url": "https://example.org/live/sb04/05",
+          "doi": "10.1000/sb04.s05",
+          "authors": [
+            "M. Author5",
+            "R. Coauthor5"
+          ]
+        },
+        {
+          "key": "sb04_s06",
+          "id": "live-sb04-06",
+          "source": "pubmed",
+          "title": "Spectroscopic Line Broadening in White Dwarf Photospheres",
+          "abstract": "Stark profile fitting constrains surface gravity estimates for cool hydrogen-rich stellar remnants observed with high-resolution echelle spectrographs.",
+          "year": 2021,
+          "url": "https://example.org/live/sb04/06",
+          "doi": "10.1000/sb04.s06",
+          "authors": [
+            "M. Author6",
+            "R. Coauthor6"
+          ]
+        },
+        {
+          "key": "sb04_s07",
+          "id": "live-sb04-07",
+          "source": "arxiv",
+          "title": "Pollen Stratigraphy of Holocene Peat Bogs in Boreal Watersheds",
+          "abstract": "Radiocarbon-dated cores document postglacial spruce expansion and charcoal fire frequency transitions across northern fen basins.",
+          "year": 2022,
+          "url": "https://example.org/live/sb04/07",
+          "doi": "10.1000/sb04.s07",
+          "authors": [
+            "M. Author7",
+            "R. Coauthor7"
+          ]
+        },
+        {
+          "key": "sb04_s08",
+          "id": "live-sb04-08",
+          "source": "pubmed",
+          "title": "Fluid Inclusion Thermometry in Epithermal Quartz Veins",
+          "abstract": "Microthermometric homogenization temperatures indicate boiling hydrothermal brines precipitating electrum along fractured caldera margins.",
+          "year": 2023,
+          "url": "https://example.org/live/sb04/08",
+          "doi": "10.1000/sb04.s08",
+          "authors": [
+            "M. Author8",
+            "R. Coauthor8"
+          ]
+        },
+        {
+          "key": "sb04_s09",
+          "id": "live-sb04-09",
+          "source": "arxiv",
+          "title": "Wingbeat Kinematics of Hovering Hawkmoths in Turbulent Wakes",
+          "abstract": "High-speed stereophotogrammetry tracks asymmetric stroke amplitude adjustments as insects stabilize flight behind bluff cylinders.",
+          "year": 2024,
+          "url": "https://example.org/live/sb04/09",
+          "doi": "10.1000/sb04.s09",
+          "authors": [
+            "M. Author9",
+            "R. Coauthor9"
+          ]
+        },
+        {
+          "key": "sb04_s10",
+          "id": "live-sb04-10",
+          "source": "pubmed",
+          "title": "Seismic Reflection Imaging of Buried Paleochannels on Continental Shelves",
+          "abstract": "Chirp sub-bottom profiles map incised Pleistocene river valleys filled with transgressive estuarine muds and shelly sands.",
+          "year": 2020,
+          "url": "https://example.org/live/sb04/10",
+          "doi": "10.1000/sb04.s10",
+          "authors": [
+            "M. Author10",
+            "R. Coauthor10"
+          ]
+        },
+        {
+          "key": "sb04_s11",
+          "id": "live-sb04-11",
+          "source": "arxiv",
+          "title": "Isotopic Fractionation of Strontium in Archaeological Tooth Enamel",
+          "abstract": "Mass spectrometry traces seasonal pastoralist herd mobility across limestone plateaus and volcanic foothills during late antiquity.",
+          "year": 2021,
+          "url": "https://example.org/live/sb04/11",
+          "doi": "10.1000/sb04.s11",
+          "authors": [
+            "M. Author11",
+            "R. Coauthor11"
+          ]
+        },
+        {
+          "key": "sb04_s12",
+          "id": "live-sb04-12",
+          "source": "pubmed",
+          "title": "Thermoluminescence Dating of Windblown Loess Deposits in Steppe Basins",
+          "abstract": "Quartz grain luminescence signals establish dust accumulation pulses synchronized with Pleistocene aridification intervals.",
+          "year": 2022,
+          "url": "https://example.org/live/sb04/12",
+          "doi": "10.1000/sb04.s12",
+          "authors": [
+            "M. Author12",
+            "R. Coauthor12"
+          ]
+        },
+        {
+          "key": "sb04_s13",
+          "id": "live-sb04-13",
+          "source": "arxiv",
+          "title": "Stomatal Conductance Responses of Boreal Conifers to Vapor Pressure Deficit",
+          "abstract": "Sap-flow sensors show midday hydraulic regulation limiting transpiration across mature black spruce stands during dry summers.",
+          "year": 2023,
+          "url": "https://example.org/live/sb04/13",
+          "doi": "10.1000/sb04.s13",
+          "authors": [
+            "M. Author13",
+            "R. Coauthor13"
+          ]
+        },
+        {
+          "key": "sb04_s14",
+          "id": "live-sb04-14",
+          "source": "pubmed",
+          "title": "X-Ray Fluorescence Provenance of Medieval Stained Glass Windows",
+          "abstract": "Trace potash and cobalt ratios distinguish Rhenish forest-glass workshops from Mediterranean soda-ash imports in cathedral glazing.",
+          "year": 2024,
+          "url": "https://example.org/live/sb04/14",
+          "doi": "10.1000/sb04.s14",
+          "authors": [
+            "M. Author14",
+            "R. Coauthor14"
+          ]
+        },
+        {
+          "key": "sb04_s15",
+          "id": "live-sb04-15",
+          "source": "arxiv",
+          "title": "Tidal Resonance Amplification in Funnel-Shaped Coastal Embayments",
+          "abstract": "Harmonic gauge records demonstrate quarter-wave shoaling effects elevating spring tidal ranges along narrow shelf estuaries.",
+          "year": 2020,
+          "url": "https://example.org/live/sb04/15",
+          "doi": "10.1000/sb04.s15",
+          "authors": [
+            "M. Author15",
+            "R. Coauthor15"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "sb04_lib01",
+          "id": "lib-sb04-01",
+          "work_id": "work-sb04-c1",
+          "source": "arxiv",
+          "title": "Spectral Filtering for Graph Neural Network Oversmoothing Mitigation in Heterophilic Node Classification",
+          "abstract": "Signed message aggregation achieves graph neural network oversmoothing mitigation in heterophilic node classification across deep layers.",
+          "year": 2024,
+          "url": "https://example.org/library/sb04-01",
+          "doi": "10.1000/sb04.c1",
+          "authors": [
+            "E. CiterA",
+            "K. PartnerA"
+          ]
+        },
+        {
+          "key": "sb04_lib02",
+          "id": "lib-sb04-02",
+          "work_id": "work-sb04-c2",
+          "source": "pubmed",
+          "title": "Residual Skipping Enables Graph Neural Network Oversmoothing Mitigation in Heterophilic Node Classification",
+          "abstract": "Adaptive channel mixing provides graph neural network oversmoothing mitigation in heterophilic node classification without losing neighborhood expressivity.",
+          "year": 2025,
+          "url": "https://example.org/library/sb04-02",
+          "doi": "10.1000/sb04.c2",
+          "authors": [
+            "L. CiterB",
+            "T. PartnerB"
+          ]
+        },
+        {
+          "key": "sb04_lib03",
+          "id": "lib-sb04-03",
+          "work_id": "work-sb04-tgt",
+          "source": "pubmed",
+          "title": "Dirichlet Energy Decay Rates of Random-Walk Operators on Irregular Combinatorial Complexes",
+          "abstract": "Spectral bounds characterize eigenvalue clustering and diffusion mixing horizons for discrete Laplacian matrices on sparse non-bipartite topologies.",
+          "year": 2019,
+          "url": "https://example.org/library/sb04-03",
+          "doi": "10.1000/sb04.tgt",
+          "authors": [
+            "H. Foundation",
+            "P. Pioneer"
+          ]
+        }
+      ],
+      "citations": [
+        [
+          "work-sb04-c1",
+          "work-sb04-tgt"
+        ],
+        [
+          "work-sb04-c2",
+          "work-sb04-tgt"
+        ]
+      ]
+    },
+    {
+      "id": "snowball_05",
+      "slice": "snowball",
+      "label_source": "authored",
+      "query": "oceanic dimethyl sulfide emissions from polar phytoplankton blooms in sea ice zones",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "sb05_lib03"
+      ],
+      "sources": [
+        {
+          "key": "sb05_s01",
+          "id": "live-sb05-01",
+          "source": "arxiv",
+          "title": "Paleomagnetic Inclination Drift in Devonian Redbeds",
+          "abstract": "Core samples from Appalachian sedimentary strata quantify remanent declination angles across marine transgressions without volcanic overprints.",
+          "year": 2021,
+          "url": "https://example.org/live/sb05/01",
+          "doi": "10.1000/sb05.s01",
+          "authors": [
+            "M. Author1",
+            "R. Coauthor1"
+          ]
+        },
+        {
+          "key": "sb05_s02",
+          "id": "live-sb05-02",
+          "source": "pubmed",
+          "title": "Benthic Foraminifera Shell Calcification Under Alkalinity Shifts",
+          "abstract": "Cultured deep-sea foraminifera adjust magnesium incorporation rates during gradual carbonate saturation fluctuations in abyssal sediments.",
+          "year": 2022,
+          "url": "https://example.org/live/sb05/02",
+          "doi": "10.1000/sb05.s02",
+          "authors": [
+            "M. Author2",
+            "R. Coauthor2"
+          ]
+        },
+        {
+          "key": "sb05_s03",
+          "id": "live-sb05-03",
+          "source": "arxiv",
+          "title": "Acoustic Telemetry of Juvenile Salmonid Migration Through Estuaries",
+          "abstract": "Tagged smolts traverse brackish tidal channels faster during spring ebb currents than under stratified summer low-flow conditions.",
+          "year": 2023,
+          "url": "https://example.org/live/sb05/03",
+          "doi": "10.1000/sb05.s03",
+          "authors": [
+            "M. Author3",
+            "R. Coauthor3"
+          ]
+        },
+        {
+          "key": "sb05_s04",
+          "id": "live-sb05-04",
+          "source": "pubmed",
+          "title": "Metallographic Hardness Profiles of Bronze Age Socketed Axes",
+          "abstract": "Microstructural etching reveals cold-worked cutting edges annealed over charcoal hearths across northern Alpine hoard assemblages.",
+          "year": 2024,
+          "url": "https://example.org/live/sb05/04",
+          "doi": "10.1000/sb05.s04",
+          "authors": [
+            "M. Author4",
+            "R. Coauthor4"
+          ]
+        },
+        {
+          "key": "sb05_s05",
+          "id": "live-sb05-05",
+          "source": "arxiv",
+          "title": "Lichen Colonization Chronosequences on Proglacial Moraines",
+          "abstract": "Thallus diameter measurements calibrate exposure ages across alpine glacial retreat zones spanning three centuries of debris stabilization.",
+          "year": 2020,
+          "url": "https://example.org/live/sb05/05",
+          "doi": "10.1000/sb05.s05",
+          "authors": [
+            "M. Author5",
+            "R. Coauthor5"
+          ]
+        },
+        {
+          "key": "sb05_s06",
+          "id": "live-sb05-06",
+          "source": "pubmed",
+          "title": "Spectroscopic Line Broadening in White Dwarf Photospheres",
+          "abstract": "Stark profile fitting constrains surface gravity estimates for cool hydrogen-rich stellar remnants observed with high-resolution echelle spectrographs.",
+          "year": 2021,
+          "url": "https://example.org/live/sb05/06",
+          "doi": "10.1000/sb05.s06",
+          "authors": [
+            "M. Author6",
+            "R. Coauthor6"
+          ]
+        },
+        {
+          "key": "sb05_s07",
+          "id": "live-sb05-07",
+          "source": "arxiv",
+          "title": "Pollen Stratigraphy of Holocene Peat Bogs in Boreal Watersheds",
+          "abstract": "Radiocarbon-dated cores document postglacial spruce expansion and charcoal fire frequency transitions across northern fen basins.",
+          "year": 2022,
+          "url": "https://example.org/live/sb05/07",
+          "doi": "10.1000/sb05.s07",
+          "authors": [
+            "M. Author7",
+            "R. Coauthor7"
+          ]
+        },
+        {
+          "key": "sb05_s08",
+          "id": "live-sb05-08",
+          "source": "pubmed",
+          "title": "Fluid Inclusion Thermometry in Epithermal Quartz Veins",
+          "abstract": "Microthermometric homogenization temperatures indicate boiling hydrothermal brines precipitating electrum along fractured caldera margins.",
+          "year": 2023,
+          "url": "https://example.org/live/sb05/08",
+          "doi": "10.1000/sb05.s08",
+          "authors": [
+            "M. Author8",
+            "R. Coauthor8"
+          ]
+        },
+        {
+          "key": "sb05_s09",
+          "id": "live-sb05-09",
+          "source": "arxiv",
+          "title": "Wingbeat Kinematics of Hovering Hawkmoths in Turbulent Wakes",
+          "abstract": "High-speed stereophotogrammetry tracks asymmetric stroke amplitude adjustments as insects stabilize flight behind bluff cylinders.",
+          "year": 2024,
+          "url": "https://example.org/live/sb05/09",
+          "doi": "10.1000/sb05.s09",
+          "authors": [
+            "M. Author9",
+            "R. Coauthor9"
+          ]
+        },
+        {
+          "key": "sb05_s10",
+          "id": "live-sb05-10",
+          "source": "pubmed",
+          "title": "Seismic Reflection Imaging of Buried Paleochannels on Continental Shelves",
+          "abstract": "Chirp sub-bottom profiles map incised Pleistocene river valleys filled with transgressive estuarine muds and shelly sands.",
+          "year": 2020,
+          "url": "https://example.org/live/sb05/10",
+          "doi": "10.1000/sb05.s10",
+          "authors": [
+            "M. Author10",
+            "R. Coauthor10"
+          ]
+        },
+        {
+          "key": "sb05_s11",
+          "id": "live-sb05-11",
+          "source": "arxiv",
+          "title": "Isotopic Fractionation of Strontium in Archaeological Tooth Enamel",
+          "abstract": "Mass spectrometry traces seasonal pastoralist herd mobility across limestone plateaus and volcanic foothills during late antiquity.",
+          "year": 2021,
+          "url": "https://example.org/live/sb05/11",
+          "doi": "10.1000/sb05.s11",
+          "authors": [
+            "M. Author11",
+            "R. Coauthor11"
+          ]
+        },
+        {
+          "key": "sb05_s12",
+          "id": "live-sb05-12",
+          "source": "pubmed",
+          "title": "Thermoluminescence Dating of Windblown Loess Deposits in Steppe Basins",
+          "abstract": "Quartz grain luminescence signals establish dust accumulation pulses synchronized with Pleistocene aridification intervals.",
+          "year": 2022,
+          "url": "https://example.org/live/sb05/12",
+          "doi": "10.1000/sb05.s12",
+          "authors": [
+            "M. Author12",
+            "R. Coauthor12"
+          ]
+        },
+        {
+          "key": "sb05_s13",
+          "id": "live-sb05-13",
+          "source": "arxiv",
+          "title": "Stomatal Conductance Responses of Boreal Conifers to Vapor Pressure Deficit",
+          "abstract": "Sap-flow sensors show midday hydraulic regulation limiting transpiration across mature black spruce stands during dry summers.",
+          "year": 2023,
+          "url": "https://example.org/live/sb05/13",
+          "doi": "10.1000/sb05.s13",
+          "authors": [
+            "M. Author13",
+            "R. Coauthor13"
+          ]
+        },
+        {
+          "key": "sb05_s14",
+          "id": "live-sb05-14",
+          "source": "pubmed",
+          "title": "X-Ray Fluorescence Provenance of Medieval Stained Glass Windows",
+          "abstract": "Trace potash and cobalt ratios distinguish Rhenish forest-glass workshops from Mediterranean soda-ash imports in cathedral glazing.",
+          "year": 2024,
+          "url": "https://example.org/live/sb05/14",
+          "doi": "10.1000/sb05.s14",
+          "authors": [
+            "M. Author14",
+            "R. Coauthor14"
+          ]
+        },
+        {
+          "key": "sb05_s15",
+          "id": "live-sb05-15",
+          "source": "arxiv",
+          "title": "Tidal Resonance Amplification in Funnel-Shaped Coastal Embayments",
+          "abstract": "Harmonic gauge records demonstrate quarter-wave shoaling effects elevating spring tidal ranges along narrow shelf estuaries.",
+          "year": 2020,
+          "url": "https://example.org/live/sb05/15",
+          "doi": "10.1000/sb05.s15",
+          "authors": [
+            "M. Author15",
+            "R. Coauthor15"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "sb05_lib01",
+          "id": "lib-sb05-01",
+          "work_id": "work-sb05-c1",
+          "source": "arxiv",
+          "title": "Satellite Retrieval of Oceanic Dimethyl Sulfide Emissions from Polar Phytoplankton Blooms in Sea Ice Zones",
+          "abstract": "Marginal meltwaters amplify oceanic dimethyl sulfide emissions from polar phytoplankton blooms in sea ice zones during late spring.",
+          "year": 2024,
+          "url": "https://example.org/library/sb05-01",
+          "doi": "10.1000/sb05.c1",
+          "authors": [
+            "E. CiterA",
+            "K. PartnerA"
+          ]
+        },
+        {
+          "key": "sb05_lib02",
+          "id": "lib-sb05-02",
+          "work_id": "work-sb05-c2",
+          "source": "pubmed",
+          "title": "Aerosol Nucleation Driven by Oceanic Dimethyl Sulfide Emissions from Polar Phytoplankton Blooms in Sea Ice Zones",
+          "abstract": "Elevated oceanic dimethyl sulfide emissions from polar phytoplankton blooms in sea ice zones enhance cloud condensation nuclei formation.",
+          "year": 2025,
+          "url": "https://example.org/library/sb05-02",
+          "doi": "10.1000/sb05.c2",
+          "authors": [
+            "L. CiterB",
+            "T. PartnerB"
+          ]
+        },
+        {
+          "key": "sb05_lib03",
+          "id": "lib-sb05-03",
+          "work_id": "work-sb05-tgt",
+          "source": "pubmed",
+          "title": "Cellular Osmolyte Cleavage Pathways in Cold-Adapted Marine Haptophyte Cultures",
+          "abstract": "Gas-chromatographic incubation assays measure enzymatic lyase turnover and intracellular sulfur-bearing zwitterion accumulation under salinity shifts.",
+          "year": 2019,
+          "url": "https://example.org/library/sb05-03",
+          "doi": "10.1000/sb05.tgt",
+          "authors": [
+            "H. Foundation",
+            "P. Pioneer"
+          ]
+        }
+      ],
+      "citations": [
+        [
+          "work-sb05-c1",
+          "work-sb05-tgt"
+        ],
+        [
+          "work-sb05-c2",
+          "work-sb05-tgt"
+        ]
+      ]
+    },
+    {
+      "id": "snowball_06",
+      "slice": "snowball",
+      "label_source": "authored",
+      "query": "solid electrolyte interphase lithium plating detection via acoustic ultrasound sensors",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "sb06_lib03"
+      ],
+      "sources": [
+        {
+          "key": "sb06_s01",
+          "id": "live-sb06-01",
+          "source": "arxiv",
+          "title": "Paleomagnetic Inclination Drift in Devonian Redbeds",
+          "abstract": "Core samples from Appalachian sedimentary strata quantify remanent declination angles across marine transgressions without volcanic overprints.",
+          "year": 2021,
+          "url": "https://example.org/live/sb06/01",
+          "doi": "10.1000/sb06.s01",
+          "authors": [
+            "M. Author1",
+            "R. Coauthor1"
+          ]
+        },
+        {
+          "key": "sb06_s02",
+          "id": "live-sb06-02",
+          "source": "pubmed",
+          "title": "Benthic Foraminifera Shell Calcification Under Alkalinity Shifts",
+          "abstract": "Cultured deep-sea foraminifera adjust magnesium incorporation rates during gradual carbonate saturation fluctuations in abyssal sediments.",
+          "year": 2022,
+          "url": "https://example.org/live/sb06/02",
+          "doi": "10.1000/sb06.s02",
+          "authors": [
+            "M. Author2",
+            "R. Coauthor2"
+          ]
+        },
+        {
+          "key": "sb06_s03",
+          "id": "live-sb06-03",
+          "source": "arxiv",
+          "title": "Acoustic Telemetry of Juvenile Salmonid Migration Through Estuaries",
+          "abstract": "Tagged smolts traverse brackish tidal channels faster during spring ebb currents than under stratified summer low-flow conditions.",
+          "year": 2023,
+          "url": "https://example.org/live/sb06/03",
+          "doi": "10.1000/sb06.s03",
+          "authors": [
+            "M. Author3",
+            "R. Coauthor3"
+          ]
+        },
+        {
+          "key": "sb06_s04",
+          "id": "live-sb06-04",
+          "source": "pubmed",
+          "title": "Metallographic Hardness Profiles of Bronze Age Socketed Axes",
+          "abstract": "Microstructural etching reveals cold-worked cutting edges annealed over charcoal hearths across northern Alpine hoard assemblages.",
+          "year": 2024,
+          "url": "https://example.org/live/sb06/04",
+          "doi": "10.1000/sb06.s04",
+          "authors": [
+            "M. Author4",
+            "R. Coauthor4"
+          ]
+        },
+        {
+          "key": "sb06_s05",
+          "id": "live-sb06-05",
+          "source": "arxiv",
+          "title": "Lichen Colonization Chronosequences on Proglacial Moraines",
+          "abstract": "Thallus diameter measurements calibrate exposure ages across alpine glacial retreat zones spanning three centuries of debris stabilization.",
+          "year": 2020,
+          "url": "https://example.org/live/sb06/05",
+          "doi": "10.1000/sb06.s05",
+          "authors": [
+            "M. Author5",
+            "R. Coauthor5"
+          ]
+        },
+        {
+          "key": "sb06_s06",
+          "id": "live-sb06-06",
+          "source": "pubmed",
+          "title": "Spectroscopic Line Broadening in White Dwarf Photospheres",
+          "abstract": "Stark profile fitting constrains surface gravity estimates for cool hydrogen-rich stellar remnants observed with high-resolution echelle spectrographs.",
+          "year": 2021,
+          "url": "https://example.org/live/sb06/06",
+          "doi": "10.1000/sb06.s06",
+          "authors": [
+            "M. Author6",
+            "R. Coauthor6"
+          ]
+        },
+        {
+          "key": "sb06_s07",
+          "id": "live-sb06-07",
+          "source": "arxiv",
+          "title": "Pollen Stratigraphy of Holocene Peat Bogs in Boreal Watersheds",
+          "abstract": "Radiocarbon-dated cores document postglacial spruce expansion and charcoal fire frequency transitions across northern fen basins.",
+          "year": 2022,
+          "url": "https://example.org/live/sb06/07",
+          "doi": "10.1000/sb06.s07",
+          "authors": [
+            "M. Author7",
+            "R. Coauthor7"
+          ]
+        },
+        {
+          "key": "sb06_s08",
+          "id": "live-sb06-08",
+          "source": "pubmed",
+          "title": "Fluid Inclusion Thermometry in Epithermal Quartz Veins",
+          "abstract": "Microthermometric homogenization temperatures indicate boiling hydrothermal brines precipitating electrum along fractured caldera margins.",
+          "year": 2023,
+          "url": "https://example.org/live/sb06/08",
+          "doi": "10.1000/sb06.s08",
+          "authors": [
+            "M. Author8",
+            "R. Coauthor8"
+          ]
+        },
+        {
+          "key": "sb06_s09",
+          "id": "live-sb06-09",
+          "source": "arxiv",
+          "title": "Wingbeat Kinematics of Hovering Hawkmoths in Turbulent Wakes",
+          "abstract": "High-speed stereophotogrammetry tracks asymmetric stroke amplitude adjustments as insects stabilize flight behind bluff cylinders.",
+          "year": 2024,
+          "url": "https://example.org/live/sb06/09",
+          "doi": "10.1000/sb06.s09",
+          "authors": [
+            "M. Author9",
+            "R. Coauthor9"
+          ]
+        },
+        {
+          "key": "sb06_s10",
+          "id": "live-sb06-10",
+          "source": "pubmed",
+          "title": "Seismic Reflection Imaging of Buried Paleochannels on Continental Shelves",
+          "abstract": "Chirp sub-bottom profiles map incised Pleistocene river valleys filled with transgressive estuarine muds and shelly sands.",
+          "year": 2020,
+          "url": "https://example.org/live/sb06/10",
+          "doi": "10.1000/sb06.s10",
+          "authors": [
+            "M. Author10",
+            "R. Coauthor10"
+          ]
+        },
+        {
+          "key": "sb06_s11",
+          "id": "live-sb06-11",
+          "source": "arxiv",
+          "title": "Isotopic Fractionation of Strontium in Archaeological Tooth Enamel",
+          "abstract": "Mass spectrometry traces seasonal pastoralist herd mobility across limestone plateaus and volcanic foothills during late antiquity.",
+          "year": 2021,
+          "url": "https://example.org/live/sb06/11",
+          "doi": "10.1000/sb06.s11",
+          "authors": [
+            "M. Author11",
+            "R. Coauthor11"
+          ]
+        },
+        {
+          "key": "sb06_s12",
+          "id": "live-sb06-12",
+          "source": "pubmed",
+          "title": "Thermoluminescence Dating of Windblown Loess Deposits in Steppe Basins",
+          "abstract": "Quartz grain luminescence signals establish dust accumulation pulses synchronized with Pleistocene aridification intervals.",
+          "year": 2022,
+          "url": "https://example.org/live/sb06/12",
+          "doi": "10.1000/sb06.s12",
+          "authors": [
+            "M. Author12",
+            "R. Coauthor12"
+          ]
+        },
+        {
+          "key": "sb06_s13",
+          "id": "live-sb06-13",
+          "source": "arxiv",
+          "title": "Stomatal Conductance Responses of Boreal Conifers to Vapor Pressure Deficit",
+          "abstract": "Sap-flow sensors show midday hydraulic regulation limiting transpiration across mature black spruce stands during dry summers.",
+          "year": 2023,
+          "url": "https://example.org/live/sb06/13",
+          "doi": "10.1000/sb06.s13",
+          "authors": [
+            "M. Author13",
+            "R. Coauthor13"
+          ]
+        },
+        {
+          "key": "sb06_s14",
+          "id": "live-sb06-14",
+          "source": "pubmed",
+          "title": "X-Ray Fluorescence Provenance of Medieval Stained Glass Windows",
+          "abstract": "Trace potash and cobalt ratios distinguish Rhenish forest-glass workshops from Mediterranean soda-ash imports in cathedral glazing.",
+          "year": 2024,
+          "url": "https://example.org/live/sb06/14",
+          "doi": "10.1000/sb06.s14",
+          "authors": [
+            "M. Author14",
+            "R. Coauthor14"
+          ]
+        },
+        {
+          "key": "sb06_s15",
+          "id": "live-sb06-15",
+          "source": "arxiv",
+          "title": "Tidal Resonance Amplification in Funnel-Shaped Coastal Embayments",
+          "abstract": "Harmonic gauge records demonstrate quarter-wave shoaling effects elevating spring tidal ranges along narrow shelf estuaries.",
+          "year": 2020,
+          "url": "https://example.org/live/sb06/15",
+          "doi": "10.1000/sb06.s15",
+          "authors": [
+            "M. Author15",
+            "R. Coauthor15"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "sb06_lib01",
+          "id": "lib-sb06-01",
+          "work_id": "work-sb06-c1",
+          "source": "arxiv",
+          "title": "Operando Solid Electrolyte Interphase Lithium Plating Detection via Acoustic Ultrasound Sensors",
+          "abstract": "Time-of-flight attenuation enables solid electrolyte interphase lithium plating detection via acoustic ultrasound sensors during fast charging.",
+          "year": 2024,
+          "url": "https://example.org/library/sb06-01",
+          "doi": "10.1000/sb06.c1",
+          "authors": [
+            "E. CiterA",
+            "K. PartnerA"
+          ]
+        },
+        {
+          "key": "sb06_lib02",
+          "id": "lib-sb06-02",
+          "work_id": "work-sb06-c2",
+          "source": "pubmed",
+          "title": "Multi-Frequency Solid Electrolyte Interphase Lithium Plating Detection via Acoustic Ultrasound Sensors",
+          "abstract": "Wavefront phase shifts improve solid electrolyte interphase lithium plating detection via acoustic ultrasound sensors across pouch cell cycles.",
+          "year": 2025,
+          "url": "https://example.org/library/sb06-02",
+          "doi": "10.1000/sb06.c2",
+          "authors": [
+            "L. CiterB",
+            "T. PartnerB"
+          ]
+        },
+        {
+          "key": "sb06_lib03",
+          "id": "lib-sb06-03",
+          "work_id": "work-sb06-tgt",
+          "source": "pubmed",
+          "title": "Elastic Modulus Gradients in Porous Graphitic Electrodes Saturated With Carbonate Liquids",
+          "abstract": "Biot poroelastic modeling derives longitudinal wave velocity dispersion from tortuosity, pore compressibility, and binder shear stiffness.",
+          "year": 2019,
+          "url": "https://example.org/library/sb06-03",
+          "doi": "10.1000/sb06.tgt",
+          "authors": [
+            "H. Foundation",
+            "P. Pioneer"
+          ]
+        }
+      ],
+      "citations": [
+        [
+          "work-sb06-c1",
+          "work-sb06-tgt"
+        ],
+        [
+          "work-sb06-c2",
+          "work-sb06-tgt"
+        ]
+      ]
+    },
+    {
+      "id": "snowball_07",
+      "slice": "snowball",
+      "label_source": "authored",
+      "query": "soil organic carbon stabilization by mineral associated organic matter in temperate forests",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "sb07_lib03"
+      ],
+      "sources": [
+        {
+          "key": "sb07_s01",
+          "id": "live-sb07-01",
+          "source": "arxiv",
+          "title": "Paleomagnetic Inclination Drift in Devonian Redbeds",
+          "abstract": "Core samples from Appalachian sedimentary strata quantify remanent declination angles across marine transgressions without volcanic overprints.",
+          "year": 2021,
+          "url": "https://example.org/live/sb07/01",
+          "doi": "10.1000/sb07.s01",
+          "authors": [
+            "M. Author1",
+            "R. Coauthor1"
+          ]
+        },
+        {
+          "key": "sb07_s02",
+          "id": "live-sb07-02",
+          "source": "pubmed",
+          "title": "Benthic Foraminifera Shell Calcification Under Alkalinity Shifts",
+          "abstract": "Cultured deep-sea foraminifera adjust magnesium incorporation rates during gradual carbonate saturation fluctuations in abyssal sediments.",
+          "year": 2022,
+          "url": "https://example.org/live/sb07/02",
+          "doi": "10.1000/sb07.s02",
+          "authors": [
+            "M. Author2",
+            "R. Coauthor2"
+          ]
+        },
+        {
+          "key": "sb07_s03",
+          "id": "live-sb07-03",
+          "source": "arxiv",
+          "title": "Acoustic Telemetry of Juvenile Salmonid Migration Through Estuaries",
+          "abstract": "Tagged smolts traverse brackish tidal channels faster during spring ebb currents than under stratified summer low-flow conditions.",
+          "year": 2023,
+          "url": "https://example.org/live/sb07/03",
+          "doi": "10.1000/sb07.s03",
+          "authors": [
+            "M. Author3",
+            "R. Coauthor3"
+          ]
+        },
+        {
+          "key": "sb07_s04",
+          "id": "live-sb07-04",
+          "source": "pubmed",
+          "title": "Metallographic Hardness Profiles of Bronze Age Socketed Axes",
+          "abstract": "Microstructural etching reveals cold-worked cutting edges annealed over charcoal hearths across northern Alpine hoard assemblages.",
+          "year": 2024,
+          "url": "https://example.org/live/sb07/04",
+          "doi": "10.1000/sb07.s04",
+          "authors": [
+            "M. Author4",
+            "R. Coauthor4"
+          ]
+        },
+        {
+          "key": "sb07_s05",
+          "id": "live-sb07-05",
+          "source": "arxiv",
+          "title": "Lichen Colonization Chronosequences on Proglacial Moraines",
+          "abstract": "Thallus diameter measurements calibrate exposure ages across alpine glacial retreat zones spanning three centuries of debris stabilization.",
+          "year": 2020,
+          "url": "https://example.org/live/sb07/05",
+          "doi": "10.1000/sb07.s05",
+          "authors": [
+            "M. Author5",
+            "R. Coauthor5"
+          ]
+        },
+        {
+          "key": "sb07_s06",
+          "id": "live-sb07-06",
+          "source": "pubmed",
+          "title": "Spectroscopic Line Broadening in White Dwarf Photospheres",
+          "abstract": "Stark profile fitting constrains surface gravity estimates for cool hydrogen-rich stellar remnants observed with high-resolution echelle spectrographs.",
+          "year": 2021,
+          "url": "https://example.org/live/sb07/06",
+          "doi": "10.1000/sb07.s06",
+          "authors": [
+            "M. Author6",
+            "R. Coauthor6"
+          ]
+        },
+        {
+          "key": "sb07_s07",
+          "id": "live-sb07-07",
+          "source": "arxiv",
+          "title": "Pollen Stratigraphy of Holocene Peat Bogs in Boreal Watersheds",
+          "abstract": "Radiocarbon-dated cores document postglacial spruce expansion and charcoal fire frequency transitions across northern fen basins.",
+          "year": 2022,
+          "url": "https://example.org/live/sb07/07",
+          "doi": "10.1000/sb07.s07",
+          "authors": [
+            "M. Author7",
+            "R. Coauthor7"
+          ]
+        },
+        {
+          "key": "sb07_s08",
+          "id": "live-sb07-08",
+          "source": "pubmed",
+          "title": "Fluid Inclusion Thermometry in Epithermal Quartz Veins",
+          "abstract": "Microthermometric homogenization temperatures indicate boiling hydrothermal brines precipitating electrum along fractured caldera margins.",
+          "year": 2023,
+          "url": "https://example.org/live/sb07/08",
+          "doi": "10.1000/sb07.s08",
+          "authors": [
+            "M. Author8",
+            "R. Coauthor8"
+          ]
+        },
+        {
+          "key": "sb07_s09",
+          "id": "live-sb07-09",
+          "source": "arxiv",
+          "title": "Wingbeat Kinematics of Hovering Hawkmoths in Turbulent Wakes",
+          "abstract": "High-speed stereophotogrammetry tracks asymmetric stroke amplitude adjustments as insects stabilize flight behind bluff cylinders.",
+          "year": 2024,
+          "url": "https://example.org/live/sb07/09",
+          "doi": "10.1000/sb07.s09",
+          "authors": [
+            "M. Author9",
+            "R. Coauthor9"
+          ]
+        },
+        {
+          "key": "sb07_s10",
+          "id": "live-sb07-10",
+          "source": "pubmed",
+          "title": "Seismic Reflection Imaging of Buried Paleochannels on Continental Shelves",
+          "abstract": "Chirp sub-bottom profiles map incised Pleistocene river valleys filled with transgressive estuarine muds and shelly sands.",
+          "year": 2020,
+          "url": "https://example.org/live/sb07/10",
+          "doi": "10.1000/sb07.s10",
+          "authors": [
+            "M. Author10",
+            "R. Coauthor10"
+          ]
+        },
+        {
+          "key": "sb07_s11",
+          "id": "live-sb07-11",
+          "source": "arxiv",
+          "title": "Isotopic Fractionation of Strontium in Archaeological Tooth Enamel",
+          "abstract": "Mass spectrometry traces seasonal pastoralist herd mobility across limestone plateaus and volcanic foothills during late antiquity.",
+          "year": 2021,
+          "url": "https://example.org/live/sb07/11",
+          "doi": "10.1000/sb07.s11",
+          "authors": [
+            "M. Author11",
+            "R. Coauthor11"
+          ]
+        },
+        {
+          "key": "sb07_s12",
+          "id": "live-sb07-12",
+          "source": "pubmed",
+          "title": "Thermoluminescence Dating of Windblown Loess Deposits in Steppe Basins",
+          "abstract": "Quartz grain luminescence signals establish dust accumulation pulses synchronized with Pleistocene aridification intervals.",
+          "year": 2022,
+          "url": "https://example.org/live/sb07/12",
+          "doi": "10.1000/sb07.s12",
+          "authors": [
+            "M. Author12",
+            "R. Coauthor12"
+          ]
+        },
+        {
+          "key": "sb07_s13",
+          "id": "live-sb07-13",
+          "source": "arxiv",
+          "title": "Stomatal Conductance Responses of Boreal Conifers to Vapor Pressure Deficit",
+          "abstract": "Sap-flow sensors show midday hydraulic regulation limiting transpiration across mature black spruce stands during dry summers.",
+          "year": 2023,
+          "url": "https://example.org/live/sb07/13",
+          "doi": "10.1000/sb07.s13",
+          "authors": [
+            "M. Author13",
+            "R. Coauthor13"
+          ]
+        },
+        {
+          "key": "sb07_s14",
+          "id": "live-sb07-14",
+          "source": "pubmed",
+          "title": "X-Ray Fluorescence Provenance of Medieval Stained Glass Windows",
+          "abstract": "Trace potash and cobalt ratios distinguish Rhenish forest-glass workshops from Mediterranean soda-ash imports in cathedral glazing.",
+          "year": 2024,
+          "url": "https://example.org/live/sb07/14",
+          "doi": "10.1000/sb07.s14",
+          "authors": [
+            "M. Author14",
+            "R. Coauthor14"
+          ]
+        },
+        {
+          "key": "sb07_s15",
+          "id": "live-sb07-15",
+          "source": "arxiv",
+          "title": "Tidal Resonance Amplification in Funnel-Shaped Coastal Embayments",
+          "abstract": "Harmonic gauge records demonstrate quarter-wave shoaling effects elevating spring tidal ranges along narrow shelf estuaries.",
+          "year": 2020,
+          "url": "https://example.org/live/sb07/15",
+          "doi": "10.1000/sb07.s15",
+          "authors": [
+            "M. Author15",
+            "R. Coauthor15"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "sb07_lib01",
+          "id": "lib-sb07-01",
+          "work_id": "work-sb07-c1",
+          "source": "arxiv",
+          "title": "Microbial Necromass Drives Soil Organic Carbon Stabilization by Mineral Associated Organic Matter in Temperate Forests",
+          "abstract": "Clay-bound microbial residues govern soil organic carbon stabilization by mineral associated organic matter in temperate forests over decades.",
+          "year": 2024,
+          "url": "https://example.org/library/sb07-01",
+          "doi": "10.1000/sb07.c1",
+          "authors": [
+            "E. CiterA",
+            "K. PartnerA"
+          ]
+        },
+        {
+          "key": "sb07_lib02",
+          "id": "lib-sb07-02",
+          "work_id": "work-sb07-c2",
+          "source": "pubmed",
+          "title": "Root Exudates Modulate Soil Organic Carbon Stabilization by Mineral Associated Organic Matter in Temperate Forests",
+          "abstract": "Rhizosphere priming alters soil organic carbon stabilization by mineral associated organic matter in temperate forests across soil horizons.",
+          "year": 2025,
+          "url": "https://example.org/library/sb07-02",
+          "doi": "10.1000/sb07.c2",
+          "authors": [
+            "L. CiterB",
+            "T. PartnerB"
+          ]
+        },
+        {
+          "key": "sb07_lib03",
+          "id": "lib-sb07-03",
+          "work_id": "work-sb07-tgt",
+          "source": "pubmed",
+          "title": "Ligand Exchange Sorption Isotherms on Poorly Crystalline Iron Oxyhydroxide Surfaces",
+          "abstract": "Attenuated total reflectance infrared spectra quantify inner-sphere carboxyl complexation onto ferrihydrite nanoparticles across pH gradients.",
+          "year": 2019,
+          "url": "https://example.org/library/sb07-03",
+          "doi": "10.1000/sb07.tgt",
+          "authors": [
+            "H. Foundation",
+            "P. Pioneer"
+          ]
+        }
+      ],
+      "citations": [
+        [
+          "work-sb07-c1",
+          "work-sb07-tgt"
+        ],
+        [
+          "work-sb07-c2",
+          "work-sb07-tgt"
+        ]
+      ]
+    },
+    {
+      "id": "snowball_08",
+      "slice": "snowball",
+      "label_source": "authored",
+      "query": "quantum error correction surface code threshold under biased Pauli noise channels",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "sb08_lib03"
+      ],
+      "sources": [
+        {
+          "key": "sb08_s01",
+          "id": "live-sb08-01",
+          "source": "arxiv",
+          "title": "Paleomagnetic Inclination Drift in Devonian Redbeds",
+          "abstract": "Core samples from Appalachian sedimentary strata quantify remanent declination angles across marine transgressions without volcanic overprints.",
+          "year": 2021,
+          "url": "https://example.org/live/sb08/01",
+          "doi": "10.1000/sb08.s01",
+          "authors": [
+            "M. Author1",
+            "R. Coauthor1"
+          ]
+        },
+        {
+          "key": "sb08_s02",
+          "id": "live-sb08-02",
+          "source": "pubmed",
+          "title": "Benthic Foraminifera Shell Calcification Under Alkalinity Shifts",
+          "abstract": "Cultured deep-sea foraminifera adjust magnesium incorporation rates during gradual carbonate saturation fluctuations in abyssal sediments.",
+          "year": 2022,
+          "url": "https://example.org/live/sb08/02",
+          "doi": "10.1000/sb08.s02",
+          "authors": [
+            "M. Author2",
+            "R. Coauthor2"
+          ]
+        },
+        {
+          "key": "sb08_s03",
+          "id": "live-sb08-03",
+          "source": "arxiv",
+          "title": "Acoustic Telemetry of Juvenile Salmonid Migration Through Estuaries",
+          "abstract": "Tagged smolts traverse brackish tidal channels faster during spring ebb currents than under stratified summer low-flow conditions.",
+          "year": 2023,
+          "url": "https://example.org/live/sb08/03",
+          "doi": "10.1000/sb08.s03",
+          "authors": [
+            "M. Author3",
+            "R. Coauthor3"
+          ]
+        },
+        {
+          "key": "sb08_s04",
+          "id": "live-sb08-04",
+          "source": "pubmed",
+          "title": "Metallographic Hardness Profiles of Bronze Age Socketed Axes",
+          "abstract": "Microstructural etching reveals cold-worked cutting edges annealed over charcoal hearths across northern Alpine hoard assemblages.",
+          "year": 2024,
+          "url": "https://example.org/live/sb08/04",
+          "doi": "10.1000/sb08.s04",
+          "authors": [
+            "M. Author4",
+            "R. Coauthor4"
+          ]
+        },
+        {
+          "key": "sb08_s05",
+          "id": "live-sb08-05",
+          "source": "arxiv",
+          "title": "Lichen Colonization Chronosequences on Proglacial Moraines",
+          "abstract": "Thallus diameter measurements calibrate exposure ages across alpine glacial retreat zones spanning three centuries of debris stabilization.",
+          "year": 2020,
+          "url": "https://example.org/live/sb08/05",
+          "doi": "10.1000/sb08.s05",
+          "authors": [
+            "M. Author5",
+            "R. Coauthor5"
+          ]
+        },
+        {
+          "key": "sb08_s06",
+          "id": "live-sb08-06",
+          "source": "pubmed",
+          "title": "Spectroscopic Line Broadening in White Dwarf Photospheres",
+          "abstract": "Stark profile fitting constrains surface gravity estimates for cool hydrogen-rich stellar remnants observed with high-resolution echelle spectrographs.",
+          "year": 2021,
+          "url": "https://example.org/live/sb08/06",
+          "doi": "10.1000/sb08.s06",
+          "authors": [
+            "M. Author6",
+            "R. Coauthor6"
+          ]
+        },
+        {
+          "key": "sb08_s07",
+          "id": "live-sb08-07",
+          "source": "arxiv",
+          "title": "Pollen Stratigraphy of Holocene Peat Bogs in Boreal Watersheds",
+          "abstract": "Radiocarbon-dated cores document postglacial spruce expansion and charcoal fire frequency transitions across northern fen basins.",
+          "year": 2022,
+          "url": "https://example.org/live/sb08/07",
+          "doi": "10.1000/sb08.s07",
+          "authors": [
+            "M. Author7",
+            "R. Coauthor7"
+          ]
+        },
+        {
+          "key": "sb08_s08",
+          "id": "live-sb08-08",
+          "source": "pubmed",
+          "title": "Fluid Inclusion Thermometry in Epithermal Quartz Veins",
+          "abstract": "Microthermometric homogenization temperatures indicate boiling hydrothermal brines precipitating electrum along fractured caldera margins.",
+          "year": 2023,
+          "url": "https://example.org/live/sb08/08",
+          "doi": "10.1000/sb08.s08",
+          "authors": [
+            "M. Author8",
+            "R. Coauthor8"
+          ]
+        },
+        {
+          "key": "sb08_s09",
+          "id": "live-sb08-09",
+          "source": "arxiv",
+          "title": "Wingbeat Kinematics of Hovering Hawkmoths in Turbulent Wakes",
+          "abstract": "High-speed stereophotogrammetry tracks asymmetric stroke amplitude adjustments as insects stabilize flight behind bluff cylinders.",
+          "year": 2024,
+          "url": "https://example.org/live/sb08/09",
+          "doi": "10.1000/sb08.s09",
+          "authors": [
+            "M. Author9",
+            "R. Coauthor9"
+          ]
+        },
+        {
+          "key": "sb08_s10",
+          "id": "live-sb08-10",
+          "source": "pubmed",
+          "title": "Seismic Reflection Imaging of Buried Paleochannels on Continental Shelves",
+          "abstract": "Chirp sub-bottom profiles map incised Pleistocene river valleys filled with transgressive estuarine muds and shelly sands.",
+          "year": 2020,
+          "url": "https://example.org/live/sb08/10",
+          "doi": "10.1000/sb08.s10",
+          "authors": [
+            "M. Author10",
+            "R. Coauthor10"
+          ]
+        },
+        {
+          "key": "sb08_s11",
+          "id": "live-sb08-11",
+          "source": "arxiv",
+          "title": "Isotopic Fractionation of Strontium in Archaeological Tooth Enamel",
+          "abstract": "Mass spectrometry traces seasonal pastoralist herd mobility across limestone plateaus and volcanic foothills during late antiquity.",
+          "year": 2021,
+          "url": "https://example.org/live/sb08/11",
+          "doi": "10.1000/sb08.s11",
+          "authors": [
+            "M. Author11",
+            "R. Coauthor11"
+          ]
+        },
+        {
+          "key": "sb08_s12",
+          "id": "live-sb08-12",
+          "source": "pubmed",
+          "title": "Thermoluminescence Dating of Windblown Loess Deposits in Steppe Basins",
+          "abstract": "Quartz grain luminescence signals establish dust accumulation pulses synchronized with Pleistocene aridification intervals.",
+          "year": 2022,
+          "url": "https://example.org/live/sb08/12",
+          "doi": "10.1000/sb08.s12",
+          "authors": [
+            "M. Author12",
+            "R. Coauthor12"
+          ]
+        },
+        {
+          "key": "sb08_s13",
+          "id": "live-sb08-13",
+          "source": "arxiv",
+          "title": "Stomatal Conductance Responses of Boreal Conifers to Vapor Pressure Deficit",
+          "abstract": "Sap-flow sensors show midday hydraulic regulation limiting transpiration across mature black spruce stands during dry summers.",
+          "year": 2023,
+          "url": "https://example.org/live/sb08/13",
+          "doi": "10.1000/sb08.s13",
+          "authors": [
+            "M. Author13",
+            "R. Coauthor13"
+          ]
+        },
+        {
+          "key": "sb08_s14",
+          "id": "live-sb08-14",
+          "source": "pubmed",
+          "title": "X-Ray Fluorescence Provenance of Medieval Stained Glass Windows",
+          "abstract": "Trace potash and cobalt ratios distinguish Rhenish forest-glass workshops from Mediterranean soda-ash imports in cathedral glazing.",
+          "year": 2024,
+          "url": "https://example.org/live/sb08/14",
+          "doi": "10.1000/sb08.s14",
+          "authors": [
+            "M. Author14",
+            "R. Coauthor14"
+          ]
+        },
+        {
+          "key": "sb08_s15",
+          "id": "live-sb08-15",
+          "source": "arxiv",
+          "title": "Tidal Resonance Amplification in Funnel-Shaped Coastal Embayments",
+          "abstract": "Harmonic gauge records demonstrate quarter-wave shoaling effects elevating spring tidal ranges along narrow shelf estuaries.",
+          "year": 2020,
+          "url": "https://example.org/live/sb08/15",
+          "doi": "10.1000/sb08.s15",
+          "authors": [
+            "M. Author15",
+            "R. Coauthor15"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "sb08_lib01",
+          "id": "lib-sb08-01",
+          "work_id": "work-sb08-c1",
+          "source": "arxiv",
+          "title": "Tailored Stabilizers Raise Quantum Error Correction Surface Code Threshold Under Biased Pauli Noise Channels",
+          "abstract": "XZZX check operators lift the quantum error correction surface code threshold under biased Pauli noise channels in superconducting arrays.",
+          "year": 2024,
+          "url": "https://example.org/library/sb08-01",
+          "doi": "10.1000/sb08.c1",
+          "authors": [
+            "E. CiterA",
+            "K. PartnerA"
+          ]
+        },
+        {
+          "key": "sb08_lib02",
+          "id": "lib-sb08-02",
+          "work_id": "work-sb08-c2",
+          "source": "pubmed",
+          "title": "Minimum-Weight Matching for Quantum Error Correction Surface Code Threshold Under Biased Pauli Noise Channels",
+          "abstract": "Asymmetric edge weights improve the quantum error correction surface code threshold under biased Pauli noise channels during syndrome decoding.",
+          "year": 2025,
+          "url": "https://example.org/library/sb08-02",
+          "doi": "10.1000/sb08.c2",
+          "authors": [
+            "L. CiterB",
+            "T. PartnerB"
+          ]
+        },
+        {
+          "key": "sb08_lib03",
+          "id": "lib-sb08-03",
+          "work_id": "work-sb08-tgt",
+          "source": "pubmed",
+          "title": "Statistical Mechanics Mapping of Random-Bond Ising Phase Transitions on Planar Lattices",
+          "abstract": "Monte Carlo scaling along the Nishimori multicritical line locates ferromagnetic disorder boundaries for frustrated spin Hamiltonians.",
+          "year": 2019,
+          "url": "https://example.org/library/sb08-03",
+          "doi": "10.1000/sb08.tgt",
+          "authors": [
+            "H. Foundation",
+            "P. Pioneer"
+          ]
+        }
+      ],
+      "citations": [
+        [
+          "work-sb08-c1",
+          "work-sb08-tgt"
+        ],
+        [
+          "work-sb08-c2",
+          "work-sb08-tgt"
+        ]
+      ]
+    },
+    {
+      "id": "snowball_09",
+      "slice": "snowball",
+      "label_source": "authored",
+      "query": "microplastic biofilm colonization accelerating antibiotic resistance gene transfer in wastewater",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "sb09_lib03"
+      ],
+      "sources": [
+        {
+          "key": "sb09_s01",
+          "id": "live-sb09-01",
+          "source": "arxiv",
+          "title": "Paleomagnetic Inclination Drift in Devonian Redbeds",
+          "abstract": "Core samples from Appalachian sedimentary strata quantify remanent declination angles across marine transgressions without volcanic overprints.",
+          "year": 2021,
+          "url": "https://example.org/live/sb09/01",
+          "doi": "10.1000/sb09.s01",
+          "authors": [
+            "M. Author1",
+            "R. Coauthor1"
+          ]
+        },
+        {
+          "key": "sb09_s02",
+          "id": "live-sb09-02",
+          "source": "pubmed",
+          "title": "Benthic Foraminifera Shell Calcification Under Alkalinity Shifts",
+          "abstract": "Cultured deep-sea foraminifera adjust magnesium incorporation rates during gradual carbonate saturation fluctuations in abyssal sediments.",
+          "year": 2022,
+          "url": "https://example.org/live/sb09/02",
+          "doi": "10.1000/sb09.s02",
+          "authors": [
+            "M. Author2",
+            "R. Coauthor2"
+          ]
+        },
+        {
+          "key": "sb09_s03",
+          "id": "live-sb09-03",
+          "source": "arxiv",
+          "title": "Acoustic Telemetry of Juvenile Salmonid Migration Through Estuaries",
+          "abstract": "Tagged smolts traverse brackish tidal channels faster during spring ebb currents than under stratified summer low-flow conditions.",
+          "year": 2023,
+          "url": "https://example.org/live/sb09/03",
+          "doi": "10.1000/sb09.s03",
+          "authors": [
+            "M. Author3",
+            "R. Coauthor3"
+          ]
+        },
+        {
+          "key": "sb09_s04",
+          "id": "live-sb09-04",
+          "source": "pubmed",
+          "title": "Metallographic Hardness Profiles of Bronze Age Socketed Axes",
+          "abstract": "Microstructural etching reveals cold-worked cutting edges annealed over charcoal hearths across northern Alpine hoard assemblages.",
+          "year": 2024,
+          "url": "https://example.org/live/sb09/04",
+          "doi": "10.1000/sb09.s04",
+          "authors": [
+            "M. Author4",
+            "R. Coauthor4"
+          ]
+        },
+        {
+          "key": "sb09_s05",
+          "id": "live-sb09-05",
+          "source": "arxiv",
+          "title": "Lichen Colonization Chronosequences on Proglacial Moraines",
+          "abstract": "Thallus diameter measurements calibrate exposure ages across alpine glacial retreat zones spanning three centuries of debris stabilization.",
+          "year": 2020,
+          "url": "https://example.org/live/sb09/05",
+          "doi": "10.1000/sb09.s05",
+          "authors": [
+            "M. Author5",
+            "R. Coauthor5"
+          ]
+        },
+        {
+          "key": "sb09_s06",
+          "id": "live-sb09-06",
+          "source": "pubmed",
+          "title": "Spectroscopic Line Broadening in White Dwarf Photospheres",
+          "abstract": "Stark profile fitting constrains surface gravity estimates for cool hydrogen-rich stellar remnants observed with high-resolution echelle spectrographs.",
+          "year": 2021,
+          "url": "https://example.org/live/sb09/06",
+          "doi": "10.1000/sb09.s06",
+          "authors": [
+            "M. Author6",
+            "R. Coauthor6"
+          ]
+        },
+        {
+          "key": "sb09_s07",
+          "id": "live-sb09-07",
+          "source": "arxiv",
+          "title": "Pollen Stratigraphy of Holocene Peat Bogs in Boreal Watersheds",
+          "abstract": "Radiocarbon-dated cores document postglacial spruce expansion and charcoal fire frequency transitions across northern fen basins.",
+          "year": 2022,
+          "url": "https://example.org/live/sb09/07",
+          "doi": "10.1000/sb09.s07",
+          "authors": [
+            "M. Author7",
+            "R. Coauthor7"
+          ]
+        },
+        {
+          "key": "sb09_s08",
+          "id": "live-sb09-08",
+          "source": "pubmed",
+          "title": "Fluid Inclusion Thermometry in Epithermal Quartz Veins",
+          "abstract": "Microthermometric homogenization temperatures indicate boiling hydrothermal brines precipitating electrum along fractured caldera margins.",
+          "year": 2023,
+          "url": "https://example.org/live/sb09/08",
+          "doi": "10.1000/sb09.s08",
+          "authors": [
+            "M. Author8",
+            "R. Coauthor8"
+          ]
+        },
+        {
+          "key": "sb09_s09",
+          "id": "live-sb09-09",
+          "source": "arxiv",
+          "title": "Wingbeat Kinematics of Hovering Hawkmoths in Turbulent Wakes",
+          "abstract": "High-speed stereophotogrammetry tracks asymmetric stroke amplitude adjustments as insects stabilize flight behind bluff cylinders.",
+          "year": 2024,
+          "url": "https://example.org/live/sb09/09",
+          "doi": "10.1000/sb09.s09",
+          "authors": [
+            "M. Author9",
+            "R. Coauthor9"
+          ]
+        },
+        {
+          "key": "sb09_s10",
+          "id": "live-sb09-10",
+          "source": "pubmed",
+          "title": "Seismic Reflection Imaging of Buried Paleochannels on Continental Shelves",
+          "abstract": "Chirp sub-bottom profiles map incised Pleistocene river valleys filled with transgressive estuarine muds and shelly sands.",
+          "year": 2020,
+          "url": "https://example.org/live/sb09/10",
+          "doi": "10.1000/sb09.s10",
+          "authors": [
+            "M. Author10",
+            "R. Coauthor10"
+          ]
+        },
+        {
+          "key": "sb09_s11",
+          "id": "live-sb09-11",
+          "source": "arxiv",
+          "title": "Isotopic Fractionation of Strontium in Archaeological Tooth Enamel",
+          "abstract": "Mass spectrometry traces seasonal pastoralist herd mobility across limestone plateaus and volcanic foothills during late antiquity.",
+          "year": 2021,
+          "url": "https://example.org/live/sb09/11",
+          "doi": "10.1000/sb09.s11",
+          "authors": [
+            "M. Author11",
+            "R. Coauthor11"
+          ]
+        },
+        {
+          "key": "sb09_s12",
+          "id": "live-sb09-12",
+          "source": "pubmed",
+          "title": "Thermoluminescence Dating of Windblown Loess Deposits in Steppe Basins",
+          "abstract": "Quartz grain luminescence signals establish dust accumulation pulses synchronized with Pleistocene aridification intervals.",
+          "year": 2022,
+          "url": "https://example.org/live/sb09/12",
+          "doi": "10.1000/sb09.s12",
+          "authors": [
+            "M. Author12",
+            "R. Coauthor12"
+          ]
+        },
+        {
+          "key": "sb09_s13",
+          "id": "live-sb09-13",
+          "source": "arxiv",
+          "title": "Stomatal Conductance Responses of Boreal Conifers to Vapor Pressure Deficit",
+          "abstract": "Sap-flow sensors show midday hydraulic regulation limiting transpiration across mature black spruce stands during dry summers.",
+          "year": 2023,
+          "url": "https://example.org/live/sb09/13",
+          "doi": "10.1000/sb09.s13",
+          "authors": [
+            "M. Author13",
+            "R. Coauthor13"
+          ]
+        },
+        {
+          "key": "sb09_s14",
+          "id": "live-sb09-14",
+          "source": "pubmed",
+          "title": "X-Ray Fluorescence Provenance of Medieval Stained Glass Windows",
+          "abstract": "Trace potash and cobalt ratios distinguish Rhenish forest-glass workshops from Mediterranean soda-ash imports in cathedral glazing.",
+          "year": 2024,
+          "url": "https://example.org/live/sb09/14",
+          "doi": "10.1000/sb09.s14",
+          "authors": [
+            "M. Author14",
+            "R. Coauthor14"
+          ]
+        },
+        {
+          "key": "sb09_s15",
+          "id": "live-sb09-15",
+          "source": "arxiv",
+          "title": "Tidal Resonance Amplification in Funnel-Shaped Coastal Embayments",
+          "abstract": "Harmonic gauge records demonstrate quarter-wave shoaling effects elevating spring tidal ranges along narrow shelf estuaries.",
+          "year": 2020,
+          "url": "https://example.org/live/sb09/15",
+          "doi": "10.1000/sb09.s15",
+          "authors": [
+            "M. Author15",
+            "R. Coauthor15"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "sb09_lib01",
+          "id": "lib-sb09-01",
+          "work_id": "work-sb09-c1",
+          "source": "arxiv",
+          "title": "Metagenomic Evidence of Microplastic Biofilm Colonization Accelerating Antibiotic Resistance Gene Transfer in Wastewater",
+          "abstract": "Conjugative plasmids proliferate during microplastic biofilm colonization accelerating antibiotic resistance gene transfer in wastewater reactors.",
+          "year": 2024,
+          "url": "https://example.org/library/sb09-01",
+          "doi": "10.1000/sb09.c1",
+          "authors": [
+            "E. CiterA",
+            "K. PartnerA"
+          ]
+        },
+        {
+          "key": "sb09_lib02",
+          "id": "lib-sb09-02",
+          "work_id": "work-sb09-c2",
+          "source": "pubmed",
+          "title": "Surface Roughness Enhances Microplastic Biofilm Colonization Accelerating Antibiotic Resistance Gene Transfer in Wastewater",
+          "abstract": "Weathered polymer fragments intensify microplastic biofilm colonization accelerating antibiotic resistance gene transfer in wastewater effluent.",
+          "year": 2025,
+          "url": "https://example.org/library/sb09-02",
+          "doi": "10.1000/sb09.c2",
+          "authors": [
+            "L. CiterB",
+            "T. PartnerB"
+          ]
+        },
+        {
+          "key": "sb09_lib03",
+          "id": "lib-sb09-03",
+          "work_id": "work-sb09-tgt",
+          "source": "pubmed",
+          "title": "Extracellular Polymeric Matrix Rheology and Horizontal Plasmid Conjugation Efficiency",
+          "abstract": "Confocal microscopy measures cell-to-cell contact duration and pilus retraction frequencies within dense multispecies sessile aggregates.",
+          "year": 2019,
+          "url": "https://example.org/library/sb09-03",
+          "doi": "10.1000/sb09.tgt",
+          "authors": [
+            "H. Foundation",
+            "P. Pioneer"
+          ]
+        }
+      ],
+      "citations": [
+        [
+          "work-sb09-c1",
+          "work-sb09-tgt"
+        ],
+        [
+          "work-sb09-c2",
+          "work-sb09-tgt"
+        ]
+      ]
+    },
+    {
+      "id": "snowball_10",
+      "slice": "snowball",
+      "label_source": "authored",
+      "query": "wildfire smoke plume particulate aging and brown carbon optical absorption aloft",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "relevant_keys": [
+        "sb10_lib03"
+      ],
+      "sources": [
+        {
+          "key": "sb10_s01",
+          "id": "live-sb10-01",
+          "source": "arxiv",
+          "title": "Paleomagnetic Inclination Drift in Devonian Redbeds",
+          "abstract": "Core samples from Appalachian sedimentary strata quantify remanent declination angles across marine transgressions without volcanic overprints.",
+          "year": 2021,
+          "url": "https://example.org/live/sb10/01",
+          "doi": "10.1000/sb10.s01",
+          "authors": [
+            "M. Author1",
+            "R. Coauthor1"
+          ]
+        },
+        {
+          "key": "sb10_s02",
+          "id": "live-sb10-02",
+          "source": "pubmed",
+          "title": "Benthic Foraminifera Shell Calcification Under Alkalinity Shifts",
+          "abstract": "Cultured deep-sea foraminifera adjust magnesium incorporation rates during gradual carbonate saturation fluctuations in abyssal sediments.",
+          "year": 2022,
+          "url": "https://example.org/live/sb10/02",
+          "doi": "10.1000/sb10.s02",
+          "authors": [
+            "M. Author2",
+            "R. Coauthor2"
+          ]
+        },
+        {
+          "key": "sb10_s03",
+          "id": "live-sb10-03",
+          "source": "arxiv",
+          "title": "Acoustic Telemetry of Juvenile Salmonid Migration Through Estuaries",
+          "abstract": "Tagged smolts traverse brackish tidal channels faster during spring ebb currents than under stratified summer low-flow conditions.",
+          "year": 2023,
+          "url": "https://example.org/live/sb10/03",
+          "doi": "10.1000/sb10.s03",
+          "authors": [
+            "M. Author3",
+            "R. Coauthor3"
+          ]
+        },
+        {
+          "key": "sb10_s04",
+          "id": "live-sb10-04",
+          "source": "pubmed",
+          "title": "Metallographic Hardness Profiles of Bronze Age Socketed Axes",
+          "abstract": "Microstructural etching reveals cold-worked cutting edges annealed over charcoal hearths across northern Alpine hoard assemblages.",
+          "year": 2024,
+          "url": "https://example.org/live/sb10/04",
+          "doi": "10.1000/sb10.s04",
+          "authors": [
+            "M. Author4",
+            "R. Coauthor4"
+          ]
+        },
+        {
+          "key": "sb10_s05",
+          "id": "live-sb10-05",
+          "source": "arxiv",
+          "title": "Lichen Colonization Chronosequences on Proglacial Moraines",
+          "abstract": "Thallus diameter measurements calibrate exposure ages across alpine glacial retreat zones spanning three centuries of debris stabilization.",
+          "year": 2020,
+          "url": "https://example.org/live/sb10/05",
+          "doi": "10.1000/sb10.s05",
+          "authors": [
+            "M. Author5",
+            "R. Coauthor5"
+          ]
+        },
+        {
+          "key": "sb10_s06",
+          "id": "live-sb10-06",
+          "source": "pubmed",
+          "title": "Spectroscopic Line Broadening in White Dwarf Photospheres",
+          "abstract": "Stark profile fitting constrains surface gravity estimates for cool hydrogen-rich stellar remnants observed with high-resolution echelle spectrographs.",
+          "year": 2021,
+          "url": "https://example.org/live/sb10/06",
+          "doi": "10.1000/sb10.s06",
+          "authors": [
+            "M. Author6",
+            "R. Coauthor6"
+          ]
+        },
+        {
+          "key": "sb10_s07",
+          "id": "live-sb10-07",
+          "source": "arxiv",
+          "title": "Pollen Stratigraphy of Holocene Peat Bogs in Boreal Watersheds",
+          "abstract": "Radiocarbon-dated cores document postglacial spruce expansion and charcoal fire frequency transitions across northern fen basins.",
+          "year": 2022,
+          "url": "https://example.org/live/sb10/07",
+          "doi": "10.1000/sb10.s07",
+          "authors": [
+            "M. Author7",
+            "R. Coauthor7"
+          ]
+        },
+        {
+          "key": "sb10_s08",
+          "id": "live-sb10-08",
+          "source": "pubmed",
+          "title": "Fluid Inclusion Thermometry in Epithermal Quartz Veins",
+          "abstract": "Microthermometric homogenization temperatures indicate boiling hydrothermal brines precipitating electrum along fractured caldera margins.",
+          "year": 2023,
+          "url": "https://example.org/live/sb10/08",
+          "doi": "10.1000/sb10.s08",
+          "authors": [
+            "M. Author8",
+            "R. Coauthor8"
+          ]
+        },
+        {
+          "key": "sb10_s09",
+          "id": "live-sb10-09",
+          "source": "arxiv",
+          "title": "Wingbeat Kinematics of Hovering Hawkmoths in Turbulent Wakes",
+          "abstract": "High-speed stereophotogrammetry tracks asymmetric stroke amplitude adjustments as insects stabilize flight behind bluff cylinders.",
+          "year": 2024,
+          "url": "https://example.org/live/sb10/09",
+          "doi": "10.1000/sb10.s09",
+          "authors": [
+            "M. Author9",
+            "R. Coauthor9"
+          ]
+        },
+        {
+          "key": "sb10_s10",
+          "id": "live-sb10-10",
+          "source": "pubmed",
+          "title": "Seismic Reflection Imaging of Buried Paleochannels on Continental Shelves",
+          "abstract": "Chirp sub-bottom profiles map incised Pleistocene river valleys filled with transgressive estuarine muds and shelly sands.",
+          "year": 2020,
+          "url": "https://example.org/live/sb10/10",
+          "doi": "10.1000/sb10.s10",
+          "authors": [
+            "M. Author10",
+            "R. Coauthor10"
+          ]
+        },
+        {
+          "key": "sb10_s11",
+          "id": "live-sb10-11",
+          "source": "arxiv",
+          "title": "Isotopic Fractionation of Strontium in Archaeological Tooth Enamel",
+          "abstract": "Mass spectrometry traces seasonal pastoralist herd mobility across limestone plateaus and volcanic foothills during late antiquity.",
+          "year": 2021,
+          "url": "https://example.org/live/sb10/11",
+          "doi": "10.1000/sb10.s11",
+          "authors": [
+            "M. Author11",
+            "R. Coauthor11"
+          ]
+        },
+        {
+          "key": "sb10_s12",
+          "id": "live-sb10-12",
+          "source": "pubmed",
+          "title": "Thermoluminescence Dating of Windblown Loess Deposits in Steppe Basins",
+          "abstract": "Quartz grain luminescence signals establish dust accumulation pulses synchronized with Pleistocene aridification intervals.",
+          "year": 2022,
+          "url": "https://example.org/live/sb10/12",
+          "doi": "10.1000/sb10.s12",
+          "authors": [
+            "M. Author12",
+            "R. Coauthor12"
+          ]
+        },
+        {
+          "key": "sb10_s13",
+          "id": "live-sb10-13",
+          "source": "arxiv",
+          "title": "Stomatal Conductance Responses of Boreal Conifers to Vapor Pressure Deficit",
+          "abstract": "Sap-flow sensors show midday hydraulic regulation limiting transpiration across mature black spruce stands during dry summers.",
+          "year": 2023,
+          "url": "https://example.org/live/sb10/13",
+          "doi": "10.1000/sb10.s13",
+          "authors": [
+            "M. Author13",
+            "R. Coauthor13"
+          ]
+        },
+        {
+          "key": "sb10_s14",
+          "id": "live-sb10-14",
+          "source": "pubmed",
+          "title": "X-Ray Fluorescence Provenance of Medieval Stained Glass Windows",
+          "abstract": "Trace potash and cobalt ratios distinguish Rhenish forest-glass workshops from Mediterranean soda-ash imports in cathedral glazing.",
+          "year": 2024,
+          "url": "https://example.org/live/sb10/14",
+          "doi": "10.1000/sb10.s14",
+          "authors": [
+            "M. Author14",
+            "R. Coauthor14"
+          ]
+        },
+        {
+          "key": "sb10_s15",
+          "id": "live-sb10-15",
+          "source": "arxiv",
+          "title": "Tidal Resonance Amplification in Funnel-Shaped Coastal Embayments",
+          "abstract": "Harmonic gauge records demonstrate quarter-wave shoaling effects elevating spring tidal ranges along narrow shelf estuaries.",
+          "year": 2020,
+          "url": "https://example.org/live/sb10/15",
+          "doi": "10.1000/sb10.s15",
+          "authors": [
+            "M. Author15",
+            "R. Coauthor15"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "sb10_lib01",
+          "id": "lib-sb10-01",
+          "work_id": "work-sb10-c1",
+          "source": "arxiv",
+          "title": "Aircraft Measurements of Wildfire Smoke Plume Particulate Aging and Brown Carbon Optical Absorption Aloft",
+          "abstract": "Photochemical bleaching alters wildfire smoke plume particulate aging and brown carbon optical absorption aloft within hours of emission.",
+          "year": 2024,
+          "url": "https://example.org/library/sb10-01",
+          "doi": "10.1000/sb10.c1",
+          "authors": [
+            "E. CiterA",
+            "K. PartnerA"
+          ]
+        },
+        {
+          "key": "sb10_lib02",
+          "id": "lib-sb10-02",
+          "work_id": "work-sb10-c2",
+          "source": "pubmed",
+          "title": "Nighttime Nitrate Radical Chemistry in Wildfire Smoke Plume Particulate Aging and Brown Carbon Optical Absorption Aloft",
+          "abstract": "Secondary chromophore formation shapes wildfire smoke plume particulate aging and brown carbon optical absorption aloft during regional transport.",
+          "year": 2025,
+          "url": "https://example.org/library/sb10-02",
+          "doi": "10.1000/sb10.c2",
+          "authors": [
+            "L. CiterB",
+            "T. PartnerB"
+          ]
+        },
+        {
+          "key": "sb10_lib03",
+          "id": "lib-sb10-03",
+          "work_id": "work-sb10-tgt",
+          "source": "pubmed",
+          "title": "Ultraviolet Molar Extinction Coefficients of Nitrophenolic Chromophores in Aqueous Droplets",
+          "abstract": "Cavity ring-down spectroscopy determines refractive index dispersion and photolysis quantum yields for substituted aromatic compounds.",
+          "year": 2019,
+          "url": "https://example.org/library/sb10-03",
+          "doi": "10.1000/sb10.tgt",
+          "authors": [
+            "H. Foundation",
+            "P. Pioneer"
+          ]
+        }
+      ],
+      "citations": [
+        [
+          "work-sb10-c1",
+          "work-sb10-tgt"
+        ],
+        [
+          "work-sb10-c2",
+          "work-sb10-tgt"
+        ]
+      ]
+    }
+  ],
+  "snowball_single_citer_controls": [
+    {
+      "id": "snowball_ctrl_01",
+      "slice": "snowball_single_citer",
+      "label_source": "authored",
+      "query": "superconducting qubit flux noise mitigation in tunable transmon couplers",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "forbidden_cited_keys": [
+        "sbc01_lib03"
+      ],
+      "sources": [
+        {
+          "key": "sbc01_s01",
+          "id": "live-sbc01-01",
+          "source": "arxiv",
+          "title": "Paleomagnetic Inclination Drift in Devonian Redbeds",
+          "abstract": "Core samples from Appalachian sedimentary strata quantify remanent declination angles across marine transgressions without volcanic overprints.",
+          "year": 2021,
+          "url": "https://example.org/live/sbc01/01",
+          "doi": "10.1000/sbc01.s01",
+          "authors": [
+            "M. Author1",
+            "R. Coauthor1"
+          ]
+        },
+        {
+          "key": "sbc01_s02",
+          "id": "live-sbc01-02",
+          "source": "pubmed",
+          "title": "Benthic Foraminifera Shell Calcification Under Alkalinity Shifts",
+          "abstract": "Cultured deep-sea foraminifera adjust magnesium incorporation rates during gradual carbonate saturation fluctuations in abyssal sediments.",
+          "year": 2022,
+          "url": "https://example.org/live/sbc01/02",
+          "doi": "10.1000/sbc01.s02",
+          "authors": [
+            "M. Author2",
+            "R. Coauthor2"
+          ]
+        },
+        {
+          "key": "sbc01_s03",
+          "id": "live-sbc01-03",
+          "source": "arxiv",
+          "title": "Acoustic Telemetry of Juvenile Salmonid Migration Through Estuaries",
+          "abstract": "Tagged smolts traverse brackish tidal channels faster during spring ebb currents than under stratified summer low-flow conditions.",
+          "year": 2023,
+          "url": "https://example.org/live/sbc01/03",
+          "doi": "10.1000/sbc01.s03",
+          "authors": [
+            "M. Author3",
+            "R. Coauthor3"
+          ]
+        },
+        {
+          "key": "sbc01_s04",
+          "id": "live-sbc01-04",
+          "source": "pubmed",
+          "title": "Metallographic Hardness Profiles of Bronze Age Socketed Axes",
+          "abstract": "Microstructural etching reveals cold-worked cutting edges annealed over charcoal hearths across northern Alpine hoard assemblages.",
+          "year": 2024,
+          "url": "https://example.org/live/sbc01/04",
+          "doi": "10.1000/sbc01.s04",
+          "authors": [
+            "M. Author4",
+            "R. Coauthor4"
+          ]
+        },
+        {
+          "key": "sbc01_s05",
+          "id": "live-sbc01-05",
+          "source": "arxiv",
+          "title": "Lichen Colonization Chronosequences on Proglacial Moraines",
+          "abstract": "Thallus diameter measurements calibrate exposure ages across alpine glacial retreat zones spanning three centuries of debris stabilization.",
+          "year": 2020,
+          "url": "https://example.org/live/sbc01/05",
+          "doi": "10.1000/sbc01.s05",
+          "authors": [
+            "M. Author5",
+            "R. Coauthor5"
+          ]
+        },
+        {
+          "key": "sbc01_s06",
+          "id": "live-sbc01-06",
+          "source": "pubmed",
+          "title": "Spectroscopic Line Broadening in White Dwarf Photospheres",
+          "abstract": "Stark profile fitting constrains surface gravity estimates for cool hydrogen-rich stellar remnants observed with high-resolution echelle spectrographs.",
+          "year": 2021,
+          "url": "https://example.org/live/sbc01/06",
+          "doi": "10.1000/sbc01.s06",
+          "authors": [
+            "M. Author6",
+            "R. Coauthor6"
+          ]
+        },
+        {
+          "key": "sbc01_s07",
+          "id": "live-sbc01-07",
+          "source": "arxiv",
+          "title": "Pollen Stratigraphy of Holocene Peat Bogs in Boreal Watersheds",
+          "abstract": "Radiocarbon-dated cores document postglacial spruce expansion and charcoal fire frequency transitions across northern fen basins.",
+          "year": 2022,
+          "url": "https://example.org/live/sbc01/07",
+          "doi": "10.1000/sbc01.s07",
+          "authors": [
+            "M. Author7",
+            "R. Coauthor7"
+          ]
+        },
+        {
+          "key": "sbc01_s08",
+          "id": "live-sbc01-08",
+          "source": "pubmed",
+          "title": "Fluid Inclusion Thermometry in Epithermal Quartz Veins",
+          "abstract": "Microthermometric homogenization temperatures indicate boiling hydrothermal brines precipitating electrum along fractured caldera margins.",
+          "year": 2023,
+          "url": "https://example.org/live/sbc01/08",
+          "doi": "10.1000/sbc01.s08",
+          "authors": [
+            "M. Author8",
+            "R. Coauthor8"
+          ]
+        },
+        {
+          "key": "sbc01_s09",
+          "id": "live-sbc01-09",
+          "source": "arxiv",
+          "title": "Wingbeat Kinematics of Hovering Hawkmoths in Turbulent Wakes",
+          "abstract": "High-speed stereophotogrammetry tracks asymmetric stroke amplitude adjustments as insects stabilize flight behind bluff cylinders.",
+          "year": 2024,
+          "url": "https://example.org/live/sbc01/09",
+          "doi": "10.1000/sbc01.s09",
+          "authors": [
+            "M. Author9",
+            "R. Coauthor9"
+          ]
+        },
+        {
+          "key": "sbc01_s10",
+          "id": "live-sbc01-10",
+          "source": "pubmed",
+          "title": "Seismic Reflection Imaging of Buried Paleochannels on Continental Shelves",
+          "abstract": "Chirp sub-bottom profiles map incised Pleistocene river valleys filled with transgressive estuarine muds and shelly sands.",
+          "year": 2020,
+          "url": "https://example.org/live/sbc01/10",
+          "doi": "10.1000/sbc01.s10",
+          "authors": [
+            "M. Author10",
+            "R. Coauthor10"
+          ]
+        },
+        {
+          "key": "sbc01_s11",
+          "id": "live-sbc01-11",
+          "source": "arxiv",
+          "title": "Isotopic Fractionation of Strontium in Archaeological Tooth Enamel",
+          "abstract": "Mass spectrometry traces seasonal pastoralist herd mobility across limestone plateaus and volcanic foothills during late antiquity.",
+          "year": 2021,
+          "url": "https://example.org/live/sbc01/11",
+          "doi": "10.1000/sbc01.s11",
+          "authors": [
+            "M. Author11",
+            "R. Coauthor11"
+          ]
+        },
+        {
+          "key": "sbc01_s12",
+          "id": "live-sbc01-12",
+          "source": "pubmed",
+          "title": "Thermoluminescence Dating of Windblown Loess Deposits in Steppe Basins",
+          "abstract": "Quartz grain luminescence signals establish dust accumulation pulses synchronized with Pleistocene aridification intervals.",
+          "year": 2022,
+          "url": "https://example.org/live/sbc01/12",
+          "doi": "10.1000/sbc01.s12",
+          "authors": [
+            "M. Author12",
+            "R. Coauthor12"
+          ]
+        },
+        {
+          "key": "sbc01_s13",
+          "id": "live-sbc01-13",
+          "source": "arxiv",
+          "title": "Stomatal Conductance Responses of Boreal Conifers to Vapor Pressure Deficit",
+          "abstract": "Sap-flow sensors show midday hydraulic regulation limiting transpiration across mature black spruce stands during dry summers.",
+          "year": 2023,
+          "url": "https://example.org/live/sbc01/13",
+          "doi": "10.1000/sbc01.s13",
+          "authors": [
+            "M. Author13",
+            "R. Coauthor13"
+          ]
+        },
+        {
+          "key": "sbc01_s14",
+          "id": "live-sbc01-14",
+          "source": "pubmed",
+          "title": "X-Ray Fluorescence Provenance of Medieval Stained Glass Windows",
+          "abstract": "Trace potash and cobalt ratios distinguish Rhenish forest-glass workshops from Mediterranean soda-ash imports in cathedral glazing.",
+          "year": 2024,
+          "url": "https://example.org/live/sbc01/14",
+          "doi": "10.1000/sbc01.s14",
+          "authors": [
+            "M. Author14",
+            "R. Coauthor14"
+          ]
+        },
+        {
+          "key": "sbc01_s15",
+          "id": "live-sbc01-15",
+          "source": "arxiv",
+          "title": "Tidal Resonance Amplification in Funnel-Shaped Coastal Embayments",
+          "abstract": "Harmonic gauge records demonstrate quarter-wave shoaling effects elevating spring tidal ranges along narrow shelf estuaries.",
+          "year": 2020,
+          "url": "https://example.org/live/sbc01/15",
+          "doi": "10.1000/sbc01.s15",
+          "authors": [
+            "M. Author15",
+            "R. Coauthor15"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "sbc01_lib01",
+          "id": "lib-sbc01-01a",
+          "work_id": "work-sbc01-single",
+          "source": "arxiv",
+          "title": "Surface Oxide Passivation for Superconducting Qubit Flux Noise Mitigation in Tunable Transmon Couplers",
+          "abstract": "Annealed tantalum films support superconducting qubit flux noise mitigation in tunable transmon couplers across cryogenic runs.",
+          "year": 2024,
+          "url": "https://example.org/library/sbc01-01a",
+          "doi": "10.1000/sbc01.single",
+          "authors": [
+            "S. SingleCiter"
+          ]
+        },
+        {
+          "key": "sbc01_lib02",
+          "id": "lib-sbc01-01b",
+          "work_id": "work-sbc01-single",
+          "source": "pubmed",
+          "title": "Flux-Bias Operating Points for Superconducting Qubit Flux Noise Mitigation in Tunable Transmon Couplers",
+          "abstract": "Sweet-spot modulation advances superconducting qubit flux noise mitigation in tunable transmon couplers under echo sequences.",
+          "year": 2024,
+          "url": "https://example.org/library/sbc01-01b",
+          "doi": "10.1000/sbc01.single",
+          "authors": [
+            "S. SingleCiter"
+          ]
+        },
+        {
+          "key": "sbc01_lib03",
+          "id": "lib-sbc01-03",
+          "work_id": "work-sbc01-cited",
+          "source": "pubmed",
+          "title": "Low-Frequency Paramagnetic Spin Susceptibility on Amorphous Alumina Substrates",
+          "abstract": "Electron spin resonance measurements characterize unpaired dangling-bond densities on disordered oxide wafers at millikelvin temperatures.",
+          "year": 2018,
+          "url": "https://example.org/library/sbc01-03",
+          "doi": "10.1000/sbc01.cited",
+          "authors": [
+            "U. SingleCited"
+          ]
+        }
+      ],
+      "citations": [
+        [
+          "work-sbc01-single",
+          "work-sbc01-cited"
+        ]
+      ]
+    },
+    {
+      "id": "snowball_ctrl_02",
+      "slice": "snowball_single_citer",
+      "label_source": "authored",
+      "query": "coral reef larval settlement acoustic cue disruption by vessel engine noise",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "forbidden_cited_keys": [
+        "sbc02_lib03"
+      ],
+      "sources": [
+        {
+          "key": "sbc02_s01",
+          "id": "live-sbc02-01",
+          "source": "arxiv",
+          "title": "Paleomagnetic Inclination Drift in Devonian Redbeds",
+          "abstract": "Core samples from Appalachian sedimentary strata quantify remanent declination angles across marine transgressions without volcanic overprints.",
+          "year": 2021,
+          "url": "https://example.org/live/sbc02/01",
+          "doi": "10.1000/sbc02.s01",
+          "authors": [
+            "M. Author1",
+            "R. Coauthor1"
+          ]
+        },
+        {
+          "key": "sbc02_s02",
+          "id": "live-sbc02-02",
+          "source": "pubmed",
+          "title": "Benthic Foraminifera Shell Calcification Under Alkalinity Shifts",
+          "abstract": "Cultured deep-sea foraminifera adjust magnesium incorporation rates during gradual carbonate saturation fluctuations in abyssal sediments.",
+          "year": 2022,
+          "url": "https://example.org/live/sbc02/02",
+          "doi": "10.1000/sbc02.s02",
+          "authors": [
+            "M. Author2",
+            "R. Coauthor2"
+          ]
+        },
+        {
+          "key": "sbc02_s03",
+          "id": "live-sbc02-03",
+          "source": "arxiv",
+          "title": "Acoustic Telemetry of Juvenile Salmonid Migration Through Estuaries",
+          "abstract": "Tagged smolts traverse brackish tidal channels faster during spring ebb currents than under stratified summer low-flow conditions.",
+          "year": 2023,
+          "url": "https://example.org/live/sbc02/03",
+          "doi": "10.1000/sbc02.s03",
+          "authors": [
+            "M. Author3",
+            "R. Coauthor3"
+          ]
+        },
+        {
+          "key": "sbc02_s04",
+          "id": "live-sbc02-04",
+          "source": "pubmed",
+          "title": "Metallographic Hardness Profiles of Bronze Age Socketed Axes",
+          "abstract": "Microstructural etching reveals cold-worked cutting edges annealed over charcoal hearths across northern Alpine hoard assemblages.",
+          "year": 2024,
+          "url": "https://example.org/live/sbc02/04",
+          "doi": "10.1000/sbc02.s04",
+          "authors": [
+            "M. Author4",
+            "R. Coauthor4"
+          ]
+        },
+        {
+          "key": "sbc02_s05",
+          "id": "live-sbc02-05",
+          "source": "arxiv",
+          "title": "Lichen Colonization Chronosequences on Proglacial Moraines",
+          "abstract": "Thallus diameter measurements calibrate exposure ages across alpine glacial retreat zones spanning three centuries of debris stabilization.",
+          "year": 2020,
+          "url": "https://example.org/live/sbc02/05",
+          "doi": "10.1000/sbc02.s05",
+          "authors": [
+            "M. Author5",
+            "R. Coauthor5"
+          ]
+        },
+        {
+          "key": "sbc02_s06",
+          "id": "live-sbc02-06",
+          "source": "pubmed",
+          "title": "Spectroscopic Line Broadening in White Dwarf Photospheres",
+          "abstract": "Stark profile fitting constrains surface gravity estimates for cool hydrogen-rich stellar remnants observed with high-resolution echelle spectrographs.",
+          "year": 2021,
+          "url": "https://example.org/live/sbc02/06",
+          "doi": "10.1000/sbc02.s06",
+          "authors": [
+            "M. Author6",
+            "R. Coauthor6"
+          ]
+        },
+        {
+          "key": "sbc02_s07",
+          "id": "live-sbc02-07",
+          "source": "arxiv",
+          "title": "Pollen Stratigraphy of Holocene Peat Bogs in Boreal Watersheds",
+          "abstract": "Radiocarbon-dated cores document postglacial spruce expansion and charcoal fire frequency transitions across northern fen basins.",
+          "year": 2022,
+          "url": "https://example.org/live/sbc02/07",
+          "doi": "10.1000/sbc02.s07",
+          "authors": [
+            "M. Author7",
+            "R. Coauthor7"
+          ]
+        },
+        {
+          "key": "sbc02_s08",
+          "id": "live-sbc02-08",
+          "source": "pubmed",
+          "title": "Fluid Inclusion Thermometry in Epithermal Quartz Veins",
+          "abstract": "Microthermometric homogenization temperatures indicate boiling hydrothermal brines precipitating electrum along fractured caldera margins.",
+          "year": 2023,
+          "url": "https://example.org/live/sbc02/08",
+          "doi": "10.1000/sbc02.s08",
+          "authors": [
+            "M. Author8",
+            "R. Coauthor8"
+          ]
+        },
+        {
+          "key": "sbc02_s09",
+          "id": "live-sbc02-09",
+          "source": "arxiv",
+          "title": "Wingbeat Kinematics of Hovering Hawkmoths in Turbulent Wakes",
+          "abstract": "High-speed stereophotogrammetry tracks asymmetric stroke amplitude adjustments as insects stabilize flight behind bluff cylinders.",
+          "year": 2024,
+          "url": "https://example.org/live/sbc02/09",
+          "doi": "10.1000/sbc02.s09",
+          "authors": [
+            "M. Author9",
+            "R. Coauthor9"
+          ]
+        },
+        {
+          "key": "sbc02_s10",
+          "id": "live-sbc02-10",
+          "source": "pubmed",
+          "title": "Seismic Reflection Imaging of Buried Paleochannels on Continental Shelves",
+          "abstract": "Chirp sub-bottom profiles map incised Pleistocene river valleys filled with transgressive estuarine muds and shelly sands.",
+          "year": 2020,
+          "url": "https://example.org/live/sbc02/10",
+          "doi": "10.1000/sbc02.s10",
+          "authors": [
+            "M. Author10",
+            "R. Coauthor10"
+          ]
+        },
+        {
+          "key": "sbc02_s11",
+          "id": "live-sbc02-11",
+          "source": "arxiv",
+          "title": "Isotopic Fractionation of Strontium in Archaeological Tooth Enamel",
+          "abstract": "Mass spectrometry traces seasonal pastoralist herd mobility across limestone plateaus and volcanic foothills during late antiquity.",
+          "year": 2021,
+          "url": "https://example.org/live/sbc02/11",
+          "doi": "10.1000/sbc02.s11",
+          "authors": [
+            "M. Author11",
+            "R. Coauthor11"
+          ]
+        },
+        {
+          "key": "sbc02_s12",
+          "id": "live-sbc02-12",
+          "source": "pubmed",
+          "title": "Thermoluminescence Dating of Windblown Loess Deposits in Steppe Basins",
+          "abstract": "Quartz grain luminescence signals establish dust accumulation pulses synchronized with Pleistocene aridification intervals.",
+          "year": 2022,
+          "url": "https://example.org/live/sbc02/12",
+          "doi": "10.1000/sbc02.s12",
+          "authors": [
+            "M. Author12",
+            "R. Coauthor12"
+          ]
+        },
+        {
+          "key": "sbc02_s13",
+          "id": "live-sbc02-13",
+          "source": "arxiv",
+          "title": "Stomatal Conductance Responses of Boreal Conifers to Vapor Pressure Deficit",
+          "abstract": "Sap-flow sensors show midday hydraulic regulation limiting transpiration across mature black spruce stands during dry summers.",
+          "year": 2023,
+          "url": "https://example.org/live/sbc02/13",
+          "doi": "10.1000/sbc02.s13",
+          "authors": [
+            "M. Author13",
+            "R. Coauthor13"
+          ]
+        },
+        {
+          "key": "sbc02_s14",
+          "id": "live-sbc02-14",
+          "source": "pubmed",
+          "title": "X-Ray Fluorescence Provenance of Medieval Stained Glass Windows",
+          "abstract": "Trace potash and cobalt ratios distinguish Rhenish forest-glass workshops from Mediterranean soda-ash imports in cathedral glazing.",
+          "year": 2024,
+          "url": "https://example.org/live/sbc02/14",
+          "doi": "10.1000/sbc02.s14",
+          "authors": [
+            "M. Author14",
+            "R. Coauthor14"
+          ]
+        },
+        {
+          "key": "sbc02_s15",
+          "id": "live-sbc02-15",
+          "source": "arxiv",
+          "title": "Tidal Resonance Amplification in Funnel-Shaped Coastal Embayments",
+          "abstract": "Harmonic gauge records demonstrate quarter-wave shoaling effects elevating spring tidal ranges along narrow shelf estuaries.",
+          "year": 2020,
+          "url": "https://example.org/live/sbc02/15",
+          "doi": "10.1000/sbc02.s15",
+          "authors": [
+            "M. Author15",
+            "R. Coauthor15"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "sbc02_lib01",
+          "id": "lib-sbc02-01a",
+          "work_id": "work-sbc02-single",
+          "source": "arxiv",
+          "title": "Field Playback Showing Coral Reef Larval Settlement Acoustic Cue Disruption by Vessel Engine Noise",
+          "abstract": "Small motorboat spectra cause coral reef larval settlement acoustic cue disruption by vessel engine noise along fringing reefs.",
+          "year": 2024,
+          "url": "https://example.org/library/sbc02-01a",
+          "doi": "10.1000/sbc02.single",
+          "authors": [
+            "S. SingleCiter"
+          ]
+        },
+        {
+          "key": "sbc02_lib02",
+          "id": "lib-sbc02-01b",
+          "work_id": "work-sbc02-single",
+          "source": "pubmed",
+          "title": "Behavioral Swimming Assays of Coral Reef Larval Settlement Acoustic Cue Disruption by Vessel Engine Noise",
+          "abstract": "Elevated broadband shipping sounds drive coral reef larval settlement acoustic cue disruption by vessel engine noise in choice chambers.",
+          "year": 2024,
+          "url": "https://example.org/library/sbc02-01b",
+          "doi": "10.1000/sbc02.single",
+          "authors": [
+            "S. SingleCiter"
+          ]
+        },
+        {
+          "key": "sbc02_lib03",
+          "id": "lib-sbc02-03",
+          "work_id": "work-sbc02-cited",
+          "source": "pubmed",
+          "title": "Hydrophone Calibration Procedures for Shallow Carbonate Lagoon Soundscapes",
+          "abstract": "Piezoelectric transducer sensitivity curves compensate for impedance loading and cable capacitance in warm coastal deployments.",
+          "year": 2018,
+          "url": "https://example.org/library/sbc02-03",
+          "doi": "10.1000/sbc02.cited",
+          "authors": [
+            "U. SingleCited"
+          ]
+        }
+      ],
+      "citations": [
+        [
+          "work-sbc02-single",
+          "work-sbc02-cited"
+        ]
+      ]
+    },
+    {
+      "id": "snowball_ctrl_03",
+      "slice": "snowball_single_citer",
+      "label_source": "authored",
+      "query": "thermophilic enzyme engineering for enzymatic polyethylene terephthalate depolymerization",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "forbidden_cited_keys": [
+        "sbc03_lib03"
+      ],
+      "sources": [
+        {
+          "key": "sbc03_s01",
+          "id": "live-sbc03-01",
+          "source": "arxiv",
+          "title": "Paleomagnetic Inclination Drift in Devonian Redbeds",
+          "abstract": "Core samples from Appalachian sedimentary strata quantify remanent declination angles across marine transgressions without volcanic overprints.",
+          "year": 2021,
+          "url": "https://example.org/live/sbc03/01",
+          "doi": "10.1000/sbc03.s01",
+          "authors": [
+            "M. Author1",
+            "R. Coauthor1"
+          ]
+        },
+        {
+          "key": "sbc03_s02",
+          "id": "live-sbc03-02",
+          "source": "pubmed",
+          "title": "Benthic Foraminifera Shell Calcification Under Alkalinity Shifts",
+          "abstract": "Cultured deep-sea foraminifera adjust magnesium incorporation rates during gradual carbonate saturation fluctuations in abyssal sediments.",
+          "year": 2022,
+          "url": "https://example.org/live/sbc03/02",
+          "doi": "10.1000/sbc03.s02",
+          "authors": [
+            "M. Author2",
+            "R. Coauthor2"
+          ]
+        },
+        {
+          "key": "sbc03_s03",
+          "id": "live-sbc03-03",
+          "source": "arxiv",
+          "title": "Acoustic Telemetry of Juvenile Salmonid Migration Through Estuaries",
+          "abstract": "Tagged smolts traverse brackish tidal channels faster during spring ebb currents than under stratified summer low-flow conditions.",
+          "year": 2023,
+          "url": "https://example.org/live/sbc03/03",
+          "doi": "10.1000/sbc03.s03",
+          "authors": [
+            "M. Author3",
+            "R. Coauthor3"
+          ]
+        },
+        {
+          "key": "sbc03_s04",
+          "id": "live-sbc03-04",
+          "source": "pubmed",
+          "title": "Metallographic Hardness Profiles of Bronze Age Socketed Axes",
+          "abstract": "Microstructural etching reveals cold-worked cutting edges annealed over charcoal hearths across northern Alpine hoard assemblages.",
+          "year": 2024,
+          "url": "https://example.org/live/sbc03/04",
+          "doi": "10.1000/sbc03.s04",
+          "authors": [
+            "M. Author4",
+            "R. Coauthor4"
+          ]
+        },
+        {
+          "key": "sbc03_s05",
+          "id": "live-sbc03-05",
+          "source": "arxiv",
+          "title": "Lichen Colonization Chronosequences on Proglacial Moraines",
+          "abstract": "Thallus diameter measurements calibrate exposure ages across alpine glacial retreat zones spanning three centuries of debris stabilization.",
+          "year": 2020,
+          "url": "https://example.org/live/sbc03/05",
+          "doi": "10.1000/sbc03.s05",
+          "authors": [
+            "M. Author5",
+            "R. Coauthor5"
+          ]
+        },
+        {
+          "key": "sbc03_s06",
+          "id": "live-sbc03-06",
+          "source": "pubmed",
+          "title": "Spectroscopic Line Broadening in White Dwarf Photospheres",
+          "abstract": "Stark profile fitting constrains surface gravity estimates for cool hydrogen-rich stellar remnants observed with high-resolution echelle spectrographs.",
+          "year": 2021,
+          "url": "https://example.org/live/sbc03/06",
+          "doi": "10.1000/sbc03.s06",
+          "authors": [
+            "M. Author6",
+            "R. Coauthor6"
+          ]
+        },
+        {
+          "key": "sbc03_s07",
+          "id": "live-sbc03-07",
+          "source": "arxiv",
+          "title": "Pollen Stratigraphy of Holocene Peat Bogs in Boreal Watersheds",
+          "abstract": "Radiocarbon-dated cores document postglacial spruce expansion and charcoal fire frequency transitions across northern fen basins.",
+          "year": 2022,
+          "url": "https://example.org/live/sbc03/07",
+          "doi": "10.1000/sbc03.s07",
+          "authors": [
+            "M. Author7",
+            "R. Coauthor7"
+          ]
+        },
+        {
+          "key": "sbc03_s08",
+          "id": "live-sbc03-08",
+          "source": "pubmed",
+          "title": "Fluid Inclusion Thermometry in Epithermal Quartz Veins",
+          "abstract": "Microthermometric homogenization temperatures indicate boiling hydrothermal brines precipitating electrum along fractured caldera margins.",
+          "year": 2023,
+          "url": "https://example.org/live/sbc03/08",
+          "doi": "10.1000/sbc03.s08",
+          "authors": [
+            "M. Author8",
+            "R. Coauthor8"
+          ]
+        },
+        {
+          "key": "sbc03_s09",
+          "id": "live-sbc03-09",
+          "source": "arxiv",
+          "title": "Wingbeat Kinematics of Hovering Hawkmoths in Turbulent Wakes",
+          "abstract": "High-speed stereophotogrammetry tracks asymmetric stroke amplitude adjustments as insects stabilize flight behind bluff cylinders.",
+          "year": 2024,
+          "url": "https://example.org/live/sbc03/09",
+          "doi": "10.1000/sbc03.s09",
+          "authors": [
+            "M. Author9",
+            "R. Coauthor9"
+          ]
+        },
+        {
+          "key": "sbc03_s10",
+          "id": "live-sbc03-10",
+          "source": "pubmed",
+          "title": "Seismic Reflection Imaging of Buried Paleochannels on Continental Shelves",
+          "abstract": "Chirp sub-bottom profiles map incised Pleistocene river valleys filled with transgressive estuarine muds and shelly sands.",
+          "year": 2020,
+          "url": "https://example.org/live/sbc03/10",
+          "doi": "10.1000/sbc03.s10",
+          "authors": [
+            "M. Author10",
+            "R. Coauthor10"
+          ]
+        },
+        {
+          "key": "sbc03_s11",
+          "id": "live-sbc03-11",
+          "source": "arxiv",
+          "title": "Isotopic Fractionation of Strontium in Archaeological Tooth Enamel",
+          "abstract": "Mass spectrometry traces seasonal pastoralist herd mobility across limestone plateaus and volcanic foothills during late antiquity.",
+          "year": 2021,
+          "url": "https://example.org/live/sbc03/11",
+          "doi": "10.1000/sbc03.s11",
+          "authors": [
+            "M. Author11",
+            "R. Coauthor11"
+          ]
+        },
+        {
+          "key": "sbc03_s12",
+          "id": "live-sbc03-12",
+          "source": "pubmed",
+          "title": "Thermoluminescence Dating of Windblown Loess Deposits in Steppe Basins",
+          "abstract": "Quartz grain luminescence signals establish dust accumulation pulses synchronized with Pleistocene aridification intervals.",
+          "year": 2022,
+          "url": "https://example.org/live/sbc03/12",
+          "doi": "10.1000/sbc03.s12",
+          "authors": [
+            "M. Author12",
+            "R. Coauthor12"
+          ]
+        },
+        {
+          "key": "sbc03_s13",
+          "id": "live-sbc03-13",
+          "source": "arxiv",
+          "title": "Stomatal Conductance Responses of Boreal Conifers to Vapor Pressure Deficit",
+          "abstract": "Sap-flow sensors show midday hydraulic regulation limiting transpiration across mature black spruce stands during dry summers.",
+          "year": 2023,
+          "url": "https://example.org/live/sbc03/13",
+          "doi": "10.1000/sbc03.s13",
+          "authors": [
+            "M. Author13",
+            "R. Coauthor13"
+          ]
+        },
+        {
+          "key": "sbc03_s14",
+          "id": "live-sbc03-14",
+          "source": "pubmed",
+          "title": "X-Ray Fluorescence Provenance of Medieval Stained Glass Windows",
+          "abstract": "Trace potash and cobalt ratios distinguish Rhenish forest-glass workshops from Mediterranean soda-ash imports in cathedral glazing.",
+          "year": 2024,
+          "url": "https://example.org/live/sbc03/14",
+          "doi": "10.1000/sbc03.s14",
+          "authors": [
+            "M. Author14",
+            "R. Coauthor14"
+          ]
+        },
+        {
+          "key": "sbc03_s15",
+          "id": "live-sbc03-15",
+          "source": "arxiv",
+          "title": "Tidal Resonance Amplification in Funnel-Shaped Coastal Embayments",
+          "abstract": "Harmonic gauge records demonstrate quarter-wave shoaling effects elevating spring tidal ranges along narrow shelf estuaries.",
+          "year": 2020,
+          "url": "https://example.org/live/sbc03/15",
+          "doi": "10.1000/sbc03.s15",
+          "authors": [
+            "M. Author15",
+            "R. Coauthor15"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "sbc03_lib01",
+          "id": "lib-sbc03-01a",
+          "work_id": "work-sbc03-single",
+          "source": "arxiv",
+          "title": "Active-Site Remodeling in Thermophilic Enzyme Engineering for Enzymatic Polyethylene Terephthalate Depolymerization",
+          "abstract": "Disulfide bridges stabilize catalysts during thermophilic enzyme engineering for enzymatic polyethylene terephthalate depolymerization at seventy degrees.",
+          "year": 2024,
+          "url": "https://example.org/library/sbc03-01a",
+          "doi": "10.1000/sbc03.single",
+          "authors": [
+            "S. SingleCiter"
+          ]
+        },
+        {
+          "key": "sbc03_lib02",
+          "id": "lib-sbc03-01b",
+          "work_id": "work-sbc03-single",
+          "source": "pubmed",
+          "title": "Machine-Guided Mutants in Thermophilic Enzyme Engineering for Enzymatic Polyethylene Terephthalate Depolymerization",
+          "abstract": "Substrate-binding cleft expansion accelerates thermophilic enzyme engineering for enzymatic polyethylene terephthalate depolymerization of crystalline films.",
+          "year": 2024,
+          "url": "https://example.org/library/sbc03-01b",
+          "doi": "10.1000/sbc03.single",
+          "authors": [
+            "S. SingleCiter"
+          ]
+        },
+        {
+          "key": "sbc03_lib03",
+          "id": "lib-sbc03-03",
+          "work_id": "work-sbc03-cited",
+          "source": "pubmed",
+          "title": "Differential Scanning Calorimetry of Semi-Crystalline Aliphatic Polyester Glass Transitions",
+          "abstract": "Modulated thermal ramps quantify lamellae thickening kinetics and enthalpy relaxation across annealed extruded polymer sheets.",
+          "year": 2018,
+          "url": "https://example.org/library/sbc03-03",
+          "doi": "10.1000/sbc03.cited",
+          "authors": [
+            "U. SingleCited"
+          ]
+        }
+      ],
+      "citations": [
+        [
+          "work-sbc03-single",
+          "work-sbc03-cited"
+        ]
+      ]
+    },
+    {
+      "id": "snowball_ctrl_04",
+      "slice": "snowball_single_citer",
+      "label_source": "authored",
+      "query": "hypersonic boundary layer transition delay via porous ultrasonic carbon coatings",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "forbidden_cited_keys": [
+        "sbc04_lib03"
+      ],
+      "sources": [
+        {
+          "key": "sbc04_s01",
+          "id": "live-sbc04-01",
+          "source": "arxiv",
+          "title": "Paleomagnetic Inclination Drift in Devonian Redbeds",
+          "abstract": "Core samples from Appalachian sedimentary strata quantify remanent declination angles across marine transgressions without volcanic overprints.",
+          "year": 2021,
+          "url": "https://example.org/live/sbc04/01",
+          "doi": "10.1000/sbc04.s01",
+          "authors": [
+            "M. Author1",
+            "R. Coauthor1"
+          ]
+        },
+        {
+          "key": "sbc04_s02",
+          "id": "live-sbc04-02",
+          "source": "pubmed",
+          "title": "Benthic Foraminifera Shell Calcification Under Alkalinity Shifts",
+          "abstract": "Cultured deep-sea foraminifera adjust magnesium incorporation rates during gradual carbonate saturation fluctuations in abyssal sediments.",
+          "year": 2022,
+          "url": "https://example.org/live/sbc04/02",
+          "doi": "10.1000/sbc04.s02",
+          "authors": [
+            "M. Author2",
+            "R. Coauthor2"
+          ]
+        },
+        {
+          "key": "sbc04_s03",
+          "id": "live-sbc04-03",
+          "source": "arxiv",
+          "title": "Acoustic Telemetry of Juvenile Salmonid Migration Through Estuaries",
+          "abstract": "Tagged smolts traverse brackish tidal channels faster during spring ebb currents than under stratified summer low-flow conditions.",
+          "year": 2023,
+          "url": "https://example.org/live/sbc04/03",
+          "doi": "10.1000/sbc04.s03",
+          "authors": [
+            "M. Author3",
+            "R. Coauthor3"
+          ]
+        },
+        {
+          "key": "sbc04_s04",
+          "id": "live-sbc04-04",
+          "source": "pubmed",
+          "title": "Metallographic Hardness Profiles of Bronze Age Socketed Axes",
+          "abstract": "Microstructural etching reveals cold-worked cutting edges annealed over charcoal hearths across northern Alpine hoard assemblages.",
+          "year": 2024,
+          "url": "https://example.org/live/sbc04/04",
+          "doi": "10.1000/sbc04.s04",
+          "authors": [
+            "M. Author4",
+            "R. Coauthor4"
+          ]
+        },
+        {
+          "key": "sbc04_s05",
+          "id": "live-sbc04-05",
+          "source": "arxiv",
+          "title": "Lichen Colonization Chronosequences on Proglacial Moraines",
+          "abstract": "Thallus diameter measurements calibrate exposure ages across alpine glacial retreat zones spanning three centuries of debris stabilization.",
+          "year": 2020,
+          "url": "https://example.org/live/sbc04/05",
+          "doi": "10.1000/sbc04.s05",
+          "authors": [
+            "M. Author5",
+            "R. Coauthor5"
+          ]
+        },
+        {
+          "key": "sbc04_s06",
+          "id": "live-sbc04-06",
+          "source": "pubmed",
+          "title": "Spectroscopic Line Broadening in White Dwarf Photospheres",
+          "abstract": "Stark profile fitting constrains surface gravity estimates for cool hydrogen-rich stellar remnants observed with high-resolution echelle spectrographs.",
+          "year": 2021,
+          "url": "https://example.org/live/sbc04/06",
+          "doi": "10.1000/sbc04.s06",
+          "authors": [
+            "M. Author6",
+            "R. Coauthor6"
+          ]
+        },
+        {
+          "key": "sbc04_s07",
+          "id": "live-sbc04-07",
+          "source": "arxiv",
+          "title": "Pollen Stratigraphy of Holocene Peat Bogs in Boreal Watersheds",
+          "abstract": "Radiocarbon-dated cores document postglacial spruce expansion and charcoal fire frequency transitions across northern fen basins.",
+          "year": 2022,
+          "url": "https://example.org/live/sbc04/07",
+          "doi": "10.1000/sbc04.s07",
+          "authors": [
+            "M. Author7",
+            "R. Coauthor7"
+          ]
+        },
+        {
+          "key": "sbc04_s08",
+          "id": "live-sbc04-08",
+          "source": "pubmed",
+          "title": "Fluid Inclusion Thermometry in Epithermal Quartz Veins",
+          "abstract": "Microthermometric homogenization temperatures indicate boiling hydrothermal brines precipitating electrum along fractured caldera margins.",
+          "year": 2023,
+          "url": "https://example.org/live/sbc04/08",
+          "doi": "10.1000/sbc04.s08",
+          "authors": [
+            "M. Author8",
+            "R. Coauthor8"
+          ]
+        },
+        {
+          "key": "sbc04_s09",
+          "id": "live-sbc04-09",
+          "source": "arxiv",
+          "title": "Wingbeat Kinematics of Hovering Hawkmoths in Turbulent Wakes",
+          "abstract": "High-speed stereophotogrammetry tracks asymmetric stroke amplitude adjustments as insects stabilize flight behind bluff cylinders.",
+          "year": 2024,
+          "url": "https://example.org/live/sbc04/09",
+          "doi": "10.1000/sbc04.s09",
+          "authors": [
+            "M. Author9",
+            "R. Coauthor9"
+          ]
+        },
+        {
+          "key": "sbc04_s10",
+          "id": "live-sbc04-10",
+          "source": "pubmed",
+          "title": "Seismic Reflection Imaging of Buried Paleochannels on Continental Shelves",
+          "abstract": "Chirp sub-bottom profiles map incised Pleistocene river valleys filled with transgressive estuarine muds and shelly sands.",
+          "year": 2020,
+          "url": "https://example.org/live/sbc04/10",
+          "doi": "10.1000/sbc04.s10",
+          "authors": [
+            "M. Author10",
+            "R. Coauthor10"
+          ]
+        },
+        {
+          "key": "sbc04_s11",
+          "id": "live-sbc04-11",
+          "source": "arxiv",
+          "title": "Isotopic Fractionation of Strontium in Archaeological Tooth Enamel",
+          "abstract": "Mass spectrometry traces seasonal pastoralist herd mobility across limestone plateaus and volcanic foothills during late antiquity.",
+          "year": 2021,
+          "url": "https://example.org/live/sbc04/11",
+          "doi": "10.1000/sbc04.s11",
+          "authors": [
+            "M. Author11",
+            "R. Coauthor11"
+          ]
+        },
+        {
+          "key": "sbc04_s12",
+          "id": "live-sbc04-12",
+          "source": "pubmed",
+          "title": "Thermoluminescence Dating of Windblown Loess Deposits in Steppe Basins",
+          "abstract": "Quartz grain luminescence signals establish dust accumulation pulses synchronized with Pleistocene aridification intervals.",
+          "year": 2022,
+          "url": "https://example.org/live/sbc04/12",
+          "doi": "10.1000/sbc04.s12",
+          "authors": [
+            "M. Author12",
+            "R. Coauthor12"
+          ]
+        },
+        {
+          "key": "sbc04_s13",
+          "id": "live-sbc04-13",
+          "source": "arxiv",
+          "title": "Stomatal Conductance Responses of Boreal Conifers to Vapor Pressure Deficit",
+          "abstract": "Sap-flow sensors show midday hydraulic regulation limiting transpiration across mature black spruce stands during dry summers.",
+          "year": 2023,
+          "url": "https://example.org/live/sbc04/13",
+          "doi": "10.1000/sbc04.s13",
+          "authors": [
+            "M. Author13",
+            "R. Coauthor13"
+          ]
+        },
+        {
+          "key": "sbc04_s14",
+          "id": "live-sbc04-14",
+          "source": "pubmed",
+          "title": "X-Ray Fluorescence Provenance of Medieval Stained Glass Windows",
+          "abstract": "Trace potash and cobalt ratios distinguish Rhenish forest-glass workshops from Mediterranean soda-ash imports in cathedral glazing.",
+          "year": 2024,
+          "url": "https://example.org/live/sbc04/14",
+          "doi": "10.1000/sbc04.s14",
+          "authors": [
+            "M. Author14",
+            "R. Coauthor14"
+          ]
+        },
+        {
+          "key": "sbc04_s15",
+          "id": "live-sbc04-15",
+          "source": "arxiv",
+          "title": "Tidal Resonance Amplification in Funnel-Shaped Coastal Embayments",
+          "abstract": "Harmonic gauge records demonstrate quarter-wave shoaling effects elevating spring tidal ranges along narrow shelf estuaries.",
+          "year": 2020,
+          "url": "https://example.org/live/sbc04/15",
+          "doi": "10.1000/sbc04.s15",
+          "authors": [
+            "M. Author15",
+            "R. Coauthor15"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "sbc04_lib01",
+          "id": "lib-sbc04-01a",
+          "work_id": "work-sbc04-single",
+          "source": "arxiv",
+          "title": "Shock-Tunnel Tests of Hypersonic Boundary Layer Transition Delay via Porous Ultrasonic Carbon Coatings",
+          "abstract": "Micro-cavity walls achieve hypersonic boundary layer transition delay via porous ultrasonic carbon coatings at Mach six.",
+          "year": 2024,
+          "url": "https://example.org/library/sbc04-01a",
+          "doi": "10.1000/sbc04.single",
+          "authors": [
+            "S. SingleCiter"
+          ]
+        },
+        {
+          "key": "sbc04_lib02",
+          "id": "lib-sbc04-01b",
+          "work_id": "work-sbc04-single",
+          "source": "pubmed",
+          "title": "Second-Mode Damping in Hypersonic Boundary Layer Transition Delay via Porous Ultrasonic Carbon Coatings",
+          "abstract": "Acoustic impedance tuning sustains hypersonic boundary layer transition delay via porous ultrasonic carbon coatings on slender cones.",
+          "year": 2024,
+          "url": "https://example.org/library/sbc04-01b",
+          "doi": "10.1000/sbc04.single",
+          "authors": [
+            "S. SingleCiter"
+          ]
+        },
+        {
+          "key": "sbc04_lib03",
+          "id": "lib-sbc04-03",
+          "work_id": "work-sbc04-cited",
+          "source": "pubmed",
+          "title": "Rayleigh-Taylor Instability Growth in High-Enthalpy Dissociating Nitrogen Shear Layers",
+          "abstract": "Direct numerical simulations resolve vibrational non-equilibrium relaxation behind oblique compression waves.",
+          "year": 2018,
+          "url": "https://example.org/library/sbc04-03",
+          "doi": "10.1000/sbc04.cited",
+          "authors": [
+            "U. SingleCited"
+          ]
+        }
+      ],
+      "citations": [
+        [
+          "work-sbc04-single",
+          "work-sbc04-cited"
+        ]
+      ]
+    },
+    {
+      "id": "snowball_ctrl_05",
+      "slice": "snowball_single_citer",
+      "label_source": "authored",
+      "query": "retinal ganglion cell axon regeneration promoted by optic nerve ciliary neurotrophic signaling",
+      "year_start": null,
+      "year_end": null,
+      "evidence_budget_tokens": 4000,
+      "max_prompt_sources": 10,
+      "forbidden_cited_keys": [
+        "sbc05_lib03"
+      ],
+      "sources": [
+        {
+          "key": "sbc05_s01",
+          "id": "live-sbc05-01",
+          "source": "arxiv",
+          "title": "Paleomagnetic Inclination Drift in Devonian Redbeds",
+          "abstract": "Core samples from Appalachian sedimentary strata quantify remanent declination angles across marine transgressions without volcanic overprints.",
+          "year": 2021,
+          "url": "https://example.org/live/sbc05/01",
+          "doi": "10.1000/sbc05.s01",
+          "authors": [
+            "M. Author1",
+            "R. Coauthor1"
+          ]
+        },
+        {
+          "key": "sbc05_s02",
+          "id": "live-sbc05-02",
+          "source": "pubmed",
+          "title": "Benthic Foraminifera Shell Calcification Under Alkalinity Shifts",
+          "abstract": "Cultured deep-sea foraminifera adjust magnesium incorporation rates during gradual carbonate saturation fluctuations in abyssal sediments.",
+          "year": 2022,
+          "url": "https://example.org/live/sbc05/02",
+          "doi": "10.1000/sbc05.s02",
+          "authors": [
+            "M. Author2",
+            "R. Coauthor2"
+          ]
+        },
+        {
+          "key": "sbc05_s03",
+          "id": "live-sbc05-03",
+          "source": "arxiv",
+          "title": "Acoustic Telemetry of Juvenile Salmonid Migration Through Estuaries",
+          "abstract": "Tagged smolts traverse brackish tidal channels faster during spring ebb currents than under stratified summer low-flow conditions.",
+          "year": 2023,
+          "url": "https://example.org/live/sbc05/03",
+          "doi": "10.1000/sbc05.s03",
+          "authors": [
+            "M. Author3",
+            "R. Coauthor3"
+          ]
+        },
+        {
+          "key": "sbc05_s04",
+          "id": "live-sbc05-04",
+          "source": "pubmed",
+          "title": "Metallographic Hardness Profiles of Bronze Age Socketed Axes",
+          "abstract": "Microstructural etching reveals cold-worked cutting edges annealed over charcoal hearths across northern Alpine hoard assemblages.",
+          "year": 2024,
+          "url": "https://example.org/live/sbc05/04",
+          "doi": "10.1000/sbc05.s04",
+          "authors": [
+            "M. Author4",
+            "R. Coauthor4"
+          ]
+        },
+        {
+          "key": "sbc05_s05",
+          "id": "live-sbc05-05",
+          "source": "arxiv",
+          "title": "Lichen Colonization Chronosequences on Proglacial Moraines",
+          "abstract": "Thallus diameter measurements calibrate exposure ages across alpine glacial retreat zones spanning three centuries of debris stabilization.",
+          "year": 2020,
+          "url": "https://example.org/live/sbc05/05",
+          "doi": "10.1000/sbc05.s05",
+          "authors": [
+            "M. Author5",
+            "R. Coauthor5"
+          ]
+        },
+        {
+          "key": "sbc05_s06",
+          "id": "live-sbc05-06",
+          "source": "pubmed",
+          "title": "Spectroscopic Line Broadening in White Dwarf Photospheres",
+          "abstract": "Stark profile fitting constrains surface gravity estimates for cool hydrogen-rich stellar remnants observed with high-resolution echelle spectrographs.",
+          "year": 2021,
+          "url": "https://example.org/live/sbc05/06",
+          "doi": "10.1000/sbc05.s06",
+          "authors": [
+            "M. Author6",
+            "R. Coauthor6"
+          ]
+        },
+        {
+          "key": "sbc05_s07",
+          "id": "live-sbc05-07",
+          "source": "arxiv",
+          "title": "Pollen Stratigraphy of Holocene Peat Bogs in Boreal Watersheds",
+          "abstract": "Radiocarbon-dated cores document postglacial spruce expansion and charcoal fire frequency transitions across northern fen basins.",
+          "year": 2022,
+          "url": "https://example.org/live/sbc05/07",
+          "doi": "10.1000/sbc05.s07",
+          "authors": [
+            "M. Author7",
+            "R. Coauthor7"
+          ]
+        },
+        {
+          "key": "sbc05_s08",
+          "id": "live-sbc05-08",
+          "source": "pubmed",
+          "title": "Fluid Inclusion Thermometry in Epithermal Quartz Veins",
+          "abstract": "Microthermometric homogenization temperatures indicate boiling hydrothermal brines precipitating electrum along fractured caldera margins.",
+          "year": 2023,
+          "url": "https://example.org/live/sbc05/08",
+          "doi": "10.1000/sbc05.s08",
+          "authors": [
+            "M. Author8",
+            "R. Coauthor8"
+          ]
+        },
+        {
+          "key": "sbc05_s09",
+          "id": "live-sbc05-09",
+          "source": "arxiv",
+          "title": "Wingbeat Kinematics of Hovering Hawkmoths in Turbulent Wakes",
+          "abstract": "High-speed stereophotogrammetry tracks asymmetric stroke amplitude adjustments as insects stabilize flight behind bluff cylinders.",
+          "year": 2024,
+          "url": "https://example.org/live/sbc05/09",
+          "doi": "10.1000/sbc05.s09",
+          "authors": [
+            "M. Author9",
+            "R. Coauthor9"
+          ]
+        },
+        {
+          "key": "sbc05_s10",
+          "id": "live-sbc05-10",
+          "source": "pubmed",
+          "title": "Seismic Reflection Imaging of Buried Paleochannels on Continental Shelves",
+          "abstract": "Chirp sub-bottom profiles map incised Pleistocene river valleys filled with transgressive estuarine muds and shelly sands.",
+          "year": 2020,
+          "url": "https://example.org/live/sbc05/10",
+          "doi": "10.1000/sbc05.s10",
+          "authors": [
+            "M. Author10",
+            "R. Coauthor10"
+          ]
+        },
+        {
+          "key": "sbc05_s11",
+          "id": "live-sbc05-11",
+          "source": "arxiv",
+          "title": "Isotopic Fractionation of Strontium in Archaeological Tooth Enamel",
+          "abstract": "Mass spectrometry traces seasonal pastoralist herd mobility across limestone plateaus and volcanic foothills during late antiquity.",
+          "year": 2021,
+          "url": "https://example.org/live/sbc05/11",
+          "doi": "10.1000/sbc05.s11",
+          "authors": [
+            "M. Author11",
+            "R. Coauthor11"
+          ]
+        },
+        {
+          "key": "sbc05_s12",
+          "id": "live-sbc05-12",
+          "source": "pubmed",
+          "title": "Thermoluminescence Dating of Windblown Loess Deposits in Steppe Basins",
+          "abstract": "Quartz grain luminescence signals establish dust accumulation pulses synchronized with Pleistocene aridification intervals.",
+          "year": 2022,
+          "url": "https://example.org/live/sbc05/12",
+          "doi": "10.1000/sbc05.s12",
+          "authors": [
+            "M. Author12",
+            "R. Coauthor12"
+          ]
+        },
+        {
+          "key": "sbc05_s13",
+          "id": "live-sbc05-13",
+          "source": "arxiv",
+          "title": "Stomatal Conductance Responses of Boreal Conifers to Vapor Pressure Deficit",
+          "abstract": "Sap-flow sensors show midday hydraulic regulation limiting transpiration across mature black spruce stands during dry summers.",
+          "year": 2023,
+          "url": "https://example.org/live/sbc05/13",
+          "doi": "10.1000/sbc05.s13",
+          "authors": [
+            "M. Author13",
+            "R. Coauthor13"
+          ]
+        },
+        {
+          "key": "sbc05_s14",
+          "id": "live-sbc05-14",
+          "source": "pubmed",
+          "title": "X-Ray Fluorescence Provenance of Medieval Stained Glass Windows",
+          "abstract": "Trace potash and cobalt ratios distinguish Rhenish forest-glass workshops from Mediterranean soda-ash imports in cathedral glazing.",
+          "year": 2024,
+          "url": "https://example.org/live/sbc05/14",
+          "doi": "10.1000/sbc05.s14",
+          "authors": [
+            "M. Author14",
+            "R. Coauthor14"
+          ]
+        },
+        {
+          "key": "sbc05_s15",
+          "id": "live-sbc05-15",
+          "source": "arxiv",
+          "title": "Tidal Resonance Amplification in Funnel-Shaped Coastal Embayments",
+          "abstract": "Harmonic gauge records demonstrate quarter-wave shoaling effects elevating spring tidal ranges along narrow shelf estuaries.",
+          "year": 2020,
+          "url": "https://example.org/live/sbc05/15",
+          "doi": "10.1000/sbc05.s15",
+          "authors": [
+            "M. Author15",
+            "R. Coauthor15"
+          ]
+        }
+      ],
+      "library_sources": [
+        {
+          "key": "sbc05_lib01",
+          "id": "lib-sbc05-01a",
+          "work_id": "work-sbc05-single",
+          "source": "arxiv",
+          "title": "Viral Gene Delivery for Retinal Ganglion Cell Axon Regeneration Promoted by Optic Nerve Ciliary Neurotrophic Signaling",
+          "abstract": "Sustained trophic expression drives retinal ganglion cell axon regeneration promoted by optic nerve ciliary neurotrophic signaling after crush.",
+          "year": 2024,
+          "url": "https://example.org/library/sbc05-01a",
+          "doi": "10.1000/sbc05.single",
+          "authors": [
+            "S. SingleCiter"
+          ]
+        },
+        {
+          "key": "sbc05_lib02",
+          "id": "lib-sbc05-01b",
+          "work_id": "work-sbc05-single",
+          "source": "pubmed",
+          "title": "STAT3 Pathway Activation in Retinal Ganglion Cell Axon Regeneration Promoted by Optic Nerve Ciliary Neurotrophic Signaling",
+          "abstract": "Suppressing feedback inhibitors enhances retinal ganglion cell axon regeneration promoted by optic nerve ciliary neurotrophic signaling in vivo.",
+          "year": 2024,
+          "url": "https://example.org/library/sbc05-01b",
+          "doi": "10.1000/sbc05.single",
+          "authors": [
+            "S. SingleCiter"
+          ]
+        },
+        {
+          "key": "sbc05_lib03",
+          "id": "lib-sbc05-03",
+          "work_id": "work-sbc05-cited",
+          "source": "pubmed",
+          "title": "Microtubule Detryosination Dynamics in Cultured Dorsal Root Ganglion Growth Cones",
+          "abstract": "Live-cell TIRF microscopy tracks plus-end polymerization pauses and kinesin cargo stalling along stabilized cytoskeletal tracks.",
+          "year": 2018,
+          "url": "https://example.org/library/sbc05-03",
+          "doi": "10.1000/sbc05.cited",
+          "authors": [
+            "U. SingleCited"
+          ]
+        }
+      ],
+      "citations": [
+        [
+          "work-sbc05-single",
+          "work-sbc05-cited"
+        ]
+      ]
+    }
+  ]
 }

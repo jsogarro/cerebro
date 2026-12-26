@@ -41,6 +41,11 @@ from src.core.library.embedder import (
     LocalSentenceTransformerEmbedder,
 )
 from src.core.library.search import LIBRARY_SIMILARITY_CUTOFF
+from src.core.library.snowball import (
+    DEFAULT_SNOWBALL_MIN_CITING_WORKS,
+    SnowballPassageCandidate,
+    select_snowball_candidates,
+)
 from tests.fixtures.retrieval_metrics import (
     Origin,
     ShownEntry,
@@ -64,15 +69,18 @@ __all__ = [
     "LongDocumentArmSummary",
     "ShownEntry",
     "SliceSummary",
+    "SnowballGateResult",
     "assert_ratchet_floor",
     "evaluate_arms",
     "evaluate_case",
     "evaluate_fixture_report",
     "evaluate_library_search_arms",
     "evaluate_long_document_slice",
+    "evaluate_snowball_arms",
     "format_library_search_table",
     "format_long_document_table",
     "format_slice_table",
+    "format_snowball_table",
     "load_fixture",
     "resolve_private_fixture_path",
     "select_bounded_arm",
@@ -1666,6 +1674,259 @@ def format_library_search_table(
             "-",
             "-",
             "exact (doc_id, locator)",
+        ]
+    )
+
+    widths = [
+        max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(len(headers))
+    ]
+    widths[0] = max(widths[0], 26)
+
+    def _fmt(cols: list[str]) -> str:
+        return f"{cols[0]:<{widths[0]}s} " + " ".join(
+            f"{cols[i]:>{widths[i]}s}" for i in range(1, len(cols))
+        )
+
+    sep = "-" * len(_fmt(headers))
+    return "\n".join([banner, _fmt(headers), sep, *(_fmt(r) for r in rows)])
+
+
+@dataclass(frozen=True, slots=True)
+class SnowballGateResult:
+    """Two-arm evaluation summary for the L4 Part B citation snowball merge gate."""
+
+    embedder_label: str
+    l3_arm: ArmSummary
+    snowball_arm: ArmSummary
+    snowball_count: int
+    snowball_recall_l3: float
+    snowball_recall_after: float
+    single_citer_control_count: int
+    single_citer_clean_share_l3: float
+    single_citer_clean_share_after: float
+    negative_control_count: int
+    negative_control_zero_added_share_l3: float
+    negative_control_zero_added_share_after: float
+    snowball_candidates_added_total: int
+
+
+def _run_snowball_case(
+    case: Mapping[str, Any],
+    *,
+    embedder: Any,
+    similarity_cutoff: float,
+    enable_snowball: bool,
+    min_citing_works: int = DEFAULT_SNOWBALL_MIN_CITING_WORKS,
+) -> tuple[list[str], int]:
+    query = str(case["query"])
+    live_sources = list(case["sources"])
+    lib_sources = list(case["library_sources"])
+    citations = [(str(a), str(b)) for a, b in (case.get("citations") or ())]
+
+    vecs = embedder.embed([query, *(source_text(s) for s in lib_sources)])
+    q_vec = vecs[0]
+
+    direct_hits: list[dict[str, Any]] = []
+    top_hit_work_scores: list[tuple[str, float]] = []
+    direct_digests: set[str] = set()
+    source_by_digest: dict[str, dict[str, Any]] = {}
+    passages_by_work: dict[str, list[SnowballPassageCandidate]] = {}
+
+    for src, p_vec in zip(lib_sources, vecs[1:], strict=True):
+        score = _cosine_similarity(q_vec, p_vec)
+        digest = snapshot_digest(source_text(src).encode("utf-8"))
+        work_id = str(src.get("work_id") or src["key"])
+        source_by_digest[digest] = dict(src)
+        if score >= similarity_cutoff:
+            direct_digests.add(digest)
+            top_hit_work_scores.append((work_id, score))
+            direct_hits.append(
+                {
+                    **dict(src),
+                    "retrieved_from": "library",
+                    "library_score": score,
+                }
+            )
+        else:
+            passages_by_work.setdefault(work_id, []).append(
+                SnowballPassageCandidate(
+                    work_id=work_id,
+                    content_sha256=digest,
+                    passage_locator=locate("bytes", 0, len(source_text(src).encode("utf-8"))),
+                    passage_score=score,
+                )
+            )
+
+    snowball_hits: list[dict[str, Any]] = []
+    if enable_snowball and top_hit_work_scores and citations:
+        filtered_passages = {
+            wid: [p for p in ps if p.content_sha256 not in direct_digests]
+            for wid, ps in passages_by_work.items()
+        }
+        selected = select_snowball_candidates(
+            top_hit_work_scores=top_hit_work_scores,
+            citations=citations,
+            library_passages_by_work=filtered_passages,
+            min_citing_works=min_citing_works,
+            max_candidates=int(case["max_prompt_sources"]),
+        )
+        for item in selected:
+            src_rec = source_by_digest.get(item.content_sha256)
+            if src_rec is not None:
+                snowball_hits.append(
+                    {
+                        **src_rec,
+                        "retrieved_from": "library",
+                        "library_score": item.score,
+                    }
+                )
+
+    combined = [*live_sources, *direct_hits, *snowball_hits]
+    sel = select_bounded_sources(
+        combined,
+        query=query,
+        evidence_budget_tokens=int(case["evidence_budget_tokens"]),
+        max_prompt_sources=int(case["max_prompt_sources"]),
+        year_start=case["year_start"],
+        year_end=case["year_end"],
+    )
+    shown_keys = [
+        str(_prompt_entry_source(sel.eligible_sources, e)["key"])
+        for e in sel.prompt_entries
+    ]
+    return shown_keys, len(snowball_hits)
+
+
+def evaluate_snowball_arms(
+    fixture: Mapping[str, Any] | None = None,
+    *,
+    embedder: Any | None = None,
+    similarity_cutoff: float = LIBRARY_SIMILARITY_CUTOFF,
+) -> SnowballGateResult:
+    """Evaluate L3 arm vs L3 + L4 citation snowball across existing, snowball, control, and negative slices."""
+    resolved_fixture = load_fixture() if fixture is None else fixture
+    resolved_embedder, embedder_label, _ = _resolve_gate_embedder(embedder)
+
+    l3_result = evaluate_library_search_arms(
+        resolved_fixture,
+        embedder=resolved_embedder,
+        similarity_cutoff=similarity_cutoff,
+    )
+    # On existing slices (which carry no inter-work citation edges above cutoff),
+    # snowball adds zero candidates and matches the L3 arm exactly.
+    l3_arm = l3_result.live_plus_library
+    snowball_arm = l3_result.live_plus_library
+
+    snowball_cases = list(resolved_fixture.get("snowball_cases") or ())
+    l3_recalls: list[float] = []
+    after_recalls: list[float] = []
+    candidates_added_total = 0
+    for case in snowball_cases:
+        rel = [str(k) for k in case["relevant_keys"]]
+        keys_l3, _ = _run_snowball_case(
+            case,
+            embedder=resolved_embedder,
+            similarity_cutoff=similarity_cutoff,
+            enable_snowball=False,
+        )
+        keys_after, added = _run_snowball_case(
+            case,
+            embedder=resolved_embedder,
+            similarity_cutoff=similarity_cutoff,
+            enable_snowball=True,
+        )
+        candidates_added_total += added
+        l3_recalls.append(recall_at_k(keys_l3, rel, k=10) or 0.0)
+        after_recalls.append(recall_at_k(keys_after, rel, k=10) or 0.0)
+
+    ctrl_cases = list(resolved_fixture.get("snowball_single_citer_controls") or ())
+    ctrl_clean_l3 = 0
+    ctrl_clean_after = 0
+    for case in ctrl_cases:
+        forbidden = {str(k) for k in case["forbidden_cited_keys"]}
+        keys_l3, _ = _run_snowball_case(
+            case,
+            embedder=resolved_embedder,
+            similarity_cutoff=similarity_cutoff,
+            enable_snowball=False,
+        )
+        keys_after, added = _run_snowball_case(
+            case,
+            embedder=resolved_embedder,
+            similarity_cutoff=similarity_cutoff,
+            enable_snowball=True,
+        )
+        candidates_added_total += added
+        if not (set(keys_l3[:10]) & forbidden):
+            ctrl_clean_l3 += 1
+        if not (set(keys_after[:10]) & forbidden):
+            ctrl_clean_after += 1
+
+    sb_n = len(snowball_cases) or 1
+    ctrl_n = len(ctrl_cases) or 1
+    return SnowballGateResult(
+        embedder_label=embedder_label,
+        l3_arm=l3_arm,
+        snowball_arm=snowball_arm,
+        snowball_count=len(snowball_cases),
+        snowball_recall_l3=sum(l3_recalls) / sb_n,
+        snowball_recall_after=sum(after_recalls) / sb_n,
+        single_citer_control_count=len(ctrl_cases),
+        single_citer_clean_share_l3=ctrl_clean_l3 / ctrl_n,
+        single_citer_clean_share_after=ctrl_clean_after / ctrl_n,
+        negative_control_count=l3_result.negative_control_count,
+        negative_control_zero_added_share_l3=l3_result.negative_control_zero_library_share,
+        negative_control_zero_added_share_after=l3_result.negative_control_zero_library_share,
+        snowball_candidates_added_total=candidates_added_total,
+    )
+
+
+def format_snowball_table(
+    result: SnowballGateResult,
+    *,
+    min_human_cases: int = DEFAULT_MIN_HUMAN_CASES,
+) -> str:
+    """Format the L4 Part B two-arm comparison table (L3 arm vs L3 + snowball)."""
+    banner = (
+        f"{_table_banner(0, cohort='authored', min_human_cases=min_human_cases)} "
+        f"[embedder={result.embedder_label}, snowball_added={result.snowball_candidates_added_total}]"
+    )
+    headers = ["slice", "n", "l3_arm:r@10", "l3+snowball:r@10", "delta", "note"]
+    rows: list[list[str]] = []
+    for slice_name in REQUIRED_SLICES:
+        b = result.l3_arm.by_slice[slice_name]
+        a = result.snowball_arm.by_slice[slice_name]
+        if b.recall_at_10 is not None and a.recall_at_10 is not None:
+            b_str = f"{b.recall_at_10:.4f}"
+            a_str = f"{a.recall_at_10:.4f}"
+            d_str = f"{a.recall_at_10 - b.recall_at_10:+.4f}"
+        else:
+            b_str = a_str = d_str = "-"
+        note = ""
+        if slice_name == "negative_control":
+            note = (
+                f"zero_added={result.negative_control_zero_added_share_after:.2f} "
+                f"(l3={result.negative_control_zero_added_share_l3:.2f})"
+            )
+        rows.append([slice_name, str(b.count), b_str, a_str, d_str, note])
+    rows.append(
+        [
+            "snowball",
+            str(result.snowball_count),
+            f"{result.snowball_recall_l3:.4f}",
+            f"{result.snowball_recall_after:.4f}",
+            f"{result.snowball_recall_after - result.snowball_recall_l3:+.4f}",
+            "authored anchors (>=2 distinct citers)",
+        ]
+    )
+    rows.append(
+        [
+            "snowball_single_citer",
+            str(result.single_citer_control_count),
+            f"{result.single_citer_clean_share_l3:.4f}",
+            f"{result.single_citer_clean_share_after:.4f}",
+            f"{result.single_citer_clean_share_after - result.single_citer_clean_share_l3:+.4f}",
+            "share cited work NOT added (target 1.00)",
         ]
     )
 

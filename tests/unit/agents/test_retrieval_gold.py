@@ -2413,3 +2413,65 @@ def test_library_search_removing_cutoff_fails_negative_control_gate() -> None:
     fixture = load_fixture()
     no_cutoff = evaluate_library_search_arms(fixture, similarity_cutoff=0.0)
     assert no_cutoff.negative_control_zero_library_share < 0.80
+
+
+# --- L4 Part B citation snowball evaluation gate ---
+
+
+def test_citation_snowball_two_arms_meet_l4_part_b_gate() -> None:
+    """L4 Part B evaluation gate: L3 arm vs L3 + citation snowball across existing, snowball, single-citer control, and negative_control slices."""
+    import sys
+
+    from tests.fixtures.retrieval_harness import (
+        evaluate_snowball_arms,
+        format_snowball_table,
+    )
+
+    fixture = load_fixture()
+    snowball_cases = fixture["snowball_cases"]
+    single_citer_controls = fixture["snowball_single_citer_controls"]
+
+    assert len(snowball_cases) >= 10
+    for case in snowball_cases:
+        assert case["slice"] == "snowball"
+        assert case["label_source"] == "authored"
+        live_keys = {str(s["key"]) for s in case["sources"]}
+        lib_keys = {str(s["key"]) for s in case["library_sources"]}
+        for rel_key in case["relevant_keys"]:
+            assert rel_key in lib_keys
+            assert rel_key not in live_keys
+
+    assert len(single_citer_controls) >= 5
+    for case in single_citer_controls:
+        assert case["slice"] == "snowball_single_citer"
+        assert case["label_source"] == "authored"
+        assert len(case["forbidden_cited_keys"]) >= 1
+
+    result = evaluate_snowball_arms(fixture)
+    table = format_snowball_table(
+        result, min_human_cases=fixture["min_human_cases_for_claims"]
+    )
+    sys.stdout.write("\n" + table + "\n")
+    assert "snowball" in table
+
+    # No existing slice lower than L3 arm.
+    for slice_name in REQUIRED_SLICES:
+        l3_s = result.l3_arm.by_slice[slice_name]
+        sb_s = result.snowball_arm.by_slice[slice_name]
+        if l3_s.recall_at_10 is not None:
+            assert sb_s.recall_at_10 is not None
+            assert sb_s.recall_at_10 >= l3_s.recall_at_10 - 1e-4
+
+    # snowball recall@10 gain >= 0.20 absolute over L3 arm.
+    assert result.snowball_recall_after >= result.snowball_recall_l3 + 0.20
+
+    # Single-citer controls: share with cited work not added == 1.0 in both arms.
+    assert result.single_citer_clean_share_l3 == pytest.approx(1.0)
+    assert result.single_citer_clean_share_after == pytest.approx(1.0)
+
+    # negative_control: share with zero added candidates not lower than L3 arm.
+    assert (
+        result.negative_control_zero_added_share_after
+        >= result.negative_control_zero_added_share_l3 - 1e-4
+    )
+
