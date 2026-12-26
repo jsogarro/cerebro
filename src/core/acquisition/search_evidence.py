@@ -34,7 +34,10 @@ from src.core.claims.run_citations import evidence_from_row
 from src.core.contracts.base import _thaw_json_value
 from src.core.contracts.provenance import Evidence, ToolInvocation
 from src.core.contracts.redaction import redact
-from src.core.observability import work_identity_resolution_failures_total
+from src.core.observability import (
+    citation_edge_ingestion_failures_total,
+    work_identity_resolution_failures_total,
+)
 from src.core.secret_settings import configured_secret_map
 from src.core.tools.secrets import (
     MappingSecretProvider,
@@ -46,6 +49,10 @@ from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.evidence_repository import EvidenceRepository
 from src.repositories.work_repository import WorkRepository
 
+from .citation_edges import (
+    CROSSREF_RESOLVE_DOI_TOOL,
+    ingest_crossref_evidence_citations,
+)
 from .fetch_tool import SourceFetchOutput
 from .passages import DEFAULT_WINDOW_CHARS, ReadPassage
 from .search_result import (
@@ -351,6 +358,7 @@ class SearchEvidenceRecorder:
             ensure_ascii=False,
         ).encode("utf-8")
         replay_id = retrieved_source_evidence_id(invocation, source_uri, content)
+        resolved_evidence_id = replay_id
         try:
             async with tenant_session(
                 self._session_factory, organization_id
@@ -364,11 +372,48 @@ class SearchEvidenceRecorder:
                     media_type="application/json",
                 )
                 await session.commit()
+                if evidence is not None:
+                    resolved_evidence_id = evidence.evidence_id
         except IntegrityError:
-            if await self._exists(invocation, organization_id, source_uri, content):
-                return replay_id
-            raise
-        return replay_id if evidence is None else evidence.evidence_id
+            if not await self._exists(invocation, organization_id, source_uri, content):
+                raise
+        if (
+            invocation.tool_name == CROSSREF_RESOLVE_DOI_TOOL
+            and organization_id is not None
+        ):
+            await self._ingest_citation_edges_isolated(
+                evidence_id=resolved_evidence_id,
+                organization_id=organization_id,
+            )
+        return resolved_evidence_id
+
+    async def _ingest_citation_edges_isolated(
+        self,
+        *,
+        evidence_id: str,
+        organization_id: str,
+    ) -> None:
+        try:
+            async with tenant_session(
+                self._session_factory, organization_id
+            ) as session:
+                await ingest_crossref_evidence_citations(
+                    session,
+                    store=self._store,
+                    evidence_id=evidence_id,
+                    organization_id=organization_id,
+                    secret_provider=self._secret_provider,
+                    clock=self._clock,
+                )
+                await session.commit()
+        except Exception as error:  # slop-ok: swallowed-exception citation graph ingestion must never lose the recorded Crossref evidence row; counted and logged
+            citation_edge_ingestion_failures_total.inc()
+            logger.warning(
+                "citation_edge_ingestion_failed",
+                evidence_id=evidence_id,
+                error=type(error).__name__,
+                exc_info=True,
+            )
 
     async def record_fetched(
         self,

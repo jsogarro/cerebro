@@ -210,6 +210,7 @@ class WorkRepository:
         content_sha256: str,
         source_uri: str | None = None,
         run_id: str | None = None,
+        link_snapshot: bool = True,
     ) -> WorkResolutionResult:
         """Resolve ``record`` to a work, attach new identifiers, and link its snapshot.
 
@@ -268,11 +269,15 @@ class WorkRepository:
                 last_error = error
                 continue
 
-            snapshot_linked = await self._ensure_snapshot_link(
-                org_id=org_id,
-                work_id=work_id,
-                digest=digest,
-                snapshot=snapshot,
+            snapshot_linked = (
+                await self._ensure_snapshot_link(
+                    org_id=org_id,
+                    work_id=work_id,
+                    digest=digest,
+                    snapshot=snapshot,
+                )
+                if link_snapshot
+                else False
             )
             return WorkResolutionResult(
                 status=decision.status,
