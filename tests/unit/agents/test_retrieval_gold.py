@@ -2509,3 +2509,38 @@ def test_entity_boost_zero_boost_misses_l6b_entity_gate() -> None:
     no_boost = evaluate_entity_boost_arms(fixture, entity_match_boost=0.0)
     assert no_boost.entity_l6b_mrr == pytest.approx(no_boost.entity_l3_mrr)
     assert no_boost.entity_l6b_mrr < no_boost.entity_l3_mrr + 0.10
+
+
+def test_entity_boost_disabled_lookup_misses_l6b_entity_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Disabling production entity lookup must eliminate the entity MRR gain."""
+    from src.repositories.passage_entity_repository import PassageEntityRepository
+    from tests.fixtures.retrieval_harness import evaluate_entity_boost_arms
+
+    calls = 0
+
+    async def empty_lookup(
+        _self: Any,
+        _normalized_candidates: Any,
+        *,
+        organization_id: Any,
+    ) -> frozenset[Any]:
+        nonlocal calls
+        del organization_id
+        calls += 1
+        return frozenset()
+
+    monkeypatch.setattr(
+        PassageEntityRepository,
+        "find_passage_ids_matching_entities",
+        empty_lookup,
+    )
+
+    fixture = load_fixture()
+    disabled = evaluate_entity_boost_arms(fixture)
+    assert calls > 0, (
+        "gold gate never invoked PassageEntityRepository.find_passage_ids_matching_entities"
+    )
+    assert disabled.entity_l6b_mrr == pytest.approx(disabled.entity_l3_mrr)
+    assert disabled.entity_l6b_mrr < disabled.entity_l3_mrr + 0.10

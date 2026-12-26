@@ -8,11 +8,20 @@ import json
 import math
 import os
 import sys
+import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, TypeGuard, get_args
+
+from sqlalchemy.ext.asyncio import (
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+from sqlalchemy.pool import StaticPool
 
 from src.core.acquisition.passages import (
     ReadPassage,
@@ -34,7 +43,9 @@ from src.core.acquisition.search_result import (
     source_text,
     tokenize,
 )
+from src.core.acquisition.sources import SourceType
 from src.core.budget import estimate_prompt_tokens
+from src.core.contracts import Run, RunStatus
 from src.core.contracts.redaction import snapshot_digest
 from src.core.library.embedder import (
     EMBEDDING_DIMENSIONS,
@@ -44,8 +55,23 @@ from src.core.library.search import (
     DEFAULT_LIBRARY_SEARCH_K,
     LIBRARY_ENTITY_MATCH_BOOST,
     LIBRARY_SIMILARITY_CUTOFF,
-    extract_query_entity_candidates,
+    LibrarySearchInput,
+    SessionLibrarySearchBackend,
 )
+from src.models.db.base import Base
+from src.models.db.passage_entity import (
+    MAX_ENTITY_SPAN_CHARS,
+    MIN_ENTITY_SPAN_CHARS,
+)
+from src.repositories.library_passage_repository import (
+    LibraryPassageRepository,
+    PublicPassageRecord,
+)
+from src.repositories.passage_entity_repository import (
+    PassageEntityRecord,
+    PassageEntityRepository,
+)
+from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 from tests.fixtures.retrieval_metrics import (
     Origin,
     ShownEntry,
@@ -1241,6 +1267,8 @@ _CONCEPT_CLUSTERS: tuple[frozenset[str], ...] = (
 class _DeterministicOfflineEmbedder:
     """Text-only deterministic embedder for CI mechanics checks (no network or labels)."""
 
+    embedding_space: str = "offline-stub-embedder"
+
     def embed(self, texts: Sequence[str]) -> list[list[float]]:
         import hashlib
 
@@ -1711,51 +1739,186 @@ class EntityBoostGateResult:
     negative_control_zero_library_share_l6b: float
 
 
+class _CachingEmbedder:
+    """Wrap an embedder with ``embedding_space`` and per-text vector memoization."""
+
+    def __init__(self, inner: Any, embedding_space: str) -> None:
+        self._inner = inner
+        self.embedding_space = embedding_space
+        self._cache: dict[str, list[float]] = {}
+
+    def embed(self, texts: Sequence[str]) -> list[list[float]]:
+        missing = [t for t in dict.fromkeys(texts) if t not in self._cache]
+        if missing:
+            for text, vec in zip(missing, self._inner.embed(missing), strict=True):
+                self._cache[text] = list(vec)
+        return [list(self._cache[t]) for t in texts]
+
+
 @dataclass(frozen=True, slots=True)
-class _EntitySearchParams:
-    embedder: Any
-    similarity_cutoff: float
-    k: int
-    entity_match_boost: float
+class _SeededCaseLibrary:
+    org_id: uuid.UUID
+    run_id: str
+    now: datetime
+    public_by_handle: dict[tuple[str, str], Mapping[str, Any]]
 
 
-def _select_library_candidates_with_entity_boost(
-    query: str,
-    library_sources: Sequence[Mapping[str, Any]],
-    params: _EntitySearchParams,
-) -> list[dict[str, Any]]:
-    if not library_sources or params.k <= 0:
-        return []
-    vecs = params.embedder.embed([query, *(source_text(s) for s in library_sources)])
-    q_vec = vecs[0]
-    query_candidates = (
-        extract_query_entity_candidates(query)
-        if params.entity_match_boost > 0.0
-        else frozenset()
-    )
-    ranked: list[tuple[float, float, str, Mapping[str, Any]]] = []
-    for src, p_vec in zip(library_sources, vecs[1:], strict=True):
-        sim = _cosine_similarity(q_vec, p_vec)
-        if sim < params.similarity_cutoff:
-            continue
-        has_entity_match = bool(query_candidates) and any(
-            str(ent.get("normalized") or "") in query_candidates
-            for ent in (src.get("entities") or ())
+def _entity_span_for_fixture(text: str, normalized: str) -> tuple[int, int]:
+    lowered = text.lower()
+    idx = lowered.find(normalized)
+    if idx >= 0:
+        return idx, idx + len(normalized)
+    return 0, len(normalized)
+
+
+async def _seed_case_public_library(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    embedder: _CachingEmbedder,
+    public_sources: Sequence[Mapping[str, Any]],
+    public_embeddings: Sequence[Sequence[float]] | None = None,
+) -> _SeededCaseLibrary:
+    org_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    run_id = f"gold-{org_id.hex[:12]}"
+    now = datetime.now(UTC)
+
+    vecs = (
+        list(public_embeddings)
+        if public_embeddings is not None
+        else (
+            embedder.embed([source_text(s) for s in public_sources])
+            if public_sources
+            else []
         )
-        rank_score = sim + params.entity_match_boost if has_entity_match else sim
-        ranked.append((rank_score, sim, str(src["key"]), src))
+    )
+    public_by_handle: dict[tuple[str, str], Mapping[str, Any]] = {}
+    passage_records: list[PublicPassageRecord] = []
+    for src, vec in zip(public_sources, vecs, strict=True):
+        raw = source_text(src).encode("utf-8")
+        digest = snapshot_digest(raw)
+        locator = locate("bytes", 0, len(raw))
+        public_by_handle[(digest, locator)] = src
+        passage_records.append(
+            PublicPassageRecord(
+                content_sha256=digest,
+                locator=locator,
+                passage_sha256=digest,
+                source_type=SourceType.SEARCH_RESULT.value,
+                embedding=vec,
+                embedding_space=embedder.embedding_space,
+                first_seen_run_id=run_id,
+            )
+        )
 
-    ranked.sort(key=lambda item: (-item[0], -item[1], item[2]))
-    return [
-        {**dict(src), "retrieved_from": "library", "library_score": sim}
-        for _rank_score, sim, _key, src in ranked[: params.k]
-    ]
+    async with session_factory() as session:
+        await RunLifecycleRepository(session).create_run(
+            Run(
+                run_id=run_id,
+                tenant_id=str(org_id),
+                workflow_definition_id="research.single-worker",
+                workflow_definition_version="1",
+                routing_policy_id="research.single-worker.policy",
+                routing_policy_version="1",
+                idempotency_key=f"idem-{run_id}",
+                requested_by=str(user_id),
+                status=RunStatus.RUNNING,
+                created_at=now,
+                updated_at=now,
+                started_at=now,
+            ),
+            organization_id=org_id,
+        )
+        if passage_records:
+            passage_repo = LibraryPassageRepository(session)
+            await passage_repo.upsert_public_passages(
+                passage_records, organization_id=org_id
+            )
+            stored = await passage_repo.list_passages(
+                organization_id=org_id, embedding_space=embedder.embedding_space
+            )
+            pid_by_handle = {(p.content_sha256, p.locator): p.id for p in stored}
+            entity_records: list[PassageEntityRecord] = []
+            for (digest, locator), src in public_by_handle.items():
+                pid = pid_by_handle.get((digest, locator))
+                if pid is None:
+                    continue
+                full_text = source_text(src)
+                for ent in src.get("entities") or ():
+                    norm = " ".join(str(ent.get("normalized") or "").lower().split())
+                    if not (
+                        MIN_ENTITY_SPAN_CHARS <= len(norm) <= MAX_ENTITY_SPAN_CHARS
+                    ):
+                        continue
+                    start, end = _entity_span_for_fixture(full_text, norm)
+                    entity_records.append(
+                        PassageEntityRecord(
+                            passage_id=pid,
+                            type=str(ent["type"]),
+                            start=start,
+                            end=end,
+                            surface_sha256=snapshot_digest(norm.encode("utf-8")),
+                            normalized=norm,
+                            extractor="gold-fixture",
+                            extractor_version="gold-v1",
+                        )
+                    )
+            if entity_records:
+                await PassageEntityRepository(session).upsert_entities(
+                    entity_records, organization_id=org_id
+                )
+        await session.commit()
+
+    return _SeededCaseLibrary(
+        org_id=org_id,
+        run_id=run_id,
+        now=now,
+        public_by_handle=public_by_handle,
+    )
 
 
-def _evaluate_entity_cases(
+async def _search_seeded_public_library(
+    session_factory: async_sessionmaker[AsyncSession],
+    seeded: _SeededCaseLibrary,
+    *,
+    query: str,
+    embedder: _CachingEmbedder,
+    similarity_cutoff: float,
+    k: int,
+    entity_match_boost: float,
+) -> list[dict[str, Any]]:
+    if not seeded.public_by_handle or k <= 0:
+        return []
+    backend = SessionLibrarySearchBackend(
+        session_factory=session_factory,
+        organization_id=seeded.org_id,
+        embedder=embedder,
+        clock=lambda: seeded.now,
+        similarity_cutoff=similarity_cutoff,
+        entity_match_boost=entity_match_boost,
+    )
+    response = await backend.search(
+        run_id=seeded.run_id,
+        request=LibrarySearchInput(query=query, k=k, include_uploads=False),
+    )
+    candidates: list[dict[str, Any]] = []
+    for hit in response["hits"]:
+        src = seeded.public_by_handle[(hit["content_sha256"], hit["passage_locator"])]
+        candidates.append(
+            {
+                **dict(src),
+                "retrieved_from": "library",
+                "library_score": float(hit["score"]),
+            }
+        )
+    return candidates
+
+
+async def _evaluate_entity_cases_async(
+    session_factory: async_sessionmaker[AsyncSession],
     cases: Sequence[Mapping[str, Any]],
     *,
-    embedder: Any,
+    embedder: _CachingEmbedder,
     similarity_cutoff: float,
     entity_match_boost: float,
 ) -> tuple[float, float, float, float]:
@@ -1769,20 +1932,24 @@ def _evaluate_entity_cases(
         live_sources = list(case["sources"])
         lib_sources = list(case["library_sources"])
         lib_k = int(case.get("library_k", DEFAULT_LIBRARY_SEARCH_K))
+        seeded = await _seed_case_public_library(
+            session_factory,
+            embedder=embedder,
+            public_sources=lib_sources,
+        )
 
         for boost_val, r_list, m_list in (
             (0.0, l3_recalls, l3_mrrs),
             (entity_match_boost, l6_recalls, l6_mrrs),
         ):
-            lib_hits = _select_library_candidates_with_entity_boost(
-                query,
-                lib_sources,
-                _EntitySearchParams(
-                    embedder=embedder,
-                    similarity_cutoff=similarity_cutoff,
-                    k=lib_k,
-                    entity_match_boost=boost_val,
-                ),
+            lib_hits = await _search_seeded_public_library(
+                session_factory,
+                seeded,
+                query=query,
+                embedder=embedder,
+                similarity_cutoff=similarity_cutoff,
+                k=lib_k,
+                entity_match_boost=boost_val,
             )
             sel = select_bounded_sources(
                 [*live_sources, *lib_hits],
@@ -1808,36 +1975,13 @@ def _evaluate_entity_cases(
     )
 
 
-def _existing_case_entity_boost_arm(
+def _select_existing_case_shown(
     case: Mapping[str, Any],
-    ctx: _LibraryArmContext,
-    *,
-    entity_match_boost: float,
+    lib_candidates: Sequence[Mapping[str, Any]],
 ) -> list[ShownEntry]:
-    query = str(case["query"])
-    live_sources = list(case["sources"])
-    slice_name = str(case["slice"])
-    if slice_name == "paraphrase":
-        lib_candidates = _select_library_candidates_with_entity_boost(
-            query,
-            live_sources,
-            _EntitySearchParams(
-                embedder=ctx.embedder,
-                similarity_cutoff=ctx.similarity_cutoff,
-                k=DEFAULT_LIBRARY_SEARCH_K,
-                entity_match_boost=entity_match_boost,
-            ),
-        )
-    elif slice_name == "negative_control":
-        lib_candidates = _negative_control_library_candidates(
-            str(case["id"]), query, ctx
-        )
-    else:
-        lib_candidates = []
-
     result = select_bounded_sources(
-        [*live_sources, *lib_candidates],
-        query=query,
+        [*case["sources"], *lib_candidates],
+        query=str(case["query"]),
         evidence_budget_tokens=int(case["evidence_budget_tokens"]),
         max_prompt_sources=int(case["max_prompt_sources"]),
         year_start=case["year_start"],
@@ -1859,71 +2003,117 @@ def _existing_case_entity_boost_arm(
     return shown
 
 
-def evaluate_entity_boost_arms(
-    fixture: Mapping[str, Any] | None = None,
+async def _evaluate_entity_boost_arms_async(
+    resolved_fixture: Mapping[str, Any],
     *,
-    embedder: Any | None = None,
-    similarity_cutoff: float = LIBRARY_SIMILARITY_CUTOFF,
-    entity_match_boost: float = LIBRARY_ENTITY_MATCH_BOOST,
+    embedder: _CachingEmbedder,
+    embedder_label: str,
+    is_stub: bool,
+    similarity_cutoff: float,
+    entity_match_boost: float,
 ) -> EntityBoostGateResult:
-    """Evaluate L3 (no entity boost) vs L6 Part B (with entity boost) across all gate slices."""
-    resolved_fixture = load_fixture() if fixture is None else fixture
-    resolved_embedder, embedder_label, is_stub = _resolve_gate_embedder(embedder)
-    cases = list(resolved_fixture["cases"])
-    neg_lib = resolved_fixture.get("negative_control_library") or {}
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
-    l3_ctx = _LibraryArmContext(
-        neg_lib=neg_lib,
-        embedder=resolved_embedder,
-        is_stub=is_stub,
-        similarity_cutoff=similarity_cutoff,
-        over_cutoff_counter=[0],
-    )
-    l6_ctx = _LibraryArmContext(
-        neg_lib=neg_lib,
-        embedder=resolved_embedder,
-        is_stub=is_stub,
-        similarity_cutoff=similarity_cutoff,
-        over_cutoff_counter=[0],
-    )
-
-    arm_summaries = evaluate_arms(
-        cases,
-        {
-            "l3": lambda c: _existing_case_entity_boost_arm(
-                c, l3_ctx, entity_match_boost=0.0
-            ),
-            "l6b": lambda c: _existing_case_entity_boost_arm(
-                c, l6_ctx, entity_match_boost=entity_match_boost
-            ),
-        },
-    )
-    l3_arm = arm_summaries["l3"]
-    l6b_arm = arm_summaries["l6b"]
-
-    neg_l3 = [r for r in l3_arm.case_results if r.slice_name == "negative_control"]
-    neg_l6 = [r for r in l6b_arm.case_results if r.slice_name == "negative_control"]
-    neg_n = len(neg_l3) or 1
-    zero_l3 = (
-        sum(
-            1 for r in neg_l3 if all(origin != "library" for _, origin in r.shown_items)
+    try:
+        cases = list(resolved_fixture["cases"])
+        neg_lib = resolved_fixture.get("negative_control_library") or {}
+        neg_ctx = _LibraryArmContext(
+            neg_lib=neg_lib,
+            embedder=embedder,
+            is_stub=is_stub,
+            similarity_cutoff=similarity_cutoff,
+            over_cutoff_counter=[0],
         )
-        / neg_n
-    )
-    zero_l6 = (
-        sum(
-            1 for r in neg_l6 if all(origin != "library" for _, origin in r.shown_items)
-        )
-        / neg_n
-    )
 
-    entity_cases = list(resolved_fixture.get("entity_cases") or ())
-    ent_l3_r10, ent_l6_r10, ent_l3_mrr, ent_l6_mrr = _evaluate_entity_cases(
-        entity_cases,
-        embedder=resolved_embedder,
-        similarity_cutoff=similarity_cutoff,
-        entity_match_boost=entity_match_boost,
-    )
+        l3_candidates_by_id: dict[str, list[dict[str, Any]]] = {}
+        l6_candidates_by_id: dict[str, list[dict[str, Any]]] = {}
+        for case in cases:
+            case_id = str(case["id"])
+            slice_name = str(case["slice"])
+            query = str(case["query"])
+            if slice_name == "paraphrase":
+                seeded = await _seed_case_public_library(
+                    session_factory,
+                    embedder=embedder,
+                    public_sources=list(case["sources"]),
+                )
+                l3_candidates_by_id[case_id] = await _search_seeded_public_library(
+                    session_factory,
+                    seeded,
+                    query=query,
+                    embedder=embedder,
+                    similarity_cutoff=similarity_cutoff,
+                    k=DEFAULT_LIBRARY_SEARCH_K,
+                    entity_match_boost=0.0,
+                )
+                l6_candidates_by_id[case_id] = await _search_seeded_public_library(
+                    session_factory,
+                    seeded,
+                    query=query,
+                    embedder=embedder,
+                    similarity_cutoff=similarity_cutoff,
+                    k=DEFAULT_LIBRARY_SEARCH_K,
+                    entity_match_boost=entity_match_boost,
+                )
+            elif slice_name == "negative_control":
+                neg_cands = _negative_control_library_candidates(
+                    case_id, query, neg_ctx
+                )
+                l3_candidates_by_id[case_id] = neg_cands
+                l6_candidates_by_id[case_id] = neg_cands
+            else:
+                l3_candidates_by_id[case_id] = []
+                l6_candidates_by_id[case_id] = []
+
+        arm_summaries = evaluate_arms(
+            cases,
+            {
+                "l3": lambda c: _select_existing_case_shown(
+                    c, l3_candidates_by_id[str(c["id"])]
+                ),
+                "l6b": lambda c: _select_existing_case_shown(
+                    c, l6_candidates_by_id[str(c["id"])]
+                ),
+            },
+        )
+        l3_arm = arm_summaries["l3"]
+        l6b_arm = arm_summaries["l6b"]
+
+        neg_l3 = [r for r in l3_arm.case_results if r.slice_name == "negative_control"]
+        neg_l6 = [r for r in l6b_arm.case_results if r.slice_name == "negative_control"]
+        neg_n = len(neg_l3) or 1
+        zero_l3 = (
+            sum(
+                1
+                for r in neg_l3
+                if all(origin != "library" for _, origin in r.shown_items)
+            )
+            / neg_n
+        )
+        zero_l6 = (
+            sum(
+                1
+                for r in neg_l6
+                if all(origin != "library" for _, origin in r.shown_items)
+            )
+            / neg_n
+        )
+
+        entity_cases = list(resolved_fixture.get("entity_cases") or ())
+        ent_l3_r10, ent_l6_r10, ent_l3_mrr, ent_l6_mrr = (
+            await _evaluate_entity_cases_async(
+                session_factory,
+                entity_cases,
+                embedder=embedder,
+                similarity_cutoff=similarity_cutoff,
+                entity_match_boost=entity_match_boost,
+            )
+        )
+    finally:
+        await engine.dispose()
 
     return EntityBoostGateResult(
         embedder_label=embedder_label,
@@ -1937,6 +2127,30 @@ def evaluate_entity_boost_arms(
         negative_control_count=len(neg_l3),
         negative_control_zero_library_share_l3=zero_l3,
         negative_control_zero_library_share_l6b=zero_l6,
+    )
+
+
+def evaluate_entity_boost_arms(
+    fixture: Mapping[str, Any] | None = None,
+    *,
+    embedder: Any | None = None,
+    similarity_cutoff: float = LIBRARY_SIMILARITY_CUTOFF,
+    entity_match_boost: float = LIBRARY_ENTITY_MATCH_BOOST,
+) -> EntityBoostGateResult:
+    """Evaluate L3 (no entity boost) vs L6 Part B (with entity boost) across all gate slices."""
+    resolved_fixture = load_fixture() if fixture is None else fixture
+    resolved_embedder, embedder_label, is_stub = _resolve_gate_embedder(embedder)
+    embedding_space = str(getattr(resolved_embedder, "embedding_space", embedder_label))
+    caching_embedder = _CachingEmbedder(resolved_embedder, embedding_space)
+    return asyncio.run(
+        _evaluate_entity_boost_arms_async(
+            resolved_fixture,
+            embedder=caching_embedder,
+            embedder_label=embedder_label,
+            is_stub=is_stub,
+            similarity_cutoff=similarity_cutoff,
+            entity_match_boost=entity_match_boost,
+        )
     )
 
 
