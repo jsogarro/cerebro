@@ -40,9 +40,16 @@ def test_offline_dry_run_prints_before_after_tables_and_writes_outside_repo(
     assert "Part B" in stdout
     assert "before" in stdout.lower() and "after" in stdout.lower()
     assert "snowball" in stdout
+    assert "cross_run" in stdout
+    assert "upload" in stdout
 
     payload = json.loads(out_file.read_text(encoding="utf-8"))
     assert payload["mode"] == "offline_dry_run"
+    part_b = payload["part_b"]
+    assert part_b["cross_run_count"] >= 10
+    assert part_b["cross_run_recall_after"] >= part_b["cross_run_recall_l3"] - 1e-4
+    assert part_b["upload_count"] >= 5
+    assert part_b["upload_recall_after"] >= part_b["upload_recall_l3"] - 1e-4
     part_a = payload["part_a"]
     assert part_a["papers_sampled"] >= 10
     assert part_a["edges_sampled"] >= 200
@@ -135,6 +142,27 @@ def test_score_hand_check_rejects_non_boolean_verified_values(
     assert rc == 2
     assert "PASS" not in captured.out
     assert "boolean" in captured.err.lower()
+
+
+@pytest.mark.parametrize(
+    "dropped_field", ["cross_run_recall_after", "upload_recall_after"]
+)
+def test_part_b_gate_fails_on_cross_run_or_upload_recall_drop(
+    dropped_field: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    mod = _load_script()
+    real_eval = mod.evaluate_snowball_arms
+
+    def _dropped_eval(*args: Any, **kwargs: Any) -> Any:
+        result = real_eval(*args, **kwargs)
+        return replace(result, **{dropped_field: 0.0})
+
+    monkeypatch.setattr(mod, "evaluate_snowball_arms", _dropped_eval)
+    payload, _table = mod._run_part_b(real_embedder=False)
+    assert payload["gate_met"] is False
 
 
 def test_live_mode_requires_database_url_and_organization_id() -> None:

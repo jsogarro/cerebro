@@ -2453,6 +2453,8 @@ def test_citation_snowball_two_arms_meet_l4_part_b_gate() -> None:
     )
     sys.stdout.write("\n" + table + "\n")
     assert "snowball" in table
+    assert "cross_run" in table
+    assert "upload" in table
 
     # No existing slice lower than L3 arm.
     for slice_name in REQUIRED_SLICES:
@@ -2461,6 +2463,12 @@ def test_citation_snowball_two_arms_meet_l4_part_b_gate() -> None:
         if l3_s.recall_at_10 is not None:
             assert sb_s.recall_at_10 is not None
             assert sb_s.recall_at_10 >= l3_s.recall_at_10 - 1e-4
+
+    # cross_run and upload slices evaluated through both arms with no recall drop.
+    assert result.cross_run_count >= 10
+    assert result.cross_run_recall_after >= result.cross_run_recall_l3 - 1e-4
+    assert result.upload_count >= 5
+    assert result.upload_recall_after >= result.upload_recall_l3 - 1e-4
 
     # snowball recall@10 gain >= 0.20 absolute over L3 arm.
     assert result.snowball_recall_after >= result.snowball_recall_l3 + 0.20

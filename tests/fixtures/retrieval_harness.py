@@ -12,7 +12,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, TypeGuard, get_args
 
@@ -63,12 +63,15 @@ from src.core.library.search import (
     SessionLibrarySearchBackend,
 )
 from src.models.db.base import Base
+from src.models.db.uploaded_document import UploadedDocument
+from src.models.db.user import User
 from src.models.db.work import Work, WorkSnapshot
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.evidence_repository import EvidenceRepository
 from src.repositories.library_passage_repository import (
     LibraryPassageRepository,
     PublicPassageRecord,
+    UploadPassageRecord,
 )
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 from src.repositories.work_citation_repository import WorkCitationRepository
@@ -1726,6 +1729,12 @@ class SnowballGateResult:
     embedder_label: str
     l3_arm: ArmSummary
     snowball_arm: ArmSummary
+    cross_run_count: int
+    cross_run_recall_l3: float
+    cross_run_recall_after: float
+    upload_count: int
+    upload_recall_l3: float
+    upload_recall_after: float
     snowball_count: int
     snowball_recall_l3: float
     snowball_recall_after: float
@@ -1764,6 +1773,7 @@ class _SeededLibraryCase:
     org_id: uuid.UUID
     run_id: str
     public_by_digest: Mapping[str, dict[str, Any]]
+    upload_by_doc_locator: Mapping[tuple[str, str], dict[str, Any]]
 
 
 class _SnowballEvalStore:
@@ -1945,6 +1955,110 @@ class _SnowballEvalStore:
             org_id=org_id,
             run_id=run_id,
             public_by_digest=public_by_digest,
+            upload_by_doc_locator={},
+        )
+
+    async def seed_upload_case(
+        self,
+        case_id: str,
+        *,
+        upload_passages: Sequence[Mapping[str, Any]],
+    ) -> _SeededLibraryCase:
+        org_id = uuid.uuid4()
+        user_id = uuid.uuid4()
+        run_id = f"run-{case_id}-{org_id.hex[:8]}"
+        upload_by_doc_locator: dict[tuple[str, str], dict[str, Any]] = {}
+        texts = [str(p["text"]) for p in upload_passages]
+        vectors = self._embedder.embed(texts) if texts else []
+
+        records_by_doc: dict[uuid.UUID, list[UploadPassageRecord]] = {}
+        for idx, (passage, text, vec) in enumerate(
+            zip(upload_passages, texts, vectors, strict=True)
+        ):
+            doc_uuid = uuid.UUID(str(passage["document_id"]))
+            locator = str(passage["locator"])
+            passage_sha = str(passage["passage_sha256"])
+            doc_digest = snapshot_digest(f"doc-{doc_uuid}".encode())
+            upload_by_doc_locator[(str(doc_uuid), locator)] = {
+                "ev_id": f"ev-gold-{case_id}-{idx}",
+                "document_id": str(doc_uuid),
+                "locator": locator,
+                "passage_sha256": passage_sha,
+                "text": text,
+            }
+            records_by_doc.setdefault(doc_uuid, []).append(
+                UploadPassageRecord(
+                    content_sha256=doc_digest,
+                    locator=locator,
+                    passage_sha256=passage_sha,
+                    embedding=vec,
+                    embedding_space=self._embedder.embedding_space,
+                )
+            )
+
+        async with self._factory() as session:
+            session.add(
+                User(
+                    id=user_id,
+                    email=f"{user_id.hex[:12]}@eval.local",
+                    username=f"eval_{user_id.hex[:12]}",
+                    hashed_password="x",
+                    organization_id=org_id,
+                    is_active=True,
+                )
+            )
+            await session.flush()
+            await RunLifecycleRepository(session).create_run(
+                Run(
+                    run_id=run_id,
+                    tenant_id=str(org_id),
+                    workflow_definition_id="research",
+                    workflow_definition_version="1",
+                    routing_policy_id="default",
+                    routing_policy_version="1",
+                    idempotency_key=f"submit-{run_id}",
+                    requested_by=str(user_id),
+                    status=RunStatus.CREATED,
+                    created_at=_SNOWBALL_EVAL_NOW,
+                    updated_at=_SNOWBALL_EVAL_NOW,
+                ),
+                organization_id=org_id,
+            )
+            passage_repo = LibraryPassageRepository(session)
+            for doc_uuid, doc_records in records_by_doc.items():
+                doc_digest = snapshot_digest(f"doc-{doc_uuid}".encode())
+                session.add(
+                    UploadedDocument(
+                        id=doc_uuid,
+                        organization_id=org_id,
+                        user_id=user_id,
+                        filename_enc="enc-file",
+                        media_type="plain",
+                        source_sha256=doc_digest,
+                        text_sha256=doc_digest,
+                        char_count=1000,
+                        page_count=1,
+                        pages=[[0, 1000]],
+                        extractor_version="eval@1",
+                        invisible_chars_removed=0,
+                        text_enc="enc-text",
+                        declared_authors_enc="enc-authors",
+                        expires_at=_SNOWBALL_EVAL_NOW + timedelta(days=1),
+                    )
+                )
+                await session.flush()
+                await passage_repo.upsert_upload_passages(
+                    doc_records,
+                    organization_id=org_id,
+                    document_id=doc_uuid,
+                )
+            await session.commit()
+
+        return _SeededLibraryCase(
+            org_id=org_id,
+            run_id=run_id,
+            public_by_digest={},
+            upload_by_doc_locator=upload_by_doc_locator,
         )
 
     async def search(
@@ -1956,7 +2070,8 @@ class _SnowballEvalStore:
         year_start: int | None,
         year_end: int | None,
         enable_snowball: bool,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        include_uploads: bool = False,
+    ) -> tuple[list[dict[str, Any]], dict[str, str], list[dict[str, Any]]]:
         backend = SessionLibrarySearchBackend(
             session_factory=self._factory,
             organization_id=seeded.org_id,
@@ -1972,12 +2087,32 @@ class _SnowballEvalStore:
                 k=k,
                 year_start=year_start,
                 year_end=year_end,
-                include_uploads=False,
+                include_uploads=include_uploads,
             ),
         )
         raw_hits = list(response.get("hits") or ())
         candidates: list[dict[str, Any]] = []
+        upload_texts: dict[str, str] = {}
         for hit in raw_hits:
+            if hit.get("kind") == "upload":
+                doc_id = str(hit.get("document_id") or "")
+                locator = str(hit.get("passage_locator") or "")
+                rec = seeded.upload_by_doc_locator.get((doc_id, locator))
+                if rec is not None:
+                    ev_id = rec["ev_id"]
+                    upload_texts[ev_id] = rec["text"]
+                    candidates.append(
+                        {
+                            "title": "Uploaded document",
+                            "retrieved_from": "library_upload",
+                            "evidence_id": ev_id,
+                            "document_id": rec["document_id"],
+                            "locator": rec["locator"],
+                            "passage_sha256": rec["passage_sha256"],
+                            "library_score": float(hit["score"]),
+                        }
+                    )
+                continue
             digest = str(hit["content_sha256"])
             src = seeded.public_by_digest.get(digest)
             if src is not None:
@@ -1988,7 +2123,7 @@ class _SnowballEvalStore:
                         "library_score": float(hit["score"]),
                     }
                 )
-        return candidates, raw_hits
+        return candidates, upload_texts, raw_hits
 
 
 async def _run_snowball_case_via_backend(
@@ -2006,7 +2141,7 @@ async def _run_snowball_case_via_backend(
         library_sources=lib_sources,
         citations=citations,
     )
-    l3_candidates, l3_hits = await store.search(
+    l3_candidates, _, l3_hits = await store.search(
         seeded,
         query=query,
         k=k,
@@ -2014,7 +2149,7 @@ async def _run_snowball_case_via_backend(
         year_end=case["year_end"],
         enable_snowball=False,
     )
-    sb_candidates, sb_hits = await store.search(
+    sb_candidates, _, sb_hits = await store.search(
         seeded,
         query=query,
         k=k,
@@ -2098,7 +2233,7 @@ async def _run_existing_case_both_arms(
         library_sources=lib_sources,
         citations=citations,
     )
-    l3_candidates, l3_hits = await store.search(
+    l3_candidates, _, l3_hits = await store.search(
         seeded,
         query=query,
         k=k,
@@ -2106,7 +2241,7 @@ async def _run_existing_case_both_arms(
         year_end=case["year_end"],
         enable_snowball=False,
     )
-    sb_candidates, sb_hits = await store.search(
+    sb_candidates, _, sb_hits = await store.search(
         seeded,
         query=query,
         k=k,
@@ -2142,10 +2277,84 @@ async def _run_existing_case_both_arms(
     )
 
 
+async def _run_upload_case_both_arms(
+    store: _SnowballEvalStore,
+    case: Mapping[str, Any],
+) -> tuple[bool, bool, int]:
+    query = str(case["query"])
+    gold_doc = str(case["gold_document_id"])
+    gold_loc = str(case["gold_locator"])
+    live_sources = list(case["sources"])
+    passages = list(case["upload_passages"])
+    k = int(case["max_prompt_sources"])
+
+    seeded = await store.seed_upload_case(
+        str(case["id"]),
+        upload_passages=passages,
+    )
+    l3_candidates, l3_texts, l3_hits = await store.search(
+        seeded,
+        query=query,
+        k=k,
+        year_start=case["year_start"],
+        year_end=case["year_end"],
+        enable_snowball=False,
+        include_uploads=True,
+    )
+    sb_candidates, sb_texts, sb_hits = await store.search(
+        seeded,
+        query=query,
+        k=k,
+        year_start=case["year_start"],
+        year_end=case["year_end"],
+        enable_snowball=True,
+        include_uploads=True,
+    )
+    l3_keys = {
+        (h.get("kind"), h.get("content_sha256"), h.get("passage_locator"))
+        for h in l3_hits
+    }
+    sb_keys = {
+        (h.get("kind"), h.get("content_sha256"), h.get("passage_locator"))
+        for h in sb_hits
+    }
+    added = len(sb_keys - l3_keys)
+
+    sel_l3 = select_bounded_sources(
+        [*live_sources, *l3_candidates],
+        query=query,
+        evidence_budget_tokens=int(case["evidence_budget_tokens"]),
+        max_prompt_sources=k,
+        year_start=case["year_start"],
+        year_end=case["year_end"],
+        upload_texts=l3_texts,
+    )
+    sel_sb = select_bounded_sources(
+        [*live_sources, *sb_candidates],
+        query=query,
+        evidence_budget_tokens=int(case["evidence_budget_tokens"]),
+        max_prompt_sources=k,
+        year_start=case["year_start"],
+        year_end=case["year_end"],
+        upload_texts=sb_texts,
+    )
+    l3_hit = any(
+        e.is_upload and e.document_id == gold_doc and e.locator == gold_loc
+        for e in sel_l3.prompt_entries[:10]
+    )
+    sb_hit = any(
+        e.is_upload and e.document_id == gold_doc and e.locator == gold_loc
+        for e in sel_sb.prompt_entries[:10]
+    )
+    return l3_hit, sb_hit, added
+
+
 async def _evaluate_snowball_arms_async(
     *,
     existing_cases: Sequence[Mapping[str, Any]],
     neg_lib: Mapping[str, Sequence[Mapping[str, Any]]],
+    cross_run_cases: Sequence[Mapping[str, Any]],
+    upload_cases: Sequence[Mapping[str, Any]],
     snowball_cases: Sequence[Mapping[str, Any]],
     ctrl_cases: Sequence[Mapping[str, Any]],
     embedder: _CachingEmbedder,
@@ -2157,10 +2366,18 @@ async def _evaluate_snowball_arms_async(
     list[float],
     int,
     int,
+    list[float],
+    list[float],
+    int,
+    int,
     int,
 ]:
     l3_existing: dict[str, list[ShownEntry]] = {}
     sb_existing: dict[str, list[ShownEntry]] = {}
+    cross_l3_recalls: list[float] = []
+    cross_sb_recalls: list[float] = []
+    upload_l3_hits = 0
+    upload_sb_hits = 0
     l3_recalls: list[float] = []
     after_recalls: list[float] = []
     ctrl_clean_l3 = 0
@@ -2178,6 +2395,23 @@ async def _evaluate_snowball_arms_async(
             l3_existing[str(case["id"])] = shown_l3
             sb_existing[str(case["id"])] = shown_sb
             candidates_added_total += added
+
+        for case in cross_run_cases:
+            rel = [str(k) for k in case["relevant_keys"]]
+            keys_l3, keys_after, added = await _run_snowball_case_via_backend(
+                store, case
+            )
+            candidates_added_total += added
+            cross_l3_recalls.append(recall_at_k(keys_l3, rel, k=10) or 0.0)
+            cross_sb_recalls.append(recall_at_k(keys_after, rel, k=10) or 0.0)
+
+        for case in upload_cases:
+            hit_l3, hit_sb, added = await _run_upload_case_both_arms(store, case)
+            candidates_added_total += added
+            if hit_l3:
+                upload_l3_hits += 1
+            if hit_sb:
+                upload_sb_hits += 1
 
         for case in snowball_cases:
             rel = [str(k) for k in case["relevant_keys"]]
@@ -2202,6 +2436,10 @@ async def _evaluate_snowball_arms_async(
     return (
         l3_existing,
         sb_existing,
+        cross_l3_recalls,
+        cross_sb_recalls,
+        upload_l3_hits,
+        upload_sb_hits,
         l3_recalls,
         after_recalls,
         ctrl_clean_l3,
@@ -2229,18 +2467,24 @@ def evaluate_snowball_arms(
     embedder: Any | None = None,
     similarity_cutoff: float = LIBRARY_SIMILARITY_CUTOFF,
 ) -> SnowballGateResult:
-    """Evaluate L3 arm vs L3 + L4 citation snowball across existing, snowball, control, and negative slices."""
+    """Evaluate L3 arm vs L3 + L4 citation snowball across existing, cross_run, upload, snowball, control, and negative slices."""
     resolved_fixture = load_fixture() if fixture is None else fixture
     resolved_embedder, embedder_label, _ = _resolve_gate_embedder(embedder)
     cached_embedder = _CachingEmbedder(resolved_embedder)
 
     existing_cases = list(resolved_fixture["cases"])
     neg_lib = resolved_fixture.get("negative_control_library") or {}
+    cross_run_cases = list(resolved_fixture.get("cross_run_cases") or ())
+    upload_cases = list(resolved_fixture.get("upload_cases") or ())
     snowball_cases = list(resolved_fixture.get("snowball_cases") or ())
     ctrl_cases = list(resolved_fixture.get("snowball_single_citer_controls") or ())
     (
         l3_existing,
         sb_existing,
+        cross_l3_recalls,
+        cross_sb_recalls,
+        upload_l3_hits,
+        upload_sb_hits,
         l3_recalls,
         after_recalls,
         ctrl_clean_l3,
@@ -2250,6 +2494,8 @@ def evaluate_snowball_arms(
         _evaluate_snowball_arms_async(
             existing_cases=existing_cases,
             neg_lib=neg_lib,
+            cross_run_cases=cross_run_cases,
+            upload_cases=upload_cases,
             snowball_cases=snowball_cases,
             ctrl_cases=ctrl_cases,
             embedder=cached_embedder,
@@ -2269,12 +2515,20 @@ def evaluate_snowball_arms(
     neg_count, neg_zero_l3 = _negative_control_zero_library_share(l3_arm)
     _, neg_zero_after = _negative_control_zero_library_share(snowball_arm)
 
+    cross_n = len(cross_run_cases) or 1
+    upload_n = len(upload_cases) or 1
     sb_n = len(snowball_cases) or 1
     ctrl_n = len(ctrl_cases) or 1
     return SnowballGateResult(
         embedder_label=embedder_label,
         l3_arm=l3_arm,
         snowball_arm=snowball_arm,
+        cross_run_count=len(cross_run_cases),
+        cross_run_recall_l3=sum(cross_l3_recalls) / cross_n,
+        cross_run_recall_after=sum(cross_sb_recalls) / cross_n,
+        upload_count=len(upload_cases),
+        upload_recall_l3=upload_l3_hits / upload_n,
+        upload_recall_after=upload_sb_hits / upload_n,
         snowball_count=len(snowball_cases),
         snowball_recall_l3=sum(l3_recalls) / sb_n,
         snowball_recall_after=sum(after_recalls) / sb_n,
@@ -2316,6 +2570,26 @@ def format_snowball_table(
                 f"(l3={result.negative_control_zero_added_share_l3:.2f})"
             )
         rows.append([slice_name, str(b.count), b_str, a_str, d_str, note])
+    rows.append(
+        [
+            "cross_run",
+            str(result.cross_run_count),
+            f"{result.cross_run_recall_l3:.4f}",
+            f"{result.cross_run_recall_after:.4f}",
+            f"{result.cross_run_recall_after - result.cross_run_recall_l3:+.4f}",
+            "authored anchors",
+        ]
+    )
+    rows.append(
+        [
+            "upload",
+            str(result.upload_count),
+            f"{result.upload_recall_l3:.4f}",
+            f"{result.upload_recall_after:.4f}",
+            f"{result.upload_recall_after - result.upload_recall_l3:+.4f}",
+            "exact (doc_id, locator)",
+        ]
+    )
     rows.append(
         [
             "snowball",

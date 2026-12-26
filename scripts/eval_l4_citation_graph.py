@@ -551,6 +551,8 @@ def _run_part_b(*, real_embedder: bool) -> tuple[dict[str, Any], str]:
         and result.single_citer_clean_share_after == 1.0
         and result.negative_control_zero_added_share_after
         >= result.negative_control_zero_added_share_l3 - 1e-4
+        and result.cross_run_recall_after >= result.cross_run_recall_l3 - 1e-4
+        and result.upload_recall_after >= result.upload_recall_l3 - 1e-4
         and all(
             (result.snowball_arm.by_slice[s].recall_at_10 or 0.0)
             >= (result.l3_arm.by_slice[s].recall_at_10 or 0.0) - 1e-4
@@ -561,6 +563,12 @@ def _run_part_b(*, real_embedder: bool) -> tuple[dict[str, Any], str]:
     payload = {
         "embedder": result.embedder_label,
         "default_path_enabled": False,
+        "cross_run_count": result.cross_run_count,
+        "cross_run_recall_l3": result.cross_run_recall_l3,
+        "cross_run_recall_after": result.cross_run_recall_after,
+        "upload_count": result.upload_count,
+        "upload_recall_l3": result.upload_recall_l3,
+        "upload_recall_after": result.upload_recall_after,
         "snowball_count": result.snowball_count,
         "snowball_recall_l3": result.snowball_recall_l3,
         "snowball_recall_after": result.snowball_recall_after,
