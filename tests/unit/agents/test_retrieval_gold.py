@@ -2474,3 +2474,26 @@ def test_citation_snowball_two_arms_meet_l4_part_b_gate() -> None:
         result.negative_control_zero_added_share_after
         >= result.negative_control_zero_added_share_l3 - 1e-4
     )
+
+
+def test_citation_snowball_disabling_production_lookup_fails_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stubbing ``LibraryPassageRepository.search_citation_snowball`` to [] must fail the Part B gate."""
+    from src.repositories.library_passage_repository import LibraryPassageRepository
+    from tests.fixtures.retrieval_harness import evaluate_snowball_arms
+
+    calls = 0
+
+    async def _empty_snowball(self: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        nonlocal calls
+        calls += 1
+        return []
+
+    monkeypatch.setattr(
+        LibraryPassageRepository, "search_citation_snowball", _empty_snowball
+    )
+    result = evaluate_snowball_arms(load_fixture())
+    assert calls > 0
+    assert result.snowball_candidates_added_total == 0
+    assert result.snowball_recall_after < result.snowball_recall_l3 + 0.20
