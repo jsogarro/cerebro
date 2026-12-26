@@ -10,7 +10,7 @@ from typing import Any, Final
 import httpx
 from structlog import get_logger
 
-from src.core.acquisition.doi import encode_doi_path, is_valid_doi
+from src.core.acquisition.doi import encode_doi_path, is_valid_citation_doi
 from src.core.tools.outbound import (
     CITATION_OUTBOUND_HOSTS,
     CROSSREF_HOST,
@@ -63,38 +63,59 @@ def _extract_authors(message: dict[str, Any]) -> tuple[list[str], list[str]]:
     return author_families, authors
 
 
-def _extract_reference_dois(message: dict[str, Any]) -> tuple[list[str], bool]:
+def _extract_reference_dois(
+    message: dict[str, Any],
+) -> tuple[list[str], bool, int, int, int]:
     reference_dois: list[str] = []
+    without_doi = 0
+    invalid_doi = 0
+    dropped_over_limit = 0
     raw_refs = message.get("reference")
     if not isinstance(raw_refs, list):
-        return reference_dois, False
+        return reference_dois, False, without_doi, invalid_doi, dropped_over_limit
     for ref in raw_refs:
         if not isinstance(ref, dict):
+            without_doi += 1
             continue
         ref_doi = ref.get("DOI")
-        if isinstance(ref_doi, str) and is_valid_doi(ref_doi):
-            if len(reference_dois) < MAX_CROSSREF_REFERENCE_DOIS:
-                reference_dois.append(ref_doi)
-            else:
-                return reference_dois, True
-    return reference_dois, False
+        if ref_doi is None or (isinstance(ref_doi, str) and not ref_doi):
+            without_doi += 1
+            continue
+        if not isinstance(ref_doi, str) or not is_valid_citation_doi(ref_doi):
+            invalid_doi += 1
+            continue
+        if len(reference_dois) < MAX_CROSSREF_REFERENCE_DOIS:
+            reference_dois.append(ref_doi)
+        else:
+            dropped_over_limit += 1
+    return (
+        reference_dois,
+        dropped_over_limit > 0,
+        without_doi,
+        invalid_doi,
+        dropped_over_limit,
+    )
 
 
-def _extract_preprint_relations(message: dict[str, Any]) -> list[str]:
+def _extract_preprint_relations(message: dict[str, Any]) -> tuple[list[str], int]:
     relation = message.get("relation")
     if not isinstance(relation, dict):
-        return []
+        return [], 0
     preprint_entries = relation.get("is-preprint-of")
     if not isinstance(preprint_entries, list):
-        return []
-    return [
-        rel["id"]
-        for rel in preprint_entries
-        if isinstance(rel, dict)
-        and rel.get("id-type") == "doi"
-        and isinstance(rel.get("id"), str)
-        and rel["id"]
-    ]
+        return [], 0
+    valid: list[str] = []
+    invalid_count = 0
+    for rel in preprint_entries:
+        if not isinstance(rel, dict) or rel.get("id-type") != "doi":
+            continue
+        rel_id = rel.get("id")
+        if isinstance(rel_id, str) and is_valid_citation_doi(rel_id):
+            if len(valid) < MAX_CROSSREF_REFERENCE_DOIS:
+                valid.append(rel_id)
+        elif rel_id is not None:
+            invalid_count += 1
+    return valid, invalid_count
 
 
 def _first_string(value: Any, *, default: str | None) -> str | None:
@@ -111,7 +132,14 @@ def _build_crossref_record(
     title = _first_string(message.get("title"), default="") or ""
     author_families, authors = _extract_authors(message)
     journal = _first_string(message.get("container-title"), default=None)
-    reference_dois, references_truncated = _extract_reference_dois(message)
+    (
+        reference_dois,
+        references_truncated,
+        references_without_doi,
+        references_invalid_doi,
+        references_dropped_over_limit,
+    ) = _extract_reference_dois(message)
+    is_preprint_of, relations_invalid_doi = _extract_preprint_relations(message)
 
     return {
         "crossref_doi": crossref_doi,
@@ -123,7 +151,11 @@ def _build_crossref_record(
         "journal": journal,
         "reference_dois": reference_dois,
         "references_truncated": references_truncated,
-        "is_preprint_of": _extract_preprint_relations(message),
+        "references_without_doi": references_without_doi,
+        "references_invalid_doi": references_invalid_doi,
+        "references_dropped_over_limit": references_dropped_over_limit,
+        "is_preprint_of": is_preprint_of,
+        "relations_invalid_doi": relations_invalid_doi,
     }
 
 

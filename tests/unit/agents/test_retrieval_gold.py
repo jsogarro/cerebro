@@ -2413,3 +2413,207 @@ def test_library_search_removing_cutoff_fails_negative_control_gate() -> None:
     fixture = load_fixture()
     no_cutoff = evaluate_library_search_arms(fixture, similarity_cutoff=0.0)
     assert no_cutoff.negative_control_zero_library_share < 0.80
+
+
+# --- L4 Part B citation snowball evaluation gate ---
+
+
+def test_citation_snowball_two_arms_meet_l4_part_b_gate() -> None:
+    """L4 Part B evaluation gate: L3 arm vs L3 + citation snowball across existing, snowball, single-citer control, and negative_control slices."""
+    import sys
+
+    from tests.fixtures.retrieval_harness import (
+        evaluate_snowball_arms,
+        format_snowball_table,
+    )
+
+    fixture = load_fixture()
+    snowball_cases = fixture["snowball_cases"]
+    single_citer_controls = fixture["snowball_single_citer_controls"]
+
+    assert len(snowball_cases) >= 10
+    for case in snowball_cases:
+        assert case["slice"] == "snowball"
+        assert case["label_source"] == "authored"
+        live_keys = {str(s["key"]) for s in case["sources"]}
+        lib_keys = {str(s["key"]) for s in case["library_sources"]}
+        for rel_key in case["relevant_keys"]:
+            assert rel_key in lib_keys
+            assert rel_key not in live_keys
+
+    assert len(single_citer_controls) >= 5
+    for case in single_citer_controls:
+        assert case["slice"] == "snowball_single_citer"
+        assert case["label_source"] == "authored"
+        assert len(case["forbidden_cited_keys"]) >= 1
+
+    result = evaluate_snowball_arms(fixture)
+    table = format_snowball_table(
+        result, min_human_cases=fixture["min_human_cases_for_claims"]
+    )
+    sys.stdout.write("\n" + table + "\n")
+    assert "snowball" in table
+    assert "cross_run" in table
+    assert "upload" in table
+
+    # No existing slice lower than L3 arm.
+    for slice_name in REQUIRED_SLICES:
+        l3_s = result.l3_arm.by_slice[slice_name]
+        sb_s = result.snowball_arm.by_slice[slice_name]
+        if l3_s.recall_at_10 is not None:
+            assert sb_s.recall_at_10 is not None
+            assert sb_s.recall_at_10 >= l3_s.recall_at_10 - 1e-4
+
+    # cross_run and upload slices evaluated through both arms with no recall drop.
+    assert result.cross_run_count >= 10
+    assert result.cross_run_recall_after >= result.cross_run_recall_l3 - 1e-4
+    assert result.upload_count >= 5
+    assert result.upload_recall_after >= result.upload_recall_l3 - 1e-4
+
+    # snowball recall@10 gain >= 0.20 absolute over L3 arm.
+    assert result.snowball_recall_after >= result.snowball_recall_l3 + 0.20
+
+    # Single-citer controls: share with cited work not added == 1.0 in both arms.
+    assert result.single_citer_clean_share_l3 == pytest.approx(1.0)
+    assert result.single_citer_clean_share_after == pytest.approx(1.0)
+
+    # negative_control: share with zero added candidates not lower than L3 arm.
+    assert (
+        result.negative_control_zero_added_share_after
+        >= result.negative_control_zero_added_share_l3 - 1e-4
+    )
+
+
+def test_citation_snowball_disabling_production_lookup_fails_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stubbing ``LibraryPassageRepository.search_citation_snowball`` to [] must fail the Part B gate."""
+    from src.repositories.library_passage_repository import LibraryPassageRepository
+    from tests.fixtures.retrieval_harness import evaluate_snowball_arms
+
+    calls = 0
+
+    async def _empty_snowball(self: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        nonlocal calls
+        calls += 1
+        return []
+
+    monkeypatch.setattr(
+        LibraryPassageRepository, "search_citation_snowball", _empty_snowball
+    )
+    result = evaluate_snowball_arms(load_fixture())
+    assert calls > 0
+    assert result.snowball_candidates_added_total == 0
+    assert result.snowball_recall_after < result.snowball_recall_l3 + 0.20
+
+
+def test_citation_snowball_regression_on_existing_and_negative_slices_detected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A broken snowball lookup that displaces paraphrase hits or injects negative-control hits must change the snowball arm."""
+    from sqlalchemy import select
+
+    from src.models.db.library_passage import LibraryPassage
+    from src.repositories.library_passage_repository import (
+        LibraryPassageRepository,
+        NearestPassageHit,
+    )
+    from tests.fixtures.retrieval_harness import evaluate_snowball_arms
+
+    async def _poison_snowball(
+        self: LibraryPassageRepository,
+        *,
+        top_hits: Any,
+        organization_id: Any,
+        embedding_space: str,
+        options: Any = None,
+        **_kwargs: Any,
+    ) -> list[NearestPassageHit]:
+        top_digests = {h.content_sha256 for h in top_hits}
+        rows = (
+            await self.session.execute(
+                select(LibraryPassage.content_sha256, LibraryPassage.locator).where(
+                    LibraryPassage.organization_id == organization_id,
+                    LibraryPassage.embedding_space == embedding_space,
+                    LibraryPassage.document_id.is_(None),
+                )
+            )
+        ).all()
+        limit = options.max_candidates if options is not None else 10
+        return [
+            NearestPassageHit(
+                kind="public",
+                content_sha256=str(digest),
+                passage_locator=str(locator),
+                score=0.99,
+            )
+            for digest, locator in rows
+            if str(digest) not in top_digests
+        ][:limit]
+
+    monkeypatch.setattr(
+        LibraryPassageRepository, "search_citation_snowball", _poison_snowball
+    )
+    fixture = copy.deepcopy(load_fixture())
+    # Keep only unrelated negative-control entries so L3 drops them under the
+    # shared cap (zero_added_l3 == 1.0), while a broken snowball returning 0.99
+    # forces one into the shown set (zero_added_after < 1.0).
+    for cid, entries in fixture["negative_control_library"].items():
+        unrelated = [e for e in entries if e.get("role") == "over_cutoff_unrelated"]
+        if unrelated:
+            clone = dict(unrelated[0])
+            clone["key"] = f"{clone['key']}_snowball_injected"
+            clone["title"] = "Orthogonal pottery catalog"
+            clone["abstract"] = "Zebra origami ceramics quartz."
+            fixture["negative_control_library"][cid] = [*unrelated, clone]
+
+    result = evaluate_snowball_arms(fixture, similarity_cutoff=0.05)
+    l3_para = result.l3_arm.by_slice["paraphrase"].recall_at_10
+    sb_para = result.snowball_arm.by_slice["paraphrase"].recall_at_10
+    assert l3_para is not None and sb_para is not None
+    assert sb_para < l3_para
+    assert result.negative_control_zero_added_share_l3 == pytest.approx(1.0)
+    assert (
+        result.negative_control_zero_added_share_after
+        < result.negative_control_zero_added_share_l3
+    )
+
+
+def test_citation_snowball_single_citer_control_fails_on_admitted_but_not_displayed_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-citer controls must catch a 1-citer candidate admitted by search even when dropped by the prompt budget."""
+    from dataclasses import replace
+
+    from src.repositories.library_passage_repository import (
+        LibraryPassageRepository,
+        SnowballSearchOptions,
+    )
+    from tests.fixtures.retrieval_harness import evaluate_snowball_arms
+
+    orig_snowball = LibraryPassageRepository.search_citation_snowball
+
+    async def _one_citer_low_score(
+        self: LibraryPassageRepository,
+        *args: Any,
+        options: SnowballSearchOptions | None = None,
+        **kwargs: Any,
+    ) -> list[Any]:
+        max_c = options.max_candidates if options is not None else 10
+        hits = await orig_snowball(
+            self,
+            *args,
+            options=SnowballSearchOptions(min_citing_works=1, max_candidates=max_c),
+            **kwargs,
+        )
+        return [replace(h, score=0.01) for h in hits]
+
+    monkeypatch.setattr(
+        LibraryPassageRepository, "search_citation_snowball", _one_citer_low_score
+    )
+    fixture = copy.deepcopy(load_fixture())
+    # Tight prompt budget drops the low-score admitted 1-citer candidate before display.
+    for case in fixture["snowball_single_citer_controls"]:
+        case["evidence_budget_tokens"] = 120
+    result = evaluate_snowball_arms(fixture)
+    assert result.single_citer_clean_share_after < 1.0

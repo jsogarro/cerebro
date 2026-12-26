@@ -41,7 +41,7 @@ The persistence layer is SQLAlchemy 2.1 over an async engine (`asyncpg` on Postg
 
 `BaseModel` also provides `is_deleted`, `soft_delete()`, `restore()` and `to_dict()`.
 
-24 tables extend `Base` directly and carry their own columns:
+26 tables extend `Base` directly and carry their own columns:
 
 | Table | Primary key | Append-only |
 |---|---|---|
@@ -68,6 +68,8 @@ The persistence layer is SQLAlchemy 2.1 over an async engine (`asyncpg` on Postg
 | `work_identifiers` | `id`, `PortableUUID` | no |
 | `work_snapshots` | `id`, `PortableUUID` | no |
 | `work_snapshot_unlinks` | `id`, `PortableUUID` | no |
+| `work_citations` | `id`, `PortableUUID` | no |
+| `work_relations` | `id`, `PortableUUID` | no |
 | `library_passages` | `id`, `PortableUUID` | no |
 
 The other 19 tables extend `BaseModel`, so they have soft deletion. `generated_reports` and `report_formats` redeclare `id` as `postgresql.UUID(as_uuid=True)` with `uuid4` as the default instead of `PortableUUID`.
@@ -76,7 +78,7 @@ The other 19 tables extend `BaseModel`, so they have soft deletion. `generated_r
 
 ## Tables
 
-The models declare 43 tables.
+The models declare 45 tables.
 
 | Table | Model class | Module | Tenant column | RLS policy | Append-only | Owner subsystem |
 |---|---|---|---|---|---|---|
@@ -122,6 +124,8 @@ The models declare 43 tables.
 | `work_identifiers` | `WorkIdentifier` | `work.py` | `organization_id`, not null | `tenant_isolation_work_identifiers` (FORCE) | no | cross-run paper identity |
 | `work_snapshots` | `WorkSnapshot` | `work.py` | `organization_id`, not null | `tenant_isolation_work_snapshots` (FORCE) | no | cross-run paper identity |
 | `work_snapshot_unlinks` | `WorkSnapshotUnlink` | `work.py` | `organization_id`, not null | `tenant_isolation_work_snapshot_unlinks` (FORCE) | no | cross-run paper identity |
+| `work_citations` | `WorkCitation` | `work.py` | `organization_id`, not null | `tenant_isolation_work_citations` (FORCE) | no | citation graph |
+| `work_relations` | `WorkRelation` | `work.py` | `organization_id`, not null | `tenant_isolation_work_relations` (FORCE) | no | citation graph |
 | `library_passages` | `LibraryPassage` | `library_passage.py` | `organization_id`, not null | `tenant_isolation_library_passages` (FORCE) | no | passage library |
 
 Authentication tables are described in [authentication and tenancy](04-authentication-and-tenancy.md), audit and alert tables in [security, audit and observability](12-security-audit-observability.md), research and checkpoint tables in [research execution](05-research-execution.md), report tables in [reports](11-reports.md), run and event tables in [durable runs and events](08-durable-runs-and-events.md) and capability, invocation, artifact, evidence and claim tables in [tool boundary and evidence](09-tool-boundary-and-evidence.md).
@@ -161,11 +165,12 @@ Columns: `workflow_id`, `project_id` (foreign key to `research_projects.id`), `r
 - `agent_claim_supports`: one verdict row per material claim of an artifact.
 - `agent_evaluation_results`: one evaluator outcome per row (`passed`, `failed`, `error` or `abstained`), appended on every evaluation. The canonical view of a run is the latest row per `(evaluator_id, evaluator_version, dimension, subject_id)` by the database `recorded_at`. A dimension with no row was not evaluated and is reported as `not_attempted`, never as a pass. `EvaluationResultRepository` requires an organization on every read and write.
 - `works`, `work_identifiers`, `work_snapshots`, `work_snapshot_unlinks`: cross-run paper identity within an organization. `works` holds one row per paper; `work_identifiers` maps normalized `(organization_id, scheme, value)` pairs (`scheme` constrained to `'doi'`, `'arxiv'`, `'pmid'`) to `work_id` and records `asserted_by_content_sha256` so bad provider assertions can be removed via `WorkRepository.unlink_snapshot`; `work_snapshots` maps `(organization_id, work_id, content_sha256)` so distinct papers with identical snapshot bytes keep separate links; `work_snapshot_unlinks` records unlinked `(organization_id, content_sha256)` pairs so `backfill_works` skips them. `work_identifiers` and `work_snapshots` enforce a composite foreign key `(work_id, organization_id)` to `works (id, organization_id)`.
+- `work_citations`, `work_relations`: directed citation graph and non-merging preprint relations derived from recorded Crossref evidence. `work_citations` stores `(organization_id, citing_work_id, cited_work_id, source, source_evidence_id, recorded_at)` with uniqueness on `(organization_id, citing_work_id, cited_work_id)`, CHECK constraints `citing_work_id <> cited_work_id` and `source IN ('crossref')`, composite foreign keys `(citing_work_id, organization_id)` and `(cited_work_id, organization_id)` to `works (id, organization_id)`, and a composite tenant foreign key `(source_evidence_id, organization_id)` to `agent_evidence (evidence_id, organization_id)`. `work_relations` stores `(organization_id, work_id, related_work_id, relation, source_evidence_id, recorded_at)` with the same tenant-scoped work and evidence foreign keys, constrained to `relation IN ('is_preprint_of')` and `work_id <> related_work_id` without merging works. Both tables carry forced `NULLIF` tenant row-level security policies and no `cerebro_maint` grants.
 - `library_passages`: pgvector-backed (`vector(384)`) passage index for public run evidence and uploaded documents, storing digests, canonical numeric locators (no annotations), `source_type`, `embedding_space`, optional `first_seen_run_id` (`ON DELETE SET NULL`), and `document_id` (`REFERENCES uploaded_documents(id) ON DELETE CASCADE`, non-null iff `source_type = 'uploaded_document'`), with no passage text or `tsvector` column. Partial unique indexes separate public rows `(organization_id, content_sha256, locator, embedding_space) WHERE document_id IS NULL` from upload rows `(document_id, locator, embedding_space) WHERE document_id IS NOT NULL`.
 
 ## Tenancy in the data layer
 
-Thirty-seven tables carry an `organization_id` column: `users`, `personal_access_tokens`, `research_projects`, `generated_reports`, `model_call_reservations`, the thirteen `agent_*` run, capability, invocation, artifact, evidence, claim, execution-authority and evaluation tables, the four work tables (`works`, `work_identifiers`, `work_snapshots`, `work_snapshot_unlinks`), `library_passages`, the nine document tables (`uploaded_documents`, `usage_ledger`, `document_critiques`, `critique_findings`, `similarity_checks`, `similarity_matches`, `egress_events`, `document_revisions`, `revision_items`), and the five experiment tables (`experiments`, `experiment_variants`, `experiment_assignments`, `experiment_results`, `experiment_analyses`). The `organization_id` column of `personal_access_tokens`, `generated_reports`, `model_call_reservations`, `agent_execution_authorities`, the four work tables, `library_passages` and the nine document tables is not null; every other tenant column is nullable.
+Thirty-nine tables carry an `organization_id` column: `users`, `personal_access_tokens`, `research_projects`, `generated_reports`, `model_call_reservations`, the thirteen `agent_*` run, capability, invocation, artifact, evidence, claim, execution-authority and evaluation tables, the six work tables (`works`, `work_identifiers`, `work_snapshots`, `work_snapshot_unlinks`, `work_citations`, `work_relations`), `library_passages`, the nine document tables (`uploaded_documents`, `usage_ledger`, `document_critiques`, `critique_findings`, `similarity_checks`, `similarity_matches`, `egress_events`, `document_revisions`, `revision_items`), and the five experiment tables (`experiments`, `experiment_variants`, `experiment_assignments`, `experiment_results`, `experiment_analyses`). The `organization_id` column of `personal_access_tokens`, `generated_reports`, `model_call_reservations`, `agent_execution_authorities`, the six work tables, `library_passages` and the nine document tables is not null; every other tenant column is nullable.
 
 **Row-level security.** Migrations `b7a9c2d4e8f1`, `c3f5a1d7b209`, `5d04cec6c232`, `e4b7c1a9d6f2`, `a7d2e9c4b1f8`, `b5e1c8d3a9f7`, `b8e3f1a5c7d9`, `c4d7a2e9f1b6`, `e7b2d4f9a1c3`, `d3a9c5b7e1f2`, `d8f2a9c4b6e1` and `c3d4e5f6a7b8` enable row-level security and create a policy `tenant_isolation_<table>` on tenant tables. `f1c8a4d7e2b6` adds the same policy to `generated_reports`, drops the `purge_expired_*` policies, rewrites each predicate to `organization_id = NULLIF(current_setting('app.current_org_id', true), '')::uuid`, runs `FORCE ROW LEVEL SECURITY` on all existing tenant tables, and adds `maintenance_<command>_<table>` policies `TO cerebro_maint` on `agent_runs`, `agent_run_tasks`, `agent_task_attempts`, `agent_run_config_snapshots`, `agent_execution_authorities` (select), `agent_run_event_outbox` (select, update), `uploaded_documents` (select, delete where expired) and `egress_events` (select, delete where older than a day); `e7b2d4f9a1c3` creates `personal_access_tokens` with a `NULLIF` policy, `FORCE ROW LEVEL SECURITY`, and `cerebro_maint` select/update policies; `b2d6f9a1c4e8` drops the `cerebro_maint` policies and grants on `agent_run_tasks` and `agent_task_attempts`; `d3a9c5b7e1f2` creates `document_revisions` and `revision_items` with `NULLIF` policies and `FORCE ROW LEVEL SECURITY`; `e8f2a4c6d9b1` adds `maintenance_update_uploaded_documents` and `UPDATE (deletion_generation)` on `uploaded_documents` to `cerebro_maint`; `d8f2a9c4b6e1` adds `organization_id` and `FORCE ROW LEVEL SECURITY` on the five experiment tables; `c3d4e5f6a7b8` creates `library_passages` with a `NULLIF` tenant policy, `FORCE ROW LEVEL SECURITY`, and no privileges for `cerebro_maint` (retention purge reaches upload passage rows solely through `ON DELETE CASCADE`). Policies exist on PostgreSQL only. The setting is written by `set_postgres_tenant_context` and by `tenant_session` (`src/models/db/session.py`); execution-service and document-job sessions use `tenant_session`.
 
@@ -219,13 +224,14 @@ Repository modules:
 | `ClaimSupportRepository` | `AgentClaimSupport` | session only | `record_claim_support`, `get_claim_support`, `list_claim_supports_for_claim` |
 | `ExperimentRepository` | `Experiment`, `ExperimentVariant`, `ExperimentAssignment`, `ExperimentResult`, `ExperimentAnalysis` | session only | `create_experiment`, `get_experiment`, `list_experiments`, `find_active_experiment`, `assign_subject`, `assign_for_run`, `record_outcome`, `record_analysis` |
 | `WorkRepository` | `Work`, `WorkIdentifier`, `WorkSnapshot`, `WorkSnapshotUnlink` | session only | `resolve_work`, `unlink_snapshot`; module function `backfill_works` |
-| `LibraryPassageRepository` | `LibraryPassage` | session only | `upsert_public_passages`, `upsert_upload_passages`, `existing_public_locators`, `existing_upload_locators`, `list_passages`, `list_succeeded_run_ids_with_public_evidence`, `list_pending_upload_ids` |
+| `WorkCitationRepository` | `WorkCitation`, `WorkRelation` | session only | `upsert_citation`, `upsert_relation`, `work_exists`, `list_citations_page`, `identifiers_by_work_ids` |
+| `LibraryPassageRepository` | `LibraryPassage` | session only | `upsert_public_passages`, `upsert_upload_passages`, `existing_public_locators`, `existing_upload_locators`, `list_passages`, `list_succeeded_run_ids_with_public_evidence`, `list_pending_upload_ids`, `search_nearest`, `search_citation_snowball` |
 
 The "session only" repositories take an `AsyncSession` in the constructor and `organization_id` on every method. They write through the Pydantic contracts in `src/core/contracts/` (`Run`, `Task`, `Attempt`, `ToolInvocation`, `Artifact`, `Evidence`, `ClaimSupport`) and never re-implement the state machines. No module under `src/repositories/` exists for `audit_logs` or `security_alerts`. `src/repositories/__init__.py` re-exports `BaseRepository`, `CheckpointRepository`, `ResearchRepository`, `ResultRepository`, `RunConfigSnapshotRepository`, `RunEventRepository`, `RunLifecycleRepository`, `UserRepository`, `hash_configuration` and the tenant helpers; the remaining repositories are imported from their own modules.
 
 ## Migrations
 
-Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `f4c8a2e6b9d1`:
+Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DATABASE_URL` when set (the schema owner's login), otherwise `DATABASE_URL` (rewriting `postgres://` and `postgresql://` to `postgresql+asyncpg://`), then the `sqlalchemy.url` option of `alembic.ini`, then a localhost development URL. The revision chain, oldest first, has a single head, `d4e9f2a7c1b8`:
 
 | Revision | Purpose |
 |---|---|
@@ -270,6 +276,7 @@ Alembic scripts are in `alembic/versions/`; `alembic/env.py` reads `MIGRATION_DA
 | `c3d4e5f6a7b8` | `vector` extension and `library_passages` (`vector(384)`, `ON DELETE CASCADE` from `uploaded_documents`, canonical-locator and source-type CHECKs, dialect-portable partial unique indexes, `NULLIF` tenant policy with `FORCE ROW LEVEL SECURITY`, no `cerebro_maint` grants) |
 | `e2b4d6f8a1c3` | drops `oauth_accounts`, its seven indexes and the `oauth_provider` enum; on PostgreSQL `upgrade()` locks `oauth_accounts` in `ACCESS EXCLUSIVE` mode before counting rows, refusing with `RuntimeError` online (or `RAISE EXCEPTION` in offline `--sql` mode) naming `oauth_accounts` and the row count if any rows exist |
 | `f4c8a2e6b9d1` | drops `agent_tool_invocations.capability_approval_id` (with its foreign key and check constraint) and drops `agent_capability_approvals` (with its RLS policy and indexes) |
+| `d4e9f2a7c1b8` | `work_citations` and `work_relations` with composite tenant FKs to `works` and `agent_evidence (evidence_id, organization_id)` (backed by `uq_agent_evidence_evidence_id_org`), uniqueness and self-edge/domain CHECK constraints, and forced `NULLIF` tenant row-level security policies |
 
 Migrations that create row-level security or triggers do so inside an `_is_postgresql()` guard; on another dialect they create tables and indexes only.
 

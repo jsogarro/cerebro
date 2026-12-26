@@ -112,6 +112,16 @@ work_identity_resolution_failures_total = Counter(
     "Work identity resolution attempts that raised inside the recorder savepoint",
 )
 
+citation_edge_ingestion_failures_total = Counter(
+    "cerebro_citation_edge_ingestion_failures_total",
+    "Crossref citation graph ingestion attempts that failed after evidence recording",
+)
+
+library_citation_snowball_candidates_total = Counter(
+    "cerebro_library_citation_snowball_candidates_total",
+    "Library candidates added via two-citer citation snowball expansion",
+)
+
 
 @dataclass(frozen=True)
 class LLMCallMetrics:
