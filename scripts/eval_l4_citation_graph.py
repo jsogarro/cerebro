@@ -587,17 +587,23 @@ def _score_hand_check(path: Path) -> int:
     unlabelled = 0
     total = 0
     correct = 0
-    for edge in edges:
+    for index, edge in enumerate(edges):
         if not isinstance(edge, dict):
             continue
         verdict = edge.get("verified")
         if verdict is None:
             unlabelled += 1
             continue
+        if not isinstance(verdict, bool):
+            sys.stderr.write(
+                f"Error: hand_check_edges[{index}].verified must be a JSON boolean "
+                f"(true/false) or null, got {type(verdict).__name__}: {verdict!r}.\n"
+            )
+            return 2
         citing = str(edge.get("citing_doi") or "unknown")
         total += 1
         per_paper_totals[citing] += 1
-        if bool(verdict):
+        if verdict:
             correct += 1
             per_paper_ok[citing] += 1
 

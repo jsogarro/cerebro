@@ -109,6 +109,34 @@ def test_score_hand_check_computes_precision_wilson_interval_and_threshold(
     assert rc_fail == 1
 
 
+@pytest.mark.parametrize("bad_verdict", ["false", "true", 1, 0])
+def test_score_hand_check_rejects_non_boolean_verified_values(
+    bad_verdict: Any,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mod = _load_script()
+    edges = [
+        {
+            "citing_doi": f"10.1000/paper-{i // 20:02d}",
+            "cited_doi": f"10.1000/ref-{i:03d}",
+            "source_evidence_id": f"ev-{i // 20:02d}",
+            "publisher_url": f"https://doi.org/10.1000/paper-{i // 20:02d}",
+            "verified": bad_verdict,
+        }
+        for i in range(200)
+    ]
+    hand_check = tmp_path / f"bad_verdict_{type(bad_verdict).__name__}.json"
+    hand_check.write_text(
+        json.dumps({"part_a": {"hand_check_edges": edges}}), encoding="utf-8"
+    )
+    rc = mod.main(["--score-hand-check", str(hand_check)])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "PASS" not in captured.out
+    assert "boolean" in captured.err.lower()
+
+
 def test_live_mode_requires_database_url_and_organization_id() -> None:
     mod = _load_script()
     assert mod.main(["--live"]) == 2
