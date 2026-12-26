@@ -234,7 +234,10 @@ class Settings(BaseSettings):
 
     # Gemini Configuration (enhanced)
     GEMINI_ENABLED: bool = True  # Keep existing Gemini as default
-    GEMINI_DEFAULT_MODEL: str = "gemini-pro"
+    GEMINI_DEFAULT_MODEL: str = "gemini-2.5-flash"
+
+    # Provider allowed for the default research.single-worker workflow.
+    RESEARCH_WORKFLOW_PROVIDER: str = "deepseek"
 
     # OpenRouter Configuration (multi-provider routing via single API)
     OPENROUTER_ENABLED: bool = False
@@ -350,6 +353,23 @@ class Settings(BaseSettings):
         for entry in v:
             ip_network(entry, strict=False)
         return v
+
+    @model_validator(mode="after")
+    def validate_research_workflow_provider(self) -> "Settings":
+        """Reject unknown providers for the default research workflow at startup."""
+        known = {
+            name
+            for name, cfg in self.get_ai_brain_config()["providers"].items()
+            if isinstance(cfg, dict)
+        }
+        normalized = self.RESEARCH_WORKFLOW_PROVIDER.strip().lower()
+        if normalized not in known:
+            raise ValueError(
+                "RESEARCH_WORKFLOW_PROVIDER must be one of "
+                f"{sorted(known)}, got {self.RESEARCH_WORKFLOW_PROVIDER!r}"
+            )
+        self.RESEARCH_WORKFLOW_PROVIDER = normalized
+        return self
 
     @model_validator(mode="after")
     def pinned_hashes_need_their_files(self) -> "Settings":

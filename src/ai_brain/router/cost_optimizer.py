@@ -373,13 +373,13 @@ class CostOptimizer:
             quality_score=0.92,
         )
 
-        models["gemini-pro"] = ModelSpec(
-            name="gemini-pro",
+        models["gemini-2.5-flash"] = ModelSpec(
+            name="gemini-2.5-flash",
             provider="gemini",
             tier=ModelTier.STANDARD,
             cost_per_1k_tokens=0.001,
             avg_latency_ms=100,
-            context_window=100000,
+            context_window=1000000,
             strengths=["multimodal", "general_purpose", "reliable"],
             weaknesses=["math", "code"],
             availability=0.99,
@@ -608,7 +608,7 @@ class CostOptimizer:
 
         perfect_fits = {
             "deepseek-v3": ["analytical", "logical", "mathematical"],
-            "gemini-pro": ["multimodal", "general"],
+            "gemini-2.5-flash": ["multimodal", "general"],
         }
 
         model_perfect_types = perfect_fits.get(model.name, [])

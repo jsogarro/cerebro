@@ -62,7 +62,7 @@ class GeminiProvider(BaseProvider):
 
         # Gemini-specific configuration
         self.api_key = config.get("api_key")
-        self.default_model = config.get("default_model", "gemini-pro")
+        self.default_model = config.get("default_model", "gemini-2.5-flash")
 
         if not self.api_key:
             raise ValueError("Gemini API key is required")
@@ -75,6 +75,12 @@ class GeminiProvider(BaseProvider):
 
         # Model specifications
         self.model_specs = {
+            "gemini-2.5-flash": {
+                "context_window": 1000000,
+                "cost_per_1k_tokens": 0.001,
+                "max_output_tokens": 65536,
+                "strengths": ["general_purpose", "reliable", "balanced", "multimodal"],
+            },
             "gemini-pro": {
                 "context_window": 100000,
                 "cost_per_1k_tokens": 0.001,
@@ -407,7 +413,7 @@ class GeminiProvider(BaseProvider):
             ],
         }
 
-        if model_name == "gemini-pro":
+        if model_name in {"gemini-2.5-flash", "gemini-pro"}:
             base_info["best_for"] = [
                 "General text generation",
                 "Balanced cost/performance",
