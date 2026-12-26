@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, cast
 
@@ -27,6 +27,7 @@ from src.repositories.tenant_scope import normalize_organization_id
 
 OrganizationId = uuid.UUID | str | None
 _MAX_UPSERT_BIND_PARAMS: Final[int] = 10_000
+_MAX_IN_CLAUSE_VALUES: Final[int] = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +199,38 @@ class PassageEntityRepository:
         completed = set((await self.session.execute(completed_stmt)).scalars().all())
         with_entities = set((await self.session.execute(entity_stmt)).scalars().all())
         return completed | with_entities
+
+    async def find_passage_ids_matching_entities(
+        self,
+        normalized_candidates: Collection[str],
+        *,
+        organization_id: OrganizationId,
+    ) -> frozenset[uuid.UUID]:
+        """Return distinct passage ids carrying any normalized entity in ``normalized_candidates``."""
+        org_id = normalize_organization_id(organization_id)
+        cleaned = sorted(
+            {
+                item
+                for item in normalized_candidates
+                if MIN_ENTITY_SPAN_CHARS <= len(item) <= MAX_ENTITY_SPAN_CHARS
+            }
+        )
+        if not cleaned:
+            return frozenset()
+
+        matched: set[uuid.UUID] = set()
+        for offset in range(0, len(cleaned), _MAX_IN_CLAUSE_VALUES):
+            batch = cleaned[offset : offset + _MAX_IN_CLAUSE_VALUES]
+            stmt = (
+                select(PassageEntity.passage_id)
+                .where(
+                    PassageEntity.organization_id == org_id,
+                    PassageEntity.normalized.in_(batch),
+                )
+                .distinct()
+            )
+            matched.update((await self.session.execute(stmt)).scalars().all())
+        return frozenset(matched)
 
     async def get_work_entities(
         self,

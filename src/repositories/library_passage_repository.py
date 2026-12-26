@@ -79,6 +79,8 @@ class NearestSearchOptions:
     include_uploads: bool = False
     max_upload_per_document: int = 3
     now: datetime | None = None
+    entity_match_passage_ids: frozenset[uuid.UUID] = frozenset()
+    entity_match_boost: float = 0.0
 
 
 def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
@@ -95,19 +97,24 @@ def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
 
 
 def _rank_and_cap_hits(
-    scored: Sequence[NearestPassageHit],
+    scored: Sequence[tuple[float, NearestPassageHit]],
     *,
     k: int,
     max_upload_per_document: int,
 ) -> list[NearestPassageHit]:
     ordered = sorted(
         scored,
-        key=lambda h: (-h.score, h.content_sha256, h.passage_locator),
+        key=lambda item: (
+            -item[0],
+            -item[1].score,
+            item[1].content_sha256,
+            item[1].passage_locator,
+        ),
     )
     selected: list[NearestPassageHit] = []
     seen_public: set[str] = set()
     upload_counts: dict[uuid.UUID, int] = {}
-    for hit in ordered:
+    for _rank_score, hit in ordered:
         if hit.kind == "public":
             if hit.content_sha256 in seen_public:
                 continue
@@ -403,7 +410,11 @@ class LibraryPassageRepository:
         else:
             kind_filter = public_cond
 
+        boost = opts.entity_match_boost if opts.entity_match_boost > 0.0 else 0.0
+        matched_ids = opts.entity_match_passage_ids if boost > 0.0 else frozenset()
+
         dialect = self.session.get_bind().dialect.name
+        scored: list[tuple[float, NearestPassageHit]] = []
         if dialect == "postgresql":
             vec_literal = format_vector_literal(qvec, dim=EMBEDDING_DIMENSIONS)
             distance_expr = LibraryPassage.embedding.op("<=>")(
@@ -415,6 +426,7 @@ class LibraryPassageRepository:
             sim_expr = literal(1.0) - distance_expr
             pg_stmt = (
                 select(
+                    LibraryPassage.id,
                     LibraryPassage.source_type,
                     LibraryPassage.content_sha256,
                     LibraryPassage.locator,
@@ -430,23 +442,42 @@ class LibraryPassageRepository:
                 .order_by(sim_expr.desc())
             )
             rows = (await self.session.execute(pg_stmt)).all()
-            scored = [
-                NearestPassageHit(
-                    kind=(
-                        "upload"
-                        if source_type == SourceType.UPLOADED_DOCUMENT.value
-                        else "public"
-                    ),
-                    content_sha256=str(content_sha256),
-                    passage_locator=str(locator),
-                    score=float(score),
-                    document_id=document_id,
+            for (
+                passage_id,
+                source_type,
+                content_sha256,
+                locator,
+                document_id,
+                score,
+            ) in rows:
+                if score is None or not math.isfinite(float(score)):
+                    continue
+                sim = float(score)
+                kind: Literal["public", "upload"] = (
+                    "upload"
+                    if source_type == SourceType.UPLOADED_DOCUMENT.value
+                    else "public"
                 )
-                for source_type, content_sha256, locator, document_id, score in rows
-                if score is not None and math.isfinite(float(score))
-            ]
+                rank_score = (
+                    sim + boost
+                    if kind == "public" and passage_id in matched_ids
+                    else sim
+                )
+                scored.append(
+                    (
+                        rank_score,
+                        NearestPassageHit(
+                            kind=kind,
+                            content_sha256=str(content_sha256),
+                            passage_locator=str(locator),
+                            score=sim,
+                            document_id=document_id,
+                        ),
+                    )
+                )
         else:
             sql_stmt = select(
+                LibraryPassage.id,
                 LibraryPassage.source_type,
                 LibraryPassage.content_sha256,
                 LibraryPassage.locator,
@@ -458,8 +489,8 @@ class LibraryPassageRepository:
                 kind_filter,
             )
             sqlite_rows = (await self.session.execute(sql_stmt)).all()
-            scored = []
             for (
+                passage_id,
                 source_type,
                 content_sha256,
                 locator,
@@ -468,17 +499,26 @@ class LibraryPassageRepository:
             ) in sqlite_rows:
                 sim = _cosine_similarity(qvec, embedding)
                 if math.isfinite(sim) and sim >= opts.similarity_cutoff:
+                    kind = (
+                        "upload"
+                        if source_type == SourceType.UPLOADED_DOCUMENT.value
+                        else "public"
+                    )
+                    rank_score = (
+                        sim + boost
+                        if kind == "public" and passage_id in matched_ids
+                        else sim
+                    )
                     scored.append(
-                        NearestPassageHit(
-                            kind=(
-                                "upload"
-                                if source_type == SourceType.UPLOADED_DOCUMENT.value
-                                else "public"
+                        (
+                            rank_score,
+                            NearestPassageHit(
+                                kind=kind,
+                                content_sha256=str(content_sha256),
+                                passage_locator=str(locator),
+                                score=sim,
+                                document_id=document_id,
                             ),
-                            content_sha256=str(content_sha256),
-                            passage_locator=str(locator),
-                            score=sim,
-                            document_id=document_id,
                         )
                     )
 

@@ -13,13 +13,19 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from cryptography.fernet import Fernet
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from testcontainers.postgres import PostgresContainer
 
 from src.core.acquisition.pdf_text import ExtractedText, PageSpan
 from src.core.contracts.redaction import snapshot_digest
 from src.core.library.embedder import DEFAULT_EMBEDDING_SPACE, EMBEDDING_DIMENSIONS
+from src.core.library.search import (
+    LIBRARY_ENTITY_MATCH_BOOST,
+    extract_query_entity_candidates,
+)
 from src.core.memory_encryption import MemoryEncryption
+from src.models.db.library_passage import LibraryPassage
 from src.models.db.session import tenant_session
 from src.models.db.user import User
 from src.repositories.library_passage_repository import (
@@ -27,6 +33,10 @@ from src.repositories.library_passage_repository import (
     NearestSearchOptions,
     PublicPassageRecord,
     UploadPassageRecord,
+)
+from src.repositories.passage_entity_repository import (
+    PassageEntityRecord,
+    PassageEntityRepository,
 )
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 from tests.integration.container_lifecycle import managed_postgres_container
@@ -296,3 +306,133 @@ async def test_pgvector_search_nearest_filters_space_type_owner_expiry_and_cutof
     finally:
         await app_engine.dispose()
         await admin_engine.dispose()
+
+
+async def test_pgvector_search_nearest_entity_boost_and_tenant_isolation(
+    migrated_url: str,
+) -> None:
+    app_engine = create_async_engine(_role_url(migrated_url, "cerebro_app"))
+    org_id = uuid.uuid4()
+    other_org_id = uuid.uuid4()
+    q_vec = _unit_vec(0)
+
+    try:
+        app_factory = async_sessionmaker(app_engine, expire_on_commit=False)
+        digests = sorted(snapshot_digest(f"pg-entity-{i}".encode()) for i in range(6))
+        # Target is lexicographically last so without boost it misses k=3 at equal similarity.
+        target_sha = digests[-1]
+        other_org_sha = snapshot_digest(b"pg-entity-other-org")
+
+        async with tenant_session(app_factory, org_id) as s:
+            lp_repo = LibraryPassageRepository(s)
+            await lp_repo.upsert_public_passages(
+                [
+                    PublicPassageRecord(
+                        content_sha256=sha,
+                        locator="bytes:0-20",
+                        passage_sha256=sha,
+                        source_type="search_result",
+                        embedding=q_vec,
+                        embedding_space=DEFAULT_EMBEDDING_SPACE,
+                    )
+                    for sha in digests
+                ],
+                organization_id=org_id,
+            )
+            target_pid = await s.scalar(
+                select(LibraryPassage.id).where(
+                    LibraryPassage.organization_id == org_id,
+                    LibraryPassage.content_sha256 == target_sha,
+                )
+            )
+            assert target_pid is not None
+            await PassageEntityRepository(s).upsert_entities(
+                [
+                    PassageEntityRecord(
+                        passage_id=target_pid,
+                        type="dataset",
+                        start=0,
+                        end=10,
+                        surface_sha256=snapshot_digest(b"ImageNet-C"),
+                        normalized="imagenet-c",
+                        extractor="stub",
+                        extractor_version="l6-v1",
+                    )
+                ],
+                organization_id=org_id,
+            )
+            await s.commit()
+
+        async with tenant_session(app_factory, other_org_id) as s:
+            await LibraryPassageRepository(s).upsert_public_passages(
+                [
+                    PublicPassageRecord(
+                        content_sha256=other_org_sha,
+                        locator="bytes:0-20",
+                        passage_sha256=other_org_sha,
+                        source_type="search_result",
+                        embedding=q_vec,
+                        embedding_space=DEFAULT_EMBEDDING_SPACE,
+                    )
+                ],
+                organization_id=other_org_id,
+            )
+            other_pid = await s.scalar(
+                select(LibraryPassage.id).where(
+                    LibraryPassage.organization_id == other_org_id,
+                    LibraryPassage.content_sha256 == other_org_sha,
+                )
+            )
+            assert other_pid is not None
+            await PassageEntityRepository(s).upsert_entities(
+                [
+                    PassageEntityRecord(
+                        passage_id=other_pid,
+                        type="dataset",
+                        start=0,
+                        end=10,
+                        surface_sha256=snapshot_digest(b"ImageNet-C"),
+                        normalized="imagenet-c",
+                        extractor="stub",
+                        extractor_version="l6-v1",
+                    )
+                ],
+                organization_id=other_org_id,
+            )
+            await s.commit()
+
+        async with tenant_session(app_factory, org_id) as s:
+            matched_ids = await PassageEntityRepository(
+                s
+            ).find_passage_ids_matching_entities(
+                extract_query_entity_candidates("robustness on ImageNet-C"),
+                organization_id=org_id,
+            )
+            assert matched_ids == frozenset({target_pid})
+
+            boosted = await LibraryPassageRepository(s).search_nearest(
+                query_embedding=q_vec,
+                organization_id=org_id,
+                embedding_space=DEFAULT_EMBEDDING_SPACE,
+                options=NearestSearchOptions(
+                    k=3,
+                    similarity_cutoff=0.45,
+                    entity_match_passage_ids=matched_ids,
+                    entity_match_boost=LIBRARY_ENTITY_MATCH_BOOST,
+                ),
+            )
+            unboosted = await LibraryPassageRepository(s).search_nearest(
+                query_embedding=q_vec,
+                organization_id=org_id,
+                embedding_space=DEFAULT_EMBEDDING_SPACE,
+                options=NearestSearchOptions(
+                    k=3,
+                    similarity_cutoff=0.45,
+                ),
+            )
+
+        assert boosted[0].content_sha256 == target_sha
+        assert boosted[0].score == pytest.approx(1.0, abs=1e-6)
+        assert target_sha not in {h.content_sha256 for h in unboosted}
+    finally:
+        await app_engine.dispose()
