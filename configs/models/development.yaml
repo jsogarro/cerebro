@@ -20,7 +20,7 @@ models:
     cost_per_1k_tokens: 0.0008
     enabled: true
 
-  gemini-pro:
+  gemini-2.5-flash:
     enabled: true
 
 # Provider overrides for development

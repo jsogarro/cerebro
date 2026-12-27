@@ -69,7 +69,7 @@ async def test_real_yaml_catalog_loads_cleanly_with_deterministic_hash_and_no_ne
     assert manager_a.catalog_hash == compute_catalog_hash(manager_a.current_config)
 
     enabled = await manager_a.get_enabled_models()
-    assert {"deepseek-v3", "llama3.3:70b", "gemini-pro"} <= set(enabled)
+    assert {"deepseek-v3", "llama3.3:70b", "gemini-2.5-flash"} <= set(enabled)
     if environment == "production":
         assert "gemini-pro-vision" in enabled
         llama_provider = await manager_a.get_provider_configuration("llama")
@@ -230,7 +230,7 @@ async def test_edit_yaml_reload_pins_new_hash_while_inflight_keeps_old_snapshot(
             "    quality_score: 0.8\n"
         ),  # schema violation: references unknown provider
         (
-            'version: "2.0.0"\nmodels:\n  gemini-pro:\n    quality_score: 5.0\n'
+            'version: "2.0.0"\nmodels:\n  gemini-2.5-flash:\n    quality_score: 5.0\n'
         ),  # schema violation: quality_score > 1.0
         (
             'version: "2.0.0"\n'
@@ -239,7 +239,7 @@ async def test_edit_yaml_reload_pins_new_hash_while_inflight_keeps_old_snapshot(
             "    enabled: false\n"
             "  llama3.3:70b:\n"
             "    enabled: false\n"
-            "  gemini-pro:\n"
+            "  gemini-2.5-flash:\n"
             "    enabled: false\n"
         ),  # invalid operational catalog: zero enabled models
     ],
@@ -539,7 +539,7 @@ async def test_cost_optimizer_load_models_excludes_disabled_providers_and_preser
 
     optimizer = CostOptimizer({}, model_config_manager=manager)
     assert "deepseek-v3" not in optimizer.models
-    assert {"gemini-pro", "llama3.3:70b"} <= set(optimizer.models)
+    assert {"gemini-2.5-flash", "llama3.3:70b"} <= set(optimizer.models)
 
     assert await optimizer.load_models() is True
     assert "deepseek-v3" not in optimizer.models

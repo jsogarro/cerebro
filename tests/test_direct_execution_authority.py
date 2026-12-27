@@ -434,9 +434,9 @@ async def test_real_masr_router_narrows_to_primary_provider_when_allowlist_has_m
 ):
     binding = _single_worker_fast_path_binding(
         provider="gemini",
-        model="gemini-pro",
+        model="gemini-2.5-flash",
         provider_allowlist=("deepseek", "gemini"),
-        model_allowlist=("deepseek-v3", "gemini-pro"),
+        model_allowlist=("deepseek-v3", "gemini-2.5-flash"),
     )
     service = _real_masr_service(binding)
 
@@ -453,7 +453,10 @@ async def test_real_masr_router_narrows_to_primary_provider_when_allowlist_has_m
         plan = service.active_executions[execution_id].execution_plan
         assert plan is not None
         assert plan.routing_decision.provider_model_policy.primary.provider == "gemini"
-        assert plan.routing_decision.provider_model_policy.primary.model == "gemini-pro"
+        assert (
+            plan.routing_decision.provider_model_policy.primary.model
+            == "gemini-2.5-flash"
+        )
     finally:
         await service.close()
 

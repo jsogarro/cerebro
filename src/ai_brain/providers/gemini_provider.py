@@ -62,7 +62,7 @@ class GeminiProvider(BaseProvider):
 
         # Gemini-specific configuration
         self.api_key = config.get("api_key")
-        self.default_model = config.get("default_model", "gemini-pro")
+        self.default_model = config.get("default_model", "gemini-2.5-flash")
 
         if not self.api_key:
             raise ValueError("Gemini API key is required")
@@ -75,6 +75,12 @@ class GeminiProvider(BaseProvider):
 
         # Model specifications
         self.model_specs = {
+            "gemini-2.5-flash": {
+                "context_window": 1000000,
+                "cost_per_1k_tokens": 0.001,
+                "max_output_tokens": 65536,
+                "strengths": ["general_purpose", "reliable", "balanced", "multimodal"],
+            },
             "gemini-pro": {
                 "context_window": 100000,
                 "cost_per_1k_tokens": 0.001,
@@ -111,10 +117,18 @@ class GeminiProvider(BaseProvider):
         return list(self.model_specs.keys())
 
     def _get_model_context_window(self, model_name: str) -> int:
+        if self._config_loaded and model_name in self._model_specs:
+            return int(self._model_specs[model_name].context_window)
         context = self.model_specs.get(model_name, {}).get("context_window", 100000)
         if isinstance(context, int):
             return context
         return 100000
+
+    def _get_model_max_output_tokens(self, model_name: str) -> int:
+        limit = self.model_specs.get(model_name, {}).get("max_output_tokens", 8000)
+        if isinstance(limit, int):
+            return limit
+        return 8000
 
     def _get_model_cost_legacy(self, model_name: str) -> float:
         cost = self.model_specs.get(model_name, {}).get("cost_per_1k_tokens", 0.001)
@@ -129,12 +143,12 @@ class GeminiProvider(BaseProvider):
 
         await self.ensure_configuration_loaded()
 
-        if not await self.validate_request(request):
+        model_name = model_name or self.default_model
+
+        if not await self.validate_request(request, model_name=model_name):
             return self._create_error_response(
                 request, ValueError("Invalid request"), "validation_error"
             )
-
-        model_name = model_name or self.default_model
 
         if not self.supports_model(model_name):
             return self._create_error_response(
@@ -371,18 +385,20 @@ class GeminiProvider(BaseProvider):
 
         return self.health_status
 
-    async def validate_request(self, request: ModelRequest) -> bool:
+    async def validate_request(
+        self, request: ModelRequest, model_name: str | None = None
+    ) -> bool:
         """Validate Gemini-specific request requirements."""
 
         if not await super().validate_request(request):
             return False
 
-        # Gemini-specific validations
-        if request.max_tokens > 8000:
-            return False  # Gemini output limit
+        resolved_model = model_name or self.default_model
+        if request.max_tokens > self._get_model_max_output_tokens(resolved_model):
+            return False
 
         estimated_tokens = len((request.prompt or "").split()) * 1.3
-        return estimated_tokens <= 100000  # Gemini context limit
+        return estimated_tokens <= self._get_model_context_window(resolved_model)
 
     def get_model_info(self, model_name: str) -> dict[str, Any] | None:
         """Get Gemini model information."""
@@ -407,7 +423,7 @@ class GeminiProvider(BaseProvider):
             ],
         }
 
-        if model_name == "gemini-pro":
+        if model_name in {"gemini-2.5-flash", "gemini-pro"}:
             base_info["best_for"] = [
                 "General text generation",
                 "Balanced cost/performance",
