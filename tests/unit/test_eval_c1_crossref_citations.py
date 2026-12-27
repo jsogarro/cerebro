@@ -40,7 +40,7 @@ from src.models.db.claim_support import AgentClaimSupport
 from src.models.db.evidence import AgentEvidence
 from src.models.db.research_project import ProjectStatus, ResearchProject
 from src.models.db.research_result import ResearchResult
-from src.models.db.run_lifecycle import AgentRun
+from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
 from src.models.db.tool_invocation import AgentToolInvocation
 from src.models.db.workflow_checkpoint import WorkflowCheckpoint
 from src.repositories.artifact_repository import ArtifactRepository
@@ -152,6 +152,8 @@ async def test_live_owner_check_scopes_session_for_rls(
             Base.metadata.create_all,
             tables=[
                 AgentRun.__table__,
+                AgentRunTask.__table__,
+                AgentTaskAttempt.__table__,
                 AgentArtifact.__table__,
                 AgentToolInvocation.__table__,
                 AgentEvidence.__table__,
@@ -393,6 +395,8 @@ async def test_coverage_minted_counts_total_not_truncated_sample(
             Base.metadata.create_all,
             tables=[
                 AgentRun.__table__,
+                AgentRunTask.__table__,
+                AgentTaskAttempt.__table__,
                 AgentArtifact.__table__,
                 AgentToolInvocation.__table__,
                 AgentEvidence.__table__,
@@ -523,6 +527,8 @@ async def test_live_owner_check_excludes_separate_budget_classes_from_agent_tool
             Base.metadata.create_all,
             tables=[
                 AgentRun.__table__,
+                AgentRunTask.__table__,
+                AgentTaskAttempt.__table__,
                 AgentArtifact.__table__,
                 AgentToolInvocation.__table__,
                 AgentEvidence.__table__,
@@ -654,6 +660,8 @@ async def test_minted_title_comes_from_cited_evidence_not_crossref(
             Base.metadata.create_all,
             tables=[
                 AgentRun.__table__,
+                AgentRunTask.__table__,
+                AgentTaskAttempt.__table__,
                 AgentArtifact.__table__,
                 AgentToolInvocation.__table__,
                 AgentEvidence.__table__,
@@ -907,6 +915,8 @@ async def test_minted_rows_deduped_by_doi_before_max_citations_cut(
             Base.metadata.create_all,
             tables=[
                 AgentRun.__table__,
+                AgentRunTask.__table__,
+                AgentTaskAttempt.__table__,
                 AgentArtifact.__table__,
                 AgentToolInvocation.__table__,
                 AgentEvidence.__table__,
@@ -1116,3 +1126,684 @@ async def test_offline_dry_check_dedupes_by_doi_before_max_citations_cut(
         "10.1000/other.2024",
     ]
     assert payload["coverage"]["minted"] == 3
+
+
+_LIVE_SCHEMA_TABLES = [
+    AgentRun.__table__,
+    AgentRunTask.__table__,
+    AgentTaskAttempt.__table__,
+    AgentArtifact.__table__,
+    AgentToolInvocation.__table__,
+    AgentEvidence.__table__,
+    AgentClaimSupport.__table__,
+    ResearchProject.__table__,
+    ResearchResult.__table__,
+    WorkflowCheckpoint.__table__,
+]
+
+
+async def _seed_succeeded_attempt(
+    session: AsyncSession,
+    *,
+    run_id: str,
+    org_id: Any,
+    journaled_result: dict[str, Any],
+    attempt_suffix: str = "1",
+    ordinal: int = 1,
+    status: str = "succeeded",
+) -> None:
+    task_id = f"task-{run_id}"
+    existing_task = await session.get(AgentRunTask, task_id)
+    if existing_task is None:
+        from sqlalchemy import select as sa_select
+
+        row = (
+            await session.execute(
+                sa_select(AgentRunTask).where(AgentRunTask.task_id == task_id)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            session.add(
+                AgentRunTask(
+                    task_id=task_id,
+                    run_id=run_id,
+                    organization_id=org_id,
+                    task_key=f"exec-{run_id}",
+                    task_type="research",
+                    objective="test objective",
+                    idempotency_key=f"idem-task-{run_id}",
+                    status="succeeded",
+                )
+            )
+            await session.flush()
+    session.add(
+        AgentTaskAttempt(
+            attempt_id=f"att-{run_id}-{attempt_suffix}",
+            task_id=task_id,
+            run_id=run_id,
+            organization_id=org_id,
+            ordinal=ordinal,
+            idempotency_key=f"idem-att-{run_id}-{attempt_suffix}",
+            status=status,
+            journaled_result=journaled_result,
+        )
+    )
+    await session.flush()
+
+
+@pytest.mark.asyncio
+async def test_live_confirmed_citations_emitted_with_search_snapshot_title_not_crossref(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Confirmed DOIs emit year/author from Crossref confirmation and title from search snapshot only."""
+    mod = _load_script_module()
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    db_file = tmp_path / "live_confirmed.db"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+    snapshot_dir = tmp_path / "snapshots"
+    store = FilesystemSnapshotStore(root=snapshot_dir)
+    org_id = uuid4()
+    run_id = "run-confirmed-only"
+    cited_title = "Search Snapshot Title Alpha"
+    crossref_title = "Crossref Title Alpha (Do Not Use)"
+
+    engine = create_async_engine(db_url)
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all, tables=_LIVE_SCHEMA_TABLES)
+
+    async with factory() as session:
+        session.add(
+            AgentRun(
+                run_id=run_id,
+                tenant_id=str(org_id),
+                organization_id=org_id,
+                workflow_definition_id="research.single-worker",
+                workflow_definition_version="1.0.0",
+                routing_policy_id="default",
+                routing_policy_version="1.0.0",
+                idempotency_key="idem-confirmed-only",
+                requested_by="eval-c1-test",
+                status="succeeded",
+            )
+        )
+        await session.flush()
+
+        ev1 = await _seed_minted_source(
+            session,
+            store,
+            run_id=run_id,
+            org_id=org_id,
+            idx=1,
+            doi="10.1000/alpha.2024",
+            title=cited_title,
+            author_family="Fowler",
+            now=now,
+            crossref_title=crossref_title,
+            crossref_snapshot_metadata={
+                "source_type": SourceType.API_RESPONSE.value,
+                "bibliography": {"title": "Decoy Crossref Snapshot Title"},
+            },
+        )
+        # Second confirmed source whose search snapshot has NO bibliography title
+        no_title_body = b"Evidence without title."
+        no_title_sha = hashlib.sha256(no_title_body).hexdigest()
+        ev2 = f"ev-search-{run_id}-2"
+        await ArtifactRepository(session).create_artifact(
+            Artifact(
+                artifact_id=f"snap-search-{run_id}-2",
+                run_id=run_id,
+                task_id="task-1",
+                attempt_id="attempt-1",
+                kind="source_snapshot",
+                media_type="text/plain",
+                storage_uri=store.put(no_title_body),
+                content_sha256=no_title_sha,
+                status=ArtifactStatus.FINAL,
+                trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                producer="mcp.academic_search",
+                producer_kind=ProducerKind.SYSTEM,
+                created_at=now,
+                metadata={"bibliography": {"doi": "10.1000/notitle.2023"}},
+            ),
+            organization_id=org_id,
+        )
+        await EvidenceRepository(session).record_evidence(
+            Evidence(
+                evidence_id=ev2,
+                run_id=run_id,
+                task_id="task-1",
+                source_type=SourceType.SEARCH_RESULT.value,
+                source_uri="https://example.org/notitle",
+                snapshot_artifact_id=f"snap-search-{run_id}-2",
+                content_sha256=no_title_sha,
+                locator=f"bytes:0-{len(no_title_body)}",
+                trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                producer_kind=ProducerKind.SYSTEM,
+                acquired_at=now,
+            ),
+            organization_id=org_id,
+        )
+        cr2_record = {
+            "crossref_doi": "10.1000/notitle.2023",
+            "requested_doi": "10.1000/notitle.2023",
+            "title": "Crossref Only Title (Must Not Leak)",
+            "author_families": ["Kitaev"],
+            "authors": ["Kitaev, Alexei"],
+            "year": 2023,
+        }
+        cr2_bytes = json.dumps(
+            cr2_record, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        cr2_sha = hashlib.sha256(cr2_bytes).hexdigest()
+        inv2_id = f"inv-cr-{run_id}-2"
+        await ToolInvocationRepository(session).create_tool_invocation(
+            ToolInvocation(
+                tool_invocation_id=inv2_id,
+                run_id=run_id,
+                task_id="task-1",
+                attempt_id="attempt-1",
+                tool_name=TOOL_RESOLVE_DOI,
+                tool_version="1.0.0",
+                status=ToolInvocationStatus.SUCCEEDED,
+                capability_scope=TOOL_RESOLVE_DOI,
+                idempotency_key=f"idem-{inv2_id}",
+                input={"doi": "10.1000/notitle.2023"},
+                input_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                output={"resolved": True, "record": cr2_record},
+                output_trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                producer_kind=ProducerKind.SYSTEM,
+                requested_at=now,
+                completed_at=now,
+            ),
+            organization_id=org_id,
+            capability_decision=CapabilityDecision(
+                effect=CapabilityDecisionEffect.ALLOW,
+                grant_id=f"grant-{inv2_id}",
+                request_fingerprint=hashlib.sha256(inv2_id.encode()).hexdigest(),
+                decided_at=now,
+            ),
+        )
+        await ArtifactRepository(session).create_artifact(
+            Artifact(
+                artifact_id=f"snap-cr-{run_id}-2",
+                run_id=run_id,
+                task_id="task-1",
+                attempt_id="attempt-1",
+                kind="source_snapshot",
+                media_type="application/json",
+                storage_uri=store.put(cr2_bytes),
+                content_sha256=cr2_sha,
+                status=ArtifactStatus.FINAL,
+                trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                producer=TOOL_RESOLVE_DOI,
+                producer_kind=ProducerKind.SYSTEM,
+                created_at=now,
+                metadata={"source_type": SourceType.API_RESPONSE.value},
+            ),
+            organization_id=org_id,
+        )
+        await EvidenceRepository(session).record_evidence(
+            Evidence(
+                evidence_id=f"ev-cr-{run_id}-2",
+                run_id=run_id,
+                task_id="task-1",
+                source_type=SourceType.API_RESPONSE.value,
+                source_uri="https://doi.org/10.1000/notitle.2023",
+                snapshot_artifact_id=f"snap-cr-{run_id}-2",
+                content_sha256=cr2_sha,
+                locator=f"bytes:0-{len(cr2_bytes)}",
+                trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                producer_kind=ProducerKind.SYSTEM,
+                producer_tool_invocation_id=inv2_id,
+                acquired_at=now,
+            ),
+            organization_id=org_id,
+        )
+
+        await _seed_succeeded_attempt(
+            session,
+            run_id=run_id,
+            org_id=org_id,
+            journaled_result={
+                "agent_results": {
+                    "literature_review": {
+                        "sources_cited": [
+                            {
+                                "ref": ev1,
+                                "evidence_id": ev1,
+                                "title": "Journaled Decoy Title Alpha",
+                                "doi": "10.1000/alpha.2024",
+                            },
+                            {
+                                "ref": ev2,
+                                "evidence_id": ev2,
+                                "title": "Journaled Only Title (Must Not Leak)",
+                                "doi": "10.1000/notitle.2023",
+                            },
+                        ],
+                        "doi_confirmation": [
+                            {
+                                "ref": ev1,
+                                "doi": "10.1000/alpha.2024",
+                                "status": "confirmed",
+                                "evidence_id": f"ev-cr-{run_id}-1",
+                            },
+                            {
+                                "ref": "ev-ignored-1",
+                                "doi": "10.1000/title.mismatch",
+                                "status": "title_mismatch",
+                                "evidence_id": "ev-cr-tm",
+                            },
+                            {
+                                "ref": "ev-ignored-2",
+                                "doi": "10.1000/doi.mismatch",
+                                "status": "doi_mismatch",
+                                "evidence_id": "ev-cr-dm",
+                            },
+                            {
+                                "ref": "ev-ignored-3",
+                                "doi": "10.1000/not.found",
+                                "status": "not_found",
+                                "evidence_id": None,
+                            },
+                            {
+                                "ref": "ev-ignored-4",
+                                "doi": None,
+                                "status": "no_doi",
+                                "evidence_id": None,
+                            },
+                            {
+                                "ref": "ev-ignored-5",
+                                "doi": "10.1000/skipped.cap",
+                                "status": "skipped_cap",
+                                "evidence_id": None,
+                            },
+                            {
+                                "ref": "ev-ignored-6",
+                                "doi": "10.1000/failed.lookup",
+                                "status": "failed",
+                                "evidence_id": None,
+                            },
+                            {
+                                "ref": ev2,
+                                "doi": "10.1000/notitle.2023",
+                                "status": "confirmed",
+                                "evidence_id": f"ev-cr-{run_id}-2",
+                            },
+                        ],
+                    }
+                },
+                "final_output": {},
+                "errors": [],
+            },
+        )
+        await session.commit()
+    await engine.dispose()
+
+    cfg = mod._LiveCheckConfig(
+        database_url=db_url,
+        snapshot_dir=snapshot_dir,
+        organization_id=org_id,
+        max_citations=30,
+        max_runs=10,
+        max_projects=20,
+    )
+    payload = await mod._run_live_owner_check(cfg)
+
+    assert payload["minted_citations"] == []
+    confirmed = payload["confirmed_citations"]
+    assert len(confirmed) == 2
+    assert confirmed[0] == {
+        "run_id": run_id,
+        "evidence_id": ev1,
+        "crossref_evidence_id": f"ev-cr-{run_id}-1",
+        "doi": "10.1000/alpha.2024",
+        "title": cited_title,
+        "year": "2024",
+        "first_author": "Fowler",
+        "publisher_url": "https://doi.org/10.1000/alpha.2024",
+    }
+    assert confirmed[0]["title"] != crossref_title
+    assert confirmed[0]["title"] != "Journaled Decoy Title Alpha"
+    assert confirmed[1] == {
+        "run_id": run_id,
+        "evidence_id": ev2,
+        "crossref_evidence_id": f"ev-cr-{run_id}-2",
+        "doi": "10.1000/notitle.2023",
+        "title": "",
+        "year": "2023",
+        "first_author": "Kitaev",
+        "publisher_url": "https://doi.org/10.1000/notitle.2023",
+    }
+    assert payload["coverage"]["confirmed_dois"] == 2
+
+    mod._print_report(payload)
+    printed = capsys.readouterr().out
+    assert "Confirmed Citations" in printed
+    assert "confirmed_dois=2" in printed
+    assert "10.1000/alpha.2024" in printed
+
+
+@pytest.mark.asyncio
+async def test_live_confirmed_citations_dedupes_across_runs_and_caps_with_max_citations(
+    tmp_path: Path,
+) -> None:
+    """Confirmed DOIs dedupe by normalized DOI within and across runs before --max-citations."""
+    mod = _load_script_module()
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    db_file = tmp_path / "live_confirmed_dedupe.db"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+    snapshot_dir = tmp_path / "snapshots"
+    store = FilesystemSnapshotStore(root=snapshot_dir)
+    org_id = uuid4()
+
+    engine = create_async_engine(db_url)
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all, tables=_LIVE_SCHEMA_TABLES)
+
+    async with factory() as session:
+        run1 = "run-conf-dedupe-1"
+        run2 = "run-conf-dedupe-2"
+        session.add(
+            AgentRun(
+                run_id=run1,
+                tenant_id=str(org_id),
+                organization_id=org_id,
+                workflow_definition_id="research.single-worker",
+                workflow_definition_version="1.0.0",
+                routing_policy_id="default",
+                routing_policy_version="1.0.0",
+                idempotency_key="idem-conf-dedupe-1",
+                requested_by="eval-c1-test",
+                status="succeeded",
+                created_at=now + timedelta(minutes=5),
+            )
+        )
+        session.add(
+            AgentRun(
+                run_id=run2,
+                tenant_id=str(org_id),
+                organization_id=org_id,
+                workflow_definition_id="research.single-worker",
+                workflow_definition_version="1.0.0",
+                routing_policy_id="default",
+                routing_policy_version="1.0.0",
+                idempotency_key="idem-conf-dedupe-2",
+                requested_by="eval-c1-test",
+                status="succeeded",
+                created_at=now,
+            )
+        )
+        await session.flush()
+
+        ev_r1_1 = await _seed_minted_source(
+            session,
+            store,
+            run_id=run1,
+            org_id=org_id,
+            idx=1,
+            doi="10.1000/dup.one",
+            title="First Distinct Paper",
+            author_family="Fowler",
+            now=now,
+        )
+        ev_r1_2 = await _seed_minted_source(
+            session,
+            store,
+            run_id=run1,
+            org_id=org_id,
+            idx=2,
+            doi="10.1000/second.two",
+            title="Second Distinct Paper",
+            author_family="Kitaev",
+            now=now,
+        )
+        await _seed_succeeded_attempt(
+            session,
+            run_id=run1,
+            org_id=org_id,
+            journaled_result={
+                "agent_results": {
+                    "literature_review": {
+                        "doi_confirmation": [
+                            {
+                                "ref": ev_r1_1,
+                                "doi": "10.1000/dup.one",
+                                "status": "confirmed",
+                                "evidence_id": f"ev-cr-{run1}-1",
+                            },
+                            {
+                                "ref": ev_r1_1,
+                                "doi": "https://doi.org/10.1000/DUP.ONE",
+                                "status": "confirmed",
+                                "evidence_id": f"ev-cr-{run1}-1",
+                            },
+                            {
+                                "ref": ev_r1_2,
+                                "doi": "10.1000/second.two",
+                                "status": "confirmed",
+                                "evidence_id": f"ev-cr-{run1}-2",
+                            },
+                        ]
+                    }
+                },
+                "final_output": {},
+                "errors": [],
+            },
+        )
+
+        ev_r2_1 = await _seed_minted_source(
+            session,
+            store,
+            run_id=run2,
+            org_id=org_id,
+            idx=1,
+            doi="10.1000/DUP.ONE",
+            title="First Distinct Paper (Run 2)",
+            author_family="Fowler",
+            now=now,
+        )
+        ev_r2_2 = await _seed_minted_source(
+            session,
+            store,
+            run_id=run2,
+            org_id=org_id,
+            idx=2,
+            doi="10.1000/third.three",
+            title="Third Distinct Paper",
+            author_family="Bombin",
+            now=now,
+        )
+        await _seed_succeeded_attempt(
+            session,
+            run_id=run2,
+            org_id=org_id,
+            journaled_result={
+                "agent_results": {
+                    "literature_review": {
+                        "doi_confirmation": [
+                            {
+                                "ref": ev_r2_1,
+                                "doi": "10.1000/Dup.One",
+                                "status": "confirmed",
+                                "evidence_id": f"ev-cr-{run2}-1",
+                            },
+                            {
+                                "ref": ev_r2_2,
+                                "doi": "10.1000/third.three",
+                                "status": "confirmed",
+                                "evidence_id": f"ev-cr-{run2}-2",
+                            },
+                        ]
+                    }
+                },
+                "final_output": {},
+                "errors": [],
+            },
+        )
+        await session.commit()
+    await engine.dispose()
+
+    capped_payload = await mod._run_live_owner_check(
+        mod._LiveCheckConfig(
+            database_url=db_url,
+            snapshot_dir=snapshot_dir,
+            organization_id=org_id,
+            max_citations=2,
+            max_runs=10,
+            max_projects=20,
+        )
+    )
+    assert [row["doi"].lower() for row in capped_payload["confirmed_citations"]] == [
+        "10.1000/dup.one",
+        "10.1000/second.two",
+    ]
+    assert capped_payload["coverage"]["confirmed_dois"] == 3
+
+    full_payload = await mod._run_live_owner_check(
+        mod._LiveCheckConfig(
+            database_url=db_url,
+            snapshot_dir=snapshot_dir,
+            organization_id=org_id,
+            max_citations=10,
+            max_runs=10,
+            max_projects=20,
+        )
+    )
+    assert [row["doi"].lower() for row in full_payload["confirmed_citations"]] == [
+        "10.1000/dup.one",
+        "10.1000/second.two",
+        "10.1000/third.three",
+    ]
+    assert full_payload["confirmed_citations"][2]["run_id"] == run2
+    assert full_payload["confirmed_citations"][2]["title"] == "Third Distinct Paper"
+    assert full_payload["confirmed_citations"][2]["first_author"] == "Bombin"
+    assert full_payload["coverage"]["confirmed_dois"] == 3
+
+
+@pytest.mark.asyncio
+async def test_live_confirmed_citations_ignores_failed_attempts_maps_ref_and_handles_missing_cr_eid(
+    tmp_path: Path,
+) -> None:
+    """Only succeeded attempts contribute; ref maps via sources_cited; None crossref eid falls back to succeeded invocation."""
+    mod = _load_script_module()
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    db_file = tmp_path / "live_confirmed_edge.db"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+    snapshot_dir = tmp_path / "snapshots"
+    store = FilesystemSnapshotStore(root=snapshot_dir)
+    org_id = uuid4()
+    run_id = "run-conf-edge"
+
+    engine = create_async_engine(db_url)
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all, tables=_LIVE_SCHEMA_TABLES)
+
+    async with factory() as session:
+        session.add(
+            AgentRun(
+                run_id=run_id,
+                tenant_id=str(org_id),
+                organization_id=org_id,
+                workflow_definition_id="research.single-worker",
+                workflow_definition_version="1.0.0",
+                routing_policy_id="default",
+                routing_policy_version="1.0.0",
+                idempotency_key="idem-conf-edge",
+                requested_by="eval-c1-test",
+                status="succeeded",
+            )
+        )
+        await session.flush()
+
+        ev1 = await _seed_minted_source(
+            session,
+            store,
+            run_id=run_id,
+            org_id=org_id,
+            idx=1,
+            doi="10.1000/succ.ref",
+            title="Mapped Ref Search Title",
+            author_family="Shor",
+            now=now,
+            crossref_title="Crossref Title Ignored",
+        )
+        # Attempt 1 failed -> must be ignored
+        await _seed_succeeded_attempt(
+            session,
+            run_id=run_id,
+            org_id=org_id,
+            attempt_suffix="failed-1",
+            ordinal=1,
+            status="failed",
+            journaled_result={
+                "agent_results": {
+                    "literature_review": {
+                        "doi_confirmation": [
+                            {
+                                "ref": ev1,
+                                "doi": "10.1000/from.failed.attempt",
+                                "status": "confirmed",
+                                "evidence_id": None,
+                            }
+                        ]
+                    }
+                }
+            },
+        )
+        # Attempt 2 succeeded with ref != evidence_id and crossref evidence_id=None
+        await _seed_succeeded_attempt(
+            session,
+            run_id=run_id,
+            org_id=org_id,
+            attempt_suffix="succeeded-2",
+            ordinal=2,
+            status="succeeded",
+            journaled_result={
+                "agent_results": {
+                    "literature_review": {
+                        "sources_cited": [
+                            {
+                                "ref": "S1",
+                                "evidence_id": ev1,
+                                "title": "Wrong Journaled Title",
+                            }
+                        ],
+                        "doi_confirmation": [
+                            {
+                                "ref": "S1",
+                                "doi": "10.1000/succ.ref",
+                                "status": "confirmed",
+                                "evidence_id": None,
+                            }
+                        ],
+                    }
+                }
+            },
+        )
+        await session.commit()
+    await engine.dispose()
+
+    payload = await mod._run_live_owner_check(
+        mod._LiveCheckConfig(
+            database_url=db_url,
+            snapshot_dir=snapshot_dir,
+            organization_id=org_id,
+            max_citations=30,
+            max_runs=10,
+            max_projects=20,
+        )
+    )
+
+    confirmed = payload["confirmed_citations"]
+    assert len(confirmed) == 1
+    assert confirmed[0]["doi"] == "10.1000/succ.ref"
+    assert confirmed[0]["title"] == "Mapped Ref Search Title"
+    assert confirmed[0]["year"] == "2024"
+    assert confirmed[0]["first_author"] == "Shor"
+    assert confirmed[0]["evidence_id"] == ev1
+    assert confirmed[0]["crossref_evidence_id"] is None
+    assert payload["coverage"]["confirmed_dois"] == 1
