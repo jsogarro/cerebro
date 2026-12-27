@@ -23,6 +23,7 @@ import httpx
 import pytest
 
 from scripts import proof_bundle
+from scripts.live_smoke_window import RUN_TIMEOUT_SECONDS, fits_before_utc_midnight
 from src.agents.critique.roles import ROLES
 from tests.e2e.journeys.harness import (
     BASE_URL,
@@ -58,6 +59,7 @@ def live_limits() -> dict[str, Any]:
         _refuse("LIVE_SMOKE_ACK_SPEND is not 1")
     headers = {"X-Live-Control-Token": os.environ.get("LIVE_CONTROL_TOKEN", "")}
     try:
+        authorized_cap = Decimal(os.environ.get("LIVE_SMOKE_MAX_USD", ""))
         response = httpx.get(f"{BASE_URL}/__live__/limits", headers=headers, timeout=10)
         limits = response.json() if response.status_code == 200 else {}
         cap: Decimal | None = Decimal(str(limits.get("daily_cap_usd")))
@@ -66,11 +68,18 @@ def live_limits() -> dict[str, Any]:
     if not (
         limits.get("live") is True
         and limits.get("interactions_api") is False
+        and limits.get("research_provider") == "gemini"
+        and limits.get("model") == "gemini-2.5-flash"
+        and limits.get("serving_model") == "gemini-3.5-flash-lite"
         and cap is not None
         and cap.is_finite()
+        and authorized_cap.is_finite()
+        and cap == authorized_cap
         and Decimal(0) <= cap <= MAX_SMOKE_USD
     ):
         _refuse("the stack does not report acceptable live limits")
+    if not fits_before_utc_midnight(time.time()):
+        _refuse("the run could cross UTC midnight")
     return dict(limits)
 
 
@@ -384,7 +393,7 @@ async def _record_spend(
     return costs
 
 
-@pytest.mark.timeout(900)
+@pytest.mark.timeout(RUN_TIMEOUT_SECONDS)
 async def test_one_capped_paid_run_of_research_and_critique(
     live_limits: dict[str, Any],
 ) -> None:

@@ -8,6 +8,7 @@
 # The product's daily spend cap (COST_DAILY_BUDGET_LIMIT = --max-usd) is the
 # dollar ceiling; spend is read back from /api/v1/costs.
 
+set +x
 set -euo pipefail
 umask 077
 
@@ -60,6 +61,9 @@ fi
 if ! [[ "${MAX_USD}" =~ ^[0-9]+([.][0-9]+)?$ ]] \
     || ! python3 -c 'from decimal import Decimal; import sys; sys.exit(not 0 < Decimal(sys.argv[1]) <= Decimal(sys.argv[2]))' "${MAX_USD}" "${HARD_MAX_USD}"; then
     refuse "--max-usd must be above 0 and at most ${HARD_MAX_USD}"
+fi
+if ! python3 "${SCRIPT_DIR}/live_smoke_window.py" "$(date -u +%s)"; then
+    refuse "the run could cross UTC midnight"
 fi
 
 # The key is read by name and never sourced, echoed or placed on a command line.
@@ -156,7 +160,7 @@ compose() {
 get_with_header() {
     local name="$1" value="$2" url="$3"
     printf 'header = "%s: %s"\n' "${name}" "${value}" \
-        | curl -fsS --max-time 30 -K - "${url}"
+        | curl -q -fsS --max-time 30 -K - "${url}"
 }
 
 STACK_STARTED=0
@@ -170,11 +174,15 @@ finish() {
     [[ "${FINISH_RAN}" -eq 0 ]] || return 0
     FINISH_RAN=1
     trap - EXIT
-    if [[ "${STACK_STARTED}" -eq 1 && "${KEEP_STACK}" -eq 0 ]]; then
-        compose down -v --remove-orphans >&2 || true
+    local rc="${FINAL_RC:-${FINALIZE_RC}}"
+    if [[ "${STACK_STARTED}" -eq 1 && "${KEEP_STACK}" -eq 0 ]] && ! compose down -v --remove-orphans >&2; then
+        echo "run_live_smoke: teardown failed; clean up Compose project ${COMPOSE_PROJECT_NAME}" >&2
+        if [[ "${rc}" -eq 0 ]]; then
+            rc=1
+        fi
     fi
     "${PYTHON_CMD[@]}" "${SCRIPT_DIR}/proof_bundle.py" select --publish "${PUBLISH_DIR}"
-    exit "${FINAL_RC:-${FINALIZE_RC}}"
+    exit "${rc}"
 }
 trap finish EXIT
 trap 'FINAL_RC=130; exit 130' INT
@@ -243,15 +251,14 @@ LIVE_SMOKE_MAX_USD=0 LIVE_SMOKE_DRY_BOOT=1 \
     || refuse_stack "the dry boot did not start"
 wait_ready || refuse_stack "the dry boot never became ready"
 check_dry_boot || refuse_stack "the zero-cap preflight failed its limits, readiness, accounting or critique configuration checks"
-compose down -v --remove-orphans >&2 || refuse_stack "the dry boot could not be removed"
+compose down -v --remove-orphans >&2 || refuse_stack "the dry boot could not be removed for Compose project ${COMPOSE_PROJECT_NAME}"
 STACK_STARTED=0
 if [[ "${LIVE_SMOKE_DRY_BOOT:-0}" == 1 ]]; then
     FINAL_RC=0
     exit 0
 fi
 
-MODELS="$(printf 'header = "x-goog-api-key: %s"\n' "${GEMINI_API_KEY}" \
-    | curl -fsS --max-time 30 -K - "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")" \
+MODELS="$(get_with_header x-goog-api-key "${GEMINI_API_KEY}" "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000")" \
     || refuse_stack "the model list request failed"
 grep -q "\"models/${MODEL}\"" <<< "${MODELS}" || refuse_stack "the provider does not list ${MODEL}"
 

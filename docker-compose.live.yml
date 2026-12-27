@@ -17,6 +17,8 @@ services:
         "1",
       ]
     environment:
+      - CI
+      - GITHUB_ACTIONS
       - GEMINI_API_KEY=${GEMINI_API_KEY:?}
       - GEMINI_MODEL=gemini-2.5-flash
       - GEMINI_MAX_TOKENS=2048

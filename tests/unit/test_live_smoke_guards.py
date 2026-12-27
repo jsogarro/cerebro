@@ -36,7 +36,7 @@ import json, os, sys
 from pathlib import Path
 
 args = sys.argv[1:]
-record = {"tool": "docker", "args": args}
+record = {"tool": "docker", "args": args, "project": os.environ["COMPOSE_PROJECT_NAME"]}
 if "up" in args:
     root = Path(os.environ["E2E_PROOF_ROOT"])
     record["needles"] = {
@@ -47,12 +47,17 @@ with open(os.environ["STUB_LOG"], "a") as log:
     log.write(json.dumps(record) + "\\n")
 if os.environ.get("STUB_FORBID") == "1":
     sys.exit(99)
+if "down" in args and os.environ.get("STUB_FAIL_PAID_DOWN"):
+    with open(os.environ["STUB_LOG"]) as log:
+        if sum("up" in json.loads(line)["args"] for line in log) == 2:
+            sys.exit(1)
 if "config" in args and "--quiet" not in args:
     print("GEMINI_API_KEY=" + os.environ.get("GEMINI_API_KEY", ""))
 """
 
 _CURL_STUB = """#!/usr/bin/env python3
 import json, os, sys
+from pathlib import Path
 
 args = sys.argv[1:]
 with open(os.environ["STUB_LOG"], "a") as log:
@@ -60,7 +65,10 @@ with open(os.environ["STUB_LOG"], "a") as log:
 if os.environ.get("STUB_FORBID") == "1":
     sys.exit(99)
 if "-" in args:
-    sys.stdin.read()
+    config = sys.stdin.read()
+    curlrc = Path.home() / ".curlrc"
+    if args[0] != "-q" and curlrc.exists() and "verbose" in curlrc.read_text():
+        print(config, file=sys.stderr)
 url = next((a for a in args if a.startswith("http")), "")
 if url.endswith("/ready"):
     body = {"status": "ok", "checks": {"grammar": "disabled"}}
@@ -139,6 +147,12 @@ class Sandbox:
         _executable(stubs / "docker", _DOCKER_STUB)
         _executable(stubs / "curl", _CURL_STUB)
         _executable(stubs / "pytest-stub", _PYTEST_STUB)
+        _executable(
+            stubs / "date",
+            '#!/bin/sh\nif [ "$2" = "+%s" ]; then echo "${STUB_EPOCH:-43200}"; else exec "'
+            + str(safe / "date")
+            + '" "$@"; fi\n',
+        )
         self.log = root / "calls.jsonl"
         self.proof_root = root / "proof"
         self.path = f"{stubs}:{safe}"
@@ -150,6 +164,7 @@ class Sandbox:
         env: dict[str, str] | None = None,
         key: str | None = SYNTHETIC_KEY,
         forbid_tools: bool = False,
+        xtrace: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         environment = {
             "PATH": self.path,
@@ -164,7 +179,12 @@ class Sandbox:
             environment["GEMINI_API_KEY"] = key
         environment.update(env or {})
         return subprocess.run(
-            ["bash", str(self.root / "scripts" / "run_live_smoke.sh"), *args],
+            [
+                "bash",
+                *(["-x"] if xtrace else []),
+                str(self.root / "scripts" / "run_live_smoke.sh"),
+                *args,
+            ],
             cwd=self.root,
             env=environment,
             capture_output=True,
@@ -237,6 +257,52 @@ def test_the_key_never_appears_in_output_or_arguments(sandbox: Sandbox) -> None:
     assert SYNTHETIC_KEY not in result.stdout + result.stderr
     for call in sandbox.calls():
         assert not any(SYNTHETIC_KEY in arg for arg in call["args"]), call
+
+
+@pytest.mark.parametrize("xtrace", [True, False], ids=["bash-x", "verbose-curlrc"])
+def test_model_lookup_keeps_key_out_of_diagnostics(
+    sandbox: Sandbox, xtrace: bool
+) -> None:
+    if not xtrace:
+        (sandbox.home / ".curlrc").write_text("verbose\n")
+    result = sandbox.run("--yes-spend", xtrace=xtrace)
+    assert any(
+        "generativelanguage.googleapis.com" in str(c["args"]) for c in sandbox.calls()
+    )
+    assert SYNTHETIC_KEY not in result.stdout + result.stderr
+
+
+def test_paid_teardown_failure_reports_project_and_fails(sandbox: Sandbox) -> None:
+    python = sandbox.stubs / "python-with-passing-finalizer"
+    _executable(
+        python,
+        '#!/bin/sh\nif [ "$2" = finalize ]; then exit 0; fi\nexec "'
+        + sys.executable
+        + '" "$@"\n',
+    )
+    result = sandbox.run(
+        "--yes-spend", env={"E2E_PYTHON_CMD": str(python), "STUB_FAIL_PAID_DOWN": "1"}
+    )
+    assert result.returncode != 0
+    assert any(c["tool"] == "pytest" for c in sandbox.calls())
+    down = [c for c in sandbox.calls() if "down" in c["args"]]
+    assert len(down) == 2
+    assert down[-1]["project"] in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("second", "refused"), [(85499, False), (85500, True), (86399, True)]
+)
+def test_runner_checks_time_to_utc_midnight(
+    sandbox: Sandbox, second: int, refused: bool
+) -> None:
+    result = sandbox.run("--yes-spend", env={"STUB_EPOCH": str(second)})
+    if refused:
+        assert result.returncode == 2
+        assert "UTC midnight" in result.stderr
+        assert sandbox.calls() == []
+    else:
+        assert any(c["tool"] == "pytest" for c in sandbox.calls())
 
 
 def test_compose_validation_is_quiet(sandbox: Sandbox) -> None:
@@ -531,7 +597,44 @@ def test_the_live_test_refuses_a_stack_without_the_live_limits(
 def _live_environment() -> dict[str, str]:
     document = yaml.safe_load(LIVE_COMPOSE.read_text(encoding="utf-8"))
     environment = document["services"]["api"]["environment"]
-    return dict(item.split("=", 1) for item in environment)
+    return dict(item.split("=", 1) for item in environment if "=" in item)
+
+
+@pytest.mark.parametrize("marker", ["CI", "GITHUB_ACTIONS"])
+@pytest.mark.parametrize("value", ["true", ""])
+def test_merged_live_compose_forwards_ci_marker(marker: str, value: str) -> None:
+    result = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "--env-file",
+            os.devnull,
+            "-f",
+            "docker-compose.yml",
+            "-f",
+            str(LIVE_COMPOSE),
+            "config",
+            "--format",
+            "json",
+        ],
+        cwd=REPO_ROOT,
+        env={
+            "HOME": str(Path.home()),
+            "PATH": os.environ["PATH"],
+            "GEMINI_API_KEY": SYNTHETIC_KEY,
+            "LIVE_CONTROL_TOKEN": CONTROL_TOKEN,
+            "LIVE_SMOKE_MAX_USD": "0.05",
+            "LIVE_ENCRYPTION_KEY": "synthetic",
+            marker: value,
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    environment = json.loads(result.stdout)["services"]["api"]["environment"]
+    assert environment[marker] == value
+    other = "GITHUB_ACTIONS" if marker == "CI" else "CI"
+    assert environment.get(other) is None
 
 
 def test_the_live_compose_passes_only_the_gemini_key_and_disables_revision() -> None:
@@ -568,6 +671,66 @@ LIMITS = {
     "model": "gemini-2.5-flash",
     "serving_model": "gemini-3.5-flash-lite",
 }
+
+
+@pytest.fixture
+def authorized_limits(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    for marker in ("CI", "GITHUB_ACTIONS"):
+        monkeypatch.delenv(marker, raising=False)
+    monkeypatch.setenv("LIVE_SMOKE_ACK_SPEND", "1")
+    monkeypatch.setenv("LIVE_SMOKE_MAX_USD", "0.05")
+    monkeypatch.setattr(live.time, "time", lambda: 43200)
+    return {
+        **LIMITS,
+        "daily_cap_usd": "0.0500",
+        "research_provider": "gemini",
+        "live": True,
+        "interactions_api": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("daily_cap_usd", "0.06"),
+        ("daily_cap_usd", "0.04"),
+        ("research_provider", "deepseek"),
+        ("model", "other"),
+        ("serving_model", "other"),
+    ],
+)
+def test_fixture_refuses_unauthorized_limits(
+    authorized_limits: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: str,
+) -> None:
+    with _LimitsServer(200, {**authorized_limits, field: value}) as stack:
+        monkeypatch.setattr(live, "BASE_URL", stack.url)
+        with pytest.raises(pytest.fail.Exception, match="live limits"):
+            live.live_limits.__wrapped__()
+    assert stack.requests == ["/__live__/limits"]
+
+
+@pytest.mark.parametrize(
+    ("second", "refused"), [(85499, False), (85500, True), (86399, True)]
+)
+def test_fixture_checks_time_to_utc_midnight(
+    authorized_limits: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    second: int,
+    refused: bool,
+) -> None:
+    monkeypatch.setattr(live.time, "time", lambda: second)
+    with _LimitsServer(200, authorized_limits) as stack:
+        monkeypatch.setattr(live, "BASE_URL", stack.url)
+        if refused:
+            with pytest.raises(pytest.fail.Exception, match="UTC midnight"):
+                live.live_limits.__wrapped__()
+        else:
+            assert live.live_limits.__wrapped__() == authorized_limits
+
+
 OUTCOME = {
     "research": {
         "run_id": "run-1",
