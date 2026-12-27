@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import socket
 import threading
 import time
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -16,10 +18,13 @@ from urllib.parse import urlparse
 
 import httpx
 import pytest
+import uvicorn
 import yaml
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response, WebSocket
 from fastapi.testclient import TestClient
+from opentelemetry import context as otel_context
 from opentelemetry import trace
+from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -700,3 +705,301 @@ class TestLifespanAndLangfuseCharacterization:
         routing_obs.end.assert_called_once()
         # OTel private provider stays independent and never exports raw query text.
         assert SECRET_PROMPT not in _serialized_spans(exporter.get_finished_spans())
+
+
+class TestCleanRequestContext:
+    @pytest.mark.asyncio
+    async def test_http_request_with_inherited_server_span_extracts_own_traceparent(
+        self,
+    ) -> None:
+        exporter = InMemorySpanExporter()
+        mini_app = FastAPI()
+
+        @mini_app.get("/ping")
+        async def ping() -> dict[str, bool]:
+            return {"ok": True}
+
+        init_otel(app=mini_app, span_exporter=exporter, force_enable=True)
+        provider = get_otel_tracer_provider()
+        assert provider is not None
+        tracer = provider.get_tracer("test.outer")
+
+        incoming_trace_hex = "a" * 32
+        incoming_parent_hex = "1" * 16
+        traceparent = f"00-{incoming_trace_hex}-{incoming_parent_hex}-01"
+
+        sent: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/ping",
+            "raw_path": b"/ping",
+            "query_string": b"",
+            "headers": [(b"traceparent", traceparent.encode("ascii"))],
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 8000),
+        }
+
+        with tracer.start_as_current_span(
+            "previous-request", kind=trace.SpanKind.SERVER
+        ) as outer_span:
+            outer_trace_id = outer_span.get_span_context().trace_id
+            await mini_app(scope, receive, send)
+            assert trace.get_current_span() is outer_span
+
+        start_msg = next(m for m in sent if m["type"] == "http.response.start")
+        assert start_msg["status"] == 200
+
+        incoming_trace_id = int(incoming_trace_hex, 16)
+        incoming_parent_id = int(incoming_parent_hex, 16)
+        assert incoming_trace_id != outer_trace_id
+
+        spans = exporter.get_finished_spans()
+        req_spans = [s for s in spans if s.name != "previous-request"]
+        assert len(req_spans) == 1
+        req_span = req_spans[0]
+        assert req_span.kind == trace.SpanKind.SERVER
+        assert req_span.context.trace_id == incoming_trace_id
+        assert req_span.parent is not None
+        assert req_span.parent.span_id == incoming_parent_id
+        assert req_span.parent.is_remote is True
+
+    @pytest.mark.asyncio
+    async def test_websocket_request_with_inherited_server_span_extracts_own_traceparent(
+        self,
+    ) -> None:
+        exporter = InMemorySpanExporter()
+        mini_app = FastAPI()
+
+        @mini_app.websocket("/ws")
+        async def ws_endpoint(websocket: WebSocket) -> None:
+            await websocket.accept()
+            await websocket.close()
+
+        init_otel(app=mini_app, span_exporter=exporter, force_enable=True)
+        provider = get_otel_tracer_provider()
+        assert provider is not None
+        tracer = provider.get_tracer("test.outer")
+
+        incoming_trace_hex = "b" * 32
+        incoming_parent_hex = "2" * 16
+        traceparent = f"00-{incoming_trace_hex}-{incoming_parent_hex}-01"
+
+        messages = iter(
+            [
+                {"type": "websocket.connect"},
+                {"type": "websocket.disconnect", "code": 1000},
+            ]
+        )
+        sent: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            return next(messages, {"type": "websocket.disconnect", "code": 1000})
+
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        scope: dict[str, Any] = {
+            "type": "websocket",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "scheme": "ws",
+            "path": "/ws",
+            "raw_path": b"/ws",
+            "query_string": b"",
+            "headers": [(b"traceparent", traceparent.encode("ascii"))],
+            "subprotocols": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 8000),
+        }
+
+        with tracer.start_as_current_span(
+            "previous-request", kind=trace.SpanKind.SERVER
+        ) as outer_span:
+            await mini_app(scope, receive, send)
+            assert trace.get_current_span() is outer_span
+
+        assert any(m["type"] == "websocket.accept" for m in sent)
+
+        incoming_trace_id = int(incoming_trace_hex, 16)
+        incoming_parent_id = int(incoming_parent_hex, 16)
+        spans = exporter.get_finished_spans()
+        ws_spans = [s for s in spans if s.name != "previous-request"]
+        assert len(ws_spans) == 1
+        ws_span = ws_spans[0]
+        assert ws_span.kind == trace.SpanKind.SERVER
+        assert ws_span.context.trace_id == incoming_trace_id
+        assert ws_span.parent is not None
+        assert ws_span.parent.span_id == incoming_parent_id
+        assert ws_span.parent.is_remote is True
+
+    @pytest.mark.asyncio
+    async def test_lifespan_scope_passes_through_without_clearing_context(
+        self,
+    ) -> None:
+        exporter = InMemorySpanExporter()
+        observed_marker: list[Any] = []
+        marker_key = otel_context.create_key("lifespan-marker")
+
+        @asynccontextmanager
+        async def _lifespan(_app: FastAPI):
+            observed_marker.append(otel_context.get_value(marker_key))
+            yield
+
+        mini_app = FastAPI(lifespan=_lifespan)
+        init_otel(app=mini_app, span_exporter=exporter, force_enable=True)
+
+        events: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        sent: list[dict[str, Any]] = []
+        await events.put({"type": "lifespan.startup"})
+
+        async def receive() -> dict[str, Any]:
+            return await events.get()
+
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+            if message["type"] == "lifespan.startup.complete":
+                await events.put({"type": "lifespan.shutdown"})
+
+        token = otel_context.attach(otel_context.set_value(marker_key, "preserved"))
+        try:
+            await mini_app(
+                {"type": "lifespan", "asgi": {"version": "3.0"}}, receive, send
+            )
+        finally:
+            otel_context.detach(token)
+
+        assert observed_marker == ["preserved"]
+        assert [m["type"] for m in sent] == [
+            "lifespan.startup.complete",
+            "lifespan.shutdown.complete",
+        ]
+
+    def test_uvicorn_keep_alive_requests_honor_each_traceparent(self) -> None:
+        exporter = InMemorySpanExporter()
+
+        @asynccontextmanager
+        async def _lifespan(app: FastAPI):
+            init_otel(app=app, span_exporter=exporter, force_enable=True)
+            try:
+                yield
+            finally:
+                shutdown_otel()
+
+        mini_app = FastAPI(lifespan=_lifespan)
+
+        for _ in range(5):
+
+            @mini_app.middleware("http")
+            async def _passthrough_middleware(
+                request: Request,
+                call_next: Callable[[Request], Awaitable[Response]],
+            ) -> Response:
+                return await call_next(request)
+
+        @mini_app.post("/items")
+        async def create_item() -> dict[str, str]:
+            return {"id": "doc-1"}
+
+        @mini_app.get("/items/check")
+        async def check_item() -> dict[str, bool]:
+            return {"ok": True}
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(128)
+        port = sock.getsockname()[1]
+
+        config = uvicorn.Config(
+            mini_app,
+            host="127.0.0.1",
+            port=port,
+            loop="uvloop",
+            http="httptools",
+            log_config=None,
+            access_log=False,
+        )
+        server = uvicorn.Server(config)
+        server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+
+        thread = threading.Thread(
+            target=server.run,
+            kwargs={"sockets": [sock]},
+            daemon=True,
+        )
+        thread.start()
+
+        expected: list[tuple[int, int]] = []
+        suppress_token: Any = None
+        try:
+            suppress_token = otel_context.attach(
+                otel_context.set_value(_SUPPRESS_INSTRUMENTATION_KEY, True)
+            )
+            deadline = time.monotonic() + 30.0
+            while not server.started:
+                assert time.monotonic() < deadline, "uvicorn failed to start"
+                time.sleep(0.01)
+
+            limits = httpx.Limits(max_connections=1, max_keepalive_connections=1)
+            with httpx.Client(
+                base_url=f"http://127.0.0.1:{port}",
+                limits=limits,
+                timeout=30.0,
+            ) as client:
+                for idx in range(1, 51):
+                    first_trace = f"{idx * 2 - 1:032x}"
+                    first_parent = f"{idx * 2 - 1:016x}"
+                    res1 = client.post(
+                        "/items",
+                        headers={"traceparent": f"00-{first_trace}-{first_parent}-01"},
+                    )
+                    assert res1.status_code == 200
+                    expected.append((int(first_trace, 16), int(first_parent, 16)))
+
+                    second_trace = f"{idx * 2:032x}"
+                    second_parent = f"{idx * 2:016x}"
+                    res2 = client.get(
+                        "/items/check",
+                        headers={
+                            "traceparent": f"00-{second_trace}-{second_parent}-01"
+                        },
+                    )
+                    assert res2.status_code == 200
+                    expected.append((int(second_trace, 16), int(second_parent, 16)))
+        finally:
+            if suppress_token is not None:
+                otel_context.detach(suppress_token)
+            server.should_exit = True
+            thread.join(timeout=15.0)
+            sock.close()
+
+        spans = exporter.get_finished_spans()
+        server_spans_by_trace = {
+            s.context.trace_id: s for s in spans if s.kind == trace.SpanKind.SERVER
+        }
+        internal_spans = [s for s in spans if s.kind == trace.SpanKind.INTERNAL]
+        missing = [
+            f"{trace_id:032x}"
+            for trace_id, _ in expected
+            if trace_id not in server_spans_by_trace
+        ]
+        assert not missing, (
+            f"{len(missing)}/{len(expected)} keep-alive requests lost their traceparent "
+            f"(internal_spans={len(internal_spans)}, first missing: {missing[:5]})"
+        )
+        for trace_id, parent_id in expected:
+            span = server_spans_by_trace[trace_id]
+            assert span.parent is not None
+            assert span.parent.span_id == parent_id
+            assert span.parent.is_remote is True
