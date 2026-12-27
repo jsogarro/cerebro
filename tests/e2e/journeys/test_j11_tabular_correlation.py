@@ -77,16 +77,15 @@ def _xlsx_bytes() -> bytes:
     return buf.getvalue()
 
 
-def _holm_adjust(p_values: Sequence[float]) -> list[float]:
-    m = len(p_values)
-    order = sorted(range(m), key=lambda idx: p_values[idx])
-    adjusted = [0.0] * m
-    running_max = 0.0
-    for rank, idx in enumerate(order):
-        candidate = min(1.0, (m - rank) * p_values[idx])
-        running_max = max(running_max, candidate)
-        adjusted[idx] = running_max
-    return adjusted
+def _holm_adjust_three(
+    raw_by_pair: dict[tuple[str, str], float],
+) -> dict[tuple[str, str], float]:
+    assert len(raw_by_pair) == 3, raw_by_pair
+    (k0, p0), (k1, p1), (k2, p2) = sorted(raw_by_pair.items(), key=lambda item: item[1])
+    q0 = min(1.0, 3.0 * p0)
+    q1 = min(1.0, max(q0, 2.0 * p1))
+    q2 = min(1.0, max(q1, p2))
+    return {k0: q0, k1: q1, k2: q2}
 
 
 async def _upload_csv(
@@ -188,24 +187,35 @@ async def test_holm_adjustment_is_applied_across_the_three_pairs(
         client, alice, "imperfect_ranks.csv", _imperfect_rank_csv()
     )
 
-    response = await _correlate(client, alice, document_id, {"method": "spearman"})
+    response = await _correlate(
+        client,
+        alice,
+        document_id,
+        {"method": "spearman", "columns": ["c", "b", "a"]},
+    )
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["correction"] == "holm_bonferroni"
     pairs = body["pairs"]
     assert len(pairs) == 3
 
-    raw_p = [float(pair["p_value"]) for pair in pairs]
-    for p_value in raw_p:
+    by_key = _pairs_by_key(body)
+    assert list(by_key) == [("c", "b"), ("c", "a"), ("b", "a")]
+
+    raw_by_pair = {key: float(pair["p_value"]) for key, pair in by_key.items()}
+    for p_value in raw_by_pair.values():
         assert 0.0 < p_value < 1.0, pairs
+    # ["c", "b", "a"] puts the smallest raw p-value last so returning adjusted
+    # values in sorted order violates pair-identity matching.
+    assert raw_by_pair[("b", "a")] < raw_by_pair[("c", "a")] < raw_by_pair[("c", "b")]
 
-    expected_adj = _holm_adjust(raw_p)
-    for pair, expected in zip(pairs, expected_adj, strict=True):
-        assert pair["p_adjusted"] == pytest.approx(expected, abs=1e-12)
+    expected_by_pair = _holm_adjust_three(raw_by_pair)
+    for key, expected in expected_by_pair.items():
+        assert by_key[key]["p_adjusted"] == pytest.approx(expected, abs=1e-12)
 
-    smallest = min(pairs, key=lambda pair: float(pair["p_value"]))
+    smallest = by_key[("b", "a")]
     assert smallest["p_adjusted"] == pytest.approx(
-        min(1.0, 3 * float(smallest["p_value"])), abs=1e-12
+        min(1.0, 3.0 * float(smallest["p_value"])), abs=1e-12
     )
     assert any(float(pair["p_adjusted"]) > float(pair["p_value"]) for pair in pairs)
 
